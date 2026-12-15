@@ -34,14 +34,25 @@ fn review_move_never_addresses_source_uid_in_destination() {
         let pool = crate::test_support::pool_with_seeded_data();
         let conn = pool.get().unwrap();
         if by_rule {
-            rule(&conn, "acc1", json!([{"type":"move_to_folder","value":"Sent"}]));
+            rule(
+                &conn,
+                "acc1",
+                json!([{"type":"move_to_folder","value":"Sent"}]),
+            );
             evaluate_rules_for_email(&conn, "acc1", "em1").unwrap();
         } else {
             email::move_email(&conn, "em1", "fold2").unwrap();
         }
-        let folder: String = conn.query_row("SELECT folder_id FROM emails WHERE id='em1'", [], |r| r.get(0)).unwrap();
+        let folder: String = conn
+            .query_row("SELECT folder_id FROM emails WHERE id='em1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(folder, "fold2");
-        assert!(get_email_imap_info(&conn, "em1").unwrap().is_none(), "moved message must not address unrelated destination UID 1 (rule={by_rule})");
+        assert!(
+            get_email_imap_info(&conn, "em1").unwrap().is_none(),
+            "moved message must not address unrelated destination UID 1 (rule={by_rule})"
+        );
     }
 }
 
@@ -85,14 +96,17 @@ fn s08_rules_cannot_apply_another_accounts_policy() {
 fn s08_rules_apply_matching_account_policy() {
     let pool = crate::test_support::pool_with_seeded_data();
     let conn = pool.get().unwrap();
-    conn.execute("UPDATE emails SET is_read=0 WHERE id='em1'", []).unwrap();
+    conn.execute("UPDATE emails SET is_read=0 WHERE id='em1'", [])
+        .unwrap();
     rule(&conn, "acc1", json!([{"type":"mark_read"}]));
 
     evaluate_rules_for_email(&conn, "acc1", "em1").unwrap();
 
-    let is_read: bool = conn.query_row(
-        "SELECT is_read FROM emails WHERE id='em1'", [], |row| row.get(0),
-    ).unwrap();
+    let is_read: bool = conn
+        .query_row("SELECT is_read FROM emails WHERE id='em1'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
     assert!(is_read);
 }
 
@@ -102,8 +116,10 @@ fn s08_rules_report_database_read_failure() {
 
     let result = evaluate_rules_for_email(&conn, "acc1", "em1");
 
-    assert!(matches!(result, Err(ferryx_mail_core::error::AppError::Database(_))),
-        "missing message table must not look like a successful rule evaluation: {result:?}");
+    assert!(
+        matches!(result, Err(ferryx_mail_core::error::AppError::Database(_))),
+        "missing message table must not look like a successful rule evaluation: {result:?}"
+    );
 }
 
 #[test]
@@ -211,10 +227,19 @@ fn mutation_callback_tolerates_dropped_receiver() {
         return;
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "ffi::write_api::mutation_review_tests::mutation_callback_tolerates_dropped_receiver", "--nocapture"])
+        .args([
+            "--exact",
+            "ffi::write_api::mutation_review_tests::mutation_callback_tolerates_dropped_receiver",
+            "--nocapture",
+        ])
         .env(CHILD, "1")
-        .output().unwrap();
-    assert!(output.status.success(), "child callback failed: {}", String::from_utf8_lossy(&output.stderr));
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child callback failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -267,7 +292,11 @@ fn cc02_failed_star_cannot_leave_unqueued_local_intent() {
 fn failed_flag_preserves_local_intent(
     column: &str,
     original: bool,
-    invoke: extern "C" fn(*const std::os::raw::c_char, super::MahoMailReadCallback, *mut std::ffi::c_void) -> bool,
+    invoke: extern "C" fn(
+        *const std::os::raw::c_char,
+        super::MahoMailReadCallback,
+        *mut std::ffi::c_void,
+    ) -> bool,
 ) {
     let _guard = crate::test_support::global_ctx_guard();
     crate::runtime::runtime().unwrap();
@@ -276,9 +305,14 @@ fn failed_flag_preserves_local_intent(
     conn.execute_batch(
         "UPDATE accounts SET password=NULL,oauth2_access_token=NULL WHERE id='acc1';
          DELETE FROM encrypted_credentials;
-         DROP TABLE pending_mutations;"
-    ).unwrap();
-    conn.execute(&format!("UPDATE emails SET {column}=?1 WHERE id='em1'"), [original]).unwrap();
+         DROP TABLE pending_mutations;",
+    )
+    .unwrap();
+    conn.execute(
+        &format!("UPDATE emails SET {column}=?1 WHERE id='em1'"),
+        [original],
+    )
+    .unwrap();
     drop(conn);
     crate::state::set_ctx(std::sync::Arc::clone(&ctx)).unwrap();
     let (sender, receiver) = std::sync::mpsc::channel::<(bool, String)>();
@@ -294,8 +328,15 @@ fn failed_flag_preserves_local_intent(
     let (ok, payload) = result.expect("write callback");
     assert!(!ok, "failed durable write was accepted: {payload}");
     let conn = ctx.pool.get().unwrap();
-    let current: bool = conn.query_row(
-        &format!("SELECT {column} FROM emails WHERE id='em1'"), [], |row| row.get(0),
-    ).unwrap();
-    assert_eq!(current, original, "local flag committed without durable intent");
+    let current: bool = conn
+        .query_row(
+            &format!("SELECT {column} FROM emails WHERE id='em1'"),
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        current, original,
+        "local flag committed without durable intent"
+    );
 }

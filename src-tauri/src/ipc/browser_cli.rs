@@ -2418,7 +2418,9 @@ fn remote_browser_error_to_ipc(e: crate::remote::browser_backend::RemoteBrowserE
         }
         // The same typed codes the local CLI answers with for a stale ref and a denied scheme.
         RemoteBrowserError::StaleRef(msg) => IpcError::new(IpcErrorCode::BrowserStaleRef, msg),
-        RemoteBrowserError::SchemeDenied(msg) => IpcError::new(IpcErrorCode::BrowserUrlSchemeDenied, msg),
+        RemoteBrowserError::SchemeDenied(msg) => {
+            IpcError::new(IpcErrorCode::BrowserUrlSchemeDenied, msg)
+        }
         RemoteBrowserError::Forbidden(msg) => {
             IpcError::new(IpcErrorCode::Custom("BROWSER_FORBIDDEN".into()), msg)
         }
@@ -2665,7 +2667,9 @@ where
                             // A request that reaches into an embedded frame checks that frame's
                             // own origin grant for this controller.
                             let response = match admitted.controller {
-                                Some(controller) => agent::ADMITTED_CONTROLLER.scope(controller, execute).await,
+                                Some(controller) => {
+                                    agent::ADMITTED_CONTROLLER.scope(controller, execute).await
+                                }
                                 None => execute.await,
                             };
                             agent::filter_response(admitted.listing, &manager, response)
@@ -2890,7 +2894,10 @@ async fn reload_browser_session<R: tauri::Runtime>(
     browser_id: &str,
 ) -> Result<(), IpcError> {
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    if crate::ipc::browser::reload_engine_tab(app, manager, browser_id, false).await?.is_some() {
+    if crate::ipc::browser::reload_engine_tab(app, manager, browser_id, false)
+        .await?
+        .is_some()
+    {
         return Ok(());
     }
     // As in `cmd_browser_reload`: after a failed load the failed address is loaded again.
@@ -2943,7 +2950,12 @@ pub(crate) async fn browser_text_snapshot<R: tauri::Runtime>(
     let script = observe::observe_text_script(isolated, max_chars);
     let raw = page::eval_agent(app, manager, &browser_id, script).await?;
     let mut observation = observe::parse_observation(&raw)?;
-    page::complete_frames(&browser_id, &mut observation, Some(max_chars.unwrap_or(observe::DEFAULT_TEXT_CHARS))).await;
+    page::complete_frames(
+        &browser_id,
+        &mut observation,
+        Some(max_chars.unwrap_or(observe::DEFAULT_TEXT_CHARS)),
+    )
+    .await;
     manager.record_observed_refs(
         &browser_id,
         state.generation,
@@ -3027,12 +3039,13 @@ async fn execute_request<R: tauri::Runtime>(
                 Err(error) => error_response(error),
             }
         }
-        BrowserCliRequest::SnapshotText { browser_id, max_chars } => {
-            match browser_text_snapshot(app, manager, browser_id, max_chars).await {
-                Ok(response) => response,
-                Err(error) => error_response(error),
-            }
-        }
+        BrowserCliRequest::SnapshotText {
+            browser_id,
+            max_chars,
+        } => match browser_text_snapshot(app, manager, browser_id, max_chars).await {
+            Ok(response) => response,
+            Err(error) => error_response(error),
+        },
         BrowserCliRequest::Act { mut request } => {
             // A postcondition wait is bounded like `wait`, inside the CLI's response timeout.
             request.postcondition = request.postcondition.map(clamp_cli_wait_condition);
@@ -3644,32 +3657,57 @@ async fn execute_request<R: tauri::Runtime>(
                 Err(error) => error_response(error),
             }
         }
-        BrowserCliRequest::NetworkList { browser_id, limit, clear } => {
+        BrowserCliRequest::NetworkList {
+            browser_id,
+            limit,
+            clear,
+        } => {
             if let Err(error) = manager.get_state(&browser_id) {
                 return error_response(error.into());
             }
-            match crate::browser::agent::page::network_list(&browser_id, limit, clear.unwrap_or(false)).await {
+            match crate::browser::agent::page::network_list(
+                &browser_id,
+                limit,
+                clear.unwrap_or(false),
+            )
+            .await
+            {
                 Ok(listing) => BrowserCliResponse::NetworkLog { listing },
                 Err(error) => error_response(error.into()),
             }
         }
-        BrowserCliRequest::NetworkBody { browser_id, request_id, max_bytes } => {
+        BrowserCliRequest::NetworkBody {
+            browser_id,
+            request_id,
+            max_bytes,
+        } => {
             if let Err(error) = manager.get_state(&browser_id) {
                 return error_response(error.into());
             }
-            match crate::browser::agent::page::network_body(&browser_id, &request_id, max_bytes).await {
+            match crate::browser::agent::page::network_body(&browser_id, &request_id, max_bytes)
+                .await
+            {
                 Ok(body) => BrowserCliResponse::NetworkBody { body },
                 Err(error) => error_response(error.into()),
             }
         }
-        BrowserCliRequest::ViewportSet { browser_id, width, height, device_scale_factor, mobile, touch, user_agent } => {
+        BrowserCliRequest::ViewportSet {
+            browser_id,
+            width,
+            height,
+            device_scale_factor,
+            mobile,
+            touch,
+            user_agent,
+        } => {
             if let Err(error) = manager.get_state(&browser_id) {
                 return error_response(error.into());
             }
             let viewport = crate::browser::agent::page::ViewportOverride {
                 width,
                 height,
-                device_scale_factor: device_scale_factor.map(|scale| scale.as_f64().unwrap_or(f64::NAN)),
+                device_scale_factor: device_scale_factor
+                    .map(|scale| scale.as_f64().unwrap_or(f64::NAN)),
                 mobile: mobile.unwrap_or(false),
                 touch: touch.unwrap_or(false),
                 user_agent,
@@ -3738,7 +3776,14 @@ async fn execute_request<R: tauri::Runtime>(
         BrowserCliRequest::NativeInput { browser_id, action } => {
             match manager.get_state(&browser_id) {
                 Ok(_) => {
-                    match crate::browser::agent::page::native_input(app, manager, &browser_id, &action).await {
+                    match crate::browser::agent::page::native_input(
+                        app,
+                        manager,
+                        &browser_id,
+                        &action,
+                    )
+                    .await
+                    {
                         Ok(input_mode) => BrowserCliResponse::NativeInputDispatched {
                             browser_id,
                             input_mode: input_mode.to_string(),
@@ -7276,38 +7321,69 @@ mod tests {
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("mock app");
         let manager = Arc::new(BrowserManager::new());
-        let calls = Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let calls = Arc::new(std::sync::Mutex::new(
+            Vec::<(String, serde_json::Value)>::new(),
+        ));
         let recorded = Arc::clone(&calls);
         crate::browser::cef_engine::fake::install(
             "cli-arms-profile",
             &["cli-arms"],
             Arc::new(move |line: &str| {
-                let Some(EngineCommand::Devtools { tab, id, method, params }) = EngineCommand::parse(line) else {
+                let Some(EngineCommand::Devtools {
+                    tab,
+                    id,
+                    method,
+                    params,
+                }) = EngineCommand::parse(line)
+                else {
                     return Some(Vec::new());
                 };
-                let params: serde_json::Value = serde_json::from_str(&params).expect("CDP params are JSON");
+                let params: serde_json::Value =
+                    serde_json::from_str(&params).expect("CDP params are JSON");
                 recorded.lock().unwrap().push((method, params));
-                let result = serde_json::json!({ "identifier": "1", "result": { "type": "undefined" } }).to_string();
-                Some(vec![EngineEvent::Devtools { tab, id, ok: true, result }.to_line()])
+                let result =
+                    serde_json::json!({ "identifier": "1", "result": { "type": "undefined" } })
+                        .to_string();
+                Some(vec![EngineEvent::Devtools {
+                    tab,
+                    id,
+                    ok: true,
+                    result,
+                }
+                .to_line()])
             }),
         );
         for _ in 0..2 {
             let response = execute_request(
                 app.handle(),
                 &manager,
-                BrowserCliRequest::Eval { browser_id: "cli-arms".into(), script: "void 0".into() },
+                BrowserCliRequest::Eval {
+                    browser_id: "cli-arms".into(),
+                    script: "void 0".into(),
+                },
             )
             .await;
-            assert!(matches!(response, BrowserCliResponse::Evaluated { .. }), "{response:?}");
+            assert!(
+                matches!(response, BrowserCliResponse::Evaluated { .. }),
+                "{response:?}"
+            );
         }
         let calls = calls.lock().unwrap().clone();
         let methods: Vec<&str> = calls.iter().map(|(method, _)| method.as_str()).collect();
         // Arming (install + run in the current document), then the two evals.
         assert_eq!(
             methods,
-            ["Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate", "Runtime.evaluate", "Runtime.evaluate"]
+            [
+                "Page.addScriptToEvaluateOnNewDocument",
+                "Runtime.evaluate",
+                "Runtime.evaluate",
+                "Runtime.evaluate"
+            ]
         );
-        assert!(calls[0].1["source"].as_str().unwrap_or_default().contains("__ferryxDialogCapture"));
+        assert!(calls[0].1["source"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("__ferryxDialogCapture"));
         crate::browser::cef_engine::fake::remove("cli-arms-profile");
         crate::browser::agent::cef_backend::forget("cli-arms");
     }
@@ -7703,7 +7779,10 @@ mod tests {
         };
         assert_ne!(code, "WEBVIEW_NOT_FOUND", "{resp:?}");
         let after = manager.get_state(&state.browser_id).expect("state");
-        assert!(after.generation > state.generation, "the reload started a load");
+        assert!(
+            after.generation > state.generation,
+            "the reload started a load"
+        );
         assert!(!after.loading, "the reopen failure ends the load");
         assert_eq!(after.load_error.as_deref(), Some(message.as_str()));
         assert!(!crate::browser::cef_engine::is_opening(&state.browser_id));
@@ -7933,22 +8012,41 @@ mod tests {
         assert_eq!(ipc_error_code_string(busy.code), "BROWSER_DRIVER_BUSY");
         let limited = remote_browser_error_to_ipc(RemoteBrowserError::RateLimited("slow".into()));
         assert_eq!(ipc_error_code_string(limited.code), "RATE_LIMITED");
-        let stale = remote_browser_error_to_ipc(RemoteBrowserError::StaleIdentity("recreated".into()));
+        let stale =
+            remote_browser_error_to_ipc(RemoteBrowserError::StaleIdentity("recreated".into()));
         assert_eq!(ipc_error_code_string(stale.code), "BROWSER_STALE_IDENTITY");
-        let navigated = remote_browser_error_to_ipc(RemoteBrowserError::StaleGeneration("navigated".into()));
-        assert_eq!(ipc_error_code_string(navigated.code), "BROWSER_STALE_GENERATION");
+        let navigated =
+            remote_browser_error_to_ipc(RemoteBrowserError::StaleGeneration("navigated".into()));
+        assert_eq!(
+            ipc_error_code_string(navigated.code),
+            "BROWSER_STALE_GENERATION"
+        );
         // A stale ref and a denied scheme keep the local CLI's own codes, never BROWSER_FORBIDDEN.
         let stale_ref = remote_browser_error_to_ipc(RemoteBrowserError::StaleRef("changed".into()));
         assert_eq!(ipc_error_code_string(stale_ref.code), "BROWSER_STALE_REF");
-        assert_eq!(ipc_error_code_string(IpcError::from(crate::browser::BrowserError::AutomationSnapshotStale).code), "BROWSER_STALE_REF");
+        assert_eq!(
+            ipc_error_code_string(
+                IpcError::from(crate::browser::BrowserError::AutomationSnapshotStale).code
+            ),
+            "BROWSER_STALE_REF"
+        );
         let denied = remote_browser_error_to_ipc(RemoteBrowserError::SchemeDenied("file:".into()));
-        assert_eq!(ipc_error_code_string(denied.code), "BROWSER_URL_SCHEME_DENIED");
+        assert_eq!(
+            ipc_error_code_string(denied.code),
+            "BROWSER_URL_SCHEME_DENIED"
+        );
         let blocked = remote_browser_error_to_ipc(RemoteBrowserError::DialogBlocking {
             kind: "alert".into(),
             message: "Saved".into(),
         });
-        assert_eq!(blocked.details, Some(serde_json::json!({ "type": "alert", "message": "Saved" })));
-        assert_eq!(ipc_error_code_string(blocked.code), "BROWSER_DIALOG_BLOCKING");
+        assert_eq!(
+            blocked.details,
+            Some(serde_json::json!({ "type": "alert", "message": "Saved" }))
+        );
+        assert_eq!(
+            ipc_error_code_string(blocked.code),
+            "BROWSER_DIALOG_BLOCKING"
+        );
     }
 
     /// A request for an item must never answer "is this string the stored password?". The reply to

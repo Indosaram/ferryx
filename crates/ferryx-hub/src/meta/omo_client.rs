@@ -31,14 +31,6 @@ const COMPACTION_RESUBMIT_AFTER: Duration = Duration::from_secs(15);
 pub const CONTINUE_PROMPT: &str = ".";
 /// Continue prompts the hub sends when an aborted run was not continued by the engine, per turn.
 const MAX_CONTINUES: u32 = 2;
-/// Default quota/overload fallback model when a turn's primary/background model is exhausted.
-pub const DEFAULT_QUOTA_FALLBACK_MODEL: &str = "mahoquot/gemini-4-neon-xhigh";
-/// The models an opus 5.5 turn falls back to, in order.
-pub const OPUS_FALLBACK_MODELS: &[&str] = &[
-    "mahoquot/gpt-6-astra",
-    DEFAULT_QUOTA_FALLBACK_MODEL,
-    "mahoquot/gemini-4-argon-high",
-];
 /// How long a successful turn's engine gets to exit on its own after stdin closes. A SIGKILL
 /// right after a good turn makes mhc record the session as interrupted on the next resume.
 const GRACEFUL_EXIT_WINDOW: Duration = Duration::from_secs(5);
@@ -211,7 +203,6 @@ pub struct TurnRequest {
     pub model: Option<String>,
     pub toolsets: Option<Vec<String>>,
     pub text: String,
-    pub pin_model: bool,
     /// Where replies of runs the engine starts after this turn (background completion wakes)
     /// go. With a sink the engine stays up while the session waits on background work.
     pub followups: Option<UnboundedSender<String>>,
@@ -307,148 +298,19 @@ pub fn is_model_switch_rejection(result: &Result<TurnOutcome>) -> bool {
     })
 }
 
-fn same_model(a: &str, b: &str) -> bool {
-    a.trim().eq_ignore_ascii_case(b.trim())
-}
+/// Prefix of a provider failure (quota, overload, an unknown or refused model) that mhc's own
+/// retry and model fallback did not recover, raised before the turn had any side effect.
+const PROVIDER_FAILURE_BEFORE_EFFECTS: &str = "mhc provider failure before side effects:";
 
-/// The fallback chain of `primary`, before availability is applied. `default` (the owner's
-/// `OMON_DEFAULT_MODEL`) joins the end of the chain when `primary` is the background model, so
-/// a background-model turn always has a model on another pool when one is configured. Never
-/// includes `primary`; never names a model twice.
-fn build_fallback_models(
-    primary: &str,
-    background: Option<String>,
-    configured: Vec<String>,
-    default: Option<String>,
-) -> Vec<String> {
-    let primary_is_background = background
-        .as_deref()
-        .is_some_and(|background| !primary.trim().is_empty() && same_model(primary, background));
-    let mut chain: Vec<String> = Vec::new();
-    let mut push_unique = |candidate: String| {
-        let candidate = candidate.trim().to_owned();
-        if !candidate.is_empty()
-            && !same_model(&candidate, primary)
-            && !chain.iter().any(|m| same_model(m, &candidate))
-        {
-            chain.push(candidate);
-        }
-    };
-    if primary.rsplit('/').next() == Some("claude-opus-5-5") {
-        for model in OPUS_FALLBACK_MODELS {
-            push_unique((*model).to_owned());
-        }
-        for model in configured {
-            push_unique(model);
-        }
-    } else {
-        if let Some(bg) = background {
-            push_unique(bg);
-        }
-        for model in configured {
-            push_unique(model);
-        }
-        push_unique(DEFAULT_QUOTA_FALLBACK_MODEL.to_owned());
-    }
-    if primary_is_background {
-        if let Some(default) = default {
-            push_unique(default);
-        }
-    }
-    chain
-}
-
-/// The models a failed turn on `primary` is retried on, in order: astra, gemini-4-neon-xhigh, then
-/// argon for opus 5.5; the hub's background/configured fallback models and then
-/// [`DEFAULT_QUOTA_FALLBACK_MODEL`] (`mahoquot/gemini-4-neon-xhigh`) for every other model, and
-/// the owner's default model last when `primary` is the background model. Never includes
-/// `primary` itself, and skips every model the availability breaker
-/// ([`crate::model_health`]) has marked unavailable.
-pub fn fallback_models(primary: &str) -> Vec<String> {
-    build_fallback_models(
-        primary,
-        crate::model_policy::background_model(),
-        crate::model_policy::configured_fallback_models(),
-        crate::model_policy::default_model(),
-    )
-    .into_iter()
-    .filter(|model| crate::model_health::is_available(model))
-    .collect()
-}
-
-/// Preferred single fallback model for retrying a failed turn on `primary`: the first available
-/// model of its chain, else the background model when it is neither `primary` nor unavailable.
-pub fn fallback_model_for(primary: Option<&str>) -> Option<String> {
-    let primary = primary.unwrap_or("");
-    fallback_models(primary).into_iter().next().or_else(|| {
-        fallback_model()
-            .filter(|model| !same_model(model, primary) && crate::model_health::is_available(model))
-    })
-}
-
-/// The typed error of a turn whose model is marked unavailable, or `None` when it may run. A
-/// background turn (`pin_model`) gets a plain `MODEL_UNAVAILABLE` error, which no fallback chain
-/// takes up; an owner turn's error is fallback eligible, so its chain moves on at once. Either
-/// way no request is sent.
-fn unavailable_model_error(request: &TurnRequest) -> Option<HubError> {
-    let model = request
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())?;
-    let unavailable = crate::model_health::unavailable(model)?;
-    let message = unavailable.message();
-    tracing::debug!(
-        model,
-        background = request.pin_model,
-        "turn skipped: model is marked unavailable"
-    );
-    Some(HubError::message(if request.pin_model {
-        message
-    } else {
-        format!("mhc fallback eligible: {message}")
-    }))
-}
-
-/// How a failed turn is retried on a fallback model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FallbackRetry {
-    /// Nothing ran: the same request runs again.
-    Resend,
-    /// Work already ran in the session: the fallback model continues it.
-    Continue,
-}
-
-/// The model a failed turn is retried on: the hub's background model, or `None` to retry on
-/// the turn's own model.
-pub fn fallback_model() -> Option<String> {
-    crate::model_policy::background_model()
-}
-
-/// omo-gateway's `fallback_eligible`: a turn that failed before any side effect, by producing
-/// nothing at all or by a quota/overload/model rejection, runs again on the fallback model; a
-/// quota/overload failure after side effects continues the session on the fallback model.
-pub fn fallback_retry(result: &Result<TurnOutcome>) -> Option<FallbackRetry> {
+/// True when a failed attempt had no side effect, so its retry replays the request unchanged:
+/// it produced nothing at all, or mhc reported a provider failure before any tool ran.
+pub fn replays_unchanged(result: &Result<TurnOutcome>) -> bool {
     match result {
         Ok(outcome) => {
-            (outcome.text.is_empty() && outcome.tool_calls == 0 && outcome.messages_delivered == 0)
-                .then_some(FallbackRetry::Resend)
+            outcome.text.is_empty() && outcome.tool_calls == 0 && outcome.messages_delivered == 0
         }
-        Err(error) => {
-            let error = error.to_string();
-            if error.contains("mhc fallback eligible:") {
-                Some(FallbackRetry::Resend)
-            } else if error.contains("mhc fallback continue:") {
-                Some(FallbackRetry::Continue)
-            } else {
-                None
-            }
-        }
+        Err(error) => error.to_string().contains(PROVIDER_FAILURE_BEFORE_EFFECTS),
     }
-}
-
-pub fn fallback_eligible(result: &Result<TurnOutcome>) -> bool {
-    fallback_retry(result).is_some()
 }
 
 /// omo-gateway's owner-facing Korean line for a failed turn; the raw error stays in the logs.
@@ -483,18 +345,14 @@ pub fn retry_eligible(result: &Result<TurnOutcome>) -> bool {
 pub const RETRY_PREAMBLE: &str = "[hub retry] The previous attempt at the message below stopped with an error after it had started work. Continue from where it stopped and answer the message; do not repeat actions that already completed.";
 
 /// The one automatic retry of a failed attempt, so the owner never has to resend. It resumes
-/// the attempt's engine session and runs on `fallback` (the background model) when one is
-/// configured, else on the turn's own model. A turn that ran tools but wrote nothing is asked
+/// the attempt's engine session on the turn's own model (none: mhc's default), and mhc's own
+/// retry fallback picks another model when that one keeps failing. A turn that ran tools but wrote nothing is asked
 /// for its final answer; a failure after side effects is told to continue without repeating
 /// finished actions; a failure before any side effect replays the request unchanged.
-pub fn retry_request(
-    request: &TurnRequest,
-    first: &Result<TurnOutcome>,
-    fallback: Option<String>,
-) -> TurnRequest {
+pub fn retry_request(request: &TurnRequest, first: &Result<TurnOutcome>) -> TurnRequest {
     let text = if needs_final_answer(first) {
         FINAL_ANSWER_PROMPT.to_owned()
-    } else if fallback_eligible(first) {
+    } else if replays_unchanged(first) {
         request.text.clone()
     } else {
         format!("{RETRY_PREAMBLE}\n\n{}", request.text)
@@ -504,7 +362,6 @@ pub fn retry_request(
             Ok(outcome) => Some(outcome.thread_id.clone()),
             Err(_) => request.thread_id.clone(),
         },
-        model: fallback.or_else(|| request.model.clone()),
         text,
         ..request.clone()
     }
@@ -544,7 +401,6 @@ pub fn is_usage_limit(error: &str) -> bool {
         "rate limit",
         "rate-limit",
         "retry delay",
-        "model_unavailable",
         "daily-exhausted",
         "no available accounts",
     ]
@@ -744,7 +600,7 @@ pub async fn steer(_: &OmoClientConfig, thread: &str, turn: &str, text: &str) ->
         .and_then(|r| r.ok())
         .unwrap_or(false))
 }
-/// Recovery belongs exclusively to the consumer's single fallback-model attempt.
+/// Recovery belongs exclusively to the consumer's single retry attempt.
 pub async fn run_turn_recovering(
     c: &OmoClientConfig,
     r: &TurnRequest,
@@ -958,9 +814,7 @@ fn failure(error: String, side_effects: bool) -> HubError {
     .iter()
     .any(|s| lower.contains(s));
     HubError::message(if !side_effects && transient {
-        format!("mhc fallback eligible: {error}")
-    } else if transient {
-        format!("mhc fallback continue: {error}")
+        format!("{PROVIDER_FAILURE_BEFORE_EFFECTS} {error}")
     } else {
         format!("mhc turn failed: {error}")
     })
@@ -1052,7 +906,8 @@ async fn spawn_engine(
         .map_err(|e| HubError::message(format!("mhc launch preparation failed: {e}")))??;
     let mut cmd = crate::child_env::command(&binary);
     cmd.env("PATH", child_path);
-    cmd.args(["--mode", "rpc", "--no-model-fallback"])
+    // No model fallback switch: mhc's configured retry fallback is the only one a turn gets.
+    cmd.args(["--mode", "rpc"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -1066,7 +921,8 @@ async fn spawn_engine(
         cmd.env("MAHO_CODING_AGENT_DIR", dir);
     }
 
-    cmd.env("NO_FALLBACK", "1");
+    // An inherited `NO_FALLBACK=1` would turn mhc's configured retry fallback off.
+    cmd.env_remove("NO_FALLBACK");
     if let Some(path) = session_path.as_deref() {
         cmd.arg("--session").arg(path);
     }
@@ -1119,21 +975,6 @@ async fn spawn_engine(
 }
 
 pub async fn run_turn(
-    config: &OmoClientConfig,
-    request: &TurnRequest,
-    progress: Option<UnboundedSender<String>>,
-) -> Result<TurnOutcome> {
-    if let Some(error) = unavailable_model_error(request) {
-        return Err(error);
-    }
-    let result = run_turn_on_engine(config, request, progress).await;
-    if let Err(error) = &result {
-        crate::model_health::record_failure(request.model.as_deref(), &error.to_string());
-    }
-    result
-}
-
-async fn run_turn_on_engine(
     config: &OmoClientConfig,
     request: &TurnRequest,
     progress: Option<UnboundedSender<String>>,
@@ -2267,7 +2108,8 @@ def finished():
     # Tells the test this thread wrote its last file, so dropping the script cannot race it.
     with open(root / 'released','w') as done: done.write('1')
 assert '--mode' in sys.argv and 'rpc' in sys.argv
-assert sys.argv[1:4] == ['--mode','rpc','--no-model-fallback']
+assert sys.argv[1:3] == ['--mode','rpc']
+assert '--no-model-fallback' not in sys.argv
 assert '--multi-session' not in sys.argv
 (root / 'argv.json').write_text(json.dumps(sys.argv[1:]))
 for line in sys.stdin:
@@ -2752,10 +2594,10 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn overload_is_eligible_but_no_hidden_retry_occurs() {
+    async fn overload_replays_unchanged_but_no_hidden_retry_occurs() {
         let script = Script::new();
         let result = script.run("503", None, None).await;
-        assert!(fallback_eligible(&result));
+        assert!(replays_unchanged(&result));
         assert_eq!(
             script
                 .commands()
@@ -2776,12 +2618,11 @@ for line in sys.stdin:
                 .count(),
             2
         );
-        // After side effects the fallback model continues the session; the prompt is not
-        // run again.
-        assert_eq!(
-            fallback_retry(&Err(failure("503 overloaded".into(), true))),
-            Some(FallbackRetry::Continue)
-        );
+        // After side effects the retry continues the session; the prompt is not run again.
+        assert!(!replays_unchanged(&Err(failure(
+            "503 overloaded".into(),
+            true
+        ))));
     }
     #[tokio::test]
     async fn retry_boundary_does_not_complete_the_turn() {
@@ -2855,224 +2696,12 @@ for line in sys.stdin:
         assert_eq!(prompts(&script), vec!["sysabort-stuck", CONTINUE_PROMPT]);
     }
     #[tokio::test]
-    async fn a_rate_limit_after_tools_continues_on_the_fallback_model() {
+    async fn a_rate_limit_after_tools_is_continued_not_replayed() {
         let script = Script::new();
         let result = script.run("ratelimit-after-tools", None, None).await;
-        assert_eq!(fallback_retry(&result), Some(FallbackRetry::Continue));
+        assert!(!replays_unchanged(&result));
         let result = script.run("503", None, None).await;
-        assert_eq!(fallback_retry(&result), Some(FallbackRetry::Resend));
-    }
-    #[test]
-    fn opus_and_background_models_fall_back_to_gemini_4_neon_xhigh() {
-        assert_eq!(
-            build_fallback_models(
-                "mahoquot/claude-opus-5-5",
-                Some("mahoquot/gpt-6-luna".into()),
-                vec![],
-                None
-            ),
-            vec![
-                "mahoquot/gpt-6-astra",
-                "mahoquot/gemini-4-neon-xhigh",
-                "mahoquot/gemini-4-argon-high",
-            ]
-        );
-        // When gpt-6-luna is both primary and background/configured fallback, it must still fall
-        // back to mahoquot/gemini-4-neon-xhigh instead of returning an empty chain.
-        assert_eq!(
-            build_fallback_models(
-                "mahoquot/gpt-6-luna",
-                Some("mahoquot/gpt-6-luna".into()),
-                vec!["mahoquot/gpt-6-luna".into()],
-                None,
-            ),
-            vec!["mahoquot/gemini-4-neon-xhigh"]
-        );
-        assert_eq!(
-            build_fallback_models(
-                "mahoquot/gpt-6-astra",
-                Some("mahoquot/gpt-6-luna".into()),
-                vec![],
-                None
-            ),
-            vec!["mahoquot/gpt-6-luna", "mahoquot/gemini-4-neon-xhigh"]
-        );
-        assert_eq!(
-            build_fallback_models(
-                "mahoquot/gemini-4-neon-xhigh",
-                Some("mahoquot/gpt-6-luna".into()),
-                vec![],
-                None
-            ),
-            vec!["mahoquot/gpt-6-luna"]
-        );
-        assert!(
-            build_fallback_models("mahoquot/gemini-4-neon-xhigh", None, vec![], None).is_empty()
-        );
-    }
-
-    #[test]
-    fn a_background_model_turn_falls_back_to_the_default_model_and_never_repeats_one() {
-        // The live env: primary is the background model, the configured fallback is that same
-        // model, and the owner's default model is opus.
-        let live = |primary: &str| {
-            build_fallback_models(
-                primary,
-                Some("mahoquot/gpt-6-luna".into()),
-                vec!["mahoquot/gpt-6-luna".into(), " MAHOQUOT/gpt-6-luna ".into()],
-                Some("mahoquot/claude-opus-5-5".into()),
-            )
-        };
-        assert_eq!(
-            live("mahoquot/gpt-6-luna"),
-            vec!["mahoquot/gemini-4-neon-xhigh", "mahoquot/claude-opus-5-5"]
-        );
-        // An owner turn on its default model does not add itself.
-        assert_eq!(
-            live("mahoquot/claude-opus-5-5"),
-            vec![
-                "mahoquot/gpt-6-astra",
-                "mahoquot/gemini-4-neon-xhigh",
-                "mahoquot/gemini-4-argon-high",
-                "mahoquot/gpt-6-luna",
-            ]
-        );
-        // The default model joins only a background-model primary.
-        assert_eq!(
-            build_fallback_models(
-                "mahoquot/gpt-6-astra",
-                Some("mahoquot/gpt-6-luna".into()),
-                vec![],
-                Some("mahoquot/claude-opus-5-5".into()),
-            ),
-            vec!["mahoquot/gpt-6-luna", "mahoquot/gemini-4-neon-xhigh"]
-        );
-        // A default model that is the fallback already is not listed twice.
-        assert_eq!(
-            build_fallback_models(
-                "mahoquot/gpt-6-luna",
-                Some("mahoquot/gpt-6-luna".into()),
-                vec![],
-                Some("mahoquot/gemini-4-neon-xhigh".into()),
-            ),
-            vec!["mahoquot/gemini-4-neon-xhigh"]
-        );
-        for chain in [
-            live("mahoquot/gpt-6-luna"),
-            live("mahoquot/claude-opus-5-5"),
-        ] {
-            let mut seen = std::collections::HashSet::new();
-            assert!(
-                chain
-                    .iter()
-                    .all(|model| seen.insert(model.to_ascii_lowercase())),
-                "{chain:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn the_chain_and_the_single_retry_skip_an_unavailable_model() {
-        let (registry, clock) = crate::model_health::testing::ManualClock::registry(0);
-        crate::model_health::TEST_REGISTRY
-            .scope(registry.clone(), async {
-                registry.mark(
-                    DEFAULT_QUOTA_FALLBACK_MODEL,
-                    Duration::from_secs(600),
-                    "test",
-                );
-                let chain = fallback_models("mahoquot/claude-opus-5-5");
-                assert!(
-                    !chain.iter().any(|m| m == DEFAULT_QUOTA_FALLBACK_MODEL),
-                    "{chain:?}"
-                );
-                assert_eq!(
-                    chain.first().map(String::as_str),
-                    Some("mahoquot/gpt-6-astra")
-                );
-                registry.mark("mahoquot/gpt-6-astra", Duration::from_secs(600), "test");
-                assert_eq!(
-                    fallback_model_for(Some("mahoquot/claude-opus-5-5")).as_deref(),
-                    Some("mahoquot/gemini-4-argon-high")
-                );
-                clock.advance(Duration::from_secs(600));
-                assert_eq!(
-                    fallback_model_for(Some("mahoquot/claude-opus-5-5")).as_deref(),
-                    Some("mahoquot/gpt-6-astra")
-                );
-            })
-            .await;
-    }
-
-    fn prompt_count(script: &Script) -> usize {
-        if !script.dir.join("commands.jsonl").exists() {
-            return 0;
-        }
-        script
-            .commands()
-            .iter()
-            .filter(|c| c["type"] == "prompt")
-            .count()
-    }
-
-    #[tokio::test]
-    async fn an_exhausted_model_is_skipped_without_a_request_until_its_window_ends() {
-        let (registry, clock) = crate::model_health::testing::ManualClock::registry(0);
-        crate::model_health::TEST_REGISTRY
-            .scope(registry.clone(), async {
-                let script = Script::new();
-                // 165s requested against a 60s client maximum: the pool is exhausted.
-                let first = script.run("ratelimit-after-tools", None, None).await;
-                assert!(first.is_err());
-                assert!(!registry.is_available("test/model-a"));
-                let sent = prompt_count(&script);
-
-                let background = TurnRequest {
-                    text: "normal".into(),
-                    model: Some("test/model-a".into()),
-                    pin_model: true,
-                    ..Default::default()
-                };
-                let skipped = run_turn(&script.config, &background, None).await;
-                let error = skipped.as_ref().unwrap_err().to_string();
-                assert!(
-                    error.starts_with("MODEL_UNAVAILABLE: model 'test/model-a'"),
-                    "{error}"
-                );
-                assert_eq!(fallback_retry(&skipped), None);
-                assert!(
-                    owner_failure_text(&error).contains("모델 사용량 한도")
-                        || owner_failure_text(&error).contains("usage limit")
-                );
-
-                // An owner turn's skip is fallback eligible: its chain moves on at once.
-                let owner = TurnRequest {
-                    pin_model: false,
-                    ..background.clone()
-                };
-                let skipped = run_turn(&script.config, &owner, None).await;
-                assert_eq!(fallback_retry(&skipped), Some(FallbackRetry::Resend));
-                assert!(skipped
-                    .unwrap_err()
-                    .to_string()
-                    .contains("MODEL_UNAVAILABLE"));
-                assert_eq!(
-                    prompt_count(&script),
-                    sent,
-                    "a skipped model sends no prompt"
-                );
-
-                clock.advance(Duration::from_secs(165));
-                assert_eq!(
-                    run_turn(&script.config, &background, None)
-                        .await
-                        .unwrap()
-                        .text,
-                    "final"
-                );
-                assert_eq!(prompt_count(&script), sent + 1);
-            })
-            .await;
+        assert!(replays_unchanged(&result));
     }
 
     #[tokio::test]
@@ -3467,27 +3096,25 @@ mod lifecycle_tests {
     }
 
     #[test]
-    fn the_retry_resumes_the_attempt_on_the_fallback_or_the_session_model() {
-        // Side-effect-free failure: the same request, on the background model when configured.
+    fn the_retry_resumes_the_attempt_on_the_session_model() {
+        // Side-effect-free failure: the same request, on the turn's own model.
         let clean = Ok(outcome("", 0, 0));
-        let retry = retry_request(&request(), &clean, Some("test/background".into()));
+        let retry = retry_request(&request(), &clean);
         assert_eq!(retry.text, "배포 상태 알려줘");
         assert_eq!(retry.thread_id.as_deref(), Some("/sessions/s1.jsonl"));
-        assert_eq!(retry.model.as_deref(), Some("test/background"));
-        // No background model: the retry still runs, on the turn's own model.
-        assert_eq!(
-            retry_request(&request(), &clean, None).model.as_deref(),
-            Some("test/session-model")
-        );
+        assert_eq!(retry.model.as_deref(), Some("test/session-model"));
+        // A turn with no model of its own stays on mhc's default model.
+        let unpinned = TurnRequest {
+            model: None,
+            ..request()
+        };
+        assert_eq!(retry_request(&unpinned, &clean).model, None);
         // Tools ran but nothing was written: ask for the final answer only.
         let silent = Ok(outcome("", 2, 0));
-        assert_eq!(
-            retry_request(&request(), &silent, None).text,
-            FINAL_ANSWER_PROMPT
-        );
+        assert_eq!(retry_request(&request(), &silent).text, FINAL_ANSWER_PROMPT);
         // A failure after side effects continues instead of replaying blindly.
         let failed = Err(HubError::message("mhc turn failed: socket closed"));
-        let retry = retry_request(&request(), &failed, None);
+        let retry = retry_request(&request(), &failed);
         assert!(retry.text.starts_with(RETRY_PREAMBLE));
         assert!(retry.text.ends_with("배포 상태 알려줘"));
         assert_eq!(retry.thread_id.as_deref(), Some("/sessions/s0.jsonl"));

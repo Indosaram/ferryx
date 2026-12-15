@@ -372,9 +372,7 @@ impl WindowsCompositorTarget {
         }
         // SAFETY: The child HWND is owned by this target and remains valid until drop.
         #[cfg_attr(not(feature = "local-split-qa"), allow(unused_variables))]
-        let show_res = unsafe {
-            ShowWindow(child_hwnd, SW_SHOWNOACTIVATE)
-        };
+        let show_res = unsafe { ShowWindow(child_hwnd, SW_SHOWNOACTIVATE) };
         unsafe {
             // WebView2 is created after the terminal child, so it sits above it in the sibling
             // z-order and would occlude every presented frame. Raise the terminal child to the

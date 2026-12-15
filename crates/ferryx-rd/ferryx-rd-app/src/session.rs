@@ -34,10 +34,10 @@ use crate::{
 #[path = "tcp_write_tests.rs"]
 mod tcp_write_tests;
 
-#[path = "receiver_trace.rs"]
-mod receiver_trace;
 #[path = "direct_path.rs"]
 mod direct_path;
+#[path = "receiver_trace.rs"]
+mod receiver_trace;
 pub use receiver_trace::*;
 
 #[path = "session_recovery.rs"]
@@ -1408,14 +1408,15 @@ impl ClientSession {
                         }
                         if session.is_cancelled()
                             || !should_reconnect(&error)
-                            || pairing
-                                .as_ref()
-                                .map_or(true, |p| p.trust == ferryx_rd_proto::PairingTrust::GuestOnce)
+                            || pairing.as_ref().map_or(true, |p| {
+                                p.trust == ferryx_rd_proto::PairingTrust::GuestOnce
+                            })
                         {
                             output.push(Err(error));
                             break;
                         }
                         let pairing = pairing.expect("eligible stored pairing");
+                        tracing::warn!(%error, ?error, "remote desktop session lost; reconnecting");
                         worker_reconnecting.store(true, Ordering::SeqCst);
                         let deadline = std::time::Instant::now() + Duration::from_secs(60);
                         let mut attempt = 0;
@@ -1463,11 +1464,22 @@ impl ClientSession {
                                         break true;
                                     }
                                     Err(error) => {
+                                        tracing::warn!(
+                                            attempt,
+                                            %error,
+                                            "remote desktop reconnect could not start the TCP runtime"
+                                        );
                                         reason = error.to_string();
                                         break false;
                                     }
                                 },
                                 Err(error) => {
+                                    tracing::warn!(
+                                        attempt,
+                                        %error,
+                                        ?error,
+                                        "remote desktop reconnect attempt failed"
+                                    );
                                     reason = error.to_string();
                                     if !should_reconnect(&error) {
                                         break false;
@@ -1486,9 +1498,11 @@ impl ClientSession {
                             };
                         }
                         if !recovered {
+                            tracing::warn!(%reason, "remote desktop reconnect gave up");
                             output.push(Err(error));
                             break;
                         }
+                        tracing::info!("remote desktop session reconnected");
                         next_probe = std::time::Instant::now();
                     }
                 }
@@ -2088,8 +2102,10 @@ impl ClientSession {
             if let Some(trust) = preference {
                 self.send_packet(
                     PacketType::Control,
-                    &ControlMessage::PairingTrustRequest(ferryx_rd_proto::PairingTrustRequest { trust })
-                        .encode()?,
+                    &ControlMessage::PairingTrustRequest(ferryx_rd_proto::PairingTrustRequest {
+                        trust,
+                    })
+                    .encode()?,
                 )?;
             }
             let (header, payload) = self.read_tcp_packet()?;
@@ -2656,17 +2672,22 @@ impl ClientSession {
                     }
                     ControlMessage::DisplayModeList(list) => {
                         let modes = &mut state.stream_state.display_modes;
-                        match modes.iter_mut().find(|m| m.display_index == list.display_index) {
+                        match modes
+                            .iter_mut()
+                            .find(|m| m.display_index == list.display_index)
+                        {
                             Some(slot) => *slot = list.clone(),
                             None => modes.push(list.clone()),
                         }
-                        Ok(SessionEvent::StreamConfig(ControlMessage::DisplayModeList(list)))
+                        Ok(SessionEvent::StreamConfig(ControlMessage::DisplayModeList(
+                            list,
+                        )))
                     }
                     ControlMessage::DisplayModeResult(result) => {
                         state.stream_state.display_mode_result = Some(result.clone());
-                        Ok(SessionEvent::StreamConfig(ControlMessage::DisplayModeResult(
-                            result,
-                        )))
+                        Ok(SessionEvent::StreamConfig(
+                            ControlMessage::DisplayModeResult(result),
+                        ))
                     }
                     ControlMessage::HostDisplayList(list) => {
                         state.stream_state.displays = list.displays.clone();
@@ -3701,11 +3722,12 @@ mod cancellation_tests {
                     frames_per_second: 60,
                 },
             });
-        let reject = ControlMessage::StreamConfigReject(ferryx_rd_proto::StreamConfigurationReject {
-            request_id: 8,
-            reason: ferryx_rd_proto::StreamConfigurationErrorCode::UnsupportedDimensions,
-            message: "nope".to_owned(),
-        });
+        let reject =
+            ControlMessage::StreamConfigReject(ferryx_rd_proto::StreamConfigurationReject {
+                request_id: 8,
+                reason: ferryx_rd_proto::StreamConfigurationErrorCode::UnsupportedDimensions,
+                message: "nope".to_owned(),
+            });
         events.push(Ok(SessionEvent::StreamConfig(response.clone())));
         events.push(Ok(SessionEvent::StreamConfig(reject.clone())));
 

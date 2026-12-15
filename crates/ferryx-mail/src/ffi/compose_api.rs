@@ -130,14 +130,20 @@ fn smtp_account_fields(conn: &rusqlite::Connection, account_id: &str) -> Result<
     .map_err(|_| MailFfiError::AccountNotFound(account_id.to_string()))
 }
 
-fn smtp_credentials_from(account_id: &str, fields: SmtpAccountFields, auth: ImapAuth) -> SmtpCredentials {
+fn smtp_credentials_from(
+    account_id: &str,
+    fields: SmtpAccountFields,
+    auth: ImapAuth,
+) -> SmtpCredentials {
     let (email, smtp_host, smtp_port, smtp_enc_str, username) = fields;
     SmtpCredentials {
         account_id: account_id.to_string(),
         email,
         smtp_host,
         smtp_port,
-        smtp_encryption: ferryx_mail_core::models::account::Encryption::from_str_lossy(&smtp_enc_str),
+        smtp_encryption: ferryx_mail_core::models::account::Encryption::from_str_lossy(
+            &smtp_enc_str,
+        ),
         username,
         auth,
     }
@@ -169,7 +175,9 @@ pub(crate) async fn smtp_credentials_async(
         };
         let auth = crate::account::resolve_account_auth_pooled(&pool, &key, &account_id)?;
         Ok(smtp_credentials_from(&account_id, fields, auth.auth))
-    }).await.map_err(|e| MailFfiError::Internal(format!("SMTP credential task: {e}")))?
+    })
+    .await
+    .map_err(|e| MailFfiError::Internal(format!("SMTP credential task: {e}")))?
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -261,14 +269,18 @@ pub(crate) fn provider_files_sent_mail(auth_type: &str, imap_host: &str, smtp_ho
 /// APPEND runs with none held.
 fn file_sent_copy(account_id: String, message: Vec<u8>) {
     let Ok(ctx) = crate::state::ctx() else { return };
-    let Some(runtime) = crate::runtime::runtime() else { return };
+    let Some(runtime) = crate::runtime::runtime() else {
+        return;
+    };
     runtime.spawn(async move {
         let append_ctx = std::sync::Arc::clone(&ctx);
         let append_account = account_id.clone();
-        let filed = tokio::task::spawn_blocking(move || append_to_sent(&append_ctx, &append_account, &message))
-            .await
-            .map_err(|e| MailFfiError::Internal(format!("Sent APPEND task: {e}")))
-            .and_then(|result| result);
+        let filed = tokio::task::spawn_blocking(move || {
+            append_to_sent(&append_ctx, &append_account, &message)
+        })
+        .await
+        .map_err(|e| MailFfiError::Internal(format!("Sent APPEND task: {e}")))
+        .and_then(|result| result);
         if let Err(error) = filed {
             log::warn!("[mail-ffi] could not file sent message for {account_id} in Sent: {error}");
         }
@@ -282,9 +294,16 @@ fn file_sent_copy(account_id: String, message: Vec<u8>) {
 }
 
 /// Returns whether a copy was APPENDed.
-pub(crate) fn append_to_sent(ctx: &crate::state::AppCtx, account_id: &str, message: &[u8]) -> Result<bool> {
+pub(crate) fn append_to_sent(
+    ctx: &crate::state::AppCtx,
+    account_id: &str,
+    message: &[u8],
+) -> Result<bool> {
     let sent_path = {
-        let conn = ctx.pool.get().map_err(|e| MailFfiError::Pool(e.to_string()))?;
+        let conn = ctx
+            .pool
+            .get()
+            .map_err(|e| MailFfiError::Pool(e.to_string()))?;
         let (auth_type, imap_host, smtp_host): (String, String, String) = conn.query_row(
             "SELECT auth_type, imap_host, smtp_host FROM accounts WHERE id = ?1",
             [account_id],
@@ -307,14 +326,23 @@ pub(crate) fn append_to_sent(ctx: &crate::state::AppCtx, account_id: &str, messa
         match sent {
             Some(path) => path,
             None => {
-                log::info!("[mail-ffi] {account_id} has no Sent folder; the sent message is not filed");
+                log::info!(
+                    "[mail-ffi] {account_id} has no Sent folder; the sent message is not filed"
+                );
                 return Ok(false);
             }
         }
     };
-    let mut resolved = crate::account::resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, account_id)?;
-    let mut client = crate::account::connect_imap_with_retry_pooled(&ctx.pool, &ctx.credential_key, &mut resolved)?;
-    let appended = client.append_seen(&sent_path, message).map_err(MailFfiError::Core);
+    let mut resolved =
+        crate::account::resolve_account_auth_pooled(&ctx.pool, &ctx.credential_key, account_id)?;
+    let mut client = crate::account::connect_imap_with_retry_pooled(
+        &ctx.pool,
+        &ctx.credential_key,
+        &mut resolved,
+    )?;
+    let appended = client
+        .append_seen(&sent_path, message)
+        .map_err(MailFfiError::Core);
     crate::account::safe_logout(client);
     appended.map(|()| true)
 }
@@ -350,7 +378,10 @@ pub(crate) fn insert_outbox_item(
     Ok(item)
 }
 
-fn queue_to_outbox(conn: &rusqlite::Connection, request: &ComposeEmailRequest) -> Result<OutboxItem> {
+fn queue_to_outbox(
+    conn: &rusqlite::Connection,
+    request: &ComposeEmailRequest,
+) -> Result<OutboxItem> {
     let to_json = serde_json::to_string(&request.to)?;
     let cc_json = request
         .cc
@@ -396,7 +427,10 @@ fn queue_uncertain_delivery(
 }
 
 fn is_network_error(err: &MailFfiError) -> bool {
-    matches!(err, MailFfiError::Core(ferryx_mail_core::error::AppError::Network(_)))
+    matches!(
+        err,
+        MailFfiError::Core(ferryx_mail_core::error::AppError::Network(_))
+    )
 }
 
 fn is_oauth_auth_error(err: &MailFfiError) -> bool {
@@ -486,9 +520,13 @@ struct AccountFlushGuard(String);
 /// Recover only work for which this process has no live sender. Never replay an
 /// interrupted SMTP transaction: the server may already have accepted DATA.
 pub(crate) fn recover_interrupted_outbox(conn: &rusqlite::Connection) -> Result<()> {
-    let active = FLUSHING_ACCOUNTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut stmt = conn.prepare("SELECT DISTINCT account_id FROM outbox WHERE status = 'sending'")?;
-    let accounts = stmt.query_map([], |row| row.get::<_, String>(0))?
+    let active = FLUSHING_ACCOUNTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut stmt =
+        conn.prepare("SELECT DISTINCT account_id FROM outbox WHERE status = 'sending'")?;
+    let accounts = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for account in accounts {
         if active.as_ref().is_some_and(|set| set.contains(&account)) {
@@ -571,7 +609,9 @@ pub extern "C" fn MahoMailSendEmail(
         let Ok(request) = serde_json::from_str::<ComposeEmailRequest>(&raw) else {
             return false;
         };
-        accept_read(callback, user_data, move |ctx| Box::pin(send_now(ctx, request)))
+        accept_read(callback, user_data, move |ctx| {
+            Box::pin(send_now(ctx, request))
+        })
     })
 }
 
@@ -644,9 +684,7 @@ pub(crate) async fn send_now(
                 }
             })
             .await;
-            if let Ok(refreshed_creds) =
-                smtp_credentials_async(&ctx, &request.account_id).await
-            {
+            if let Ok(refreshed_creds) = smtp_credentials_async(&ctx, &request.account_id).await {
                 match send_smtp_message(
                     refreshed_creds,
                     true,
@@ -679,8 +717,13 @@ pub(crate) async fn send_now(
                         });
                         Ok(serde_json::json!({"status": "sent"}).to_string())
                     }
-                    Err(MailFfiError::Core(ferryx_mail_core::error::AppError::DeliveryUncertain(error))) => {
-                        with_db_blocking(&ctx, move |conn| queue_uncertain_delivery(conn, &request, &error)).await
+                    Err(MailFfiError::Core(
+                        ferryx_mail_core::error::AppError::DeliveryUncertain(error),
+                    )) => {
+                        with_db_blocking(&ctx, move |conn| {
+                            queue_uncertain_delivery(conn, &request, &error)
+                        })
+                        .await
                     }
                     Err(retry_err) if is_network_error(&retry_err) => {
                         let account_id = request.account_id.clone();
@@ -695,7 +738,10 @@ pub(crate) async fn send_now(
             }
         }
         Err(MailFfiError::Core(ferryx_mail_core::error::AppError::DeliveryUncertain(error))) => {
-            with_db_blocking(&ctx, move |conn| queue_uncertain_delivery(conn, &request, &error)).await
+            with_db_blocking(&ctx, move |conn| {
+                queue_uncertain_delivery(conn, &request, &error)
+            })
+            .await
         }
         Err(err) if is_network_error(&err) => {
             let account_id = request.account_id.clone();
@@ -851,7 +897,11 @@ pub extern "C" fn MahoMailUpdateDraft(
                         draft_attachments_json,
                         draft_id,
                         request.account_id,
-                        request.bcc.as_ref().map(serde_json::to_string).transpose()?,
+                        request
+                            .bcc
+                            .as_ref()
+                            .map(serde_json::to_string)
+                            .transpose()?,
                         request.in_reply_to,
                         request.references,
                         request.read_receipt,
@@ -1236,7 +1286,9 @@ pub(crate) async fn flush_outbox_for_account(
                     total_sent_count += 1;
                     log::info!("Outbox: sent email {}", id);
                 }
-                Err(MailFfiError::Core(ferryx_mail_core::error::AppError::DeliveryUncertain(error))) => {
+                Err(MailFfiError::Core(ferryx_mail_core::error::AppError::DeliveryUncertain(
+                    error,
+                ))) => {
                     last_error = Some(error.clone());
                     with_db_blocking(ctx, {
                         let id = id.clone();
@@ -1361,12 +1413,21 @@ pub extern "C" fn MahoMailDownloadAttachment(
                     }
                 })
                 .await?;
-                let uid = u32::try_from(email_uid).ok().filter(|uid| *uid > 0)
+                let uid = u32::try_from(email_uid)
+                    .ok()
+                    .filter(|uid| *uid > 0)
                     .ok_or(MailFfiError::InvalidArg("email_uid"))?;
                 let safe_filename =
                     filename.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
                 use sha2::{Digest, Sha256};
-                let identity = serde_json::to_vec(&(&account_id, &folder_id, &folder_path, epoch, uid, &part_id))?;
+                let identity = serde_json::to_vec(&(
+                    &account_id,
+                    &folder_id,
+                    &folder_path,
+                    epoch,
+                    uid,
+                    &part_id,
+                ))?;
                 let cache_key = format!("{:x}_{}", Sha256::digest(identity), safe_filename);
                 let file_path = temp_dir.join(&cache_key);
 
@@ -1431,7 +1492,13 @@ pub extern "C" fn MahoMailDownloadAttachment(
                             let pool = ctx.pool.clone();
                             let key = ctx.credential_key;
                             let account_id = account_id.clone();
-                            move || crate::account::resolve_account_auth_pooled(&pool, &key, &account_id)
+                            move || {
+                                crate::account::resolve_account_auth_pooled(
+                                    &pool,
+                                    &key,
+                                    &account_id,
+                                )
+                            }
                         })
                         .await
                         .map_err(|e| MailFfiError::Internal(e.to_string()))??;
@@ -1545,7 +1612,10 @@ mod tests {
             let guard = AccountFlushGuard("acc_poison_test".to_string());
             drop(guard);
         });
-        assert!(res.is_ok(), "AccountFlushGuard::drop must not panic on poisoned mutex");
+        assert!(
+            res.is_ok(),
+            "AccountFlushGuard::drop must not panic on poisoned mutex"
+        );
     }
 
     #[test]
@@ -2027,11 +2097,13 @@ pub extern "C" fn MahoMailGetForwardedAttachments(
                         let mut compose_attachments = Vec::with_capacity(metas.len());
                         for meta in &metas {
                             let data = client.fetch_attachment(&folder_path, uid, &meta.part_id)?;
-                            compose_attachments.push(ferryx_mail_core::smtp_client::ComposeAttachment {
-                                filename: meta.filename.clone(),
-                                mime_type: meta.mime_type.clone(),
-                                data: engine.encode(&data),
-                            });
+                            compose_attachments.push(
+                                ferryx_mail_core::smtp_client::ComposeAttachment {
+                                    filename: meta.filename.clone(),
+                                    mime_type: meta.mime_type.clone(),
+                                    data: engine.encode(&data),
+                                },
+                            );
                         }
                         Ok(compose_attachments)
                     }
@@ -2058,7 +2130,13 @@ pub extern "C" fn MahoMailGetForwardedAttachments(
                             let pool = ctx.pool.clone();
                             let key = ctx.credential_key;
                             let account_id = request.account_id.clone();
-                            move || crate::account::resolve_account_auth_pooled(&pool, &key, &account_id)
+                            move || {
+                                crate::account::resolve_account_auth_pooled(
+                                    &pool,
+                                    &key,
+                                    &account_id,
+                                )
+                            }
                         })
                         .await
                         .map_err(|e| MailFfiError::Internal(e.to_string()))??;
@@ -2133,19 +2211,51 @@ mod sent_filing_tests {
 
     #[test]
     fn gmail_and_microsoft_file_sent_mail_themselves() {
-        assert!(provider_files_sent_mail("oauth2_gmail", "imap.gmail.com", "smtp.gmail.com"));
-        assert!(provider_files_sent_mail("password", "imap.gmail.com", "smtp.gmail.com"));
-        assert!(provider_files_sent_mail("oauth2_microsoft", "outlook.office365.com", "smtp.office365.com"));
-        assert!(provider_files_sent_mail("password", "outlook.office365.com", "smtp-mail.outlook.com"));
-        assert!(provider_files_sent_mail("password", "imap-mail.outlook.com", "smtp-mail.outlook.com"));
+        assert!(provider_files_sent_mail(
+            "oauth2_gmail",
+            "imap.gmail.com",
+            "smtp.gmail.com"
+        ));
+        assert!(provider_files_sent_mail(
+            "password",
+            "imap.gmail.com",
+            "smtp.gmail.com"
+        ));
+        assert!(provider_files_sent_mail(
+            "oauth2_microsoft",
+            "outlook.office365.com",
+            "smtp.office365.com"
+        ));
+        assert!(provider_files_sent_mail(
+            "password",
+            "outlook.office365.com",
+            "smtp-mail.outlook.com"
+        ));
+        assert!(provider_files_sent_mail(
+            "password",
+            "imap-mail.outlook.com",
+            "smtp-mail.outlook.com"
+        ));
     }
 
     #[test]
     fn other_providers_need_an_append() {
-        assert!(!provider_files_sent_mail("password", "imap.fastmail.com", "smtp.fastmail.com"));
-        assert!(!provider_files_sent_mail("password", "imap.example.com", "smtp.example.com"));
+        assert!(!provider_files_sent_mail(
+            "password",
+            "imap.fastmail.com",
+            "smtp.fastmail.com"
+        ));
+        assert!(!provider_files_sent_mail(
+            "password",
+            "imap.example.com",
+            "smtp.example.com"
+        ));
         // A look-alike domain is not Gmail.
-        assert!(!provider_files_sent_mail("password", "imap.notgmail.com", "smtp.notgmail.com"));
+        assert!(!provider_files_sent_mail(
+            "password",
+            "imap.notgmail.com",
+            "smtp.notgmail.com"
+        ));
     }
 
     #[test]
@@ -2153,14 +2263,25 @@ mod sent_filing_tests {
         let ctx = crate::test_support::ctx(crate::test_support::pool_with_seeded_data());
         {
             let conn = ctx.pool.get().unwrap();
-            conn.execute("UPDATE accounts SET imap_host='imap.gmail.com' WHERE id='acc1'", []).unwrap();
+            conn.execute(
+                "UPDATE accounts SET imap_host='imap.gmail.com' WHERE id='acc1'",
+                [],
+            )
+            .unwrap();
         }
         assert!(!append_to_sent(&ctx, "acc1", b"Subject: x\r\n\r\nbody").unwrap());
         {
             let conn = ctx.pool.get().unwrap();
-            conn.execute("UPDATE accounts SET imap_host='imap.example.com' WHERE id='acc1'", []).unwrap();
+            conn.execute(
+                "UPDATE accounts SET imap_host='imap.example.com' WHERE id='acc1'",
+                [],
+            )
+            .unwrap();
             conn.execute("UPDATE folders SET folder_type='custom' WHERE account_id='acc1' AND folder_type='sent'", []).unwrap();
         }
-        assert!(!append_to_sent(&ctx, "acc1", b"Subject: x\r\n\r\nbody").unwrap(), "no Sent folder: nothing to file into");
+        assert!(
+            !append_to_sent(&ctx, "acc1", b"Subject: x\r\n\r\nbody").unwrap(),
+            "no Sent folder: nothing to file into"
+        );
     }
 }

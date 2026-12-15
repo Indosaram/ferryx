@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use ferryx_mail_core::transfer::{decrypt_transfer_artifact, CredentialExportPayload, ExportedCredential};
+use ferryx_mail_core::transfer::{
+    decrypt_transfer_artifact, CredentialExportPayload, ExportedCredential,
+};
 
 use crate::error::Result;
 use crate::state::AppCtx;

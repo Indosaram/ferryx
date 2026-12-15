@@ -92,6 +92,7 @@ function projectToggle(workspaceId: string) {
 
 beforeEach(() => {
   localStorage.clear();
+  localStorage.setItem("ferryx.sidebar.showWorktrees", "true");
 });
 afterEach(() => { cleanup(); resetSessionStatusStoreForTests(); });
 
@@ -794,6 +795,14 @@ describe("Sidebar navigation", () => {
       expect(screen.getByRole("button", { name })).toHaveClass("no-drag");
     }
     expect(screen.getByRole("separator", { name: "Resize sidebar" })).toHaveClass("no-drag");
+  });
+
+  it("shows the context chip on its own row under the titlebar, above the project tree", () => {
+    renderSidebar({ projects, activeProjectId: "maho-workspace", contextChip: <span data-testid="context-chip">maho-workspace</span> });
+
+    const chip = screen.getByTestId("context-chip");
+    expect(screen.getByTestId("sidebar-drag-region")).not.toContainElement(chip);
+    expect(chip.compareDocumentPosition(screen.getByText("Projects")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("restores, drags, clamps, and persists sidebar width", () => {

@@ -29,7 +29,11 @@ impl ModelTurn for MhcModel {
         self.supervisor.decide(prompt).await.map_err(HubError::from)
     }
 
-    async fn complete_typed(&self, prompt: &str, context: TurnContext) -> Result<String, TurnFault> {
+    async fn complete_typed(
+        &self,
+        prompt: &str,
+        context: TurnContext,
+    ) -> Result<String, TurnFault> {
         let result = match context {
             TurnContext::Retained => self.supervisor.decide(prompt).await,
             TurnContext::Fresh => self.supervisor.converge(prompt).await,
@@ -70,7 +74,11 @@ impl ModelTurn for InstalledModel {
         supervisor.model().complete(prompt).await
     }
 
-    async fn complete_typed(&self, prompt: &str, context: TurnContext) -> Result<String, TurnFault> {
+    async fn complete_typed(
+        &self,
+        prompt: &str,
+        context: TurnContext,
+    ) -> Result<String, TurnFault> {
         let supervisor = Self::supervisor().map_err(TurnFault::Supervisor)?;
         supervisor.model().complete_typed(prompt, context).await
     }

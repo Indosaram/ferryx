@@ -186,11 +186,17 @@ mod tests {
         let mut router = WorkToolRouter::default();
         router.register(
             WorkScopeKind::App,
-            Arc::new(crate::supervisor::app_work::AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread())),
+            Arc::new(crate::supervisor::app_work::AppWorkTools::new(
+                pool.clone(),
+                crate::supervisor::SupervisorRuntime::of_test_thread(),
+            )),
         );
         router.register(
             WorkScopeKind::System,
-            Arc::new(crate::supervisor::system_work::SystemWorkTools::new(pool, crate::supervisor::SupervisorRuntime::of_test_thread())),
+            Arc::new(crate::supervisor::system_work::SystemWorkTools::new(
+                pool,
+                crate::supervisor::SupervisorRuntime::of_test_thread(),
+            )),
         );
         for scope in [
             crate::supervisor::app_work::app_scope(),

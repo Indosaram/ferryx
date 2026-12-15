@@ -40,9 +40,16 @@ fn master_reuse_options_precede_the_plans_own_control_path() {
         .iter()
         .position(|arg| arg == "ControlPath=none")
         .expect("the cold plan still carries its own ControlPath=none");
-    assert!(reuse < disabled, "the master socket has to be the first ControlPath");
+    assert!(
+        reuse < disabled,
+        "the master socket has to be the first ControlPath"
+    );
     assert_eq!(plan.args.len(), cold.len() + 4);
-    assert_eq!(plan.args.last(), cold.last(), "the remote command stays last");
+    assert_eq!(
+        plan.args.last(),
+        cold.last(),
+        "the remote command stays last"
+    );
     assert!(plan.args.iter().any(|arg| arg == "ControlMaster=no"));
 }
 
@@ -59,8 +66,14 @@ fn a_plan_without_a_master_is_untouched() {
 
 #[test]
 fn diagnostic_colors_are_removed_without_changing_unicode() {
-    assert_eq!(strip_ansi_colors("\u{1b}[31;1msh: 명령을 찾을 수 없습니다\u{1b}[0m"), "sh: 명령을 찾을 수 없습니다");
-    assert_eq!(strip_ansi_colors("plain [error]\nnext line"), "plain [error]\nnext line");
+    assert_eq!(
+        strip_ansi_colors("\u{1b}[31;1msh: 명령을 찾을 수 없습니다\u{1b}[0m"),
+        "sh: 명령을 찾을 수 없습니다"
+    );
+    assert_eq!(
+        strip_ansi_colors("plain [error]\nnext line"),
+        "plain [error]\nnext line"
+    );
 }
 
 #[cfg(windows)]
@@ -68,21 +81,21 @@ fn diagnostic_colors_are_removed_without_changing_unicode() {
 async fn failed_windows_probe_keeps_raw_stderr_but_displays_plain_text() {
     let raw = "\u{1b}[31;1msh: 명령을 찾을 수 없습니다\u{1b}[0m";
     let encoded = super::super::runtime::powershell_data(raw);
-    let command = super::super::runtime::RemoteExecutor::Powershell.command(
-        &format!("[Console]::Error.Write({encoded}); exit 7"),
-    );
+    let command = super::super::runtime::RemoteExecutor::Powershell
+        .command(&format!("[Console]::Error.Write({encoded}); exit 7"));
     let mut args = command.split_whitespace();
     let plan = ShellCommandPlan {
         program: args.next().unwrap().into(),
         args: args.map(String::from).collect(),
     };
-    let failure = bounded_output(&plan, Duration::from_secs(15)).await.unwrap_err();
+    let failure = bounded_output(&plan, Duration::from_secs(15))
+        .await
+        .unwrap_err();
     assert!(!failure.message.contains('\u{1b}'));
     let details = failure.details.unwrap();
     assert_eq!(details["stderr"], raw);
     assert_eq!(details["exitCode"], 7);
 }
-
 
 #[cfg(windows)]
 #[tokio::test]
@@ -146,7 +159,9 @@ async fn windows_finite_collector_rejects_oversized_stderr() {
             "[Console]::Error.Write('x' * 20000)".into(),
         ],
     };
-    let error = bounded_output(&plan, Duration::from_secs(5)).await.unwrap_err();
+    let error = bounded_output(&plan, Duration::from_secs(5))
+        .await
+        .unwrap_err();
     assert!(error.message.contains("SSH stderr exceeds 16384 bytes"));
 }
 
@@ -161,10 +176,22 @@ async fn windows_finite_deadline_kills_and_reaps_exact_child_pid() {
     }
 
     let (stdout_file, child_stdout) = crate::ipc::run_blocking(|| {
-        let file = tempfile::tempfile().map_err(|error| crate::ipc::error::IpcError::new(crate::ipc::error::IpcErrorCode::IoError, error.to_string()))?;
-        let child_file = file.try_clone().map_err(|error| crate::ipc::error::IpcError::new(crate::ipc::error::IpcErrorCode::IoError, error.to_string()))?;
+        let file = tempfile::tempfile().map_err(|error| {
+            crate::ipc::error::IpcError::new(
+                crate::ipc::error::IpcErrorCode::IoError,
+                error.to_string(),
+            )
+        })?;
+        let child_file = file.try_clone().map_err(|error| {
+            crate::ipc::error::IpcError::new(
+                crate::ipc::error::IpcErrorCode::IoError,
+                error.to_string(),
+            )
+        })?;
         Ok((std::sync::Arc::new(file), child_file))
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let plan = ShellCommandPlan {
         program: "powershell.exe".into(),
         args: vec![
@@ -178,13 +205,16 @@ async fn windows_finite_deadline_kills_and_reaps_exact_child_pid() {
     let process = unsafe { OpenProcess(0x0010_0000, 0, pid) };
     assert!(!process.is_null());
 
-    let result = collect_windows_output(child, stdout_file, Duration::from_millis(100), 64, None).await;
+    let result =
+        collect_windows_output(child, stdout_file, Duration::from_millis(100), 64, None).await;
     let error = result.unwrap_err();
     assert!(error.message.contains("timed out"));
     let details = error.details.expect("timeout details");
     assert_eq!(details["stage"], "transport");
     assert_eq!(unsafe { WaitForSingleObject(process, 0) }, 0);
-    unsafe { CloseHandle(process); }
+    unsafe {
+        CloseHandle(process);
+    }
 }
 
 #[cfg(windows)]
@@ -196,10 +226,7 @@ fn windows_probe_timeout_preserves_bounded_stderr_details() {
     let details = error.details.unwrap();
     assert_eq!(details["stage"], "transport");
     assert_eq!(details["stderr"], "probe stderr\n");
-    assert_eq!(
-        details["stderrBase64"],
-        STANDARD.encode(b"probe stderr\n")
-    );
+    assert_eq!(details["stderrBase64"], STANDARD.encode(b"probe stderr\n"));
     assert_eq!(details["encoding"], "utf-8");
 }
 
@@ -270,9 +297,16 @@ fn automated_commands_disable_tty_even_when_ssh_config_requests_one() {
 fn ssh_plan_keeps_strict_host_key_checking() {
     for interactive in [false, true] {
         let plan = ssh_plan(&host(), "true".into(), interactive).unwrap();
-        assert!(plan.args.windows(2).any(|args| args == ["-o", "StrictHostKeyChecking=yes"]));
+        assert!(plan
+            .args
+            .windows(2)
+            .any(|args| args == ["-o", "StrictHostKeyChecking=yes"]));
         if !cfg!(feature = "local-split-qa") {
-            assert!(!plan.args.iter().any(|arg| arg.contains("KnownHostsFile")), "{:?}", plan.args);
+            assert!(
+                !plan.args.iter().any(|arg| arg.contains("KnownHostsFile")),
+                "{:?}",
+                plan.args
+            );
         }
     }
 }
@@ -285,16 +319,37 @@ fn qa_known_hosts_pin_is_strict_and_validated() {
     use std::ffi::OsString;
     assert_eq!(qa_known_hosts(None).unwrap(), None);
     assert_eq!(qa_known_hosts(Some(OsString::new())).unwrap(), None);
-    let file = if cfg!(windows) { r"C:\qa\sshd\known_hosts" } else { "/qa/sshd/known_hosts" };
-    assert_eq!(qa_known_hosts(Some(file.into())).unwrap().as_deref(), Some(file));
-    for bad in ["relative/known_hosts", "/qa/with space", "/qa/quo'te", "/qa/quo\"te", "/qa/new\nline"] {
+    let file = if cfg!(windows) {
+        r"C:\qa\sshd\known_hosts"
+    } else {
+        "/qa/sshd/known_hosts"
+    };
+    assert_eq!(
+        qa_known_hosts(Some(file.into())).unwrap().as_deref(),
+        Some(file)
+    );
+    for bad in [
+        "relative/known_hosts",
+        "/qa/with space",
+        "/qa/quo'te",
+        "/qa/quo\"te",
+        "/qa/new\nline",
+    ] {
         let error = qa_known_hosts(Some(bad.into())).unwrap_err();
         assert_eq!(error.code, IpcErrorCode::InvalidPath, "{bad}");
     }
 
-    let mut args = vec!["-o".to_string(), "StrictHostKeyChecking=yes".to_string(), "-T".to_string()];
+    let mut args = vec![
+        "-o".to_string(),
+        "StrictHostKeyChecking=yes".to_string(),
+        "-T".to_string(),
+    ];
     pin_known_hosts(&mut args, file);
-    let (pinned, null) = if cfg!(windows) { ("C:/qa/sshd/known_hosts", "NUL") } else { (file, "/dev/null") };
+    let (pinned, null) = if cfg!(windows) {
+        ("C:/qa/sshd/known_hosts", "NUL")
+    } else {
+        (file, "/dev/null")
+    };
     assert_eq!(
         args,
         [
@@ -413,7 +468,10 @@ fn a_blank_jump_host_is_absent_and_a_padded_one_is_planned() {
     padded.jump_host = Some("  jump-user@bastion:2222  ".into());
     assert!(validate_host(&padded).is_ok());
     let argv = ssh_plan(&padded, "true".into(), true).unwrap().args;
-    let jump_at = argv.iter().position(|arg| arg == "-J").expect("a -J option is planned");
+    let jump_at = argv
+        .iter()
+        .position(|arg| arg == "-J")
+        .expect("a -J option is planned");
     assert_eq!(argv[jump_at + 1], "jump-user@bastion:2222", "{argv:?}");
 
     // Injection through the padded field is still refused.
@@ -465,7 +523,10 @@ fn unsafe_connection_tokens_and_paths_are_rejected() {
 fn red_identity_file_accepts_windows_tilde_path() {
     let mut h = host();
     h.identity_file = Some(r"~\.ssh\id_ed25519".into());
-    assert!(validate_host(&h).is_ok(), "Expected ~\\.ssh\\id_ed25519 to be accepted by validate_host");
+    assert!(
+        validate_host(&h).is_ok(),
+        "Expected ~\\.ssh\\id_ed25519 to be accepted by validate_host"
+    );
 }
 
 #[cfg(unix)]
@@ -622,16 +683,19 @@ fn shell_plan_with_session_forwards_agent_state_socket_and_exports_env() {
     assert!(remote_cmd.contains("FERRYX_AGENT_STATE_SOCKET='/tmp/ferryx-agent-session-123.sock'"));
     assert!(remote_cmd.contains("cd '/srv/repo'"));
     // crush's herdr reporter reaches the same forwarded socket, unless real herdr already owns it.
-    assert!(remote_cmd.contains(
-        "[ -n \"${HERDR_ENV:-}\" ] || export HERDR_ENV=1 \
+    assert!(
+        remote_cmd.contains(
+            "[ -n \"${HERDR_ENV:-}\" ] || export HERDR_ENV=1 \
          HERDR_SOCKET_PATH='/tmp/ferryx-agent-session-123.sock' HERDR_PANE_ID='session-123';"
-    ), "{remote_cmd}");
+        ),
+        "{remote_cmd}"
+    );
 }
 
 #[test]
 fn shell_plan_without_a_forwarded_socket_exports_no_herdr_env() {
-    let plan = shell_plan_with_session(&host(), "/srv/repo", Some("session-123"), None)
-        .expect("plan");
+    let plan =
+        shell_plan_with_session(&host(), "/srv/repo", Some("session-123"), None).expect("plan");
     let remote_cmd = plan.args.last().unwrap();
     assert!(!remote_cmd.contains("HERDR_"), "{remote_cmd}");
     assert!(!plan.args.iter().any(|arg| arg == "-R"), "{:?}", plan.args);
@@ -646,8 +710,9 @@ fn forwarded_remote_shell_gets_herdr_env_unless_real_herdr_owns_it() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().to_str().unwrap().to_string();
     std::fs::write(fixture.path().join(".profile"), "env\nexit 0\n").unwrap();
-    let plan = shell_plan_with_session(&host(), &root, Some("session-123"), Some("/tmp/local.sock"))
-        .expect("plan");
+    let plan =
+        shell_plan_with_session(&host(), &root, Some("session-123"), Some("/tmp/local.sock"))
+            .expect("plan");
     let remote_cmd = plan.args.last().unwrap().clone();
     let env_of = |herdr: Option<(&str, &str)>| {
         let mut command = std::process::Command::new("sh");
@@ -667,19 +732,39 @@ fn forwarded_remote_shell_gets_herdr_env_unless_real_herdr_owns_it() {
                 .env("HERDR_PANE_ID", pane);
         }
         let output = command.output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         String::from_utf8(output.stdout).unwrap()
     };
 
     let env = env_of(None);
     assert!(env.lines().any(|l| l == "HERDR_ENV=1"), "{env}");
-    assert!(env.lines().any(|l| l == "HERDR_SOCKET_PATH=/tmp/ferryx-agent-session-123.sock"), "{env}");
-    assert!(env.lines().any(|l| l == "HERDR_PANE_ID=session-123"), "{env}");
-    assert!(env.lines().any(|l| l == "FERRYX_AGENT_STATE_SOCKET=/tmp/ferryx-agent-session-123.sock"));
+    assert!(
+        env.lines()
+            .any(|l| l == "HERDR_SOCKET_PATH=/tmp/ferryx-agent-session-123.sock"),
+        "{env}"
+    );
+    assert!(
+        env.lines().any(|l| l == "HERDR_PANE_ID=session-123"),
+        "{env}"
+    );
+    assert!(env
+        .lines()
+        .any(|l| l == "FERRYX_AGENT_STATE_SOCKET=/tmp/ferryx-agent-session-123.sock"));
 
     let env = env_of(Some(("/run/user/herdr.sock", "herdr-pane-3")));
-    assert!(env.lines().any(|l| l == "HERDR_SOCKET_PATH=/run/user/herdr.sock"), "{env}");
-    assert!(env.lines().any(|l| l == "HERDR_PANE_ID=herdr-pane-3"), "{env}");
+    assert!(
+        env.lines()
+            .any(|l| l == "HERDR_SOCKET_PATH=/run/user/herdr.sock"),
+        "{env}"
+    );
+    assert!(
+        env.lines().any(|l| l == "HERDR_PANE_ID=herdr-pane-3"),
+        "{env}"
+    );
 }
 
 #[test]
@@ -774,9 +859,15 @@ fn decoded_remote(command: &str) -> String {
     if !command.contains("-EncodedCommand ") {
         return command.to_string();
     }
-    let bytes = STANDARD.decode(command.rsplit_once(' ').unwrap().1).unwrap();
-    let utf16: Vec<u16> =
-        bytes.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+    let bytes = STANDARD
+        .decode(command.rsplit_once(' ').unwrap().1)
+        .unwrap();
+    let utf16: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
     let mut script = String::from_utf16(&utf16).unwrap();
     // Paths and arguments inside the script are themselves base64 literals.
     let marker = "FromBase64String('";
@@ -919,13 +1010,25 @@ public class Recorder {
     // Compile via WindowsPowerShell 5.1 (.NET Framework supports Add-Type -OutputType ConsoleApplication)
     let powershell = |script: String| ShellCommandPlan {
         program: "powershell.exe".into(),
-        args: vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script],
+        args: vec![
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            script,
+        ],
     };
-    bounded_output(&powershell(compile), Duration::from_secs(30)).await.unwrap();
+    bounded_output(&powershell(compile), Duration::from_secs(30))
+        .await
+        .unwrap();
     assert!(exe.is_file());
     let pwsh = |script: String| ShellCommandPlan {
         program: "pwsh.exe".into(),
-        args: vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script],
+        args: vec![
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            script,
+        ],
     };
     let env = crate::ssh::runtime::RemoteEnvironment {
         os: None,
@@ -936,17 +1039,32 @@ public class Recorder {
         temp: dir.path().display().to_string(),
         git: false,
     };
-    for root in [r"C:\Users\QA Person\项目\.ferryx\helper\h", r"C:\Users\QA Person\项目\"] {
+    for root in [
+        r"C:\Users\QA Person\项目\.ferryx\helper\h",
+        r"C:\Users\QA Person\项目\",
+    ] {
         let location = crate::ssh::helper_setup::HelperLocation {
             executable: exe.to_str().unwrap().into(),
             root: root.into(),
         };
-        let output = bounded_output(&pwsh(bridge_command(&env, &location)), Duration::from_secs(10))
-            .await
-            .expect("pwsh.exe execution must succeed on Windows host");
-        let actual: Vec<String> = std::str::from_utf8(&output).unwrap().lines().map(|line| {
-            String::from_utf8(base64::engine::general_purpose::STANDARD.decode(line).unwrap()).unwrap()
-        }).collect();
+        let output = bounded_output(
+            &pwsh(bridge_command(&env, &location)),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("pwsh.exe execution must succeed on Windows host");
+        let actual: Vec<String> = std::str::from_utf8(&output)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                String::from_utf8(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(line)
+                        .unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
         assert_eq!(actual, vec!["bridge", "--stdio", "--root", root]);
     }
 }
@@ -980,8 +1098,12 @@ fn ssh_bridge_plan_windows_uses_raw_child_stdio_forwarding() {
         .windows(2)
         .any(|pair| pair == ["-o", "StrictHostKeyChecking=yes"]));
     let remote_cmd = plan.args.last().unwrap();
-    assert_eq!(remote_cmd, &windows_bridge_command(&env, &location).unwrap());
-    assert!(remote_cmd.starts_with("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand "));
+    assert_eq!(
+        remote_cmd,
+        &windows_bridge_command(&env, &location).unwrap()
+    );
+    assert!(remote_cmd
+        .starts_with("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand "));
 }
 
 #[test]
@@ -1004,10 +1126,18 @@ fn windows_bridge_command_quotes_spaces_and_metachars() {
     assert!(cmd.starts_with("pwsh -NoLogo -NoProfile -NonInteractive -EncodedCommand "));
     let encoded = cmd.rsplit_once(' ').unwrap().1;
     let bytes = STANDARD.decode(encoded).unwrap();
-    let utf16: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+    let utf16: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
     let script = String::from_utf16(&utf16).unwrap();
     assert!(script.contains(&crate::ssh::runtime::powershell_data(&location.executable)));
-    let arguments = format!("bridge --stdio --root {}", quote_windows_cmd_arg(&location.root));
+    let arguments = format!(
+        "bridge --stdio --root {}",
+        quote_windows_cmd_arg(&location.root)
+    );
     assert!(script.contains(&crate::ssh::runtime::powershell_data(&arguments)));
 }
 
@@ -1065,7 +1195,14 @@ fn jump_host_rejects_an_option_after_the_user_prefix() {
             "{jump} must be rejected: after the user prefix it is an ssh option, not a host"
         );
     }
-    for jump in ["a@bastion.example.com", "bastion.example.com:2222", "a@bastion:22,b@two"] {
-        assert!(super::validate_jump_host(jump).is_ok(), "{jump} must stay usable");
+    for jump in [
+        "a@bastion.example.com",
+        "bastion.example.com:2222",
+        "a@bastion:22,b@two",
+    ] {
+        assert!(
+            super::validate_jump_host(jump).is_ok(),
+            "{jump} must stay usable"
+        );
     }
 }

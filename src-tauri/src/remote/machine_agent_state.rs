@@ -165,14 +165,21 @@ mod tests {
             serde_json::from_str(&json).expect("older peer decodes the new frame");
         assert_eq!(old.r#type, MachineAgentStateMessage::TYPE);
         assert_eq!(old.target, target());
-        assert_eq!((old.state.as_str(), old.agent.as_deref()), ("blocked", Some("claude")));
+        assert_eq!(
+            (old.state.as_str(), old.agent.as_deref()),
+            ("blocked", Some("claude"))
+        );
         assert_eq!(old.detail.as_deref(), Some("Allow edit?"));
         assert!(old.provider_session.is_none() && old.metadata_truncated.is_none());
     }
 
     #[test]
     fn a_frame_without_marks_is_unchanged_and_decodes_as_an_agent_report() {
-        let agent = AgentState { origin: AgentStateOrigin::Agent, kind: None, ..protocol_state() };
+        let agent = AgentState {
+            origin: AgentStateOrigin::Agent,
+            kind: None,
+            ..protocol_state()
+        };
         let msg = MachineAgentStateMessage::new(target(), "idle".into(), None, None, None)
             .with_report_marks(&agent);
         let json = serde_json::to_string(&msg).unwrap();

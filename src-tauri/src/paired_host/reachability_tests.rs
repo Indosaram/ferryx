@@ -17,10 +17,19 @@ fn pairing(machine: &str) -> Pairing {
 }
 
 /// A service over an inventory that already holds one host paired with no network.
-async fn seeded(machine: &'static str) -> (tempfile::TempDir, PairedHostService, crate::paired_host::inventory::HostView) {
+async fn seeded(
+    machine: &'static str,
+) -> (
+    tempfile::TempDir,
+    PairedHostService,
+    crate::paired_host::inventory::HostView,
+) {
     let (root, host) = crate::ipc::run_blocking(move || {
         let root = tempfile::tempdir().unwrap();
-        let host = Inventory::open(root.path()).unwrap().pair(&pairing(machine)).unwrap();
+        let host = Inventory::open(root.path())
+            .unwrap()
+            .pair(&pairing(machine))
+            .unwrap();
         Ok((root, host))
     })
     .await
@@ -59,19 +68,37 @@ fn wire_shape_matches_the_ui_mirror() {
             "lastError": "HOST_UNAVAILABLE",
         })
     );
-    assert_eq!(serde_json::from_value::<HostReachability>(value).unwrap(), entry);
-    assert_eq!(serde_json::to_value(ReachabilityState::Checking).unwrap(), "checking");
-    assert_eq!(serde_json::to_value(ReachabilityState::Online).unwrap(), "online");
+    assert_eq!(
+        serde_json::from_value::<HostReachability>(value).unwrap(),
+        entry
+    );
+    assert_eq!(
+        serde_json::to_value(ReachabilityState::Checking).unwrap(),
+        "checking"
+    );
+    assert_eq!(
+        serde_json::to_value(ReachabilityState::Online).unwrap(),
+        "online"
+    );
 }
 
 #[tokio::test]
 async fn a_unprobed_host_lists_checking_and_is_not_online() {
     let (_root, service, host) = seeded("a").await;
-    assert!(!host.online, "a pair without a probe must not report online");
+    assert!(
+        !host.online,
+        "a pair without a probe must not report online"
+    );
     let rows = service.list().await.unwrap();
     assert!(!rows[0].online);
     let entries = service.reachability_list().await.unwrap();
-    assert_eq!(entries, vec![HostReachability::checking(host.host_id.clone(), host.generation)]);
+    assert_eq!(
+        entries,
+        vec![HostReachability::checking(
+            host.host_id.clone(),
+            host.generation
+        )]
+    );
 }
 
 #[tokio::test]
@@ -79,24 +106,47 @@ async fn b_repeated_state_emits_once_and_a_change_emits_again() {
     let (_root, mut service, host) = seeded("b").await;
     let mut events = counting_sink(&mut service);
     for _ in 0..2 {
-        assert!(service
-            .record_reachability(host.host_id.clone(), host.generation, ReachabilityState::Online, None)
-            .await);
+        assert!(
+            service
+                .record_reachability(
+                    host.host_id.clone(),
+                    host.generation,
+                    ReachabilityState::Online,
+                    None
+                )
+                .await
+        );
     }
     // The sink runs before record_reachability returns, so try_recv is deterministic.
     let first = events.try_recv().expect("first Online must emit");
     assert_eq!(first.state, ReachabilityState::Online);
-    assert!(events.try_recv().is_err(), "a repeated Online must not emit");
-    assert!(service.list().await.unwrap()[0].online, "legacy online follows Online");
+    assert!(
+        events.try_recv().is_err(),
+        "a repeated Online must not emit"
+    );
+    assert!(
+        service.list().await.unwrap()[0].online,
+        "legacy online follows Online"
+    );
 
-    assert!(service
-        .record_reachability(host.host_id.clone(), host.generation, ReachabilityState::Offline, Some("TIMEOUT".into()))
-        .await);
+    assert!(
+        service
+            .record_reachability(
+                host.host_id.clone(),
+                host.generation,
+                ReachabilityState::Offline,
+                Some("TIMEOUT".into())
+            )
+            .await
+    );
     let second = events.try_recv().expect("Offline must emit a second event");
     assert_eq!(second.state, ReachabilityState::Offline);
     assert_eq!(second.last_error.as_deref(), Some("TIMEOUT"));
     assert!(events.try_recv().is_err());
-    assert!(!service.list().await.unwrap()[0].online, "legacy online follows Offline");
+    assert!(
+        !service.list().await.unwrap()[0].online,
+        "legacy online follows Offline"
+    );
     assert_eq!(service.reachability_list().await.unwrap(), vec![second]);
 }
 
@@ -105,10 +155,15 @@ async fn c_stale_generation_is_ignored_and_not_emitted() {
     let (_root, mut service, host) = seeded("c").await;
     let mut events = counting_sink(&mut service);
     let stale = Epoch(host.generation.0 + 1);
-    assert!(!service
-        .record_reachability(host.host_id.clone(), stale, ReachabilityState::Online, None)
-        .await);
-    assert!(events.try_recv().is_err(), "a stale observation must not emit");
+    assert!(
+        !service
+            .record_reachability(host.host_id.clone(), stale, ReachabilityState::Online, None)
+            .await
+    );
+    assert!(
+        events.try_recv().is_err(),
+        "a stale observation must not emit"
+    );
     assert!(!service.list().await.unwrap()[0].online);
     assert_eq!(
         service.reachability_list().await.unwrap()[0].state,
@@ -118,7 +173,10 @@ async fn c_stale_generation_is_ignored_and_not_emitted() {
 
 #[tokio::test]
 async fn d_service_pair_yields_online() {
-    use axum::{routing::{get, post}, Json};
+    use axum::{
+        routing::{get, post},
+        Json,
+    };
     let root = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -145,9 +203,15 @@ async fn d_service_pair_yields_online() {
     .expect("pair bounded")
     .unwrap();
     tasks.shutdown().await;
-    assert!(host.online, "the authenticate round-trip proves the host reachable");
+    assert!(
+        host.online,
+        "the authenticate round-trip proves the host reachable"
+    );
     let event = events.try_recv().expect("pair must publish Online");
-    assert_eq!((event.state, event.generation), (ReachabilityState::Online, host.generation));
+    assert_eq!(
+        (event.state, event.generation),
+        (ReachabilityState::Online, host.generation)
+    );
     let entries = service.reachability_list().await.unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].state, ReachabilityState::Online);
@@ -158,25 +222,57 @@ async fn d_service_pair_yields_online() {
 #[tokio::test]
 async fn e_forget_drops_the_entry() {
     let (_root, service, host) = seeded("e").await;
+    assert!(
+        service
+            .record_reachability(
+                host.host_id.clone(),
+                host.generation,
+                ReachabilityState::Online,
+                None
+            )
+            .await
+    );
     assert!(service
-        .record_reachability(host.host_id.clone(), host.generation, ReachabilityState::Online, None)
-        .await);
-    assert!(service.reachability.lock().unwrap().get(&host.host_id, host.generation).is_some());
-    service.forget(host.host_id.clone(), host.generation).await.unwrap();
-    assert!(service.reachability.lock().unwrap().get(&host.host_id, host.generation).is_none());
+        .reachability
+        .lock()
+        .unwrap()
+        .get(&host.host_id, host.generation)
+        .is_some());
+    service
+        .forget(host.host_id.clone(), host.generation)
+        .await
+        .unwrap();
+    assert!(service
+        .reachability
+        .lock()
+        .unwrap()
+        .get(&host.host_id, host.generation)
+        .is_none());
     assert!(service.reachability_list().await.unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn revoke_drops_the_entry_and_the_revoked_generation_reads_checking() {
     let (_root, service, host) = seeded("r").await;
-    assert!(service
-        .record_reachability(host.host_id.clone(), host.generation, ReachabilityState::Online, None)
-        .await);
+    assert!(
+        service
+            .record_reachability(
+                host.host_id.clone(),
+                host.generation,
+                ReachabilityState::Online,
+                None
+            )
+            .await
+    );
     service
         .revoke_confirmed_auth_failure(host.host_id.clone(), host.generation, "UNAUTHORIZED")
         .await;
-    assert!(service.reachability.lock().unwrap().get(&host.host_id, host.generation).is_none());
+    assert!(service
+        .reachability
+        .lock()
+        .unwrap()
+        .get(&host.host_id, host.generation)
+        .is_none());
     let entries = service.reachability_list().await.unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].state, ReachabilityState::Checking);

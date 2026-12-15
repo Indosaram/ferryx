@@ -1796,12 +1796,13 @@ async function runCapabilities(ctx) {
     // `x-should-retry: false`. mhc's transport retry stops on that header
     // (maho-ai utils/provider_retry.rs is_retryable) and its turn retry treats the
     // insufficient_quota text as non-retryable (utils/retry.rs NON_RETRYABLE_PROVIDER_ERROR_PATTERN),
-    // so the turn fails at once instead of backing off until the assessment times out. A
-    // plain 429 "rate limit" is a transient limit that mhc rightly retries.
+    // so the turn fails at once instead of backing off until the assessment times out; mhc's
+    // model fallback then tries the canary once the same way. A plain 429 "rate limit" is a
+    // transient limit that mhc rightly retries.
     const quota = await fault('quota', 429, 'You exceeded your current quota: insufficient_quota (qa)',
       { code: 'insufficient_quota', headers: { 'x-should-retry': 'false' } });
     ctx.assert('quota-fault-is-typed', quota.code !== 0 && quota.json?.code === 'MHC_QUOTA'
-      && legs.at(-1).faultRequests >= 1 && legs.at(-1).faultRequests <= 2, { reply: quota.json, leg: legs.at(-1) });
+      && legs.at(-1).faultRequests >= 1 && legs.at(-1).faultRequests <= 4, { reply: quota.json, leg: legs.at(-1) });
     const provider = await fault('provider', 400, 'qa stub refused the request');
     ctx.assert('provider-fault-is-typed', provider.code !== 0 && provider.json?.code === 'MHC_PROVIDER', provider.json);
 
@@ -1885,7 +1886,9 @@ async function runCapabilities(ctx) {
     ctx.assert('degraded-engine-got-zero-sends', refused.json?.code === 'MHC_CAPABILITY_MISSING' && stub.arrivals() === arrivalsBefore
       && degradedSends().length === 0 && seen.length >= 1 && seen.every((frame) => frame.type === 'get_protocol_info'),
     { frames: seen, arrivalsBefore, arrivalsNow: stub.arrivals(), providerRequests: degradedSends() });
-    ctx.assert('no-fallback-canary-requests', stub.requests.every((entry) => entry.model !== mhc.CANARY_MODEL), { requests: stub.requests.length });
+    // mhc's own model fallback (on, as the hub launches it) retried the failed turns on the canary.
+    ctx.assert('faults-fell-back-in-mhc', stub.requests.some((entry) => entry.model === mhc.CANARY_MODEL && entry.failWith),
+      { canaryRequests: stub.requests.filter((entry) => entry.model === mhc.CANARY_MODEL).length });
     const panesAfter = await h.panes('after-faults');
     const rows = goalRows(h.hub, goalId);
     const started = startedSessions(h.hub);
@@ -2973,12 +2976,12 @@ export const SCENARIOS = Object.freeze({
   capabilities: Object.freeze({
     implemented: true,
     task: '12',
-    summary: 'Remove one required RPC capability; auth, quota and provider faults: named degraded cause, no fallback model, workers preserved',
+    summary: 'Remove one required RPC capability; auth, quota and provider faults: named degraded cause after mhc fallback, workers preserved',
     deadlineMs: 10 * 60_000,
     requiredAssertions: [
       'engine-ready', 'worker-pane-started', 'auth-fault-is-typed', 'quota-fault-is-typed', 'provider-fault-is-typed',
       'hub-stopped-capability', 'hub-started-capability', 'engine-child-ended-workers-kept',
-      'missing-capability-is-degraded', 'degraded-engine-got-zero-sends', 'no-fallback-canary-requests',
+      'missing-capability-is-degraded', 'degraded-engine-got-zero-sends', 'faults-fell-back-in-mhc',
       'pty-census-listed-before-faults', 'pty-census-listed-after-faults', 'worker-panes-preserved',
       'hub-stopped-recover', 'hub-started-recover', 'engine-child-replaced-workers-kept', 'pty-census-listed-recovered',
       'worker-panes-preserved-after-recovery',

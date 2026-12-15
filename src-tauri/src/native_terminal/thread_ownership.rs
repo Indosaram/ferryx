@@ -403,13 +403,17 @@ mod tests {
         let (release_tx, release_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         assert!(worker.enqueue(move |_| {
-            release_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
             drop(last_owner);
             done_tx.send(()).unwrap();
         }));
         drop(worker);
         release_tx.send(()).unwrap();
-        done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
     }
 
     #[test]
@@ -457,9 +461,8 @@ mod tests {
         }));
         let (tx, rx) = mpsc::channel();
         assert!(worker.submit(move |_gpu| {
-            let alive = AUTORELEASED.with(|slot| {
-                slot.borrow().as_ref().and_then(Weak::load).is_some()
-            });
+            let alive =
+                AUTORELEASED.with(|slot| slot.borrow().as_ref().and_then(Weak::load).is_some());
             tx.send(alive).expect("send liveness");
         }));
         let alive = rx

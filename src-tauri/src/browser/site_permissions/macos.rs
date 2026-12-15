@@ -43,7 +43,9 @@ pub fn capture_kinds(capture: WKMediaCaptureType) -> Vec<PermissionKind> {
     match capture {
         WKMediaCaptureType::Camera => vec![PermissionKind::Camera],
         WKMediaCaptureType::Microphone => vec![PermissionKind::Microphone],
-        WKMediaCaptureType::CameraAndMicrophone => vec![PermissionKind::Camera, PermissionKind::Microphone],
+        WKMediaCaptureType::CameraAndMicrophone => {
+            vec![PermissionKind::Camera, PermissionKind::Microphone]
+        }
         _ => vec![PermissionKind::Other],
     }
 }
@@ -112,7 +114,11 @@ pub fn forget_browser(browser_id: &str) {
 
 fn decide(token: u64, allow: bool) {
     if let Some(handler) = HANDLERS.with_borrow_mut(|handlers| handlers.remove(&token)) {
-        handler.call((if allow { WKPermissionDecision::Grant } else { WKPermissionDecision::Deny },));
+        handler.call((if allow {
+            WKPermissionDecision::Grant
+        } else {
+            WKPermissionDecision::Deny
+        },));
     }
 }
 
@@ -126,7 +132,9 @@ unsafe extern "C-unwind" fn media_capture_request(
     handler: *mut Block<dyn Fn(WKPermissionDecision)>,
 ) {
     // SAFETY: WebKit passes a live decision block for the duration of the call.
-    let Some(handler) = (unsafe { handler.as_ref() }) else { return };
+    let Some(handler) = (unsafe { handler.as_ref() }) else {
+        return;
+    };
     let browser_id = TAB_VIEWS.with_borrow(|views| views.get(&(webview as usize)).cloned());
     let Some(browser_id) = browser_id else {
         // Not a browser tab (Ferryx's own UI): WebKit's own prompt, never a silent grant.
@@ -135,7 +143,11 @@ unsafe extern "C-unwind" fn media_capture_request(
     };
     // SAFETY: WebKit passes a live security origin for the duration of the call.
     let origin = unsafe { origin.as_ref() }.map(|origin| unsafe {
-        origin_string(&origin.protocol().to_string(), &origin.host().to_string(), origin.port())
+        origin_string(
+            &origin.protocol().to_string(),
+            &origin.host().to_string(),
+            origin.port(),
+        )
     });
     let token = NEXT_HANDLER.get();
     NEXT_HANDLER.set(token + 1);
@@ -152,8 +164,14 @@ mod tests {
 
     #[test]
     fn capture_types_name_camera_and_microphone() {
-        assert_eq!(capture_kinds(WKMediaCaptureType::Camera), vec![PermissionKind::Camera]);
-        assert_eq!(capture_kinds(WKMediaCaptureType::Microphone), vec![PermissionKind::Microphone]);
+        assert_eq!(
+            capture_kinds(WKMediaCaptureType::Camera),
+            vec![PermissionKind::Camera]
+        );
+        assert_eq!(
+            capture_kinds(WKMediaCaptureType::Microphone),
+            vec![PermissionKind::Microphone]
+        );
         assert_eq!(
             capture_kinds(WKMediaCaptureType::CameraAndMicrophone),
             vec![PermissionKind::Camera, PermissionKind::Microphone]
@@ -163,6 +181,9 @@ mod tests {
     #[test]
     fn origins_keep_a_non_default_port() {
         assert_eq!(origin_string("https", "meet.test", 0), "https://meet.test");
-        assert_eq!(origin_string("http", "localhost", 3000), "http://localhost:3000");
+        assert_eq!(
+            origin_string("http", "localhost", 3000),
+            "http://localhost:3000"
+        );
     }
 }

@@ -34,7 +34,10 @@ impl HistoryRecorder {
 
     /// Forgets a closed tab so a reused id records its first page again.
     pub fn forget(&self, browser_id: &str) {
-        self.last.lock().unwrap_or_else(PoisonError::into_inner).remove(browser_id);
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(browser_id);
     }
 
     pub fn observe(&self, state: &BrowserState) -> Option<RecordAction> {
@@ -46,19 +49,30 @@ impl HistoryRecorder {
         {
             return None;
         }
-        let title = state.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+        let title = state
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         match last.get_mut(&state.browser_id) {
             Some((url, seen_title)) if *url == state.url => match title {
                 Some(title) if seen_title.as_deref() != Some(title.as_str()) => {
                     *seen_title = Some(title.clone());
-                    Some(RecordAction::Title { url: url.clone(), title })
+                    Some(RecordAction::Title {
+                        url: url.clone(),
+                        title,
+                    })
                 }
                 _ => None,
             },
             _ => {
                 last.insert(state.browser_id.clone(), (state.url.clone(), title.clone()));
-                Some(RecordAction::Visit { url: state.url.clone(), title })
+                Some(RecordAction::Visit {
+                    url: state.url.clone(),
+                    title,
+                })
             }
         }
     }

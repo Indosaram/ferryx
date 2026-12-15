@@ -10,7 +10,6 @@ pub mod model;
 pub mod naming;
 pub mod registry;
 pub mod rescan;
-pub mod turn_snapshots;
 
 #[cfg(test)]
 mod disk_tests;
@@ -39,7 +38,9 @@ pub mod tests {
         git::run_git(repo_path, &["add", "README.md"]).expect("git add failed");
         git::run_git(repo_path, &["commit", "-m", "Initial commit"]).expect("git commit failed");
         // An isolated settings file keeps the user's worktree settings out of the tests.
-        let settings = repo_path.join(".git").join("ferryx-test-worktree-settings.json");
+        let settings = repo_path
+            .join(".git")
+            .join("ferryx-test-worktree-settings.json");
         let manager = WorktreeManager::new(repo_path).with_settings_path(Some(settings));
         (temp_dir, manager)
     }
@@ -84,7 +85,9 @@ pub mod tests {
         let temp_dir = TempDir::new().expect("failed to create temp dir");
         let folder = temp_dir.path();
         let registry = WorkspaceRegistry::new();
-        registry.register("later", folder).expect("plain folder registers");
+        registry
+            .register("later", folder)
+            .expect("plain folder registers");
         assert!(!registry.manager("later").unwrap().is_git_backed());
 
         init_repo_with_commit(folder);
@@ -153,7 +156,11 @@ pub mod tests {
 
     /// Creates an Orca-era managed worktree the way older builds did: `.orca-worktrees/<ws>/<slug>`
     /// on branch `orca/<ws>/<slug>`, without going through the manager.
-    fn create_legacy_orca_worktree(manager: &WorktreeManager, ws: &str, slug: &str) -> std::path::PathBuf {
+    fn create_legacy_orca_worktree(
+        manager: &WorktreeManager,
+        ws: &str,
+        slug: &str,
+    ) -> std::path::PathBuf {
         let path = manager.repo_root().join(LEGACY_DIR).join(ws).join(slug);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         // git rejects Windows verbatim (`\\?\`) paths that come from the canonicalized repo root.
@@ -190,7 +197,9 @@ pub mod tests {
     fn a_legacy_orca_worktree_is_still_managed() {
         let (_temp, manager) = setup_test_repo();
         let registry = WorkspaceRegistry::new();
-        registry.register("workspace-legacy", manager.repo_root()).unwrap();
+        registry
+            .register("workspace-legacy", manager.repo_root())
+            .unwrap();
         let legacy = create_legacy_orca_worktree(&manager, "ws1", "a");
         let identity = WorktreeIdentity {
             ws_id: "ws1".into(),
@@ -202,7 +211,9 @@ pub mod tests {
         let found = manager.find_worktree_by_slug("ws1", "a").unwrap().unwrap();
         assert_eq!(found.path, legacy);
         assert_eq!(found.orca_info().unwrap().slug, "a");
-        let (_, resolved) = registry.resolve_worktree("workspace-legacy", &identity).unwrap();
+        let (_, resolved) = registry
+            .resolve_worktree("workspace-legacy", &identity)
+            .unwrap();
         assert_eq!(resolved.path, legacy);
 
         // A new worktree in the same repo keeps the repo's legacy layout (no mixed layouts).
@@ -210,7 +221,10 @@ pub mod tests {
         let created = manager
             .create_worktree(CreateWorktreeOptions::new("ws1", "b", &next))
             .unwrap();
-        assert_eq!(created.branch_short_name(), Some(format!("{LEGACY_PREFIX}/ws1/b").as_str()));
+        assert_eq!(
+            created.branch_short_name(),
+            Some(format!("{LEGACY_PREFIX}/ws1/b").as_str())
+        );
 
         // Both are listed, and deleting the legacy one deletes its legacy branch.
         assert_eq!(manager.list_worktrees().unwrap().len(), 3);
@@ -278,8 +292,12 @@ pub mod tests {
         );
         assert!(manager.is_identity_branch(Some("team/ws1/c"), "ws1", "c"));
         // Clearing the setting restores the default for new worktrees.
-        naming::write_configured_prefix(manager.settings_path().unwrap(), manager.repo_root(), None)
-            .unwrap();
+        naming::write_configured_prefix(
+            manager.settings_path().unwrap(),
+            manager.repo_root(),
+            None,
+        )
+        .unwrap();
         assert_eq!(manager.layout().branch_prefix, "ferryx");
     }
 
@@ -688,7 +706,11 @@ prunable reason gitdir gone
                 .unwrap();
         }
         let status = git::run_git(manager.repo_root(), &["status", "--porcelain"]).unwrap();
-        assert_eq!(status.trim(), "", "managed worktrees leaked into git status");
+        assert_eq!(
+            status.trim(),
+            "",
+            "managed worktrees leaked into git status"
+        );
         assert!(
             !manager.repo_root().join(".gitignore").exists(),
             "the user's .gitignore must never be written"
@@ -709,7 +731,10 @@ prunable reason gitdir gone
         let patterns = naming::managed_exclude_patterns(manager.repo_root(), naming::WORKTREE_DIR);
         assert_eq!(
             patterns,
-            vec!["/.ferryx-worktrees/".to_string(), "/.orca-worktrees/".to_string()]
+            vec![
+                "/.ferryx-worktrees/".to_string(),
+                "/.orca-worktrees/".to_string()
+            ]
         );
         assert_eq!(naming::ensure_excluded(&file, &patterns).unwrap(), 2);
         assert_eq!(naming::ensure_excluded(&file, &patterns).unwrap(), 0);
@@ -736,6 +761,10 @@ prunable reason gitdir gone
         let created = manager.create_worktree(CreateWorktreeOptions::new("ws-ro", "task", &path));
         fs::set_permissions(&info, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(created.is_ok(), "{created:?}");
-        assert!(!info.join("exclude").exists());
+        // A process that is not held to file modes (root) writes the exclude anyway.
+        assert_eq!(
+            info.join("exclude").exists(),
+            !crate::test_support::file_modes_are_enforced()
+        );
     }
 }

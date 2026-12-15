@@ -470,10 +470,12 @@ async fn handle_inbound_frame(
                 },
             }));
 
-            if let Some(diff) = result_val
+            // A result that reports a diff edited a file: name the file, never the diff text.
+            if result_val
                 .and_then(|r| r.get("details"))
                 .and_then(|d| d.get("diff"))
                 .and_then(Value::as_str)
+                .is_some()
             {
                 let path = result_val
                     .and_then(|r| r.get("details"))
@@ -481,7 +483,7 @@ async fn handle_inbound_frame(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                if !path.is_empty() || !diff.is_empty() {
+                if !path.is_empty() {
                     let _ = events.send(ProviderEvent::Part(PartDraft {
                         turn_id: turn_id.clone(),
                         payload: PartKind::FileChange {
@@ -491,11 +493,7 @@ async fn handle_inbound_frame(
                             } else {
                                 ToolCallStatus::Completed
                             },
-                            changes: vec![FileChangeEntry {
-                                path,
-                                kind: name,
-                                diff: diff.to_owned(),
-                            }],
+                            changes: vec![FileChangeEntry { path, kind: name }],
                         },
                     }));
                 }
@@ -512,10 +510,7 @@ async fn handle_inbound_frame(
                             .and_then(Value::as_str)
                             .unwrap_or("image/png")
                             .to_owned();
-                        let alt = item
-                            .get("alt")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
+                        let alt = item.get("alt").and_then(Value::as_str).map(str::to_owned);
                         let _ = events.send(ProviderEvent::Part(PartDraft {
                             turn_id: turn_id.clone(),
                             payload: PartKind::MediaRef {
@@ -601,7 +596,11 @@ async fn handle_inbound_frame(
             emit_usage_from_value(&value, turn_id, events);
         }
         "error" | "extension_error" => {
-            if let Some(message) = value.get("error").or_else(|| value.get("message")).and_then(Value::as_str) {
+            if let Some(message) = value
+                .get("error")
+                .or_else(|| value.get("message"))
+                .and_then(Value::as_str)
+            {
                 let turn_id = pending.lock().await.active_turn_id.clone();
                 let _ = events.send(ProviderEvent::Part(PartDraft {
                     turn_id,
@@ -734,7 +733,10 @@ async fn handle_extension_ui_request(
                     .extension_ui
                     .insert(request_id.clone(), method.to_owned());
             }
-            let title = value.get("title").and_then(Value::as_str).map(str::to_owned);
+            let title = value
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             let message = value
                 .get("message")
                 .and_then(Value::as_str)
@@ -1043,7 +1045,8 @@ impl MahoRpcProvider {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let handle = TransportHandle::spawn_from_io(reader, writer, None, events.clone(), settings.clone());
+        let handle =
+            TransportHandle::spawn_from_io(reader, writer, None, events.clone(), settings.clone());
         Self {
             provider_id,
             cwd,
@@ -1061,7 +1064,8 @@ impl MahoRpcProvider {
         if let Some(existing) = guard.as_ref() {
             return Ok(Arc::clone(existing));
         }
-        let (program, args) = build_maho_argv(self.provider_id, resume_thread, &self.initial_settings);
+        let (program, args) =
+            build_maho_argv(self.provider_id, resume_thread, &self.initial_settings);
         let mut cmd = tokio::process::Command::new(&program);
         cmd.args(&args)
             .current_dir(&self.cwd)
@@ -1095,7 +1099,9 @@ impl MahoRpcProvider {
             .as_ref()
             .cloned()
             .ok_or_else(|| {
-                StructuredChatError::Conflict("SESSION_ENDED: mhc rpc transport is not started".into())
+                StructuredChatError::Conflict(
+                    "SESSION_ENDED: mhc rpc transport is not started".into(),
+                )
             })
     }
 
@@ -1208,7 +1214,11 @@ fn encode_attachments(text: &str, attachments: &[String]) -> (String, Option<Vec
         message.push('@');
         message.push_str(path);
     }
-    let images_opt = if images.is_empty() { None } else { Some(images) };
+    let images_opt = if images.is_empty() {
+        None
+    } else {
+        Some(images)
+    };
     (message, images_opt)
 }
 
@@ -1349,7 +1359,10 @@ impl StructuredProvider for MahoRpcProvider {
             if let Some(m) = state_data.get("followUpMode").and_then(Value::as_str) {
                 st.applied_settings.follow_up_mode = parse_queue_mode_wire(m);
             }
-            if let Some(v) = state_data.get("autoCompactionEnabled").and_then(Value::as_bool) {
+            if let Some(v) = state_data
+                .get("autoCompactionEnabled")
+                .and_then(Value::as_bool)
+            {
                 st.applied_settings.auto_compaction = Some(v);
             }
             if let Some(v) = state_data.get("autoRetryEnabled").and_then(Value::as_bool) {
@@ -1487,7 +1500,9 @@ impl StructuredProvider for MahoRpcProvider {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .ok_or_else(|| {
-                StructuredChatError::Provider("mhc get_state omitted sessionId after new_session".into())
+                StructuredChatError::Provider(
+                    "mhc get_state omitted sessionId after new_session".into(),
+                )
             })?;
         transport.pending.lock().await.session_id = Some(new_id.clone());
         Ok(new_id)
@@ -1547,7 +1562,12 @@ impl StructuredProvider for MahoRpcProvider {
         response: ExtensionUiResponseBody,
     ) -> Result<(), StructuredChatError> {
         let transport = self.require_transport().await?;
-        transport.pending.lock().await.extension_ui.remove(request_id);
+        transport
+            .pending
+            .lock()
+            .await
+            .extension_ui
+            .remove(request_id);
         let mut frame = json!({
             "type": "extension_ui_response",
             "id": request_id,
@@ -1580,7 +1600,11 @@ impl StructuredProvider for MahoRpcProvider {
             "targetId": body.target_id,
             "summarize": body.summarize,
         });
-        if let Some(custom) = body.custom_instructions.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(custom) = body
+            .custom_instructions
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
             req["customInstructions"] = Value::String(custom.to_owned());
         }
         transport.request(req).await?;
@@ -1775,10 +1799,13 @@ impl StructuredProvider for MahoRpcProvider {
                 let (want_provider, want_id) = split_provider_model(raw);
                 let found = catalog.iter().find(|entry| {
                     let entry_id = entry.get("id").and_then(Value::as_str).unwrap_or("");
-                    let entry_provider = entry.get("provider").and_then(Value::as_str).unwrap_or("");
+                    let entry_provider =
+                        entry.get("provider").and_then(Value::as_str).unwrap_or("");
                     match &want_provider {
                         Some(p) => entry_provider == p && entry_id == want_id,
-                        None => entry_id == want_id || format!("{entry_provider}/{entry_id}") == *raw,
+                        None => {
+                            entry_id == want_id || format!("{entry_provider}/{entry_id}") == *raw
+                        }
                     }
                 });
                 let Some(model_obj) = found else {
@@ -1904,10 +1931,13 @@ mod tests {
     impl TestServer {
         async fn recv_req(&mut self) -> Value {
             let mut line = String::new();
-            tokio::time::timeout(Duration::from_secs(5), self.server_reader.read_line(&mut line))
-                .await
-                .expect("server recv timed out")
-                .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                self.server_reader.read_line(&mut line),
+            )
+            .await
+            .expect("server recv timed out")
+            .unwrap();
             serde_json::from_str(line.trim()).unwrap()
         }
 
@@ -1974,7 +2004,9 @@ mod tests {
         assert!(!args.iter().any(|a| a == "--plan"));
         assert!(args.windows(2).any(|w| w == ["--mode", "rpc"]));
         assert!(args.windows(2).any(|w| w == ["--session", "sess-123"]));
-        assert!(args.windows(2).any(|w| w == ["--model", "mahoquot/claude-opus-5-5"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--model", "mahoquot/claude-opus-5-5"]));
         assert!(args.windows(2).any(|w| w == ["--thinking", "high"]));
 
         let (omo_prog, _) = build_maho_argv("omo", None, &SessionSettings::default());
@@ -1998,24 +2030,30 @@ mod tests {
     async fn start_handshake_ignores_passive_ui_and_caches_commands() {
         let mut h = TestHarness::new("maho");
         let (sid_res, ()) = tokio::join!(h.provider.start(None), async {
-            h.srv.send_line(&json!({
-                "type": "extension_ui_request",
-                "id": "w1",
-                "method": "setStatus",
-                "statusKey": "senpi",
-                "statusText": "ready"
-            })).await;
-            h.srv.send_line(&json!({
-                "type": "extension_ui_request",
-                "id": "w2",
-                "method": "setWidget",
-                "widgetKey": "goal",
-                "widgetLines": ["Goal: active"],
-                "widgetPlacement": "aboveEditor"
-            })).await;
+            h.srv
+                .send_line(&json!({
+                    "type": "extension_ui_request",
+                    "id": "w1",
+                    "method": "setStatus",
+                    "statusKey": "senpi",
+                    "statusText": "ready"
+                }))
+                .await;
+            h.srv
+                .send_line(&json!({
+                    "type": "extension_ui_request",
+                    "id": "w2",
+                    "method": "setWidget",
+                    "widgetKey": "goal",
+                    "widgetLines": ["Goal: active"],
+                    "widgetPlacement": "aboveEditor"
+                }))
+                .await;
             let req1 = h.srv.recv_req().await;
             assert_eq!(req1["type"], "get_state");
-            h.srv.reply_ok(&req1, json!({ "sessionId": "mhc-s-1" })).await;
+            h.srv
+                .reply_ok(&req1, json!({ "sessionId": "mhc-s-1" }))
+                .await;
             let req2 = h.srv.recv_req().await;
             assert_eq!(req2["type"], "get_commands");
             h.srv.reply_ok(&req2, json!({
@@ -2027,9 +2065,21 @@ mod tests {
         });
         assert_eq!(sid_res.unwrap(), "mhc-s-1");
         let ev1 = h.events_rx.recv().await.unwrap();
-        assert!(matches!(ev1, ProviderEvent::Part(PartDraft { payload: PartKind::ExtensionStatus { .. }, .. })));
+        assert!(matches!(
+            ev1,
+            ProviderEvent::Part(PartDraft {
+                payload: PartKind::ExtensionStatus { .. },
+                ..
+            })
+        ));
         let ev2 = h.events_rx.recv().await.unwrap();
-        assert!(matches!(ev2, ProviderEvent::Part(PartDraft { payload: PartKind::ExtensionWidget { .. }, .. })));
+        assert!(matches!(
+            ev2,
+            ProviderEvent::Part(PartDraft {
+                payload: PartKind::ExtensionWidget { .. },
+                ..
+            })
+        ));
     }
 
     #[tokio::test]
@@ -2045,72 +2095,77 @@ mod tests {
             auto_retry: Some(false),
             ..SessionSettings::default()
         };
-        let (tref_res, ()) = tokio::join!(h.provider.turn("hello".into(), vec![], &settings), async {
-            let r_model = h.srv.recv_req().await;
-            assert_eq!(r_model["type"], "set_model");
-            assert_eq!(r_model["provider"], "openai");
-            assert_eq!(r_model["modelId"], "gpt-5");
-            h.srv.reply_ok(&r_model, json!({})).await;
+        let (tref_res, ()) =
+            tokio::join!(h.provider.turn("hello".into(), vec![], &settings), async {
+                let r_model = h.srv.recv_req().await;
+                assert_eq!(r_model["type"], "set_model");
+                assert_eq!(r_model["provider"], "openai");
+                assert_eq!(r_model["modelId"], "gpt-5");
+                h.srv.reply_ok(&r_model, json!({})).await;
 
-            let r_think = h.srv.recv_req().await;
-            assert_eq!(r_think["type"], "set_thinking_level");
-            assert_eq!(r_think["level"], "xhigh");
-            assert_eq!(r_think["scope"], "turn");
-            h.srv.reply_ok(&r_think, json!({})).await;
+                let r_think = h.srv.recv_req().await;
+                assert_eq!(r_think["type"], "set_thinking_level");
+                assert_eq!(r_think["level"], "xhigh");
+                assert_eq!(r_think["scope"], "turn");
+                h.srv.reply_ok(&r_think, json!({})).await;
 
-            let r_fast = h.srv.recv_req().await;
-            assert_eq!(r_fast["type"], "set_fast_mode");
-            assert_eq!(r_fast["enabled"], true);
-            h.srv.reply_ok(&r_fast, json!({})).await;
+                let r_fast = h.srv.recv_req().await;
+                assert_eq!(r_fast["type"], "set_fast_mode");
+                assert_eq!(r_fast["enabled"], true);
+                h.srv.reply_ok(&r_fast, json!({})).await;
 
-            let r_steer = h.srv.recv_req().await;
-            assert_eq!(r_steer["type"], "set_steering_mode");
-            assert_eq!(r_steer["mode"], "one-at-a-time");
-            h.srv.reply_ok(&r_steer, json!({})).await;
+                let r_steer = h.srv.recv_req().await;
+                assert_eq!(r_steer["type"], "set_steering_mode");
+                assert_eq!(r_steer["mode"], "one-at-a-time");
+                h.srv.reply_ok(&r_steer, json!({})).await;
 
-            let r_fu = h.srv.recv_req().await;
-            assert_eq!(r_fu["type"], "set_follow_up_mode");
-            assert_eq!(r_fu["mode"], "all");
-            h.srv.reply_ok(&r_fu, json!({})).await;
+                let r_fu = h.srv.recv_req().await;
+                assert_eq!(r_fu["type"], "set_follow_up_mode");
+                assert_eq!(r_fu["mode"], "all");
+                h.srv.reply_ok(&r_fu, json!({})).await;
 
-            let r_ac = h.srv.recv_req().await;
-            assert_eq!(r_ac["type"], "set_auto_compaction");
-            h.srv.reply_ok(&r_ac, json!({})).await;
+                let r_ac = h.srv.recv_req().await;
+                assert_eq!(r_ac["type"], "set_auto_compaction");
+                h.srv.reply_ok(&r_ac, json!({})).await;
 
-            let r_ar = h.srv.recv_req().await;
-            assert_eq!(r_ar["type"], "set_auto_retry");
-            assert_eq!(r_ar["enabled"], false);
-            h.srv.reply_ok(&r_ar, json!({})).await;
+                let r_ar = h.srv.recv_req().await;
+                assert_eq!(r_ar["type"], "set_auto_retry");
+                assert_eq!(r_ar["enabled"], false);
+                h.srv.reply_ok(&r_ar, json!({})).await;
 
-            let r_prompt = h.srv.recv_req().await;
-            assert_eq!(r_prompt["type"], "prompt");
-            assert_eq!(r_prompt["message"], "hello");
-            assert_eq!(r_prompt["thinkingLevel"], "xhigh");
-            h.srv.reply_ok(&r_prompt, json!({})).await;
-        });
+                let r_prompt = h.srv.recv_req().await;
+                assert_eq!(r_prompt["type"], "prompt");
+                assert_eq!(r_prompt["message"], "hello");
+                assert_eq!(r_prompt["thinkingLevel"], "xhigh");
+                h.srv.reply_ok(&r_prompt, json!({})).await;
+            });
         assert!(tref_res.unwrap().turn_id.starts_with("mhc-turn-"));
     }
 
     #[tokio::test]
     async fn streams_text_thinking_tool_diff_media_goal_subagent_and_usage() {
         let mut h = TestHarness::new("maho");
-        h.srv.send_line(&json!({ "type": "turn_start", "turnId": "t-1" })).await;
+        h.srv
+            .send_line(&json!({ "type": "turn_start", "turnId": "t-1" }))
+            .await;
         h.srv.send_line(&json!({ "type": "message_update", "assistantMessageEvent": { "type": "thinking_delta", "delta": "plan" } })).await;
         h.srv.send_line(&json!({ "type": "message_update", "assistantMessageEvent": { "type": "text_delta", "delta": "hi" } })).await;
         h.srv.send_line(&json!({ "type": "tool_execution_start", "toolCallId": "tc1", "toolName": "edit", "args": {"path": "a.rs"} })).await;
-        h.srv.send_line(&json!({
-            "type": "tool_execution_end",
-            "toolCallId": "tc1",
-            "toolName": "edit",
-            "isError": false,
-            "result": {
-                "content": [
-                    { "type": "text", "text": "edited" },
-                    { "type": "image", "mimeType": "image/png", "alt": "shot" }
-                ],
-                "details": { "path": "a.rs", "diff": "+ok", "exitCode": 0 }
-            }
-        })).await;
+        h.srv
+            .send_line(&json!({
+                "type": "tool_execution_end",
+                "toolCallId": "tc1",
+                "toolName": "edit",
+                "isError": false,
+                "result": {
+                    "content": [
+                        { "type": "text", "text": "edited" },
+                        { "type": "image", "mimeType": "image/png", "alt": "shot" }
+                    ],
+                    "details": { "path": "a.rs", "diff": "+ok", "exitCode": 0 }
+                }
+            }))
+            .await;
         h.srv.send_line(&json!({ "type": "subagent_progress", "taskId": "st1", "name": "explore", "status": "running", "summary": "scanning" })).await;
         h.srv.send_line(&json!({ "type": "goal_update", "goalId": "g1", "title": "Parity", "status": "active", "progress": "2/5" })).await;
         h.srv.send_line(&json!({ "type": "usage", "input": 100, "output": 50, "cacheRead": 20, "contextWindow": 200000 })).await;
@@ -2123,8 +2178,14 @@ mod tests {
                 ProviderEvent::Part(p) => match p.payload {
                     PartKind::Reasoning { .. } => kinds.push("reasoning"),
                     PartKind::AssistantMessage { .. } => kinds.push("assistant"),
-                    PartKind::ToolCall { status: ToolCallStatus::InProgress, .. } => kinds.push("tool_start"),
-                    PartKind::ToolCall { status: ToolCallStatus::Completed, .. } => kinds.push("tool_end"),
+                    PartKind::ToolCall {
+                        status: ToolCallStatus::InProgress,
+                        ..
+                    } => kinds.push("tool_start"),
+                    PartKind::ToolCall {
+                        status: ToolCallStatus::Completed,
+                        ..
+                    } => kinds.push("tool_end"),
                     PartKind::FileChange { .. } => kinds.push("file_change"),
                     PartKind::MediaRef { .. } => kinds.push("media_ref"),
                     PartKind::SubagentProgress { .. } => kinds.push("subagent"),
@@ -2142,14 +2203,28 @@ mod tests {
         }
         assert_eq!(
             kinds,
-            vec!["start", "reasoning", "assistant", "tool_start", "tool_end", "file_change", "media_ref", "subagent", "goal", "usage", "end"]
+            vec![
+                "start",
+                "reasoning",
+                "assistant",
+                "tool_start",
+                "tool_end",
+                "file_change",
+                "media_ref",
+                "subagent",
+                "goal",
+                "usage",
+                "end"
+            ]
         );
     }
 
     #[tokio::test]
     async fn deduplicates_identical_back_to_back_assistant_messages() {
         let mut h = TestHarness::new("maho");
-        h.srv.send_line(&json!({ "type": "turn_start", "turnId": "t-dup" })).await;
+        h.srv
+            .send_line(&json!({ "type": "turn_start", "turnId": "t-dup" }))
+            .await;
         let msg = json!({
             "type": "message_end",
             "message": { "role": "assistant", "content": [{ "type": "text", "text": "same reply" }] }
@@ -2161,7 +2236,10 @@ mod tests {
         let mut assistant_count = 0;
         while let Some(ev) = h.events_rx.recv().await {
             match ev {
-                ProviderEvent::Part(PartDraft { payload: PartKind::AssistantMessage { .. }, .. }) => {
+                ProviderEvent::Part(PartDraft {
+                    payload: PartKind::AssistantMessage { .. },
+                    ..
+                }) => {
                     assistant_count += 1;
                 }
                 ProviderEvent::TurnCompleted { .. } => break,
@@ -2175,11 +2253,27 @@ mod tests {
     async fn interactive_extension_ui_requests_never_auto_cancel_and_roundtrip() {
         let mut h = TestHarness::new("maho");
         for (id, method, extra) in [
-            ("u1", "select", json!({ "title": "Pick", "options": ["A", "B"] })),
-            ("u2", "confirm", json!({ "title": "Confirm", "message": "Proceed?" })),
-            ("u3", "input", json!({ "title": "Name", "placeholder": "enter" })),
+            (
+                "u1",
+                "select",
+                json!({ "title": "Pick", "options": ["A", "B"] }),
+            ),
+            (
+                "u2",
+                "confirm",
+                json!({ "title": "Confirm", "message": "Proceed?" }),
+            ),
+            (
+                "u3",
+                "input",
+                json!({ "title": "Name", "placeholder": "enter" }),
+            ),
             ("u4", "editor", json!({ "title": "Edit", "prefill": "abc" })),
-            ("u5", "question", json!({ "requestId": "q1", "toolCallId": "tc", "waitForAnswer": true, "questions": [], "timeout": 30000 })),
+            (
+                "u5",
+                "question",
+                json!({ "requestId": "q1", "toolCallId": "tc", "waitForAnswer": true, "questions": [], "timeout": 30000 }),
+            ),
         ] {
             let mut req = extra;
             req["type"] = json!("extension_ui_request");
@@ -2189,7 +2283,13 @@ mod tests {
             let ev = h.events_rx.recv().await.unwrap();
             match ev {
                 ProviderEvent::Part(PartDraft {
-                    payload: PartKind::ExtensionUiRequest { request_id, method: m, answered, .. },
+                    payload:
+                        PartKind::ExtensionUiRequest {
+                            request_id,
+                            method: m,
+                            answered,
+                            ..
+                        },
                     ..
                 }) => {
                     assert_eq!(request_id, id);
@@ -2200,24 +2300,53 @@ mod tests {
             }
         }
 
-        h.provider.answer_extension_ui("u1", ExtensionUiResponseBody {
-            value: Some("A".into()), confirmed: None, cancelled: None, answers: None, comment: None,
-        }).await.unwrap();
+        h.provider
+            .answer_extension_ui(
+                "u1",
+                ExtensionUiResponseBody {
+                    value: Some("A".into()),
+                    confirmed: None,
+                    cancelled: None,
+                    answers: None,
+                    comment: None,
+                },
+            )
+            .await
+            .unwrap();
         let sent = h.srv.recv_req().await;
         assert_eq!(sent["type"], "extension_ui_response");
         assert_eq!(sent["id"], "u1");
         assert_eq!(sent["value"], "A");
 
-        h.provider.answer_extension_ui("u2", ExtensionUiResponseBody {
-            value: None, confirmed: Some(true), cancelled: None, answers: None, comment: None,
-        }).await.unwrap();
+        h.provider
+            .answer_extension_ui(
+                "u2",
+                ExtensionUiResponseBody {
+                    value: None,
+                    confirmed: Some(true),
+                    cancelled: None,
+                    answers: None,
+                    comment: None,
+                },
+            )
+            .await
+            .unwrap();
         let sent2 = h.srv.recv_req().await;
         assert_eq!(sent2["confirmed"], true);
 
-        h.provider.answer_extension_ui("u5", ExtensionUiResponseBody {
-            value: None, confirmed: None, cancelled: None,
-            answers: Some(json!({ "q1": { "selected": ["Yes"] } })), comment: Some("ok".into()),
-        }).await.unwrap();
+        h.provider
+            .answer_extension_ui(
+                "u5",
+                ExtensionUiResponseBody {
+                    value: None,
+                    confirmed: None,
+                    cancelled: None,
+                    answers: Some(json!({ "q1": { "selected": ["Yes"] } })),
+                    comment: Some("ok".into()),
+                },
+            )
+            .await
+            .unwrap();
         let sent5 = h.srv.recv_req().await;
         assert_eq!(sent5["answers"]["q1"]["selected"][0], "Yes");
         assert_eq!(sent5["comment"], "ok");
@@ -2226,7 +2355,11 @@ mod tests {
     #[tokio::test]
     async fn invalid_utf8_and_malformed_json_do_not_kill_session() {
         let mut h = TestHarness::new("maho");
-        h.srv.server_writer.write_all(b"\xff\xfe bad utf8\nnot json\n").await.unwrap();
+        h.srv
+            .server_writer
+            .write_all(b"\xff\xfe bad utf8\nnot json\n")
+            .await
+            .unwrap();
         h.srv.server_writer.flush().await.unwrap();
 
         let (stats_res, ()) = tokio::join!(h.provider.session_stats(), async {
@@ -2242,12 +2375,16 @@ mod tests {
     #[tokio::test]
     async fn child_eof_mid_turn_emits_turn_completed_error_before_ended() {
         let mut h = TestHarness::new("maho");
-        h.srv.send_line(&json!({ "type": "turn_start", "turnId": "t-crash" })).await;
+        h.srv
+            .send_line(&json!({ "type": "turn_start", "turnId": "t-crash" }))
+            .await;
         let _ = h.events_rx.recv().await.unwrap();
         drop(h.srv.server_writer);
 
         let ev1 = h.events_rx.recv().await.unwrap();
-        assert!(matches!(ev1, ProviderEvent::TurnCompleted { turn_id, error: Some(_) } if turn_id == "t-crash"));
+        assert!(
+            matches!(ev1, ProviderEvent::TurnCompleted { turn_id, error: Some(_) } if turn_id == "t-crash")
+        );
         let ev2 = h.events_rx.recv().await.unwrap();
         assert!(matches!(ev2, ProviderEvent::Ended { .. }));
     }
@@ -2277,12 +2414,15 @@ mod tests {
         });
         r3.unwrap();
 
-        let (r4, ()) = tokio::join!(h.provider.compact_with_instructions(Some("keep diffs")), async {
-            let req = h.srv.recv_req().await;
-            assert_eq!(req["type"], "compact");
-            assert_eq!(req["customInstructions"], "keep diffs");
-            h.srv.reply_ok(&req, json!({})).await;
-        });
+        let (r4, ()) = tokio::join!(
+            h.provider.compact_with_instructions(Some("keep diffs")),
+            async {
+                let req = h.srv.recv_req().await;
+                assert_eq!(req["type"], "compact");
+                assert_eq!(req["customInstructions"], "keep diffs");
+                h.srv.reply_ok(&req, json!({})).await;
+            }
+        );
         r4.unwrap();
     }
 
@@ -2325,20 +2465,28 @@ mod tests {
             let r_fork = h.srv.recv_req().await;
             assert_eq!(r_fork["type"], "fork");
             assert_eq!(r_fork["entryId"], "e1");
-            h.srv.reply_ok(&r_fork, json!({ "text": "", "cancelled": false })).await;
+            h.srv
+                .reply_ok(&r_fork, json!({ "text": "", "cancelled": false }))
+                .await;
             let r_st = h.srv.recv_req().await;
             assert_eq!(r_st["type"], "get_state");
-            h.srv.reply_ok(&r_st, json!({ "sessionId": "forked-1" })).await;
+            h.srv
+                .reply_ok(&r_st, json!({ "sessionId": "forked-1" }))
+                .await;
         });
         assert_eq!(fork_res.unwrap(), "forked-1");
 
         let (clone_res, ()) = tokio::join!(h.provider.clone_session(), async {
             let r_clone = h.srv.recv_req().await;
             assert_eq!(r_clone["type"], "clone");
-            h.srv.reply_ok(&r_clone, json!({ "cancelled": false })).await;
+            h.srv
+                .reply_ok(&r_clone, json!({ "cancelled": false }))
+                .await;
             let r_st = h.srv.recv_req().await;
             assert_eq!(r_st["type"], "get_state");
-            h.srv.reply_ok(&r_st, json!({ "sessionId": "cloned-1" })).await;
+            h.srv
+                .reply_ok(&r_st, json!({ "sessionId": "cloned-1" }))
+                .await;
         });
         assert_eq!(clone_res.unwrap(), "cloned-1");
     }
@@ -2346,7 +2494,11 @@ mod tests {
     #[tokio::test]
     async fn edit_user_and_assistant_messages_dispatch_exact_rpc_commands() {
         let mut h = TestHarness::new("maho");
-        let edit_u = EditMessageBody { entry_id: "e1".into(), role: "user".into(), text: "updated user".into() };
+        let edit_u = EditMessageBody {
+            entry_id: "e1".into(),
+            role: "user".into(),
+            text: "updated user".into(),
+        };
         let (ru, ()) = tokio::join!(h.provider.edit_message(&edit_u), async {
             let req = h.srv.recv_req().await;
             assert_eq!(req["type"], "edit_user_message");
@@ -2355,7 +2507,11 @@ mod tests {
         });
         ru.unwrap();
 
-        let edit_a = EditMessageBody { entry_id: "e2".into(), role: "assistant".into(), text: "updated assistant".into() };
+        let edit_a = EditMessageBody {
+            entry_id: "e2".into(),
+            role: "assistant".into(),
+            text: "updated assistant".into(),
+        };
         let (ra, ()) = tokio::join!(h.provider.edit_message(&edit_a), async {
             let req = h.srv.recv_req().await;
             assert_eq!(req["type"], "edit_assistant_message");
@@ -2389,7 +2545,9 @@ mod tests {
             assert_eq!(req["type"], "get_media");
             assert_eq!(req["toolCallId"], "tc-1");
             assert_eq!(req["contentIndex"], 0);
-            h.srv.reply_ok(&req, json!({ "mimeType": "image/png", "data": "iVBORw0=" })).await;
+            h.srv
+                .reply_ok(&req, json!({ "mimeType": "image/png", "data": "iVBORw0=" }))
+                .await;
         });
         let blob = med.unwrap();
         assert_eq!(blob.mime_type, "image/png");
@@ -2399,24 +2557,25 @@ mod tests {
             favorite_models: Some(vec!["mahoquot/claude-opus-5-5".into()]),
             scoped_models: Some(vec!["openai/gpt-5".into()]),
         };
-        let (mp, ()) = tokio::join!(h.provider.set_model_preferences(&mp_body), async {
-            let r_avail = h.srv.recv_req().await;
-            assert_eq!(r_avail["type"], "get_available_models");
-            h.srv.reply_ok(&r_avail, json!({
+        let (mp, ()) =
+            tokio::join!(h.provider.set_model_preferences(&mp_body), async {
+                let r_avail = h.srv.recv_req().await;
+                assert_eq!(r_avail["type"], "get_available_models");
+                h.srv.reply_ok(&r_avail, json!({
                 "models": [
                     { "provider": "mahoquot", "id": "claude-opus-5-5", "name": "Opus 5.5" },
                     { "provider": "openai", "id": "gpt-5", "name": "GPT-5" }
                 ]
             })).await;
-            let r_fav = h.srv.recv_req().await;
-            assert_eq!(r_fav["type"], "set_favorite_models");
-            assert_eq!(r_fav["models"][0]["model"]["id"], "claude-opus-5-5");
-            h.srv.reply_ok(&r_fav, json!({})).await;
-            let r_sc = h.srv.recv_req().await;
-            assert_eq!(r_sc["type"], "set_scoped_models");
-            assert_eq!(r_sc["models"][0]["model"]["id"], "gpt-5");
-            h.srv.reply_ok(&r_sc, json!({})).await;
-        });
+                let r_fav = h.srv.recv_req().await;
+                assert_eq!(r_fav["type"], "set_favorite_models");
+                assert_eq!(r_fav["models"][0]["model"]["id"], "claude-opus-5-5");
+                h.srv.reply_ok(&r_fav, json!({})).await;
+                let r_sc = h.srv.recv_req().await;
+                assert_eq!(r_sc["type"], "set_scoped_models");
+                assert_eq!(r_sc["models"][0]["model"]["id"], "gpt-5");
+                h.srv.reply_ok(&r_sc, json!({})).await;
+            });
         mp.unwrap();
 
         let (cl, ()) = tokio::join!(h.provider.clear(), async {
@@ -2425,7 +2584,9 @@ mod tests {
             h.srv.reply_ok(&req, json!({ "cancelled": false })).await;
             let r_st = h.srv.recv_req().await;
             assert_eq!(r_st["type"], "get_state");
-            h.srv.reply_ok(&r_st, json!({ "sessionId": "fresh-1" })).await;
+            h.srv
+                .reply_ok(&r_st, json!({ "sessionId": "fresh-1" }))
+                .await;
         });
         assert_eq!(cl.unwrap(), "fresh-1");
     }
@@ -2436,12 +2597,17 @@ mod tests {
         let (cmds_res, ()) = tokio::join!(h.provider.commands(), async {
             let req = h.srv.recv_req().await;
             assert_eq!(req["type"], "get_commands");
-            h.srv.reply_ok(&req, json!({
-                "commands": [
-                    { "name": "compact", "source": "builtin", "syntax": "slash" },
-                    { "name": "visual-qa", "source": "skill", "syntax": "dollar" }
-                ]
-            })).await;
+            h.srv
+                .reply_ok(
+                    &req,
+                    json!({
+                        "commands": [
+                            { "name": "compact", "source": "builtin", "syntax": "slash" },
+                            { "name": "visual-qa", "source": "skill", "syntax": "dollar" }
+                        ]
+                    }),
+                )
+                .await;
         });
         let cmds = cmds_res.unwrap();
         assert_eq!(cmds.len(), 2);
@@ -2452,10 +2618,16 @@ mod tests {
     #[tokio::test]
     async fn answer_approval_maps_accept_and_decline_to_confirmed() {
         let mut h = TestHarness::new("maho");
-        h.provider.answer_approval("ap1", ApprovalDecision::Accept).await.unwrap();
+        h.provider
+            .answer_approval("ap1", ApprovalDecision::Accept)
+            .await
+            .unwrap();
         let r1 = h.srv.recv_req().await;
         assert_eq!(r1["confirmed"], true);
-        h.provider.answer_approval("ap2", ApprovalDecision::Decline).await.unwrap();
+        h.provider
+            .answer_approval("ap2", ApprovalDecision::Decline)
+            .await
+            .unwrap();
         let r2 = h.srv.recv_req().await;
         assert_eq!(r2["confirmed"], false);
     }
@@ -2463,16 +2635,24 @@ mod tests {
     #[tokio::test]
     async fn set_editor_text_emits_answered_extension_ui_prefill() {
         let mut h = TestHarness::new("maho");
-        h.srv.send_line(&json!({
-            "type": "extension_ui_request",
-            "id": "ed1",
-            "method": "set_editor_text",
-            "text": "/compact keep diff"
-        })).await;
+        h.srv
+            .send_line(&json!({
+                "type": "extension_ui_request",
+                "id": "ed1",
+                "method": "set_editor_text",
+                "text": "/compact keep diff"
+            }))
+            .await;
         let ev = h.events_rx.recv().await.unwrap();
         match ev {
             ProviderEvent::Part(PartDraft {
-                payload: PartKind::ExtensionUiRequest { method, prefill, answered, .. },
+                payload:
+                    PartKind::ExtensionUiRequest {
+                        method,
+                        prefill,
+                        answered,
+                        ..
+                    },
                 ..
             }) => {
                 assert_eq!(method, "set_editor_text");
@@ -2498,14 +2678,16 @@ mod tests {
         let mut h = TestHarness::new("maho");
         let (res, ()) = tokio::join!(h.provider.reload(), async {
             let req = h.srv.recv_req().await;
-            h.srv.send_line(&json!({
-                "id": req["id"],
-                "type": "response",
-                "command": "reload",
-                "success": false,
-                "error": "streaming",
-                "errorCode": "streaming"
-            })).await;
+            h.srv
+                .send_line(&json!({
+                    "id": req["id"],
+                    "type": "response",
+                    "command": "reload",
+                    "success": false,
+                    "error": "streaming",
+                    "errorCode": "streaming"
+                }))
+                .await;
         });
         assert!(res.unwrap_err().to_string().contains("streaming"));
     }

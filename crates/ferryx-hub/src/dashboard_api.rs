@@ -1373,7 +1373,12 @@ pub async fn status(State(state): State<HttpState>) -> Json<Value> {
         "sessions": sessions,
         "cronJobs": jobs,
         "status": status,
-        "model": crate::hub_env::var("OMON_DEFAULT_MODEL").ok(),
+        "model": crate::model_policy::recorded(&state.pool)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|probe| probe.models)
+            .map(|models| models.default_model),
         "uptime_seconds": started().elapsed().as_secs(),
         "active_sessions": 0,
         "busy_sessions": 0,
@@ -1846,10 +1851,8 @@ mod tests {
                 .unwrap();
         assert_eq!(delivery, "[]", "delivery follows the new payload");
 
-        assert_eq!(
-            updated["model"],
-            json!(crate::model_policy::background_model())
-        );
+        // No override: the job runs on mhc's default model, which the hub does not name.
+        assert!(updated["model"].is_null());
         assert!(updated["model_override"].is_null());
         let (status, chosen) = call(
             &app,
@@ -1910,10 +1913,7 @@ mod tests {
         )
         .await;
         assert!(cleared["model_override"].is_null());
-        assert_eq!(
-            cleared["model"],
-            json!(crate::model_policy::background_model())
-        );
+        assert!(cleared["model"].is_null());
 
         let (_, paused) = call(&app, "POST", "/api/cron/jobs/daily/pause", None, &[]).await;
         assert_eq!(paused["enabled"], false);

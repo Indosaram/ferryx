@@ -6,9 +6,13 @@ use std::task::Poll;
 async fn poll_pending<F: Future>(future: Pin<&mut F>) {
     let mut future = future;
     std::future::poll_fn(|cx| {
-        assert!(future.as_mut().poll(cx).is_pending(), "worker exited instead of idling");
+        assert!(
+            future.as_mut().poll(cx).is_pending(),
+            "worker exited instead of idling"
+        );
         Poll::Ready(())
-    }).await;
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -35,7 +39,9 @@ async fn empty_bootstrap_remains_alive_for_arrivals() {
     starts.try_recv().unwrap().send(Ok(0)).unwrap();
     poll_pending(worker.as_mut()).await;
     token.cancel();
-    tokio::time::timeout(Duration::from_secs(1), worker).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), worker)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -51,7 +57,9 @@ async fn in_flight_notification_is_retained_and_repeated_wakes_coalesce() {
     }));
     poll_pending(worker.as_mut()).await;
     let first = starts.try_recv().unwrap();
-    for _ in 0..10 { wake.notify_one(); }
+    for _ in 0..10 {
+        wake.notify_one();
+    }
     first.send(Ok(0)).unwrap();
     poll_pending(worker.as_mut()).await;
     starts.try_recv().unwrap().send(Ok(0)).unwrap();
@@ -59,7 +67,9 @@ async fn in_flight_notification_is_retained_and_repeated_wakes_coalesce() {
     assert!(starts.try_recv().is_err());
     stop.store(true, Ordering::SeqCst);
     wake.notify_one();
-    tokio::time::timeout(Duration::from_secs(1), worker).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), worker)
+        .await
+        .unwrap();
     assert!(starts.try_recv().is_err());
 }
 
@@ -68,20 +78,32 @@ async fn stopped_generation_notification_cannot_wake_replacement() {
     let registry = SyncRegistry::default();
     let old = Arc::new(tokio::sync::Notify::new());
     let old_stop = Arc::new(AtomicBool::new(false));
-    registry.insert_backfill("account".into(), WorkerHandle {
-        stop: Arc::clone(&old_stop), tasks: vec![], wake: Some(Arc::clone(&old)),
-    });
+    registry.insert_backfill(
+        "account".into(),
+        WorkerHandle {
+            stop: Arc::clone(&old_stop),
+            tasks: vec![],
+            wake: Some(Arc::clone(&old)),
+        },
+    );
     let captured = registry.backfill_wake("account").unwrap();
     registry.stop_account("account");
     assert!(registry.backfill_wake("account").is_none());
     let current = Arc::new(tokio::sync::Notify::new());
-    registry.insert_backfill("account".into(), WorkerHandle {
-        stop: Arc::new(AtomicBool::new(false)), tasks: vec![], wake: Some(Arc::clone(&current)),
-    });
+    registry.insert_backfill(
+        "account".into(),
+        WorkerHandle {
+            stop: Arc::new(AtomicBool::new(false)),
+            tasks: vec![],
+            wake: Some(Arc::clone(&current)),
+        },
+    );
     captured.notify_one();
     let mut new_notification = Box::pin(current.notified());
     poll_pending(new_notification.as_mut()).await;
     assert!(old_stop.load(Ordering::SeqCst));
     registry.backfill_wake("account").unwrap().notify_one();
-    tokio::time::timeout(Duration::from_secs(1), new_notification).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), new_notification)
+        .await
+        .unwrap();
 }

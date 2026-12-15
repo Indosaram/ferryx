@@ -25,7 +25,7 @@ pub const WAYLAND_FALLBACK_MESSAGE: &str =
 
 pub fn configure(command: &mut std::process::Command, parent: isize) {
     if parent == OFFSCREEN_PARENT {
-        command.arg("--ferryx-osr");
+        command.arg(super::OSR_SWITCH);
     } else {
         command.arg(format!("--ferryx-parent-xid={parent}"));
     }
@@ -33,7 +33,9 @@ pub fn configure(command: &mut std::process::Command, parent: isize) {
 
 /// What the engine of `window` is started with: its X window id, or [`OFFSCREEN_PARENT`] on a
 /// native Wayland window that can show off-screen tabs. The error says why neither works.
-pub fn engine_parent<R: tauri::Runtime>(window: &tauri::Window<R>) -> Result<isize, OffscreenUnavailable> {
+pub fn engine_parent<R: tauri::Runtime>(
+    window: &tauri::Window<R>,
+) -> Result<isize, OffscreenUnavailable> {
     if let Some(xid) = parent_xid(window) {
         return Ok(xid);
     }

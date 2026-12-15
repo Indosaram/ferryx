@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # Claim file: $FERRYX_BUILD_LOCKDIR/<host>, default /tmp/ferryx-build-host-locks.
-#   pid <pid>
-#   until <epoch>
+#   pid <pid>       the only claim this code writes: held exactly while <pid> lives
+#   until <epoch>   written only by an older picker; read as held until it runs out
+# A claim always names the live process driving the build, so whether a host is in use
+# is answered by the claim itself, never by asking whoever took it. What outlives that
+# process - a remote command still running after its driver died - is seen on the host
+# instead: every command build-remote.sh starts keeps a heartbeat there (see
+# fx_remote_run_script), and the picker skips a slot whose heartbeat is fresh.
 # A host with `slots=<n>` in the roster takes up to n claims: slot 1 keeps the bare
 # <host> name an older picker reads, slot k>1 is <host>@<k>. Every slot is its own
 # claim with its own guard, so each guarantee below holds per slot.
@@ -35,14 +40,21 @@ fx_pid_alive() {
 # Roster field parsing shared by the picker. A roster line is
 #   <name> <transport> <target> [<free-disk-gb> [<free-ram-gb>]] [priority=<n>]
 # Bare numbers take the two floors positionally; `priority=<n>` and `slots=<n>`
-# may appear anywhere in the tail. fx_roster_fields sets MD/MR/PRIO/SLOTS/FLOORS in
+# may appear anywhere in the tail. fx_roster_fields sets MD/MR/PRIO/SLOTS/FLOORS/OS in
 # the caller. SLOTS is how many builds the host takes at once, 1 unless set to n>=1.
+# OS is the line's `os=<linux|darwin|windows>` field (`os=win32` = windows), empty when absent or invalid.
 fx_roster_fields() {
   local tok
-  MD=${MIN_DISK_GB:-15}; MR=${MIN_FREE_GB:-8}; PRIO=0; SLOTS=1; FLOORS=0
+  MD=${MIN_DISK_GB:-15}; MR=${MIN_FREE_GB:-8}; PRIO=0; SLOTS=1; FLOORS=0; OS=
   for tok in "$@"; do
     case "$tok" in
       '')
+        ;;
+      os=linux|os=darwin|os=windows)
+        OS=${tok#os=}
+        ;;
+      os=win32)
+        OS=windows
         ;;
       priority=*)
         PRIO=${tok#priority=}
@@ -62,11 +74,32 @@ fx_roster_fields() {
   done
 }
 
+# fx_transport_os <transport>: the OS a roster line without `os=` runs, from its transport.
+# Prints nothing when the transport does not fix it: a relay host can be any OS (the
+# picker asks it), and an unknown transport (salad, sbx, ...) is no OS at all.
+fx_transport_os() {
+  case "${1:-}" in
+    ssh-darwin) echo darwin ;;
+    ssh-win32) echo windows ;;
+    ssh-unix|instabox|cloud) echo linux ;;
+  esac
+}
+
+# fx_uname_os <uname -s output>: linux, darwin or windows; nothing for anything else.
+fx_uname_os() {
+  case "${1:-}" in
+    Linux) echo linux ;;
+    Darwin) echo darwin ;;
+    MINGW*|MSYS*|CYGWIN*|Windows_NT) echo windows ;;
+  esac
+}
+
 # fx_roster_better <candidate-priority> <candidate-score> <best-priority> <best-score>
 # A higher priority wins over a lower load; equal priorities compare load.
 fx_roster_better() {
   [ "$1" -gt "$3" ] || { [ "$1" -eq "$3" ] && [ "$2" -lt "$4" ]; }
 }
+
 fx_valid_host() {
   local h=${1:-}
   [ -n "$h" ] || return 1
@@ -113,18 +146,6 @@ fx_claim_names() {
     fx_valid_claim "$n" && printf '%s\n' "$n"
   done
   return 0
-}
-
-# fx_slot_lease_epoch <epoch> <slot> <slots> -> the first epoch at or after <epoch>
-# congruent to slot-1 modulo slots. A lease's epoch is its release token, so two live
-# leases on one host must never share one: each slot owns a residue, which keeps
-# them apart without any coordination between acquirers. A single-slot host keeps
-# <epoch> exactly. (Changing a host's slot count while leases are live can break
-# the residue pattern until those leases end.)
-fx_slot_lease_epoch() {
-  local e=$1 k=$2 n=$3
-  [ "$n" -gt 1 ] || { printf '%s\n' "$e"; return 0; }
-  printf '%s\n' $(( e + ((k - 1 - e % n) % n + n) % n ))
 }
 
 # fx_claim_find_owned <host> <pid> -> the name of the slot that pid's claim holds.
@@ -451,30 +472,6 @@ fx_claim_acquire() {
   return 2
 }
 
-# fx_claim_renew <host> <owner> <payload> -> 0 renewed, 1 not ours or error.
-# Trades the caller's own pid lease for another claim - normally a wall-clock lease,
-# when the run stops but its remote command may still be working. Ownership is
-# checked under the guard and the new claim replaces the old one by rename, so the
-# name never goes free and another run cannot slip in between. A claim that is no
-# longer this pid's is left exactly as it is.
-fx_claim_renew() {
-  local host=${1:-} owner=${2:-} payload=${3:-} dir f tmp rc=1
-  fx_valid_claim "$host" || return 1
-  [ -n "$owner" ] || return 1
-  dir=$(fx_lockdir); f=$dir/$host
-  fx_claim_owned_file "$f" "$owner" || return 1
-  fx_claim_guard "$host" || return 1
-  if fx_claim_owned_file "$f" "$owner"; then
-    tmp=$(mktemp "$dir/.$host.new.XXXXXX" 2>/dev/null)
-    if [ -n "$tmp" ] && printf '%s\n' "$payload" >"$tmp" 2>/dev/null; then
-      mv -f "$tmp" "$f" 2>/dev/null && rc=0
-    fi
-    [ -n "$tmp" ] && rm -f "$tmp" 2>/dev/null
-  fi
-  fx_claim_unguard "$host"
-  return "$rc"
-}
-
 # fx_claim_release <host> <owner-pid|-> [lease-epoch] -> 0 released or nothing to release,
 # 5 refused, 1 error.
 # Only the pid named in a claim may release it, and the compare plus the rename
@@ -527,6 +524,40 @@ fx_quote_argv() {
   local out="" a
   for a in "$@"; do out="$out$(fx_shquote "$a") "; done
   printf '%s' "${out% }"
+}
+
+# Remote run heartbeats. A command build-remote.sh starts on a host writes the current
+# epoch to $FX_RUN_DIR/<claim> every FX_RUN_BEAT seconds for exactly as long as the
+# command runs, and removes the file when it ends. The picker reads these on the host
+# itself, so a command that outlives its local driver (killed client, dropped link)
+# keeps its slot busy for every picker on every machine until it really ends, and no
+# wall-clock lease has to guess how long that is. A heartbeat older than FX_RUN_FRESH
+# belongs to a run that died without cleaning up, and the picker deletes it.
+# /tmp is the same directory for Git Bash and PowerShell on Windows (%TEMP%).
+# FERRYX_BUILD_RUN_DIR moves it for tests; the Windows probe always reads %TEMP%.
+FX_RUN_DIR=${FERRYX_BUILD_RUN_DIR:-/tmp/ferryx-build-runs}
+FX_RUN_BEAT=20
+FX_RUN_FRESH=90
+
+# fx_remote_run_script <claim> <command> -> a bash script that runs <command> under
+# that claim's heartbeat and exits with <command>'s status. The command gets /dev/null
+# as stdin: transports feed the script itself on stdin, which the command must not eat.
+fx_remote_run_script() {
+  local claim=$1 cmd=$2
+  cat <<SCRIPT
+fx_rd=$FX_RUN_DIR; fx_m=\$fx_rd/$claim
+mkdir -p "\$fx_rd" 2>/dev/null
+date +%s >"\$fx_m" 2>/dev/null
+(
+$cmd
+) </dev/null &
+fx_p=\$!
+( while kill -0 "\$fx_p" 2>/dev/null; do date +%s >"\$fx_rd/.$claim.\$\$" 2>/dev/null && mv -f "\$fx_rd/.$claim.\$\$" "\$fx_m" 2>/dev/null; sleep $FX_RUN_BEAT; done ) </dev/null >/dev/null 2>&1 &
+fx_h=\$!
+wait "\$fx_p"; fx_s=\$?
+kill "\$fx_h" 2>/dev/null; rm -f "\$fx_m" "\$fx_rd/.$claim."*
+exit "\$fx_s"
+SCRIPT
 }
 
 fx_marker_status() {

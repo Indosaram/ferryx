@@ -266,7 +266,7 @@ tauri-plugin-global-shortcut = { version = "~2.3", optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 ferryx-rd-decode = { path = "../crates/ferryx-rd/ferryx-rd-decode", optional = true, features = ["ffmpeg", "videotoolbox"] }
 security-framework = "3.7.0"
-objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFString", "CFURL", "CFBase", "CFAttributedString", "CFDictionary"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFString", "CFURL", "CFBase", "CFAttributedString", "CFDictionary", "CFArray", "CFNumber"] }
 objc2-core-text = { version = "0.3", default-features = false, features = ["std", "CTFont", "CTFontDescriptor", "CTFontTraits", "CTLine", "CTStringAttributes"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGGeometry"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAMetalLayer"] }
@@ -377,6 +377,8 @@ windows-sys = { version = "0.59", default-features = false, features = [
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",
+    "Win32_System_Power",
+    "Win32_System_SystemServices",
     "Win32_System_SystemInformation",
     "Win32_Security",
     "Win32_System_Diagnostics_ToolHelp",

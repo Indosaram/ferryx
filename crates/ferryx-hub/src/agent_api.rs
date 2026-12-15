@@ -343,8 +343,7 @@ async fn lane_action(
     }
     let note = body.note.or(body.text).unwrap_or_else(|| action.to_owned());
     if let Err(error) =
-        crate::lanes::actions::apply_lane_action(&state.pool, &key, action, &note, body.force)
-            .await
+        crate::lanes::actions::apply_lane_action(&state.pool, &key, action, &note, body.force).await
     {
         return fail(StatusCode::CONFLICT, error);
     }
@@ -437,7 +436,9 @@ async fn requests(State(state): State<AgentState>) -> Reply {
 
 fn snapshot_value((machine, snapshot): &Snapshot) -> Value {
     match snapshot {
-        Ok(sessions) => json!({"machine": machine, "ok": true, "error": null, "sessions": sessions}),
+        Ok(sessions) => {
+            json!({"machine": machine, "ok": true, "error": null, "sessions": sessions})
+        }
         Err(error) => json!({"machine": machine, "ok": false, "error": error, "sessions": []}),
     }
 }
@@ -455,8 +456,13 @@ async fn sessions(State(state): State<AgentState>, Query(query): Query<SessionsQ
     let snapshots = match state.control() {
         Some(control) => {
             let paired = crate::sessions::live::paired();
-            crate::sessions::live::snapshots_on(control.as_ref(), &state.pool, paired.as_deref(), refresh)
-                .await
+            crate::sessions::live::snapshots_on(
+                control.as_ref(),
+                &state.pool,
+                paired.as_deref(),
+                refresh,
+            )
+            .await
         }
         None => Vec::new(),
     };
@@ -492,8 +498,14 @@ async fn session_send(
     let text = body.get("text").and_then(Value::as_str).unwrap_or("");
     let paired = crate::sessions::live::paired();
     session_result(
-        crate::sessions::live::send_on(control.as_ref(), paired.as_deref(), &machine, &session_id, text)
-            .await,
+        crate::sessions::live::send_on(
+            control.as_ref(),
+            paired.as_deref(),
+            &machine,
+            &session_id,
+            text,
+        )
+        .await,
     )
 }
 
@@ -506,8 +518,13 @@ async fn session_interrupt(
     };
     let paired = crate::sessions::live::paired();
     session_result(
-        crate::sessions::live::interrupt_on(control.as_ref(), paired.as_deref(), &machine, &session_id)
-            .await,
+        crate::sessions::live::interrupt_on(
+            control.as_ref(),
+            paired.as_deref(),
+            &machine,
+            &session_id,
+        )
+        .await,
     )
 }
 

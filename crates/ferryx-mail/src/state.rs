@@ -255,7 +255,10 @@ impl SyncRegistry {
     }
 
     pub(crate) fn backfill_wake(&self, account_id: &str) -> Option<Arc<tokio::sync::Notify>> {
-        let map = self.backfill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let map = self
+            .backfill
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.get(account_id)
             .filter(|handle| !handle.stop.load(std::sync::atomic::Ordering::SeqCst))
             .and_then(|handle| handle.wake.as_ref().map(Arc::clone))
@@ -267,7 +270,9 @@ impl SyncRegistry {
         expected_stop: &Arc<AtomicBool>,
         persist: impl FnOnce() -> Result<T>,
     ) -> Result<Option<T>> {
-        let map = self.backfill.lock()
+        let map = self
+            .backfill
+            .lock()
             .map_err(|_| MailFfiError::Internal("backfill registry lock poisoned".into()))?;
         let Some(handle) = map.get(account_id) else {
             return Ok(None);
@@ -531,8 +536,8 @@ pub fn cancellation_store() -> &'static CancellationStore {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod sync_registry_tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn live_handle() -> WorkerHandle {
         WorkerHandle {
@@ -584,12 +589,17 @@ mod sync_registry_tests {
             wake: None,
         };
         tokio::time::timeout(Duration::from_secs(5), &mut handle.tasks[0])
-            .await.unwrap().unwrap();
+            .await
+            .unwrap()
+            .unwrap();
         assert!(reg.ensure_sync("acc", move || {
             c.fetch_add(1, Ordering::SeqCst);
             handle
         }));
-        assert!(!reg.is_sync_running("acc"), "finished worker must be treated as NOT running");
+        assert!(
+            !reg.is_sync_running("acc"),
+            "finished worker must be treated as NOT running"
+        );
 
         let c = Arc::clone(&spawned);
         assert!(

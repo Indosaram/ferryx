@@ -99,9 +99,13 @@ pub fn agent_management_supported() -> bool {
     {
         agent_management_supported_for(
             crate::daemon::server::is_dev_runtime(),
-            ["FERRYX_DATA_DIR", "FERRYX_RUNTIME_DIR", "FERRYX_SESSION_DIR"]
-                .iter()
-                .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty())),
+            [
+                "FERRYX_DATA_DIR",
+                "FERRYX_RUNTIME_DIR",
+                "FERRYX_SESSION_DIR",
+            ]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty())),
         )
     }
     #[cfg(not(target_os = "macos"))]
@@ -236,7 +240,10 @@ pub fn launchctl_print_arguments(print: &str) -> Option<Vec<String>> {
         // `launchctl print` writes one argument per line without quotes; some versions quote an
         // argument that contains a space. Both shapes are accepted, and only a quoted argument
         // needs unescaping.
-        let argument = match line.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+        let argument = match line
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+        {
             Some(quoted) => quoted.replace("\\\"", "\""),
             None => line.to_string(),
         };
@@ -438,7 +445,10 @@ pub(crate) mod generation {
                 return None;
             }
             let path = PathBuf::from(override_path);
-            if path.extension().is_some_and(|extension| extension == "plist") {
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "plist")
+            {
                 return path.parent().map(Path::to_path_buf);
             }
             return Some(path);
@@ -499,7 +509,9 @@ pub(crate) mod generation {
     /// The `EnvironmentVariables` of this generation's job, from `env`: empty unless the job is
     /// QA-named; then the non-empty, single-line UTF-8 values of [`QA_JOB_ENV`] and
     /// [`QA_JOB_BARRIER_ENV`], in that fixed order so an unchanged env renders identical bytes.
-    pub(crate) fn qa_job_environment(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<(String, String)> {
+    pub(crate) fn qa_job_environment(
+        env: &dyn Fn(&str) -> Option<OsString>,
+    ) -> Vec<(String, String)> {
         let value = |key: &str| {
             env(key)
                 .and_then(|value| value.into_string().ok())
@@ -516,7 +528,9 @@ pub(crate) mod generation {
     }
 
     fn plist_escape(text: &str) -> String {
-        text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
     }
 
     /// Inserts an `EnvironmentVariables` dict before `RunAtLoad`; an empty list leaves the plist
@@ -640,7 +654,10 @@ pub(crate) mod generation {
 
     /// Generation plists `<base>.<key>.plist` in `dir`, sorted by label. The legacy single-job
     /// `<base>.plist` is not a generation.
-    pub(crate) fn generation_plists(dir: &Path, base: &str) -> Result<Vec<(String, PathBuf)>, String> {
+    pub(crate) fn generation_plists(
+        dir: &Path,
+        base: &str,
+    ) -> Result<Vec<(String, PathBuf)>, String> {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -707,11 +724,13 @@ pub(crate) mod generation {
             }
             changed |= disable_login_autostart(&path)?;
             match print_job(launchctl, uid, &label) {
-                JobState::NotRegistered | JobState::RegisteredIdle => match fs::remove_file(&path) {
-                    Ok(()) => changed = true,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(format!("Failed to remove {}: {e}", path.display())),
-                },
+                JobState::NotRegistered | JobState::RegisteredIdle => {
+                    match fs::remove_file(&path) {
+                        Ok(()) => changed = true,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(format!("Failed to remove {}: {e}", path.display())),
+                    }
+                }
                 JobState::Running { .. } | JobState::Unverifiable { .. } => {}
             }
         }
@@ -746,7 +765,8 @@ pub(crate) mod generation {
             return Ok(changed);
         }
         match print_job(launchctl, uid, label) {
-            JobState::NotRegistered | JobState::RegisteredIdle => match fs::remove_file(plist_path) {
+            JobState::NotRegistered | JobState::RegisteredIdle => match fs::remove_file(plist_path)
+            {
                 Ok(()) => changed = true,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("Failed to remove {}: {e}", plist_path.display())),
@@ -884,7 +904,10 @@ mod tests {
             "<key>StandardErrorPath</key>\n    <string>{}</string>",
             stderr_path.display()
         )));
-        assert!(!plist.contains("/tmp/"), "agent output must not live in /tmp: {plist}");
+        assert!(
+            !plist.contains("/tmp/"),
+            "agent output must not live in /tmp: {plist}"
+        );
     }
 
     #[test]
@@ -937,7 +960,13 @@ mod tests {
         }
 
         impl FakeLaunchctl {
-            fn with_print(mut self, label: &str, success: bool, stdout: &str, stderr: &str) -> Self {
+            fn with_print(
+                mut self,
+                label: &str,
+                success: bool,
+                stdout: &str,
+                stderr: &str,
+            ) -> Self {
                 self.prints.insert(
                     format!("gui/{UID}/{label}"),
                     LaunchctlOutput {
@@ -949,30 +978,58 @@ mod tests {
                 self
             }
             fn not_registered(self, label: &str) -> Self {
-                self.with_print(label, false, "", "Bad request.\nCould not find service \"x\" in domain for user gui: 501\n")
+                self.with_print(
+                    label,
+                    false,
+                    "",
+                    "Bad request.\nCould not find service \"x\" in domain for user gui: 501\n",
+                )
             }
             fn running(self, label: &str, pid: u32) -> Self {
-                self.with_print(label, true, &format!("{label} = {{\n\tstate = running\n\tpid = {pid}\n}}\n"), "")
+                self.with_print(
+                    label,
+                    true,
+                    &format!("{label} = {{\n\tstate = running\n\tpid = {pid}\n}}\n"),
+                    "",
+                )
             }
             fn idle(self, label: &str) -> Self {
-                self.with_print(label, true, &format!("{label} = {{\n\tstate = not running\n\tlast exit code = 0\n}}\n"), "")
+                self.with_print(
+                    label,
+                    true,
+                    &format!("{label} = {{\n\tstate = not running\n\tlast exit code = 0\n}}\n"),
+                    "",
+                )
             }
             fn calls(&self) -> Vec<Vec<String>> {
                 self.calls.borrow().clone()
             }
             /// Every call that is not a read-only `print`.
             fn mutations(&self) -> Vec<Vec<String>> {
-                self.calls().into_iter().filter(|call| call[0] != "print").collect()
+                self.calls()
+                    .into_iter()
+                    .filter(|call| call[0] != "print")
+                    .collect()
             }
         }
 
         impl Launchctl for FakeLaunchctl {
             fn run(&self, args: &[&str]) -> io::Result<LaunchctlOutput> {
-                self.calls.borrow_mut().push(args.iter().map(|arg| arg.to_string()).collect());
+                self.calls
+                    .borrow_mut()
+                    .push(args.iter().map(|arg| arg.to_string()).collect());
                 if args[0] == "print" {
-                    return self.prints.get(args[1]).cloned().ok_or_else(|| io::Error::other("unscripted print"));
+                    return self
+                        .prints
+                        .get(args[1])
+                        .cloned()
+                        .ok_or_else(|| io::Error::other("unscripted print"));
                 }
-                Ok(LaunchctlOutput { success: true, stdout: String::new(), stderr: String::new() })
+                Ok(LaunchctlOutput {
+                    success: true,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
             }
         }
 
@@ -981,7 +1038,9 @@ mod tests {
             GenerationJob {
                 plist_path: dir.join(format!("{label}.plist")),
                 label,
-                executable: dir.join(format!("daemon-runtime/{KEY}/Ferryx Daemon.app/Contents/MacOS/ferryx")),
+                executable: dir.join(format!(
+                    "daemon-runtime/{KEY}/Ferryx Daemon.app/Contents/MacOS/ferryx"
+                )),
                 log_dir: dir.join("logs"),
                 environment: Vec::new(),
             }
@@ -995,7 +1054,10 @@ mod tests {
                     matches!(call[0].as_str(), "print" | "bootstrap" | "kickstart"),
                     "forbidden launchctl call {call:?}"
                 );
-                assert!(!call.iter().any(|arg| arg == "-k"), "kickstart -k kills the running job: {call:?}");
+                assert!(
+                    !call.iter().any(|arg| arg == "-k"),
+                    "kickstart -k kills the running job: {call:?}"
+                );
             }
         }
 
@@ -1006,17 +1068,32 @@ mod tests {
             let plist = job.render(true);
             assert!(plist.contains(&format!("<string>{BASE}.{KEY}</string>")));
             assert!(plist.contains(&format!("<string>{}</string>", job.executable.display())));
-            assert_eq!(plist_program(&plist), Some(job.executable.to_str().unwrap()));
+            assert_eq!(
+                plist_program(&plist),
+                Some(job.executable.to_str().unwrap())
+            );
             assert!(plist.contains("<key>AbandonProcessGroup</key>\n    <true/>"));
             assert!(plist.contains("<key>ProcessType</key>\n    <string>Interactive</string>"));
             assert!(plist.contains("<key>SuccessfulExit</key>\n        <false/>"));
             assert!(plist.contains("<key>RunAtLoad</key>\n    <true/>"));
-            assert!(job.render(false).contains("<key>RunAtLoad</key>\n    <false/>"));
-            assert!(!plist.contains("EnvironmentVariables"), "a non-QA job carries no environment");
+            assert!(job
+                .render(false)
+                .contains("<key>RunAtLoad</key>\n    <false/>"));
+            assert!(
+                !plist.contains("EnvironmentVariables"),
+                "a non-QA job carries no environment"
+            );
         }
 
-        fn env_from(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> {
-            move |key| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| std::ffi::OsString::from(v))
+        fn env_from(
+            pairs: &'static [(&'static str, &'static str)],
+        ) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+            move |key| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            }
         }
 
         #[test]
@@ -1030,7 +1107,10 @@ mod tests {
                 ("FERRYX_QA_RUN_ID", "run-1"),
                 ("PATH", "/usr/bin"),
             ];
-            assert!(qa_job_environment(&env_from(ISOLATED)).is_empty(), "no QA name, no forwarding");
+            assert!(
+                qa_job_environment(&env_from(ISOLATED)).is_empty(),
+                "no QA name, no forwarding"
+            );
 
             const QA: &[(&str, &str)] = &[
                 ("FERRYX_DAEMON_SUPERVISOR_NAME", "ferryx-qa-run-1"),
@@ -1045,34 +1125,80 @@ mod tests {
             ];
             let environment = qa_job_environment(&env_from(QA));
             let keys: Vec<&str> = environment.iter().map(|(k, _)| k.as_str()).collect();
-            let mut expected = vec!["FERRYX_DATA_DIR", "FERRYX_RUNTIME_DIR", "FERRYX_DAEMON_SUPERVISOR_NAME"];
+            let mut expected = vec![
+                "FERRYX_DATA_DIR",
+                "FERRYX_RUNTIME_DIR",
+                "FERRYX_DAEMON_SUPERVISOR_NAME",
+            ];
             if cfg!(feature = "local-split-qa") {
-                expected.extend(["FERRYX_QA_BARRIER_DIR", "FERRYX_QA_RUN_ID", "FERRYX_QA_FAULT"]);
+                expected.extend([
+                    "FERRYX_QA_BARRIER_DIR",
+                    "FERRYX_QA_RUN_ID",
+                    "FERRYX_QA_FAULT",
+                ]);
             }
             assert_eq!(keys, expected, "only the allowlist, empty values dropped");
 
             let dir = tempfile::tempdir().unwrap();
-            let qa_job = GenerationJob { environment, ..job(dir.path()) };
+            let qa_job = GenerationJob {
+                environment,
+                ..job(dir.path())
+            };
             let plist = qa_job.render(true);
             assert!(plist.contains("<key>EnvironmentVariables</key>\n    <dict>\n        <key>FERRYX_DATA_DIR</key>\n        <string>/qa/data</string>"));
             assert!(plist.contains("<string>/qa/run &amp; &lt;x&gt;</string>"));
             assert!(!plist.contains("secret") && !plist.contains("/usr/bin"));
             assert!(plist.contains("    </dict>\n    <key>RunAtLoad</key>\n    <true/>"));
-            assert_eq!(plist_program(&plist), Some(qa_job.executable.to_str().unwrap()));
+            assert_eq!(
+                plist_program(&plist),
+                Some(qa_job.executable.to_str().unwrap())
+            );
             // Opt-out rewriting still finds RunAtLoad after the inserted dict.
-            assert!(qa_job.render(false).contains("<key>RunAtLoad</key>\n    <false/>"));
+            assert!(qa_job
+                .render(false)
+                .contains("<key>RunAtLoad</key>\n    <false/>"));
         }
 
         #[test]
         fn launchctl_print_maps_to_job_states() {
-            let ok = |stdout: &str| Ok(LaunchctlOutput { success: true, stdout: stdout.into(), stderr: String::new() });
-            let failed = |stderr: &str| Ok(LaunchctlOutput { success: false, stdout: String::new(), stderr: stderr.into() });
-            assert_eq!(job_state_from_print(failed("Could not find service \"x\" in domain")), JobState::NotRegistered);
-            assert_eq!(job_state_from_print(ok("x = {\n\tpid = 4242\n}")), JobState::Running { pid: 4242 });
-            assert_eq!(job_state_from_print(ok("x = {\n\tstate = not running\n}")), JobState::RegisteredIdle);
-            assert!(matches!(job_state_from_print(failed("Operation not permitted")), JobState::Unverifiable { .. }));
-            assert!(matches!(job_state_from_print(ok("\tpid = nope")), JobState::Unverifiable { .. }));
-            assert!(matches!(job_state_from_print(Err(io::Error::other("spawn failed"))), JobState::Unverifiable { .. }));
+            let ok = |stdout: &str| {
+                Ok(LaunchctlOutput {
+                    success: true,
+                    stdout: stdout.into(),
+                    stderr: String::new(),
+                })
+            };
+            let failed = |stderr: &str| {
+                Ok(LaunchctlOutput {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: stderr.into(),
+                })
+            };
+            assert_eq!(
+                job_state_from_print(failed("Could not find service \"x\" in domain")),
+                JobState::NotRegistered
+            );
+            assert_eq!(
+                job_state_from_print(ok("x = {\n\tpid = 4242\n}")),
+                JobState::Running { pid: 4242 }
+            );
+            assert_eq!(
+                job_state_from_print(ok("x = {\n\tstate = not running\n}")),
+                JobState::RegisteredIdle
+            );
+            assert!(matches!(
+                job_state_from_print(failed("Operation not permitted")),
+                JobState::Unverifiable { .. }
+            ));
+            assert!(matches!(
+                job_state_from_print(ok("\tpid = nope")),
+                JobState::Unverifiable { .. }
+            ));
+            assert!(matches!(
+                job_state_from_print(Err(io::Error::other("spawn failed"))),
+                JobState::Unverifiable { .. }
+            ));
         }
 
         #[test]
@@ -1080,13 +1206,21 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let job = job(dir.path());
             let launchctl = FakeLaunchctl::default().not_registered(&job.label);
-            let outcome = ensure_generation_job(&launchctl, UID, &job, &OwnerState::Absent, true).unwrap();
+            let outcome =
+                ensure_generation_job(&launchctl, UID, &job, &OwnerState::Absent, true).unwrap();
             assert_eq!(outcome, EnsureOutcome::Bootstrapped);
             assert_eq!(
                 launchctl.mutations(),
-                vec![vec!["bootstrap".to_string(), format!("gui/{UID}"), job.plist_path.to_string_lossy().into_owned()]]
+                vec![vec![
+                    "bootstrap".to_string(),
+                    format!("gui/{UID}"),
+                    job.plist_path.to_string_lossy().into_owned()
+                ]]
             );
-            assert_eq!(fs::read_to_string(&job.plist_path).unwrap(), job.render(true));
+            assert_eq!(
+                fs::read_to_string(&job.plist_path).unwrap(),
+                job.render(true)
+            );
         }
 
         #[test]
@@ -1094,10 +1228,20 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let job = job(dir.path());
             let launchctl = FakeLaunchctl::default().idle(&job.label);
-            let outcome = ensure_generation_job(&launchctl, UID, &job, &OwnerState::Absent, true).unwrap();
+            let outcome =
+                ensure_generation_job(&launchctl, UID, &job, &OwnerState::Absent, true).unwrap();
             assert_eq!(outcome, EnsureOutcome::Kickstarted);
-            assert_eq!(launchctl.mutations(), vec![vec!["kickstart".to_string(), format!("gui/{UID}/{}", job.label)]]);
-            assert!(!job.plist_path.exists(), "a kickstart must not rewrite the plist");
+            assert_eq!(
+                launchctl.mutations(),
+                vec![vec![
+                    "kickstart".to_string(),
+                    format!("gui/{UID}/{}", job.label)
+                ]]
+            );
+            assert!(
+                !job.plist_path.exists(),
+                "a kickstart must not rewrite the plist"
+            );
             assert_never_stops(&launchctl.calls());
         }
 
@@ -1106,8 +1250,12 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let job = job(dir.path());
             let launchctl = FakeLaunchctl::default().running(&job.label, 4242);
-            let outcome = ensure_generation_job(&launchctl, UID, &job, &OwnerState::Absent, true).unwrap();
-            assert_eq!(outcome, EnsureOutcome::Untouched(JobState::Running { pid: 4242 }));
+            let outcome =
+                ensure_generation_job(&launchctl, UID, &job, &OwnerState::Absent, true).unwrap();
+            assert_eq!(
+                outcome,
+                EnsureOutcome::Untouched(JobState::Running { pid: 4242 })
+            );
             assert!(launchctl.mutations().is_empty());
             assert!(!job.plist_path.exists());
         }
@@ -1116,14 +1264,27 @@ mod tests {
         fn unverifiable_job_gets_zero_launchctl_mutations() {
             let dir = tempfile::tempdir().unwrap();
             let job = job(dir.path());
-            let launchctl = FakeLaunchctl::default().with_print(&job.label, false, "", "Operation not permitted");
-            let outcome = ensure_generation_job(&launchctl, UID, &job, &OwnerState::Absent, true).unwrap();
-            assert!(matches!(outcome, EnsureOutcome::Untouched(JobState::Unverifiable { .. })));
+            let launchctl = FakeLaunchctl::default().with_print(
+                &job.label,
+                false,
+                "",
+                "Operation not permitted",
+            );
+            let outcome =
+                ensure_generation_job(&launchctl, UID, &job, &OwnerState::Absent, true).unwrap();
+            assert!(matches!(
+                outcome,
+                EnsureOutcome::Untouched(JobState::Unverifiable { .. })
+            ));
             assert!(launchctl.mutations().is_empty());
             // A print that cannot even run is unverifiable too.
             let silent = FakeLaunchctl::default();
-            let outcome = ensure_generation_job(&silent, UID, &job, &OwnerState::Absent, true).unwrap();
-            assert!(matches!(outcome, EnsureOutcome::Untouched(JobState::Unverifiable { .. })));
+            let outcome =
+                ensure_generation_job(&silent, UID, &job, &OwnerState::Absent, true).unwrap();
+            assert!(matches!(
+                outcome,
+                EnsureOutcome::Untouched(JobState::Unverifiable { .. })
+            ));
             assert!(silent.mutations().is_empty());
         }
 
@@ -1132,13 +1293,21 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let job = job(dir.path());
             for owner in [
-                OwnerState::Alive { pid: 7, start_time: 9 },
-                OwnerState::Unknown { reason: "lock held, holder unreadable".into() },
+                OwnerState::Alive {
+                    pid: 7,
+                    start_time: 9,
+                },
+                OwnerState::Unknown {
+                    reason: "lock held, holder unreadable".into(),
+                },
             ] {
                 let launchctl = FakeLaunchctl::default().idle(&job.label);
                 let outcome = ensure_generation_job(&launchctl, UID, &job, &owner, true).unwrap();
                 assert_eq!(outcome, EnsureOutcome::OwnerPresent);
-                assert!(launchctl.calls().is_empty(), "{owner:?} must not reach launchctl");
+                assert!(
+                    launchctl.calls().is_empty(),
+                    "{owner:?} must not reach launchctl"
+                );
                 assert!(!job.plist_path.exists());
             }
         }
@@ -1169,24 +1338,54 @@ mod tests {
                 .running(&old_running, 100)
                 .idle(&old_idle)
                 .with_print(&old_unverifiable, false, "", "Operation not permitted");
-            assert!(retire_older_generations(&launchctl, UID, dir.path(), BASE, &newest.label).unwrap());
+            assert!(
+                retire_older_generations(&launchctl, UID, dir.path(), BASE, &newest.label).unwrap()
+            );
 
-            assert!(launchctl.mutations().is_empty(), "only launchctl print may run: {:?}", launchctl.calls());
+            assert!(
+                launchctl.mutations().is_empty(),
+                "only launchctl print may run: {:?}",
+                launchctl.calls()
+            );
             assert_never_stops(&launchctl.calls());
-            let running_plist = fs::read_to_string(dir.path().join(format!("{old_running}.plist"))).unwrap();
-            assert!(running_plist.contains("<key>RunAtLoad</key>\n    <false/>"), "a running older job loses login autostart only");
-            assert!(!running_plist.contains("SuccessfulExit"), "KeepAlive SuccessfulExit implies RunAtLoad: {running_plist}");
+            let running_plist =
+                fs::read_to_string(dir.path().join(format!("{old_running}.plist"))).unwrap();
+            assert!(
+                running_plist.contains("<key>RunAtLoad</key>\n    <false/>"),
+                "a running older job loses login autostart only"
+            );
+            assert!(
+                !running_plist.contains("SuccessfulExit"),
+                "KeepAlive SuccessfulExit implies RunAtLoad: {running_plist}"
+            );
             assert!(running_plist.contains("<key>KeepAlive</key>\n    <false/>"));
-            let unverifiable_plist = fs::read_to_string(dir.path().join(format!("{old_unverifiable}.plist"))).unwrap();
+            let unverifiable_plist =
+                fs::read_to_string(dir.path().join(format!("{old_unverifiable}.plist"))).unwrap();
             assert!(unverifiable_plist.contains("<key>RunAtLoad</key>\n    <false/>"));
-            assert!(!unverifiable_plist.contains("SuccessfulExit"), "{unverifiable_plist}");
-            assert!(!dir.path().join(format!("{old_idle}.plist")).exists(), "an idle older job's plist is deleted");
-            assert_eq!(fs::read_to_string(&newest.plist_path).unwrap(), newest.render(true), "the newest generation keeps RunAtLoad and KeepAlive");
+            assert!(
+                !unverifiable_plist.contains("SuccessfulExit"),
+                "{unverifiable_plist}"
+            );
+            assert!(
+                !dir.path().join(format!("{old_idle}.plist")).exists(),
+                "an idle older job's plist is deleted"
+            );
+            assert_eq!(
+                fs::read_to_string(&newest.plist_path).unwrap(),
+                newest.render(true),
+                "the newest generation keeps RunAtLoad and KeepAlive"
+            );
             assert_eq!(fs::read_to_string(&legacy).unwrap(), "legacy");
 
             // A second run changes nothing.
-            assert!(!retire_older_generations(&launchctl, UID, dir.path(), BASE, &newest.label).unwrap());
-            assert_eq!(fs::read_to_string(dir.path().join(format!("{old_running}.plist"))).unwrap(), running_plist);
+            assert!(
+                !retire_older_generations(&launchctl, UID, dir.path(), BASE, &newest.label)
+                    .unwrap()
+            );
+            assert_eq!(
+                fs::read_to_string(dir.path().join(format!("{old_running}.plist"))).unwrap(),
+                running_plist
+            );
         }
 
         /// Backs `supervisor`'s macOS `remove_autostart` (opt-out) as well as retirement: a disabled
@@ -1200,14 +1399,30 @@ mod tests {
                 assert!(disable_login_autostart(&job.plist_path).unwrap());
                 let disabled = fs::read_to_string(&job.plist_path).unwrap();
                 assert!(!disabled.contains("SuccessfulExit"), "{disabled}");
-                assert!(!disabled.contains("<true/>\n    <key>KeepAlive</key>"), "{disabled}");
-                assert!(disabled.contains("<key>RunAtLoad</key>\n    <false/>"), "{disabled}");
-                assert!(disabled.contains("<key>KeepAlive</key>\n    <false/>"), "{disabled}");
-                assert_eq!(plist_program(&disabled), Some(job.executable.to_str().unwrap()));
+                assert!(
+                    !disabled.contains("<true/>\n    <key>KeepAlive</key>"),
+                    "{disabled}"
+                );
+                assert!(
+                    disabled.contains("<key>RunAtLoad</key>\n    <false/>"),
+                    "{disabled}"
+                );
+                assert!(
+                    disabled.contains("<key>KeepAlive</key>\n    <false/>"),
+                    "{disabled}"
+                );
+                assert_eq!(
+                    plist_program(&disabled),
+                    Some(job.executable.to_str().unwrap())
+                );
                 assert!(disabled.contains("<key>AbandonProcessGroup</key>\n    <true/>"));
 
                 assert!(!disable_login_autostart(&job.plist_path).unwrap());
-                assert_eq!(fs::read_to_string(&job.plist_path).unwrap(), disabled, "a second rewrite keeps the same bytes");
+                assert_eq!(
+                    fs::read_to_string(&job.plist_path).unwrap(),
+                    disabled,
+                    "a second rewrite keeps the same bytes"
+                );
             }
             let missing = dir.path().join("missing.plist");
             assert!(!disable_login_autostart(&missing).unwrap());
@@ -1237,21 +1452,43 @@ mod tests {
             assert_eq!(
                 launchctl.mutations(),
                 vec![
-                    vec!["bootstrap".to_string(), format!("gui/{UID}"), job.plist_path.to_string_lossy().into_owned()],
+                    vec![
+                        "bootstrap".to_string(),
+                        format!("gui/{UID}"),
+                        job.plist_path.to_string_lossy().into_owned()
+                    ],
                     vec!["kickstart".to_string(), format!("gui/{UID}/{}", job.label)],
                 ]
             );
             assert_never_stops(&launchctl.calls());
             let plist = fs::read_to_string(&job.plist_path).unwrap();
-            assert!(plist.contains("<key>RunAtLoad</key>\n    <false/>"), "{plist}");
-            assert!(plist.contains("<key>KeepAlive</key>\n    <false/>"), "{plist}");
-            assert!(!plist.contains("SuccessfulExit"), "KeepAlive SuccessfulExit implies RunAtLoad: {plist}");
-            assert_eq!(plist_program(&plist), Some(job.executable.to_str().unwrap()));
-            assert!(!disable_login_autostart(&job.plist_path).unwrap(), "already without login launch");
+            assert!(
+                plist.contains("<key>RunAtLoad</key>\n    <false/>"),
+                "{plist}"
+            );
+            assert!(
+                plist.contains("<key>KeepAlive</key>\n    <false/>"),
+                "{plist}"
+            );
+            assert!(
+                !plist.contains("SuccessfulExit"),
+                "KeepAlive SuccessfulExit implies RunAtLoad: {plist}"
+            );
+            assert_eq!(
+                plist_program(&plist),
+                Some(job.executable.to_str().unwrap())
+            );
+            assert!(
+                !disable_login_autostart(&job.plist_path).unwrap(),
+                "already without login launch"
+            );
 
             // Opting back in registers the newest generation for login again.
             assert!(register_newest_for_login(&job).unwrap());
-            assert_eq!(fs::read_to_string(&job.plist_path).unwrap(), job.render(true));
+            assert_eq!(
+                fs::read_to_string(&job.plist_path).unwrap(),
+                job.render(true)
+            );
         }
 
         #[test]
@@ -1263,8 +1500,17 @@ mod tests {
                 ensure_generation_job(&idle, UID, &job, &OwnerState::Absent, false).unwrap(),
                 EnsureOutcome::Kickstarted
             );
-            assert_eq!(idle.mutations(), vec![vec!["kickstart".to_string(), format!("gui/{UID}/{}", job.label)]]);
-            assert!(!job.plist_path.exists(), "a kickstart must not rewrite the plist");
+            assert_eq!(
+                idle.mutations(),
+                vec![vec![
+                    "kickstart".to_string(),
+                    format!("gui/{UID}/{}", job.label)
+                ]]
+            );
+            assert!(
+                !job.plist_path.exists(),
+                "a kickstart must not rewrite the plist"
+            );
 
             let running = FakeLaunchctl::default().running(&job.label, 4242);
             assert_eq!(
@@ -1272,15 +1518,31 @@ mod tests {
                 EnsureOutcome::Untouched(JobState::Running { pid: 4242 })
             );
             assert!(running.mutations().is_empty());
-            let unverifiable = FakeLaunchctl::default().with_print(&job.label, false, "", "Operation not permitted");
+            let unverifiable = FakeLaunchctl::default().with_print(
+                &job.label,
+                false,
+                "",
+                "Operation not permitted",
+            );
             assert!(matches!(
-                ensure_generation_job(&unverifiable, UID, &job, &OwnerState::Absent, false).unwrap(),
+                ensure_generation_job(&unverifiable, UID, &job, &OwnerState::Absent, false)
+                    .unwrap(),
                 EnsureOutcome::Untouched(JobState::Unverifiable { .. })
             ));
             assert!(unverifiable.mutations().is_empty());
             let owned = FakeLaunchctl::default().not_registered(&job.label);
             assert_eq!(
-                ensure_generation_job(&owned, UID, &job, &OwnerState::Alive { pid: 7, start_time: 9 }, false).unwrap(),
+                ensure_generation_job(
+                    &owned,
+                    UID,
+                    &job,
+                    &OwnerState::Alive {
+                        pid: 7,
+                        start_time: 9
+                    },
+                    false
+                )
+                .unwrap(),
                 EnsureOutcome::OwnerPresent
             );
             assert!(owned.calls().is_empty());
@@ -1296,7 +1558,9 @@ mod tests {
             let older_label = generation_label(BASE, "2026.1001.1-11111111");
             let older = GenerationJob {
                 label: older_label.clone(),
-                executable: dir.path().join("daemon-runtime/2026.1001.1-11111111/ferryx"),
+                executable: dir
+                    .path()
+                    .join("daemon-runtime/2026.1001.1-11111111/ferryx"),
                 plist_path: dir.path().join(format!("{older_label}.plist")),
                 log_dir: newest.log_dir.clone(),
                 environment: Vec::new(),
@@ -1304,17 +1568,33 @@ mod tests {
             register_newest_for_login(&newest).unwrap();
             fs::write(&older.plist_path, older.render(false)).unwrap();
             let legacy = dir.path().join(format!("{BASE}.plist"));
-            fs::write(&legacy, super::super::generate_launchd_plist(BASE, "/Applications/Ferryx.app/Contents/MacOS/ferryx", &newest.log_dir, true)).unwrap();
+            fs::write(
+                &legacy,
+                super::super::generate_launchd_plist(
+                    BASE,
+                    "/Applications/Ferryx.app/Contents/MacOS/ferryx",
+                    &newest.log_dir,
+                    true,
+                ),
+            )
+            .unwrap();
 
             let mut changed = Vec::new();
             for (_, path) in generation_plists(dir.path(), BASE).unwrap() {
                 changed.push(disable_login_autostart(&path).unwrap());
             }
             changed.push(disable_login_autostart(&legacy).unwrap());
-            assert_eq!(changed, vec![true, true, true], "older, newest and legacy each lose their login launch");
+            assert_eq!(
+                changed,
+                vec![true, true, true],
+                "older, newest and legacy each lose their login launch"
+            );
             for path in [&older.plist_path, &newest.plist_path, &legacy] {
                 let plist = fs::read_to_string(path).unwrap();
-                assert!(plist.contains("<key>RunAtLoad</key>\n    <false/>"), "{plist}");
+                assert!(
+                    plist.contains("<key>RunAtLoad</key>\n    <false/>"),
+                    "{plist}"
+                );
                 assert!(!plist.contains("SuccessfulExit"), "{plist}");
                 assert!(plist.contains("<key>AbandonProcessGroup</key>\n    <true/>"));
             }
@@ -1329,17 +1609,36 @@ mod tests {
             let job = job(dir.path());
             register_newest_for_login(&job).unwrap();
             fs::write(dir.path().join("unrelated.plist"), "x").unwrap();
-            assert_eq!(job_executables(dir.path(), BASE).unwrap(), vec![job.executable.clone()]);
-            fs::write(dir.path().join(format!("{BASE}.broken.plist")), "no program").unwrap();
-            assert!(job_executables(dir.path(), BASE).is_err(), "an unreadable job must block garbage collection");
+            assert_eq!(
+                job_executables(dir.path(), BASE).unwrap(),
+                vec![job.executable.clone()]
+            );
+            fs::write(
+                dir.path().join(format!("{BASE}.broken.plist")),
+                "no program",
+            )
+            .unwrap();
+            assert!(
+                job_executables(dir.path(), BASE).is_err(),
+                "an unreadable job must block garbage collection"
+            );
         }
 
         #[test]
         fn launch_agents_dir_honors_the_qa_override() {
             let home = std::ffi::OsStr::new("/Users/someone");
-            assert_eq!(launch_agents_dir(None, Some(home)), Some(PathBuf::from("/Users/someone/Library/LaunchAgents")));
-            assert_eq!(launch_agents_dir(Some("/qa/agents".as_ref()), Some(home)), Some(PathBuf::from("/qa/agents")));
-            assert_eq!(launch_agents_dir(Some("/qa/agents/x.plist".as_ref()), Some(home)), Some(PathBuf::from("/qa/agents")));
+            assert_eq!(
+                launch_agents_dir(None, Some(home)),
+                Some(PathBuf::from("/Users/someone/Library/LaunchAgents"))
+            );
+            assert_eq!(
+                launch_agents_dir(Some("/qa/agents".as_ref()), Some(home)),
+                Some(PathBuf::from("/qa/agents"))
+            );
+            assert_eq!(
+                launch_agents_dir(Some("/qa/agents/x.plist".as_ref()), Some(home)),
+                Some(PathBuf::from("/qa/agents"))
+            );
             assert_eq!(launch_agents_dir(Some("".as_ref()), Some(home)), None);
         }
 
@@ -1376,26 +1675,58 @@ mod tests {
         #[test]
         fn legacy_job_with_alive_or_unknown_owner_only_loses_login_autostart() {
             for owner in [
-                OwnerState::Alive { pid: 7, start_time: 9 },
-                OwnerState::Unknown { reason: "lock held, holder unreadable".into() },
+                OwnerState::Alive {
+                    pid: 7,
+                    start_time: 9,
+                },
+                OwnerState::Unknown {
+                    reason: "lock held, holder unreadable".into(),
+                },
             ] {
                 let dir = tempfile::tempdir().unwrap();
                 for (label, path, content) in legacy_plists(dir.path()) {
                     fs::write(&path, &content).unwrap();
                     let launchctl = FakeLaunchctl::default().running(&label, 4242);
-                    assert!(migrate_legacy_job(&launchctl, UID, &label, &path, &owner).unwrap(), "{label}");
-                    assert!(launchctl.calls().is_empty(), "{owner:?} {label}: {:?}", launchctl.calls());
-                    let disabled = fs::read_to_string(&path).expect("the legacy plist stays in place");
-                    assert!(disabled.contains("<key>RunAtLoad</key>\n    <false/>"), "{disabled}");
-                    assert!(disabled.contains("<key>KeepAlive</key>\n    <false/>"), "{disabled}");
-                    assert!(!disabled.contains("<true/>\n    <key>KeepAlive</key>"), "{disabled}");
+                    assert!(
+                        migrate_legacy_job(&launchctl, UID, &label, &path, &owner).unwrap(),
+                        "{label}"
+                    );
+                    assert!(
+                        launchctl.calls().is_empty(),
+                        "{owner:?} {label}: {:?}",
+                        launchctl.calls()
+                    );
+                    let disabled =
+                        fs::read_to_string(&path).expect("the legacy plist stays in place");
+                    assert!(
+                        disabled.contains("<key>RunAtLoad</key>\n    <false/>"),
+                        "{disabled}"
+                    );
+                    assert!(
+                        disabled.contains("<key>KeepAlive</key>\n    <false/>"),
+                        "{disabled}"
+                    );
+                    assert!(
+                        !disabled.contains("<true/>\n    <key>KeepAlive</key>"),
+                        "{disabled}"
+                    );
                     assert!(!disabled.contains("SuccessfulExit"), "{disabled}");
-                    assert!(!disabled.contains("<key>KeepAlive</key>\n    <true/>"), "{disabled}");
+                    assert!(
+                        !disabled.contains("<key>KeepAlive</key>\n    <true/>"),
+                        "{disabled}"
+                    );
                     assert_eq!(plist_program(&disabled), plist_program(&content), "{label}");
 
                     let again = FakeLaunchctl::default();
-                    assert!(!migrate_legacy_job(&again, UID, &label, &path, &owner).unwrap(), "{label}");
-                    assert!(again.calls().is_empty(), "the second run issues nothing: {:?}", again.calls());
+                    assert!(
+                        !migrate_legacy_job(&again, UID, &label, &path, &owner).unwrap(),
+                        "{label}"
+                    );
+                    assert!(
+                        again.calls().is_empty(),
+                        "the second run issues nothing: {:?}",
+                        again.calls()
+                    );
                     assert_eq!(fs::read_to_string(&path).unwrap(), disabled, "{label}");
                 }
             }
@@ -1414,14 +1745,32 @@ mod tests {
                     } else {
                         FakeLaunchctl::default().not_registered(&label)
                     };
-                    assert!(migrate_legacy_job(&launchctl, UID, &label, &path, &OwnerState::Absent).unwrap());
+                    assert!(migrate_legacy_job(
+                        &launchctl,
+                        UID,
+                        &label,
+                        &path,
+                        &OwnerState::Absent
+                    )
+                    .unwrap());
                     assert!(!path.exists(), "{label} must be removed");
-                    assert!(launchctl.mutations().is_empty(), "only print may run: {:?}", launchctl.calls());
+                    assert!(
+                        launchctl.mutations().is_empty(),
+                        "only print may run: {:?}",
+                        launchctl.calls()
+                    );
                     assert_eq!(launchctl.calls().len(), 1, "{:?}", launchctl.calls());
 
                     let again = FakeLaunchctl::default();
-                    assert!(!migrate_legacy_job(&again, UID, &label, &path, &OwnerState::Absent).unwrap());
-                    assert!(again.calls().is_empty(), "the second run issues nothing: {:?}", again.calls());
+                    assert!(
+                        !migrate_legacy_job(&again, UID, &label, &path, &OwnerState::Absent)
+                            .unwrap()
+                    );
+                    assert!(
+                        again.calls().is_empty(),
+                        "the second run issues nothing: {:?}",
+                        again.calls()
+                    );
                 }
             }
         }
@@ -1437,12 +1786,26 @@ mod tests {
                     let launchctl = if running {
                         FakeLaunchctl::default().running(&label, 77)
                     } else {
-                        FakeLaunchctl::default().with_print(&label, false, "", "Operation not permitted")
+                        FakeLaunchctl::default().with_print(
+                            &label,
+                            false,
+                            "",
+                            "Operation not permitted",
+                        )
                     };
-                    assert!(migrate_legacy_job(&launchctl, UID, &label, &path, &OwnerState::Absent).unwrap());
+                    assert!(migrate_legacy_job(
+                        &launchctl,
+                        UID,
+                        &label,
+                        &path,
+                        &OwnerState::Absent
+                    )
+                    .unwrap());
                     assert!(path.exists(), "{label} with a process keeps its plist");
                     assert!(launchctl.mutations().is_empty(), "{:?}", launchctl.calls());
-                    assert!(fs::read_to_string(&path).unwrap().contains("<key>RunAtLoad</key>\n    <false/>"));
+                    assert!(fs::read_to_string(&path)
+                        .unwrap()
+                        .contains("<key>RunAtLoad</key>\n    <false/>"));
                 }
             }
         }
@@ -1464,8 +1827,12 @@ mod tests {
             !write_launchd_plist(exe, &log_dir, &plist_path).unwrap(),
             "an unchanged plist must not be rewritten on every GUI start"
         );
-        assert!(write_launchd_plist(Path::new("/opt/ferryx/bin/ferryx-next"), &log_dir, &plist_path)
-            .unwrap());
+        assert!(write_launchd_plist(
+            Path::new("/opt/ferryx/bin/ferryx-next"),
+            &log_dir,
+            &plist_path
+        )
+        .unwrap());
         assert!(fs::read_to_string(&plist_path)
             .unwrap()
             .contains("/opt/ferryx/bin/ferryx-next"));
@@ -1540,7 +1907,9 @@ mod tests {
         );
         assert_eq!(
             supervisor_chain_from_plist(&plist),
-            Some(vec![crate::daemon::crash_supervisor::SUPERVISOR_ARG.to_string()]),
+            Some(vec![
+                crate::daemon::crash_supervisor::SUPERVISOR_ARG.to_string()
+            ]),
             "the chain is the supervisor and nothing else:\n{plist}"
         );
         assert_eq!(
@@ -1580,7 +1949,8 @@ mod tests {
         assert_eq!(plist_label("no label here"), None);
 
         // A quoted argument is still one argument, not two.
-        let quoted = "arguments = {\n\t\"/opt/ferry x/bin/ferryx\"\n\t\"--daemon-crash-supervisor\"\n}\n";
+        let quoted =
+            "arguments = {\n\t\"/opt/ferry x/bin/ferryx\"\n\t\"--daemon-crash-supervisor\"\n}\n";
         assert_eq!(
             supervisor_chain_from_print(quoted),
             Some(vec!["--daemon-crash-supervisor".to_string()])
@@ -1605,8 +1975,9 @@ mod tests {
         let chain = supervisor_chain_from_print(print).expect("a chain");
         assert_eq!(chain, vec!["--daemon".to_string()]);
         assert!(
-            !chain.iter().any(|argument| argument
-                == crate::daemon::crash_supervisor::SUPERVISOR_ARG),
+            !chain
+                .iter()
+                .any(|argument| argument == crate::daemon::crash_supervisor::SUPERVISOR_ARG),
             "a daemon-only chain must not pass a supervisor-chain assertion"
         );
         assert_eq!(launchctl_job_pid(print), None, "an idle job reports no pid");
@@ -1635,7 +2006,9 @@ mod tests {
             "/tmp/fx-a/runtime".to_string(),
         )];
         let with_env = with_job_environment(plist, &isolation);
-        let env_at = with_env.find("<key>EnvironmentVariables</key>").expect("an env dict");
+        let env_at = with_env
+            .find("<key>EnvironmentVariables</key>")
+            .expect("an env dict");
         let run_at = with_env.find("<key>RunAtLoad</key>").expect("RunAtLoad");
         assert!(env_at < run_at, "the dict must land before RunAtLoad");
         assert!(
@@ -1644,7 +2017,9 @@ mod tests {
         );
         assert_eq!(
             supervisor_chain_from_plist(&with_env),
-            Some(vec![crate::daemon::crash_supervisor::SUPERVISOR_ARG.to_string()]),
+            Some(vec![
+                crate::daemon::crash_supervisor::SUPERVISOR_ARG.to_string()
+            ]),
             "forwarding an environment must not change the chain:\n{with_env}"
         );
     }

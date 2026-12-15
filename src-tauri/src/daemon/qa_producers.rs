@@ -169,13 +169,17 @@ pub async fn install_and_start(server: &Arc<super::server::DaemonServer>) {
 /// Process-local daemon owner audit watcher managing commandSeq acks and physical audit packets.
 /// All disk I/O runs via crate::ipc::run_blocking off the Tokio reactor.
 async fn run_daemon_owner_audit_watcher(channel: Arc<QaBarrierChannel>) {
-    let Some(dir) = barrier_dir() else { return; };
+    let Some(dir) = barrier_dir() else {
+        return;
+    };
     let mut baseline_seq: u64 = 0;
     let mut last_command_seq: u64 = 0;
 
     loop {
         tokio::time::sleep(Duration::from_millis(WATCH_TICK_MS)).await;
-        let Some(op_id) = channel.operation_id() else { continue; };
+        let Some(op_id) = channel.operation_id() else {
+            continue;
+        };
 
         // Process daemon-owner-open command via run_blocking
         let dir_clone = dir.clone();
@@ -186,12 +190,16 @@ async fn run_daemon_owner_audit_watcher(channel: Arc<QaBarrierChannel>) {
             } else {
                 Ok(None)
             }
-        }).await.ok().flatten();
+        })
+        .await
+        .ok()
+        .flatten();
 
         if let Some(text) = open_req {
             if let Ok(req) = serde_json::from_str::<Value>(&text) {
                 if req.get("runId").and_then(Value::as_str) == Some(channel.run_id())
-                    && req.get("operationId").and_then(Value::as_str) == Some(&op_id) {
+                    && req.get("operationId").and_then(Value::as_str) == Some(&op_id)
+                {
                     let cmd_seq = req.get("commandSeq").and_then(Value::as_u64).unwrap_or(1);
                     if cmd_seq > last_command_seq {
                         last_command_seq = cmd_seq;
@@ -204,9 +212,14 @@ async fn run_daemon_owner_audit_watcher(channel: Arc<QaBarrierChannel>) {
                         });
                         let dir_clone = dir.clone();
                         let _ = crate::ipc::run_blocking(move || {
-                            crate::ipc::qa_barrier::write_json_atomic(&dir_clone, &format!("daemon-owner-open.ack.{cmd_seq}.json"), &ack)
-                                .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
-                        }).await;
+                            crate::ipc::qa_barrier::write_json_atomic(
+                                &dir_clone,
+                                &format!("daemon-owner-open.ack.{cmd_seq}.json"),
+                                &ack,
+                            )
+                            .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+                        })
+                        .await;
                     }
                 }
             }
@@ -221,27 +234,49 @@ async fn run_daemon_owner_audit_watcher(channel: Arc<QaBarrierChannel>) {
             } else {
                 Ok(None)
             }
-        }).await.ok().flatten();
+        })
+        .await
+        .ok()
+        .flatten();
 
         if let Some(text) = read_req {
             if let Ok(req) = serde_json::from_str::<Value>(&text) {
                 if req.get("runId").and_then(Value::as_str) == Some(channel.run_id())
-                    && req.get("operationId").and_then(Value::as_str) == Some(&op_id) {
+                    && req.get("operationId").and_then(Value::as_str) == Some(&op_id)
+                {
                     let cmd_seq = req.get("commandSeq").and_then(Value::as_u64).unwrap_or(2);
                     if cmd_seq > last_command_seq {
                         last_command_seq = cmd_seq;
-                        let audit_id = req.get("auditId").and_then(Value::as_str).unwrap_or("audit-daemon");
+                        let audit_id = req
+                            .get("auditId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("audit-daemon");
                         let (interval_requests, interval_deliveries) = {
                             let state = daemon_mutations().lock().unwrap();
-                            let reqs: Vec<Value> = state.requests.iter()
+                            let reqs: Vec<Value> = state
+                                .requests
+                                .iter()
                                 .filter(|r| r["seq"].as_u64().unwrap_or(0) > baseline_seq)
-                                .cloned().collect();
-                            let dels: Vec<Value> = state.deliveries.iter()
+                                .cloned()
+                                .collect();
+                            let dels: Vec<Value> = state
+                                .deliveries
+                                .iter()
                                 .filter(|d| d["seq"].as_u64().unwrap_or(0) > baseline_seq)
-                                .cloned().collect();
+                                .cloned()
+                                .collect();
                             (reqs, dels)
                         };
-                        let _ = write_daemon_audit_packet(&channel, audit_id, &op_id, baseline_seq, interval_requests, interval_deliveries, false).await;
+                        let _ = write_daemon_audit_packet(
+                            &channel,
+                            audit_id,
+                            &op_id,
+                            baseline_seq,
+                            interval_requests,
+                            interval_deliveries,
+                            false,
+                        )
+                        .await;
                         let ack = json!({
                             "commandId": format!("ack-daemon-read-{cmd_seq}"),
                             "accepted": true,
@@ -249,9 +284,14 @@ async fn run_daemon_owner_audit_watcher(channel: Arc<QaBarrierChannel>) {
                         });
                         let dir_clone = dir.clone();
                         let _ = crate::ipc::run_blocking(move || {
-                            crate::ipc::qa_barrier::write_json_atomic(&dir_clone, &format!("daemon-owner-read.ack.{cmd_seq}.json"), &ack)
-                                .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
-                        }).await;
+                            crate::ipc::qa_barrier::write_json_atomic(
+                                &dir_clone,
+                                &format!("daemon-owner-read.ack.{cmd_seq}.json"),
+                                &ack,
+                            )
+                            .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+                        })
+                        .await;
                     }
                 }
             }
@@ -266,27 +306,49 @@ async fn run_daemon_owner_audit_watcher(channel: Arc<QaBarrierChannel>) {
             } else {
                 Ok(None)
             }
-        }).await.ok().flatten();
+        })
+        .await
+        .ok()
+        .flatten();
 
         if let Some(text) = close_req {
             if let Ok(req) = serde_json::from_str::<Value>(&text) {
                 if req.get("runId").and_then(Value::as_str) == Some(channel.run_id())
-                    && req.get("operationId").and_then(Value::as_str) == Some(&op_id) {
+                    && req.get("operationId").and_then(Value::as_str) == Some(&op_id)
+                {
                     let cmd_seq = req.get("commandSeq").and_then(Value::as_u64).unwrap_or(3);
                     if cmd_seq > last_command_seq {
                         last_command_seq = cmd_seq;
-                        let audit_id = req.get("auditId").and_then(Value::as_str).unwrap_or("audit-daemon");
+                        let audit_id = req
+                            .get("auditId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("audit-daemon");
                         let (interval_requests, interval_deliveries) = {
                             let state = daemon_mutations().lock().unwrap();
-                            let reqs: Vec<Value> = state.requests.iter()
+                            let reqs: Vec<Value> = state
+                                .requests
+                                .iter()
                                 .filter(|r| r["seq"].as_u64().unwrap_or(0) > baseline_seq)
-                                .cloned().collect();
-                            let dels: Vec<Value> = state.deliveries.iter()
+                                .cloned()
+                                .collect();
+                            let dels: Vec<Value> = state
+                                .deliveries
+                                .iter()
                                 .filter(|d| d["seq"].as_u64().unwrap_or(0) > baseline_seq)
-                                .cloned().collect();
+                                .cloned()
+                                .collect();
                             (reqs, dels)
                         };
-                        let _ = write_daemon_audit_packet(&channel, audit_id, &op_id, baseline_seq, interval_requests, interval_deliveries, true).await;
+                        let _ = write_daemon_audit_packet(
+                            &channel,
+                            audit_id,
+                            &op_id,
+                            baseline_seq,
+                            interval_requests,
+                            interval_deliveries,
+                            true,
+                        )
+                        .await;
                         let ack = json!({
                             "commandId": format!("ack-daemon-close-{cmd_seq}"),
                             "accepted": true,
@@ -294,9 +356,14 @@ async fn run_daemon_owner_audit_watcher(channel: Arc<QaBarrierChannel>) {
                         });
                         let dir_clone = dir.clone();
                         let _ = crate::ipc::run_blocking(move || {
-                            crate::ipc::qa_barrier::write_json_atomic(&dir_clone, &format!("daemon-owner-close.ack.{cmd_seq}.json"), &ack)
-                                .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
-                        }).await;
+                            crate::ipc::qa_barrier::write_json_atomic(
+                                &dir_clone,
+                                &format!("daemon-owner-close.ack.{cmd_seq}.json"),
+                                &ack,
+                            )
+                            .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+                        })
+                        .await;
                     }
                 }
             }
@@ -315,12 +382,19 @@ pub async fn write_daemon_audit_packet(
     deliveries: Vec<Value>,
     complete: bool,
 ) -> Result<Value, String> {
-    let Some(dir) = barrier_dir() else { return Err("Missing barrier dir".into()); };
+    let Some(dir) = barrier_dir() else {
+        return Err("Missing barrier dir".into());
+    };
     let owner_id = format!("daemon:{}:{}", channel.run_id(), std::process::id());
     let end_seq = baseline_seq + (requests.len() + deliveries.len()) as u64;
-    let complete = complete && requests.iter().all(|req| {
-        req.get("mutationId").is_some_and(|token| deliveries.iter().any(|del| del.get("mutationId") == Some(token)))
-    });
+    let complete = complete
+        && requests.iter().all(|req| {
+            req.get("mutationId").is_some_and(|token| {
+                deliveries
+                    .iter()
+                    .any(|del| del.get("mutationId") == Some(token))
+            })
+        });
     let packet = json!({
         "auditId": audit_id,
         "owner": {
@@ -341,9 +415,15 @@ pub async fn write_daemon_audit_packet(
     let dir_clone = dir.clone();
     let packet_clone = packet.clone();
     crate::ipc::run_blocking(move || {
-        crate::ipc::qa_barrier::write_json_atomic(&dir_clone, "daemon-owner-audit.json", &packet_clone)
-            .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
-    }).await.map_err(|e| e.to_string())?;
+        crate::ipc::qa_barrier::write_json_atomic(
+            &dir_clone,
+            "daemon-owner-audit.json",
+            &packet_clone,
+        )
+        .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(packet)
 }
 
@@ -367,14 +447,27 @@ pub(crate) struct WriteAckHoldState {
     released: bool,
 }
 
-fn read_write_ack_hold_control(dir: &Path, suffix: &str, run_id: &str) -> Option<WriteAckHoldControl> {
+fn read_write_ack_hold_control(
+    dir: &Path,
+    suffix: &str,
+    run_id: &str,
+) -> Option<WriteAckHoldControl> {
     let text = std::fs::read_to_string(dir.join(format!("{WRITE_ACK_HOLD_ARM}.{suffix}"))).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
     if value.get("runId").and_then(Value::as_str) != Some(run_id) {
         return None;
     }
-    let field = |key: &str| value.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_string);
-    Some(WriteAckHoldControl { operation_id: field("operationId")?, session_id: field("sessionId")? })
+    let field = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    };
+    Some(WriteAckHoldControl {
+        operation_id: field("operationId")?,
+        session_id: field("sessionId")?,
+    })
 }
 
 /// One poll of the runner's controls: arms a new request, releases the armed hold on its
@@ -550,8 +643,12 @@ pub fn emit_handover_transfer(
         return false;
     };
     let primary = primary_record(records);
-    let mut settlement =
-        transfer_correlation(channel.producer_pid(), transfer_id, legacy_path, successor_epoch);
+    let mut settlement = transfer_correlation(
+        channel.producer_pid(),
+        transfer_id,
+        legacy_path,
+        successor_epoch,
+    );
     let object = settlement.as_object_mut().expect("object");
     object.insert("stage".into(), json!("handover-transfer"));
     object.insert("offered".into(), json!(accounting.offered));
@@ -601,10 +698,17 @@ pub fn emit_rollback_relinquishment(
         return false;
     };
     let primary = primary_record(records);
-    let released = records.iter().filter(|record| record.reader_released).count();
+    let released = records
+        .iter()
+        .filter(|record| record.reader_released)
+        .count();
     let all_released = !records.is_empty() && released == records.len();
-    let mut settlement =
-        transfer_correlation(channel.producer_pid(), transfer_id, legacy_path, successor_epoch);
+    let mut settlement = transfer_correlation(
+        channel.producer_pid(),
+        transfer_id,
+        legacy_path,
+        successor_epoch,
+    );
     let object = settlement.as_object_mut().expect("object");
     object.insert("stage".into(), json!("rollback-relinquishment"));
     object.insert("relinquishmentReceiptReceived".into(), json!(all_released));
@@ -662,13 +766,20 @@ fn read_handover_fault_request(dir: &Path, run_id: &str) -> Option<String> {
     if value.get("runId").and_then(Value::as_str) != Some(run_id) {
         return None;
     }
-    value.get("fault").and_then(Value::as_str).filter(|fault| !fault.trim().is_empty()).map(str::to_string)
+    value
+        .get("fault")
+        .and_then(Value::as_str)
+        .filter(|fault| !fault.trim().is_empty())
+        .map(str::to_string)
 }
 
 async fn requested_handover_fault(channel: &Arc<QaBarrierChannel>) -> Option<String> {
     let dir = channel.dir().to_path_buf();
     let run_id = channel.run_id().to_string();
-    crate::ipc::run_blocking(move || Ok(read_handover_fault_request(&dir, &run_id))).await.ok().flatten()
+    crate::ipc::run_blocking(move || Ok(read_handover_fault_request(&dir, &run_id)))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// The request this process saw when its QA channel was installed (the candidate's view).
@@ -780,7 +891,10 @@ pub fn apply_transfer_fault(
             Ok(Some(stray))
         }
         TransferFault::LockNotLocked => {
-            let unlocked: OwnedFd = std::fs::OpenOptions::new().read(true).open(legacy_lock_path)?.into();
+            let unlocked: OwnedFd = std::fs::OpenOptions::new()
+                .read(true)
+                .open(legacy_lock_path)?
+                .into();
             sources.legacy_lock = unlocked;
             Ok(None)
         }
@@ -800,18 +914,19 @@ pub fn request_expiry_requested() -> bool {
 /// description, exactly as another process would try. Sampled at the transition itself, never
 /// by timing.
 #[cfg(unix)]
-pub async fn note_authority_stage(
-    stage: &str,
-    manager: &crate::daemon::handover::HandoverManager,
-) {
+pub async fn note_authority_stage(stage: &str, manager: &crate::daemon::handover::HandoverManager) {
     use crate::daemon::handover::AuthorityListenerRole;
-    let Some(channel) = channel().await else { return };
+    let Some(channel) = channel().await else {
+        return;
+    };
     // A job-started predecessor installed its channel before the runner armed this upgrade;
     // the runner's handover-authority arm is picked up here, never guessed.
     if channel.operation_id().is_none() {
         let _ = qa_barrier::scan_and_ack_arms_off_runtime(&channel).await;
     }
-    let Some(operation_id) = channel.operation_id() else { return };
+    let Some(operation_id) = channel.operation_id() else {
+        return;
+    };
     let accept_counts = json!({
         "canonical": manager.accept_count(AuthorityListenerRole::Canonical),
         "control": manager.accept_count(AuthorityListenerRole::Control),
@@ -822,7 +937,8 @@ pub async fn note_authority_stage(
     let settlement = match tokio::task::spawn_blocking(move || {
         let legacy = crate::daemon::server::get_lock_path();
         let persistent = crate::daemon::server::get_persistent_lock_path();
-        let probe = |path: &Path| match crate::daemon::handover_socket::lock_is_held_elsewhere(path) {
+        let probe = |path: &Path| match crate::daemon::handover_socket::lock_is_held_elsewhere(path)
+        {
             Ok(held) => json!(held),
             Err(error) => json!(error.to_string()),
         };
@@ -844,12 +960,16 @@ pub async fn note_authority_stage(
             return;
         }
     };
-    qa_barrier::append_receipt_off_runtime(&channel, AUTHORITY_STAGE, &operation_id, settlement).await;
+    qa_barrier::append_receipt_off_runtime(&channel, AUTHORITY_STAGE, &operation_id, settlement)
+        .await;
 }
 
 /// Predecessor spawn hook: the successor is spawned exactly as production spawns
 /// it; only this env value differs, and only for the armed abort scenario.
-pub fn inject_handover_fault(channel: Option<&QaBarrierChannel>, command: &mut std::process::Command) {
+pub fn inject_handover_fault(
+    channel: Option<&QaBarrierChannel>,
+    command: &mut std::process::Command,
+) {
     if !abort_fault_armed(channel) {
         return;
     }
@@ -967,10 +1087,7 @@ pub async fn note_predecessor_export_off_runtime(
     .await;
 }
 
-pub async fn note_successor_adopt_off_runtime(
-    channel: &Arc<QaBarrierChannel>,
-    session_id: &str,
-) {
+pub async fn note_successor_adopt_off_runtime(channel: &Arc<QaBarrierChannel>, session_id: &str) {
     let channel = Arc::clone(channel);
     let session_id = session_id.to_string();
     let _ = crate::ipc::run_blocking(move || {
@@ -1018,7 +1135,10 @@ pub fn kill_adopted_children(
     session_ids: &[String],
 ) {
     for session_id in session_ids {
-        let Some(pid) = terminal_service.get_session(session_id).and_then(|session| session.pid()) else {
+        let Some(pid) = terminal_service
+            .get_session(session_id)
+            .and_then(|session| session.pid())
+        else {
             tracing::warn!(%session_id, "FERRYX_QA_FAULT=kill-adopted: adopted session has no child pid");
             continue;
         };
@@ -1039,8 +1159,9 @@ pub fn observe_reader_state(
     for record in records.iter_mut() {
         record.adopted_reader_live =
             adopted_reader_live(terminal_service, &record.backend_session_id);
-        record.reader_released =
-            terminal_service.get_session(&record.backend_session_id).is_none();
+        record.reader_released = terminal_service
+            .get_session(&record.backend_session_id)
+            .is_none();
     }
 }
 
@@ -1073,7 +1194,11 @@ async fn run_held_rpc_watcher(
             let polled_dir = dir.clone();
             let polled_channel = Arc::clone(&channel);
             match crate::ipc::run_blocking(move || {
-                Ok(read_command_file(&polled_dir, TRIGGER_REMOTE_RPC, &polled_channel))
+                Ok(read_command_file(
+                    &polled_dir,
+                    TRIGGER_REMOTE_RPC,
+                    &polled_channel,
+                ))
             })
             .await
             {
@@ -1230,15 +1355,14 @@ async fn hold_unrelated_remote_rpc(
         // pool so this poll cadence never stalls a worker of the runtime serving it.
         let polled_dir = dir.to_path_buf();
         let polled_spec = spec.clone();
-        let present = match crate::ipc::run_blocking(move || {
-            Ok(release_present(&polled_dir, &polled_spec))
-        })
-        .await
-        {
-            Ok(present) => present,
-            // A blocking read that cannot complete is "no evidence observed yet", never a pass.
-            Err(_) => false,
-        };
+        let present =
+            match crate::ipc::run_blocking(move || Ok(release_present(&polled_dir, &polled_spec)))
+                .await
+            {
+                Ok(present) => present,
+                // A blocking read that cannot complete is "no evidence observed yet", never a pass.
+                Err(_) => false,
+            };
         if present {
             released = true;
             break;
@@ -1251,21 +1375,21 @@ async fn hold_unrelated_remote_rpc(
     // The split-settlement read is synchronous filesystem I/O; it runs on the
     // blocking pool like every other read in this producer.
     let polled_dir = dir.to_path_buf();
-    let split_settled_while_held = match crate::ipc::run_blocking(move || {
-        Ok(local_split_settled(&polled_dir))
-    })
-    .await
-    {
-        Ok(settled) => settled,
-        // A blocking read that cannot complete is "no evidence observed yet", never a pass.
-        Err(_) => false,
-    };
+    let split_settled_while_held =
+        match crate::ipc::run_blocking(move || Ok(local_split_settled(&polled_dir))).await {
+            Ok(settled) => settled,
+            // A blocking read that cannot complete is "no evidence observed yet", never a pass.
+            Err(_) => false,
+        };
 
     let mut response = Vec::new();
     let mut buffer = [0u8; 4096];
     loop {
-        match tokio::time::timeout(Duration::from_millis(RESPONSE_READ_MS), stream.read(&mut buffer))
-            .await
+        match tokio::time::timeout(
+            Duration::from_millis(RESPONSE_READ_MS),
+            stream.read(&mut buffer),
+        )
+        .await
         {
             Ok(Ok(0)) => break,
             Ok(Ok(read)) => response.extend_from_slice(&buffer[..read]),
@@ -1316,12 +1440,30 @@ mod tests {
     #[test]
     fn kill_adopted_fault_is_honored_only_with_the_qa_marker_env() {
         let wanted = QA_FAULT_KILL_ADOPTED;
-        assert!(qa_fault_selected(Some("kill-adopted"), Some("run-1"), wanted));
-        assert!(qa_fault_selected(Some(" kill-adopted\n"), Some("run-1"), wanted));
-        assert!(!qa_fault_selected(Some("kill-adopted"), None, wanted), "no QA marker, no fault");
-        assert!(!qa_fault_selected(Some("kill-adopted"), Some("  "), wanted), "blank QA marker, no fault");
+        assert!(qa_fault_selected(
+            Some("kill-adopted"),
+            Some("run-1"),
+            wanted
+        ));
+        assert!(qa_fault_selected(
+            Some(" kill-adopted\n"),
+            Some("run-1"),
+            wanted
+        ));
+        assert!(
+            !qa_fault_selected(Some("kill-adopted"), None, wanted),
+            "no QA marker, no fault"
+        );
+        assert!(
+            !qa_fault_selected(Some("kill-adopted"), Some("  "), wanted),
+            "blank QA marker, no fault"
+        );
         assert!(!qa_fault_selected(None, Some("run-1"), wanted));
-        assert!(!qa_fault_selected(Some("abort-after-adopt"), Some("run-1"), wanted));
+        assert!(!qa_fault_selected(
+            Some("abort-after-adopt"),
+            Some("run-1"),
+            wanted
+        ));
         assert_eq!(QA_FAULT_ENV, "FERRYX_QA_FAULT");
     }
 
@@ -1340,8 +1482,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name);
         let canonical = UnixListener::bind(path("daemon.sock")).unwrap();
-        let lock_file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path("daemon.lock")).unwrap();
-        assert_eq!(unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path("daemon.lock"))
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
         let expected = ExpectedAuthority {
             canonical_socket: path("daemon.sock"),
             legacy_lock: path("daemon.lock"),
@@ -1349,7 +1500,11 @@ mod tests {
             control_socket: None,
             agent_state_socket: None,
         };
-        for name in [TRANSFER_FAULT_MISSING_FD_KIND, TRANSFER_FAULT_GETSOCKNAME_MISMATCH, TRANSFER_FAULT_LOCK_NOT_LOCKED] {
+        for name in [
+            TRANSFER_FAULT_MISSING_FD_KIND,
+            TRANSFER_FAULT_GETSOCKNAME_MISMATCH,
+            TRANSFER_FAULT_LOCK_NOT_LOCKED,
+        ] {
             let fault = transfer_fault_named(Some(name)).expect(name);
             let mut sources = AuthoritySources {
                 canonical_listener: Some(dup_for_authority(canonical.as_raw_fd()).unwrap()),
@@ -1358,23 +1513,57 @@ mod tests {
                 control_listener: None,
                 agent_state_listener: None,
             };
-            let stray = apply_transfer_fault(fault, &mut sources, &path("daemon.lock"), &path("stray.sock")).unwrap();
+            let stray = apply_transfer_fault(
+                fault,
+                &mut sources,
+                &path("daemon.lock"),
+                &path("stray.sock"),
+            )
+            .unwrap();
             let (candidate, predecessor) = UnixStream::pair().unwrap();
-            let serving = std::thread::spawn(move || serve_authority_request(&predecessor, sources));
+            let serving =
+                std::thread::spawn(move || serve_authority_request(&predecessor, sources));
             let refused = request_authority(&candidate, &uuid::Uuid::new_v4().to_string())
                 .and_then(|authority| validate_authority(&authority, &expected));
             // Closing the candidate end first means a failed request can never strand the server.
             drop(candidate);
-            serving.join().unwrap().expect("the predecessor answered the authority request");
-            assert!(refused.is_err(), "{name}: the corrupted authority was accepted");
+            serving
+                .join()
+                .unwrap()
+                .expect("the predecessor answered the authority request");
+            assert!(
+                refused.is_err(),
+                "{name}: the corrupted authority was accepted"
+            );
             drop(stray);
-            assert!(lock_is_held_elsewhere(&path("daemon.lock")).unwrap(), "{name}: the lock was released");
-            assert!(UnixStream::connect(path("daemon.sock")).is_ok(), "{name}: the public socket stopped accepting");
+            assert!(
+                lock_is_held_elsewhere(&path("daemon.lock")).unwrap(),
+                "{name}: the lock was released"
+            );
+            assert!(
+                UnixStream::connect(path("daemon.sock")).is_ok(),
+                "{name}: the public socket stopped accepting"
+            );
         }
-        assert_eq!(transfer_fault_named(Some(TRANSFER_FAULT_REQUEST_EXPIRED)), None, "expiry is candidate-side");
-        assert_eq!(commit_fault_named(Some(TRANSFER_FAULT_REQUEST_EXPIRED)), None);
-        for name in [TRANSFER_FAULT_MISSING_FD_KIND, TRANSFER_FAULT_GETSOCKNAME_MISMATCH, TRANSFER_FAULT_LOCK_NOT_LOCKED] {
-            assert_eq!(commit_fault_named(Some(name)), None, "{name} is not a commit fault");
+        assert_eq!(
+            transfer_fault_named(Some(TRANSFER_FAULT_REQUEST_EXPIRED)),
+            None,
+            "expiry is candidate-side"
+        );
+        assert_eq!(
+            commit_fault_named(Some(TRANSFER_FAULT_REQUEST_EXPIRED)),
+            None
+        );
+        for name in [
+            TRANSFER_FAULT_MISSING_FD_KIND,
+            TRANSFER_FAULT_GETSOCKNAME_MISMATCH,
+            TRANSFER_FAULT_LOCK_NOT_LOCKED,
+        ] {
+            assert_eq!(
+                commit_fault_named(Some(name)),
+                None,
+                "{name} is not a commit fault"
+            );
         }
     }
 
@@ -1392,13 +1581,23 @@ mod tests {
             .unwrap();
         };
         request("qa-run-OTHER", "decision-write-failure");
-        assert_eq!(read_handover_fault_request(dir, TEST_RUN_ID), None, "another run's request is ignored");
+        assert_eq!(
+            read_handover_fault_request(dir, TEST_RUN_ID),
+            None,
+            "another run's request is ignored"
+        );
         request(TEST_RUN_ID, "");
         assert_eq!(read_handover_fault_request(dir, TEST_RUN_ID), None);
         for (name, fault) in [
             ("decision-write-failure", Some(CommitFault::DecisionWrite)),
-            ("drop-commit-ok-before-record", Some(CommitFault::DropReplyBeforeRecord)),
-            ("drop-commit-ok-after-record", Some(CommitFault::DropReplyAfterRecord)),
+            (
+                "drop-commit-ok-before-record",
+                Some(CommitFault::DropReplyBeforeRecord),
+            ),
+            (
+                "drop-commit-ok-after-record",
+                Some(CommitFault::DropReplyAfterRecord),
+            ),
             (HANDOVER_FAULT_ABORT_AFTER_ADOPT, None),
         ] {
             request(TEST_RUN_ID, name);
@@ -1423,7 +1622,10 @@ mod tests {
         };
         assert!(poll_write_ack_hold(dir, TEST_RUN_ID, &hold, &mut state).is_empty());
         control("request.json", "qa-run-OTHER", "op-1");
-        assert!(poll_write_ack_hold(dir, TEST_RUN_ID, &hold, &mut state).is_empty(), "another run's arm is ignored");
+        assert!(
+            poll_write_ack_hold(dir, TEST_RUN_ID, &hold, &mut state).is_empty(),
+            "another run's arm is ignored"
+        );
         assert!(hold.applied("ssh-1").is_none());
 
         control("request.json", TEST_RUN_ID, "op-1");
@@ -1431,17 +1633,29 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].0, "armed");
         assert_eq!(changes[0].1.session_id, "ssh-1");
-        assert!(poll_write_ack_hold(dir, TEST_RUN_ID, &hold, &mut state).is_empty(), "one request arms once");
+        assert!(
+            poll_write_ack_hold(dir, TEST_RUN_ID, &hold, &mut state).is_empty(),
+            "one request arms once"
+        );
         let parked = hold.applied("ssh-1").expect("armed: the WriteOk parks");
 
         control("release.json", TEST_RUN_ID, "op-OTHER");
-        assert!(poll_write_ack_hold(dir, TEST_RUN_ID, &hold, &mut state).is_empty(), "a wrong-operation release is ignored");
+        assert!(
+            poll_write_ack_hold(dir, TEST_RUN_ID, &hold, &mut state).is_empty(),
+            "a wrong-operation release is ignored"
+        );
         control("release.json", TEST_RUN_ID, "op-1");
         let changes = poll_write_ack_hold(dir, TEST_RUN_ID, &hold, &mut state);
-        assert_eq!(changes.iter().map(|c| c.0).collect::<Vec<_>>(), ["released"]);
+        assert_eq!(
+            changes.iter().map(|c| c.0).collect::<Vec<_>>(),
+            ["released"]
+        );
         assert!(hold.applied("ssh-1").is_none(), "released: disarmed");
         drop(parked);
-        assert!(poll_write_ack_hold(dir, TEST_RUN_ID, &hold, &mut state).is_empty(), "release applies once");
+        assert!(
+            poll_write_ack_hold(dir, TEST_RUN_ID, &hold, &mut state).is_empty(),
+            "release applies once"
+        );
     }
 
     fn arm(dir: &Path, name: &str, run_id: &str, operation_id: &str) {
@@ -1727,8 +1941,14 @@ mod tests {
 
     #[test]
     fn http_status_is_read_from_the_real_response_line() {
-        assert_eq!(parse_http_status(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}"), Some(200));
-        assert_eq!(parse_http_status(b"HTTP/1.1 401 Unauthorized\r\n\r\n"), Some(401));
+        assert_eq!(
+            parse_http_status(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}"),
+            Some(200)
+        );
+        assert_eq!(
+            parse_http_status(b"HTTP/1.1 401 Unauthorized\r\n\r\n"),
+            Some(401)
+        );
         assert_eq!(parse_http_status(b"nonsense"), None);
         assert_eq!(parse_http_status(b""), None);
     }

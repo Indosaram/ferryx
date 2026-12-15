@@ -695,7 +695,9 @@ impl FileFingerprint {
         // Without inode identity, allow coarse filesystem timestamps to settle.
         #[cfg(not(unix))]
         if let Self::Present { modified, .. } = self {
-            return modified.elapsed().is_ok_and(|age| age >= Duration::from_secs(1));
+            return modified
+                .elapsed()
+                .is_ok_and(|age| age >= Duration::from_secs(1));
         }
         true
     }
@@ -1336,7 +1338,9 @@ impl AuthManager {
                 }
                 let devices = self.devices.read();
                 let device = devices.get(device_id).ok_or(AuthError::Unauthorized)?;
-                if device.revoked || now.saturating_sub(device.last_seen_at) > DEVICE_IDLE_EXPIRY_SECS {
+                if device.revoked
+                    || now.saturating_sub(device.last_seen_at) > DEVICE_IDLE_EXPIRY_SECS
+                {
                     return Err(AuthError::Unauthorized);
                 }
                 if now <= device.last_seen_at {
@@ -1399,7 +1403,10 @@ impl AuthManager {
     }
 
     /// Persistent validation includes filesystem metadata even on the fast path.
-    pub async fn validate_token_async(self: &Arc<Self>, token: &str) -> Result<DeviceInfo, AuthError> {
+    pub async fn validate_token_async(
+        self: &Arc<Self>,
+        token: &str,
+    ) -> Result<DeviceInfo, AuthError> {
         if self.persistence_path.is_none() {
             return self.validate_token(token);
         }
@@ -1407,7 +1414,9 @@ impl AuthManager {
         let token = token.to_owned();
         tokio::task::spawn_blocking(move || manager.validate_token(&token))
             .await
-            .map_err(|error| AuthError::Storage(format!("auth validation worker failed: {error}")))?
+            .map_err(|error| {
+                AuthError::Storage(format!("auth validation worker failed: {error}"))
+            })?
     }
 
     /// Cheap in-memory check: is this token inside the last week of its absolute lifetime?
@@ -3165,13 +3174,30 @@ mod tests {
             .expect("exchange capability");
         // A day short of the idle expiry: still live, and the attach must renew it.
         let nearly_idle = unix_now().saturating_sub(DEVICE_IDLE_EXPIRY_SECS - 86_400);
-        manager.devices.write().get_mut(&device.id).expect("device").last_seen_at = nearly_idle;
+        manager
+            .devices
+            .write()
+            .get_mut(&device.id)
+            .expect("device")
+            .last_seen_at = nearly_idle;
         assert!(manager.authorizes_attach_key_bytes(key));
-        let renewed = manager.devices.read().get(&device.id).expect("device").last_seen_at;
-        assert!(renewed > nearly_idle, "a successful attach must count as the device being seen");
+        let renewed = manager
+            .devices
+            .read()
+            .get(&device.id)
+            .expect("device")
+            .last_seen_at;
+        assert!(
+            renewed > nearly_idle,
+            "a successful attach must count as the device being seen"
+        );
         // Past the expiry it stays refused: an attach never revives an idled-out device.
-        manager.devices.write().get_mut(&device.id).expect("device").last_seen_at =
-            unix_now().saturating_sub(DEVICE_IDLE_EXPIRY_SECS + 10);
+        manager
+            .devices
+            .write()
+            .get_mut(&device.id)
+            .expect("device")
+            .last_seen_at = unix_now().saturating_sub(DEVICE_IDLE_EXPIRY_SECS + 10);
         manager.backdate_pairing_code("cap-attach-only", Duration::from_secs(601));
         assert!(!manager.authorizes_attach_key_bytes(key));
     }
@@ -3451,16 +3477,27 @@ mod persistence_tests {
         let code = manager.create_pairing_code(DevicePermission::Control);
         let (token, device) = manager.exchange_pairing_code(&code, "Phone").unwrap();
         let file = std::fs::File::options().write(true).open(&path).unwrap();
-        file.set_modified(SystemTime::now() - Duration::from_secs(2)).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(2))
+            .unwrap();
         let reader = AuthManager::with_persistence(Some(path));
-        reader.clock.store(device.last_seen_at, std::sync::atomic::Ordering::SeqCst);
+        reader
+            .clock
+            .store(device.last_seen_at, std::sync::atomic::Ordering::SeqCst);
 
         for _ in 0..20 {
             assert_eq!(reader.validate_token(&token).unwrap().id, device.id);
-            assert!(matches!(reader.validate_token("unknown"), Err(AuthError::Unauthorized)));
+            assert!(matches!(
+                reader.validate_token("unknown"),
+                Err(AuthError::Unauthorized)
+            ));
         }
 
-        assert_eq!(reader.reload_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            reader
+                .reload_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 
     #[test]
@@ -3475,7 +3512,10 @@ mod persistence_tests {
 
         assert!(other.revoke_device(&device.id).unwrap());
 
-        assert!(matches!(manager.validate_token(&token), Err(AuthError::Unauthorized)));
+        assert!(matches!(
+            manager.validate_token(&token),
+            Err(AuthError::Unauthorized)
+        ));
     }
 
     #[test]
@@ -3486,7 +3526,12 @@ mod persistence_tests {
         let code = manager.create_pairing_code(DevicePermission::Control);
         let (token, _) = manager.exchange_pairing_code(&code, "Phone").unwrap();
         let old_time = SystemTime::now() - Duration::from_secs(2);
-        std::fs::File::options().write(true).open(&path).unwrap().set_modified(old_time).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
         let reader = AuthManager::with_persistence(Some(path.clone()));
         let mut state = load_persisted_auth(&path).unwrap().unwrap();
         state.devices.values_mut().next().unwrap().name = "Other".into();
@@ -3494,11 +3539,21 @@ mod persistence_tests {
 
         write_private_json(&path, &state).unwrap();
         #[cfg(unix)]
-        std::fs::File::options().write(true).open(&path).unwrap().set_modified(old_time).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
 
         assert_eq!(std::fs::metadata(&path).unwrap().len(), len);
         assert_eq!(reader.validate_token(&token).unwrap().name, "Other");
-        assert_eq!(reader.reload_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            reader
+                .reload_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 
     #[test]
@@ -3511,9 +3566,15 @@ mod persistence_tests {
         let other = AuthManager::with_persistence(Some(path));
         other.set_injected_snapshot_failure(true);
 
-        assert!(matches!(other.revoke_device(&device.id), Err(AuthError::Storage(_))));
+        assert!(matches!(
+            other.revoke_device(&device.id),
+            Err(AuthError::Storage(_))
+        ));
 
-        assert!(matches!(manager.validate_token(&token), Err(AuthError::Unauthorized)));
+        assert!(matches!(
+            manager.validate_token(&token),
+            Err(AuthError::Unauthorized)
+        ));
     }
 
     #[tokio::test]
@@ -3524,8 +3585,14 @@ mod persistence_tests {
             let code = manager.create_pairing_code(DevicePermission::Control);
             let (token, device) = manager.exchange_pairing_code(&code, "Phone").unwrap();
 
-            assert_eq!(manager.validate_token_async(&token).await.unwrap().id, device.id);
-            assert!(matches!(manager.validate_token_async("unknown").await, Err(AuthError::Unauthorized)));
+            assert_eq!(
+                manager.validate_token_async(&token).await.unwrap().id,
+                device.id
+            );
+            assert!(matches!(
+                manager.validate_token_async("unknown").await,
+                Err(AuthError::Unauthorized)
+            ));
         }
     }
 
@@ -3541,7 +3608,10 @@ mod persistence_tests {
 
         assert!(other.revoke_device(&device.id).unwrap());
 
-        assert!(matches!(manager.validate_token_async(&token).await, Err(AuthError::Unauthorized)));
+        assert!(matches!(
+            manager.validate_token_async(&token).await,
+            Err(AuthError::Unauthorized)
+        ));
     }
 
     #[test]
@@ -3590,16 +3660,14 @@ mod persistence_tests {
     #[tokio::test]
     async fn test_p03_begin_transaction_runtime_io_failure_propagates_storage_error() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let ro_dir = temp_dir.path().join("readonly");
-        std::fs::create_dir_all(&ro_dir).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        }
-        let auth_path = ro_dir.join("remote-auth.json");
-        #[cfg(windows)]
+        let store_dir = temp_dir.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let auth_path = store_dir.join("remote-auth.json");
         let lock_path = auth_path.with_extension("tx.lock");
+        // A directory where the lock file belongs cannot be opened for writing by any user,
+        // root included, so the failure does not depend on who runs the test.
+        #[cfg(unix)]
+        std::fs::create_dir(&lock_path).unwrap();
         #[cfg(windows)]
         let original_perms = {
             std::fs::File::create(&lock_path).unwrap();
@@ -3611,14 +3679,16 @@ mod persistence_tests {
         };
 
         let manager = AuthManager::with_persistence(Some(auth_path));
+        // A freshly loaded, unchanged store answers from memory without a transaction; age the
+        // last persist so validation has to take the transaction this test is about.
+        manager.set_last_persisted_at(
+            Instant::now()
+                .checked_sub(LAST_SEEN_PERSIST_INTERVAL + Duration::from_secs(5))
+                .expect("instant subtraction"),
+        );
 
         let result = manager.validate_token("any-token");
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700));
-        }
         #[cfg(windows)]
         {
             let _ = std::fs::set_permissions(&lock_path, original_perms);
@@ -3929,10 +3999,7 @@ mod persistence_tests {
             DevicePermission::View,
             "validate_token must not authorize unpersisted elevated permission"
         );
-        assert_eq!(
-            manager.list_devices()[0].permission,
-            DevicePermission::View
-        );
+        assert_eq!(manager.list_devices()[0].permission, DevicePermission::View);
 
         manager.set_injected_snapshot_failure(false);
         let reopened = AuthManager::with_persistence(Some(path));

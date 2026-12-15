@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use parking_lot::Mutex;
+use serde::Serialize;
 use url::Url;
 
 use super::direct::bridge::bridge_tcp_listener_to_quic;
@@ -21,7 +22,10 @@ use super::direct::datagram::{spawn_datagram_reader, DatagramMux};
 use super::direct::offer::{DirectConnectionOffer, DirectRole};
 use super::direct::punch::execute_nonce_punch;
 use super::direct::quic::create_quic_endpoint;
-use super::direct::stun::discover_public_endpoint;
+use super::direct::stun::{
+    discover_public_endpoint, probe_nat_mapping, symmetric_nat_skip, NatClass, NAT_PROBE_TIMEOUT,
+};
+use super::direct_metrics::{DirectFailureReason, DirectSide};
 use super::direct_route::{DirectGuard, DirectRoutes, RETRY_BASE};
 use super::direct_wire::{
     check_answer, offer_session_id, DirectAnswerEnvelope, DirectOfferEnvelope, DIRECT_OFFER_PATH,
@@ -42,6 +46,89 @@ pub enum DirectConnectError {
     Untrusted,
     #[error("direct transport failed: {0}")]
     Transport(String),
+    /// Both ends map UDP per destination, so neither published endpoint is the one the other
+    /// side will see. Skipped without a punch (D1.14); not a fault of either host.
+    #[error("both ends are behind endpoint-dependent (symmetric) NAT; staying on relay")]
+    SymmetricNat,
+}
+
+/// Applies the one skip rule ([`symmetric_nat_skip`]) before any offer or punch: only a pair
+/// whose BOTH classes are endpoint-dependent is skipped. A host that does not publish its class
+/// reads as [`NatClass::Unknown`] and is always attempted.
+pub fn check_nat_pair(own: NatClass, host: NatClass) -> Result<(), DirectConnectError> {
+    if symmetric_nat_skip(own, host) {
+        Err(DirectConnectError::SymmetricNat)
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether outbound UDP reached any STUN server during [`diagnose_nat`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UdpOut {
+    Ok,
+    Blocked,
+}
+
+/// What `ferryx-cli direct nat` prints: the mapped address each default STUN server saw for
+/// one socket (in [`DEFAULT_STUN_SERVERS`] order, `null` for no answer) and its class.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NatDiagnosis {
+    pub servers: Vec<String>,
+    pub mapped_v4: Vec<Option<String>>,
+    pub mapping: NatClass,
+    pub udp_out: UdpOut,
+}
+
+impl NatDiagnosis {
+    pub fn from_mapped(mapped: &[Option<SocketAddrV4>]) -> Self {
+        Self {
+            servers: DEFAULT_STUN_SERVERS
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+            mapped_v4: mapped
+                .iter()
+                .map(|addr| addr.map(|addr| addr.to_string()))
+                .collect(),
+            mapping: NatClass::from_mapped(mapped),
+            udp_out: if mapped.iter().any(Option::is_some) {
+                UdpOut::Ok
+            } else {
+                UdpOut::Blocked
+            },
+        }
+    }
+}
+
+/// Classifies this machine's NAT (D1.14): one fresh UDP socket asks both default STUN servers
+/// for its mapped address and compares the full `ip:port`. Ends within the DNS budget plus
+/// [`NAT_PROBE_TIMEOUT`]; `Err` only when no server name resolves to IPv4.
+pub async fn diagnose_nat() -> Result<NatDiagnosis, String> {
+    let lookups = DEFAULT_STUN_SERVERS.into_iter().map(|name| async move {
+        match tokio::time::timeout(Duration::from_millis(1500), tokio::net::lookup_host(name)).await
+        {
+            Ok(Ok(mut addrs)) => addrs.find(SocketAddr::is_ipv4),
+            _ => None,
+        }
+    });
+    let resolved: Vec<Option<SocketAddr>> = futures_util::future::join_all(lookups).await;
+    let servers: Vec<SocketAddr> = resolved.iter().flatten().copied().collect();
+    if servers.is_empty() {
+        return Err("no STUN server name resolved to an IPv4 address".to_owned());
+    }
+    let socket = crate::paired_host::direct::bind_direct_socket(None)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut answers = probe_nat_mapping(&socket, &servers, NAT_PROBE_TIMEOUT)
+        .await
+        .into_iter();
+    let mapped: Vec<Option<SocketAddrV4>> = resolved
+        .iter()
+        .map(|server| server.and_then(|_| answers.next().flatten()))
+        .collect();
+    Ok(NatDiagnosis::from_mapped(&mapped))
 }
 
 fn transport(err: impl std::fmt::Display) -> DirectConnectError {
@@ -117,7 +204,14 @@ pub fn ensure_direct<C>(
         }
         retire_if_owner(routes, &attempt.host_id, token);
     });
-    workers.insert(host_id, Worker { token, generation, handle: task.abort_handle() });
+    workers.insert(
+        host_id,
+        Worker {
+            token,
+            generation,
+            handle: task.abort_handle(),
+        },
+    );
 }
 
 pub fn is_running(host_id: &str, generation: u64) -> bool {
@@ -131,7 +225,10 @@ pub fn is_running(host_id: &str, generation: u64) -> bool {
 /// A worker for a newer generation is left untouched.
 pub fn stop_direct(routes: &DirectRoutes, host_id: &str, generation: u64) {
     let mut workers = WORKERS.lock();
-    if workers.get(host_id).is_some_and(|w| w.generation > generation) {
+    if workers
+        .get(host_id)
+        .is_some_and(|w| w.generation > generation)
+    {
         return;
     }
     if let Some(worker) = workers.remove(host_id) {
@@ -144,33 +241,52 @@ pub fn stop_direct(routes: &DirectRoutes, host_id: &str, generation: u64) {
 
 async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &DirectAttempt) {
     let host_id = attempt.host_id.as_str();
+    let metrics = routes.metrics();
     let mut failures: u32 = 0;
     loop {
         let Some(epoch) = routes.begin_attempt(host_id, Instant::now()) else {
             tokio::time::sleep(RETRY_BASE).await;
             continue;
         };
+        metrics.record_attempt(DirectSide::Client, host_id);
         match tokio::time::timeout(DIRECT_ATTEMPT_BUDGET, negotiate(http, attempt)).await {
             Ok(Ok((origin, conn, guard))) => {
                 if !routes.publish(host_id, epoch, origin, guard) {
                     continue;
                 }
+                metrics.record_success(DirectSide::Client, host_id);
+                metrics.record_rtt(DirectSide::Client, host_id, conn.rtt());
                 failures = 0;
                 let reason = conn.closed().await;
                 tracing::info!(host_id, %reason, "direct path lost; falling back to relay");
                 routes.mark_disconnected(host_id, epoch, Instant::now());
             }
-            Ok(Err(DirectConnectError::Unsupported)) => {
-                log_attempt_failure(host_id, &DirectConnectError::Unsupported, failures.saturating_add(1));
+            Ok(Err(err @ (DirectConnectError::Unsupported | DirectConnectError::SymmetricNat))) => {
+                metrics.record_failure(
+                    DirectSide::Client,
+                    host_id,
+                    DirectFailureReason::from_connect_error(&err),
+                );
+                log_attempt_failure(host_id, &err, failures.saturating_add(1));
                 routes.fail(host_id, epoch, Instant::now());
                 failures = failures.max(6);
             }
             Ok(Err(err)) => {
+                metrics.record_failure(
+                    DirectSide::Client,
+                    host_id,
+                    DirectFailureReason::from_connect_error(&err),
+                );
                 log_attempt_failure(host_id, &err, failures.saturating_add(1));
                 routes.fail(host_id, epoch, Instant::now());
             }
             Err(_) => {
-                log_attempt_failure(host_id, &transport("whole negotiation timed out"), failures.saturating_add(1));
+                metrics.record_failure(DirectSide::Client, host_id, DirectFailureReason::Timeout);
+                log_attempt_failure(
+                    host_id,
+                    &transport("whole negotiation timed out"),
+                    failures.saturating_add(1),
+                );
                 routes.fail(host_id, epoch, Instant::now());
             }
         }
@@ -194,6 +310,27 @@ fn log_attempt_failure(host_id: &str, error: &DirectConnectError, consecutive_fa
 
 pub(crate) fn worker_backoff(failures: u32) -> Duration {
     super::direct_route::backoff(failures)
+}
+
+/// One negotiation within [`DIRECT_ATTEMPT_BUDGET`], outside the route cache and without retry.
+/// `ferryx-cli direct probe --route direct` measures over it, so a failed attempt surfaces as its
+/// reason instead of falling back to the relay. Returns the loopback origin and the guard that
+/// keeps the QUIC bridge alive.
+pub(crate) async fn connect_once(
+    http: &reqwest::Client,
+    attempt: &DirectAttempt,
+) -> Result<(String, DirectGuard), (DirectFailureReason, String)> {
+    match tokio::time::timeout(DIRECT_ATTEMPT_BUDGET, negotiate(http, attempt)).await {
+        Ok(Ok((origin, _conn, guard))) => Ok((origin, guard)),
+        Ok(Err(error)) => Err((
+            DirectFailureReason::from_connect_error(&error),
+            error.to_string(),
+        )),
+        Err(_) => Err((
+            DirectFailureReason::Timeout,
+            "whole negotiation timed out".to_owned(),
+        )),
+    }
 }
 
 pub(crate) fn offer_url(base_url: &str) -> Result<Url, DirectConnectError> {
@@ -251,9 +388,15 @@ async fn negotiate(
     check_answer(&envelope.offer, &answer, &attempt.host_key)
         .map_err(|_| DirectConnectError::Untrusted)?;
     let peer: SocketAddrV4 = answer.answer.public_endpoint;
-    execute_nonce_punch(&socket, peer, punch_nonce, answer.answer.punch_nonce, PUNCH_BUDGET)
-        .await
-        .map_err(transport)?;
+    execute_nonce_punch(
+        &socket,
+        peer,
+        punch_nonce,
+        answer.answer.punch_nonce,
+        PUNCH_BUDGET,
+    )
+    .await
+    .map_err(transport)?;
 
     let endpoint = create_quic_endpoint(
         socket.into_std().map_err(transport)?,
@@ -269,7 +412,9 @@ async fn negotiate(
         .map_err(transport)?;
 
     // Loopback only: the adapter must never be reachable from the network.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(transport)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(transport)?;
     let origin = format!("http://{}", listener.local_addr().map_err(transport)?);
     let bridge = bridge_tcp_listener_to_quic(listener, conn.clone());
     let mux = DatagramMux::new();

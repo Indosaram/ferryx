@@ -157,9 +157,11 @@ export function TranslationSetupStep({ onComplete, onSkip }: TranslationSetupSte
                 <span className="text-sm font-semibold text-foreground">
                   {t('onboarding.translationByokTitle')}
                 </span>
-                <Badge variant="secondary" className="border-transparent bg-primary/10 text-primary">
-                  {t('onboarding.translationByokRecommended')}
-                </Badge>
+                {hasAiConfig ? (
+                  <Badge variant="secondary" className="border-transparent bg-primary/10 text-primary">
+                    {t('onboarding.translationByokRecommended')}
+                  </Badge>
+                ) : null}
               </div>
               <p className="mt-1 text-xs leading-5 text-muted-foreground">
                 {t('onboarding.translationByokSubtitle')}

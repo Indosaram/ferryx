@@ -62,7 +62,11 @@ pub async fn context(
     .bind(host_id)
     .fetch_optional(pool)
     .await?;
-    let owned_worktree = owned.map(|(path, repo, host_id)| OwnedWorktree { path, repo, host_id });
+    let owned_worktree = owned.map(|(path, repo, host_id)| OwnedWorktree {
+        path,
+        repo,
+        host_id,
+    });
     let registered_project = match &owned_worktree {
         Some(tree) => {
             let common: Option<String> = sqlx::query_scalar(
@@ -123,7 +127,9 @@ pub fn auto_trust<'a>(
     agent_trusts_repo: bool,
 ) -> Result<&'a OwnedWorktree, String> {
     let Some(tree) = &lane.owned_worktree else {
-        return Err(format!("{cwd} is not a worktree the hub created for this lane"));
+        return Err(format!(
+            "{cwd} is not a worktree the hub created for this lane"
+        ));
     };
     if trimmed(&tree.path) != trimmed(cwd) {
         return Err(format!(
@@ -162,7 +168,10 @@ pub fn claude_config_path(
 /// (`projects[<dir>].hasTrustDialogAccepted`), as Claude Code itself checks. Read only: the
 /// hub never writes this file, which a running Claude Code rewrites whole.
 pub fn claude_trusts(config: &serde_json::Value, repo: &str) -> bool {
-    let Some(projects) = config.get("projects").and_then(serde_json::Value::as_object) else {
+    let Some(projects) = config
+        .get("projects")
+        .and_then(serde_json::Value::as_object)
+    else {
         return false;
     };
     Path::new(trimmed(repo)).ancestors().any(|dir| {
@@ -224,8 +233,12 @@ mod tests {
         assert!(auto_trust(&lane(path, "/code/app", false), path, true).is_ok());
         assert!(auto_trust(&lane(path, "/code/app", true), path, false).is_ok());
         assert_eq!(
-            auto_trust(&lane(path, "/code/app", true), "/code/app-lanes/lane-7/", false)
-                .map(|tree| tree.path.clone()),
+            auto_trust(
+                &lane(path, "/code/app", true),
+                "/code/app-lanes/lane-7/",
+                false
+            )
+            .map(|tree| tree.path.clone()),
             Ok(path.to_owned())
         );
         // Neither: the owner never trusted the source.
@@ -237,11 +250,17 @@ mod tests {
             .unwrap_err()
             .contains("not a worktree the hub created"));
         // The pane opened somewhere else than the recorded worktree.
-        assert!(auto_trust(&lane(path, "/code/app", true), "/code/app", true)
-            .unwrap_err()
-            .contains("not in the hub's worktree"));
+        assert!(
+            auto_trust(&lane(path, "/code/app", true), "/code/app", true)
+                .unwrap_err()
+                .contains("not in the hub's worktree")
+        );
         // A recorded worktree outside the `<repo>-lanes` layout.
-        for odd in ["/tmp/lane-7", "/code/other-lanes/lane-7", "/code/app-lanes/x/lane-7"] {
+        for odd in [
+            "/tmp/lane-7",
+            "/code/other-lanes/lane-7",
+            "/code/app-lanes/x/lane-7",
+        ] {
             assert!(
                 auto_trust(&lane(odd, "/code/app", true), odd, true).is_err(),
                 "{odd}"

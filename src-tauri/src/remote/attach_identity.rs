@@ -15,9 +15,8 @@ pub fn load_or_generate_attach_identity(base_dir: &Path) -> Result<AttachIdentit
     let _guard = AttachLock::acquire(base_dir)?;
     let path = base_dir.join("attach-identity.json");
     match std::fs::read(&path) {
-        Ok(bytes) => parse_attach_identity(&bytes).map_err(|error| {
-            format!("ATTACH_IDENTITY_CORRUPT: {error}")
-        }),
+        Ok(bytes) => parse_attach_identity(&bytes)
+            .map_err(|error| format!("ATTACH_IDENTITY_CORRUPT: {error}")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let identity = generate_attach_identity();
             write_private_json(&path, &identity)
@@ -73,7 +72,10 @@ mod tests {
         let identity_path = dir.path().join("identity.json");
         std::fs::write(&identity_path, b"{\"machineId\":\"keep\"}").expect("seed");
         let first = load_or_generate_attach_identity(dir.path()).expect("generate");
-        assert_eq!(std::fs::read(&identity_path).expect("read"), b"{\"machineId\":\"keep\"}");
+        assert_eq!(
+            std::fs::read(&identity_path).expect("read"),
+            b"{\"machineId\":\"keep\"}"
+        );
         #[cfg(unix)]
         {
             let mode = std::fs::metadata(dir.path().join("attach-identity.json"))
@@ -88,7 +90,10 @@ mod tests {
         std::fs::remove_file(dir.path().join("attach-identity.json")).expect("remove");
         let third = load_or_generate_attach_identity(dir.path()).expect("regen");
         assert_ne!(first.private_key, third.private_key);
-        assert_eq!(std::fs::read(&identity_path).expect("still"), b"{\"machineId\":\"keep\"}");
+        assert_eq!(
+            std::fs::read(&identity_path).expect("still"),
+            b"{\"machineId\":\"keep\"}"
+        );
 
         std::fs::write(dir.path().join("attach-identity.json"), b"{not-json").expect("corrupt");
         let error = load_or_generate_attach_identity(dir.path()).expect_err("corrupt");

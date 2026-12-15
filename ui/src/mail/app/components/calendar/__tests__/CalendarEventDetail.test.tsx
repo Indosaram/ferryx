@@ -2,6 +2,7 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { describe, it, expect, vi } from "vitest";
 import { CalendarEventDetail } from "../CalendarEventDetail";
 import * as api from "../../../api";
+import { mailIntlLocale } from "../../ui/utils";
 
 vi.mock("../../ui/ConfirmDialog", () => ({
   useConfirm: () => vi.fn().mockResolvedValue(true),
@@ -11,6 +12,7 @@ vi.mock("../../../api", () => ({
   duplicateCalendarEvent: vi.fn().mockResolvedValue({}),
   exportCalendarIcs: vi.fn().mockResolvedValue("BEGIN:VCALENDAR..."),
   snoozeCalendarEvent: vi.fn().mockResolvedValue({}),
+  listAccountCalendars: vi.fn().mockResolvedValue([]),
 }));
 
 vi.mock("react-i18next", () => ({
@@ -132,5 +134,44 @@ describe("CalendarEventDetail", () => {
       expect(api.duplicateCalendarEvent).toHaveBeenCalledWith("evt-1");
       expect(api.exportCalendarIcs).toHaveBeenCalledWith("acc-1", undefined, "2026-01-15T10:00:00Z", "2026-01-15T10:00:00Z");
     });
+  });
+
+  it("hides edit, delete and duplicate for events on a read-only calendar", async () => {
+    vi.mocked(api.listAccountCalendars).mockResolvedValueOnce([
+      { id: "c", account_id: "acc-1", calendar_id: "holidays", summary: "Holidays", background_color: null,
+        foreground_color: null, is_primary: false, access_role: "reader", visible: true },
+    ]);
+
+    render(
+      <CalendarEventDetail
+        event={{ ...mockEvent, google_calendar_id: "holidays" } as never}
+        accountEmail="user@example.com"
+        onClose={vi.fn()}
+        onRsvp={vi.fn()}
+        onDelete={vi.fn()}
+        onEdit={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByText("calendar.grid.readOnly")).toBeInTheDocument());
+    expect(screen.queryByRole("button", { name: "calendar.edit" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "calendar.delete" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Duplicate" })).toBeNull();
+  });
+
+  it("shows the last covered day as the end of a multi-day all-day event", () => {
+    render(
+      <CalendarEventDetail
+        event={{ ...mockEvent, all_day: true, dtstart: "2026-01-15", dtend: "2026-01-17" } as never}
+        accountEmail="user@example.com"
+        onClose={vi.fn()}
+        onRsvp={vi.fn()}
+        onDelete={vi.fn()}
+        onEdit={vi.fn()}
+      />,
+    );
+
+    const lastDay = new Date(2026, 0, 16).toLocaleDateString(mailIntlLocale(), { weekday: "long", year: "numeric", month: "long", day: "numeric" });
+    expect(screen.getByText("calendar.endDate").nextElementSibling?.textContent).toBe(lastDay);
   });
 });

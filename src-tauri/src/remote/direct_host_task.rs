@@ -54,8 +54,14 @@ impl HostJob {
     pub async fn run(mut self) {
         let started = Instant::now();
         let peer = self.offer.public_endpoint;
-        if let Err(error) =
-            execute_nonce_punch(&self.socket, peer, self.local_nonce, self.offer.punch_nonce, self.deadline).await
+        if let Err(error) = execute_nonce_punch(
+            &self.socket,
+            peer,
+            self.local_nonce,
+            self.offer.punch_nonce,
+            self.deadline,
+        )
+        .await
         {
             tracing::debug!("direct host punch failed; client stays on relay: {error}");
             return;
@@ -67,13 +73,14 @@ impl HostJob {
                 return;
             }
         };
-        let endpoint = match create_quic_endpoint(std_socket, &self.cert, &self.offer.cert_der, true) {
-            Ok(endpoint) => endpoint,
-            Err(error) => {
-                tracing::debug!("direct host QUIC endpoint failed: {error}");
-                return;
-            }
-        };
+        let endpoint =
+            match create_quic_endpoint(std_socket, &self.cert, &self.offer.cert_der, true) {
+                Ok(endpoint) => endpoint,
+                Err(error) => {
+                    tracing::debug!("direct host QUIC endpoint failed: {error}");
+                    return;
+                }
+            };
         let remaining = self.deadline.saturating_sub(started.elapsed());
         let connection = tokio::time::timeout(remaining, async {
             loop {
@@ -92,7 +99,8 @@ impl HostJob {
             return;
         };
         let mux = DatagramMux::new();
-        let _dgram_reader = AbortOnDropUnit(spawn_datagram_reader(connection.clone(), Arc::clone(&mux)));
+        let _dgram_reader =
+            AbortOnDropUnit(spawn_datagram_reader(connection.clone(), Arc::clone(&mux)));
         let registry = self.datagram_peers.take().map(|reg| (reg, mux));
         let mut bridge = AbortOnDrop(bridge_quic_connection_to_tcp_with_registry(
             connection,
@@ -216,8 +224,12 @@ mod tests {
             let (echo_addr, echo_shutdown, mut echo_server, mut echo_events_rx) =
                 spawn_guarded_echo_server().await;
 
-            let host_sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind host_sock");
-            let client_sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind client_sock");
+            let host_sock = UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind host_sock");
+            let client_sock = UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind client_sock");
 
             let host_addr = match host_sock.local_addr().expect("host addr") {
                 SocketAddr::V4(v4) => v4,
@@ -274,13 +286,9 @@ mod tests {
             .expect("client punch ok");
 
             let client_std_sock = client_sock.into_std().expect("client into_std");
-            let client_endpoint = create_quic_endpoint(
-                client_std_sock,
-                &client_cert,
-                &host_cert_der,
-                false,
-            )
-            .expect("client quic endpoint");
+            let client_endpoint =
+                create_quic_endpoint(client_std_sock, &client_cert, &host_cert_der, false)
+                    .expect("client quic endpoint");
 
             let client_conn = client_endpoint
                 .connect(SocketAddr::V4(host_addr), "ferryx-direct")
@@ -288,10 +296,8 @@ mod tests {
                 .await
                 .expect("quic handshake ok");
 
-            let (mut quic_send, mut quic_recv) = client_conn
-                .open_bi()
-                .await
-                .expect("open bi stream");
+            let (mut quic_send, mut quic_recv) =
+                client_conn.open_bi().await.expect("open bi stream");
 
             let test_payload = b"FERRYX_REAL_BRIDGE_ROUNDTRIP_BEFORE_CANCEL";
             quic_send
@@ -322,7 +328,10 @@ mod tests {
             let registered = datagram_peers
                 .lookup(&bridged_peer)
                 .expect("bridged loopback address registered");
-            assert_eq!(registered.connection.remote_address(), SocketAddr::V4(client_addr));
+            assert_eq!(
+                registered.connection.remote_address(),
+                SocketAddr::V4(client_addr)
+            );
             drop(registered);
 
             cancel_tx.send(()).expect("send cancel signal");
@@ -352,7 +361,10 @@ mod tests {
                 }
             })
             .await;
-            assert!(receive_close.is_ok(), "TCP bridge forwarder closed on server");
+            assert!(
+                receive_close.is_ok(),
+                "TCP bridge forwarder closed on server"
+            );
             assert!(closed_peer.is_some());
 
             let stream_closed = tokio::time::timeout(Duration::from_secs(2), async {
@@ -373,8 +385,12 @@ mod tests {
                 .expect("client endpoint idle");
 
             // Recovery test
-            let host_sock2 = UdpSocket::bind("127.0.0.1:0").await.expect("bind host_sock2");
-            let client_sock2 = UdpSocket::bind("127.0.0.1:0").await.expect("bind client_sock2");
+            let host_sock2 = UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind host_sock2");
+            let client_sock2 = UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind client_sock2");
 
             let host_addr2 = match host_sock2.local_addr().expect("host addr 2") {
                 SocketAddr::V4(v4) => v4,
@@ -426,13 +442,9 @@ mod tests {
             .expect("client punch 2 ok");
 
             let client_std_sock2 = client_sock2.into_std().expect("client std sock 2");
-            let client_endpoint2 = create_quic_endpoint(
-                client_std_sock2,
-                &client_cert2,
-                &host_cert_der2,
-                false,
-            )
-            .expect("client endpoint 2");
+            let client_endpoint2 =
+                create_quic_endpoint(client_std_sock2, &client_cert2, &host_cert_der2, false)
+                    .expect("client endpoint 2");
 
             let client_conn2 = client_endpoint2
                 .connect(SocketAddr::V4(host_addr2), "ferryx-direct")
@@ -440,10 +452,7 @@ mod tests {
                 .await
                 .expect("quic connect 2 ok");
 
-            let (mut quic_send2, mut quic_recv2) = client_conn2
-                .open_bi()
-                .await
-                .expect("open bi 2");
+            let (mut quic_send2, mut quic_recv2) = client_conn2.open_bi().await.expect("open bi 2");
 
             let recovery_payload = b"FERRYX_RECOVERY_ROUNDTRIP";
             quic_send2
@@ -483,7 +492,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_enrolled_host_direct_route_active_suspended_recovery_lifecycle() {
-        use base64::Engine;
         use crate::account::billing::entitlement::{FREE_HOSTS, GRACE_SECS};
         use crate::account::billing::lemonsqueezy::LemonSqueezyConfig;
         use crate::account::billing::routes::billing_routes;
@@ -497,6 +505,7 @@ mod tests {
             renew_host_lease, spawn_lease_cancellation_watch, HostLeaseContext, HostLeaseState,
             LeaseAttempt,
         };
+        use base64::Engine;
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::Arc;
 
@@ -523,7 +532,9 @@ mod tests {
                 expect_test_mode: true,
             };
             let router = billing_routes(ls_config).with_state(Arc::clone(&account_state));
-            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind account");
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind account");
             let account_addr = listener.local_addr().expect("local addr");
             let account_origin = format!("http://{account_addr}");
             let (server_shutdown_tx, server_shutdown_rx) = oneshot::channel::<()>();
@@ -541,8 +552,8 @@ mod tests {
             let machine_signing_key = SigningKey::from_bytes(&[11u8; 32]);
             let machine_public_key = base64::engine::general_purpose::STANDARD
                 .encode(machine_signing_key.verifying_key().as_bytes());
-            let machine_private_key = base64::engine::general_purpose::STANDARD
-                .encode(machine_signing_key.as_bytes());
+            let machine_private_key =
+                base64::engine::general_purpose::STANDARD.encode(machine_signing_key.as_bytes());
             let machine_id = "m-test-direct-enrolled-01".to_string();
             let machine_id_2 = "m-test-direct-enrolled-02".to_string();
             let owner_user_id = "user_direct_test_01".to_string();
@@ -696,13 +707,23 @@ mod tests {
             // Non-account bridges (LAN / static token / direct) have cancellation: None,
             // proving that account billing lease revocation only cuts off account routes
             // while non-account traffic survives unimpeded.
-            let non_account_host_sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind non-acct host_sock");
-            let non_account_client_sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind non-acct client_sock");
-            let non_account_host_addr = match non_account_host_sock.local_addr().expect("non-acct host addr") {
+            let non_account_host_sock = UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind non-acct host_sock");
+            let non_account_client_sock = UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind non-acct client_sock");
+            let non_account_host_addr = match non_account_host_sock
+                .local_addr()
+                .expect("non-acct host addr")
+            {
                 SocketAddr::V4(v4) => v4,
                 _ => panic!("expected v4 non-acct host"),
             };
-            let non_account_client_addr = match non_account_client_sock.local_addr().expect("non-acct client addr") {
+            let non_account_client_addr = match non_account_client_sock
+                .local_addr()
+                .expect("non-acct client addr")
+            {
                 SocketAddr::V4(v4) => v4,
                 _ => panic!("expected v4 non-acct client"),
             };
@@ -731,7 +752,8 @@ mod tests {
                 cancellation: None, // No account cancellation watch wired
                 datagram_peers: None,
             };
-            let mut non_account_host_job_task = TaskGuard::new(tokio::spawn(non_account_host_job.run()));
+            let mut non_account_host_job_task =
+                TaskGuard::new(tokio::spawn(non_account_host_job.run()));
             tokio::time::timeout(
                 Duration::from_secs(4),
                 execute_nonce_punch(
@@ -745,7 +767,9 @@ mod tests {
             .await
             .expect("non-acct punch timeout bounded")
             .expect("non-acct client punch ok");
-            let non_account_client_std = non_account_client_sock.into_std().expect("non-acct into_std");
+            let non_account_client_std = non_account_client_sock
+                .into_std()
+                .expect("non-acct into_std");
             let non_account_client_endpoint = create_quic_endpoint(
                 non_account_client_std,
                 &non_account_client_cert,
@@ -762,13 +786,11 @@ mod tests {
             .await
             .expect("non-acct connect timeout bounded")
             .expect("non-acct quic connect ok");
-            let (mut non_account_quic_send, mut non_account_quic_recv) = tokio::time::timeout(
-                Duration::from_secs(3),
-                non_account_client_conn.open_bi(),
-            )
-            .await
-            .expect("non-acct open_bi timeout bounded")
-            .expect("non-acct open bi");
+            let (mut non_account_quic_send, mut non_account_quic_recv) =
+                tokio::time::timeout(Duration::from_secs(3), non_account_client_conn.open_bi())
+                    .await
+                    .expect("non-acct open_bi timeout bounded")
+                    .expect("non-acct open bi");
             let non_account_payload_1 = b"NON_ACCOUNT_PRE_REVOCATION_TRAFFIC\n";
             tokio::time::timeout(
                 Duration::from_secs(3),
@@ -799,8 +821,12 @@ mod tests {
             .expect("receive non-acct accepted peer");
 
             // 7. Establish real UDP punch & QUIC cert pinned bridge for the ENROLLED host (Account bridge)
-            let host_sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind host_sock");
-            let client_sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind client_sock");
+            let host_sock = UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind host_sock");
+            let client_sock = UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind client_sock");
 
             let host_addr = match host_sock.local_addr().expect("host addr") {
                 SocketAddr::V4(v4) => v4,
@@ -857,13 +883,9 @@ mod tests {
             .expect("client punch ok");
 
             let client_std_sock = client_sock.into_std().expect("client into_std");
-            let client_endpoint = create_quic_endpoint(
-                client_std_sock,
-                &client_cert,
-                &host_cert_der,
-                false,
-            )
-            .expect("client endpoint");
+            let client_endpoint =
+                create_quic_endpoint(client_std_sock, &client_cert, &host_cert_der, false)
+                    .expect("client endpoint");
 
             let client_conn = tokio::time::timeout(
                 Duration::from_secs(4),
@@ -875,13 +897,11 @@ mod tests {
             .expect("connect timeout bounded")
             .expect("quic connect ok");
 
-            let (mut quic_send, mut quic_recv) = tokio::time::timeout(
-                Duration::from_secs(3),
-                client_conn.open_bi(),
-            )
-            .await
-            .expect("open_bi timeout bounded")
-            .expect("open bi");
+            let (mut quic_send, mut quic_recv) =
+                tokio::time::timeout(Duration::from_secs(3), client_conn.open_bi())
+                    .await
+                    .expect("open_bi timeout bounded")
+                    .expect("open bi");
 
             // Verify payload transit through active bridge
             // Note: This exercises the real QUIC-to-TCP forwarder and host job stream loop,
@@ -889,21 +909,15 @@ mod tests {
             // lease expiry and full PTY session attachment remain separately verified in
             // daemon persistence and PTY contracts.
             let payload = b"STAGE1_ACTIVE_PAYLOAD\n";
-            tokio::time::timeout(
-                Duration::from_secs(3),
-                quic_send.write_all(payload),
-            )
-            .await
-            .expect("write payload timeout bounded")
-            .expect("write payload");
+            tokio::time::timeout(Duration::from_secs(3), quic_send.write_all(payload))
+                .await
+                .expect("write payload timeout bounded")
+                .expect("write payload");
             let mut echo_buf = vec![0u8; payload.len()];
-            tokio::time::timeout(
-                Duration::from_secs(3),
-                quic_recv.read_exact(&mut echo_buf),
-            )
-            .await
-            .expect("read echo timeout bounded")
-            .expect("read echo");
+            tokio::time::timeout(Duration::from_secs(3), quic_recv.read_exact(&mut echo_buf))
+                .await
+                .expect("read echo timeout bounded")
+                .expect("read echo");
             assert_eq!(&echo_buf, payload);
 
             // Capture the exact accepted peer for the account bridge
@@ -918,7 +932,10 @@ mod tests {
             })
             .await
             .expect("receive acct accepted peer");
-            assert_ne!(account_tcp_peer, non_account_tcp_peer, "distinct TCP peers for distinct bridges");
+            assert_ne!(
+                account_tcp_peer, non_account_tcp_peer,
+                "distinct TCP peers for distinct bridges"
+            );
 
             // 7. Fast-forward grace expiration in SQLite store via spawn_blocking (per AGENTS)
             {
@@ -977,8 +994,7 @@ mod tests {
             // Assert that the closed connection is EXACTLY the account bridge connection,
             // while the non-account bridge remains untouched!
             assert_eq!(
-                closed_peer,
-                account_tcp_peer,
+                closed_peer, account_tcp_peer,
                 "tcp close event delivered exact account gateway connection peer"
             );
 
@@ -1022,12 +1038,17 @@ mod tests {
             assert_eq!(&non_account_echo_buf_2, non_account_payload_2);
 
             // Cleanly close non-account client and wait for its host job to finish
-            non_account_quic_send.finish().expect("finish non-acct send");
+            non_account_quic_send
+                .finish()
+                .expect("finish non-acct send");
             non_account_client_conn.close(0u32.into(), b"non-acct done");
             non_account_client_endpoint.close(0u32.into(), b"non-acct done");
-            tokio::time::timeout(Duration::from_secs(2), non_account_client_endpoint.wait_idle())
-                .await
-                .expect("non-acct client endpoint idle");
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                non_account_client_endpoint.wait_idle(),
+            )
+            .await
+            .expect("non-acct client endpoint idle");
             tokio::time::timeout(Duration::from_secs(3), non_account_host_job_task.join())
                 .await
                 .expect("non-account host job joined within timeout")
@@ -1045,8 +1066,7 @@ mod tests {
             .await
             .expect("non-acct tcp close event");
             assert_eq!(
-                non_account_closed_peer,
-                non_account_tcp_peer,
+                non_account_closed_peer, non_account_tcp_peer,
                 "non-acct closed peer matches"
             );
 
@@ -1074,8 +1094,12 @@ mod tests {
             assert!(host_lease_state.get_valid_lease(now_fn()).is_some());
 
             // 13. Fresh bridge payload transit on same host
-            let host_sock2 = UdpSocket::bind("127.0.0.1:0").await.expect("bind host_sock 2");
-            let client_sock2 = UdpSocket::bind("127.0.0.1:0").await.expect("bind client_sock 2");
+            let host_sock2 = UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind host_sock 2");
+            let client_sock2 = UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind client_sock 2");
 
             let host_addr2 = match host_sock2.local_addr().expect("host addr 2") {
                 SocketAddr::V4(v4) => v4,
@@ -1131,13 +1155,9 @@ mod tests {
             .expect("client punch 2 ok");
 
             let client_std_sock2 = client_sock2.into_std().expect("client into_std 2");
-            let client_endpoint2 = create_quic_endpoint(
-                client_std_sock2,
-                &client_cert2,
-                &host_cert_der2,
-                false,
-            )
-            .expect("client endpoint 2");
+            let client_endpoint2 =
+                create_quic_endpoint(client_std_sock2, &client_cert2, &host_cert_der2, false)
+                    .expect("client endpoint 2");
 
             let client_conn2 = tokio::time::timeout(
                 Duration::from_secs(4),
@@ -1149,13 +1169,11 @@ mod tests {
             .expect("connect 2 timeout bounded")
             .expect("quic connect 2 ok");
 
-            let (mut quic_send2, mut quic_recv2) = tokio::time::timeout(
-                Duration::from_secs(3),
-                client_conn2.open_bi(),
-            )
-            .await
-            .expect("open_bi 2 timeout bounded")
-            .expect("open bi 2");
+            let (mut quic_send2, mut quic_recv2) =
+                tokio::time::timeout(Duration::from_secs(3), client_conn2.open_bi())
+                    .await
+                    .expect("open_bi 2 timeout bounded")
+                    .expect("open bi 2");
 
             let recovery_payload = b"STAGE4_RECOVERED_PAYLOAD\n";
             tokio::time::timeout(

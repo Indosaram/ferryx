@@ -396,8 +396,12 @@ pub(crate) async fn project_working_in(
     let Some(current) = status_of_in(conn, key).await? else {
         return Err(LaneTransitionError::LaneNotFound(key.to_owned()));
     };
-    if matches!(current, LaneStatus::Queued | LaneStatus::Blocked | LaneStatus::NotDone)
-        && LaneStatus::Working.allowed_from(Some(reason)).contains(&current)
+    if matches!(
+        current,
+        LaneStatus::Queued | LaneStatus::Blocked | LaneStatus::NotDone
+    ) && LaneStatus::Working
+        .allowed_from(Some(reason))
+        .contains(&current)
     {
         transition_in(conn, key, LaneStatus::Working, Some(reason)).await?;
     }
@@ -551,12 +555,16 @@ pub async fn set_pane(
 }
 
 /// The paired host a lane runs on; `None` is this machine.
-pub async fn lane_host(pool: &SqlitePool, key: &str) -> Result<Option<String>, LaneTransitionError> {
-    let host: Option<Option<String>> = sqlx::query_scalar("SELECT host_id FROM lanes WHERE key = ?")
-        .bind(key)
-        .fetch_optional(pool)
-        .await
-        .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
+pub async fn lane_host(
+    pool: &SqlitePool,
+    key: &str,
+) -> Result<Option<String>, LaneTransitionError> {
+    let host: Option<Option<String>> =
+        sqlx::query_scalar("SELECT host_id FROM lanes WHERE key = ?")
+            .bind(key)
+            .fetch_optional(pool)
+            .await
+            .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
     Ok(host.flatten().filter(|host| !host.is_empty()))
 }
 
@@ -668,18 +676,35 @@ mod tests {
     async fn not_done_can_claim_again_but_cannot_block() {
         let pool = crate::storage::memory().await.unwrap();
         insert_lane(&pool, "retry", "retry", "lead", "/tmp", "file marker")
-            .await.unwrap();
-        for status in [LaneStatus::Working, LaneStatus::DoneClaimed, LaneStatus::NotDone] {
+            .await
+            .unwrap();
+        for status in [
+            LaneStatus::Working,
+            LaneStatus::DoneClaimed,
+            LaneStatus::NotDone,
+        ] {
             transition(&pool, "retry", status, None).await.unwrap();
         }
         assert!(matches!(
             transition(&pool, "retry", LaneStatus::Blocked, None).await,
             Err(LaneTransitionError::IllegalTransition { .. })
         ));
-        assert_eq!(status_of(&pool, "retry").await.unwrap(), Some(LaneStatus::NotDone));
-        transition(&pool, "retry", LaneStatus::DoneClaimed, Some("new evidence"))
-            .await.unwrap();
-        assert_eq!(status_of(&pool, "retry").await.unwrap(), Some(LaneStatus::DoneClaimed));
+        assert_eq!(
+            status_of(&pool, "retry").await.unwrap(),
+            Some(LaneStatus::NotDone)
+        );
+        transition(
+            &pool,
+            "retry",
+            LaneStatus::DoneClaimed,
+            Some("new evidence"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            status_of(&pool, "retry").await.unwrap(),
+            Some(LaneStatus::DoneClaimed)
+        );
     }
 
     #[test]
@@ -719,21 +744,47 @@ mod tests {
     #[tokio::test]
     async fn only_one_remediation_lane_can_be_live_at_a_time() {
         let pool = crate::storage::memory().await.unwrap();
-        assert!(insert_lane_sole_live(&pool, "cron-fix-a-0001", "cron-fix-", "t", "lead", "/tmp", "done")
-            .await
-            .unwrap());
+        assert!(insert_lane_sole_live(
+            &pool,
+            "cron-fix-a-0001",
+            "cron-fix-",
+            "t",
+            "lead",
+            "/tmp",
+            "done"
+        )
+        .await
+        .unwrap());
         assert!(
-            !insert_lane_sole_live(&pool, "cron-fix-b-0002", "cron-fix-", "t", "lead", "/tmp", "done")
-                .await
-                .unwrap(),
+            !insert_lane_sole_live(
+                &pool,
+                "cron-fix-b-0002",
+                "cron-fix-",
+                "t",
+                "lead",
+                "/tmp",
+                "done"
+            )
+            .await
+            .unwrap(),
             "a second problem cannot open a pane while the first lane is live"
         );
         // A lane of another kind neither takes nor frees the remediation slot.
-        insert_lane(&pool, "other-0003", "t", "lead", "/tmp", "done").await.unwrap();
+        insert_lane(&pool, "other-0003", "t", "lead", "/tmp", "done")
+            .await
+            .unwrap();
         assert!(
-            !insert_lane_sole_live(&pool, "cron-fix-d-0005", "cron-fix-", "t", "lead", "/tmp", "done")
-                .await
-                .unwrap(),
+            !insert_lane_sole_live(
+                &pool,
+                "cron-fix-d-0005",
+                "cron-fix-",
+                "t",
+                "lead",
+                "/tmp",
+                "done"
+            )
+            .await
+            .unwrap(),
             "an unrelated lane does not free the remediation slot"
         );
         // Settling the live lane frees the slot for the next problem. `closed` is reachable only
@@ -744,11 +795,24 @@ mod tests {
             LaneStatus::VerifiedDone,
             LaneStatus::Closed,
         ] {
-            transition(&pool, "cron-fix-a-0001", next, None).await.unwrap();
+            transition(&pool, "cron-fix-a-0001", next, None)
+                .await
+                .unwrap();
         }
-        assert!(insert_lane_sole_live(&pool, "cron-fix-c-0004", "cron-fix-", "t", "lead", "/tmp", "done")
-            .await
-            .unwrap());
-        assert_eq!(status_of(&pool, "cron-fix-a-0001").await.unwrap(), Some(LaneStatus::Closed));
+        assert!(insert_lane_sole_live(
+            &pool,
+            "cron-fix-c-0004",
+            "cron-fix-",
+            "t",
+            "lead",
+            "/tmp",
+            "done"
+        )
+        .await
+        .unwrap());
+        assert_eq!(
+            status_of(&pool, "cron-fix-a-0001").await.unwrap(),
+            Some(LaneStatus::Closed)
+        );
     }
 }

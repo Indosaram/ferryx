@@ -30,7 +30,11 @@ pub(super) fn team_of(admitted: &Admitted) -> Option<String> {
 
 /// The supervisor owner principal of a Slack sender: `slack:<team>:<user>` when the team is
 /// known, otherwise the one Slack owner principal ending in `:<user>`.
-pub(in crate::chat) async fn owner_principal(pool: &SqlitePool, team: Option<&str>, user: &str) -> Option<String> {
+pub(in crate::chat) async fn owner_principal(
+    pool: &SqlitePool,
+    team: Option<&str>,
+    user: &str,
+) -> Option<String> {
     let rows: Vec<String> = match team {
         Some(team) => sqlx::query_scalar(
             "SELECT owner_principal FROM supervisor_identity WHERE owner_principal = ?",
@@ -108,8 +112,7 @@ pub(super) async fn bind_owner_thread(
         thread_id: thread.to_owned(),
         owner_principal: principal.to_owned(),
     };
-    match crate::supervisor::bind_channel(pool, &identity.supervisor_id, &address, None, None)
-        .await
+    match crate::supervisor::bind_channel(pool, &identity.supervisor_id, &address, None, None).await
     {
         Ok(binding) => Some(binding.binding_id),
         Err(error) => {
@@ -185,7 +188,9 @@ pub async fn route_owner(pool: &SqlitePool, admitted: &Admitted) -> SlackRoute {
     if binding.is_none() && !owner_dm {
         // Bound now, or retried once (a concurrent bind may have won the first attempt).
         for _ in 0..2 {
-            binding = match bind_owner_thread(pool, admitted, team.as_deref(), &principal, &thread).await {
+            binding = match bind_owner_thread(pool, admitted, team.as_deref(), &principal, &thread)
+                .await
+            {
                 Some(id) => Some((id, None)),
                 None => slack_binding(pool, &admitted.channel, &thread, &principal).await,
             };

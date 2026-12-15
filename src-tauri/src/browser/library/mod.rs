@@ -41,14 +41,24 @@ impl BrowserLibrary {
         &self,
         f: impl FnOnce(&mut BookmarkStore) -> Result<T, BookmarkError>,
     ) -> Result<T, BookmarkError> {
-        let mut guard = self.bookmarks.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self
+            .bookmarks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let store = match guard.as_mut() {
             Some(store) => store,
             None => {
-                let (store, outcome) = BookmarkStore::open(BookmarkStore::default_path(&self.data_dir));
-                if matches!(outcome, LoadOutcome::RecoveredFromBackup | LoadOutcome::ResetCorrupt) {
+                let (store, outcome) =
+                    BookmarkStore::open(BookmarkStore::default_path(&self.data_dir));
+                if matches!(
+                    outcome,
+                    LoadOutcome::RecoveredFromBackup | LoadOutcome::ResetCorrupt
+                ) {
                     tracing::warn!(?outcome, "bookmark store was unreadable");
-                    *self.recovered.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
+                    *self
+                        .recovered
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(outcome);
                 }
                 guard.insert(store)
             }
@@ -58,7 +68,10 @@ impl BrowserLibrary {
 
     /// The recovery the bookmark store needed when it was opened, if any.
     pub fn bookmark_recovery(&self) -> Option<LoadOutcome> {
-        *self.recovered.lock().unwrap_or_else(PoisonError::into_inner)
+        *self
+            .recovered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Runs `f` on the history store, opening it on first use.
@@ -69,7 +82,9 @@ impl BrowserLibrary {
         let mut guard = self.history.lock().unwrap_or_else(PoisonError::into_inner);
         let store = match guard.as_mut() {
             Some(store) => store,
-            None => guard.insert(HistoryStore::open(&HistoryStore::default_path(&self.data_dir))?),
+            None => guard.insert(HistoryStore::open(&HistoryStore::default_path(
+                &self.data_dir,
+            ))?),
         };
         f(store)
     }

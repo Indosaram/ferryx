@@ -621,8 +621,8 @@ fn verify_keeper(
 
     // The socket file's owner was checked by the caller; this is the process behind it, and it is
     // the last point at which a foreign listener can be told apart from this user's keeper.
-    let credentials = crate::daemon::handover_wire::peer_credentials(stream.as_raw_fd())
-        .map_err(|error| {
+    let credentials =
+        crate::daemon::handover_wire::peer_credentials(stream.as_raw_fd()).map_err(|error| {
             format!(
                 "keeper socket {} did not reveal its peer credentials: {error}",
                 path.display()
@@ -685,7 +685,12 @@ fn verify_keeper(
         ));
     }
     // A newer minor stays compatible under the additive-only rule, so it only has to be present.
-    if reply.payload.get("protocolMinor").and_then(serde_json::Value::as_u64).is_none() {
+    if reply
+        .payload
+        .get("protocolMinor")
+        .and_then(serde_json::Value::as_u64)
+        .is_none()
+    {
         return Err("keeper handshake carries no protocolMinor".to_string());
     }
     if reply
@@ -777,7 +782,9 @@ impl RestartRefusal {
 /// The hard rule from the release plan: supervised restart is enabled only when a live keeper also
 /// owns the sessions, so the plan's "keeper live, everything still direct-owned" hazard state can
 /// never be answered by a restart.
-pub fn supervised_restart_gate(keeper: &dyn KeeperPresence) -> Result<KeeperStatus, RestartRefusal> {
+pub fn supervised_restart_gate(
+    keeper: &dyn KeeperPresence,
+) -> Result<KeeperStatus, RestartRefusal> {
     let status = keeper.live_keeper();
     if !status.is_live() {
         return Err(RestartRefusal::NoLiveKeeper {
@@ -863,9 +870,8 @@ impl SupervisorLock {
     /// trustworthy as the directory it lives in.
     #[cfg(unix)]
     pub fn acquire(runtime_dir: &Path) -> Result<Self, SupervisorClaimError> {
-        crate::daemon::server::ensure_runtime_directory(runtime_dir).map_err(|detail| {
-            SupervisorClaimError::Unavailable { detail }
-        })?;
+        crate::daemon::server::ensure_runtime_directory(runtime_dir)
+            .map_err(|detail| SupervisorClaimError::Unavailable { detail })?;
         let path = runtime_dir.join(SUPERVISOR_LOCK_NAME);
         let file = crate::daemon::server::open_secure_lock_file(&path)
             .map_err(|detail| SupervisorClaimError::Unavailable { detail })?;
@@ -873,10 +879,7 @@ impl SupervisorLock {
         // live descriptor holds the exclusive lock. That is the answer this claim exists to give.
         let lock = crate::daemon::server::DaemonLockFile::try_lock(file)
             .map_err(|_| SupervisorClaimError::AlreadyRunning { path: path.clone() })?;
-        Ok(Self {
-            _lock: lock,
-            path,
-        })
+        Ok(Self { _lock: lock, path })
     }
 
     /// Non-unix fallback: this target has no `flock`, and it has no crash supervisor either.
@@ -887,9 +890,8 @@ impl SupervisorLock {
     /// the runtime directory exactly as the unix path does and takes no lock.
     #[cfg(not(unix))]
     pub fn acquire(runtime_dir: &Path) -> Result<Self, SupervisorClaimError> {
-        crate::daemon::server::ensure_runtime_directory(runtime_dir).map_err(|detail| {
-            SupervisorClaimError::Unavailable { detail }
-        })?;
+        crate::daemon::server::ensure_runtime_directory(runtime_dir)
+            .map_err(|detail| SupervisorClaimError::Unavailable { detail })?;
         Ok(Self {
             path: runtime_dir.join(SUPERVISOR_LOCK_NAME),
         })
@@ -1164,12 +1166,7 @@ impl RestartLog {
 
     /// Why this process did not supervise: a closed gate it is about to serve around
     /// (`decision=serve_once`), or a claim refusal that starts nothing (`decision=stop`).
-    pub fn record_refusal(
-        &self,
-        code: &str,
-        decision: &str,
-        detail: &str,
-    ) -> Result<(), String> {
+    pub fn record_refusal(&self, code: &str, decision: &str, detail: &str) -> Result<(), String> {
         self.write(&[
             ("event", "refusal".to_string()),
             ("code", code.to_string()),
@@ -1247,7 +1244,10 @@ impl RestartLog {
     /// The user-visible banner. Written as its own line so a reader (and the harness) can find it
     /// without parsing a decision.
     pub fn record_banner(&self, banner: &str) -> Result<(), String> {
-        self.write(&[("event", "banner".to_string()), ("text", banner.to_string())])
+        self.write(&[
+            ("event", "banner".to_string()),
+            ("text", banner.to_string()),
+        ])
     }
 }
 
@@ -1325,7 +1325,9 @@ fn startup_gate(
     let mut waited = Duration::ZERO;
     loop {
         match supervised_restart_gate(supervision.keeper) {
-            Err(RestartRefusal::NoLiveKeeper { .. }) if waited < supervision.startup_keeper_wait => {
+            Err(RestartRefusal::NoLiveKeeper { .. })
+                if waited < supervision.startup_keeper_wait =>
+            {
                 host.sleep(KEEPER_STARTUP_POLL);
                 waited += KEEPER_STARTUP_POLL;
             }
@@ -1488,8 +1490,8 @@ pub struct ProcessHost {
 #[cfg(unix)]
 impl ProcessHost {
     pub fn for_runtime() -> Result<Self, String> {
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("Failed to get current exe path: {e}"))?;
+        let exe =
+            std::env::current_exe().map_err(|e| format!("Failed to get current exe path: {e}"))?;
         Ok(Self {
             exe,
             runtime_dir: crate::daemon::server::get_runtime_dir(),
@@ -1521,9 +1523,7 @@ impl ProcessHost {
     /// [`DeliberateExit`]. A marker naming another pid belongs to an earlier daemon.
     fn read_deliberate_exit(runtime_dir: &Path, pid: u32) -> DeliberateExit {
         let key = crate::daemon::owner_admission::current_generation_key();
-        for name in
-            crate::daemon::supervisor_windows::retirement_marker_names(Some(&key), pid)
-        {
+        for name in crate::daemon::supervisor_windows::retirement_marker_names(Some(&key), pid) {
             let Ok(body) = std::fs::read_to_string(runtime_dir.join(name)) else {
                 continue;
             };
@@ -1565,7 +1565,10 @@ impl ProcessHost {
         let entries = std::fs::read_dir(runtime_dir).ok()?;
         for entry in entries.flatten() {
             let path = entry.path();
-            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
             if !name.starts_with(&prefix) || !name.ends_with(".transaction") {
                 continue;
             }
@@ -1870,7 +1873,11 @@ mod tests {
         }
     }
 
-    fn run(dir: &Path, host: &mut ScriptedHost, keeper: &dyn KeeperPresence) -> (StopReason, String) {
+    fn run(
+        dir: &Path,
+        host: &mut ScriptedHost,
+        keeper: &dyn KeeperPresence,
+    ) -> (StopReason, String) {
         let log = RestartLog::at(dir.join(RESTART_LOG_NAME));
         run_waiting(dir, host, keeper, Duration::ZERO)
     }
@@ -1945,7 +1952,11 @@ mod tests {
         let (result, log) = run_waiting(dir.path(), &mut host, &keeper, KEEPER_STARTUP_POLL * 4);
 
         assert_eq!(result, StopReason::NoLiveKeeper, "{log}");
-        assert_eq!(keeper.0.load(Ordering::SeqCst), 5, "one probe plus four retries");
+        assert_eq!(
+            keeper.0.load(Ordering::SeqCst),
+            5,
+            "one probe plus four retries"
+        );
         assert!(
             log.contains("event=refusal code=no_live_keeper decision=serve_once"),
             "{log}"
@@ -2082,7 +2093,10 @@ mod tests {
             "the cap is five restarts per window: {log}"
         );
         assert!(log.contains("reason=restart_limit"), "{log}");
-        assert!(log.contains("event=banner"), "the stop must surface a banner: {log}");
+        assert!(
+            log.contains("event=banner"),
+            "the stop must surface a banner: {log}"
+        );
         assert!(log.contains("crashed 5 times in 10 minutes"), "{log}");
     }
 
@@ -2296,7 +2310,10 @@ mod tests {
         };
 
         // An aborted handover names this pid but never committed.
-        write(&format!("legacy-{predecessor}-1.transaction"), &record(predecessor, "active"));
+        write(
+            &format!("legacy-{predecessor}-1.transaction"),
+            &record(predecessor, "active"),
+        );
         assert_eq!(
             ProcessHost::handover_decision_for(runtime, predecessor),
             None,
@@ -2311,7 +2328,10 @@ mod tests {
             "another daemon's record must not classify this exit"
         );
 
-        write(&format!("legacy-{predecessor}-2.transaction"), &record(predecessor, "retired"));
+        write(
+            &format!("legacy-{predecessor}-2.transaction"),
+            &record(predecessor, "retired"),
+        );
         assert_eq!(
             ProcessHost::handover_decision_for(runtime, predecessor),
             Some(DeliberateExit::HandoverDecision),
@@ -2358,10 +2378,7 @@ mod tests {
     #[test]
     fn a_keeper_dying_mid_run_stops_the_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let mut host = ScriptedHost::new(
-            vec![ExitObservation::signaled(11)],
-            DeliberateExit::None,
-        );
+        let mut host = ScriptedHost::new(vec![ExitObservation::signaled(11)], DeliberateExit::None);
         let keeper = KeeperDiesAfterOneCheck(AtomicUsize::new(0));
         let (result, log) = run(dir.path(), &mut host, &keeper);
 
@@ -2488,7 +2505,9 @@ mod tests {
         let socket = dir.path().join(KEEPER_SOCKET_NAME);
         let server = serve_handshakes(&socket, 2, |request| hello_ack(request, ack_payload()));
         // The handshake alone must not open the gate; a keeper that owns new sessions is what does.
-        let table = dir.path().join(crate::daemon::keeper_session::OWNERSHIP_FILE_NAME);
+        let table = dir
+            .path()
+            .join(crate::daemon::keeper_session::OWNERSHIP_FILE_NAME);
         crate::daemon::keeper_session::OwnershipStore::at(&table)
             .set_keeper_enabled(true)
             .unwrap();
@@ -2502,7 +2521,11 @@ mod tests {
         );
         assert!(supervised_restart_gate(&probe).is_ok());
         let requests = server.join().expect("fake keeper");
-        assert_eq!(requests.len(), 2, "one HELLO per probe, and the gate probes too");
+        assert_eq!(
+            requests.len(),
+            2,
+            "one HELLO per probe, and the gate probes too"
+        );
         for request in requests {
             assert_eq!(
                 request.kind,
@@ -2514,7 +2537,9 @@ mod tests {
                     .payload
                     .get("protocolMajor")
                     .and_then(serde_json::Value::as_u64),
-                Some(u64::from(crate::daemon::keeper_client::KEEPER_PROTOCOL_MAJOR))
+                Some(u64::from(
+                    crate::daemon::keeper_client::KEEPER_PROTOCOL_MAJOR
+                ))
             );
             assert!(
                 request.payload.get("sessionId").is_none()
@@ -2535,7 +2560,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join(KEEPER_SOCKET_NAME);
         let server = serve_handshakes(&socket, 2, |request| hello_ack(request, ack_payload()));
-        let table = dir.path().join(crate::daemon::keeper_session::OWNERSHIP_FILE_NAME);
+        let table = dir
+            .path()
+            .join(crate::daemon::keeper_session::OWNERSHIP_FILE_NAME);
         crate::daemon::keeper_session::OwnershipStore::at(&table)
             .set_keeper_enabled(false)
             .unwrap();
@@ -2764,10 +2791,7 @@ mod tests {
             ExitKind::Abnormal
         );
         assert_eq!(
-            classify_exit(
-                ExitObservation::code(0),
-                DeliberateExit::RequestedUpgrade
-            ),
+            classify_exit(ExitObservation::code(0), DeliberateExit::RequestedUpgrade),
             ExitKind::Intentional(DeliberateExit::RequestedUpgrade)
         );
     }
@@ -2804,12 +2828,24 @@ mod tests {
             ("FERRYX_RUNTIME_DIR", "/tmp/ferryx-qa-fixture"),
             (QA_BACKOFF_ENV, "5"),
         ]));
-        assert_eq!(qa.base_backoff, Duration::from_millis(5), "the harness knob applies");
-        assert_eq!(qa.max_restarts, production.max_restarts, "the budget is never tunable");
-        assert_eq!(qa.window, production.window, "the window is never tunable");
-        assert_eq!(qa.max_backoff, production.max_backoff, "the cap is never tunable");
         assert_eq!(
-            (1..=6).map(|attempt| qa.backoff(attempt)).collect::<Vec<_>>(),
+            qa.base_backoff,
+            Duration::from_millis(5),
+            "the harness knob applies"
+        );
+        assert_eq!(
+            qa.max_restarts, production.max_restarts,
+            "the budget is never tunable"
+        );
+        assert_eq!(qa.window, production.window, "the window is never tunable");
+        assert_eq!(
+            qa.max_backoff, production.max_backoff,
+            "the cap is never tunable"
+        );
+        assert_eq!(
+            (1..=6)
+                .map(|attempt| qa.backoff(attempt))
+                .collect::<Vec<_>>(),
             vec![
                 Duration::from_millis(5),
                 Duration::from_millis(10),
@@ -2830,9 +2866,15 @@ mod tests {
             ),
             (
                 "nonsense",
-                env_of(&[("FERRYX_SESSION_DIR", "/tmp/fixture"), (QA_BACKOFF_ENV, "fast")]),
+                env_of(&[
+                    ("FERRYX_SESSION_DIR", "/tmp/fixture"),
+                    (QA_BACKOFF_ENV, "fast"),
+                ]),
             ),
-            ("an absent knob", env_of(&[("FERRYX_RUNTIME_DIR", "/tmp/fixture")])),
+            (
+                "an absent knob",
+                env_of(&[("FERRYX_RUNTIME_DIR", "/tmp/fixture")]),
+            ),
         ] {
             assert_eq!(
                 RestartPolicy::resolve(&env).base_backoff,
@@ -2856,7 +2898,8 @@ mod tests {
         log.record_gate(&banner, false).unwrap();
         log.record_stop(&StopReason::NoLiveKeeper, 0).unwrap();
         log.record_banner(&banner).unwrap();
-        log.record_stop(&StopReason::RestartLimitReached, 5).unwrap();
+        log.record_stop(&StopReason::RestartLimitReached, 5)
+            .unwrap();
 
         assert_eq!(
             log.latest_banner(),

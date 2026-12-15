@@ -87,10 +87,16 @@ pub struct StagedRuntime {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageSource {
     /// A single executable, staged as `<key>/<file_name>`.
-    File { executable: PathBuf, file_name: String },
+    File {
+        executable: PathBuf,
+        file_name: String,
+    },
     /// A signed macOS bundle, staged as `<key>/<bundle name>`; `executable` lies inside it and is
     /// what the generation key hashes.
-    Bundle { bundle: PathBuf, executable: PathBuf },
+    Bundle {
+        bundle: PathBuf,
+        executable: PathBuf,
+    },
 }
 
 impl StageSource {
@@ -105,7 +111,9 @@ impl StageSource {
         match self {
             Self::File { file_name, .. } => PathBuf::from(file_name),
             Self::Bundle { bundle, executable } => {
-                let bundle_name = bundle.file_name().unwrap_or_else(|| OsStr::new(HELPER_BUNDLE_NAME));
+                let bundle_name = bundle
+                    .file_name()
+                    .unwrap_or_else(|| OsStr::new(HELPER_BUNDLE_NAME));
                 let inside = executable.strip_prefix(bundle).unwrap_or(executable);
                 Path::new(bundle_name).join(inside)
             }
@@ -115,12 +123,18 @@ impl StageSource {
 
 /// `<version>-<first 8 hex digits of the executable's sha256>`.
 pub fn generation_key(version: &str, exe_sha256: &[u8; 32]) -> String {
-    let prefix: String = exe_sha256[..4].iter().map(|byte| format!("{byte:02x}")).collect();
+    let prefix: String = exe_sha256[..4]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     format!("{version}-{prefix}")
 }
 
 /// `$FERRYX_DATA_DIR/daemon-runtime` when set (isolated QA), else `<platform base>/daemon-runtime`.
-pub fn runtime_root_from(data_dir: Option<&OsStr>, platform_base: Option<PathBuf>) -> Option<PathBuf> {
+pub fn runtime_root_from(
+    data_dir: Option<&OsStr>,
+    platform_base: Option<PathBuf>,
+) -> Option<PathBuf> {
     data_dir
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
@@ -131,9 +145,15 @@ pub fn runtime_root_from(data_dir: Option<&OsStr>, platform_base: Option<PathBuf
 /// The packaged helper bundle next to a macOS GUI executable
 /// (`<App>.app/Contents/MacOS/ferryx` -> `<App>.app/Contents/Helpers/Ferryx Daemon.app`).
 pub fn macos_helper_source(gui_executable: &Path) -> Result<StageSource, RuntimeStageError> {
-    let contents = gui_executable.parent().and_then(Path::parent).unwrap_or(Path::new(""));
+    let contents = gui_executable
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(Path::new(""));
     let bundle = contents.join("Helpers").join(HELPER_BUNDLE_NAME);
-    let executable = bundle.join("Contents").join("MacOS").join(HELPER_EXECUTABLE);
+    let executable = bundle
+        .join("Contents")
+        .join("MacOS")
+        .join(HELPER_EXECUTABLE);
     if !executable.is_file() {
         return Err(RuntimeStageError::HelperMissing { path: bundle });
     }
@@ -155,7 +175,11 @@ pub fn platform_source(source_exe: &Path) -> Result<StageSource, RuntimeStageErr
 /// Stages the runtime for `source_exe` under `root` for this build's version. Blocking: async
 /// callers go through [`stage_runtime_blocking`].
 pub fn stage_runtime(root: &Path, source_exe: &Path) -> Result<StagedRuntime, RuntimeStageError> {
-    let staged = stage_from(root, &platform_source(source_exe)?, env!("CARGO_PKG_VERSION"))?;
+    let staged = stage_from(
+        root,
+        &platform_source(source_exe)?,
+        env!("CARGO_PKG_VERSION"),
+    )?;
     let generation = root.join(&staged.key);
     // The running process is the app being staged (or a staged generation of it); an AppImage
     // `source_exe` sits outside its mounted image, so look next to the live executable first.
@@ -222,7 +246,9 @@ pub fn keeper_payload_near(executable: &Path) -> Option<PathBuf> {
     let exe_dir = executable.parent()?;
     [
         exe_dir.join("../Resources").join(KEEPER_PAYLOAD_DIR),
-        exe_dir.join("../../../../Resources").join(KEEPER_PAYLOAD_DIR),
+        exe_dir
+            .join("../../../../Resources")
+            .join(KEEPER_PAYLOAD_DIR),
         exe_dir.join("../../..").join(KEEPER_PAYLOAD_DIR),
     ]
     .into_iter()
@@ -244,10 +270,16 @@ pub fn ensure_keeper_payload(generation: &Path, payload: &Path) -> Result<(), Ru
     let result = copy_tree(payload, &tmp)
         .and_then(|()| sync_dir(&tmp).map_err(io_error(format!("sync {}", tmp.display()))))
         .and_then(|()| match fs::rename(&tmp, &destination) {
-            Ok(()) => sync_dir(generation).map_err(io_error(format!("sync {}", generation.display()))),
+            Ok(()) => {
+                sync_dir(generation).map_err(io_error(format!("sync {}", generation.display())))
+            }
             // Another stager won the rename.
             Err(_) if destination.join("ferryx-ptykeeper").is_file() => Ok(()),
-            Err(error) => Err(io_error(format!("rename {} to {}", tmp.display(), destination.display()))(error)),
+            Err(error) => Err(io_error(format!(
+                "rename {} to {}",
+                tmp.display(),
+                destination.display()
+            ))(error)),
         });
     if tmp.exists() {
         remove_tmp_dir(&tmp);
@@ -268,7 +300,14 @@ pub const FFMPEG_DIR: &str = "ffmpeg";
 #[cfg(feature = "remote-desktop")]
 pub fn is_ffmpeg_library(file_name: &str, target_os: &str) -> bool {
     const STEMS: [&str; 8] = [
-        "avcodec", "avformat", "avutil", "avdevice", "avfilter", "swscale", "swresample", "postproc",
+        "avcodec",
+        "avformat",
+        "avutil",
+        "avdevice",
+        "avfilter",
+        "swscale",
+        "swresample",
+        "postproc",
     ];
     match target_os {
         "windows" => {
@@ -368,7 +407,11 @@ fn stage_ffmpeg(generation: &Path, source_exe: &Path, key: &str) {
 /// Places `libraries` where the staged executable loads them from: beside it on Windows,
 /// `<generation>/ffmpeg` elsewhere (temp dir, then rename; an existing dir is kept).
 #[cfg(feature = "remote-desktop")]
-pub fn ensure_ffmpeg(generation: &Path, libraries: &[PathBuf], target_os: &str) -> Result<(), RuntimeStageError> {
+pub fn ensure_ffmpeg(
+    generation: &Path,
+    libraries: &[PathBuf],
+    target_os: &str,
+) -> Result<(), RuntimeStageError> {
     let copy = |source: &PathBuf, dir: &Path| -> Result<(), RuntimeStageError> {
         let Some(name) = source.file_name() else {
             return Ok(());
@@ -379,7 +422,11 @@ pub fn ensure_ffmpeg(generation: &Path, libraries: &[PathBuf], target_os: &str) 
         }
         fs::copy(source, &target)
             .map(|_| ())
-            .map_err(io_error(format!("copy {} to {}", source.display(), target.display())))
+            .map_err(io_error(format!(
+                "copy {} to {}",
+                source.display(),
+                target.display()
+            )))
     };
     if target_os == "windows" {
         for library in libraries {
@@ -402,10 +449,16 @@ pub fn ensure_ffmpeg(generation: &Path, libraries: &[PathBuf], target_os: &str) 
         .and_then(|()| libraries.iter().try_for_each(|library| copy(library, &tmp)))
         .and_then(|()| sync_dir(&tmp).map_err(io_error(format!("sync {}", tmp.display()))))
         .and_then(|()| match fs::rename(&tmp, &destination) {
-            Ok(()) => sync_dir(generation).map_err(io_error(format!("sync {}", generation.display()))),
+            Ok(()) => {
+                sync_dir(generation).map_err(io_error(format!("sync {}", generation.display())))
+            }
             // Another stager won the rename.
             Err(_) if !ffmpeg_libraries_in(&destination, target_os).is_empty() => Ok(()),
-            Err(error) => Err(io_error(format!("rename {} to {}", tmp.display(), destination.display()))(error)),
+            Err(error) => Err(io_error(format!(
+                "rename {} to {}",
+                tmp.display(),
+                destination.display()
+            ))(error)),
         });
     if tmp.exists() {
         remove_tmp_dir(&tmp);
@@ -438,7 +491,11 @@ pub fn ensure_bundled_mhc(generation: &Path, mhc: &Path) -> Result<(), RuntimeSt
             Ok(()) => sync_dir(&parent).map_err(io_error(format!("sync {}", parent.display()))),
             // Another stager won the rename.
             Err(_) if ferryx_hub::meta::supervisor::bundled_mhc_in(&parent).is_some() => Ok(()),
-            Err(error) => Err(io_error(format!("rename {} to {}", tmp.display(), destination.display()))(error)),
+            Err(error) => Err(io_error(format!(
+                "rename {} to {}",
+                tmp.display(),
+                destination.display()
+            ))(error)),
         });
     if tmp.exists() {
         remove_tmp_dir(&tmp);
@@ -448,14 +505,16 @@ pub fn ensure_bundled_mhc(generation: &Path, mhc: &Path) -> Result<(), RuntimeSt
 
 /// [`copy_tree`] that hard-links each file first and copies only when linking fails.
 fn link_or_copy_tree(source: &Path, destination: &Path) -> Result<(), RuntimeStageError> {
-    fs::create_dir_all(destination).map_err(io_error(format!("create {}", destination.display())))?;
+    fs::create_dir_all(destination)
+        .map_err(io_error(format!("create {}", destination.display())))?;
     for entry in fs::read_dir(source).map_err(io_error(format!("read {}", source.display())))? {
         let entry = entry.map_err(io_error(format!("read {}", source.display())))?;
         let target = destination.join(entry.file_name());
         if entry.path().is_dir() {
             link_or_copy_tree(&entry.path(), &target)?;
         } else if fs::hard_link(entry.path(), &target).is_err() {
-            fs::copy(entry.path(), &target).map_err(io_error(format!("copy {}", entry.path().display())))?;
+            fs::copy(entry.path(), &target)
+                .map_err(io_error(format!("copy {}", entry.path().display())))?;
         }
     }
     Ok(())
@@ -495,10 +554,16 @@ pub fn ensure_helper_assets(generation: &Path, assets: &Path) -> Result<(), Runt
     let result = copy_tree(assets, &tmp)
         .and_then(|()| sync_dir(&tmp).map_err(io_error(format!("sync {}", tmp.display()))))
         .and_then(|()| match fs::rename(&tmp, &destination) {
-            Ok(()) => sync_dir(generation).map_err(io_error(format!("sync {}", generation.display()))),
+            Ok(()) => {
+                sync_dir(generation).map_err(io_error(format!("sync {}", generation.display())))
+            }
             // Another stager won the rename.
             Err(_) if destination.join("manifest.json").is_file() => Ok(()),
-            Err(error) => Err(io_error(format!("rename {} to {}", tmp.display(), destination.display()))(error)),
+            Err(error) => Err(io_error(format!(
+                "rename {} to {}",
+                tmp.display(),
+                destination.display()
+            ))(error)),
         });
     if tmp.exists() {
         remove_tmp_dir(&tmp);
@@ -508,14 +573,16 @@ pub fn ensure_helper_assets(generation: &Path, assets: &Path) -> Result<(), Runt
 
 /// Recursive byte copy (`fs::copy` keeps unix permission bits, so helper binaries stay executable).
 fn copy_tree(source: &Path, destination: &Path) -> Result<(), RuntimeStageError> {
-    fs::create_dir_all(destination).map_err(io_error(format!("create {}", destination.display())))?;
+    fs::create_dir_all(destination)
+        .map_err(io_error(format!("create {}", destination.display())))?;
     for entry in fs::read_dir(source).map_err(io_error(format!("read {}", source.display())))? {
         let entry = entry.map_err(io_error(format!("read {}", source.display())))?;
         let target = destination.join(entry.file_name());
         if entry.path().is_dir() {
             copy_tree(&entry.path(), &target)?;
         } else {
-            fs::copy(entry.path(), &target).map_err(io_error(format!("copy {}", entry.path().display())))?;
+            fs::copy(entry.path(), &target)
+                .map_err(io_error(format!("copy {}", entry.path().display())))?;
         }
     }
     Ok(())
@@ -525,7 +592,10 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<(), RuntimeStageError>
 /// (hashes the stage source).
 pub fn source_generation_key(source_exe: &Path) -> Result<String, RuntimeStageError> {
     let source = platform_source(source_exe)?;
-    Ok(generation_key(env!("CARGO_PKG_VERSION"), &sha256_file(source.hashed_executable())?))
+    Ok(generation_key(
+        env!("CARGO_PKG_VERSION"),
+        &sha256_file(source.hashed_executable())?,
+    ))
 }
 
 /// [`stage_runtime`] on a blocking thread (`crate::ipc::run_blocking`).
@@ -533,12 +603,19 @@ pub async fn stage_runtime_blocking(
     root: PathBuf,
     source_exe: PathBuf,
 ) -> Result<StagedRuntime, crate::ipc::IpcError> {
-    crate::ipc::run_blocking(move || stage_runtime(&root, &source_exe).map_err(crate::ipc::IpcError::internal)).await
+    crate::ipc::run_blocking(move || {
+        stage_runtime(&root, &source_exe).map_err(crate::ipc::IpcError::internal)
+    })
+    .await
 }
 
 /// Stages `source` as an immutable generation of `version` under `root`; reuses an existing
 /// generation with the same hash and never overwrites one.
-pub fn stage_from(root: &Path, source: &StageSource, version: &str) -> Result<StagedRuntime, RuntimeStageError> {
+pub fn stage_from(
+    root: &Path,
+    source: &StageSource,
+    version: &str,
+) -> Result<StagedRuntime, RuntimeStageError> {
     let source_hash = sha256_file(source.hashed_executable())?;
     let key = generation_key(version, &source_hash);
     let relative = source.staged_executable_relative();
@@ -574,7 +651,11 @@ pub fn stage_from(root: &Path, source: &StageSource, version: &str) -> Result<St
         }
         Err(error) => {
             remove_tmp_dir(&tmp_dir);
-            Err(io_error(format!("rename {} to {}", tmp_dir.display(), final_dir.display()))(error))
+            Err(io_error(format!(
+                "rename {} to {}",
+                tmp_dir.display(),
+                final_dir.display()
+            ))(error))
         }
     }
 }
@@ -602,11 +683,15 @@ fn reuse_existing(
     match sha256_file(&executable) {
         Ok(hash) if &hash == source_hash => {}
         _ => {
-            return Err(RuntimeStageError::ExistingGenerationDiffers { key: key.to_string() });
+            return Err(RuntimeStageError::ExistingGenerationDiffers {
+                key: key.to_string(),
+            });
         }
     }
     if let StageSource::Bundle { bundle, .. } = source {
-        let bundle_name = bundle.file_name().unwrap_or_else(|| OsStr::new(HELPER_BUNDLE_NAME));
+        let bundle_name = bundle
+            .file_name()
+            .unwrap_or_else(|| OsStr::new(HELPER_BUNDLE_NAME));
         verify_signature(&final_dir.join(bundle_name))?;
     }
     Ok(StagedRuntime {
@@ -632,7 +717,9 @@ fn fill_tmp_dir(
             )))?;
         }
         StageSource::Bundle { bundle, .. } => {
-            let bundle_name = bundle.file_name().unwrap_or_else(|| OsStr::new(HELPER_BUNDLE_NAME));
+            let bundle_name = bundle
+                .file_name()
+                .unwrap_or_else(|| OsStr::new(HELPER_BUNDLE_NAME));
             copy_bundle(bundle, &tmp_dir.join(bundle_name))?;
         }
     }
@@ -658,7 +745,9 @@ fn fill_tmp_dir(
         });
     }
     if let StageSource::Bundle { bundle, .. } = source {
-        let bundle_name = bundle.file_name().unwrap_or_else(|| OsStr::new(HELPER_BUNDLE_NAME));
+        let bundle_name = bundle
+            .file_name()
+            .unwrap_or_else(|| OsStr::new(HELPER_BUNDLE_NAME));
         verify_signature(&tmp_dir.join(bundle_name))?;
     }
 
@@ -667,7 +756,8 @@ fn fill_tmp_dir(
         .map(|elapsed| elapsed.as_millis())
         .unwrap_or(0);
     let marker = tmp_dir.join(STAGED_AT_FILE);
-    fs::write(&marker, staged_at.to_string()).map_err(io_error(format!("write {}", marker.display())))?;
+    fs::write(&marker, staged_at.to_string())
+        .map_err(io_error(format!("write {}", marker.display())))?;
     if let Some(parent) = staged_executable.parent() {
         sync_dir(parent).map_err(io_error(format!("sync {}", parent.display())))?;
     }
@@ -702,15 +792,19 @@ fn copy_bundle(source: &Path, destination: &Path) -> Result<(), RuntimeStageErro
 /// Bundles are a macOS packaging form; elsewhere a plain recursive copy keeps the bytes.
 #[cfg(not(target_os = "macos"))]
 fn copy_bundle(source: &Path, destination: &Path) -> Result<(), RuntimeStageError> {
-    fs::create_dir_all(destination).map_err(io_error(format!("create {}", destination.display())))?;
+    fs::create_dir_all(destination)
+        .map_err(io_error(format!("create {}", destination.display())))?;
     for entry in fs::read_dir(source).map_err(io_error(format!("read {}", source.display())))? {
         let entry = entry.map_err(io_error(format!("read {}", source.display())))?;
         let target = destination.join(entry.file_name());
-        let file_type = entry.file_type().map_err(io_error(format!("stat {}", entry.path().display())))?;
+        let file_type = entry
+            .file_type()
+            .map_err(io_error(format!("stat {}", entry.path().display())))?;
         if file_type.is_dir() {
             copy_bundle(&entry.path(), &target)?;
         } else {
-            fs::copy(entry.path(), &target).map_err(io_error(format!("copy {}", entry.path().display())))?;
+            fs::copy(entry.path(), &target)
+                .map_err(io_error(format!("copy {}", entry.path().display())))?;
         }
     }
     Ok(())
@@ -758,7 +852,9 @@ fn sha256_file(path: &Path) -> Result<[u8; 32], RuntimeStageError> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
-        let read = file.read(&mut buffer).map_err(io_error(format!("hash {}", path.display())))?;
+        let read = file
+            .read(&mut buffer)
+            .map_err(io_error(format!("hash {}", path.display())))?;
         if read == 0 {
             break;
         }
@@ -798,7 +894,10 @@ impl RuntimeUsage for SystemRuntimeUsage {
 /// Removes generation dirs that no running process executes from and no registered OS job
 /// references, always keeping the newest [`KEEP_NEWEST`]. Returns the removed keys. When the
 /// process table cannot be read nothing is removed: an unverifiable generation may be in use.
-pub fn collect_garbage(root: &Path, usage: &dyn RuntimeUsage) -> Result<Vec<String>, RuntimeStageError> {
+pub fn collect_garbage(
+    root: &Path,
+    usage: &dyn RuntimeUsage,
+) -> Result<Vec<String>, RuntimeStageError> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -892,7 +991,8 @@ fn running_process_executables() -> io::Result<Vec<PathBuf>> {
         // PROC_PIDPATHINFO_MAXSIZE (4 * MAXPATHLEN).
         let mut buffer = vec![0u8; 4 * 1024];
         // SAFETY: the buffer is writable for its full length, which is passed as the size.
-        let len = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+        let len =
+            unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
         // Exited since listing, or another user's process (which cannot run from our data dir).
         if len <= 0 {
             continue;
@@ -910,7 +1010,12 @@ fn running_process_executables() -> io::Result<Vec<PathBuf>> {
     let mut executables = Vec::new();
     for entry in fs::read_dir("/proc")? {
         let entry = entry?;
-        if !entry.file_name().to_string_lossy().bytes().all(|byte| byte.is_ascii_digit()) {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+        {
             continue;
         }
         // Exited since listing, or another user's process (which cannot run from our data dir).
@@ -933,7 +1038,12 @@ fn running_process_executables() -> io::Result<Vec<PathBuf>> {
     extern "system" {
         fn K32EnumProcesses(process_ids: *mut u32, bytes: u32, bytes_needed: *mut u32) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-        fn QueryFullProcessImageNameW(process: *mut c_void, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+        fn QueryFullProcessImageNameW(
+            process: *mut c_void,
+            flags: u32,
+            name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -968,7 +1078,9 @@ fn running_process_executables() -> io::Result<Vec<PathBuf>> {
         // SAFETY: `handle` came from OpenProcess above and is closed exactly once.
         unsafe { CloseHandle(handle) };
         if ok != 0 {
-            executables.push(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..size as usize])));
+            executables.push(PathBuf::from(std::ffi::OsString::from_wide(
+                &buffer[..size as usize],
+            )));
         }
     }
     Ok(executables)
@@ -977,7 +1089,10 @@ fn running_process_executables() -> io::Result<Vec<PathBuf>> {
 /// No portable process table elsewhere: report it, so garbage collection removes nothing.
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn running_process_executables() -> io::Result<Vec<PathBuf>> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "process listing is not implemented on this platform"))
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "process listing is not implemented on this platform",
+    ))
 }
 
 #[cfg(test)]

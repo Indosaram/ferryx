@@ -58,6 +58,10 @@ pub const CONSENT_EVENT: &str = "rd-host-consent";
 pub const STATE_CHANGED_EVENT: &str = "rd-host-state-changed";
 /// Bound on how long starting the host (capture probe, encoder setup, bind) may take.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a stream request waits for loopback to refuse a probe datagram to the running host's
+/// UDP port. A refusal arrives at once on loopback; a live port never answers, so this is the
+/// whole cost on the healthy path.
+const UDP_PROBE_WAIT: Duration = Duration::from_millis(50);
 /// How long one request waits for Windows to describe a capturable output (the secure desktop or
 /// a display that is still waking up) before it fails. Inside [`START_TIMEOUT`].
 #[cfg(target_os = "windows")]
@@ -215,7 +219,10 @@ pub fn pairing_for_device(
 }
 
 fn store_error(error: ferryx_rd_host::session::SessionError) -> RdError {
-    RdError::new("IO_ERROR", format!("remote desktop pairing store failed: {error}"))
+    RdError::new(
+        "IO_ERROR",
+        format!("remote desktop pairing store failed: {error}"),
+    )
 }
 
 impl RemoteDesktopHost {
@@ -314,7 +321,10 @@ impl RemoteDesktopHost {
     fn save_settings(&self, settings: HostSettings) -> Result<(), RdError> {
         let dir = self.dir()?;
         let io = |error: std::io::Error| {
-            RdError::new("IO_ERROR", format!("saving remote desktop settings failed: {error}"))
+            RdError::new(
+                "IO_ERROR",
+                format!("saving remote desktop settings failed: {error}"),
+            )
         };
         std::fs::create_dir_all(dir).map_err(io)?;
         let bytes = serde_json::to_vec_pretty(&settings)
@@ -405,10 +415,7 @@ impl RemoteDesktopHost {
             inner.error = None;
             if inner.settings.enabled {
                 let _ = Self::sync_external_policy(&endpoint, status, inner.settings);
-            } else if status.allow_input
-                || status.allow_clipboard
-                || !status.sessions.is_empty()
-            {
+            } else if status.allow_input || status.allow_clipboard || !status.sessions.is_empty() {
                 if let Err(error) = WorkerControlClient::set_policy(&endpoint, false, false, true) {
                     tracing::warn!(
                         code = %error.code,
@@ -462,8 +469,7 @@ impl RemoteDesktopHost {
             enabled: inner.settings.enabled,
             // An enabled host that has not been asked for yet is ready to start on demand, so it
             // reports running until a start fails.
-            running: inner.running.is_some()
-                || (inner.settings.enabled && inner.error.is_none()),
+            running: inner.running.is_some() || (inner.settings.enabled && inner.error.is_none()),
             allow_input: inner.settings.allow_input,
             allow_clipboard: inner.settings.allow_clipboard,
             sessions,
@@ -488,7 +494,8 @@ impl RemoteDesktopHost {
         self.save_settings(settings)?;
         inner.settings = settings;
         self.allow_input.store(allow_input, Ordering::SeqCst);
-        self.allow_clipboard.store(allow_clipboard, Ordering::SeqCst);
+        self.allow_clipboard
+            .store(allow_clipboard, Ordering::SeqCst);
         if enabled {
             if let Some((endpoint, status)) = self.probe_external_worker() {
                 Self::stop_locked(&mut inner);
@@ -582,7 +589,10 @@ impl RemoteDesktopHost {
             let mut inner = self.inner.lock();
             self.ensure_loaded(&mut inner);
             if !inner.settings.enabled {
-                return Err(RdError::new("RD_HOST_DISABLED", "remote desktop hosting is off"));
+                return Err(RdError::new(
+                    "RD_HOST_DISABLED",
+                    "remote desktop hosting is off",
+                ));
             }
             if let Some((endpoint, status)) = self.probe_external_worker() {
                 Self::stop_locked(&mut inner);
@@ -646,7 +656,10 @@ impl RemoteDesktopHost {
             let mut inner = self.inner.lock();
             self.ensure_loaded(&mut inner);
             if !inner.settings.enabled {
-                return Err(RdError::new("RD_HOST_DISABLED", "remote desktop hosting is off"));
+                return Err(RdError::new(
+                    "RD_HOST_DISABLED",
+                    "remote desktop hosting is off",
+                ));
             }
             if let Some((endpoint, status)) = self.probe_external_worker() {
                 Self::stop_locked(&mut inner);
@@ -659,7 +672,8 @@ impl RemoteDesktopHost {
                         return Ok((
                             PairGrant {
                                 pairing_id: grant.pairing_id,
-                                key_b64: base64::engine::general_purpose::STANDARD.encode(grant.key),
+                                key_b64: base64::engine::general_purpose::STANDARD
+                                    .encode(grant.key),
                                 host_name: grant.host_name,
                             },
                             grant.tcp_port,
@@ -682,7 +696,11 @@ impl RemoteDesktopHost {
                 self.start_locked(&mut inner);
             }
             match &inner.running {
-                Some(running) => (running.host_name.clone(), running.tcp.port(), running.udp.port()),
+                Some(running) => (
+                    running.host_name.clone(),
+                    running.tcp.port(),
+                    running.udp.port(),
+                ),
                 None => {
                     return Err(RdError::new(
                         "RD_HOST_UNAVAILABLE",
@@ -736,7 +754,10 @@ impl RemoteDesktopHost {
         let mut inner = self.inner.lock();
         self.ensure_loaded(&mut inner);
         if !inner.settings.enabled {
-            return Err(RdError::new("RD_HOST_DISABLED", "remote desktop hosting is off"));
+            return Err(RdError::new(
+                "RD_HOST_DISABLED",
+                "remote desktop hosting is off",
+            ));
         }
         if let Some((endpoint, status)) = self.probe_external_worker() {
             Self::stop_locked(&mut inner);
@@ -746,6 +767,19 @@ impl RemoteDesktopHost {
                 SocketAddr::from((Ipv4Addr::LOCALHOST, status.tcp_port)),
                 SocketAddr::from((Ipv4Addr::LOCALHOST, status.udp_port)),
             ));
+        }
+        // The host can lose its UDP socket while TCP keeps accepting: macOS detached it from the
+        // kernel on a machine where the port stayed free and every datagram to it was refused.
+        // The stream bridge then failed on the first datagram and the viewer reconnected forever
+        // into the same dead port, so a stream request rebinds a host whose UDP port is refused.
+        if let Some(udp) = inner.running.as_ref().map(|running| running.udp) {
+            if loopback_udp_refused(udp.port(), UDP_PROBE_WAIT) {
+                tracing::warn!(
+                    udp_port = udp.port(),
+                    "remote desktop host UDP port refuses datagrams; restarting the host"
+                );
+                Self::stop_locked(&mut inner);
+            }
         }
         if inner.running.is_none() {
             self.start_locked(&mut inner);
@@ -1188,6 +1222,27 @@ async fn next_datagram(
     }
 }
 
+/// Whether loopback refuses a datagram to UDP `port`, i.e. nothing receives there. The kernel
+/// answers a datagram to an unbound port with ICMP port unreachable, which a connected socket
+/// reports as `ConnectionRefused` (`ConnectionReset` on Windows). A live port stays silent, so
+/// this waits out `wait` and answers `false`.
+fn loopback_udp_refused(port: u16, wait: Duration) -> bool {
+    let probe = || -> std::io::Result<()> {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        socket.connect((Ipv4Addr::LOCALHOST, port))?;
+        socket.set_read_timeout(Some(wait))?;
+        socket.send(&[0])?;
+        socket.recv(&mut [0_u8; 1]).map(drop)
+    };
+    matches!(
+        probe(),
+        Err(error) if matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+        )
+    )
+}
+
 async fn bridge(
     socket: WebSocket,
     tcp_addr: SocketAddr,
@@ -1282,11 +1337,24 @@ async fn authorize(
     headers: &HeaderMap,
 ) -> Result<DeviceInfo, Box<Response>> {
     let refuse = |status, code, message| Box::new(error_response(status, code, message));
-    let token = super::server::extract_token(headers)
-        .ok_or_else(|| refuse(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "missing auth token"))?;
-    let device = state.auth_manager.validate_token_async(&token)
+    let token = super::server::extract_token(headers).ok_or_else(|| {
+        refuse(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "missing auth token",
+        )
+    })?;
+    let device = state
+        .auth_manager
+        .validate_token_async(&token)
         .await
-        .map_err(|_| refuse(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "invalid or revoked token"))?;
+        .map_err(|_| {
+            refuse(
+                StatusCode::UNAUTHORIZED,
+                "UNAUTHORIZED",
+                "invalid or revoked token",
+            )
+        })?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {
@@ -1299,7 +1367,10 @@ async fn authorize(
     Ok(device)
 }
 
-async fn pair_handler(State(state): State<Arc<RemoteGatewayState>>, headers: HeaderMap) -> Response {
+async fn pair_handler(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Response {
     let device = match authorize(&state, &headers).await {
         Ok(device) => device,
         Err(response) => return *response,
@@ -1340,7 +1411,11 @@ async fn stream_handler(
         }
     };
     let Ok(mut revocation) = state.auth_manager.device_revocation(&device.id) else {
-        return error_response(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "invalid or revoked token");
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "UNAUTHORIZED",
+            "invalid or revoked token",
+        );
     };
     let datagrams = datagram_channel(&state, peer, &headers);
     let channel_id = datagrams.as_ref().map(|(_, channel_id, _, _)| *channel_id);
@@ -1350,10 +1425,20 @@ async fn stream_handler(
         .on_upgrade(move |socket| async move {
             tokio::select! {
                 biased;
-                _ = revocation.wait_for(|revoked| *revoked) => {}
-                result = bridge(socket, tcp, udp, datagrams) => {
-                    if let Err(error) = result {
-                        tracing::debug!(%error, "remote desktop stream ended");
+                _ = revocation.wait_for(|revoked| *revoked) => {
+                    tracing::warn!(
+                        device = %device.id,
+                        "remote desktop stream ended: device revoked"
+                    );
+                }
+                result = bridge(socket, tcp, udp, datagrams) => match result {
+                    Ok(()) => tracing::info!(device = %device.id, "remote desktop stream ended"),
+                    Err(error) => {
+                        tracing::warn!(
+                            device = %device.id,
+                            %error,
+                            "remote desktop stream ended with an error"
+                        );
                     }
                 }
             }
@@ -1404,17 +1489,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn loopback_udp_probe_tells_a_dead_port_from_a_live_one() {
+        let live = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let live_port = live.local_addr().unwrap().port();
+        assert!(!loopback_udp_refused(live_port, Duration::from_millis(100)));
+        // The probe datagram reached the live socket, which is why no refusal came back.
+        live.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(live.recv(&mut [0_u8; 4]).unwrap(), 1);
+
+        let dead = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+        // Returns as soon as the refusal arrives; the bound only caps a broken stack.
+        assert!(loopback_udp_refused(dead_port, Duration::from_secs(5)));
+    }
+
+    #[test]
     fn stream_frames_round_trip_on_both_channels() {
         let tcp = encode_stream_frame(StreamChannel::Tcp, b"hello");
         assert_eq!(tcp[0], CHANNEL_TCP);
-        assert_eq!(decode_stream_frame(&tcp), Some((StreamChannel::Tcp, &b"hello"[..])));
+        assert_eq!(
+            decode_stream_frame(&tcp),
+            Some((StreamChannel::Tcp, &b"hello"[..]))
+        );
         let udp = encode_stream_frame(StreamChannel::Udp, &[9, 8, 7]);
         assert_eq!(udp, vec![CHANNEL_UDP, 9, 8, 7]);
-        assert_eq!(decode_stream_frame(&udp), Some((StreamChannel::Udp, &[9_u8, 8, 7][..])));
+        assert_eq!(
+            decode_stream_frame(&udp),
+            Some((StreamChannel::Udp, &[9_u8, 8, 7][..]))
+        );
         let largest = vec![0xAB; MAX_TCP_CHUNK];
         let frame = encode_stream_frame(StreamChannel::Tcp, &largest);
         assert!(frame.len() <= MAX_STREAM_MESSAGE);
-        assert_eq!(decode_stream_frame(&frame), Some((StreamChannel::Tcp, &largest[..])));
+        assert_eq!(
+            decode_stream_frame(&frame),
+            Some((StreamChannel::Tcp, &largest[..]))
+        );
     }
 
     #[test]
@@ -1513,11 +1623,17 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let host = RemoteDesktopHost::new(Some(dir.path().to_path_buf()));
         host.set(false, true, true).expect("disable host");
-        assert_eq!(host.pair("device-a", "Laptop").unwrap_err().code, "RD_HOST_DISABLED");
+        assert_eq!(
+            host.pair("device-a", "Laptop").unwrap_err().code,
+            "RD_HOST_DISABLED"
+        );
         assert_eq!(host.endpoints().unwrap_err().code, "RD_HOST_DISABLED");
         let state = host.state();
         assert!(!state.enabled && !state.running && state.sessions.is_empty());
-        assert_eq!(host.respond("missing", true).unwrap_err().code, "RD_NOT_FOUND");
+        assert_eq!(
+            host.respond("missing", true).unwrap_err().code,
+            "RD_NOT_FOUND"
+        );
 
         let store = PairingStore::new(dir.path().join(PAIRINGS_FILE));
         let record = pairing_for_device(&store, "device-a", "Laptop").expect("pair");
@@ -1564,33 +1680,56 @@ mod tests {
         let grant_again = host.pair("device-air", "Renamed").expect("pair again");
         assert_eq!(grant, grant_again);
         assert_eq!(grant.host_name, "WIN-SYSTEM-HOST");
-        assert!(worker_store.load(&grant.pairing_id).expect("worker load").is_some());
+        assert!(worker_store
+            .load(&grant.pairing_id)
+            .expect("worker load")
+            .is_some());
         let daemon_store = PairingStore::new(daemon_dir.path().join(PAIRINGS_FILE));
-        assert!(daemon_store.load(&grant.pairing_id).expect("daemon load").is_none());
+        assert!(daemon_store
+            .load(&grant.pairing_id)
+            .expect("daemon load")
+            .is_none());
 
         let (local_grant, local_tcp, local_udp) = host.pair_local("SSH Air").expect("pair_local");
         assert_eq!(local_grant.pairing_id, pairing_id_for_device("ssh-local"));
         assert_eq!((local_tcp, local_udp), (19730, 19731));
-        assert!(worker_store.load(&local_grant.pairing_id).expect("local load").is_some());
+        assert!(worker_store
+            .load(&local_grant.pairing_id)
+            .expect("local load")
+            .is_some());
 
         let updated = host.set(true, false, true).expect("update policy");
-        assert!(updated.enabled && updated.running && !updated.allow_input && updated.allow_clipboard);
+        assert!(
+            updated.enabled && updated.running && !updated.allow_input && updated.allow_clipboard
+        );
         assert!(!worker_allow_input.load(Ordering::SeqCst));
         assert!(worker_allow_clipboard.load(Ordering::SeqCst));
 
         // Also seed daemon local store so revoke_device proves both stores are cleared.
         let _ = pairing_for_device(&daemon_store, "device-air", "MacBook Air").expect("seed");
         host.revoke_device("device-air");
-        assert!(worker_store.load(&grant.pairing_id).expect("worker revoked").is_none());
-        assert!(daemon_store.load(&grant.pairing_id).expect("daemon revoked").is_none());
+        assert!(worker_store
+            .load(&grant.pairing_id)
+            .expect("worker revoked")
+            .is_none());
+        assert!(daemon_store
+            .load(&grant.pairing_id)
+            .expect("daemon revoked")
+            .is_none());
 
-        assert_eq!(host.respond("missing", true).unwrap_err().code, "RD_NOT_FOUND");
+        assert_eq!(
+            host.respond("missing", true).unwrap_err().code,
+            "RD_NOT_FOUND"
+        );
 
         let disabled = host.set(false, false, true).expect("disable");
         assert!(!disabled.enabled && !disabled.running);
         assert!(!worker_allow_input.load(Ordering::SeqCst));
         assert!(!worker_allow_clipboard.load(Ordering::SeqCst));
-        assert_eq!(host.pair("device-air", "Air").unwrap_err().code, "RD_HOST_DISABLED");
+        assert_eq!(
+            host.pair("device-air", "Air").unwrap_err().code,
+            "RD_HOST_DISABLED"
+        );
         assert_eq!(host.endpoints().unwrap_err().code, "RD_HOST_DISABLED");
 
         server.stop();
@@ -1626,7 +1765,9 @@ mod tests {
         let standby = host.state();
         assert!(standby.running && standby.error.is_none());
         assert!(host.inner.lock().running.is_none());
-        let disabled = host.set(false, true, true).expect("disable after worker stop");
+        let disabled = host
+            .set(false, true, true)
+            .expect("disable after worker stop");
         assert!(!disabled.enabled && !disabled.running);
     }
 
@@ -1663,10 +1804,17 @@ mod tests {
         assert_eq!(failed.error.as_deref(), Some("no capturable output"));
 
         // A later request probes again: the display may have appeared since.
-        assert_eq!(host.pair("device-a", "Laptop").unwrap_err().code, "RD_HOST_UNAVAILABLE");
+        assert_eq!(
+            host.pair("device-a", "Laptop").unwrap_err().code,
+            "RD_HOST_UNAVAILABLE"
+        );
         assert_eq!(probes.load(Ordering::SeqCst), 2);
         let _ = host.state();
-        assert_eq!(probes.load(Ordering::SeqCst), 2, "state reads probe nothing");
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            2,
+            "state reads probe nothing"
+        );
     }
 
     mod datagram_route {
@@ -1863,7 +2011,10 @@ mod tests {
                 // Host -> client: full-budget packets ride datagrams, in lockstep.
                 for seq in 0..5_u8 {
                     let payload = vec![seq; QUIC_TUNNEL_MAX_UDP_PAYLOAD_BYTES];
-                    gw.host_udp.send_to(&payload, bridge_udp).await.expect("host send");
+                    gw.host_udp
+                        .send_to(&payload, bridge_udp)
+                        .await
+                        .expect("host send");
                     let frame = quic.client.read_datagram().await.expect("datagram");
                     let (id, got) = decode_datagram_frame(frame).expect("valid frame");
                     assert_eq!(id, channel);
@@ -1913,7 +2064,10 @@ mod tests {
                 let mut buf = vec![0_u8; 2048];
                 let (n, bridge_udp) = gw.host_udp.recv_from(&mut buf).await.expect("host udp");
                 assert_eq!(&buf[..n], b"ping");
-                gw.host_udp.send_to(b"pong", bridge_udp).await.expect("host send");
+                gw.host_udp
+                    .send_to(b"pong", bridge_udp)
+                    .await
+                    .expect("host send");
                 let message = ws.next().await.expect("open").expect("frame");
                 assert_eq!(
                     &message.into_data()[..],
@@ -1977,7 +2131,10 @@ mod tests {
         async fn unauthorized_opt_in_never_allocates_a_channel() {
             tokio::time::timeout(BOUND, async {
                 let gw = gateway().await;
-                let view_code = gw.state.auth_manager.create_pairing_code(DevicePermission::View);
+                let view_code = gw
+                    .state
+                    .auth_manager
+                    .create_pairing_code(DevicePermission::View);
                 let (mirror_token, mirror) = gw
                     .state
                     .auth_manager
@@ -2057,10 +2214,7 @@ mod tests {
                 let (bridge_out, mut bridge_to_client) = tokio::io::duplex(64 * 1024);
 
                 let bridge_task = tokio::spawn(run_stdio_bridge_io(
-                    tcp_port,
-                    udp_port,
-                    bridge_in,
-                    bridge_out,
+                    tcp_port, udp_port, bridge_in, bridge_out,
                 ));
 
                 let (mut server_tcp, _) = host_tcp.accept().await.expect("accept bridge tcp");
@@ -2073,7 +2227,9 @@ mod tests {
                     let (mut r, mut w) = server_tcp.split();
                     let writer = async {
                         for idx in 0_u8..24 {
-                            w.write_all(&[0xA0 + idx; 32]).await.expect("host tcp write");
+                            w.write_all(&[0xA0 + idx; 32])
+                                .await
+                                .expect("host tcp write");
                             tokio::task::yield_now().await;
                         }
                     };
@@ -2091,12 +2247,15 @@ mod tests {
                 let client_out_task = tokio::spawn(async move {
                     let mut host_tcp_bytes = Vec::new();
                     let mut host_udp_frames = 0_usize;
-                    while let Some((ch, payload)) =
-                        read_stdio_frame(&mut bridge_to_client).await.expect("stdout frame")
+                    while let Some((ch, payload)) = read_stdio_frame(&mut bridge_to_client)
+                        .await
+                        .expect("stdout frame")
                     {
                         match ch {
                             StreamChannel::Tcp => host_tcp_bytes.extend_from_slice(&payload),
-                            StreamChannel::Udp => host_udp_frames += usize::from(!payload.is_empty()),
+                            StreamChannel::Udp => {
+                                host_udp_frames += usize::from(!payload.is_empty())
+                            }
                         }
                         if host_tcp_bytes.len() >= 24 * 32 && host_udp_frames >= 1 {
                             break;
@@ -2131,7 +2290,10 @@ mod tests {
                         let mut ubuf = [0_u8; 64];
                         let (n, peer) = host_udp.recv_from(&mut ubuf).await.expect("host udp");
                         assert_eq!(&ubuf[..n], b"probe");
-                        host_udp.send_to(b"video", peer).await.expect("host udp send");
+                        host_udp
+                            .send_to(b"video", peer)
+                            .await
+                            .expect("host udp send");
                     }
                 }
 

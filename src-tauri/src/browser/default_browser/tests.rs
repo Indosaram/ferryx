@@ -154,7 +154,10 @@ fn linux_desktop_entry_quotes_and_escapes_the_exec_path() {
     assert_eq!(exec("/opt/a$b/ferryx"), r#"Exec="/opt/a\\$b/ferryx" %u"#);
     assert_eq!(exec("/opt/a`b/ferryx"), r#"Exec="/opt/a\\`b/ferryx" %u"#);
     assert_eq!(exec("/opt/50%/ferryx"), r#"Exec="/opt/50%%/ferryx" %u"#);
-    assert_eq!(exec(r#"/opt/a\b"c/ferryx"#), r#"Exec="/opt/a\\\\b\\"c/ferryx" %u"#);
+    assert_eq!(
+        exec(r#"/opt/a\b"c/ferryx"#),
+        r#"Exec="/opt/a\\\\b\\"c/ferryx" %u"#
+    );
 }
 
 #[test]
@@ -222,7 +225,13 @@ fn handler_ids_map_to_browser_names_on_every_os() {
 
 #[test]
 fn unknown_handlers_never_surface_their_raw_id() {
-    for id in ["", "  ", "SomeAppURL", "com.example.app", "x-www-browser.desktop"] {
+    for id in [
+        "",
+        "  ",
+        "SomeAppURL",
+        "com.example.app",
+        "x-www-browser.desktop",
+    ] {
         assert_eq!(browser_display_name(id), None, "{id}");
     }
     assert_eq!(

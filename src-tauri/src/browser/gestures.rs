@@ -34,12 +34,16 @@ pub enum AutoplayLimit {
 
 /// Whether a system-webview tab of this profile waits for a user gesture before autoplaying,
 /// or the limit that keeps it from doing so.
-pub fn system_autoplay_gated(profile: &crate::browser::model::BrowserProfileId) -> Result<(), AutoplayLimit> {
+pub fn system_autoplay_gated(
+    profile: &crate::browser::model::BrowserProfileId,
+) -> Result<(), AutoplayLimit> {
     if !cfg!(target_os = "windows") {
         return Err(AutoplayLimit::NoAutoplaySetter);
     }
     match profile {
-        crate::browser::model::BrowserProfileId::Default => Err(AutoplayLimit::SharedAppEnvironment),
+        crate::browser::model::BrowserProfileId::Default => {
+            Err(AutoplayLimit::SharedAppEnvironment)
+        }
         _ => Ok(()),
     }
 }
@@ -76,14 +80,24 @@ mod platform {
 
 #[cfg(all(feature = "desktop", target_os = "windows"))]
 mod platform {
-    use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Settings5, ICoreWebView2Settings6};
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Settings5, ICoreWebView2Settings6,
+    };
     use windows::core::Interface;
 
     pub fn enable(platform: tauri::webview::PlatformWebview, browser_id: &str) {
         let result = (|| -> windows::core::Result<()> {
             let settings = unsafe { platform.controller().CoreWebView2()?.Settings()? };
-            unsafe { settings.cast::<ICoreWebView2Settings5>()?.SetIsPinchZoomEnabled(true)? };
-            unsafe { settings.cast::<ICoreWebView2Settings6>()?.SetIsSwipeNavigationEnabled(true)? };
+            unsafe {
+                settings
+                    .cast::<ICoreWebView2Settings5>()?
+                    .SetIsPinchZoomEnabled(true)?
+            };
+            unsafe {
+                settings
+                    .cast::<ICoreWebView2Settings6>()?
+                    .SetIsSwipeNavigationEnabled(true)?
+            };
             Ok(())
         })();
         if let Err(error) = result {
@@ -100,7 +114,9 @@ mod platform {
         // Pinch zoom is on by default in WebKitGTK; swipe navigation is opt-in.
         match platform.inner().settings() {
             Some(settings) => settings.set_enable_back_forward_navigation_gestures(true),
-            None => tracing::warn!(%browser_id, "browser webview has no settings; swipe navigation stays off"),
+            None => {
+                tracing::warn!(%browser_id, "browser webview has no settings; swipe navigation stays off")
+            }
         }
     }
 }
@@ -121,7 +137,8 @@ mod tests {
 
     #[test]
     fn webview2_autoplay_args_keep_wry_defaults() {
-        assert!(WEBVIEW2_AUTOPLAY_ARG.starts_with("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"));
+        assert!(WEBVIEW2_AUTOPLAY_ARG
+            .starts_with("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"));
         assert!(WEBVIEW2_AUTOPLAY_ARG.ends_with("--autoplay-policy=user-gesture-required"));
         assert!(!WEBVIEW2_AUTOPLAY_ARG.contains("no-user-gesture-required"));
     }
@@ -131,11 +148,18 @@ mod tests {
         use crate::browser::model::BrowserProfileId;
         let gated = |profile| system_autoplay_gated(&profile);
         if cfg!(target_os = "windows") {
-            assert_eq!(gated(BrowserProfileId::Default), Err(AutoplayLimit::SharedAppEnvironment));
+            assert_eq!(
+                gated(BrowserProfileId::Default),
+                Err(AutoplayLimit::SharedAppEnvironment)
+            );
             assert_eq!(gated(BrowserProfileId::Private), Ok(()));
             assert_eq!(gated(BrowserProfileId::Named("work".into())), Ok(()));
         } else {
-            for profile in [BrowserProfileId::Default, BrowserProfileId::Private, BrowserProfileId::Named("work".into())] {
+            for profile in [
+                BrowserProfileId::Default,
+                BrowserProfileId::Private,
+                BrowserProfileId::Named("work".into()),
+            ] {
                 assert_eq!(gated(profile), Err(AutoplayLimit::NoAutoplaySetter));
             }
         }

@@ -69,7 +69,10 @@ fn candidate_restores_saved_credential_when_probe_fails() {
     // Then: the original password and capability are restored.
     assert!(result.is_err());
     assert_eq!(generation(&host).unwrap(), saved);
-    assert_eq!(store().lock().unwrap().get(&key(&host)).unwrap().password.0, "saved");
+    assert_eq!(
+        store().lock().unwrap().get(&key(&host)).unwrap().password.0,
+        "saved"
+    );
     clear(&host).unwrap();
 }
 
@@ -96,13 +99,19 @@ fn candidate_restores_same_endpoint_when_duplicate_host_is_dropped() {
     let host = host();
     set(&host, Password::new("saved".into())).unwrap();
     let saved = generation(&host).unwrap();
-    let duplicate = SshHost { id: uuid::Uuid::new_v4().to_string(), ..host.clone() };
+    let duplicate = SshHost {
+        id: uuid::Uuid::new_v4().to_string(),
+        ..host.clone()
+    };
     // When: an add-host candidate is dropped without adoption.
     let candidate = push_candidate(&duplicate, Password::new("candidate".into())).unwrap();
     drop(candidate);
     // Then: the endpoint's saved credential remains usable.
     assert_eq!(generation(&host).unwrap(), saved);
-    assert_eq!(store().lock().unwrap().get(&key(&host)).unwrap().password.0, "saved");
+    assert_eq!(
+        store().lock().unwrap().get(&key(&host)).unwrap().password.0,
+        "saved"
+    );
     clear(&host).unwrap();
 }
 
@@ -119,10 +128,17 @@ async fn candidate_restores_saved_credential_when_probe_is_cancelled() {
         ready_tx.send(()).unwrap();
         std::future::pending::<()>().await;
     });
-    tokio::time::timeout(Duration::from_secs(5), ready_rx).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        .await
+        .unwrap()
+        .unwrap();
     // When: cancellation drops the suspended probe future.
     probe.abort();
-    assert!(tokio::time::timeout(Duration::from_secs(5), probe).await.unwrap().unwrap_err().is_cancelled());
+    assert!(tokio::time::timeout(Duration::from_secs(5), probe)
+        .await
+        .unwrap()
+        .unwrap_err()
+        .is_cancelled());
     // Then: its RAII guard has restored the saved capability.
     assert_eq!(generation(&host).unwrap(), saved);
     clear(&host).unwrap();
@@ -149,7 +165,13 @@ fn invalid_candidate_leaves_saved_credential_unchanged() {
     set(&host, Password::new("saved".into())).unwrap();
     let saved = generation(&host).unwrap();
     // When: invalid candidates cross the password boundary.
-    for value in ["".to_owned(), "line\nbreak".into(), "carriage\rreturn".into(), "nul\0byte".into(), "x".repeat(4097)] {
+    for value in [
+        "".to_owned(),
+        "line\nbreak".into(),
+        "carriage\rreturn".into(),
+        "nul\0byte".into(),
+        "x".repeat(4097),
+    ] {
         assert!(push_candidate(&host, Password::new(value)).is_err());
     }
     // Then: no invalid candidate replaced the saved capability.

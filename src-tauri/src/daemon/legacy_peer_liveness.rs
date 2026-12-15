@@ -3,6 +3,7 @@ use super::LegacyPeer;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::ErrorKind;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -10,16 +11,96 @@ use std::time::{Duration, Instant};
 /// Absence is final and kept for the life of the process.
 const PRESENT_TTL: Duration = Duration::from_secs(3);
 
+/// The first and the longest pause before a predecessor that failed to list its sessions is asked
+/// again. Every session listing (a GUI or remote client poll) used to dial it, so one unreachable
+/// predecessor cost a socket attempt and a warning per listing.
+const LISTING_RETRY_FIRST: Duration = Duration::from_secs(1);
+const LISTING_RETRY_MAX: Duration = Duration::from_secs(30);
+/// At most one "did not list its sessions" warning per predecessor in this interval; the ones in
+/// between are counted and reported with the next.
+const LISTING_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Whether a predecessor is due to be asked for its sessions, and whether its failure is logged.
+#[derive(Debug, Default)]
+pub(super) struct ListingHealth {
+    failures: u32,
+    retry_at: Option<Instant>,
+    warned_at: Option<Instant>,
+    suppressed: u64,
+}
+
+impl ListingHealth {
+    fn due(&self, now: Instant) -> bool {
+        self.retry_at.is_none_or(|at| now >= at)
+    }
+
+    /// Records a failed listing and schedules the next attempt. `Some(suppressed)` when this failure
+    /// is to be logged, with the number of failures left unlogged since the previous warning.
+    fn failed(&mut self, now: Instant) -> Option<u64> {
+        let exponent = self.failures.min(16);
+        self.failures = self.failures.saturating_add(1);
+        let delay = LISTING_RETRY_FIRST
+            .saturating_mul(1u32 << exponent)
+            .min(LISTING_RETRY_MAX);
+        self.retry_at = Some(now + delay);
+        if self
+            .warned_at
+            .is_some_and(|at| now.saturating_duration_since(at) < LISTING_WARN_INTERVAL)
+        {
+            self.suppressed += 1;
+            return None;
+        }
+        self.warned_at = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
+    }
+
+    /// Clears the backoff. True when the predecessor had been failing.
+    fn succeeded(&mut self) -> bool {
+        std::mem::take(self).failures > 0
+    }
+}
+
 impl LegacyPeer {
     /// The predecessor's pid, from its socket name `legacy-<pid>-<n>.sock`.
     pub(crate) fn pid(&self) -> Option<u32> {
-        self.socket_path().file_name().and_then(|name| name.to_str())
+        self.socket_path()
+            .file_name()
+            .and_then(|name| name.to_str())
             .and_then(|name| name.strip_prefix("legacy-"))
             .and_then(|name| name.split('-').next())
             .and_then(|pid| pid.parse::<u32>().ok())
     }
 
+    /// Whether [`Self::confirmed_dead`] has already proven this predecessor gone. Final: a process
+    /// that was proven absent does not come back under the same socket.
+    pub(crate) fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
+
+    pub(super) fn listing_due(&self, now: Instant) -> bool {
+        self.listing.lock().due(now)
+    }
+
+    pub(super) fn listing_failed(&self, now: Instant) -> Option<u64> {
+        self.listing.lock().failed(now)
+    }
+
+    pub(super) fn listing_succeeded(&self) -> bool {
+        self.listing.lock().succeeded()
+    }
+
     pub(crate) async fn confirmed_dead(&self) -> bool {
+        if self.is_dead() {
+            return true;
+        }
+        let dead = self.probe_dead().await;
+        if dead {
+            self.dead.store(true, Ordering::Release);
+        }
+        dead
+    }
+
+    async fn probe_dead(&self) -> bool {
         let Some(pid) = self.pid() else {
             return false;
         };
@@ -29,14 +110,22 @@ impl LegacyPeer {
         if liveness != Liveness::Absent {
             return false;
         }
+        // An exited daemon removes its socket on the way out. With the process proven absent, a
+        // socket path that no longer exists cannot be served by anyone, which is as final as a
+        // refused connect; validating the missing node instead failed, and kept a dead predecessor
+        // routed (and dialled on every session listing) for the life of this daemon.
         let path = self.socket_path().to_path_buf();
-        let validated = crate::ipc::run_blocking(move || {
-            crate::daemon::server::validate_runtime_socket_path(&path)
-                .map_err(crate::ipc::IpcError::internal)
+        let present = crate::ipc::run_blocking(move || match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            _ => crate::daemon::server::validate_runtime_socket_path(&path)
+                .map(|()| true)
+                .map_err(crate::ipc::IpcError::internal),
         })
         .await;
-        if validated.is_err() {
-            return false;
+        match present {
+            Ok(false) => return true,
+            Ok(true) => {}
+            Err(_) => return false,
         }
         #[cfg(unix)]
         let connected = tokio::time::timeout(
@@ -53,10 +142,13 @@ impl LegacyPeer {
                     Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
                     Err(error) => return Err(crate::ipc::IpcError::internal(error.to_string())),
                 };
-                value.trim().parse::<u16>()
+                value
+                    .trim()
+                    .parse::<u16>()
                     .map(Some)
                     .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
-            }).await;
+            })
+            .await;
             let port = match port {
                 Ok(Some(port)) => port,
                 Ok(None) => return true,
@@ -65,7 +157,8 @@ impl LegacyPeer {
             tokio::time::timeout(
                 std::time::Duration::from_secs(3),
                 tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)),
-            ).await
+            )
+            .await
         };
         matches!(connected, Ok(Err(error)) if matches!(error.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound))
     }
@@ -168,7 +261,10 @@ fn tasklist_liveness(pid: u32) -> Liveness {
     };
     let mut count = 0;
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        let Some(found) = line.split("\",\"").nth(1).and_then(|value| value.parse::<u32>().ok())
+        let Some(found) = line
+            .split("\",\"")
+            .nth(1)
+            .and_then(|value| value.parse::<u32>().ok())
         else {
             return Liveness::Unknown;
         };
@@ -177,7 +273,11 @@ fn tasklist_liveness(pid: u32) -> Liveness {
         }
         count += 1;
     }
-    if count > 0 { Liveness::Absent } else { Liveness::Unknown }
+    if count > 0 {
+        Liveness::Absent
+    } else {
+        Liveness::Unknown
+    }
 }
 
 #[cfg(test)]
@@ -196,21 +296,41 @@ mod tests {
         };
         assert_eq!(cache.liveness(41, base, probe).await, Liveness::Present);
         assert_eq!(
-            cache.liveness(41, base + Duration::from_secs(2), probe).await,
+            cache
+                .liveness(41, base + Duration::from_secs(2), probe)
+                .await,
             Liveness::Present
         );
-        assert_eq!(probes.load(Ordering::SeqCst), 1, "a fresh present answer is reused");
-        assert_eq!(cache.liveness(41, base + PRESENT_TTL, probe).await, Liveness::Present);
-        assert_eq!(probes.load(Ordering::SeqCst), 2, "an expired present answer is re-probed");
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            1,
+            "a fresh present answer is reused"
+        );
+        assert_eq!(
+            cache.liveness(41, base + PRESENT_TTL, probe).await,
+            Liveness::Present
+        );
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            2,
+            "an expired present answer is re-probed"
+        );
     }
 
     #[tokio::test]
     async fn absence_is_permanent_and_unknown_is_never_absence() {
         let cache = LivenessCache::default();
         let base = Instant::now();
-        assert_eq!(cache.liveness(7, base, || async { Liveness::Unknown }).await, Liveness::Unknown);
         assert_eq!(
-            cache.liveness(7, base + PRESENT_TTL, || async { Liveness::Absent }).await,
+            cache
+                .liveness(7, base, || async { Liveness::Unknown })
+                .await,
+            Liveness::Unknown
+        );
+        assert_eq!(
+            cache
+                .liveness(7, base + PRESENT_TTL, || async { Liveness::Absent })
+                .await,
             Liveness::Absent
         );
         let probes = &AtomicUsize::new(0);
@@ -220,7 +340,11 @@ mod tests {
             Liveness::Present
         };
         assert_eq!(cache.liveness(7, later, probe).await, Liveness::Absent);
-        assert_eq!(probes.load(Ordering::SeqCst), 0, "absence is never re-probed");
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            0,
+            "absence is never re-probed"
+        );
     }
 
     #[tokio::test]
@@ -245,6 +369,73 @@ mod tests {
         });
         assert_eq!((a, b), (Liveness::Present, Liveness::Present));
         assert_eq!(probes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_failing_listing_backs_off_and_warns_at_most_once_per_interval() {
+        let mut health = ListingHealth::default();
+        let base = Instant::now();
+        assert!(health.due(base));
+        assert_eq!(health.failed(base), Some(0), "the first failure is logged");
+        assert!(
+            !health.due(base),
+            "a failed predecessor is not dialled again at once"
+        );
+
+        let second = base + LISTING_RETRY_FIRST;
+        assert!(health.due(second));
+        assert_eq!(
+            health.failed(second),
+            None,
+            "a repeat inside the interval is counted, not logged"
+        );
+        assert!(
+            !health.due(second + LISTING_RETRY_FIRST),
+            "the pause doubles"
+        );
+        assert!(health.due(second + LISTING_RETRY_FIRST * 2));
+
+        for _ in 0..20 {
+            assert_eq!(health.failed(second), None);
+        }
+        assert!(!health.due(second + LISTING_RETRY_MAX - Duration::from_millis(1)));
+        assert!(
+            health.due(second + LISTING_RETRY_MAX),
+            "the pause is capped"
+        );
+
+        let later = base + LISTING_WARN_INTERVAL;
+        assert_eq!(
+            health.failed(later),
+            Some(21),
+            "the next warning reports what was suppressed"
+        );
+        assert!(health.succeeded(), "a recovery after failures is reported");
+        assert!(health.due(later));
+        assert!(!health.succeeded());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_exited_predecessor_whose_socket_is_gone_is_confirmed_dead() {
+        let dir = tempfile::tempdir().unwrap();
+        // Above every platform's pid limit: `kill(pid, 0)` answers ESRCH.
+        let gone = LegacyPeer::new(dir.path().join("legacy-99999999-1.sock"), Vec::new());
+        assert!(
+            gone.confirmed_dead().await,
+            "a vanished socket of an absent process was not proof"
+        );
+        assert!(gone.is_dead());
+        let alive = LegacyPeer::new(
+            dir.path()
+                .join(format!("legacy-{}-1.sock", std::process::id())),
+            Vec::new(),
+        );
+        assert!(
+            !alive.confirmed_dead().await,
+            "a live process is never confirmed dead"
+        );
+        assert!(!alive.is_dead());
     }
 
     #[cfg(unix)]

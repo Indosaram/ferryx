@@ -172,7 +172,11 @@ fn is_frame(line: &str) -> bool {
 /// The rest of a line that starts (after spaces and an item mark) with [`BLOCKED_LINE`].
 fn blocked_rest(line: &str) -> Option<&str> {
     let line = line.trim_start_matches(|ch: char| {
-        ch.is_whitespace() || matches!(ch, '⏺' | '●' | '•' | '◦' | '▸' | '-' | '>' | '*' | '│' | '┃')
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '⏺' | '●' | '•' | '◦' | '▸' | '-' | '>' | '*' | '│' | '┃'
+            )
     });
     line.strip_prefix(BLOCKED_LINE)
 }
@@ -181,7 +185,11 @@ fn blocked_rest(line: &str) -> Option<&str> {
 fn is_placeholder(question: &str) -> bool {
     let answer = question
         .trim_matches(|ch: char| {
-            ch.is_whitespace() || matches!(ch, '.' | '!' | '?' | ',' | ';' | ':' | '(' | ')' | '"' | '\'' | '`' | '*' | '_')
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '.' | '!' | '?' | ',' | ';' | ':' | '(' | ')' | '"' | '\'' | '`' | '*' | '_'
+                )
         })
         .to_lowercase();
     answer.is_empty() || PLACEHOLDERS.contains(&answer.as_str())
@@ -270,16 +278,18 @@ fn is_notice(line: &str) -> bool {
 
 /// The senpi/omo context meter (`31K/400K (7.7%)`, `?/0 (0.0%) (auto)`).
 fn is_context_meter(line: &str) -> bool {
-    line.split_whitespace().zip(line.split_whitespace().skip(1)).any(|(amount, share)| {
-        let fraction = amount.split_once('/').is_some_and(|(used, total)| {
-            let number = |text: &str| {
-                let text = text.trim_end_matches(['k', 'K', 'm', 'M']);
-                text == "?" || text.parse::<f64>().is_ok()
-            };
-            number(used) && number(total)
-        });
-        fraction && share.starts_with('(') && share.ends_with("%)")
-    })
+    line.split_whitespace()
+        .zip(line.split_whitespace().skip(1))
+        .any(|(amount, share)| {
+            let fraction = amount.split_once('/').is_some_and(|(used, total)| {
+                let number = |text: &str| {
+                    let text = text.trim_end_matches(['k', 'K', 'm', 'M']);
+                    text == "?" || text.parse::<f64>().is_ok()
+                };
+                number(used) && number(total)
+            });
+            fraction && share.starts_with('(') && share.ends_with("%)")
+        })
 }
 
 /// Chrome between an agent's last reply and its composer: blank lines, rules, footers, the
@@ -332,7 +342,10 @@ fn is_clock(word: &str) -> bool {
         !hours.is_empty()
             && hours.len() <= 2
             && minutes.len() == 2
-            && hours.chars().chain(minutes.chars()).all(|ch| ch.is_ascii_digit())
+            && hours
+                .chars()
+                .chain(minutes.chars())
+                .all(|ch| ch.is_ascii_digit())
     })
 }
 
@@ -356,13 +369,55 @@ mod tests {
     /// The measured screens of the worker backends (claude, codex, pi, omp), each with the text
     /// its last reply line contains, and the prefixes of a new reply line and its wrapped rows.
     const REAL: [(&str, &str, &str, &str, &str); 7] = [
-        ("claude/done", screen!("claude/done"), "It doesn't affect this ls command.", "⏺ ", "  "),
-        ("claude/after-turn-idle", screen!("claude/after-turn-idle"), "plain ls.", "⏺ ", "  "),
-        ("claude/resumed", screen!("claude/resumed"), "contains the current date", "⏺ ", "  "),
-        ("codex/done", screen!("codex/done"), "Command completed successfully.", "• ", "  "),
-        ("pi/done", screen!("pi/done"), "now exists as an empty file", " ", " "),
-        ("pi/resumed", screen!("pi/resumed"), "now exists as an empty file", " ", " "),
-        ("omp/idle-after-turn", screen!("omp/idle-after-turn"), "Done. The command ran.", " ", " "),
+        (
+            "claude/done",
+            screen!("claude/done"),
+            "It doesn't affect this ls command.",
+            "⏺ ",
+            "  ",
+        ),
+        (
+            "claude/after-turn-idle",
+            screen!("claude/after-turn-idle"),
+            "plain ls.",
+            "⏺ ",
+            "  ",
+        ),
+        (
+            "claude/resumed",
+            screen!("claude/resumed"),
+            "contains the current date",
+            "⏺ ",
+            "  ",
+        ),
+        (
+            "codex/done",
+            screen!("codex/done"),
+            "Command completed successfully.",
+            "• ",
+            "  ",
+        ),
+        (
+            "pi/done",
+            screen!("pi/done"),
+            "now exists as an empty file",
+            " ",
+            " ",
+        ),
+        (
+            "pi/resumed",
+            screen!("pi/resumed"),
+            "now exists as an empty file",
+            " ",
+            " ",
+        ),
+        (
+            "omp/idle-after-turn",
+            screen!("omp/idle-after-turn"),
+            "Done. The command ran.",
+            " ",
+            " ",
+        ),
     ];
 
     const QUESTION: &str = "Which staging token should the verifier use?";
@@ -389,7 +444,11 @@ mod tests {
                 let mut block = vec![String::new()];
                 for (index, row) in rows.iter().enumerate() {
                     let lead = if index == 0 { prefix } else { rest };
-                    block.push(if row.is_empty() { String::new() } else { format!("{lead}{row}") });
+                    block.push(if row.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{lead}{row}")
+                    });
                 }
                 let refs: Vec<&str> = block.iter().map(String::as_str).collect();
                 (name, after(screen, anchor, &refs))
@@ -410,7 +469,11 @@ mod tests {
     fn a_blocked_line_above_each_agents_chrome_is_found() {
         let line = format!("BLOCKED: {QUESTION}");
         for (name, screen) in with_reply(&[line.as_str()]) {
-            assert_eq!(question_on_screen(&screen).as_deref(), Some(QUESTION), "{name}:\n{screen}");
+            assert_eq!(
+                question_on_screen(&screen).as_deref(),
+                Some(QUESTION),
+                "{name}:\n{screen}"
+            );
         }
     }
 
@@ -419,7 +482,11 @@ mod tests {
     fn a_blocked_line_directly_above_the_composer_is_found() {
         let line = format!("⏺ BLOCKED: {QUESTION}");
         let screen = after(CLAUDE_DONE, "✻ Baked for 14s", &["", line.as_str()]);
-        assert_eq!(question_on_screen(&screen).as_deref(), Some(QUESTION), "{screen}");
+        assert_eq!(
+            question_on_screen(&screen).as_deref(),
+            Some(QUESTION),
+            "{screen}"
+        );
     }
 
     /// Notices Claude right-aligns or writes as key hints between the reply and the composer.
@@ -433,9 +500,17 @@ mod tests {
             "✘ Auto-update failed · Run claude doctor",
         ] {
             let right = format!("{}{notice}", " ".repeat(edge - notice.chars().count()));
-            let screen = after(CLAUDE_DONE, "It doesn't affect this ls command.", &["", line.as_str()]);
+            let screen = after(
+                CLAUDE_DONE,
+                "It doesn't affect this ls command.",
+                &["", line.as_str()],
+            );
             let screen = after(&screen, "✻ Baked for 14s", &[right.as_str()]);
-            assert_eq!(question_on_screen(&screen).as_deref(), Some(QUESTION), "{notice}:\n{screen}");
+            assert_eq!(
+                question_on_screen(&screen).as_deref(),
+                Some(QUESTION),
+                "{notice}:\n{screen}"
+            );
         }
     }
 
@@ -447,7 +522,11 @@ mod tests {
                      repository secrets; should I use the shared QA token from the team vault or wait for \
                      a new one from the platform team before I continue?";
         for (name, screen, anchor, prefix, rest) in REAL {
-            let width = screen.lines().map(|line| line.chars().count()).max().unwrap();
+            let width = screen
+                .lines()
+                .map(|line| line.chars().count())
+                .max()
+                .unwrap();
             // Word-wrap "BLOCKED: <words>" at width - 2, as the agents leave a margin.
             let mut rows: Vec<String> = vec![format!("{prefix}BLOCKED:")];
             for word in words.split_whitespace() {
@@ -464,7 +543,11 @@ mod tests {
             block.extend(rows);
             let refs: Vec<&str> = block.iter().map(String::as_str).collect();
             let screen = after(screen, anchor, &refs);
-            assert_eq!(question_on_screen(&screen).as_deref(), Some(words), "{name}:\n{screen}");
+            assert_eq!(
+                question_on_screen(&screen).as_deref(),
+                Some(words),
+                "{name}:\n{screen}"
+            );
         }
     }
 
@@ -475,7 +558,9 @@ mod tests {
         }
         // A later reply line after the BLOCKED line: the worker went on, so it is not a question.
         let line = format!("BLOCKED: {QUESTION}");
-        for (name, screen) in with_reply(&[line.as_str(), "", "Found it in .env.example; continuing."]) {
+        for (name, screen) in
+            with_reply(&[line.as_str(), "", "Found it in .env.example; continuing."])
+        {
             assert_eq!(question_on_screen(&screen), None, "{name}:\n{screen}");
         }
         // A row under a BLOCKED line that ends its sentence is a new line, not a soft wrap.
@@ -487,10 +572,17 @@ mod tests {
     /// A template answer is not a question: the run is graded normally.
     #[test]
     fn a_placeholder_blocked_line_is_not_a_question() {
-        for answer in ["none", "None.", "NONE!", "n/a", "N/A.", "na", "no", "nothing", "-", "empty", "(none)", "`none`", ""] {
+        for answer in [
+            "none", "None.", "NONE!", "n/a", "N/A.", "na", "no", "nothing", "-", "empty", "(none)",
+            "`none`", "",
+        ] {
             let line = format!("BLOCKED: {answer}");
             for (name, screen) in with_reply(&[line.trim_end()]) {
-                assert_eq!(question_on_screen(&screen), None, "{answer:?} on {name}:\n{screen}");
+                assert_eq!(
+                    question_on_screen(&screen),
+                    None,
+                    "{answer:?} on {name}:\n{screen}"
+                );
             }
         }
         // A real question that starts like a placeholder still counts.
@@ -533,7 +625,10 @@ mod tests {
         let screen = after(
             &bare,
             "Command completed successfully.",
-            &["", "• BLOCKED: Should I overwrite created.txt or keep the old one?"],
+            &[
+                "",
+                "• BLOCKED: Should I overwrite created.txt or keep the old one?",
+            ],
         );
         assert_eq!(
             question_on_screen(&screen).as_deref(),
@@ -574,6 +669,9 @@ mod tests {
     fn a_bare_shell_screen_without_chrome_still_works() {
         let screen = format!("$ sh verify.sh\nverify.sh: needs a token\n\nBLOCKED: {QUESTION}\n\n");
         assert_eq!(question_on_screen(&screen).as_deref(), Some(QUESTION));
-        assert_eq!(question_on_screen("all checks passed\nNOT BLOCKED: fine\n"), None);
+        assert_eq!(
+            question_on_screen("all checks passed\nNOT BLOCKED: fine\n"),
+            None
+        );
     }
 }

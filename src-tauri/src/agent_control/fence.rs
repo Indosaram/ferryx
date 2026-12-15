@@ -204,7 +204,9 @@ impl FenceRatchet {
     async fn ratchet(&self, fence: &SupervisorFence, push: bool) -> Result<(), FenceRefusal> {
         let account = fence.account.trim();
         if account.is_empty() {
-            return Err(FenceRefusal::Invalid("a supervisor fence names its account"));
+            return Err(FenceRefusal::Invalid(
+                "a supervisor fence names its account",
+            ));
         }
         let mut fences = self.max.lock().await;
         let rewrite = fences.unreadable.is_some();
@@ -273,7 +275,10 @@ pub fn stamp(
     let Some(source) = source else {
         return Ok(None);
     };
-    let Some(account) = source.account().filter(|account| !account.trim().is_empty()) else {
+    let Some(account) = source
+        .account()
+        .filter(|account| !account.trim().is_empty())
+    else {
         return Ok(None);
     };
     let holder = source.is_holder_now();
@@ -362,7 +367,8 @@ impl ferryx_hub::supervisor::fence_gate::FencePush for DaemonFencePush {
             Ok(hosts) => hosts
                 .into_iter()
                 .filter(|host| {
-                    host.grant_scope == GrantScope::Machine && host.auth_status == AuthStatus::Paired
+                    host.grant_scope == GrantScope::Machine
+                        && host.auth_status == AuthStatus::Paired
                 })
                 .map(|host| host.host_id)
                 .collect(),
@@ -554,7 +560,10 @@ mod tests {
             stamp(Some(&held as &dyn SupervisorFenceSource)),
             Ok(Some(fence("user-1", 5)))
         );
-        assert_eq!(stamp(Some(&Unleased as &dyn SupervisorFenceSource)), Ok(None));
+        assert_eq!(
+            stamp(Some(&Unleased as &dyn SupervisorFenceSource)),
+            Ok(None)
+        );
         assert_eq!(stamp(None), Ok(None));
         assert_eq!(FenceRefusal::NotHolder.code(), SUPERVISOR_NOT_HOLDER);
         assert_ne!(FenceRefusal::NotHolder.code(), STALE_SUPERVISOR_FENCE);
@@ -584,9 +593,15 @@ mod tests {
     #[test]
     fn fence_zero_and_provisional_sends_go_out_unfenced() {
         let unleased = FenceZero { holder: true };
-        assert_eq!(stamp(Some(&unleased as &dyn SupervisorFenceSource)), Ok(None));
+        assert_eq!(
+            stamp(Some(&unleased as &dyn SupervisorFenceSource)),
+            Ok(None)
+        );
         let provisional = FenceZero { holder: false };
-        assert_eq!(stamp(Some(&provisional as &dyn SupervisorFenceSource)), Ok(None));
+        assert_eq!(
+            stamp(Some(&provisional as &dyn SupervisorFenceSource)),
+            Ok(None)
+        );
     }
 
     #[tokio::test]
@@ -596,7 +611,10 @@ mod tests {
         std::fs::write(&path, b"{ not json").unwrap();
         let ratchet = FenceRatchet::load(Some(path.clone()));
         let refused = ratchet.admit(&fence("user-1", 1)).await.unwrap_err();
-        assert!(matches!(refused, FenceRefusal::Unreadable(_)), "{refused:?}");
+        assert!(
+            matches!(refused, FenceRefusal::Unreadable(_)),
+            "{refused:?}"
+        );
         assert_eq!(refused.code(), SUPERVISOR_FENCE_UNAVAILABLE);
         // Not reset to zero: a high fence is refused too.
         assert!(ratchet.admit(&fence("user-1", 99)).await.is_err());
@@ -608,6 +626,10 @@ mod tests {
             ratchet.admit(&fence("user-1", 4)).await,
             Err(FenceRefusal::Stale { fence: 4, max: 5 })
         );
-        assert_eq!(FenceRatchet::load(Some(path)).max_for("user-1").await, 5, "the file was rewritten");
+        assert_eq!(
+            FenceRatchet::load(Some(path)).max_for("user-1").await,
+            5,
+            "the file was rewritten"
+        );
     }
 }

@@ -276,11 +276,12 @@ export async function runRealAutonomy(ctx, deps) {
   const models = { providers: { [real.provider]: { api: real.api, baseUrl: real.baseUrl, apiKey: `\${${real.apiKeyEnv}}`,
     models: [{ id: real.model, contextWindow: CONTEXT_WINDOW, maxTokens: 8192 }] } } };
   writeFileSync(join(agentDir, 'models.json'), `${JSON.stringify(models, null, 2)}\n`, { mode: 0o600 });
-  writeFileSync(join(agentDir, 'settings.json'), `${JSON.stringify({ retry: { modelFallback: false } }, null, 2)}\n`, { mode: 0o600 });
+  // The hub passes no model; mhc's own default (this settings file) picks it.
+  const settings = { defaultProvider: real.provider, defaultModel: real.model, retry: { modelFallback: false } };
+  writeFileSync(join(agentDir, 'settings.json'), `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600 });
   writeFileSync(join(agentDir, 'mcp.json'), `${JSON.stringify({ mcpServers: { context7: { enabled: false }, grep_app: { enabled: false } } }, null, 2)}\n`, { mode: 0o600 });
   const envFile = join(data, 'hub-real.env');
-  writeFileSync(envFile, ['FERRYX_HUB_MHC_SUPERVISOR=1', `FERRYX_HUB_MHC_BIN=${config.mhcBin}`, `FERRYX_HUB_MHC_PROVIDER=${real.provider}`,
-    `FERRYX_HUB_MHC_MODEL=${real.model}`, ''].join('\n'), { mode: 0o600 });
+  writeFileSync(envFile, ['FERRYX_HUB_MHC_SUPERVISOR=1', `FERRYX_HUB_MHC_BIN=${config.mhcBin}`, ''].join('\n'), { mode: 0o600 });
   const trackerAddr = `127.0.0.1:${await deps.freeLoopbackPort()}`;
   const quiet = { DO_NOT_TRACK: '1', OMO_DISABLE_POSTHOG: '1', MAHO_OFFLINE: '1', MAHO_SKIP_VERSION_CHECK: '1', OMON_INBOX_ENABLED: '0',
     DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' };

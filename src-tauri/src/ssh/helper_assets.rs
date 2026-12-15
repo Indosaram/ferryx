@@ -30,10 +30,9 @@ impl HelperTarget {
 
     pub fn filename(&self) -> &'static str {
         match self {
-            Self::LinuxX86_64
-            | Self::LinuxAarch64
-            | Self::DarwinAarch64
-            | Self::DarwinX86_64 => "ferryx-remote-helper",
+            Self::LinuxX86_64 | Self::LinuxAarch64 | Self::DarwinAarch64 | Self::DarwinX86_64 => {
+                "ferryx-remote-helper"
+            }
             Self::WindowsX64 => "ferryx-remote-helper.exe",
         }
     }
@@ -377,10 +376,7 @@ mod tests {
 
     #[test]
     fn darwin_targets_expose_triples_and_unsuffixed_filename() {
-        assert_eq!(
-            HelperTarget::DarwinAarch64.triple(),
-            "aarch64-apple-darwin"
-        );
+        assert_eq!(HelperTarget::DarwinAarch64.triple(), "aarch64-apple-darwin");
         assert_eq!(HelperTarget::DarwinX86_64.triple(), "x86_64-apple-darwin");
         assert_eq!(
             HelperTarget::DarwinAarch64.filename(),
@@ -733,7 +729,10 @@ mod tests {
             .expect_err("a stale bundle must never satisfy the current version contract");
         assert_eq!(err.code, IpcErrorCode::Unsupported);
         let details = err.details.expect("details");
-        assert_eq!(details["stage"].as_str(), Some("helper_asset_version_mismatch"));
+        assert_eq!(
+            details["stage"].as_str(),
+            Some("helper_asset_version_mismatch")
+        );
         assert_eq!(details["expected"].as_str(), Some(expected_version));
         assert_eq!(details["actual"].as_str(), Some("2026.917.1"));
     }
@@ -761,7 +760,10 @@ mod tests {
             .expect_err("a corrupt asset must not resolve");
         assert_eq!(err.code, IpcErrorCode::InvalidArgument);
         let details = err.details.expect("details");
-        assert_eq!(details["stage"].as_str(), Some("helper_asset_checksum_mismatch"));
+        assert_eq!(
+            details["stage"].as_str(),
+            Some("helper_asset_checksum_mismatch")
+        );
         assert_eq!(details["expected"].as_str(), Some(corrupt_digest.as_str()));
 
         // A missing binary is equally fatal: no raw-executable fallback exists.

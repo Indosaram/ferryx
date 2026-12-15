@@ -95,11 +95,10 @@ use crate::remote::state::RemoteGatewayState;
 use crate::scoped_contracts::{DeliveryReceipt, DeliveryStage, ScopeError, ScopeErrorCode};
 
 use super::input::{
-    answer_record_key, reference_fingerprint, Claim, ReferenceDraftGateOutcome, ReferenceInputClock,
-    ReferenceInputOutcome, ReferenceInputQueue, ReferenceInputRecords, ReferenceInputWriter,
-    RefusalCode, SettleOnDrop,
-    REFERENCE_CALLER_GONE_MESSAGE, REFERENCE_REQUEST_CONFLICT_MESSAGE,
-    REFERENCE_REQUEST_IN_FLIGHT_MESSAGE,
+    answer_record_key, reference_fingerprint, Claim, ReferenceDraftGateOutcome,
+    ReferenceInputClock, ReferenceInputOutcome, ReferenceInputQueue, ReferenceInputRecords,
+    ReferenceInputWriter, RefusalCode, SettleOnDrop, REFERENCE_CALLER_GONE_MESSAGE,
+    REFERENCE_REQUEST_CONFLICT_MESSAGE, REFERENCE_REQUEST_IN_FLIGHT_MESSAGE,
 };
 use super::prompt_claude::{parse_claude_prompt, plan_claude_answer, ClaudePrompt};
 use super::prompt_codex::{
@@ -107,9 +106,8 @@ use super::prompt_codex::{
     ReferenceCodexAnswerStep, ReferenceCodexPrompt, ReferenceCodexResponder,
 };
 use super::prompt_omo::{
-    omo_card_for_screen, omo_form_is_trusted, omo_form_on_screen, omo_reads_forms, open_omo_asks,
-    omo_answer_plan, pending_omo_ask, OmoCard, OmoResponder,
-    REFERENCE_OMO_OPEN_FORM_KEY,
+    omo_answer_plan, omo_card_for_screen, omo_form_is_trusted, omo_form_on_screen, omo_reads_forms,
+    open_omo_asks, pending_omo_ask, OmoCard, OmoResponder, REFERENCE_OMO_OPEN_FORM_KEY,
 };
 use super::prompt_omp::{detect_omp_prompt_card, remember_omp_prompt, OmpPromptCard};
 use super::prompt_pi::{
@@ -118,8 +116,9 @@ use super::prompt_pi::{
 };
 use super::types::{
     reference_draft_key, ReferenceKeyStep, ReferencePrompt, ReferencePromptAnswer,
-    ReferencePromptAnswerPayload, ReferencePromptDetector, ReferencePromptKind, ReferencePromptOption,
-    ReferenceScreenSnapshot, ReferenceTargetRef, REFERENCE_OUTCOME_UNKNOWN_CODE,
+    ReferencePromptAnswerPayload, ReferencePromptDetector, ReferencePromptKind,
+    ReferencePromptOption, ReferenceScreenSnapshot, ReferenceTargetRef,
+    REFERENCE_OUTCOME_UNKNOWN_CODE,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -204,8 +203,7 @@ pub const REFERENCE_PROMPT_INVALID_ANSWER_MESSAGE: &str =
     "the answer does not fit the prompt the screen shows; nothing was sent";
 
 /// The answer planned no key at all.
-pub const REFERENCE_PROMPT_EMPTY_PLAN_MESSAGE: &str =
-    "the answer planned no key; nothing was sent";
+pub const REFERENCE_PROMPT_EMPTY_PLAN_MESSAGE: &str = "the answer planned no key; nothing was sent";
 
 /// A planned key this reader cannot send.
 pub const REFERENCE_PROMPT_UNKNOWN_KEY_MESSAGE: &str =
@@ -342,10 +340,10 @@ impl ReferencePromptFamily {
 
     /// The family whose arm of the chain runs for this agent, when one does.
     pub fn of_agent(agent: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|family| {
-            !matches!(family, Self::Omo) && family.reads_agent(agent)
-        })
-        .or_else(|| Self::Omo.reads_agent(agent).then_some(Self::Omo))
+        Self::ALL
+            .into_iter()
+            .find(|family| !matches!(family, Self::Omo) && family.reads_agent(agent))
+            .or_else(|| Self::Omo.reads_agent(agent).then_some(Self::Omo))
     }
 }
 
@@ -429,7 +427,10 @@ impl ScreenPromptCard {
                 body,
                 options: labels
                     .into_iter()
-                    .map(|label| ReferencePromptOption { label, description: None })
+                    .map(|label| ReferencePromptOption {
+                        label,
+                        description: None,
+                    })
                     .collect(),
                 multi_select: false,
                 custom_option_index,
@@ -478,7 +479,9 @@ impl ScreenPromptCard {
 /// One named key per step: the moves from row `from` to row `to`.
 pub(super) fn screen_row_moves(from: usize, to: usize) -> Vec<ReferenceKeyStep> {
     let key = if to > from { "down" } else { "up" };
-    (0..from.abs_diff(to)).map(|_| ReferenceKeyStep::keys([key])).collect()
+    (0..from.abs_diff(to))
+        .map(|_| ReferenceKeyStep::keys([key]))
+        .collect()
 }
 
 /// Every line of the screen with its escape sequences off, nothing else changed.
@@ -622,7 +625,12 @@ pub fn remember_reference_prompt_card(card: &ReferencePromptCard) {
 /// The card this module detected for a prompt id, if it still holds it.
 pub fn reference_prompt_card(prompt_id: &str) -> Option<ReferencePromptCard> {
     let content = reference_prompt_content_id(prompt_id);
-    reference_prompt_registry().lock().ok()?.cards.get(content).cloned()
+    reference_prompt_registry()
+        .lock()
+        .ok()?
+        .cards
+        .get(content)
+        .cloned()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -778,11 +786,16 @@ fn note_reference_prompt_occurrence_in(
     };
     let pane = ledger.pane(session);
     let Some(content) = content else {
-        let showing = pane.showing.as_ref().and_then(|showing| pane.cards.get(showing));
+        let showing = pane
+            .showing
+            .as_ref()
+            .and_then(|showing| pane.cards.get(showing));
         // A screen identical to the one an answer went out on is not evidence the card left, and
         // a reader blind to this card cannot say it left.
-        let still_there = showing.and_then(|card| card.answered_on.as_deref()) == Some(screen_revision)
-            || (reader == ReferencePromptReader::ScreenOnly && showing.is_some_and(|card| !card.seen_blind));
+        let still_there = showing.and_then(|card| card.answered_on.as_deref())
+            == Some(screen_revision)
+            || (reader == ReferencePromptReader::ScreenOnly
+                && showing.is_some_and(|card| !card.seen_blind));
         if still_there {
             return None;
         }
@@ -801,11 +814,16 @@ fn note_reference_prompt_occurrence_in(
     if pane.showing.as_deref() != Some(content) {
         // A screen-only reader may see a full reader's card under its own alias: that is no
         // evidence the card changed, so it neither ends nor replaces the card a full reader owns.
-        if reader == ReferencePromptReader::ScreenOnly && pane.showing.is_some() && pane.showing_full {
+        if reader == ReferencePromptReader::ScreenOnly
+            && pane.showing.is_some()
+            && pane.showing_full
+        {
             let number = pane.cards.get(content).map_or(0, |card| card.number);
             return Some(reference_prompt_public_id(content, number));
         }
-        if pane.cards.len() >= REFERENCE_PROMPT_OCCURRENCE_CARDS && !pane.cards.contains_key(content) {
+        if pane.cards.len() >= REFERENCE_PROMPT_OCCURRENCE_CARDS
+            && !pane.cards.contains_key(content)
+        {
             pane.cards.clear();
         }
         let card = pane.cards.entry(content.to_string()).or_default();
@@ -832,7 +850,12 @@ pub fn reference_prompt_occurrence(
     prompt: Option<ReferencePrompt>,
     screen_revision: &str,
 ) -> Option<ReferencePrompt> {
-    reference_prompt_occurrence_in(reference_occurrence_ledger(), session, prompt, screen_revision)
+    reference_prompt_occurrence_in(
+        reference_occurrence_ledger(),
+        session,
+        prompt,
+        screen_revision,
+    )
 }
 
 fn reference_prompt_occurrence_in(
@@ -867,7 +890,14 @@ fn reference_prompt_current_id_in(
     let number = ledger
         .lock()
         .ok()
-        .and_then(|ledger| ledger.panes.get(session)?.cards.get(content).map(|card| card.number))
+        .and_then(|ledger| {
+            ledger
+                .panes
+                .get(session)?
+                .cards
+                .get(content)
+                .map(|card| card.number)
+        })
         .unwrap_or(0);
     reference_prompt_public_id(content, number)
 }
@@ -1066,12 +1096,9 @@ async fn reference_prompt_occurrence_after_restart_in(
             ));
         }
     };
-    let Some(prompt) = reference_prompt_occurrence_in(
-        ledger,
-        session_id,
-        Some(detected),
-        screen_revision,
-    ) else {
+    let Some(prompt) =
+        reference_prompt_occurrence_in(ledger, session_id, Some(detected), screen_revision)
+    else {
         return Ok(None);
     };
     let Some(number) = settle_reference_prompt_occurrence(ledger, session_id, &content, retained)
@@ -1112,7 +1139,11 @@ pub fn detect_reference_prompt_in_session(
     screen: &str,
     session: &ReferencePromptSession<'_>,
 ) -> Option<ReferencePrompt> {
-    Some(detect_reference_prompt_card_in_session(agent, screen, session)?.prompt().clone())
+    Some(
+        detect_reference_prompt_card_in_session(agent, screen, session)?
+            .prompt()
+            .clone(),
+    )
 }
 
 /// The frozen, screen-only entry point of contract §6.
@@ -1179,7 +1210,6 @@ fn omo_card(agent: &str, screen: &str, session: &ReferencePromptSession<'_>) -> 
     )
 }
 
-
 // ---------------------------------------------------------------------------------------------
 // Answer planning
 // ---------------------------------------------------------------------------------------------
@@ -1198,7 +1228,9 @@ pub fn reference_answer_keys(
     answer: &ReferencePromptAnswer,
 ) -> Result<Vec<ReferenceKeyStep>, ScopeErrorCode> {
     let card = reference_prompt_card(&prompt.id).ok_or(ScopeErrorCode::InvalidRequest)?;
-    Ok(PlannedAnswerKeys::steps(plan_answer_keys(&card, prompt, answer, None)?))
+    Ok(PlannedAnswerKeys::steps(plan_answer_keys(
+        &card, prompt, answer, None,
+    )?))
 }
 
 /// Plan the keys that answer the Codex `/model` menu currently on `screen`.
@@ -1222,7 +1254,12 @@ pub fn plan_codex_model_menu_answer(
         option_index: Some(option_index),
         ..ReferencePromptAnswer::default()
     };
-    Ok(PlannedAnswerKeys::steps(plan_answer_keys(&card, &prompt, &answer, Some(screen))?))
+    Ok(PlannedAnswerKeys::steps(plan_answer_keys(
+        &card,
+        &prompt,
+        &answer,
+        Some(screen),
+    )?))
 }
 
 /// An answer's keys, split where the pane commits to a row.
@@ -1248,10 +1285,17 @@ struct PlannedAnswerKeys {
 
 impl PlannedAnswerKeys {
     /// Split a flat plan. `None` for a plan with no key (the folded widget's validation plans).
-    fn split(steps: Vec<ReferenceKeyStep>, caret: Option<usize>, footer_row_key: bool) -> Option<Self> {
+    fn split(
+        steps: Vec<ReferenceKeyStep>,
+        caret: Option<usize>,
+        footer_row_key: bool,
+    ) -> Option<Self> {
         let last = steps.len().checked_sub(1)?;
         // A plan of moves alone (a multiple choice that only leaves its tab) commits with its last.
-        let at = steps.iter().position(|step| !is_row_move(step)).unwrap_or(last);
+        let at = steps
+            .iter()
+            .position(|step| !is_row_move(step))
+            .unwrap_or(last);
         let mut steps = steps.into_iter();
         let moves: Vec<ReferenceKeyStep> = steps.by_ref().take(at).collect();
         let commit = steps.next()?;
@@ -1260,9 +1304,18 @@ impl PlannedAnswerKeys {
         // row wherever the highlight stands; anything after a move, Enter, and a list's own pick
         // key act on the highlighted row.
         let on_highlight = !moves.is_empty() || footer_row_key || commit.keys == ["enter"];
-        let expected_selected_index =
-            if on_highlight { caret.and_then(|row| row_after_moves(row, &moves)) } else { None };
-        Some(Self { moves, commit, follow, expected_selected_index, footer_row_key })
+        let expected_selected_index = if on_highlight {
+            caret.and_then(|row| row_after_moves(row, &moves))
+        } else {
+            None
+        };
+        Some(Self {
+            moves,
+            commit,
+            follow,
+            expected_selected_index,
+            footer_row_key,
+        })
     }
 
     /// The flat plan again, for the entry points that only name keys.
@@ -1291,10 +1344,12 @@ fn is_row_move(step: &ReferenceKeyStep) -> bool {
 /// The row the highlight reaches from `row` after `moves`, when every move is one row up or down
 /// and none walks off the top. A sideways move (a button bar) names no row.
 fn row_after_moves(row: usize, moves: &[ReferenceKeyStep]) -> Option<usize> {
-    moves.iter().try_fold(row, |row, step| match step.keys.first().map(String::as_str) {
-        Some("down") => row.checked_add(1),
-        Some("up") => row.checked_sub(1),
-        _ => None,
+    moves.iter().try_fold(row, |row, step| {
+        match step.keys.first().map(String::as_str) {
+            Some("down") => row.checked_add(1),
+            Some("up") => row.checked_sub(1),
+            _ => None,
+        }
     })
 }
 
@@ -1361,7 +1416,11 @@ fn plan_answer_keys(
         }
         ReferencePromptCard::Screen(card) => card.answer_steps(answer)?,
     };
-    Ok(PlannedAnswerKeys::split(steps, card.selected_index(), footer_row_key))
+    Ok(PlannedAnswerKeys::split(
+        steps,
+        card.selected_index(),
+        footer_row_key,
+    ))
 }
 
 /// The key a Codex model list's footer names, read off the screen an answer was planned against.
@@ -1480,7 +1539,8 @@ impl ReferencePaneStep for ReferenceQueueStep<'_> {
     }
 
     fn check_before_write(&self, target: &ReferenceTargetRef) -> Result<(), RefusalCode> {
-        self.queue.check_human_draft_before_write(&target.target.backend_session_id)
+        self.queue
+            .check_human_draft_before_write(&target.target.backend_session_id)
     }
 }
 
@@ -1613,8 +1673,13 @@ impl ReferencePromptAnswers {
         }
         let dispatched = AtomicBool::new(false);
         let guard = SettleOnDrop::new(&self.records, &key, &dispatched);
-        let tracked = DispatchTrackingWriter { inner: writer, dispatched: &dispatched };
-        let outcome = self.answer_in_step(request, step, screen, &tracked, clock).await;
+        let tracked = DispatchTrackingWriter {
+            inner: writer,
+            dispatched: &dispatched,
+        };
+        let outcome = self
+            .answer_in_step(request, step, screen, &tracked, clock)
+            .await;
         guard.settle(&outcome);
         outcome
     }
@@ -1627,9 +1692,13 @@ impl ReferencePromptAnswers {
         writer: &'a dyn ReferenceInputWriter,
         clock: &'a dyn ReferenceInputClock,
     ) -> ReferenceAnswerFuture<'a> {
-        let work: Box<dyn FnOnce() -> ReferenceAnswerFuture<'a> + Send + 'a> = Box::new(move || {
-            Box::pin(async move { self.answer_under_step(request, step, screen, writer, clock).await })
-        });
+        let work: Box<dyn FnOnce() -> ReferenceAnswerFuture<'a> + Send + 'a> =
+            Box::new(move || {
+                Box::pin(async move {
+                    self.answer_under_step(request, step, screen, writer, clock)
+                        .await
+                })
+            });
         step.run(request.target, work)
     }
 
@@ -1724,7 +1793,8 @@ impl ReferencePromptAnswers {
         // pane's trust rule again.
         let agent = request.agent;
         let mut screen_text = fresh.text;
-        let detected = detect_reference_prompt_card_in_session(agent, &screen_text, &request.session);
+        let detected =
+            detect_reference_prompt_card_in_session(agent, &screen_text, &request.session);
         // The card must be the asking the user answered, not only the same content: an identical
         // re-ask after an answer is a new occurrence with its own id.
         let mut card = match detected {
@@ -1750,8 +1820,7 @@ impl ReferencePromptAnswers {
         let mut opened = false;
         if card.is_folded_omo() {
             // Validate first: an answer the folded card already refuses must not open the form.
-            if let Err(code) =
-                plan_answer_keys(&card, card.prompt(), &request.payload.answer, None)
+            if let Err(code) = plan_answer_keys(&card, card.prompt(), &request.payload.answer, None)
             {
                 return refused(code, false, REFERENCE_PROMPT_INVALID_ANSWER_MESSAGE);
             }
@@ -1809,7 +1878,11 @@ impl ReferencePromptAnswers {
                 return if opened {
                     outcome_unknown(REFERENCE_PROMPT_EMPTY_PLAN_MESSAGE)
                 } else {
-                    refused(ScopeErrorCode::InvalidRequest, false, REFERENCE_PROMPT_EMPTY_PLAN_MESSAGE)
+                    refused(
+                        ScopeErrorCode::InvalidRequest,
+                        false,
+                        REFERENCE_PROMPT_EMPTY_PLAN_MESSAGE,
+                    )
                 };
             }
             Err(code) => {
@@ -1832,7 +1905,10 @@ impl ReferencePromptAnswers {
         // Every key is mapped before the first goes out: a plan this reader cannot send types
         // nothing at all, rather than its first half.
         let bytes_of = |steps: &[ReferenceKeyStep]| {
-            steps.iter().map(reference_key_step_bytes).collect::<Result<Vec<_>, _>>()
+            steps
+                .iter()
+                .map(reference_key_step_bytes)
+                .collect::<Result<Vec<_>, _>>()
         };
         let (moves, commit, follow) = match (
             bytes_of(&planned.moves),
@@ -1848,7 +1924,12 @@ impl ReferencePromptAnswers {
                 };
             }
         };
-        if moves.iter().chain(std::iter::once(&commit)).chain(&follow).all(Vec::is_empty) {
+        if moves
+            .iter()
+            .chain(std::iter::once(&commit))
+            .chain(&follow)
+            .all(Vec::is_empty)
+        {
             return if opened {
                 outcome_unknown(REFERENCE_PROMPT_EMPTY_PLAN_MESSAGE)
             } else {
@@ -1860,7 +1941,12 @@ impl ReferencePromptAnswers {
             };
         }
 
-        let mut keys = AnswerKeys { request, writer, sent: 0, opened };
+        let mut keys = AnswerKeys {
+            request,
+            writer,
+            sent: 0,
+            opened,
+        };
         // The step checked for a human draft when it was taken; the reads since then awaited.
         if let Err(code) = step.check_before_write(request.target) {
             return keys.draft_refused(code);
@@ -1876,7 +1962,8 @@ impl ReferencePromptAnswers {
         // pane swallowed, a card that left or was replaced, or a revoke stops here with the moves
         // reported, and the confirming key is never sent and never retried.
         if planned.verifies_before_commit() {
-            if let Err(outcome) = verify_before_commit(request, screen, clock, &card, &planned, &keys).await
+            if let Err(outcome) =
+                verify_before_commit(request, screen, clock, &card, &planned, &keys).await
             {
                 return outcome;
             }
@@ -1976,7 +2063,12 @@ impl AnswerKeys<'_, '_> {
     }
 
     /// A refusal: "nothing typed" only while that is still true.
-    fn refusal(&self, code: ScopeErrorCode, retryable: bool, message: &str) -> ReferenceInputOutcome {
+    fn refusal(
+        &self,
+        code: ScopeErrorCode,
+        retryable: bool,
+        message: &str,
+    ) -> ReferenceInputOutcome {
         if self.typed() {
             outcome_unknown(message)
         } else {
@@ -2005,13 +2097,21 @@ impl AnswerKeys<'_, '_> {
     /// The confirming key is withheld: say how many keys already reached the pane.
     fn not_committed(&self, reason: &str) -> ReferenceInputOutcome {
         if self.typed() {
-            let opened = if self.opened { " after the folded form's open key" } else { "" };
+            let opened = if self.opened {
+                " after the folded form's open key"
+            } else {
+                ""
+            };
             outcome_unknown(format!(
                 "{} move key(s) reached the pane{opened} and the confirming key was not sent: {reason}",
                 self.sent
             ))
         } else {
-            refused(ScopeErrorCode::RequestConflict, true, format!("{reason}; nothing was sent"))
+            refused(
+                ScopeErrorCode::RequestConflict,
+                true,
+                format!("{reason}; nothing was sent"),
+            )
         }
     }
 
@@ -2021,7 +2121,11 @@ impl AnswerKeys<'_, '_> {
             return Ok(());
         }
         if !(self.request.alive)() {
-            return Err(self.refusal(ScopeErrorCode::Unauthorized, false, REFERENCE_CALLER_GONE_MESSAGE));
+            return Err(self.refusal(
+                ScopeErrorCode::Unauthorized,
+                false,
+                REFERENCE_CALLER_GONE_MESSAGE,
+            ));
         }
         if let Err(error) = (self.request.authorize)() {
             return Err(self.revoked(error));
@@ -2060,7 +2164,8 @@ fn fresh_card(
         return match parse_pi_prompt_after_moves(text) {
             Some(parsed)
                 if asking
-                    && pi_prompt_content_id(&parsed.prompt.id) == pi_prompt_content_id(&prompt.id) =>
+                    && pi_prompt_content_id(&parsed.prompt.id)
+                        == pi_prompt_content_id(&prompt.id) =>
             {
                 FreshCard::Same(Some(parsed.selected_index))
             }
@@ -2071,7 +2176,8 @@ fn fresh_card(
     // Read without remembering: a card read mid-answer must not replace the registry's card.
     match detect_card(request.agent, text, &request.session) {
         Some(card)
-            if reference_prompt_current_id(session, &card.prompt().id) == request.payload.prompt_id =>
+            if reference_prompt_current_id(session, &card.prompt().id)
+                == request.payload.prompt_id =>
         {
             FreshCard::Same(card.selected_index())
         }
@@ -2094,30 +2200,41 @@ async fn verify_before_commit(
     planned: &PlannedAnswerKeys,
     keys: &AnswerKeys<'_, '_>,
 ) -> Result<(), ReferenceInputOutcome> {
-    let deadline = clock.now_ms().saturating_add(REFERENCE_PROMPT_CARET_BUDGET_MS);
+    let deadline = clock
+        .now_ms()
+        .saturating_add(REFERENCE_PROMPT_CARET_BUDGET_MS);
     loop {
         if !(request.alive)() {
-            return Err(keys.refusal(ScopeErrorCode::Unauthorized, false, REFERENCE_CALLER_GONE_MESSAGE));
+            return Err(keys.refusal(
+                ScopeErrorCode::Unauthorized,
+                false,
+                REFERENCE_CALLER_GONE_MESSAGE,
+            ));
         }
         if let Err(error) = (request.authorize)() {
             return Err(keys.revoked(error));
         }
         let reason = match screen.read_screen(request.target).await {
-            Ok(fresh) if fresh.is_answerable() => match fresh_card(request, answered, &fresh.text) {
-                FreshCard::Same(selected_index) => {
-                    let on_row = planned
-                        .expected_selected_index
-                        .is_none_or(|row| selected_index == Some(row));
-                    let footer = !planned.footer_row_key
-                        || codex_row_key_on_screen(&fresh.text).as_ref() == Some(&planned.commit);
-                    if on_row && footer {
-                        return Ok(());
+            Ok(fresh) if fresh.is_answerable() => {
+                match fresh_card(request, answered, &fresh.text) {
+                    FreshCard::Same(selected_index) => {
+                        let on_row = planned
+                            .expected_selected_index
+                            .is_none_or(|row| selected_index == Some(row));
+                        let footer = !planned.footer_row_key
+                            || codex_row_key_on_screen(&fresh.text).as_ref()
+                                == Some(&planned.commit);
+                        if on_row && footer {
+                            return Ok(());
+                        }
+                        REFERENCE_PROMPT_CARET_MISMATCH_MESSAGE.to_string()
                     }
-                    REFERENCE_PROMPT_CARET_MISMATCH_MESSAGE.to_string()
+                    FreshCard::Replaced => {
+                        return Err(keys.not_committed(REFERENCE_PROMPT_REPLACED_MESSAGE))
+                    }
+                    FreshCard::Gone => "the prompt is no longer on the pane's screen".to_string(),
                 }
-                FreshCard::Replaced => return Err(keys.not_committed(REFERENCE_PROMPT_REPLACED_MESSAGE)),
-                FreshCard::Gone => "the prompt is no longer on the pane's screen".to_string(),
-            },
+            }
             Ok(_) => "the pane's screen could not be reconstructed in full".to_string(),
             Err(message) => format!("{REFERENCE_PROMPT_UNREADABLE_MESSAGE}: {message}"),
         };
@@ -2132,11 +2249,20 @@ async fn verify_before_commit(
 /// from and the answer, so a retry that changed any of them is a conflict.
 fn reference_answer_fingerprint(payload: &ReferencePromptAnswerPayload) -> String {
     let answer = &payload.answer;
-    let option_index = answer.option_index.map(|index| index.to_string()).unwrap_or_default();
+    let option_index = answer
+        .option_index
+        .map(|index| index.to_string())
+        .unwrap_or_default();
     let option_indices = answer
         .option_indices
         .as_ref()
-        .map(|indices| indices.iter().map(u32::to_string).collect::<Vec<_>>().join(","))
+        .map(|indices| {
+            indices
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
         .unwrap_or_default();
     let shape = format!(
         "{}{}{}",
@@ -2163,7 +2289,11 @@ struct DispatchTrackingWriter<'a> {
 }
 
 impl ReferenceInputWriter for DispatchTrackingWriter<'_> {
-    fn write<'a>(&'a self, session_id: &'a str, data: &'a [u8]) -> BoxFuture<'a, Result<(), String>> {
+    fn write<'a>(
+        &'a self,
+        session_id: &'a str,
+        data: &'a [u8],
+    ) -> BoxFuture<'a, Result<(), String>> {
         self.dispatched.store(true, AtomicOrdering::SeqCst);
         self.inner.write(session_id, data)
     }
@@ -2286,7 +2416,6 @@ fn codex_footer(lines: &[String], index: usize) -> String {
         .join(" ")
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2327,7 +2456,10 @@ mod tests {
         let moved = CLAUDE_QUESTION
             .replacen("\u{276f} 1. LM-O", "  1. LM-O", 1)
             .replacen("  2. YCB-V", "\u{276f} 2. YCB-V", 1);
-        assert_ne!(moved, CLAUDE_QUESTION, "the fixture draws its highlight on the first row");
+        assert_ne!(
+            moved, CLAUDE_QUESTION,
+            "the fixture draws its highlight on the first row"
+        );
         moved
     }
 
@@ -2362,11 +2494,17 @@ mod tests {
     }
 
     fn session(jsonl: &str) -> ReferencePromptSession<'_> {
-        ReferencePromptSession { session_jsonl: Some(jsonl), agent_status: None }
+        ReferencePromptSession {
+            session_jsonl: Some(jsonl),
+            agent_status: None,
+        }
     }
 
     fn option(index: u32) -> ReferencePromptAnswer {
-        ReferencePromptAnswer { option_index: Some(index), ..Default::default() }
+        ReferencePromptAnswer {
+            option_index: Some(index),
+            ..Default::default()
+        }
     }
 
     fn keys_of(step: &ReferenceKeyStep) -> Vec<String> {
@@ -2406,7 +2544,10 @@ mod tests {
 
     impl RecordingWriter {
         fn new() -> Self {
-            Self { fail_at: AtomicUsize::new(usize::MAX), ..Self::default() }
+            Self {
+                fail_at: AtomicUsize::new(usize::MAX),
+                ..Self::default()
+            }
         }
 
         fn failing_at(index: usize) -> Self {
@@ -2420,7 +2561,10 @@ mod tests {
         }
 
         fn text(&self) -> Vec<String> {
-            self.log().iter().map(|bytes| String::from_utf8_lossy(bytes).to_string()).collect()
+            self.log()
+                .iter()
+                .map(|bytes| String::from_utf8_lossy(bytes).to_string())
+                .collect()
         }
 
         /// The distinct sessions these keys reached, in the order they were first written to.
@@ -2513,7 +2657,10 @@ mod tests {
         }
 
         fn many(screens: Vec<Result<ReferenceScreenSnapshot, String>>) -> Self {
-            Self { screens: Mutex::new(screens.into_iter().collect()), reads: AtomicUsize::new(0) }
+            Self {
+                screens: Mutex::new(screens.into_iter().collect()),
+                reads: AtomicUsize::new(0),
+            }
         }
 
         fn reads(&self) -> usize {
@@ -2532,7 +2679,10 @@ mod tests {
                 if screens.len() > 1 {
                     screens.pop_front().unwrap()
                 } else {
-                    screens.front().cloned().unwrap_or_else(|| Err("no screen".to_string()))
+                    screens
+                        .front()
+                        .cloned()
+                        .unwrap_or_else(|| Err("no screen".to_string()))
                 }
             })
         }
@@ -2641,13 +2791,22 @@ mod tests {
                 reference_prompt_card(&prompt.id).is_some(),
                 "{agent}'s card is remembered so an answer can be planned from it"
             );
-            assert_eq!(ReferencePromptFamily::of_agent(agent), Some(family_of(agent)));
+            assert_eq!(
+                ReferencePromptFamily::of_agent(agent),
+                Some(family_of(agent))
+            );
         }
         let omo = detect_reference_prompt_in_session("omo", OMO_FORM, &session(OMO_ASKS_TWO))
             .expect("the omo form is a card");
         assert_eq!(omo.agent, "omo");
-        assert_eq!(ReferencePromptFamily::of_agent("omo"), Some(ReferencePromptFamily::Omo));
-        assert_eq!(ReferencePromptFamily::of_agent(""), Some(ReferencePromptFamily::Omo));
+        assert_eq!(
+            ReferencePromptFamily::of_agent("omo"),
+            Some(ReferencePromptFamily::Omo)
+        );
+        assert_eq!(
+            ReferencePromptFamily::of_agent(""),
+            Some(ReferencePromptFamily::Omo)
+        );
     }
 
     #[test]
@@ -2709,12 +2868,27 @@ mod tests {
         // cursor has its own family since the logged-in capture (prompt_cursor.rs); it still
         // reaches no arm of the reference's chain on the reference fixtures.
         for agent in ["cursor", "cursor-agent"] {
-            for screen in [CLAUDE_QUESTION, CODEX_MENU, OMP_QUESTION, PI_DIALOG, OMO_FORM] {
-                assert!(detect_reference_prompt(agent, screen).is_none(), "{agent} read a reference fixture");
+            for screen in [
+                CLAUDE_QUESTION,
+                CODEX_MENU,
+                OMP_QUESTION,
+                PI_DIALOG,
+                OMO_FORM,
+            ] {
+                assert!(
+                    detect_reference_prompt(agent, screen).is_none(),
+                    "{agent} read a reference fixture"
+                );
             }
         }
         for agent in ["prime-agent", "droid", "antigravity", "agy"] {
-            for screen in [CLAUDE_QUESTION, CODEX_MENU, OMP_QUESTION, PI_DIALOG, OMO_FORM] {
+            for screen in [
+                CLAUDE_QUESTION,
+                CODEX_MENU,
+                OMP_QUESTION,
+                PI_DIALOG,
+                OMO_FORM,
+            ] {
                 assert!(
                     detect_reference_prompt(agent, screen).is_none(),
                     "{agent} reaches no arm of the reference's chain"
@@ -2731,31 +2905,65 @@ mod tests {
 
     /// The live approval/question captures of every screen-read family, by the agent that drew it.
     const SCREEN_FAMILY_CAPTURES: [(&str, &str); 11] = [
-        ("opencode", include_str!("fixtures/opencode/prompt/approval.screen")),
-        ("copilot", include_str!("fixtures/copilot/prompt/approval.screen")),
-        ("cline", include_str!("fixtures/cline/prompt/approval.screen")),
-        ("crush", include_str!("fixtures/crush/prompt/approval.screen")),
+        (
+            "opencode",
+            include_str!("fixtures/opencode/prompt/approval.screen"),
+        ),
+        (
+            "copilot",
+            include_str!("fixtures/copilot/prompt/approval.screen"),
+        ),
+        (
+            "cline",
+            include_str!("fixtures/cline/prompt/approval.screen"),
+        ),
+        (
+            "crush",
+            include_str!("fixtures/crush/prompt/approval.screen"),
+        ),
         ("grok", include_str!("fixtures/grok/prompt/approval.screen")),
-        ("aider", include_str!("fixtures/aider/prompt/approval-run-shell.screen")),
-        ("gjc", include_str!("fixtures/gjc/prompt/approval-ask.screen")),
+        (
+            "aider",
+            include_str!("fixtures/aider/prompt/approval-run-shell.screen"),
+        ),
+        (
+            "gjc",
+            include_str!("fixtures/gjc/prompt/approval-ask.screen"),
+        ),
         ("omp", include_str!("fixtures/omp/prompt/approval.screen")),
-        ("omp", include_str!("fixtures/omp/prompt/question-single.screen")),
-        ("omp", include_str!("fixtures/omp/prompt/question-multi.screen")),
-        ("cursor", include_str!("fixtures/cursor/prompt/approval.screen")),
+        (
+            "omp",
+            include_str!("fixtures/omp/prompt/question-single.screen"),
+        ),
+        (
+            "omp",
+            include_str!("fixtures/omp/prompt/question-multi.screen"),
+        ),
+        (
+            "cursor",
+            include_str!("fixtures/cursor/prompt/approval.screen"),
+        ),
     ];
 
     #[test]
     fn every_live_capture_is_a_card_for_its_own_agent_through_the_chain() {
         for (agent, screen) in SCREEN_FAMILY_CAPTURES {
-            let card = detect_reference_prompt_card_in_session(agent, screen, &ReferencePromptSession::default())
-                .unwrap_or_else(|| panic!("{agent}'s live capture is a card"));
+            let card = detect_reference_prompt_card_in_session(
+                agent,
+                screen,
+                &ReferencePromptSession::default(),
+            )
+            .unwrap_or_else(|| panic!("{agent}'s live capture is a card"));
             assert_eq!(card.prompt().agent, agent);
             assert_eq!(card.family().agent(), agent);
             assert_eq!(ReferencePromptFamily::of_agent(agent), Some(card.family()));
             // The chain remembers the card, and the pure planner answers its first option.
             let keys = reference_answer_keys(card.prompt(), &option(0));
             if card.prompt().multi_select {
-                assert!(keys.is_err(), "{agent}: a multiple choice is not a single pick");
+                assert!(
+                    keys.is_err(),
+                    "{agent}: a multiple choice is not a single pick"
+                );
             } else {
                 assert!(!keys.unwrap().is_empty(), "{agent}: option 0 plans keys");
             }
@@ -2780,9 +2988,20 @@ mod tests {
             }
         }
         // And no new family reads the reference families' own fixtures.
-        for agent in ["opencode", "copilot", "cline", "crush", "grok", "aider", "kimi", "gjc", "cursor"] {
-            for screen in [CLAUDE_QUESTION, CODEX_MENU, OMP_QUESTION, PI_DIALOG, OMO_FORM] {
-                assert!(detect_reference_prompt(agent, screen).is_none(), "{agent} read a reference fixture");
+        for agent in [
+            "opencode", "copilot", "cline", "crush", "grok", "aider", "kimi", "gjc", "cursor",
+        ] {
+            for screen in [
+                CLAUDE_QUESTION,
+                CODEX_MENU,
+                OMP_QUESTION,
+                PI_DIALOG,
+                OMO_FORM,
+            ] {
+                assert!(
+                    detect_reference_prompt(agent, screen).is_none(),
+                    "{agent} read a reference fixture"
+                );
             }
         }
     }
@@ -2793,7 +3012,10 @@ mod tests {
             if family.screen_reader().is_none() {
                 continue;
             }
-            assert_eq!(ReferencePromptFamily::of_agent(family.agent()), Some(family));
+            assert_eq!(
+                ReferencePromptFamily::of_agent(family.agent()),
+                Some(family)
+            );
         }
     }
 
@@ -2806,10 +3028,12 @@ mod tests {
         assert_eq!(card.family(), ReferencePromptFamily::Omo);
         // a pane named claude is omo's only on evidence: with the session's call on screen the
         // form is read, and with nothing to name it, it is not.
-        assert!(
-            detect_reference_prompt_card_in_session("claude", OMO_FORM, &session(OMO_ASKS_TWO))
-                .is_some()
-        );
+        assert!(detect_reference_prompt_card_in_session(
+            "claude",
+            OMO_FORM,
+            &session(OMO_ASKS_TWO)
+        )
+        .is_some());
         assert!(
             detect_reference_prompt_card_in_session("claude", OMO_FORM, &session("")).is_none()
         );
@@ -2819,8 +3043,14 @@ mod tests {
 
     #[test]
     fn the_omo_arm_is_untrusted_on_a_claude_pane_that_is_not_blocked() {
-        let untrusted = ReferencePromptSession { session_jsonl: None, agent_status: Some("idle") };
-        let trusted = ReferencePromptSession { session_jsonl: None, agent_status: Some("blocked") };
+        let untrusted = ReferencePromptSession {
+            session_jsonl: None,
+            agent_status: Some("idle"),
+        };
+        let trusted = ReferencePromptSession {
+            session_jsonl: None,
+            agent_status: Some("blocked"),
+        };
         // with nothing on the screen to name the form, a claude pane's status is the evidence
         assert!(omo_card("claude", OMO_FORM, &untrusted).is_none());
         assert!(omo_card("claude", OMO_FORM, &trusted).is_some());
@@ -2841,7 +3071,10 @@ mod tests {
         let folded =
             detect_reference_prompt_card_in_session("omo", OMO_WIDGET, &session(OMO_ASKS_FOLDED))
                 .expect("the widget is a card");
-        assert!(folded.is_folded_omo(), "the widget over the input box is not answerable in place");
+        assert!(
+            folded.is_folded_omo(),
+            "the widget over the input box is not answerable in place"
+        );
         // the opened form is the same asking, and it is answerable
         let opened = detect_reference_prompt_card_in_session(
             "omo",
@@ -2866,13 +3099,19 @@ mod tests {
     #[test]
     fn an_id_this_module_never_detected_is_never_answered() {
         let ghost = ghost("never-detected", "?");
-        assert_eq!(reference_answer_keys(&ghost, &option(0)), Err(ScopeErrorCode::InvalidRequest));
+        assert_eq!(
+            reference_answer_keys(&ghost, &option(0)),
+            Err(ScopeErrorCode::InvalidRequest)
+        );
     }
 
     #[test]
     fn a_card_answered_through_another_prompt_value_is_refused() {
         let prompt = detect_reference_prompt("claude", CLAUDE_QUESTION).expect("a claude card");
-        let other = ReferencePrompt { question: "another asking".into(), ..prompt.clone() };
+        let other = ReferencePrompt {
+            question: "another asking".into(),
+            ..prompt.clone()
+        };
         assert_eq!(
             reference_answer_keys(&other, &option(0)),
             Err(ScopeErrorCode::RequestConflict),
@@ -2882,36 +3121,46 @@ mod tests {
 
     #[test]
     fn a_codex_model_list_leaves_its_row_key_to_the_screen_and_never_guesses_one() {
-        let prompt = detect_reference_prompt("codex", CODEX_MODEL_LIST).expect("the list is a card");
+        let prompt =
+            detect_reference_prompt("codex", CODEX_MODEL_LIST).expect("the list is a card");
         let card = reference_prompt_card(&prompt.id).expect("the chain remembered the card");
         let answer = option(3);
         // the pure entry point has no screen: it refuses the plan rather than inventing an Enter
-        assert_eq!(reference_answer_keys(&prompt, &answer), Err(ScopeErrorCode::Unsupported));
+        assert_eq!(
+            reference_answer_keys(&prompt, &answer),
+            Err(ScopeErrorCode::Unsupported)
+        );
         // with the screen it was planned against, the row's own key is read off that screen
-        let planned =
-            PlannedAnswerKeys::steps(plan_answer_keys(&card, &prompt, &answer, Some(CODEX_MODEL_LIST)).unwrap());
+        let planned = PlannedAnswerKeys::steps(
+            plan_answer_keys(&card, &prompt, &answer, Some(CODEX_MODEL_LIST)).unwrap(),
+        );
         assert_eq!(
             planned.last().map(keys_of),
             Some(vec!["enter".to_string()]),
             "the footer of the screen the answer was planned against names Enter"
         );
         // and the moves before it are the moves to the row
-        assert!(planned[..planned.len() - 1]
-            .iter()
-            .all(|step| step.keys == vec!["down".to_string()] || step.keys == vec!["up".to_string()]));
+        assert!(planned[..planned.len() - 1].iter().all(|step| step.keys
+            == vec!["down".to_string()]
+            || step.keys == vec!["up".to_string()]));
     }
 
     #[test]
     fn plan_codex_model_menu_answer_uses_the_existing_row_key_plan() {
         let steps = plan_codex_model_menu_answer(CODEX_MODEL_LIST, 3).expect("model menu");
         assert_eq!(steps.last().map(keys_of), Some(vec!["enter".to_string()]));
-        assert!(steps[..steps.len() - 1]
-            .iter()
-            .all(|step| step.keys == vec!["down".to_string()] || step.keys == vec!["up".to_string()]));
+        assert!(steps[..steps.len() - 1].iter().all(
+            |step| step.keys == vec!["down".to_string()] || step.keys == vec!["up".to_string()]
+        ));
         let levels = include_str!("fixtures/codex/model-levels.txt");
         let level = plan_codex_model_menu_answer(levels, 1).expect("level menu");
-        assert_eq!(level.last().map(|step| step.text.clone()), Some(Some("s".to_string())));
-        assert!(level.iter().all(|step| step.keys != vec!["enter".to_string()]));
+        assert_eq!(
+            level.last().map(|step| step.text.clone()),
+            Some(Some("s".to_string()))
+        );
+        assert!(level
+            .iter()
+            .all(|step| step.keys != vec!["enter".to_string()]));
     }
 
     #[test]
@@ -2924,21 +3173,38 @@ mod tests {
 
     #[test]
     fn the_route_plans_an_omp_answer_from_the_card_in_hand_not_the_registry() {
-        let moved = detect_omp_prompt_card("omp", OMP_QUESTION_MOVED).expect("the moved menu is a card");
+        let moved =
+            detect_omp_prompt_card("omp", OMP_QUESTION_MOVED).expect("the moved menu is a card");
         let older = detect_omp_prompt_card("omp", OMP_QUESTION).expect("the menu is a card");
-        assert_eq!(moved.prompt.id, older.prompt.id, "the cursor is not part of the id");
+        assert_eq!(
+            moved.prompt.id, older.prompt.id,
+            "the cursor is not part of the id"
+        );
         // another pane's (or an older) read lands in the registry under the same id
         remember_omp_prompt(&older);
         let card = ReferencePromptCard::Omp(moved.clone());
-        let planned = plan_answer_keys(&card, &moved.prompt, &option(0), None).unwrap().expect("keys");
+        let planned = plan_answer_keys(&card, &moved.prompt, &option(0), None)
+            .unwrap()
+            .expect("keys");
         assert_eq!(
-            PlannedAnswerKeys::steps(Some(planned.clone())).iter().map(keys_of).collect::<Vec<_>>(),
-            vec![vec!["up".to_string()], vec!["up".to_string()], vec!["enter".to_string()]],
+            PlannedAnswerKeys::steps(Some(planned.clone()))
+                .iter()
+                .map(keys_of)
+                .collect::<Vec<_>>(),
+            vec![
+                vec!["up".to_string()],
+                vec!["up".to_string()],
+                vec!["enter".to_string()]
+            ],
             "the moves count from the cursor of the card being answered"
         );
         assert_eq!(planned.moves.len(), 2);
         assert_eq!(planned.commit, ReferenceKeyStep::keys(["enter"]));
-        assert_eq!(planned.expected_selected_index, Some(0), "two rows up from the moved cursor");
+        assert_eq!(
+            planned.expected_selected_index,
+            Some(0),
+            "two rows up from the moved cursor"
+        );
     }
 
     #[test]
@@ -2974,16 +3240,35 @@ mod tests {
             reference_key_step_bytes(&ReferenceKeyStep::keys(["f13"])),
             Err(ScopeErrorCode::Unsupported)
         );
-        for name in ["up", "down", "enter", "esc", "space", "tab", "shift+tab", "backspace", "right"] {
-            assert!(reference_key_bytes(name).is_some(), "{name} is planned by a family");
+        for name in [
+            "up",
+            "down",
+            "enter",
+            "esc",
+            "space",
+            "tab",
+            "shift+tab",
+            "backspace",
+            "right",
+        ] {
+            assert!(
+                reference_key_bytes(name).is_some(),
+                "{name} is planned by a family"
+            );
         }
         assert_eq!(
             reference_key_step_bytes(&ReferenceKeyStep::typed("feat/x")).unwrap(),
             b"feat/x".to_vec()
         );
         // the key that opens a folded form is carried, and it is not the bare Up
-        assert_eq!(reference_key_bytes(REFERENCE_OMO_OPEN_FORM_KEY), Some(b"\x1b\x1b[A".as_slice()));
-        assert_ne!(reference_key_bytes(REFERENCE_OMO_OPEN_FORM_KEY), reference_key_bytes("up"));
+        assert_eq!(
+            reference_key_bytes(REFERENCE_OMO_OPEN_FORM_KEY),
+            Some(b"\x1b\x1b[A".as_slice())
+        );
+        assert_ne!(
+            reference_key_bytes(REFERENCE_OMO_OPEN_FORM_KEY),
+            reference_key_bytes("up")
+        );
     }
 
     // -----------------------------------------------------------------------------------------
@@ -3026,14 +3311,20 @@ mod tests {
         let answers = ReferencePromptAnswers::new();
 
         // The agent asks X; the Inbox lists it and answers it.
-        let first = reference_prompt_occurrence(session, Some(card.clone()), REVISION).expect("X is listed");
-        assert_eq!(first.id, card.id, "the first asking keeps the plain content id");
-        let (outcome, keys) = answer_claude_occurrence(&answers, session, &first.id, "req-x-1").await;
+        let first = reference_prompt_occurrence(session, Some(card.clone()), REVISION)
+            .expect("X is listed");
+        assert_eq!(
+            first.id, card.id,
+            "the first asking keeps the plain content id"
+        );
+        let (outcome, keys) =
+            answer_claude_occurrence(&answers, session, &first.id, "req-x-1").await;
         assert!(outcome.is_typed(), "{outcome:?}");
         assert_eq!(keys, vec!["\u{1b}[B".to_string(), "\r".to_string()]);
 
         // Still on screen after its answer: the same occurrence, and a second answer types nothing.
-        let lingering = reference_prompt_occurrence(session, Some(card.clone()), REVISION).expect("still shown");
+        let lingering = reference_prompt_occurrence(session, Some(card.clone()), REVISION)
+            .expect("still shown");
         assert_eq!(lingering.id, first.id, "one asking keeps one id");
         let (again, keys) = answer_claude_occurrence(&answers, session, &first.id, "req-x-2").await;
         assert_not_typed(&again, ScopeErrorCode::RequestConflict);
@@ -3041,11 +3332,13 @@ mod tests {
 
         // The agent moves on, then asks the identical X again: the screen is byte-identical.
         assert!(reference_prompt_occurrence(session, None, "rev-working").is_none());
-        let second = reference_prompt_occurrence(session, Some(card.clone()), REVISION).expect("X is listed again");
+        let second = reference_prompt_occurrence(session, Some(card.clone()), REVISION)
+            .expect("X is listed again");
         assert_ne!(second.id, first.id, "a new asking has its own id");
         assert_eq!(reference_prompt_content_id(&second.id), card.id);
 
-        let (outcome, keys) = answer_claude_occurrence(&answers, session, &second.id, "req-x-3").await;
+        let (outcome, keys) =
+            answer_claude_occurrence(&answers, session, &second.id, "req-x-3").await;
         assert!(outcome.is_typed(), "the re-ask is answerable: {outcome:?}");
         assert_eq!(keys, vec!["\u{1b}[B".to_string(), "\r".to_string()]);
 
@@ -3059,11 +3352,19 @@ mod tests {
     async fn a_stale_occurrence_the_answer_ledger_never_saw_is_refused_by_the_occurrence_check() {
         let session = "sess-row28-stale";
         let card = detect_reference_prompt("claude", CLAUDE_QUESTION).expect("a claude card");
-        let first = reference_prompt_occurrence(session, Some(card.clone()), REVISION).expect("X is listed");
-        let (outcome, _) = answer_claude_occurrence(&ReferencePromptAnswers::new(), session, &first.id, "req-s-1").await;
+        let first = reference_prompt_occurrence(session, Some(card.clone()), REVISION)
+            .expect("X is listed");
+        let (outcome, _) = answer_claude_occurrence(
+            &ReferencePromptAnswers::new(),
+            session,
+            &first.id,
+            "req-s-1",
+        )
+        .await;
         assert!(outcome.is_typed(), "{outcome:?}");
         assert!(reference_prompt_occurrence(session, None, "rev-working").is_none());
-        let second = reference_prompt_occurrence(session, Some(card.clone()), REVISION).expect("X again");
+        let second =
+            reference_prompt_occurrence(session, Some(card.clone()), REVISION).expect("X again");
         assert_ne!(second.id, first.id);
 
         // A caller still holding the first asking's id, on an answer path whose single-use ledger
@@ -3071,23 +3372,32 @@ mod tests {
         let fresh = ReferencePromptAnswers::new();
         let (stale, keys) = answer_claude_occurrence(&fresh, session, &first.id, "req-s-2").await;
         assert_not_typed(&stale, ScopeErrorCode::RequestConflict);
-        assert!(keys.is_empty(), "the old asking's id typed into the new asking: {keys:?}");
+        assert!(
+            keys.is_empty(),
+            "the old asking's id typed into the new asking: {keys:?}"
+        );
     }
 
     #[test]
     fn marking_a_stale_occurrence_answered_does_not_end_the_current_one() {
         let session = "sess-row28-mark";
         let card = detect_reference_prompt("claude", CLAUDE_QUESTION).expect("a claude card");
-        let first = reference_prompt_occurrence(session, Some(card.clone()), REVISION).expect("X").id;
+        let first = reference_prompt_occurrence(session, Some(card.clone()), REVISION)
+            .expect("X")
+            .id;
         mark_reference_prompt_answered(session, &first, REVISION);
         assert!(reference_prompt_occurrence(session, None, "rev-working").is_none());
-        let second = reference_prompt_occurrence(session, Some(card.clone()), REVISION).expect("X again").id;
+        let second = reference_prompt_occurrence(session, Some(card.clone()), REVISION)
+            .expect("X again")
+            .id;
         assert_eq!(reference_prompt_occurrence_number(&second), 1);
 
         // A late mark for the first asking must not count as an answer to the second one.
         mark_reference_prompt_answered(session, &first, REVISION);
         assert!(reference_prompt_occurrence(session, None, "rev-working-2").is_none());
-        let third = reference_prompt_occurrence(session, Some(card), REVISION).expect("X still unanswered").id;
+        let third = reference_prompt_occurrence(session, Some(card), REVISION)
+            .expect("X still unanswered")
+            .id;
         assert_eq!(third, second, "the unanswered asking keeps its id");
     }
 
@@ -3097,20 +3407,37 @@ mod tests {
         let full = detect_reference_prompt_in_session(
             "omo",
             OMO_FORM,
-            &ReferencePromptSession { session_jsonl: Some(OMO_ASKS_TWO), agent_status: None },
+            &ReferencePromptSession {
+                session_jsonl: Some(OMO_ASKS_TWO),
+                agent_status: None,
+            },
         )
         .expect("the full reader sees the form");
-        let blind = detect_reference_prompt("omo", OMO_FORM).expect("the observer sees the form too");
-        assert_ne!(full.id, blind.id, "precondition: the two readers name the form differently");
+        let blind =
+            detect_reference_prompt("omo", OMO_FORM).expect("the observer sees the form too");
+        assert_ne!(
+            full.id, blind.id,
+            "precondition: the two readers name the form differently"
+        );
 
-        let first = reference_prompt_occurrence(session, Some(full.clone()), "rev-1").expect("listed");
+        let first =
+            reference_prompt_occurrence(session, Some(full.clone()), "rev-1").expect("listed");
         mark_reference_prompt_answered(session, &first.id, "rev-1");
         // The answer's keys repaint the pane; the form is still drawn and the observer reads it
         // under its own id.
-        let _ = note_reference_prompt_occurrence(session, Some(&blind.id), "rev-2", ReferencePromptReader::ScreenOnly);
+        let _ = note_reference_prompt_occurrence(
+            session,
+            Some(&blind.id),
+            "rev-2",
+            ReferencePromptReader::ScreenOnly,
+        );
         // A full reader re-reads the same, already-answered form: it is the same asking.
         let again = reference_prompt_occurrence(session, Some(full), "rev-2").expect("still shown");
-        assert_eq!(again.id, first.id, "an answered lingering form was reopened as {}", again.id);
+        assert_eq!(
+            again.id, first.id,
+            "an answered lingering form was reopened as {}",
+            again.id
+        );
     }
 
     #[tokio::test]
@@ -3124,24 +3451,51 @@ mod tests {
         assert!(outcome.is_typed(), "{outcome:?}");
 
         // The pane repaints; the observer, blind to this card, reads no prompt on the new screen.
-        assert!(note_reference_prompt_occurrence(session, None, "rev-repaint", ReferencePromptReader::ScreenOnly)
-            .is_none());
+        assert!(note_reference_prompt_occurrence(
+            session,
+            None,
+            "rev-repaint",
+            ReferencePromptReader::ScreenOnly
+        )
+        .is_none());
 
         // The full reader still sees the same, already-answered card: it is the same asking.
-        let lingering = reference_prompt_occurrence(session, Some(card.clone()), REVISION).expect("still shown");
-        assert_eq!(lingering.id, first.id, "a blind reading must not open a new asking");
-        let (again, keys) = answer_claude_occurrence(&answers, session, &lingering.id, "req-b-2").await;
+        let lingering = reference_prompt_occurrence(session, Some(card.clone()), REVISION)
+            .expect("still shown");
+        assert_eq!(
+            lingering.id, first.id,
+            "a blind reading must not open a new asking"
+        );
+        let (again, keys) =
+            answer_claude_occurrence(&answers, session, &lingering.id, "req-b-2").await;
         assert_not_typed(&again, ScopeErrorCode::RequestConflict);
-        assert!(keys.is_empty(), "the answered card was answered a second time: {keys:?}");
+        assert!(
+            keys.is_empty(),
+            "the answered card was answered a second time: {keys:?}"
+        );
 
         // A card the observer itself saw is one it can judge gone.
         let session = "sess-row28-seen";
-        let seen = note_reference_prompt_occurrence(session, Some(&card.id), REVISION, ReferencePromptReader::ScreenOnly)
-            .expect("seen");
+        let seen = note_reference_prompt_occurrence(
+            session,
+            Some(&card.id),
+            REVISION,
+            ReferencePromptReader::ScreenOnly,
+        )
+        .expect("seen");
         mark_reference_prompt_answered(session, &seen, REVISION);
-        assert!(note_reference_prompt_occurrence(session, None, "rev-gone", ReferencePromptReader::ScreenOnly).is_none());
+        assert!(note_reference_prompt_occurrence(
+            session,
+            None,
+            "rev-gone",
+            ReferencePromptReader::ScreenOnly
+        )
+        .is_none());
         let next = reference_prompt_occurrence(session, Some(card), REVISION).expect("asked again");
-        assert_ne!(next.id, seen, "an observer that could see the card may end its asking");
+        assert_ne!(
+            next.id, seen,
+            "an observer that could see the card may end its asking"
+        );
     }
     #[tokio::test]
     async fn an_answer_is_planned_from_the_card_and_written_to_the_original_pane() {
@@ -3164,7 +3518,10 @@ mod tests {
         };
         let outcome = answer_once(&answers, &request, &step, &reader, &writer, &clock).await;
         assert!(outcome.is_typed(), "{outcome:?}");
-        assert_eq!(outcome.receipt().map(|receipt| receipt.request_id.as_str()), Some("req-1"));
+        assert_eq!(
+            outcome.receipt().map(|receipt| receipt.request_id.as_str()),
+            Some("req-1")
+        );
         assert_eq!(
             outcome.receipt().map(|receipt| receipt.stage),
             Some(DeliveryStage::Accepted),
@@ -3223,7 +3580,10 @@ mod tests {
     fn the_moved_claude_fixture_is_the_same_card_on_row_two() {
         let read = parse_claude_prompt(CLAUDE_QUESTION).expect("a claude card");
         let moved = parse_claude_prompt(&claude_question_on_row_two()).expect("still the card");
-        assert_eq!(moved.prompt.id, read.prompt.id, "the highlight is not part of the id");
+        assert_eq!(
+            moved.prompt.id, read.prompt.id,
+            "the highlight is not part of the id"
+        );
         assert_eq!(read.selected_index, 0);
         assert_eq!(moved.selected_index, 1);
     }
@@ -3239,8 +3599,15 @@ mod tests {
         ]);
         let (outcome, writer, clock) = answer_claude_row_two("sess-caret-converges", &reader).await;
         assert!(outcome.is_typed(), "{outcome:?}");
-        assert_eq!(writer.text(), vec!["\u{1b}[B".to_string(), "\r".to_string()]);
-        assert_eq!(reader.reads(), 4, "the read before the keys, then three polls");
+        assert_eq!(
+            writer.text(),
+            vec!["\u{1b}[B".to_string(), "\r".to_string()]
+        );
+        assert_eq!(
+            reader.reads(),
+            4,
+            "the read before the keys, then three polls"
+        );
         assert_eq!(
             clock.sleeps(),
             vec![
@@ -3257,14 +3624,29 @@ mod tests {
         // The Down never lands: every read shows the highlight where it was.
         let reader = ScriptedScreen::one(CLAUDE_QUESTION);
         let (outcome, writer, clock) = answer_claude_row_two("sess-caret-swallowed", &reader).await;
-        assert!(outcome.is_outcome_unknown(), "the Down went out: {outcome:?}");
-        assert_eq!(writer.log(), vec![b"\x1b[B".to_vec()], "the move only, never its Enter");
+        assert!(
+            outcome.is_outcome_unknown(),
+            "the Down went out: {outcome:?}"
+        );
+        assert_eq!(
+            writer.log(),
+            vec![b"\x1b[B".to_vec()],
+            "the move only, never its Enter"
+        );
         let message = outcome.wire_message().unwrap_or_default();
         assert!(message.starts_with("1 move key(s)"), "{message}");
-        assert!(message.contains(REFERENCE_PROMPT_CARET_MISMATCH_MESSAGE), "{message}");
+        assert!(
+            message.contains(REFERENCE_PROMPT_CARET_MISMATCH_MESSAGE),
+            "{message}"
+        );
         let sleeps = clock.sleeps();
         assert_eq!(sleeps.first(), Some(&REFERENCE_PROMPT_STEP_GAP_MS));
-        assert!(sleeps[1..].iter().all(|ms| *ms == REFERENCE_PROMPT_CARET_POLL_MS), "{sleeps:?}");
+        assert!(
+            sleeps[1..]
+                .iter()
+                .all(|ms| *ms == REFERENCE_PROMPT_CARET_POLL_MS),
+            "{sleeps:?}"
+        );
         assert_eq!(
             clock.now(),
             REFERENCE_PROMPT_STEP_GAP_MS + REFERENCE_PROMPT_CARET_BUDGET_MS,
@@ -3277,13 +3659,26 @@ mod tests {
         let replaced = CLAUDE_QUESTION.replacen("3. T-LESS", "3. HOPE", 1);
         let read = parse_claude_prompt(CLAUDE_QUESTION).expect("a claude card");
         let other = parse_claude_prompt(&replaced).expect("the replacement is a card");
-        assert_ne!(other.prompt.id, read.prompt.id, "precondition: another option list");
-        let reader = ScriptedScreen::many(vec![Ok(snapshot(CLAUDE_QUESTION)), Ok(snapshot(&replaced))]);
+        assert_ne!(
+            other.prompt.id, read.prompt.id,
+            "precondition: another option list"
+        );
+        let reader =
+            ScriptedScreen::many(vec![Ok(snapshot(CLAUDE_QUESTION)), Ok(snapshot(&replaced))]);
         let (outcome, writer, clock) = answer_claude_row_two("sess-caret-replaced", &reader).await;
-        assert!(outcome.is_outcome_unknown(), "the Down went out: {outcome:?}");
-        assert_eq!(writer.log(), vec![b"\x1b[B".to_vec()], "no Enter into the other card");
         assert!(
-            outcome.wire_message().is_some_and(|message| message.contains(REFERENCE_PROMPT_REPLACED_MESSAGE)),
+            outcome.is_outcome_unknown(),
+            "the Down went out: {outcome:?}"
+        );
+        assert_eq!(
+            writer.log(),
+            vec![b"\x1b[B".to_vec()],
+            "no Enter into the other card"
+        );
+        assert!(
+            outcome
+                .wire_message()
+                .is_some_and(|message| message.contains(REFERENCE_PROMPT_REPLACED_MESSAGE)),
             "{outcome:?}"
         );
         assert_eq!(reader.reads(), 2, "a different card ends the wait at once");
@@ -3317,14 +3712,17 @@ mod tests {
             ReferenceInputOutcome::NotTyped { error } => {
                 assert_eq!(error.code, ScopeErrorCode::Unsupported, "{error:?}");
                 assert_eq!(
-                    error.details["refusalCode"],
-                    REFERENCE_PROMPT_CARET_UNSUPPORTED_CODE,
+                    error.details["refusalCode"], REFERENCE_PROMPT_CARET_UNSUPPORTED_CODE,
                     "{error:?}"
                 );
             }
             other => panic!("nothing went out, so nothing-typed holds: {other:?}"),
         }
-        assert!(writer.log().is_empty(), "no row is guessed: {:?}", writer.text());
+        assert!(
+            writer.log().is_empty(),
+            "no row is guessed: {:?}",
+            writer.text()
+        );
         assert!(clock.sleeps().is_empty());
     }
 
@@ -3334,12 +3732,22 @@ mod tests {
 
     /// The card the ledger still counts as waiting on `session`.
     fn awaiting(ledger: &Mutex<ReferenceOccurrenceLedger>, session: &str) -> Option<String> {
-        ledger.lock().unwrap().panes.get(session).and_then(|pane| pane.showing.clone())
+        ledger
+            .lock()
+            .unwrap()
+            .panes
+            .get(session)
+            .and_then(|pane| pane.showing.clone())
     }
 
     fn miss(ledger: &Mutex<ReferenceOccurrenceLedger>, session: &str, revision: &str) {
-        let found =
-            note_reference_prompt_occurrence_in(ledger, session, None, revision, ReferencePromptReader::Full);
+        let found = note_reference_prompt_occurrence_in(
+            ledger,
+            session,
+            None,
+            revision,
+            ReferencePromptReader::Full,
+        );
         assert!(found.is_none());
     }
 
@@ -3364,7 +3772,11 @@ mod tests {
         }
         assert_eq!(awaiting(&ledger, session).as_deref(), Some("card-waiting"));
         // A reading that finds the card again starts the count over.
-        assert_eq!(show(&ledger, session, "rev-back"), first, "the same asking keeps its id");
+        assert_eq!(
+            show(&ledger, session, "rev-back"),
+            first,
+            "the same asking keeps its id"
+        );
         for n in 1..DIALOG_CLEAR_MISSES {
             miss(&ledger, session, &format!("rev-miss-again-{n}"));
         }
@@ -3393,7 +3805,10 @@ mod tests {
         let first = show(&ledger, session, "rev-shown");
         for n in 1..DIALOG_CLEAR_MISSES {
             miss(&ledger, session, &format!("rev-miss-{n}"));
-            assert!(awaiting(&ledger, session).is_some(), "cleared after {n} missing render(s)");
+            assert!(
+                awaiting(&ledger, session).is_some(),
+                "cleared after {n} missing render(s)"
+            );
         }
         miss(&ledger, session, "rev-miss-last");
         assert_eq!(awaiting(&ledger, session), None);
@@ -3408,10 +3823,17 @@ mod tests {
         let first = show(&ledger, session, "rev-shown");
         mark_reference_prompt_answered_in(&ledger, session, &first, "rev-shown");
         miss(&ledger, session, "rev-shown");
-        assert!(awaiting(&ledger, session).is_some(), "the answer's own screen is no evidence");
+        assert!(
+            awaiting(&ledger, session).is_some(),
+            "the answer's own screen is no evidence"
+        );
         miss(&ledger, session, "rev-after-answer");
         assert_eq!(awaiting(&ledger, session), None);
-        assert_ne!(show(&ledger, session, "rev-asked-again"), first, "a new asking");
+        assert_ne!(
+            show(&ledger, session, "rev-asked-again"),
+            first,
+            "a new asking"
+        );
     }
 
     #[tokio::test]
@@ -3425,7 +3847,11 @@ mod tests {
         let answers = ReferencePromptAnswers::new();
         let payload = payload(&prompt.id, REVISION, option(1));
         let authorize = || {
-            if writer.log().is_empty() { Ok(()) } else { refusal()() }
+            if writer.log().is_empty() {
+                Ok(())
+            } else {
+                refusal()()
+            }
         };
         let request = ReferenceAnswerRequest {
             target: &target,
@@ -3446,8 +3872,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_codex_level_picked_from_the_opener_row_never_sends_enter() {
-        let prompt =
-            detect_reference_prompt("codex", CODEX_MODEL_LEVELS_MORE).expect("the levels list is a card");
+        let prompt = detect_reference_prompt("codex", CODEX_MODEL_LEVELS_MORE)
+            .expect("the levels list is a card");
         let target = target("sess-1");
         let writer = RecordingWriter::new();
         let clock = ManualClock::default();
@@ -3481,7 +3907,10 @@ mod tests {
         let step = SharedStep::default();
         let reader = ScriptedScreen::one(CLAUDE_QUESTION);
         let answers = ReferencePromptAnswers::new();
-        let answer = ReferencePromptAnswer { custom_text: Some("a\nb".to_string()), ..Default::default() };
+        let answer = ReferencePromptAnswer {
+            custom_text: Some("a\nb".to_string()),
+            ..Default::default()
+        };
         let payload = payload(&prompt.id, REVISION, answer);
         let request = ReferenceAnswerRequest {
             target: &target,
@@ -3525,7 +3954,10 @@ mod tests {
         };
         let outcome = answer_once(&answers, &request, &step, &reader, &writer, &clock).await;
         assert_not_typed(&outcome, ScopeErrorCode::RequestConflict);
-        assert_eq!(outcome.wire_message(), Some(REFERENCE_PROMPT_STALE_SCREEN_MESSAGE));
+        assert_eq!(
+            outcome.wire_message(),
+            Some(REFERENCE_PROMPT_STALE_SCREEN_MESSAGE)
+        );
         assert!(writer.log().is_empty(), "a stale card types nothing");
     }
 
@@ -3551,7 +3983,10 @@ mod tests {
         };
         let outcome = answer_once(&answers, &request, &step, &reader, &writer, &clock).await;
         assert_not_typed(&outcome, ScopeErrorCode::RequestConflict);
-        assert_eq!(outcome.wire_message(), Some(REFERENCE_PROMPT_STALE_SCREEN_MESSAGE));
+        assert_eq!(
+            outcome.wire_message(),
+            Some(REFERENCE_PROMPT_STALE_SCREEN_MESSAGE)
+        );
         assert!(writer.log().is_empty());
     }
 
@@ -3584,7 +4019,10 @@ mod tests {
                 assert!(answered_bytes > 0);
             } else {
                 assert_not_typed(&outcome, ScopeErrorCode::RequestConflict);
-                assert_eq!(outcome.wire_message(), Some(REFERENCE_PROMPT_REPLAYED_ANSWER_MESSAGE));
+                assert_eq!(
+                    outcome.wire_message(),
+                    Some(REFERENCE_PROMPT_REPLAYED_ANSWER_MESSAGE)
+                );
                 assert_eq!(
                     writer.log().len(),
                     answered_bytes,
@@ -3616,7 +4054,10 @@ mod tests {
         };
 
         let first = answer_once(&answers, &request, &step, &reader, &writer, &clock).await;
-        let ReferenceInputOutcome::Accepted { receipt: first_receipt } = &first else {
+        let ReferenceInputOutcome::Accepted {
+            receipt: first_receipt,
+        } = &first
+        else {
             panic!("the first answer is delivered: {first:?}");
         };
         let delivered = writer.log().len();
@@ -3625,9 +4066,15 @@ mod tests {
         let retry = answer_once(&answers, &request, &step, &reader, &writer, &clock).await;
         match &retry {
             ReferenceInputOutcome::Accepted { receipt } => assert_eq!(receipt, first_receipt),
-            other => panic!("an identical retry of a delivered answer returns its receipt: {other:?}"),
+            other => {
+                panic!("an identical retry of a delivered answer returns its receipt: {other:?}")
+            }
         }
-        assert_eq!(writer.log().len(), delivered, "the retry typed nothing again");
+        assert_eq!(
+            writer.log().len(),
+            delivered,
+            "the retry typed nothing again"
+        );
     }
 
     // rs-input-screen-r14-1
@@ -3662,8 +4109,15 @@ mod tests {
         let other_request = request(&other_payload);
         let other = answer_once(&answers, &other_request, &step, &reader, &writer, &clock).await;
         assert_not_typed(&other, ScopeErrorCode::RequestConflict);
-        assert_eq!(other.wire_message(), Some(REFERENCE_REQUEST_CONFLICT_MESSAGE));
-        assert_eq!(writer.log().len(), delivered, "the conflicting reuse typed nothing");
+        assert_eq!(
+            other.wire_message(),
+            Some(REFERENCE_REQUEST_CONFLICT_MESSAGE)
+        );
+        assert_eq!(
+            writer.log().len(),
+            delivered,
+            "the conflicting reuse typed nothing"
+        );
     }
 
     #[tokio::test]
@@ -3716,9 +4170,15 @@ mod tests {
         assert!(submitted.is_typed(), "{submitted:?}");
         assert!(answered.is_typed(), "{answered:?}");
         let log = writer.text();
-        assert!(log.len() >= 3, "the submit's two writes and the answer's keys: {log:?}");
+        assert!(
+            log.len() >= 3,
+            "the submit's two writes and the answer's keys: {log:?}"
+        );
         assert_eq!(log[0], "paste");
-        assert_eq!(log[1], "\r", "the answer's keys never land between the paste and its Enter");
+        assert_eq!(
+            log[1], "\r",
+            "the answer's keys never land between the paste and its Enter"
+        );
     }
 
     #[tokio::test]
@@ -3730,8 +4190,10 @@ mod tests {
         let writer = RecordingWriter::new();
         let clock = ManualClock::default();
         let step = SharedStep::default();
-        let reader =
-            ScriptedScreen::many(vec![Ok(snapshot(OMO_WIDGET)), Ok(snapshot(OMO_FORM_OPENED))]);
+        let reader = ScriptedScreen::many(vec![
+            Ok(snapshot(OMO_WIDGET)),
+            Ok(snapshot(OMO_FORM_OPENED)),
+        ]);
         let answers = ReferencePromptAnswers::new();
         let payload = payload(&prompt.id, REVISION, option(0));
         let request = ReferenceAnswerRequest {
@@ -3757,7 +4219,10 @@ mod tests {
         );
         match &outcome {
             ReferenceInputOutcome::Accepted { .. } => {
-                assert!(log.len() > 1, "the answer's keys follow the open key: {log:?}");
+                assert!(
+                    log.len() > 1,
+                    "the answer's keys follow the open key: {log:?}"
+                );
             }
             // the opened form's own plan decides whether keys follow; a refusal is reported,
             // never silent, and the two claims above hold either way
@@ -3790,15 +4255,27 @@ mod tests {
         let outcome = answer_once(&answers, &request, &step, &reader, &writer, &clock).await;
         // rs-input-screen-r6-1: the open key already reached the pane, so the outcome is unknown,
         // never "nothing typed".
-        assert!(outcome.is_outcome_unknown(), "the open key went out: {outcome:?}");
-        assert_eq!(outcome.wire_message(), Some(REFERENCE_PROMPT_FOLDED_FORM_MESSAGE));
+        assert!(
+            outcome.is_outcome_unknown(),
+            "the open key went out: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.wire_message(),
+            Some(REFERENCE_PROMPT_FOLDED_FORM_MESSAGE)
+        );
         assert_eq!(
             writer.text(),
             vec!["\u{1b}\u{1b}[A".to_string()],
             "only the open key went out, and the refusal says so"
         );
-        assert!(reader.reads() > 1, "the form is polled for its settle window");
-        assert!(!clock.sleeps().is_empty(), "the wait is the clock's, never a real sleep");
+        assert!(
+            reader.reads() > 1,
+            "the form is polled for its settle window"
+        );
+        assert!(
+            !clock.sleeps().is_empty(),
+            "the wait is the clock's, never a real sleep"
+        );
         assert_eq!(
             clock.now(),
             REFERENCE_PROMPT_SETTLE_MS,
@@ -3838,8 +4315,10 @@ mod tests {
         let payload = payload(&prompt.id, REVISION, option(0));
 
         let writer = RecordingWriter::new();
-        let reader =
-            ScriptedScreen::many(vec![Ok(snapshot(OMO_WIDGET)), Ok(snapshot(OMO_FORM_OPENED))]);
+        let reader = ScriptedScreen::many(vec![
+            Ok(snapshot(OMO_WIDGET)),
+            Ok(snapshot(OMO_FORM_OPENED)),
+        ]);
         let revoked = allow_first(1);
         let request = ReferenceAnswerRequest {
             target: &target,
@@ -3859,8 +4338,10 @@ mod tests {
         assert_not_typed(&outcome, ScopeErrorCode::Unauthorized);
 
         let writer = RecordingWriter::new();
-        let reader =
-            ScriptedScreen::many(vec![Ok(snapshot(OMO_WIDGET)), Ok(snapshot(OMO_FORM_OPENED))]);
+        let reader = ScriptedScreen::many(vec![
+            Ok(snapshot(OMO_WIDGET)),
+            Ok(snapshot(OMO_FORM_OPENED)),
+        ]);
         let leaving = alive_first(1);
         let request = ReferenceAnswerRequest {
             target: &target,
@@ -3892,8 +4373,10 @@ mod tests {
         let writer = RecordingWriter::new();
         let clock = ManualClock::default();
         let step = SharedStep::default();
-        let reader =
-            ScriptedScreen::many(vec![Ok(snapshot(OMO_WIDGET)), Ok(snapshot(OMO_FORM_OPENED))]);
+        let reader = ScriptedScreen::many(vec![
+            Ok(snapshot(OMO_WIDGET)),
+            Ok(snapshot(OMO_FORM_OPENED)),
+        ]);
         let answers = ReferencePromptAnswers::new();
         let payload = payload(&prompt.id, REVISION, option(0));
         // the entry check and the pre-open check pass; the revoke lands while the form opens
@@ -3929,8 +4412,10 @@ mod tests {
         let writer = RecordingWriter::new();
         let clock = ManualClock::default();
         let step = SharedStep::default();
-        let reader =
-            ScriptedScreen::many(vec![Ok(snapshot(OMO_WIDGET)), Ok(snapshot(OMO_FORM_OPENED))]);
+        let reader = ScriptedScreen::many(vec![
+            Ok(snapshot(OMO_WIDGET)),
+            Ok(snapshot(OMO_FORM_OPENED)),
+        ]);
         let answers = ReferencePromptAnswers::new();
         let payload = payload(&prompt.id, REVISION, option(7));
         let request = ReferenceAnswerRequest {
@@ -3949,7 +4434,10 @@ mod tests {
             writer.text()
         );
         assert_not_typed(&outcome, ScopeErrorCode::InvalidRequest);
-        assert_eq!(outcome.wire_message(), Some(REFERENCE_PROMPT_INVALID_ANSWER_MESSAGE));
+        assert_eq!(
+            outcome.wire_message(),
+            Some(REFERENCE_PROMPT_INVALID_ANSWER_MESSAGE)
+        );
     }
 
     #[tokio::test]
@@ -4104,7 +4592,10 @@ mod tests {
         };
         let outcome = answer_once(&answers, &request, &step, &reader, &writer, &clock).await;
         assert_not_typed(&outcome, ScopeErrorCode::InvalidRequest);
-        assert_eq!(outcome.wire_message(), Some(REFERENCE_PROMPT_ONE_ANSWER_MESSAGE));
+        assert_eq!(
+            outcome.wire_message(),
+            Some(REFERENCE_PROMPT_ONE_ANSWER_MESSAGE)
+        );
         assert_eq!(reader.reads(), 0, "a malformed answer reads nothing");
         assert!(writer.log().is_empty());
     }
@@ -4131,8 +4622,14 @@ mod tests {
         };
         let outcome = answer_once(&answers, &request, &step, &reader, &writer, &clock).await;
         assert!(outcome.is_outcome_unknown(), "{outcome:?}");
-        assert_eq!(outcome.wire_code().as_deref(), Some(REFERENCE_OUTCOME_UNKNOWN_CODE));
-        assert!(writer.log().is_empty(), "the unconfirmed write recorded no byte");
+        assert_eq!(
+            outcome.wire_code().as_deref(),
+            Some(REFERENCE_OUTCOME_UNKNOWN_CODE)
+        );
+        assert!(
+            writer.log().is_empty(),
+            "the unconfirmed write recorded no byte"
+        );
         // and the card is not recorded as answered, so the route's own pending record is what
         // holds it: this module never replays it by itself
         assert!(reference_answer_keys(&prompt, &option(1)).is_ok());
@@ -4165,7 +4662,12 @@ mod tests {
         let held = reference_prompt_card(&prompt.id).expect("still held");
         assert_eq!(held, card);
         assert!(reference_answer_keys(&prompt, &option(1)).is_ok());
-        const { assert!(REFERENCE_PROMPT_CARD_LIMIT >= 16, "the registry holds more than a screenful") };
+        const {
+            assert!(
+                REFERENCE_PROMPT_CARD_LIMIT >= 16,
+                "the registry holds more than a screenful"
+            )
+        };
     }
 
     #[tokio::test]
@@ -4191,7 +4693,10 @@ mod tests {
         let second = answer_once(&answers, &request, &step, &reader, writer.as_ref(), &clock);
         let (first, second) = tokio::join!(first, second);
         // one of them answers; the other is refused as a replay, never sent twice
-        assert!(first.is_typed() ^ second.is_typed(), "{first:?} / {second:?}");
+        assert!(
+            first.is_typed() ^ second.is_typed(),
+            "{first:?} / {second:?}"
+        );
         let refused = if first.is_typed() { second } else { first };
         assert_not_typed(&refused, ScopeErrorCode::RequestConflict);
     }
@@ -4348,11 +4853,13 @@ mod tests {
             drop(written);
             drop(first);
             let restarted = DaemonServer::new_with_paths(Some(config), Some(auth));
-            Ok::<_, crate::ipc::error::IpcError>(restarted
-                .remote_state()
-                .machine_services
-                .clone()
-                .expect("the restarted daemon reopens the same journal"))
+            Ok::<_, crate::ipc::error::IpcError>(
+                restarted
+                    .remote_state()
+                    .machine_services
+                    .clone()
+                    .expect("the restarted daemon reopens the same journal"),
+            )
         })
         .await
         .expect("daemon journal")
@@ -4377,7 +4884,10 @@ mod tests {
             session_id: session.to_string(),
             screen_revision: revision.to_string(),
             question: "Which package manager should I use?".into(),
-            options: vec![PendingInputOption { key: "0".into(), label: "npm".into() }],
+            options: vec![PendingInputOption {
+                key: "0".into(),
+                label: "npm".into(),
+            }],
             kind: "choice".into(),
             needs_confirmation: false,
         }
@@ -4413,7 +4923,11 @@ mod tests {
     fn restart_case() -> (String, String, NewPendingInput) {
         let content = full_read().expect("a claude card").id;
         let later = format!("{content}{REFERENCE_PROMPT_OCCURRENCE_SEPARATOR}1");
-        (content.clone(), later.clone(), later_occurrence(RESTART_SESSION, RESTART_REVISION, later))
+        (
+            content.clone(),
+            later.clone(),
+            later_occurrence(RESTART_SESSION, RESTART_REVISION, later),
+        )
     }
 
     #[tokio::test]
@@ -4433,7 +4947,10 @@ mod tests {
             crate::agent_control::pending_input::PendingInputEntry::Owned(stored) => *stored,
             other => panic!("this pane owns the row it wrote, got {other:?}"),
         };
-        assert_eq!(stored.prompt_id, later, "the later occurrence is on disk under its own id");
+        assert_eq!(
+            stored.prompt_id, later,
+            "the later occurrence is on disk under its own id"
+        );
         assert_eq!(stored.screen_revision, RESTART_REVISION);
         assert!(stored.is_open());
         let state = restart_gateway(Some(services));
@@ -4448,7 +4965,10 @@ mod tests {
         .expect("the journal reopens")
         .expect("the pane still shows the card");
 
-        assert_eq!(prompt.id, later, "the persisted asking is the one on screen");
+        assert_eq!(
+            prompt.id, later,
+            "the persisted asking is the one on screen"
+        );
         assert_eq!(
             reference_prompt_current_id(RESTART_PROCESS_SESSION, &content),
             prompt.id,
@@ -4467,23 +4987,40 @@ mod tests {
         for (label, rows, session, revision) in [
             (
                 "another pane",
-                vec![later_occurrence("sess-other-pane", RESTART_REVISION, later.clone())],
+                vec![later_occurrence(
+                    "sess-other-pane",
+                    RESTART_REVISION,
+                    later.clone(),
+                )],
                 RESTART_SESSION,
                 RESTART_REVISION,
             ),
             (
                 "another screen",
-                vec![later_occurrence(RESTART_SESSION, "rev-other-screen", later.clone())],
+                vec![later_occurrence(
+                    RESTART_SESSION,
+                    "rev-other-screen",
+                    later.clone(),
+                )],
                 RESTART_SESSION,
                 RESTART_REVISION,
             ),
             (
                 "the earlier asking",
-                vec![later_occurrence(RESTART_SESSION, RESTART_REVISION, content.clone())],
+                vec![later_occurrence(
+                    RESTART_SESSION,
+                    RESTART_REVISION,
+                    content.clone(),
+                )],
                 RESTART_SESSION,
                 RESTART_REVISION,
             ),
-            ("another screen than the read", vec![row.clone()], RESTART_SESSION, "rev-restart-2"),
+            (
+                "another screen than the read",
+                vec![row.clone()],
+                RESTART_SESSION,
+                "rev-restart-2",
+            ),
         ] {
             let root = tempfile::tempdir().expect("tempdir");
             let services = restart_services(root.path(), rows).await;
@@ -4501,7 +5038,10 @@ mod tests {
             .expect("the journal is readable")
             .expect("the pane still shows the card");
 
-            assert_eq!(prompt.id, content, "{label} is not evidence about this asking");
+            assert_eq!(
+                prompt.id, content,
+                "{label} is not evidence about this asking"
+            );
             assert_eq!(
                 reference_prompt_current_id_in(&ledger, session, &content),
                 prompt.id,
@@ -4537,8 +5077,15 @@ mod tests {
             let services = restart_services(root.path(), rows).await;
             let journal_path = root.path().join("machine-operations.v1.json");
             let before = open_ids_read_back_from_disk(&journal_path);
-            assert_eq!(before.len(), 2, "{label}: precondition, two askings are open");
-            assert!(expected.iter().all(|id| before.contains(id)), "{label}: {before:?}");
+            assert_eq!(
+                before.len(),
+                2,
+                "{label}: precondition, two askings are open"
+            );
+            assert!(
+                expected.iter().all(|id| before.contains(id)),
+                "{label}: {before:?}"
+            );
             let state = restart_gateway(Some(Arc::clone(&services)));
             let ledger = fresh_ledger();
 
@@ -4552,7 +5099,11 @@ mod tests {
             .await;
 
             let error = refused.expect_err("two open askings are not one asking on screen");
-            assert_eq!(error.code, ScopeErrorCode::RequestConflict, "{label}: {error:?}");
+            assert_eq!(
+                error.code,
+                ScopeErrorCode::RequestConflict,
+                "{label}: {error:?}"
+            );
             assert_eq!(
                 reference_prompt_current_id_in(&ledger, RESTART_SESSION, &content),
                 content,
@@ -4570,8 +5121,11 @@ mod tests {
     async fn an_unreadable_journal_is_refused_instead_of_becoming_a_new_asking() {
         let (content, later, _) = restart_case();
         let root = tempfile::tempdir().expect("tempdir");
-        std::fs::write(root.path().join("machine-operations.v1.json"), b"{not a store")
-            .expect("the journal path is writable");
+        std::fs::write(
+            root.path().join("machine-operations.v1.json"),
+            b"{not a store",
+        )
+        .expect("the journal path is writable");
         let services = restart_services(root.path(), vec![]).await;
         let state = restart_gateway(Some(services));
         let ledger = fresh_ledger();
@@ -4633,8 +5187,14 @@ mod tests {
         .expect("the journal is readable")
         .expect("still shown");
 
-        assert_eq!(prompt.id, ahead, "the journal is behind this process: {later}");
-        assert_eq!(reference_prompt_current_id_in(&ledger, RESTART_SESSION, &content), ahead);
+        assert_eq!(
+            prompt.id, ahead,
+            "the journal is behind this process: {later}"
+        );
+        assert_eq!(
+            reference_prompt_current_id_in(&ledger, RESTART_SESSION, &content),
+            ahead
+        );
     }
 
     #[tokio::test]

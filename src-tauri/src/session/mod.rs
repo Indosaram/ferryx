@@ -463,16 +463,15 @@ fn save_session_to_path_locked(
                     format!("Failed to read the session symlink target: {error}"),
                 )
             })?;
-            let backup = existing_or_new_symlink_backup(path, &write_suffix, &target).map_err(
-                |error| {
+            let backup =
+                existing_or_new_symlink_backup(path, &write_suffix, &target).map_err(|error| {
                     IpcError::new(
                         IpcErrorCode::IoError,
                         format!(
                             "Refusing to replace a session symlink without backing it up: {error}"
                         ),
                     )
-                },
-            )?;
+                })?;
             tracing::debug!(path = %path.display(), backup = %backup.display(), "Backed up a session symlink before replacing it");
         }
         _ => {}
@@ -486,36 +485,36 @@ fn save_session_to_path_locked(
         // Every branch below may exit early through this label once the unreadable or
         // versionless file has been moved aside, so the publish code below still runs.
         'preserved: {
-        // A path that cannot be READ at all (a directory left behind by a crash, an ACL that
-        // denies reading) would otherwise abort every future save forever. Move it aside and
-        // publish, exactly as for unreadable bytes.
-        let original = match read_regular_file(path) {
-            EntryRead::Bytes(bytes) => bytes,
-            // A FIFO, socket or device at this path is not a session and reading it can block
-            // forever. It must not stay at the path, but it must also not be DISPLACED: a rename
-            // by pathname would move whatever another process published there in between. Linking
-            // copies the directory entry and leaves the path intact until this save's own atomic
-            // publish replaces it.
-            EntryRead::NotRegular => {
-                // A FIFO, socket, symlink or device is not a session, and the atomic publish below
-                // replaces the DIRECTORY ENTRY itself. Nothing is moved: the path stays occupied
-                // until this save's own rename, so no other process's publish can be carried off.
-                //
-                // It must still be preserved, because that publish destroys the entry. A hard link
-                // copies the entry without reading it (so a FIFO cannot block) and is no-replace by
-                // definition. Only a shape that cannot be linked - a directory always, and any
-                // entry on a filesystem without hard links - is moved, and every move here is
-                // immediately followed by this save's own publish under the same lock.
-                let backup = path.with_extension(format!("json.corrupted-{write_suffix}"));
-                match std::fs::hard_link(path, &backup) {
-                    Ok(()) => {
-                        // The link shares the entry's inode, so no bytes were copied - but the
-                        // backup NAME is not durable until its directory is synced, and the publish
-                        // below replaces the canonical entry. A name a crash could drop is not a
-                        // backup, so a failure here aborts the save.
-                        // The inode itself is deliberately NOT opened: these entry types carry no
-                        // session bytes to flush, and opening a FIFO or socket would block.
-                        sync_entry_directory(&backup).map_err(|io| {
+            // A path that cannot be READ at all (a directory left behind by a crash, an ACL that
+            // denies reading) would otherwise abort every future save forever. Move it aside and
+            // publish, exactly as for unreadable bytes.
+            let original = match read_regular_file(path) {
+                EntryRead::Bytes(bytes) => bytes,
+                // A FIFO, socket or device at this path is not a session and reading it can block
+                // forever. It must not stay at the path, but it must also not be DISPLACED: a rename
+                // by pathname would move whatever another process published there in between. Linking
+                // copies the directory entry and leaves the path intact until this save's own atomic
+                // publish replaces it.
+                EntryRead::NotRegular => {
+                    // A FIFO, socket, symlink or device is not a session, and the atomic publish below
+                    // replaces the DIRECTORY ENTRY itself. Nothing is moved: the path stays occupied
+                    // until this save's own rename, so no other process's publish can be carried off.
+                    //
+                    // It must still be preserved, because that publish destroys the entry. A hard link
+                    // copies the entry without reading it (so a FIFO cannot block) and is no-replace by
+                    // definition. Only a shape that cannot be linked - a directory always, and any
+                    // entry on a filesystem without hard links - is moved, and every move here is
+                    // immediately followed by this save's own publish under the same lock.
+                    let backup = path.with_extension(format!("json.corrupted-{write_suffix}"));
+                    match std::fs::hard_link(path, &backup) {
+                        Ok(()) => {
+                            // The link shares the entry's inode, so no bytes were copied - but the
+                            // backup NAME is not durable until its directory is synced, and the publish
+                            // below replaces the canonical entry. A name a crash could drop is not a
+                            // backup, so a failure here aborts the save.
+                            // The inode itself is deliberately NOT opened: these entry types carry no
+                            // session bytes to flush, and opening a FIFO or socket would block.
+                            sync_entry_directory(&backup).map_err(|io| {
                             IpcError::new(
                                 IpcErrorCode::IoError,
                                 format!(
@@ -523,37 +522,37 @@ fn save_session_to_path_locked(
                                 ),
                             )
                         })?;
-                        tracing::warn!(
-                            backup = %backup.display(),
-                            "Non-regular session path preserved before replacement"
-                        );
+                            tracing::warn!(
+                                backup = %backup.display(),
+                                "Non-regular session path preserved before replacement"
+                            );
+                        }
+                        // Cannot be linked: a directory, or a filesystem without hard links. Defer the
+                        // move to just before the publish so the path is never left empty by a save
+                        // that then fails.
+                        Err(_) => deferred_move = Some((path.to_path_buf(), backup)),
                     }
-                    // Cannot be linked: a directory, or a filesystem without hard links. Defer the
-                    // move to just before the publish so the path is never left empty by a save
-                    // that then fails.
-                    Err(_) => deferred_move = Some((path.to_path_buf(), backup)),
+                    break 'preserved;
                 }
-                break 'preserved;
-            }
-            EntryRead::Failed(e) => {
-                let backup = path.with_extension(format!("json.corrupted-{write_suffix}"));
-                // Nothing could be read, so no BYTES exist to copy: the directory entry is what is
-                // preserved. Link first (no-replace by definition, keeps the canonical name
-                // occupied); only a shape that cannot be linked is moved, and that move is
-                // deferred to just before the publish so a failed publish cannot leave the path
-                // empty.
-                match std::fs::hard_link(path, &backup) {
-                    Ok(()) => {
-                        // A hard link shares the original inode, so nothing had to be copied - but
-                        // sharing an inode is not the same as that inode being durable. Its data may
-                        // still be dirty in the page cache, and the NAME is not durable until the
-                        // directory is synced. Both are established here, before the publish below
-                        // replaces the canonical name, and either failure aborts the save: a backup
-                        // that a crash could drop is not a backup.
-                        // The link shares the original inode, so its data is flushed through the
-                        // backup name (permission denials excepted), and then the NAME itself is
-                        // made durable before the publish below replaces the canonical entry.
-                        sync_preserved_inode(&backup)
+                EntryRead::Failed(e) => {
+                    let backup = path.with_extension(format!("json.corrupted-{write_suffix}"));
+                    // Nothing could be read, so no BYTES exist to copy: the directory entry is what is
+                    // preserved. Link first (no-replace by definition, keeps the canonical name
+                    // occupied); only a shape that cannot be linked is moved, and that move is
+                    // deferred to just before the publish so a failed publish cannot leave the path
+                    // empty.
+                    match std::fs::hard_link(path, &backup) {
+                        Ok(()) => {
+                            // A hard link shares the original inode, so nothing had to be copied - but
+                            // sharing an inode is not the same as that inode being durable. Its data may
+                            // still be dirty in the page cache, and the NAME is not durable until the
+                            // directory is synced. Both are established here, before the publish below
+                            // replaces the canonical name, and either failure aborts the save: a backup
+                            // that a crash could drop is not a backup.
+                            // The link shares the original inode, so its data is flushed through the
+                            // backup name (permission denials excepted), and then the NAME itself is
+                            // made durable before the publish below replaces the canonical entry.
+                            sync_preserved_inode(&backup)
                             .and_then(|()| sync_entry_directory(&backup))
                             .map_err(|io| {
                             IpcError::new(
@@ -563,32 +562,35 @@ fn save_session_to_path_locked(
                                 ),
                             )
                         })?;
-                        tracing::warn!(
-                            backup = %backup.display(),
-                            error = %e,
-                            "Unreadable session path preserved before replacement"
-                        );
+                            tracing::warn!(
+                                backup = %backup.display(),
+                                error = %e,
+                                "Unreadable session path preserved before replacement"
+                            );
+                        }
+                        Err(_) => deferred_move = Some((path.to_path_buf(), backup)),
                     }
-                    Err(_) => deferred_move = Some((path.to_path_buf(), backup)),
+                    break 'preserved;
                 }
-                break 'preserved;
+            };
+            // Only the schema version decides migration; every other field is skipped unparsed.
+            #[derive(Deserialize)]
+            struct VersionOnly {
+                #[serde(default)]
+                version: Option<serde_json::Value>,
             }
-        };
-        // Only the schema version decides migration; every other field is skipped unparsed.
-        #[derive(Deserialize)]
-        struct VersionOnly {
-            #[serde(default)]
-            version: Option<serde_json::Value>,
-        }
-        match serde_json::from_slice::<VersionOnly>(&original) {
-            Ok(previous) => {
-                // Well-formed JSON with no usable version is not a session at all: `{}`, `[]` or a
-                // foreign document. Treating it as an error would make EVERY later save fail for
-                // as long as those bytes stayed at the path, so a recovered-but-unwritable layout
-                // would be lost on the next restart. Preserve the bytes and replace them instead.
-                let Some(version) = previous.version.as_ref().and_then(serde_json::Value::as_u64)
-                else {
-                    let backup =
+            match serde_json::from_slice::<VersionOnly>(&original) {
+                Ok(previous) => {
+                    // Well-formed JSON with no usable version is not a session at all: `{}`, `[]` or a
+                    // foreign document. Treating it as an error would make EVERY later save fail for
+                    // as long as those bytes stayed at the path, so a recovered-but-unwritable layout
+                    // would be lost on the next restart. Preserve the bytes and replace them instead.
+                    let Some(version) = previous
+                        .version
+                        .as_ref()
+                        .and_then(serde_json::Value::as_u64)
+                    else {
+                        let backup =
                         preserve_read_bytes(path, Some(&write_suffix), &original).map_err(|io| {
                             IpcError::new(
                                 IpcErrorCode::IoError,
@@ -597,19 +599,19 @@ fn save_session_to_path_locked(
                                 ),
                             )
                         })?;
-                    tracing::warn!(
-                        backup = %backup.display(),
-                        "Session state file without a version preserved"
-                    );
-                    break 'preserved;
-                };
-                if version > u64::from(session.version) {
-                    // A newer version is only a downgrade refusal if the document is actually a
-                    // session. `{"version":999}` is not, and refusing forever would leave those
-                    // bytes at the path making EVERY later save fail, so a rebuilt layout could
-                    // never persist. Preserve it and replace it like any other non-session.
-                    if serde_json::from_slice::<PersistedWorkspaceSession>(&original).is_err() {
-                        let backup =
+                        tracing::warn!(
+                            backup = %backup.display(),
+                            "Session state file without a version preserved"
+                        );
+                        break 'preserved;
+                    };
+                    if version > u64::from(session.version) {
+                        // A newer version is only a downgrade refusal if the document is actually a
+                        // session. `{"version":999}` is not, and refusing forever would leave those
+                        // bytes at the path making EVERY later save fail, so a rebuilt layout could
+                        // never persist. Preserve it and replace it like any other non-session.
+                        if serde_json::from_slice::<PersistedWorkspaceSession>(&original).is_err() {
+                            let backup =
                             preserve_read_bytes(path, Some(&write_suffix), &original).map_err(|io| {
                                 IpcError::new(
                                     IpcErrorCode::IoError,
@@ -618,190 +620,193 @@ fn save_session_to_path_locked(
                                     ),
                                 )
                             })?;
+                            tracing::warn!(
+                                backup = %backup.display(),
+                                version,
+                                "Non-session document with a future version preserved"
+                            );
+                            break 'preserved;
+                        }
+                        return Err(IpcError::new(
+                            IpcErrorCode::ParseError,
+                            "Refusing session schema downgrade",
+                        ));
+                    }
+                    // A current-or-older version does not establish a session either. Without this the
+                    // publish below replaces a damaged document (`{"version":3,"workspaces":"damaged"}`)
+                    // with no backup of its original bytes. Preservation is skipped when the document
+                    // already parses as a valid session, which is the only case that needs no backup.
+                    if serde_json::from_slice::<PersistedWorkspaceSession>(&original).is_err() {
+                        let backup = preserve_read_bytes(path, Some(&write_suffix), &original)
+                            .map_err(|io| {
+                                IpcError::new(
+                                    IpcErrorCode::IoError,
+                                    format!(
+                                    "Cannot overwrite a damaged session; preserving it failed: {io}"
+                                ),
+                                )
+                            })?;
                         tracing::warn!(
                             backup = %backup.display(),
                             version,
-                            "Non-session document with a future version preserved"
+                            "Damaged session document preserved before replacement"
                         );
                         break 'preserved;
                     }
-                    return Err(IpcError::new(
-                        IpcErrorCode::ParseError,
-                        "Refusing session schema downgrade",
-                    ));
-                }
-                // A current-or-older version does not establish a session either. Without this the
-                // publish below replaces a damaged document (`{"version":3,"workspaces":"damaged"}`)
-                // with no backup of its original bytes. Preservation is skipped when the document
-                // already parses as a valid session, which is the only case that needs no backup.
-                if serde_json::from_slice::<PersistedWorkspaceSession>(&original).is_err() {
-                    let backup =
-                        preserve_read_bytes(path, Some(&write_suffix), &original).map_err(|io| {
-                            IpcError::new(
-                                IpcErrorCode::IoError,
-                                format!(
-                                    "Cannot overwrite a damaged session; preserving it failed: {io}"
-                                ),
-                            )
-                        })?;
-                    tracing::warn!(
-                        backup = %backup.display(),
-                        version,
-                        "Damaged session document preserved before replacement"
-                    );
-                    break 'preserved;
-                }
-                if version < 3 && session.version >= 3 {
-                    let mut backup = path.with_extension("json.pre-v3");
-                    // A DIRECTORY at the backup name is a conflict this save cannot resolve: it
-                    // neither holds the document nor can be replaced, and silently taking
-                    // `.pre-v3-1` instead would report success while the promised backup name is
-                    // unusable. The contract test pins that as an error, so it is one.
-                    if std::fs::symlink_metadata(&backup)
-                        .map(|metadata| metadata.is_dir())
-                        .unwrap_or(false)
-                    {
-                        return Err(IpcError::new(
-                            IpcErrorCode::IoError,
-                            format!(
-                                "A directory occupies the pre-v3 backup name {}",
-                                backup.display()
-                            ),
-                        ));
-                    }
-                    // Linking the old inode publishes a complete snapshot without clobbering an
-                    // earlier backup. Atomic replacement below never mutates that inode.
-                    match fs::hard_link(path, &backup) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                            // An older build can write a legacy file again after an earlier
-                            // upgrade left its backup. That backup is kept as it is, and this
-                            // legacy file gets its own; comparing it with the old backup would
-                            // refuse every later save.
-                            if fs::read(&backup).map_or(true, |kept| kept != original) {
-                                backup = path.with_extension(format!("json.pre-v3-{write_suffix}"));
-                                fs::hard_link(path, &backup).map_err(|e| {
-                                    IpcError::new(
-                                        IpcErrorCode::IoError,
-                                        format!("Failed to back up pre-v3 session: {e}"),
-                                    )
-                                })?;
-                            }
-                        }
-                        Err(e) => {
-                            return Err(IpcError::new(
-                                IpcErrorCode::IoError,
-                                format!("Failed to back up pre-v3 session: {e}"),
-                            ))
-                        }
-                    }
-                    // A DIFFERENT legacy document may arrive later (an older daemon or build still
-                    // running, or a restored file). The existing backup then describes a session
-                    // that is no longer the one being upgraded, and refusing forever would wedge
-                    // every save, so each distinct legacy document gets its own backup name.
-                    let backup_already_describes_this_document = matches!(
-                        read_regular_file(&backup),
-                        EntryRead::Bytes(existing) if existing == original
-                    );
-                    let backup = if backup_already_describes_this_document {
-                        backup
-                    } else {
-                        // Another process may claim the same free name between the scan and the
-                        // link; that is a lost race, not a reason to fail this save, so the next
-                        // free slot is tried.
-                        // One link per attempt: the link IS the claim, so a successful link
-                        // already produced the backup and must not be repeated. Running out of
-                        // numbered names must not wedge every later save either — an older
-                        // process can keep publishing new legacy documents indefinitely, and
-                        // each distinct one deserves a backup — so a unique name is used rather
-                        // than failing the save the user asked for.
-                        let mut claimed = None;
-                        for attempt in 0..9 {
-                            let candidate = match first_free_pre_v3_backup(path) {
-                                Some(free) if attempt < 8 => free,
-                                _ => path.with_extension(format!(
-                                    "json.pre-v3-{}",
-                                    uuid::Uuid::new_v4()
-                                )),
-                            };
-                            match fs::hard_link(path, &candidate) {
-                                Ok(()) => {
-                                    claimed = Some(candidate);
-                                    break;
-                                }
-                                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                                Err(e) => {
-                                    return Err(IpcError::new(
-                                        IpcErrorCode::IoError,
-                                        format!("Failed to back up pre-v3 session: {e}"),
-                                    ))
-                                }
-                            }
-                        }
-                        let Some(claimed) = claimed else {
-                            return Err(IpcError::new(
-                                IpcErrorCode::IoError,
-                                "Failed to back up pre-v3 session",
-                            ));
-                        };
-                        claimed
-                    };
-                    // The backup name can hold a FIFO or an unreadable entry left by an earlier
-                    // run; a plain read would block here forever while the session path lock is
-                    // held, so every later load and save would hang too.
-                    let verified = match read_regular_file(&backup) {
-                        EntryRead::Bytes(bytes) => bytes,
-                        EntryRead::NotRegular | EntryRead::Failed(_) => {
+                    if version < 3 && session.version >= 3 {
+                        let mut backup = path.with_extension("json.pre-v3");
+                        // A DIRECTORY at the backup name is a conflict this save cannot resolve: it
+                        // neither holds the document nor can be replaced, and silently taking
+                        // `.pre-v3-1` instead would report success while the promised backup name is
+                        // unusable. The contract test pins that as an error, so it is one.
+                        if std::fs::symlink_metadata(&backup)
+                            .map(|metadata| metadata.is_dir())
+                            .unwrap_or(false)
+                        {
                             return Err(IpcError::new(
                                 IpcErrorCode::IoError,
                                 format!(
-                                    "The pre-v3 backup at {} is not a readable regular file",
+                                    "A directory occupies the pre-v3 backup name {}",
                                     backup.display()
                                 ),
-                            ))
+                            ));
                         }
-                    };
-                    if verified != original {
-                        return Err(IpcError::new(
-                            IpcErrorCode::IoError,
-                            "Pre-v3 backup differs from current legacy session",
-                        ));
-                    }
-                    // FlushFileBuffers (sync_all on Windows) needs a handle with write access; a
-                    // read-only open fails with ERROR_ACCESS_DENIED (Windows QA run-q11).
-                    fs::OpenOptions::new()
-                        .read(true)
-                        .write(cfg!(windows))
-                        .open(&backup)
-                        .and_then(|file| file.sync_all())
-                        .map_err(|e| {
-                            IpcError::new(
+                        // Linking the old inode publishes a complete snapshot without clobbering an
+                        // earlier backup. Atomic replacement below never mutates that inode.
+                        match fs::hard_link(path, &backup) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                // An older build can write a legacy file again after an earlier
+                                // upgrade left its backup. That backup is kept as it is, and this
+                                // legacy file gets its own; comparing it with the old backup would
+                                // refuse every later save.
+                                if fs::read(&backup).map_or(true, |kept| kept != original) {
+                                    backup =
+                                        path.with_extension(format!("json.pre-v3-{write_suffix}"));
+                                    fs::hard_link(path, &backup).map_err(|e| {
+                                        IpcError::new(
+                                            IpcErrorCode::IoError,
+                                            format!("Failed to back up pre-v3 session: {e}"),
+                                        )
+                                    })?;
+                                }
+                            }
+                            Err(e) => {
+                                return Err(IpcError::new(
+                                    IpcErrorCode::IoError,
+                                    format!("Failed to back up pre-v3 session: {e}"),
+                                ))
+                            }
+                        }
+                        // A DIFFERENT legacy document may arrive later (an older daemon or build still
+                        // running, or a restored file). The existing backup then describes a session
+                        // that is no longer the one being upgraded, and refusing forever would wedge
+                        // every save, so each distinct legacy document gets its own backup name.
+                        let backup_already_describes_this_document = matches!(
+                            read_regular_file(&backup),
+                            EntryRead::Bytes(existing) if existing == original
+                        );
+                        let backup = if backup_already_describes_this_document {
+                            backup
+                        } else {
+                            // Another process may claim the same free name between the scan and the
+                            // link; that is a lost race, not a reason to fail this save, so the next
+                            // free slot is tried.
+                            // One link per attempt: the link IS the claim, so a successful link
+                            // already produced the backup and must not be repeated. Running out of
+                            // numbered names must not wedge every later save either — an older
+                            // process can keep publishing new legacy documents indefinitely, and
+                            // each distinct one deserves a backup — so a unique name is used rather
+                            // than failing the save the user asked for.
+                            let mut claimed = None;
+                            for attempt in 0..9 {
+                                let candidate = match first_free_pre_v3_backup(path) {
+                                    Some(free) if attempt < 8 => free,
+                                    _ => path.with_extension(format!(
+                                        "json.pre-v3-{}",
+                                        uuid::Uuid::new_v4()
+                                    )),
+                                };
+                                match fs::hard_link(path, &candidate) {
+                                    Ok(()) => {
+                                        claimed = Some(candidate);
+                                        break;
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                        continue
+                                    }
+                                    Err(e) => {
+                                        return Err(IpcError::new(
+                                            IpcErrorCode::IoError,
+                                            format!("Failed to back up pre-v3 session: {e}"),
+                                        ))
+                                    }
+                                }
+                            }
+                            let Some(claimed) = claimed else {
+                                return Err(IpcError::new(
+                                    IpcErrorCode::IoError,
+                                    "Failed to back up pre-v3 session",
+                                ));
+                            };
+                            claimed
+                        };
+                        // The backup name can hold a FIFO or an unreadable entry left by an earlier
+                        // run; a plain read would block here forever while the session path lock is
+                        // held, so every later load and save would hang too.
+                        let verified = match read_regular_file(&backup) {
+                            EntryRead::Bytes(bytes) => bytes,
+                            EntryRead::NotRegular | EntryRead::Failed(_) => {
+                                return Err(IpcError::new(
+                                    IpcErrorCode::IoError,
+                                    format!(
+                                        "The pre-v3 backup at {} is not a readable regular file",
+                                        backup.display()
+                                    ),
+                                ))
+                            }
+                        };
+                        if verified != original {
+                            return Err(IpcError::new(
                                 IpcErrorCode::IoError,
-                                format!("Failed to sync pre-v3 backup: {e}"),
-                            )
-                        })?;
-                    // A directory cannot be opened as a file on Windows (File::open fails), so the
-                    // directory-entry fsync is Unix-only, as in session_service.rs's publish; the
-                    // backup bytes themselves were synced above on every platform.
-                    #[cfg(unix)]
-                    {
-                        let parent = entry_parent(path);
-                        File::open(parent)
-                            .and_then(|dir| dir.sync_all())
+                                "Pre-v3 backup differs from current legacy session",
+                            ));
+                        }
+                        // FlushFileBuffers (sync_all on Windows) needs a handle with write access; a
+                        // read-only open fails with ERROR_ACCESS_DENIED (Windows QA run-q11).
+                        fs::OpenOptions::new()
+                            .read(true)
+                            .write(cfg!(windows))
+                            .open(&backup)
+                            .and_then(|file| file.sync_all())
                             .map_err(|e| {
                                 IpcError::new(
                                     IpcErrorCode::IoError,
-                                    format!("Failed to sync backup directory: {e}"),
+                                    format!("Failed to sync pre-v3 backup: {e}"),
                                 )
                             })?;
+                        // A directory cannot be opened as a file on Windows (File::open fails), so the
+                        // directory-entry fsync is Unix-only, as in session_service.rs's publish; the
+                        // backup bytes themselves were synced above on every platform.
+                        #[cfg(unix)]
+                        {
+                            let parent = entry_parent(path);
+                            File::open(parent)
+                                .and_then(|dir| dir.sync_all())
+                                .map_err(|e| {
+                                    IpcError::new(
+                                        IpcErrorCode::IoError,
+                                        format!("Failed to sync backup directory: {e}"),
+                                    )
+                                })?;
+                        }
                     }
                 }
-            }
-            // Well-formed JSON of the wrong shape (no object) is not a session either. It used to
-            // be reported as a version error, which left the bytes at the path and silently made
-            // every later save fail. Preserve and replace, exactly as for unreadable bytes.
-            Err(e) if e.classify() == serde_json::error::Category::Data => {
-                let backup =
+                // Well-formed JSON of the wrong shape (no object) is not a session either. It used to
+                // be reported as a version error, which left the bytes at the path and silently made
+                // every later save fail. Preserve and replace, exactly as for unreadable bytes.
+                Err(e) if e.classify() == serde_json::error::Category::Data => {
+                    let backup =
                     preserve_read_bytes(path, Some(&write_suffix), &original).map_err(|io| {
                         IpcError::new(
                             IpcErrorCode::IoError,
@@ -810,18 +815,18 @@ fn save_session_to_path_locked(
                             ),
                         )
                     })?;
-                tracing::warn!(
-                    backup = %backup.display(),
-                    error = %e,
-                    "Non-session document at the session path preserved"
-                );
-                break 'preserved;
-            }
-            Err(e) => {
-                // Unreadable bytes (mixed/truncated publish, disk fault) must not block
-                // every future save: all writers publish complete snapshots, so nothing
-                // here can merge with them. Preserve the unreadable content, then replace.
-                let backup =
+                    tracing::warn!(
+                        backup = %backup.display(),
+                        error = %e,
+                        "Non-session document at the session path preserved"
+                    );
+                    break 'preserved;
+                }
+                Err(e) => {
+                    // Unreadable bytes (mixed/truncated publish, disk fault) must not block
+                    // every future save: all writers publish complete snapshots, so nothing
+                    // here can merge with them. Preserve the unreadable content, then replace.
+                    let backup =
                     preserve_read_bytes(path, Some(&write_suffix), &original).map_err(|io| {
                         IpcError::new(
                             IpcErrorCode::IoError,
@@ -830,16 +835,15 @@ fn save_session_to_path_locked(
                             ),
                         )
                     })?;
-                tracing::warn!(
-                    backup = %backup.display(),
-                    error = %e,
-                    "Unreadable session state file preserved"
-                );
-                break 'preserved;
+                    tracing::warn!(
+                        backup = %backup.display(),
+                        error = %e,
+                        "Unreadable session state file preserved"
+                    );
+                    break 'preserved;
+                }
             }
         }
-    }
-
     }
 
     let serialized = serde_json::to_string(session).map_err(|e| {
@@ -1221,7 +1225,11 @@ fn reserve_quarantine_path(path: &Path) -> Result<(PathBuf, File), IpcError> {
 
 fn reserve_quarantine_path_within(path: &Path, slots: u32) -> Result<(PathBuf, File), IpcError> {
     for candidate in quarantine_paths_up_to(path, slots) {
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
             Ok(file) => return Ok((candidate, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
@@ -1467,7 +1475,9 @@ fn preserve_read_bytes(
                     .map(|meta| meta.file_type().is_file())
                     .unwrap_or(false);
                 if readable
-                    && std::fs::read(&backup).map(|existing| existing == bytes).unwrap_or(false)
+                    && std::fs::read(&backup)
+                        .map(|existing| existing == bytes)
+                        .unwrap_or(false)
                 {
                     // The bytes match, but this name may be inherited from an earlier attempt whose
                     // sync FAILED: `preserve_bytes_exclusively` leaves its file behind when
@@ -1480,7 +1490,8 @@ fn preserve_read_bytes(
                         return Ok(backup);
                     }
                 }
-                last = Some(error);            }
+                last = Some(error);
+            }
             Err(error) => return Err(error),
         }
     }
@@ -1815,12 +1826,14 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-
 /// Whether `candidate` and `path` are the same directory entry, judged without opening either.
 #[cfg(unix)]
 fn same_entry_as_path(candidate: &Path, path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let (left, right) = match (std::fs::symlink_metadata(candidate), std::fs::symlink_metadata(path)) {
+    let (left, right) = match (
+        std::fs::symlink_metadata(candidate),
+        std::fs::symlink_metadata(path),
+    ) {
         (Ok(left), Ok(right)) => (left, right),
         _ => return false,
     };
@@ -1854,7 +1867,8 @@ fn existing_entry_backup(path: &Path) -> Option<PathBuf> {
     let parent = entry_parent(path);
     let prefix = format!(
         "{}.corrupted",
-        path.file_name().map(|name| name.to_string_lossy().into_owned())?
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())?
     );
     let entries = std::fs::read_dir(parent).ok()?;
     for entry in entries.flatten() {
@@ -1969,7 +1983,8 @@ fn existing_symlink_backup(path: &Path, target: &Path) -> Option<PathBuf> {
     let parent = entry_parent(path);
     let prefix = format!(
         "{}.corrupted",
-        path.file_name().map(|name| name.to_string_lossy().into_owned())?
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())?
     );
     let entries = std::fs::read_dir(parent).ok()?;
     for entry in entries.flatten() {
@@ -2158,8 +2173,6 @@ fn preserve_corrupt_session(path: &Path) -> Result<Preservation, IpcError> {
     drop(file);
     Ok(Preservation::Quarantined(backup))
 }
-
-
 
 pub fn clear_session_from_path(path: &Path) -> Result<(), IpcError> {
     // A clear on a fresh install has nothing to remove, and taking the lock would first try to
@@ -2432,7 +2445,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let session_file = dir.path().join("session_state.json");
 
-        assert_eq!(load_session_reporting_corruption(&session_file).unwrap(), (None, None));
+        assert_eq!(
+            load_session_reporting_corruption(&session_file).unwrap(),
+            (None, None)
+        );
 
         let session = minimal_v3_session("healthy");
         save_session_to_path(&session_file, &session).unwrap();
@@ -2622,7 +2638,10 @@ mod tests {
             std::fs::symlink_metadata(&session_file).is_err(),
             "clear must remove the session entry, including through a symlink"
         );
-        assert!(target.exists(), "the symlink target is not this app's to delete");
+        assert!(
+            target.exists(),
+            "the symlink target is not this app's to delete"
+        );
     }
 
     /// A session directory this process cannot write still holds a readable layout. Failing the
@@ -2703,13 +2722,12 @@ mod tests {
         let stale = dir.path().join("session_state.json.corrupted-stale-link");
         std::os::unix::fs::symlink(dir.path().join("elsewhere.json"), &stale).unwrap();
 
-        let backup = super::existing_or_new_symlink_backup(
-            &session_file,
-            "stale",
-            &target,
-        )
-        .expect("a taken backup name must not block preserving the current link");
-        assert_ne!(backup, stale, "the stale entry is not reused for a different target");
+        let backup = super::existing_or_new_symlink_backup(&session_file, "stale", &target)
+            .expect("a taken backup name must not block preserving the current link");
+        assert_ne!(
+            backup, stale,
+            "the stale entry is not reused for a different target"
+        );
         assert_eq!(std::fs::read_link(&backup).unwrap(), target);
         assert_eq!(
             std::fs::read_link(&stale).unwrap(),
@@ -2717,8 +2735,6 @@ mod tests {
             "the stale backup is left untouched"
         );
     }
-
-
 
     /// The publish replaces the LINK, so the link itself is the only record of where the layout
     /// lived. Recording the target path as text left the configured name a plain file and left the
@@ -2732,7 +2748,10 @@ mod tests {
         let session_file = dir.path().join("session_state.json");
         std::os::unix::fs::symlink(&target, &session_file).unwrap();
 
-        let session = PersistedWorkspaceSession { version: 3, ..Default::default() };
+        let session = PersistedWorkspaceSession {
+            version: 3,
+            ..Default::default()
+        };
         save_session_to_path(&session_file, &session).unwrap();
 
         let backup = dir
@@ -2748,7 +2767,10 @@ mod tests {
             .expect("the replaced symlink must be backed up as a symlink, not as text");
         assert_eq!(std::fs::read_link(&backup).unwrap(), target);
         assert!(
-            std::fs::symlink_metadata(&session_file).unwrap().file_type().is_file(),
+            std::fs::symlink_metadata(&session_file)
+                .unwrap()
+                .file_type()
+                .is_file(),
             "the save publishes a regular document over the link"
         );
     }
@@ -2764,7 +2786,10 @@ mod tests {
         let session_file = dir.path().join("session_state.json");
         std::os::unix::fs::symlink(&target, &session_file).unwrap();
 
-        let session = PersistedWorkspaceSession { version: 3, ..Default::default() };
+        let session = PersistedWorkspaceSession {
+            version: 3,
+            ..Default::default()
+        };
         let link_backups = || {
             dir.path()
                 .read_dir()
@@ -2779,7 +2804,11 @@ mod tests {
         for _ in 0..3 {
             save_session_to_path(&session_file, &session).unwrap();
         }
-        assert_eq!(link_backups(), after_first, "the existing link backup is reused");
+        assert_eq!(
+            link_backups(),
+            after_first,
+            "the existing link backup is reused"
+        );
     }
 
     #[cfg(unix)]
@@ -2797,7 +2826,10 @@ mod tests {
         let session_file = dir.path().join("session_state.json");
         std::os::unix::fs::symlink(&first, &session_file).unwrap();
 
-        let session = PersistedWorkspaceSession { version: 3, ..Default::default() };
+        let session = PersistedWorkspaceSession {
+            version: 3,
+            ..Default::default()
+        };
         save_session_to_path(&session_file, &session).unwrap();
 
         // Re-point the canonical entry at the SECOND target and save repeatedly.
@@ -2835,13 +2867,9 @@ mod tests {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 name.contains(".corrupted") && name.contains("-link")
             })
-            .filter(|entry| {
-                std::fs::read_link(entry.path()).is_ok_and(|linked| linked == target)
-            })
+            .filter(|entry| std::fs::read_link(entry.path()).is_ok_and(|linked| linked == target))
             .count()
     }
-
-
 
     #[test]
     fn save_preserves_the_unreadable_bytes_it_replaces() {
@@ -2856,7 +2884,11 @@ mod tests {
         save_session_to_path(&session_file, &session).unwrap();
 
         let saved = load_session_from_path(&session_file).unwrap();
-        assert_eq!(saved.map(|s| s.version), Some(3), "the healthy save must be published");
+        assert_eq!(
+            saved.map(|s| s.version),
+            Some(3),
+            "the healthy save must be published"
+        );
 
         let backup = dir
             .path()
@@ -2865,7 +2897,10 @@ mod tests {
             .filter_map(Result::ok)
             .find(|entry| entry.file_name().to_string_lossy().contains(".corrupted"))
             .expect("the unreadable document must be preserved under a backup name");
-        assert_eq!(fs::read_to_string(backup.path()).unwrap(), "{ torn write not json");
+        assert_eq!(
+            fs::read_to_string(backup.path()).unwrap(),
+            "{ torn write not json"
+        );
     }
 
     /// SAVE, unlike LOAD, must preserve a non-regular entry even when nothing was loaded first:
@@ -2901,7 +2936,11 @@ mod tests {
             .filter_map(Result::ok)
             .filter(|entry| entry.file_type().map(|t| t.is_fifo()).unwrap_or(false))
             .collect();
-        assert_eq!(preserved.len(), 1, "the FIFO must survive under its own name");
+        assert_eq!(
+            preserved.len(),
+            1,
+            "the FIFO must survive under its own name"
+        );
         assert_ne!(
             preserved[0].path(),
             session_file,
@@ -2931,10 +2970,19 @@ mod tests {
         // Restore before asserting so the tempdir can be cleaned up even on failure.
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
 
-        assert!(
-            outcome.is_err(),
-            "an impossible quarantine must fail loudly, not report a backup that does not exist"
-        );
+        if crate::test_support::file_modes_are_enforced() {
+            assert!(
+                outcome.is_err(),
+                "an impossible quarantine must fail loudly, not report a backup that does not exist"
+            );
+        } else {
+            // A process that is not held to file modes (root) can quarantine, so the backup it
+            // reports must really hold the corrupt bytes.
+            let (session, backup) = outcome.expect("the quarantine succeeds");
+            assert!(session.is_none());
+            let backup = backup.expect("a corrupt file reports its backup");
+            assert_eq!(fs::read_to_string(&backup).unwrap(), "{ broken json ...");
+        }
         assert_eq!(
             fs::read_to_string(&session_file).unwrap(),
             "{ broken json ...",
@@ -2952,7 +3000,13 @@ mod tests {
         fs::write(&base, "occupied").unwrap();
 
         let next = quarantine_paths(&session_file)
-            .find(|candidate| OpenOptions::new().write(true).create_new(true).open(candidate).is_ok())
+            .find(|candidate| {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(candidate)
+                    .is_ok()
+            })
             .expect("a free numbered slot exists");
         assert_ne!(next, base);
         assert_eq!(next, dir.path().join("session_state.json.corrupted.1"));
@@ -2991,7 +3045,10 @@ mod tests {
         let backup = backup.expect("the quarantine path is reported");
         assert_eq!(fs::read_to_string(&backup).unwrap(), "{ this is not json");
         // The source is never unlinked: removing it would race a concurrent save onto the path.
-        assert_eq!(fs::read_to_string(&session_file).unwrap(), "{ this is not json");
+        assert_eq!(
+            fs::read_to_string(&session_file).unwrap(),
+            "{ this is not json"
+        );
     }
 
     /// Preserving the same corrupt bytes twice reuses the first backup instead of accumulating
@@ -3025,8 +3082,14 @@ mod tests {
     /// made and minted a fresh one on every launch.
     #[test]
     fn an_empty_parent_resolves_to_the_current_directory() {
-        assert_eq!(entry_parent(Path::new("session_state.json")), Path::new("."));
-        assert_eq!(entry_parent(Path::new("./session_state.json")), Path::new("."));
+        assert_eq!(
+            entry_parent(Path::new("session_state.json")),
+            Path::new(".")
+        );
+        assert_eq!(
+            entry_parent(Path::new("./session_state.json")),
+            Path::new(".")
+        );
         // A real directory is passed through untouched, including when it is the root.
         assert_eq!(
             entry_parent(Path::new("/tmp/session_state.json")),
@@ -3086,7 +3149,10 @@ mod tests {
             let session = minimal_v3_session("after-recovery");
             save_session_to_path(&session_file, &session).unwrap();
             let (reloaded, quarantined) = load_session_reporting_corruption(&session_file).unwrap();
-            assert!(quarantined.is_none(), "{contents}: the fresh save is not corrupt");
+            assert!(
+                quarantined.is_none(),
+                "{contents}: the fresh save is not corrupt"
+            );
             assert_eq!(
                 reloaded.expect("the saved session loads").extra["testMarker"],
                 serde_json::json!("after-recovery")
@@ -3126,10 +3192,16 @@ mod tests {
         // whatever another process published there in between. The preserved entry is therefore
         // the same directory entry as the one at the session path, and the path is still a FIFO
         // until this save's own atomic publish replaces it.
-        assert!(backup.exists(), "the non-regular entry is reachable at the backup name");
+        assert!(
+            backup.exists(),
+            "the non-regular entry is reachable at the backup name"
+        );
         use std::os::unix::fs::FileTypeExt;
         assert!(
-            std::fs::symlink_metadata(&backup).unwrap().file_type().is_fifo(),
+            std::fs::symlink_metadata(&backup)
+                .unwrap()
+                .file_type()
+                .is_fifo(),
             "the backup is the FIFO itself, not a copy of something else"
         );
         // The non-displacement property, asserted rather than described: the canonical path must
@@ -3195,7 +3267,9 @@ mod tests {
         // laundering defect either way.
         let healthy = serde_json::to_string(&minimal_v3_session("aa-bb")).unwrap();
         let marker = "\"aa-bb\"";
-        let split = healthy.find(marker).expect("the session id is a string value");
+        let split = healthy
+            .find(marker)
+            .expect("the session id is a string value");
         let mut bytes = healthy.as_bytes()[..split + 1].to_vec();
         bytes.push(0xff);
         bytes.extend_from_slice(&healthy.as_bytes()[split + 1 + 1..]);
@@ -3203,7 +3277,10 @@ mod tests {
 
         let (loaded, backup) = load_session_reporting_corruption(&session_file).unwrap();
 
-        assert!(loaded.is_none(), "invalid UTF-8 must never be accepted as a session");
+        assert!(
+            loaded.is_none(),
+            "invalid UTF-8 must never be accepted as a session"
+        );
         let backup = backup.expect("the damaged document is preserved");
         assert_eq!(fs::read(&backup).unwrap(), bytes);
     }
@@ -3249,8 +3326,7 @@ mod tests {
             .unwrap()
             .flatten()
             .any(|entry| {
-                entry.file_name().to_string_lossy().contains("corrupted")
-                    && entry.path().is_dir()
+                entry.file_name().to_string_lossy().contains("corrupted") && entry.path().is_dir()
             });
         assert!(
             empty_was_preserved,
@@ -3297,7 +3373,9 @@ mod tests {
         );
         let (reloaded, _) = load_session_reporting_corruption(&session_file).unwrap();
         assert_eq!(
-            reloaded.expect("the session saved after the directory").extra["testMarker"],
+            reloaded
+                .expect("the session saved after the directory")
+                .extra["testMarker"],
             serde_json::json!("after-non-empty")
         );
     }
@@ -3315,11 +3393,17 @@ mod tests {
 
         match preserve_corrupt_session(&session_file).unwrap() {
             Preservation::Recovered(recovered) => {
-                assert_eq!(recovered.extra["testMarker"], serde_json::json!("recovered"));
+                assert_eq!(
+                    recovered.extra["testMarker"],
+                    serde_json::json!("recovered")
+                );
             }
             Preservation::Quarantined(_) => panic!("a healthy session must not be quarantined"),
         }
-        assert!(session_file.exists(), "preservation never unlinks the source");
+        assert!(
+            session_file.exists(),
+            "preservation never unlinks the source"
+        );
     }
 
     /// A healthy session written onto the path after the corrupt bytes were read must be the file
@@ -3342,9 +3426,15 @@ mod tests {
         save_session_to_path(&session_file, &healthy).unwrap();
 
         let (loaded, quarantined) = load_session_reporting_corruption(&session_file).unwrap();
-        assert!(quarantined.is_none(), "the healthy session is not quarantined");
+        assert!(
+            quarantined.is_none(),
+            "the healthy session is not quarantined"
+        );
         let loaded = loaded.expect("the healthy session loads");
-        assert_eq!(loaded.extra["testMarker"], serde_json::json!("after-quarantine"));
+        assert_eq!(
+            loaded.extra["testMarker"],
+            serde_json::json!("after-quarantine")
+        );
     }
 
     /// Preservation copies the bytes the caller READ, so a session published at the path after
@@ -3374,11 +3464,15 @@ mod tests {
             "the backup must hold the classified bytes, not the session published meanwhile"
         );
         // The publisher's session is still exactly where it was published.
-        let (loaded, quarantined) =
-            load_session_reporting_corruption(&session_file).unwrap();
-        assert!(quarantined.is_none(), "the published session must not be quarantined");
+        let (loaded, quarantined) = load_session_reporting_corruption(&session_file).unwrap();
+        assert!(
+            quarantined.is_none(),
+            "the published session must not be quarantined"
+        );
         assert_eq!(
-            loaded.expect("the published session survives preservation").extra["testMarker"],
+            loaded
+                .expect("the published session survives preservation")
+                .extra["testMarker"],
             serde_json::json!("published-between-read-and-preserve")
         );
     }
@@ -3396,7 +3490,10 @@ mod tests {
 
         let error = reserve_quarantine_path_within(&session_file, 3).unwrap_err();
 
-        assert!(error.to_string().contains("every backup name is taken"), "{error}");
+        assert!(
+            error.to_string().contains("every backup name is taken"),
+            "{error}"
+        );
         // No existing backup was replaced, and the corrupt file is still there to retry on.
         assert_eq!(
             fs::read_to_string(dir.path().join("session_state.json.corrupted")).unwrap(),
@@ -3421,7 +3518,10 @@ mod tests {
     }
 
     fn minimal_v3_session(marker: &str) -> PersistedWorkspaceSession {
-        let mut session = PersistedWorkspaceSession { version: 3, ..Default::default() };
+        let mut session = PersistedWorkspaceSession {
+            version: 3,
+            ..Default::default()
+        };
         session.extra.insert(
             "testMarker".to_string(),
             serde_json::Value::String(marker.to_string()),
@@ -3437,7 +3537,8 @@ mod tests {
     fn test_first_v3_save_over_v2_session_publishes_and_keeps_backup() {
         let dir = tempdir().unwrap();
         let session_file = dir.path().join("session_state.json");
-        let legacy = br#"{"version":2,"timestamp":1,"activeWorkspaceId":"w","workspaces":{}}"#.to_vec();
+        let legacy =
+            br#"{"version":2,"timestamp":1,"activeWorkspaceId":"w","workspaces":{}}"#.to_vec();
         fs::write(&session_file, &legacy).unwrap();
 
         save_session_to_path(&session_file, &minimal_v3_session("upgraded")).unwrap();
@@ -3445,7 +3546,10 @@ mod tests {
         let loaded = load_session_from_path(&session_file).unwrap().unwrap();
         assert_eq!(loaded.version, 3);
         assert_eq!(loaded.extra["testMarker"], "upgraded");
-        assert_eq!(fs::read(session_file.with_extension("json.pre-v3")).unwrap(), legacy);
+        assert_eq!(
+            fs::read(session_file.with_extension("json.pre-v3")).unwrap(),
+            legacy
+        );
     }
 
     /// A v2 file written again after an earlier upgrade (an older build ran in between) must not
@@ -3455,8 +3559,10 @@ mod tests {
     fn test_v3_save_over_rewritten_v2_session_keeps_both_backups() {
         let dir = tempdir().unwrap();
         let session_file = dir.path().join("session_state.json");
-        let earlier = br#"{"version":2,"timestamp":1,"activeWorkspaceId":"a","workspaces":{}}"#.to_vec();
-        let rewritten = br#"{"version":2,"timestamp":2,"activeWorkspaceId":"b","workspaces":{}}"#.to_vec();
+        let earlier =
+            br#"{"version":2,"timestamp":1,"activeWorkspaceId":"a","workspaces":{}}"#.to_vec();
+        let rewritten =
+            br#"{"version":2,"timestamp":2,"activeWorkspaceId":"b","workspaces":{}}"#.to_vec();
         fs::write(&session_file, &earlier).unwrap();
         save_session_to_path(&session_file, &minimal_v3_session("first")).unwrap();
         fs::write(&session_file, &rewritten).unwrap();
@@ -3465,7 +3571,10 @@ mod tests {
 
         let loaded = load_session_from_path(&session_file).unwrap().unwrap();
         assert_eq!(loaded.extra["testMarker"], "second");
-        assert_eq!(fs::read(session_file.with_extension("json.pre-v3")).unwrap(), earlier);
+        assert_eq!(
+            fs::read(session_file.with_extension("json.pre-v3")).unwrap(),
+            earlier
+        );
         let newer: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .filter_map(Result::ok)
@@ -3516,7 +3625,10 @@ mod tests {
                     // would mix documents (the trailing-characters corruption shape).
                     let marker = format!("writer-{writer}-iter-{iteration}-payload ");
                     let filler = marker.repeat(if iteration % 2 == 0 { 96 } else { 24 });
-                    let mut session = PersistedWorkspaceSession { version: 3, ..Default::default() };
+                    let mut session = PersistedWorkspaceSession {
+                        version: 3,
+                        ..Default::default()
+                    };
                     session
                         .extra
                         .insert("marker".into(), serde_json::Value::String(filler));

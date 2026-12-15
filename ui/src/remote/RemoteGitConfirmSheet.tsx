@@ -1,6 +1,6 @@
 // The phone's confirmation sheet for git writes on the paired computer. It only ever travels the
 // paired end-to-end channel (`remoteFetchE2E`), addresses the worktree by `workspaceId` + slug
-// (never a path), and shares the desktop's request-id, HEAD-fence and held-outcome rules.
+// (never a path), and follows the request-id, HEAD-fence and held-outcome rules of `lib/gitWriteTypes.ts`.
 import { useCallback, useMemo, useState } from "react";
 
 import {
@@ -8,26 +8,23 @@ import {
   confirmBlocker,
   GIT_ACTION_LABEL,
   GIT_HEAD_MOVED,
-  GitWriteOutcomeView,
-  GitWritePhaseNotice,
-  GitWriteSummary,
   isIrreversibleAction,
   isWriteAction,
-  useGitWriteAttempt,
   writeRepoId,
   type GitHeadState,
   type GitHubPrWriteReceipt,
   type GitLandingAction,
   type GitWriteOutcome,
-  type GitWriteReceipt,
   type LandResult,
   type WriteAction,
   type WriteConfirmation,
-} from "../components/GitLandingConfirmModal";
+} from "../lib/gitWriteTypes";
+import type { GitWriteReceipt } from "../lib/scopedContracts";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "../components/ui/sheet";
 import { OPERATION_OUTCOME_UNKNOWN } from "../lib/canonicalOutcome";
 import { cn } from "../lib/cn";
 import type { StructuredIpcError } from "../lib/types";
+import { GitWriteOutcomeView, GitWritePhaseNotice, GitWriteSummary, useGitWriteAttempt } from "./gitWriteViews";
 import { E2E_CHANNEL_REQUIRED, relayE2EFor, remoteFetchE2E } from "./relayE2E";
 
 /** The host routes; each is E2E-only on the relay (`E2E_ONLY_ROUTES`). */

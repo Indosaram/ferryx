@@ -8,7 +8,7 @@ use ferryx_lib::cli::{
     run_session_cli, AccountCliError, LaunchMode, SESSION_EXIT_INVALID_OR_UNAVAILABLE,
 };
 
-const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|mcp|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|vault <mcp|list|add|edit|rm|reveal|request|exec|http|leases|revoke|policy|audit|import|devices|status|whoami>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|browser|file cp <src> <dst> [--json]|exec --host <id> -- <cmd...>|tunnel --host <id> -L <local:remote_host:remote_port>|theme <show|set|clear|guide>|mail <list|search <query>|read <email-id>|send --account <id> --to <addr> --subject <text> --body <text>|queue|cancel <id>|import-maho [--from <dir>]>|api <list|describe <command>>|ask \"<question>\" [--option <text>] [--no-wait] [--json]|ask --secret <name> [--reason <text>] [--raw]|why <sha> [--repo <path>] [--json]|run --window <heavy|quiet> [--timeout <secs>] -- <cmd...>|rd-host|--daemon>";
+const USAGE: &str = "ferryx-cli <up [--key-stdin|--key-env] [--email <hint>] [--origin <url>] [--name <name>] [--no-service] [--json]|service <install|status|uninstall> [--json]|daemon crash-report [--ips <path>] [--dsym <dir>] [--out <dir>] [--json]|agents|supervisor goal <set|show|mode|approve|discard|accept-revision|reject-revision>|supervisor setup --owner <p> --project <name> --repo-identity <id> --host <id> --git-common-dir <dir>|mcp|hub migrate --from-omo <db>|account <enroll|login>|cloud <create|list|stop|resume|delete|socket|exec|reconcile>|vault <mcp|list|add|edit|rm|reveal|request|exec|http|leases|revoke|policy|audit|import|devices|status|whoami>|pair|remote|session <list|send --id <sessionId> <text>> [--json]|direct-trust|direct <status [--json]|probe --machine <id> --route <relay|direct> [--samples <n>]|nat [--json]>|browser|file cp <src> <dst> [--json]|exec --host <id> -- <cmd...>|tunnel --host <id> -L <local:remote_host:remote_port>|theme <show|set|clear|guide>|mail <list|search <query>|read <email-id>|send --account <id> --to <addr> --subject <text> --body <text>|queue|cancel <id>|import-maho [--from <dir>]>|api <list|describe <command>>|ask \"<question>\" [--option <text>] [--no-wait] [--json]|ask --secret <name> [--reason <text>] [--raw]|why <sha> [--repo <path>] [--json]|run --window <heavy|quiet> [--timeout <secs>] -- <cmd...>|rd-host|--daemon>";
 
 fn main() -> std::process::ExitCode {
     // The daemon, the hub runtime and every relay command run from this binary; install the
@@ -59,7 +59,10 @@ fn main() -> std::process::ExitCode {
         std::process::exit(ferryx_lib::cli::run_rd_bridge_cli());
     }
     // Internal, like `agent-hook`: the managed git hooks call it and it is never a CLI group.
-    if args.get(1).is_some_and(|arg| arg == ferryx_lib::cli::why::COMMIT_OWNER_SUBCOMMAND) {
+    if args
+        .get(1)
+        .is_some_and(|arg| arg == ferryx_lib::cli::why::COMMIT_OWNER_SUBCOMMAND)
+    {
         std::process::exit(ferryx_lib::cli::why::run_commit_owner_cli(&args));
     }
     // `cloud` dispatches by name rather than through `group`: `CLI_GROUPS` is pinned to the api
@@ -101,7 +104,10 @@ fn main() -> std::process::ExitCode {
     };
     // Only the groups named in CLI_GROUPS dispatch here; everything else falls through to
     // the launch-mode handling below.
-    let group = args.get(1).map(String::as_str).filter(|arg| CLI_GROUPS.contains(arg));
+    let group = args
+        .get(1)
+        .map(String::as_str)
+        .filter(|arg| CLI_GROUPS.contains(arg));
     if group == Some("api") {
         std::process::exit(run_api_cli(&args));
     }
@@ -265,6 +271,9 @@ fn main() -> std::process::ExitCode {
             }
         }
     }
+    if group == Some("direct") {
+        std::process::exit(ferryx_lib::cli::direct::run_direct_cli(&args));
+    }
     if group == Some("join") {
         let json = args.iter().any(|arg| arg == "--json");
         // Keep argv[0] and the group in place; only drop `--json` after them.
@@ -318,6 +327,9 @@ fn main() -> std::process::ExitCode {
     }
     match parse_launch_mode(&args) {
         LaunchMode::Daemon => {
+            if let Some(code) = ferryx_lib::daemon::pid1_init::run_if_pid1() {
+                std::process::exit(code);
+            }
             let handover_from = match parse_handover_from(&args) {
                 Ok(value) => value,
                 Err(e) => {

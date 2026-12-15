@@ -18,6 +18,7 @@ export interface SelectProps {
   disabled?: boolean;
   id?: string;
   className?: string;
+  triggerClassName?: string;
 }
 
 export function Select({
@@ -28,6 +29,7 @@ export function Select({
   disabled = false,
   id,
   className,
+  triggerClassName,
 }: SelectProps) {
   const generatedId = useId();
   const effectiveId = id ?? generatedId;
@@ -43,7 +45,10 @@ export function Select({
       <SelectPrimitive.Root value={value} onValueChange={onChange} disabled={disabled}>
         <SelectPrimitive.Trigger
           id={effectiveId}
-          className="flex h-9 w-full items-center justify-between rounded-lg border border-input bg-transparent px-3 py-2 text-sm shadow-sm pointer-coarse:h-11 ring-offset-background transition-colors placeholder:text-muted-foreground hover:border-foreground/20 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+          className={cn(
+            "flex h-9 w-full items-center justify-between rounded-lg border border-input bg-transparent px-3 py-2 text-sm shadow-sm pointer-coarse:h-11 ring-offset-background transition-colors placeholder:text-muted-foreground hover:border-foreground/20 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+            triggerClassName,
+          )}
         >
           <SelectPrimitive.Value />
           <SelectPrimitive.Icon asChild>

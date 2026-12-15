@@ -14,8 +14,8 @@ use super::sys::search::{
     ghostty_search_set, GhosttySearch, GhosttySearchImpl, GhosttySelectionBuffer,
 };
 use super::sys::types::{
-    GhosttyGridRef, GhosttyPoint, GhosttyPointCoordinate, GhosttyPointValue, GhosttyTerminalImpl,
-    GhosttySelection, GhosttyString, GHOSTTY_POINT_TAG_SCREEN, GHOSTTY_SEARCH_DATA_MATCHES,
+    GhosttyGridRef, GhosttyPoint, GhosttyPointCoordinate, GhosttyPointValue, GhosttySelection,
+    GhosttyString, GhosttyTerminalImpl, GHOSTTY_POINT_TAG_SCREEN, GHOSTTY_SEARCH_DATA_MATCHES,
     GHOSTTY_SEARCH_OPT_NEEDLE,
 };
 

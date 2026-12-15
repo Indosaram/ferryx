@@ -31,6 +31,7 @@ import { remoteHostStore, selectActiveHost, selectHostList } from "./state/remot
 import { pairedHostInventory } from "./lib/pairedHostInventory";
 import { WorktreeDeleteDialog } from "./components/WorktreeDeleteDialog";
 import { isSameWorktreePath } from "./components/sidebar/sidebarSupervisor";
+import { WorkspaceContextChip } from "./components/sidebar/WorkspaceContextChip";
 import { WorktreeDiskDialog } from "./components/WorktreeDiskDialog";
 import { AgentHistoryDialog } from "./components/AgentHistoryDialog";
 import { agentHistoryProviderLabel, type AgentHistoryEntry } from "./lib/agentHistory";
@@ -333,7 +334,7 @@ import { requestOpenMailEmail, type MailOpenTarget } from "./mail/shellTransport
 import { MailOtpBanner } from "./components/MailOtpBanner";
 import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, useWorkspaceActivity, LANE_LIFECYCLE_UNDO_MS, pendingLaneLifecycleState, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceActivitySource, type WorkspaceActivityViews, type WorkspaceState } from "./state/workspaceStore";
 import { useExternalSelector } from "./state/workspaceStateStore";
-import { activityStateOfGroup, groupOf, LOCAL_HOST_ID, type AttentionBySessionId } from "./lib/attentionGroup";
+import { activityStateOfGroup, backendSessionIdOf, groupOf, hostIdOf, isLocalHostId, LOCAL_HOST_ID, type AttentionBySessionId } from "./lib/attentionGroup";
 
 export { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY, SIDEBAR_OPEN_STORAGE_KEY };
 const DEFAULT_PROJECT: RegisteredProject = { workspaceId: DEFAULT_WORKSPACE_ID, repoRoot: ".", gitRoot: null };
@@ -1830,7 +1831,6 @@ function WorkspaceApp({
     openTab,
     createBrowserTab,
     openFilePreviewTab,
-    openChangesTab,
     adoptBrowserSession,
     adoptBackendSession,
     releaseTabsForMove,
@@ -1980,10 +1980,13 @@ function WorkspaceApp({
   markSessionActivitySeenRef.current = markSessionActivitySeen;
 
   const acknowledgeSessionAttention = useCallback(({
-    workspaceId, sessionId, backendSessionId, sessionRef, episodeId, promptId,
+    workspaceId, sessionId, backendSessionId, sessionRef, ownerRef, episodeId, promptId,
   }: {
     workspaceId: string; sessionId: string; backendSessionId?: string | null;
-    sessionRef?: string; episodeId?: string | null; promptId?: string | null;
+    sessionRef?: string;
+    /** The `<hostId>:<backendSessionId>` handle of the session, when the caller has one. */
+    ownerRef?: string | null;
+    episodeId?: string | null; promptId?: string | null;
   }) => {
     const activeWorkspaceId = stateRef.current.workspaceId ?? activeProjectRef.current.workspaceId;
     const snapshot = workspaceId
@@ -2001,13 +2004,19 @@ function WorkspaceApp({
       markSessionActivitySeenRef.current?.(sessionId, workspaceId);
     }
     if (sessionRef) recordOptimisticAck(sessionRef, episodeId, promptId);
-    if (backendSessionId) {
+    // A paired computer's session is read on that computer: this daemon does not judge it, so a
+    // local mark would be gone on the next panel read.
+    const ownerHost = ownerRef ? hostIdOf(ownerRef) : null;
+    const pairedRef = ownerRef && ownerHost && !isLocalHostId(ownerHost) ? ownerRef : null;
+    const ackSessionId = pairedRef ? backendSessionIdOf(pairedRef) : backendSessionId;
+    if (ackSessionId) {
       // Local clearing above does not wait on the native bridge or an online peer.
       acknowledgeOutcomeOnce(
-        backendSessionId,
+        ackSessionId,
         agentOutcomeKey({ episodeId, outcome: activity?.outcome, completedAtMs: activity?.completedAtMs }) ??
           localOutcomeAckKey(activity),
         episodeId,
+        pairedRef,
       );
     }
     if (workspaceId && sessionId) {
@@ -4225,6 +4234,7 @@ function WorkspaceApp({
       sessionId: item.sessionId ?? "",
       backendSessionId: item.backendSessionId,
       sessionRef: ackRef,
+      ownerRef: item.sessionRef,
       episodeId: item.episodeId,
       promptId: item.promptId,
     });
@@ -5147,28 +5157,6 @@ function WorkspaceApp({
     setIsCreateOpen(false);
     setCreateTargetProject(null);
   }, []);
-  const handleShowChanges = useCallback(
-    (worktree: Worktree) => {
-      if (activeRemoteHostRef.current) return;
-      const ownerId = resolveWorktreeOwnerId(worktree, projectsRef.current, activeProjectRef.current.workspaceId);
-      const owner = projectsRef.current.find((project) => project.workspaceId === ownerId);
-      if (!owner || (owner.target && owner.target.kind !== "local") || owner.gitRoot === null) return;
-      if (owner.workspaceId !== activeProjectRef.current.workspaceId) {
-        // Tabs live in the owning project's store; switch there first, then open Changes again.
-        handleSelectWorktree(worktree);
-        return;
-      }
-      openChangesTab(worktree, owner.workspaceId);
-    },
-    [handleSelectWorktree, openChangesTab],
-  );
-  const activeWorktreeCanShowChanges = Boolean(
-    activeWorktree && activeProject.gitRoot !== null && (!activeProject.target || activeProject.target.kind === "local"),
-  );
-  const handleShowActiveWorktreeChanges = useCallback(() => {
-    const worktree = activeWorktreeRef.current;
-    if (worktree) handleShowChanges(worktree);
-  }, [handleShowChanges]);
   const handleOpenCommandPalette = useCallback(() => {
     if (activeRemoteHostRef.current) return;
     setIsCommandPaletteOpen(true);
@@ -7201,6 +7189,7 @@ function WorkspaceApp({
   // PTY attachments and native surfaces, which is exactly the reload this Activity Bar exists to
   // avoid. Browser and Remote Desktop only hide it and draw their own canvas beside it.
   const worktreeDrawerMode = activityMode === "worktrees" ? activityMode : null;
+  const workspaceContextChip = activeWorktree ? <WorkspaceContextChip project={activeProject} worktree={activeWorktree} /> : null;
   const workspaceSurfaceVisible = worktreeDrawerMode !== null;
   // Browser mode's whole surface lives in one hook: the Maho drawer, the canvas, the Command Bar
   // and the Ctrl+Tab switcher. Splitting it this way keeps the always-mounted worktree surface
@@ -7449,11 +7438,10 @@ function WorkspaceApp({
               onCreateWorktree={handleOpenCreateWorktree}
               onDeleteWorktree={handleDeleteWorktree}
               onResetAgentState={handleResetWorktreeAgentState}
-              onShowChanges={handleShowChanges}
               onManageDisk={setDiskManageProject}
               onOpenHistory={setHistoryProject}
               onOpenSettings={handleOpenSettings}
-
+              contextChip={workspaceContextChip}
               onFocusSupervisorSession={handleFocusSupervisorSession}
               inboxCount={unifiedCounts.inboxCount}
               inboxItems={unifiedInboxItems}
@@ -7680,6 +7668,7 @@ function WorkspaceApp({
             onRestartPane={handleRestartPane}
             onBackendSessionUnavailable={handleBackendSessionUnavailable}
             leadingSpacer={isMacPlatform && !isSidebarOpen ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
+            tabStripLeading={isSidebarOpen ? null : workspaceContextChip}
           />
         ) : (
           <div className="flex h-full flex-1 items-center justify-center bg-background text-xs text-muted-foreground">
@@ -7730,7 +7719,6 @@ function WorkspaceApp({
           tabs={state.layout.tabs}
           onSelectWorktree={handleSelectWorktree}
           onSelectTab={handleSelectTerminalTab}
-          onShowChanges={activeWorktreeCanShowChanges ? handleShowActiveWorktreeChanges : undefined}
           onNewWindow={isNativeRuntime ? handleNewWindow : undefined}
           onSplitWithBrowser={handlePaletteSplitWithBrowser}
           onSplitWithRemoteDesktop={handlePaletteSplitWithRemoteDesktop}

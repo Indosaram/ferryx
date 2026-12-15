@@ -66,7 +66,8 @@ async fn resident_reattach_with_contiguous_delta_keeps_earlier_scrollback() {
         .expect("initial resident attach");
 
     // Sequences 6..=7 continue 5 exactly, so the resident grid stays authoritative through 5.
-    let (_second_tx, second) = attachment(session_id, b"reconnect-delta-line\r\n", Some(6), Some(7));
+    let (_second_tx, second) =
+        attachment(session_id, b"reconnect-delta-line\r\n", Some(6), Some(7));
     state
         .attach_daemon_attachment::<tauri::Wry>(session_id, second, None)
         .expect("reattach with contiguous delta");
@@ -94,7 +95,8 @@ async fn resident_reattach_without_new_sequences_leaves_the_screen_untouched() {
         .expect("initial resident attach");
 
     // The ring still ends at sequence 4: the resident grid has already applied every byte offered.
-    let (_second_tx, second) = attachment(session_id, b"already-applied-line\r\n", Some(1), Some(4));
+    let (_second_tx, second) =
+        attachment(session_id, b"already-applied-line\r\n", Some(1), Some(4));
     state
         .attach_daemon_attachment::<tauri::Wry>(session_id, second, None)
         .expect("reattach with a fully-applied history");

@@ -199,6 +199,13 @@ pub struct SetupStatus {
     /// The last on-demand install of the supervisor runtime failed ([`MHC_INSTALL_FAILED`]).
     #[serde(default)]
     pub mhc_install: Option<EngineFault>,
+    /// mhc's model configuration as the last hub setup probed it: the default model every turn
+    /// runs on and the fallback chain mhc walks for it. `None` before the first probe.
+    #[serde(default)]
+    pub mhc_models: Option<crate::model_policy::ModelProbe>,
+    /// Retired model keys the hub env file still sets; nothing reads them.
+    #[serde(default)]
+    pub retired_model_keys: Vec<String>,
 }
 
 impl SetupIntake {
@@ -277,7 +284,9 @@ fn call_fault(outcomes: &[String]) -> Option<EngineFault> {
         .filter(|outcome| call_failed(outcome))
         .collect();
     let exited_run = outcomes.len() >= EXITED_STREAK
-        && outcomes[..EXITED_STREAK].iter().all(|outcome| outcome.as_str() == EXITED);
+        && outcomes[..EXITED_STREAK]
+            .iter()
+            .all(|outcome| outcome.as_str() == EXITED);
     let mostly_failing = failures.len() * 2 > outcomes.len();
     if !exited_run && !mostly_failing {
         return None;
@@ -340,7 +349,10 @@ pub async fn goal_launch_fault(pool: &SqlitePool) -> Result<Option<EngineFault>,
     .await?;
     Ok((count > 0).then(|| EngineFault {
         code: "GOAL_LAUNCH_FAILED".to_owned(),
-        message: format!("{count} goal(s) failed to launch: {}", first.unwrap_or_default()),
+        message: format!(
+            "{count} goal(s) failed to launch: {}",
+            first.unwrap_or_default()
+        ),
     }))
 }
 
@@ -362,7 +374,9 @@ fn engine_reading(engine: &EngineView) -> (String, Option<EngineFault>, Vec<Stri
         .map(|capability| (*capability).to_owned())
         .collect();
     match health.state {
-        HealthState::Ready if missing.is_empty() => ("ready".into(), fault, missing, EngineStep::Ready),
+        HealthState::Ready if missing.is_empty() => {
+            ("ready".into(), fault, missing, EngineStep::Ready)
+        }
         HealthState::Ready => {
             let fault = fault.or_else(|| {
                 Some(EngineFault {
@@ -389,7 +403,11 @@ fn engine_reading(engine: &EngineView) -> (String, Option<EngineFault>, Vec<Stri
                 HealthState::Waiting => "waiting",
                 _ => "exited",
             };
-            let step = if fault.is_some() { EngineStep::Fix } else { EngineStep::Wait };
+            let step = if fault.is_some() {
+                EngineStep::Fix
+            } else {
+                EngineStep::Wait
+            };
             (state.into(), fault, Vec::new(), step)
         }
     }
@@ -405,7 +423,10 @@ async fn meta_flag(pool: &SqlitePool, key: &str) -> Result<bool, SupervisorError
 
 /// Records the outcome of an on-demand supervisor runtime install: the reason it failed, or
 /// `None` once an mhc is in place.
-pub async fn record_mhc_install(pool: &SqlitePool, failure: Option<&str>) -> Result<(), SupervisorError> {
+pub async fn record_mhc_install(
+    pool: &SqlitePool,
+    failure: Option<&str>,
+) -> Result<(), SupervisorError> {
     match failure {
         Some(reason) => {
             sqlx::query(
@@ -418,7 +439,10 @@ pub async fn record_mhc_install(pool: &SqlitePool, failure: Option<&str>) -> Res
             .await?;
         }
         None => {
-            sqlx::query("DELETE FROM hub_meta WHERE key = ?").bind(MHC_INSTALL_KEY).execute(pool).await?;
+            sqlx::query("DELETE FROM hub_meta WHERE key = ?")
+                .bind(MHC_INSTALL_KEY)
+                .execute(pool)
+                .await?;
         }
     }
     Ok(())
@@ -446,22 +470,26 @@ const ADOPTABLE_WHERE: &str = "FROM lanes l
 
 /// How many legacy lanes the owner could adopt ([`ADOPTABLE_WHERE`]).
 pub async fn adoptable_lanes(pool: &SqlitePool) -> Result<i64, SupervisorError> {
-    Ok(sqlx::query_scalar(&format!("SELECT COUNT(*) {ADOPTABLE_WHERE}"))
-    .bind(LANE_KEY_PREFIX)
-    .bind(LANE_KEY_PREFIX)
-    .bind(ADOPT_MESSAGE_PREFIX)
-    .fetch_one(pool)
-    .await?)
+    Ok(
+        sqlx::query_scalar(&format!("SELECT COUNT(*) {ADOPTABLE_WHERE}"))
+            .bind(LANE_KEY_PREFIX)
+            .bind(LANE_KEY_PREFIX)
+            .bind(ADOPT_MESSAGE_PREFIX)
+            .fetch_one(pool)
+            .await?,
+    )
 }
 
 /// The keys of the lanes [`adoptable_lanes`] counts, in key order.
 pub async fn adoptable_lane_keys(pool: &SqlitePool) -> Result<Vec<String>, SupervisorError> {
-    Ok(sqlx::query_scalar(&format!("SELECT l.key {ADOPTABLE_WHERE} ORDER BY l.key"))
-        .bind(LANE_KEY_PREFIX)
-        .bind(LANE_KEY_PREFIX)
-        .bind(ADOPT_MESSAGE_PREFIX)
-        .fetch_all(pool)
-        .await?)
+    Ok(
+        sqlx::query_scalar(&format!("SELECT l.key {ADOPTABLE_WHERE} ORDER BY l.key"))
+            .bind(LANE_KEY_PREFIX)
+            .bind(LANE_KEY_PREFIX)
+            .bind(ADOPT_MESSAGE_PREFIX)
+            .fetch_all(pool)
+            .await?,
+    )
 }
 
 /// This installation's setup status. Reads only. The unified intake is the only one, so no
@@ -488,12 +516,31 @@ pub async fn setup_status(
     if !uncertain_owner_deliveries.is_empty() {
         engine_fault.get_or_insert(EngineFault {
             code: "OWNER_ANSWER_UNCERTAIN".to_owned(),
-            message: format!("{} owner answer delivery obligation(s) are uncertain", uncertain_owner_deliveries.len()),
+            message: format!(
+                "{} owner answer delivery obligation(s) are uncertain",
+                uncertain_owner_deliveries.len()
+            ),
         });
     }
     if let Some(fault) = launch_fault {
         engine_fault.get_or_insert(fault);
     }
+    let mhc_models = crate::model_policy::recorded(pool).await?;
+    if let Some(error) = mhc_models.as_ref().and_then(|probe| probe.error.clone()) {
+        engine_fault.get_or_insert(EngineFault {
+            code: crate::model_policy::MHC_MODEL_UNRESOLVED.to_owned(),
+            message: error,
+        });
+    }
+    let retired_model_keys = match crate::hub_env::env_file_path() {
+        Some(path) => tokio::fs::read_to_string(path)
+            .await
+            .map(|text| {
+                crate::model_policy::retired_keys_in(&crate::hub_env::parse_env_file(&text))
+            })
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     // A failed runtime install explains a missing or failing engine better than its own fault
     // (a missing executable), so it is named first.
     let mhc_install = mhc_install_fault(pool).await?;
@@ -501,15 +548,21 @@ pub async fn setup_status(
         engine_fault = Some(fault.clone());
     }
     let restart_required = engine.enabled && !engine.installed;
-    let owner = identities(pool).await?.into_iter().next().map(|identity| SetupOwner {
-        supervisor_id: identity.supervisor_id,
-        owner_principal: identity.owner_principal,
-    });
+    let owner = identities(pool)
+        .await?
+        .into_iter()
+        .next()
+        .map(|identity| SetupOwner {
+            supervisor_id: identity.supervisor_id,
+            owner_principal: identity.owner_principal,
+        });
     let projects: i64 = match &owner {
-        Some(owner) => sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_projects WHERE supervisor_id = ?")
-            .bind(&owner.supervisor_id)
-            .fetch_one(pool)
-            .await?,
+        Some(owner) => {
+            sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_projects WHERE supervisor_id = ?")
+                .bind(&owner.supervisor_id)
+                .fetch_one(pool)
+                .await?
+        }
         None => 0,
     };
     let legacy_history: bool =
@@ -522,8 +575,16 @@ pub async fn setup_status(
         sessions: totals.sessions,
         turns: totals.turns,
         last_at: totals.last_at,
-        last_pass: super::memory_import::last_pass(pool, super::memory_import::OMO_MEMORY_PASS_KEY).await?,
-        daily_tokens: Some(super::memory_import::daily_tokens(pool, chrono::Utc::now(), super::memory_import::daily_cap()).await?),
+        last_pass: super::memory_import::last_pass(pool, super::memory_import::OMO_MEMORY_PASS_KEY)
+            .await?,
+        daily_tokens: Some(
+            super::memory_import::daily_tokens(
+                pool,
+                chrono::Utc::now(),
+                super::memory_import::daily_cap(),
+            )
+            .await?,
+        ),
     };
     let adoptable = adoptable_lanes(pool).await?;
     let next_action = if !engine.enabled {
@@ -553,12 +614,17 @@ pub async fn setup_status(
         restart_required,
         owner,
         projects,
-        intake: SetupIntake::of(legacy_history, super::cutover::conversion_recorded(pool).await?),
+        intake: SetupIntake::of(
+            legacy_history,
+            super::cutover::conversion_recorded(pool).await?,
+        ),
         auto_cutover: true,
         memory_import,
         adoptable,
         next_action,
         mhc_install,
+        mhc_models,
+        retired_model_keys,
     })
 }
 
@@ -575,7 +641,10 @@ async fn set_flag(pool: &SqlitePool, key: &str, on: bool) -> Result<(), Supervis
 }
 
 /// Records the owner's setup choices; `None` leaves a choice unchanged.
-pub async fn set_setup_flags(pool: &SqlitePool, memory_import: Option<bool>) -> Result<(), SupervisorError> {
+pub async fn set_setup_flags(
+    pool: &SqlitePool,
+    memory_import: Option<bool>,
+) -> Result<(), SupervisorError> {
     if let Some(on) = memory_import {
         set_flag(pool, MEMORY_IMPORT_KEY, on).await?;
     }
@@ -620,5 +689,10 @@ pub fn default_owner_principal(
             principal_part(Some(local_account)).unwrap_or_else(|| "owner".to_owned())
         ),
     };
-    principal.chars().take(MAX_PRINCIPAL_CHARS).collect::<String>().trim_end().to_owned()
+    principal
+        .chars()
+        .take(MAX_PRINCIPAL_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
 }

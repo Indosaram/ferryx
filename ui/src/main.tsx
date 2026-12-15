@@ -84,7 +84,7 @@ async function boot() {
     // from also surfacing as an unhandled rejection. The await further down still sees its error.
     appModule.catch(() => undefined);
     const [
-      { removeRetiredStorageKeys },
+      { removeRetiredSessionStorageKeys, removeRetiredStorageKeys },
       { installNativeShortcutTablePush },
       { bootstrapPairedHostInventory },
       { bootstrapPairedHostReachability },
@@ -110,8 +110,9 @@ async function boot() {
       import("./lib/perfCounters"),
       import("./state/startupSettled"),
     ]);
-    // The per-desktop Inbox history is gone (the Supervisor panel replaced it); drop its keys.
+    // The per-desktop Inbox history and the Changes panel's line notes are gone; drop their keys.
     removeRetiredStorageKeys();
+    removeRetiredSessionStorageKeys();
     const stopNativeShortcutTablePush = installNativeShortcutTablePush();
     import.meta.hot?.dispose(stopNativeShortcutTablePush);
     // Paired-host probes and Tailscale discovery are secondary: they wait until the window has

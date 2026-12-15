@@ -31,7 +31,14 @@ pub(super) fn sample() -> std::io::Result<Vec<Process>> {
         let mut len: libc::size_t = 0;
         // SAFETY: a size probe with a null buffer.
         let probed = unsafe {
-            libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0)
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
         };
         if probed != 0 {
             return Err(std::io::Error::last_os_error());
@@ -42,7 +49,14 @@ pub(super) fn sample() -> std::io::Result<Vec<Process>> {
         // SAFETY: `buffer` holds `len` bytes; the kernel writes at most that many and stores
         // the written length back in `len`.
         let read = unsafe {
-            libc::sysctl(mib.as_mut_ptr(), 3, buffer.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buffer.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
         };
         if read != 0 {
             let error = std::io::Error::last_os_error();
@@ -74,7 +88,14 @@ pub(super) fn row(pid: u32) -> Option<Process> {
     let mut len: libc::size_t = KINFO_PROC_SIZE;
     // SAFETY: `record` holds one kinfo_proc; the kernel writes at most `len` bytes.
     let read = unsafe {
-        libc::sysctl(mib.as_mut_ptr(), 4, record.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0)
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            4,
+            record.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
     };
     // A pid with no process reads as success with nothing written.
     (read == 0 && len == KINFO_PROC_SIZE).then(|| process(&record))
@@ -94,7 +115,10 @@ fn process(record: &[u8]) -> Process {
     let seconds = u64::try_from(i64::from_ne_bytes(seconds)).ok();
     let micros = u64::try_from(field(record, P_STARTTIME + 8)).ok();
     let comm = &record[P_COMM..P_COMM + P_COMM_LEN];
-    let comm = &comm[..comm.iter().position(|byte| *byte == 0).unwrap_or(comm.len())];
+    let comm = &comm[..comm
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(comm.len())];
     Process {
         pid: id(P_PID),
         parent: id(E_PPID),
@@ -102,7 +126,9 @@ fn process(record: &[u8]) -> Process {
         // dev_t is 32 bits here; widen it unsigned so it compares with `pane_tty`.
         tty: (tty != NO_TERMINAL).then_some(u64::from(tty as u32)),
         name: String::from_utf8_lossy(comm).into_owned(),
-        started: seconds.zip(micros).map(|(seconds, micros)| seconds * 1_000_000 + micros),
+        started: seconds
+            .zip(micros)
+            .map(|(seconds, micros)| seconds * 1_000_000 + micros),
         command: std::sync::OnceLock::new(),
     }
 }
@@ -119,5 +145,7 @@ pub(super) fn command_line(pid: u32) -> Option<String> {
 /// The device number of the pane's terminal, in the encoding `e_tdev` uses.
 pub(super) fn pane_tty(path: &std::path::Path) -> Option<u64> {
     // st_rdev is a signed 32-bit dev_t that std sign-extends; narrow it back first.
-    std::fs::metadata(path).ok().map(|meta| u64::from(meta.rdev() as u32))
+    std::fs::metadata(path)
+        .ok()
+        .map(|meta| u64::from(meta.rdev() as u32))
 }

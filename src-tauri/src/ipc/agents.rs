@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
 use crate::agent_detect::registry::{self, Discovery};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::OsString;
@@ -67,7 +67,9 @@ pub async fn cmd_agent_acknowledge_outcome(
     session_id: String,
     expected_episode: Option<String>,
 ) -> Result<(), super::IpcError> {
-    daemon_client.acknowledge_agent_outcome_episode(&session_id, expected_episode).await?;
+    daemon_client
+        .acknowledge_agent_outcome_episode(&session_id, expected_episode)
+        .await?;
     Ok(())
 }
 
@@ -190,7 +192,9 @@ fn process_table_entries() -> Option<Arc<ProcessTable>> {
         let guard = PROCESS_TABLE_CACHE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.as_ref().map(|(sampled_at, entries)| (*sampled_at, Arc::clone(entries)))
+        guard
+            .as_ref()
+            .map(|(sampled_at, entries)| (*sampled_at, Arc::clone(entries)))
     };
     if let Some((sampled_at, entries)) = cached {
         if sampled_at.elapsed() < PROCESS_TABLE_CACHE_TTL {
@@ -411,7 +415,10 @@ fn resume_id_from_args(agent_type: &str, args: &str) -> Option<String> {
 // crush prints and accepts the 16-hex XXH3 hash of the session UUID (`crush -s 7f7fbfa62dd136ec`)
 // as well as the UUID itself. Hash prefixes also resolve, but only the full hash is accepted here.
 fn is_crush_session_hash(id: &str) -> bool {
-    id.len() == 16 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    id.len() == 16
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn descendant_agent_pid(
@@ -503,7 +510,10 @@ fn omo_session_id_in_table(table: &str, ferryx_session_id: &str) -> Option<Strin
 /// `FERRYX_SESSION_ID`s whose `--session` argument or `PI_SESSION_FILE` names the conversation,
 /// else a descendant of a session's PTY holding that conversation's transcript open. Two owners
 /// answer `None` rather than a guess.
-pub(crate) fn omo_conversation_owner(provider_id: &str, sessions: &[(String, u32)]) -> Option<String> {
+pub(crate) fn omo_conversation_owner(
+    provider_id: &str,
+    sessions: &[(String, u32)],
+) -> Option<String> {
     if sessions.is_empty() || !crate::agent_transcript::is_valid_session_id(provider_id) {
         return None;
     }
@@ -550,18 +560,28 @@ fn omo_conversation_owner_in_table(
 }
 
 #[cfg(windows)]
-fn omo_conversation_owner_by_open_files(_provider_id: &str, _sessions: &[(String, u32)]) -> Option<String> {
+fn omo_conversation_owner_by_open_files(
+    _provider_id: &str,
+    _sessions: &[(String, u32)],
+) -> Option<String> {
     None
 }
 
 #[cfg(not(windows))]
-fn omo_conversation_owner_by_open_files(provider_id: &str, sessions: &[(String, u32)]) -> Option<String> {
+fn omo_conversation_owner_by_open_files(
+    provider_id: &str,
+    sessions: &[(String, u32)],
+) -> Option<String> {
     let entries = process_table_entries()?;
     let owner_by_pid = session_by_descendant_pid(&entries, sessions);
     if owner_by_pid.is_empty() {
         return None;
     }
-    let pids = owner_by_pid.keys().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let pids = owner_by_pid
+        .keys()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     let lsof = resolve_tool("lsof")?;
     // lsof exits non-zero when any listed pid is gone, so its stdout is read regardless.
     // `-n -P` keep lsof from resolving host names and port service names. Without them every
@@ -571,7 +591,11 @@ fn omo_conversation_owner_by_open_files(provider_id: &str, sessions: &[(String, 
         .args(["-n", "-P", "-a", "-p", &pids, "-Fpn"])
         .output()
         .ok()?;
-    omo_conversation_owner_in_lsof(&String::from_utf8_lossy(&output.stdout), provider_id, &owner_by_pid)
+    omo_conversation_owner_in_lsof(
+        &String::from_utf8_lossy(&output.stdout),
+        provider_id,
+        &owner_by_pid,
+    )
 }
 
 #[cfg(any(not(windows), test))]
@@ -608,7 +632,10 @@ fn omo_conversation_owner_in_lsof(
     let mut owner: Option<&str> = None;
     for line in stdout.lines() {
         if let Some(pid) = line.strip_prefix('p') {
-            current = pid.parse().ok().and_then(|pid| owner_by_pid.get(&pid).copied());
+            current = pid
+                .parse()
+                .ok()
+                .and_then(|pid| owner_by_pid.get(&pid).copied());
             continue;
         }
         let (Some(session), Some(path)) = (current, line.strip_prefix('n')) else {
@@ -724,14 +751,23 @@ fn lsof_session_id(pid: u32, agent_type: &str) -> Option<String> {
     // Linux can name a process's open files without lsof, which minimal hosts (Arch, containers)
     // often lack: every /proc/<pid>/fd entry is a symlink to the open path.
     #[cfg(target_os = "linux")]
-    if let Some(id) = proc_fd_session_id(std::path::Path::new(&format!("/proc/{pid}/fd")), agent_type) {
+    if let Some(id) =
+        proc_fd_session_id(std::path::Path::new(&format!("/proc/{pid}/fd")), agent_type)
+    {
         return Some(id);
     }
     let lsof = resolve_tool("lsof")?;
     let stdout = probe_stdout(
         "lsof",
         // `-n -P` skip reverse DNS and service-name resolution for paths we only parse.
-        crate::util::no_window_command(lsof).args(["-n", "-P", "-a", "-p", &pid.to_string(), "-Fn"]),
+        crate::util::no_window_command(lsof).args([
+            "-n",
+            "-P",
+            "-a",
+            "-p",
+            &pid.to_string(),
+            "-Fn",
+        ]),
     )?;
     String::from_utf8(stdout)
         .ok()?
@@ -768,8 +804,8 @@ pub(crate) fn extract_session_id_from_path(agent_type: &str, path: &str) -> Opti
         // `~/.omp/agent`; a named profile uses `~/.omp/profiles/<name>/agent`.
         "omp" => {
             let in_default = normalized.contains("/.omp/agent/sessions/");
-            let in_profile = normalized.contains("/.omp/profiles/")
-                && normalized.contains("/agent/sessions/");
+            let in_profile =
+                normalized.contains("/.omp/profiles/") && normalized.contains("/agent/sessions/");
             return if in_default || in_profile {
                 uuid_from_session_path(&normalized)
             } else {
@@ -804,11 +840,15 @@ fn pi_session_id_from_path(
     normalized: &str,
     get_env: impl Fn(&str) -> Option<OsString>,
 ) -> Option<String> {
-    let in_marker = PI_STORE_MARKERS.iter().any(|marker| normalized.contains(*marker));
+    let in_marker = PI_STORE_MARKERS
+        .iter()
+        .any(|marker| normalized.contains(*marker));
     let in_env_root = senpi_agent_dir(&get_env).is_some_and(|dir| {
         let root = format!(
             "{}/sessions/",
-            dir.to_string_lossy().replace('\\', "/").trim_end_matches('/')
+            dir.to_string_lossy()
+                .replace('\\', "/")
+                .trim_end_matches('/')
         );
         normalized.starts_with(&root)
     });
@@ -837,7 +877,10 @@ fn pi_session_roots(get_env: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> 
     let mut roots: Vec<PathBuf> = Vec::new();
     let candidates = senpi_agent_dir(&get_env)
         .into_iter()
-        .chain(home.iter().flat_map(|home| [home.join(".senpi/agent"), home.join(".pi/agent")]))
+        .chain(
+            home.iter()
+                .flat_map(|home| [home.join(".senpi/agent"), home.join(".pi/agent")]),
+        )
         .map(|dir| dir.join("sessions"));
     for root in candidates {
         if !roots.contains(&root) {
@@ -862,7 +905,12 @@ fn uuid_from_session_path(path: &str) -> Option<String> {
 /// The path components below `marker`, or `None` when the path is outside that store.
 fn components_after_marker<'a>(path: &'a str, marker: &str) -> Option<Vec<&'a str>> {
     let start = path.find(marker)? + marker.len();
-    Some(path[start..].split('/').filter(|part| !part.is_empty()).collect())
+    Some(
+        path[start..]
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect(),
+    )
 }
 
 // codex writes `~/.codex/sessions/<yyyy>/<mm>/<dd>/rollout-<yyyy>-<mm>-<dd>T<hh>-<mm>-<ss>-<id>.jsonl`
@@ -871,7 +919,10 @@ fn components_after_marker<'a>(path: &'a str, marker: &str) -> Option<Vec<&'a st
 // last 36 characters.
 fn codex_session_id_from_path(path: &str) -> Option<String> {
     let parts = components_after_marker(path, "/.codex/sessions/")?;
-    let stem = parts.last()?.strip_suffix(".jsonl")?.strip_prefix("rollout-")?;
+    let stem = parts
+        .last()?
+        .strip_suffix(".jsonl")?
+        .strip_prefix("rollout-")?;
     let id = stem.get(stem.len().checked_sub(36)?..)?;
     let separated = stem.len() == 36 || stem.as_bytes().get(stem.len() - 37) == Some(&b'-');
     (separated && is_valid_uuid(id)).then(|| id.to_string())
@@ -1063,7 +1114,9 @@ fn opencode_session_id_from_sqlite(db_path: &Path, cwd: &str) -> Option<String> 
     let sqlite3 = resolve_tool("sqlite3")?;
     let stdout = probe_stdout(
         "sqlite3",
-        crate::util::no_window_command(sqlite3).arg(db_path).arg(&query),
+        crate::util::no_window_command(sqlite3)
+            .arg(db_path)
+            .arg(&query),
     )?;
 
     let stdout = String::from_utf8(stdout).ok()?;
@@ -1494,7 +1547,10 @@ fn is_executable_file(path: &std::path::Path) -> bool {
 fn resolve_tool(name: &str) -> Option<PathBuf> {
     let resolved = resolve_binary(name, search_paths());
     if resolved.is_none() {
-        tracing::debug!(tool = name, "agent session discovery: tool missing from PATH");
+        tracing::debug!(
+            tool = name,
+            "agent session discovery: tool missing from PATH"
+        );
     }
     resolved
 }
@@ -1537,7 +1593,10 @@ mod tests {
         without_controlling_terminal(&mut command);
         let output = command.output().expect("spawn probe child");
         let text = String::from_utf8_lossy(&output.stdout);
-        assert!(text.starts_with("no-tty"), "child still has a controlling terminal: {text}");
+        assert!(
+            text.starts_with("no-tty"),
+            "child still has a controlling terminal: {text}"
+        );
         let own_group = unsafe { libc::getpgrp() } as u32;
         let child_group: u32 = text
             .lines()
@@ -1545,7 +1604,10 @@ mod tests {
             .and_then(|line| line.split_whitespace().last())
             .and_then(|pgid| pgid.parse().ok())
             .expect("child pgid");
-        assert_ne!(child_group, own_group, "child must lead its own session and group");
+        assert_ne!(
+            child_group, own_group,
+            "child must lead its own session and group"
+        );
     }
 
     #[test]
@@ -1556,13 +1618,23 @@ mod tests {
             "bun /x/senpi/dist/bundle/cli.js FERRYX_SESSION_ID=pty-c PI_SESSION_FILE=/h/.omo/sessions/--p--/2026_01a0d650-db7a-7817-a21b-7be552a81e89.jsonl\n",
             "/bin/zsh -l FERRYX_SESSION_ID=pty-a\n",
         );
-        assert_eq!(omo_session_id_in_table(table, "pty-a").as_deref(), Some("01a0-mine"));
-        assert_eq!(omo_session_id_in_table(table, "pty-b").as_deref(), Some("01a0-other"));
+        assert_eq!(
+            omo_session_id_in_table(table, "pty-a").as_deref(),
+            Some("01a0-mine")
+        );
+        assert_eq!(
+            omo_session_id_in_table(table, "pty-b").as_deref(),
+            Some("01a0-other")
+        );
         assert_eq!(
             omo_session_id_in_table(table, "pty-c").as_deref(),
             Some("01a0d650-db7a-7817-a21b-7be552a81e89")
         );
-        assert_eq!(omo_session_id_in_table(table, "pty-"), None, "prefix must not match");
+        assert_eq!(
+            omo_session_id_in_table(table, "pty-"),
+            None,
+            "prefix must not match"
+        );
         assert_eq!(omo_session_id_in_table(table, "pty-z"), None);
     }
 
@@ -1575,7 +1647,10 @@ mod tests {
             "bun cli.js --session 01a0-one FERRYX_SESSION_ID=pty-b\n",
         );
         assert_eq!(omo_session_id_in_table(table, "pty-a"), None);
-        assert_eq!(omo_session_id_in_table(table, "pty-b").as_deref(), Some("01a0-one"));
+        assert_eq!(
+            omo_session_id_in_table(table, "pty-b").as_deref(),
+            Some("01a0-one")
+        );
     }
 
     #[test]
@@ -1601,7 +1676,10 @@ mod tests {
             None
         );
         let both = HashSet::from(["pty-a", "pty-gone"]);
-        assert_eq!(omo_conversation_owner_in_table(&table, conversation, &both), None);
+        assert_eq!(
+            omo_conversation_owner_in_table(&table, conversation, &both),
+            None
+        );
     }
 
     #[test]
@@ -1708,7 +1786,9 @@ mod tests {
         assert_eq!(
             extract_session_id_from_path(
                 "omo",
-                &format!("/Users/me/.omo/agent/sessions/--repo--/2026-10-07T09-00-00.000Z_{id}.jsonl"),
+                &format!(
+                    "/Users/me/.omo/agent/sessions/--repo--/2026-10-07T09-00-00.000Z_{id}.jsonl"
+                ),
             ),
             Some(id.to_string())
         );
@@ -1724,16 +1804,15 @@ mod tests {
         assert_eq!(
             extract_session_id_from_path(
                 "omo",
-                &format!(r"C:\Users\me\.omo\agent\sessions\--repo--\2026-10-07T09-00-00.000Z_{id}.jsonl"),
+                &format!(
+                    r"C:\Users\me\.omo\agent\sessions\--repo--\2026-10-07T09-00-00.000Z_{id}.jsonl"
+                ),
             ),
             Some(id.to_string())
         );
         // The reader's own store root is still required: an unrelated .omo path is not a transcript.
         assert_eq!(
-            extract_session_id_from_path(
-                "omo",
-                &format!("/Users/me/.omo/cache/{id}.jsonl"),
-            ),
+            extract_session_id_from_path("omo", &format!("/Users/me/.omo/cache/{id}.jsonl"),),
             None
         );
         // And a file the omo store holds but whose name carries no UUID is not one either.
@@ -1788,7 +1867,10 @@ mod tests {
             Some("01a1626f-f0db-75d0-b73c-2372a21d4cae".to_string())
         );
         assert_eq!(
-            extract_session_id_from_path("codex", "/Users/indo/.codex/sessions/2026/10/22/notes.jsonl"),
+            extract_session_id_from_path(
+                "codex",
+                "/Users/indo/.codex/sessions/2026/10/22/notes.jsonl"
+            ),
             None
         );
         assert_eq!(
@@ -1933,10 +2015,16 @@ mod tests {
             Some("01a16274-a688-7e73-b6fc-434bc7781be4")
         );
         // A grok title is a valid --resume value but not a session id.
-        assert_eq!(resume_id_from_args("grok", "grok --resume PARITY_TOOL"), None);
         assert_eq!(
-            resume_id_from_args("droid", "droid --resume d08d895d-058f-4f86-aa21-48d7dbdcaa9f")
-                .as_deref(),
+            resume_id_from_args("grok", "grok --resume PARITY_TOOL"),
+            None
+        );
+        assert_eq!(
+            resume_id_from_args(
+                "droid",
+                "droid --resume d08d895d-058f-4f86-aa21-48d7dbdcaa9f"
+            )
+            .as_deref(),
             Some("d08d895d-058f-4f86-aa21-48d7dbdcaa9f")
         );
         assert_eq!(
@@ -1947,12 +2035,18 @@ mod tests {
             .as_deref(),
             Some("1792653340197_ys4yu")
         );
-        assert_eq!(resume_id_from_args("cline", "cline --hooks-dir /tmp/h"), None);
+        assert_eq!(
+            resume_id_from_args("cline", "cline --hooks-dir /tmp/h"),
+            None
+        );
         // kimi/copilot UUIDs are measured store ids (~/.kimi/sessions/<md5>/<uuid>,
         // ~/.copilot/session-state/<uuid>.jsonl); gjc ids are its 16-hex store suffix.
         assert_eq!(
-            resume_id_from_args("kimi", "/usr/bin/python3 /x/kimi --session cb340356-2adc-4cbf-acd3-35e6fb6a5a32")
-                .as_deref(),
+            resume_id_from_args(
+                "kimi",
+                "/usr/bin/python3 /x/kimi --session cb340356-2adc-4cbf-acd3-35e6fb6a5a32"
+            )
+            .as_deref(),
             Some("cb340356-2adc-4cbf-acd3-35e6fb6a5a32")
         );
         assert_eq!(
@@ -1960,8 +2054,11 @@ mod tests {
             Some("cb340356-2adc-4cbf-acd3-35e6fb6a5a32")
         );
         assert_eq!(
-            resume_id_from_args("copilot", "copilot --resume 0538fdd2-a63e-42b6-8405-4588bd776c6c")
-                .as_deref(),
+            resume_id_from_args(
+                "copilot",
+                "copilot --resume 0538fdd2-a63e-42b6-8405-4588bd776c6c"
+            )
+            .as_deref(),
             Some("0538fdd2-a63e-42b6-8405-4588bd776c6c")
         );
         // `copilot --resume` alone opens a picker; no id is claimed.
@@ -2000,19 +2097,31 @@ mod tests {
             Some("01a16644-a81c-76a4-879e-e9857adb0145")
         );
         assert_eq!(
-            resume_id_from_args("omp", "bun /home/indo/.bun/bin/omp --resume 01a16644-a81c-76a4-879e-e9857adb0145")
-                .as_deref(),
+            resume_id_from_args(
+                "omp",
+                "bun /home/indo/.bun/bin/omp --resume 01a16644-a81c-76a4-879e-e9857adb0145"
+            )
+            .as_deref(),
             Some("01a16644-a81c-76a4-879e-e9857adb0145")
         );
-        assert_eq!(resume_id_from_args("omp", "omp --resume /tmp/elsewhere.jsonl"), None);
         assert_eq!(
-            resume_id_from_args("claude", "claude --resume 0f3c9a52-6b1e-4d7a-9c2e-8a4b5d6e7f80")
-                .as_deref(),
+            resume_id_from_args("omp", "omp --resume /tmp/elsewhere.jsonl"),
+            None
+        );
+        assert_eq!(
+            resume_id_from_args(
+                "claude",
+                "claude --resume 0f3c9a52-6b1e-4d7a-9c2e-8a4b5d6e7f80"
+            )
+            .as_deref(),
             Some("0f3c9a52-6b1e-4d7a-9c2e-8a4b5d6e7f80")
         );
         assert_eq!(
-            resume_id_from_args("claude", "node /x/claude -r 0f3c9a52-6b1e-4d7a-9c2e-8a4b5d6e7f80")
-                .as_deref(),
+            resume_id_from_args(
+                "claude",
+                "node /x/claude -r 0f3c9a52-6b1e-4d7a-9c2e-8a4b5d6e7f80"
+            )
+            .as_deref(),
             Some("0f3c9a52-6b1e-4d7a-9c2e-8a4b5d6e7f80")
         );
         assert_eq!(
@@ -2041,7 +2150,10 @@ mod tests {
                 "/home/indo/.local/share/mise/installs/node/26.8.1/lib/node_modules/@charmland/crush/bin/crush --session 7f7fbfa62dd136ec".to_string(),
             ),
         ];
-        assert_eq!(descendant_agent_pid(&entries, 557000, "crush"), Some(557375));
+        assert_eq!(
+            descendant_agent_pid(&entries, 557000, "crush"),
+            Some(557375)
+        );
         assert!(!args_match_agent(
             "crush",
             "/home/indo/.local/share/mise/installs/node/26.8.1/bin/node /home/indo/.local/share/mise/installs/node/26.8.1/bin/crush"
@@ -2129,9 +2241,15 @@ mod tests {
             "bun /Users/x/senpi/dist/cli.js run"
         ));
         assert!(!args_match_agent("omo", "/usr/local/bin/omo-helper serve"));
-        assert!(args_match_agent("omo", "/home/user/.local/bin/mhc --session id"));
+        assert!(args_match_agent(
+            "omo",
+            "/home/user/.local/bin/mhc --session id"
+        ));
         assert!(args_match_agent("omo", "C:\\bin\\mhc.exe --session id"));
-        assert!(args_match_agent("omo", "\"C:\\Program Files\\mhc.exe\" --session id"));
+        assert!(args_match_agent(
+            "omo",
+            "\"C:\\Program Files\\mhc.exe\" --session id"
+        ));
         assert!(!args_match_agent("omo", "/bin/echo mhc --session id"));
         assert!(!args_match_agent("omo", "/bin/mhc-helper --session id"));
 
@@ -2176,7 +2294,10 @@ mod tests {
             "kimi",
             "/usr/bin/python3.12 /home/x/.local/bin/kimi -S eca66b4f-a89b-4979-9f13-cbe3f35b5991"
         ));
-        assert!(!args_match_agent("kimi", "/usr/bin/python3 /x/manage.py kimi"));
+        assert!(!args_match_agent(
+            "kimi",
+            "/usr/bin/python3 /x/manage.py kimi"
+        ));
         assert!(args_match_agent(
             "gjc",
             "bun /home/indo/.local/share/mise/installs/node/26.8.1/bin/gjc --model fakelocal/fake-model"
@@ -2229,7 +2350,10 @@ mod tests {
         assert_eq!(descendant_agent_pid(&entries, 100, "omo"), Some(102));
         assert_eq!(
             descendant_agent_pid(
-                &[(100, 1, "/bin/zsh -l".into()), (101, 100, "/bin/zsh /Users/x/home/omo.js".into())],
+                &[
+                    (100, 1, "/bin/zsh -l".into()),
+                    (101, 100, "/bin/zsh /Users/x/home/omo.js".into())
+                ],
                 100,
                 "omo"
             ),
@@ -2330,13 +2454,24 @@ mod tests {
     fn pi_discovery_reads_the_measured_senpi_store() {
         let id = "01a1627f-160c-731c-9a7c-2069a9dd8b54";
         let no_env = |_: &str| None;
-        assert_eq!(pi_session_id_from_path(SENPI_MEASURED_PATH, no_env), Some(id.to_string()));
+        assert_eq!(
+            pi_session_id_from_path(SENPI_MEASURED_PATH, no_env),
+            Some(id.to_string())
+        );
         // Windows separators normalise to the same marker.
-        let windows = SENPI_MEASURED_PATH.replace("/Users/indo", r"C:\Users\indo").replace('/', r"\");
-        assert_eq!(extract_session_id_from_path("pi", &windows), Some(id.to_string()));
+        let windows = SENPI_MEASURED_PATH
+            .replace("/Users/indo", r"C:\Users\indo")
+            .replace('/', r"\");
+        assert_eq!(
+            extract_session_id_from_path("pi", &windows),
+            Some(id.to_string())
+        );
         // A senpi sibling that is not a session store carries no pi session.
         assert_eq!(
-            pi_session_id_from_path(&format!("/Users/indo/.senpi/agent/runtime/{id}.jsonl"), no_env),
+            pi_session_id_from_path(
+                &format!("/Users/indo/.senpi/agent/runtime/{id}.jsonl"),
+                no_env
+            ),
             None
         );
     }
@@ -2349,11 +2484,19 @@ mod tests {
         let path = format!("/srv/agent-root/sessions/--private-tmp-parity-pi.tqp0--/2026-10-22T07-26-30-758Z_{id}.jsonl");
         let root = OsString::from("/srv/agent-root/");
         let with_env = |key: &str| (key == "SENPI_CODING_AGENT_DIR").then(|| root.clone());
-        assert_eq!(pi_session_id_from_path(&path, with_env), Some(id.to_string()));
-        assert_eq!(pi_session_id_from_path(&path, |_: &str| None), None, "no marker, no override");
+        assert_eq!(
+            pi_session_id_from_path(&path, with_env),
+            Some(id.to_string())
+        );
+        assert_eq!(
+            pi_session_id_from_path(&path, |_: &str| None),
+            None,
+            "no marker, no override"
+        );
         let other = OsString::from("/srv/agent-rootless");
         assert_eq!(
-            pi_session_id_from_path(&path, |key: &str| (key == "SENPI_CODING_AGENT_DIR").then(|| other.clone())),
+            pi_session_id_from_path(&path, |key: &str| (key == "SENPI_CODING_AGENT_DIR")
+                .then(|| other.clone())),
             None
         );
     }
@@ -2365,7 +2508,10 @@ mod tests {
         let roots = pi_session_roots(|key: &str| (key == "HOME").then(|| home_os.clone()));
         assert_eq!(
             roots,
-            vec![home.path().join(".senpi/agent/sessions"), home.path().join(".pi/agent/sessions")]
+            vec![
+                home.path().join(".senpi/agent/sessions"),
+                home.path().join(".pi/agent/sessions")
+            ]
         );
         let custom = home.path().join("custom");
         let custom_os = custom.as_os_str().to_os_string();
@@ -2379,16 +2525,36 @@ mod tests {
 
         let cwd = "/private/tmp/parity-pi.tqp0";
         let id = "01a1627f-160c-731c-9a7c-2069a9dd8b54";
-        let dir = home.path().join(".senpi/agent/sessions").join(encode_pi_safe_path(cwd));
+        let dir = home
+            .path()
+            .join(".senpi/agent/sessions")
+            .join(encode_pi_safe_path(cwd));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(format!("2026-10-22T07-24-18-316Z_{id}.jsonl")), "{}\n").unwrap();
-        assert_eq!(pi_session_id_from_session_dirs(&roots, cwd), Some(id.to_string()));
+        std::fs::write(
+            dir.join(format!("2026-10-22T07-24-18-316Z_{id}.jsonl")),
+            "{}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            pi_session_id_from_session_dirs(&roots, cwd),
+            Some(id.to_string())
+        );
         // Upstream pi alone (no senpi root) still resolves.
         let upstream_id = "12345678-1234-1234-1234-123456789abc";
-        let upstream = home.path().join(".pi/agent/sessions").join(encode_pi_safe_path(cwd));
+        let upstream = home
+            .path()
+            .join(".pi/agent/sessions")
+            .join(encode_pi_safe_path(cwd));
         std::fs::create_dir_all(&upstream).unwrap();
-        std::fs::write(upstream.join(format!("2026-09-02T16-00-00-000Z_{upstream_id}.jsonl")), "{}\n").unwrap();
-        assert_eq!(pi_session_id_from_session_dirs(&roots[1..], cwd), Some(upstream_id.to_string()));
+        std::fs::write(
+            upstream.join(format!("2026-09-02T16-00-00-000Z_{upstream_id}.jsonl")),
+            "{}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            pi_session_id_from_session_dirs(&roots[1..], cwd),
+            Some(upstream_id.to_string())
+        );
     }
 
     #[test]
@@ -2466,14 +2632,19 @@ mod tests {
     #[test]
     fn bundle_fallback_supplies_codex_when_path_has_none() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let bundle_bin = temp.path().join("ChatGPT.app/Contents/Resources/codex-cli/bin");
+        let bundle_bin = temp
+            .path()
+            .join("ChatGPT.app/Contents/Resources/codex-cli/bin");
         write_mode(&bundle_bin.join("codex"), 0o755);
 
         let mut dirs: Vec<PathBuf> = Vec::new();
         append_bundle_fallback_dirs(&mut dirs, &[(bundle_bin.as_path(), "codex")]);
 
         assert_eq!(dirs, vec![bundle_bin.clone()]);
-        assert_eq!(resolve_binary("codex", &dirs), Some(bundle_bin.join("codex")));
+        assert_eq!(
+            resolve_binary("codex", &dirs),
+            Some(bundle_bin.join("codex"))
+        );
     }
 
     // Given a PATH bin dir ahead of the bundle fallback, both holding codex,
@@ -2484,7 +2655,9 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let path_bin = temp.path().join("path-bin");
         write_mode(&path_bin.join("codex"), 0o755);
-        let bundle_bin = temp.path().join("ChatGPT.app/Contents/Resources/codex-cli/bin");
+        let bundle_bin = temp
+            .path()
+            .join("ChatGPT.app/Contents/Resources/codex-cli/bin");
         write_mode(&bundle_bin.join("codex"), 0o755);
 
         let mut dirs: Vec<PathBuf> = vec![path_bin.clone()];
@@ -2506,7 +2679,10 @@ mod tests {
         let mut dirs: Vec<PathBuf> = Vec::new();
         append_bundle_fallback_dirs(
             &mut dirs,
-            &[(plain_bin.as_path(), "codex"), (missing_bin.as_path(), "codex")],
+            &[
+                (plain_bin.as_path(), "codex"),
+                (missing_bin.as_path(), "codex"),
+            ],
         );
 
         assert!(dirs.is_empty(), "unexpected dirs: {dirs:?}");
@@ -2519,7 +2695,9 @@ mod tests {
     #[test]
     fn bundle_fallback_does_not_duplicate_an_existing_dir() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let bundle_bin = temp.path().join("ChatGPT.app/Contents/Resources/codex-cli/bin");
+        let bundle_bin = temp
+            .path()
+            .join("ChatGPT.app/Contents/Resources/codex-cli/bin");
         write_mode(&bundle_bin.join("codex"), 0o755);
 
         let mut dirs: Vec<PathBuf> = vec![bundle_bin.clone()];
@@ -2576,21 +2754,41 @@ mod p09_tests {
                 (".BAT;.CMD", "fixture.bat"),
             ] {
                 assert_eq!(
-                    resolve_binary_with_env("fixture", std::slice::from_ref(&dir), true, Some(extensions)),
+                    resolve_binary_with_env(
+                        "fixture",
+                        std::slice::from_ref(&dir),
+                        true,
+                        Some(extensions)
+                    ),
                     Some(dir.join(expected))
                 );
             }
             assert_eq!(
-                resolve_binary_with_env("FIXTURE.cmd", std::slice::from_ref(&dir), true, Some(".CMD")),
+                resolve_binary_with_env(
+                    "FIXTURE.cmd",
+                    std::slice::from_ref(&dir),
+                    true,
+                    Some(".CMD")
+                ),
                 Some(dir.join("fixture.CmD"))
             );
             std::fs::write(dir.join("data.txt"), b"data").unwrap();
             assert_eq!(
-                resolve_binary_with_env("data.txt", std::slice::from_ref(&dir), true, Some(".TXT;.CMD")),
+                resolve_binary_with_env(
+                    "data.txt",
+                    std::slice::from_ref(&dir),
+                    true,
+                    Some(".TXT;.CMD")
+                ),
                 None
             );
             assert_eq!(
-                resolve_binary_with_env("../fixture", std::slice::from_ref(&dir), true, Some(".EXE")),
+                resolve_binary_with_env(
+                    "../fixture",
+                    std::slice::from_ref(&dir),
+                    true,
+                    Some(".EXE")
+                ),
                 None
             );
         });

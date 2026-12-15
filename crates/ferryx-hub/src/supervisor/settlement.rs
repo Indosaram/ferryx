@@ -68,7 +68,10 @@ fn storage(error: impl std::fmt::Display) -> SupervisorError {
     SupervisorError::Storage(error.to_string())
 }
 
-async fn claim_record(pool: &SqlitePool, lane: &str) -> Result<Option<ClaimRecord>, SupervisorError> {
+async fn claim_record(
+    pool: &SqlitePool,
+    lane: &str,
+) -> Result<Option<ClaimRecord>, SupervisorError> {
     let stored: Option<Option<String>> =
         sqlx::query_scalar("SELECT goal_claim_json FROM lanes WHERE key = ?")
             .bind(lane)
@@ -91,7 +94,9 @@ pub async fn claim_open(pool: &SqlitePool, goal: &SupervisorGoal) -> Result<bool
     }
     Ok(claim_record(pool, &goal.lane_key)
         .await?
-        .is_some_and(|record| record.goal_id == goal.goal_id && record.goal_revision == goal.revision))
+        .is_some_and(|record| {
+            record.goal_id == goal.goal_id && record.goal_revision == goal.revision
+        }))
 }
 
 /// Records `claim` on the goal's lane, fenced on the goal's revision and `verifying` state, the
@@ -106,7 +111,8 @@ pub async fn record_claim(
     evidence: &str,
     cwd: &str,
 ) -> Result<Claimed, SupervisorError> {
-    let record = serde_json::to_string(claim).map_err(|error| SupervisorError::Invalid(error.to_string()))?;
+    let record = serde_json::to_string(claim)
+        .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
     require_holder(&goal.goal_id)?;
     let mut tx = pool.begin_write().await?;
     let now = require_goal(&mut tx, &goal.goal_id).await?;
@@ -278,7 +284,9 @@ async fn complete_in_tx(
         )));
     }
     if require_binding(&mut tx, &goal.goal_id).await?.generation != record.generation {
-        return Ok(Some("the goal's run was replaced during the objection window".into()));
+        return Ok(Some(
+            "the goal's run was replaced during the objection window".into(),
+        ));
     }
     let contract_revision: Option<i64> =
         sqlx::query_scalar("SELECT revision FROM lane_goal WHERE lane_key = ?")
@@ -286,7 +294,9 @@ async fn complete_in_tx(
             .fetch_optional(&mut *tx)
             .await?;
     if contract_revision != Some(record.contract_revision) {
-        return Ok(Some("the goal's requirements changed during the objection window".into()));
+        return Ok(Some(
+            "the goal's requirements changed during the objection window".into(),
+        ));
     }
     let provenance = record.run.provenance_ref();
     let at = now_rfc3339();
@@ -377,7 +387,8 @@ pub async fn reject_claim(
     } else {
         reasons.join("; ")
     };
-    let line = format!("{SETTLE_REFUSED}: the done claim was refused: {detail}. Sent back to the worker.");
+    let line =
+        format!("{SETTLE_REFUSED}: the done claim was refused: {detail}. Sent back to the worker.");
     if let Err(error) = super::goal_report::report_line(
         pool,
         &goal.goal_id,

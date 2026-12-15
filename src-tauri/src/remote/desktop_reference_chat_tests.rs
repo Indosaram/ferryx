@@ -22,7 +22,9 @@ fn request(
 ) -> DesktopReferenceChatRequest {
     let identity = desktop_reference_chat_identity(state);
     let params = match kind {
-        DesktopReferenceChatKind::Submit => serde_json::json!({ "text": "hello", "origin": "chat" }),
+        DesktopReferenceChatKind::Submit => {
+            serde_json::json!({ "text": "hello", "origin": "chat" })
+        }
         DesktopReferenceChatKind::Stop => serde_json::json!({ "capability": "providerInterrupt" }),
         _ => serde_json::Value::Null,
     };
@@ -45,7 +47,10 @@ fn request(
 }
 
 fn code(reply: &crate::daemon::protocol::DesktopReferenceChatReply) -> String {
-    reply.body["error"]["code"].as_str().unwrap_or_default().to_string()
+    reply.body["error"]["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 #[tokio::test]
@@ -53,13 +58,18 @@ async fn desktop_submit_reuses_a_live_pty_without_a_network_listener() {
     let (_root, state) = daemon_state();
     let terminal = state.terminal_service.clone();
     let (session, _exit) = crate::ipc::run_blocking(move || Ok(terminal.spawn_shell(80, 24)?))
-        .await.expect("spawn isolated test pane");
+        .await
+        .expect("spawn isolated test pane");
     let mut submit = request(&state, DesktopReferenceChatKind::Submit, &session);
     submit.registry_id = None;
     submit.params = serde_json::json!({ "text": "echo desktop-chat-probe", "origin": "chat" });
     let first = desktop_reference_chat(&state, submit.clone()).await;
     let duplicate = desktop_reference_chat(&state, submit).await;
-    state.terminal_service.close_session(&session).await.expect("close owned test pane");
+    state
+        .terminal_service
+        .close_session(&session)
+        .await
+        .expect("close owned test pane");
     assert_eq!(first.status, 200, "{:?}", first.body);
     assert_eq!(first.body["data"]["receipt"]["stage"], "accepted");
     assert_eq!(duplicate.status, 200, "{:?}", duplicate.body);
@@ -71,7 +81,13 @@ fn only_allowlisted_kinds_deserialize() {
     for kind in ["history", "prompt", "submit", "stop", "answer"] {
         serde_json::from_value::<DesktopReferenceChatKind>(serde_json::json!(kind)).expect(kind);
     }
-    for kind in ["control", "files", "screen", "payload", "acknowledgeOutcome"] {
+    for kind in [
+        "control",
+        "files",
+        "screen",
+        "payload",
+        "acknowledgeOutcome",
+    ] {
         assert!(
             serde_json::from_value::<DesktopReferenceChatKind>(serde_json::json!(kind)).is_err(),
             "{kind} must not be reachable from the desktop bridge"
@@ -87,7 +103,9 @@ fn daemon_requests_roundtrip_with_the_nested_frontend_target() {
     };
     let json = serde_json::to_string(&wire).expect("serialize");
     let back: DaemonRequest = serde_json::from_str(&json).expect("the flattened wire reads back");
-    let DaemonRequest::ReferenceChat { request } = back else { panic!("variant") };
+    let DaemonRequest::ReferenceChat { request } = back else {
+        panic!("variant")
+    };
     assert_eq!(request.target.target.backend_session_id, "s-1");
     assert_eq!(request.target.target.owner_id, state.reference_owner_id);
     let identity: DaemonRequest =
@@ -98,7 +116,9 @@ fn daemon_requests_roundtrip_with_the_nested_frontend_target() {
 #[test]
 fn identity_is_the_gateway_own_owner_and_epoch() {
     let (_root, state) = daemon_state();
-    state.daemon_epoch.store(42, std::sync::atomic::Ordering::Release);
+    state
+        .daemon_epoch
+        .store(42, std::sync::atomic::Ordering::Release);
     let identity = desktop_reference_chat_identity(&state);
     assert_eq!(identity.owner_id, state.reference_owner_id);
     assert_eq!(identity.epoch, "42");
@@ -127,16 +147,29 @@ async fn trust_exists_only_inside_the_bridge_scope() {
 async fn a_foreign_owner_or_epoch_is_target_expired() {
     let (_root, state) = daemon_state();
     let session = uuid::Uuid::new_v4().to_string();
-    for kind in [DesktopReferenceChatKind::History, DesktopReferenceChatKind::Submit] {
+    for kind in [
+        DesktopReferenceChatKind::History,
+        DesktopReferenceChatKind::Submit,
+    ] {
         let mut owner = request(&state, kind, &session);
         owner.target.target.owner_id = "someone-else".into();
         let reply = desktop_reference_chat(&state, owner).await;
-        assert_eq!((reply.status, code(&reply).as_str()), (410, "TARGET_EXPIRED"), "{:?}", reply.body);
+        assert_eq!(
+            (reply.status, code(&reply).as_str()),
+            (410, "TARGET_EXPIRED"),
+            "{:?}",
+            reply.body
+        );
 
         let mut epoch = request(&state, kind, &session);
         epoch.target.target.epoch = crate::scoped_contracts::Epoch(epoch.target.target.epoch.0 + 1);
         let reply = desktop_reference_chat(&state, epoch).await;
-        assert_eq!((reply.status, code(&reply).as_str()), (410, "TARGET_EXPIRED"), "{:?}", reply.body);
+        assert_eq!(
+            (reply.status, code(&reply).as_str()),
+            (410, "TARGET_EXPIRED"),
+            "{:?}",
+            reply.body
+        );
     }
 }
 
@@ -147,7 +180,12 @@ async fn a_foreign_host_is_forbidden_and_an_unknown_session_not_found() {
     let mut host = request(&state, DesktopReferenceChatKind::Prompt, &session);
     host.target.target.host_id = format!("{}-other", host.target.target.host_id);
     let reply = desktop_reference_chat(&state, host).await;
-    assert_eq!((reply.status, code(&reply).as_str()), (403, "FORBIDDEN"), "{:?}", reply.body);
+    assert_eq!(
+        (reply.status, code(&reply).as_str()),
+        (403, "FORBIDDEN"),
+        "{:?}",
+        reply.body
+    );
 
     for kind in [
         DesktopReferenceChatKind::History,
@@ -155,7 +193,12 @@ async fn a_foreign_host_is_forbidden_and_an_unknown_session_not_found() {
         DesktopReferenceChatKind::Stop,
     ] {
         let reply = desktop_reference_chat(&state, request(&state, kind, &session)).await;
-        assert_eq!((reply.status, code(&reply).as_str()), (404, "NOT_FOUND"), "{kind:?}: {:?}", reply.body);
+        assert_eq!(
+            (reply.status, code(&reply).as_str()),
+            (404, "NOT_FOUND"),
+            "{kind:?}: {:?}",
+            reply.body
+        );
     }
 }
 
@@ -165,5 +208,10 @@ async fn malformed_read_params_are_invalid_request() {
     let mut bad = request(&state, DesktopReferenceChatKind::History, "s-1");
     bad.params = serde_json::json!({ "cursor": "not-a-cursor" });
     let reply = desktop_reference_chat(&state, bad).await;
-    assert_eq!((reply.status, code(&reply).as_str()), (400, "INVALID_REQUEST"), "{:?}", reply.body);
+    assert_eq!(
+        (reply.status, code(&reply).as_str()),
+        (400, "INVALID_REQUEST"),
+        "{:?}",
+        reply.body
+    );
 }

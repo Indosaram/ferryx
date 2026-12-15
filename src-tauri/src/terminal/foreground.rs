@@ -7,7 +7,10 @@ pub(crate) enum Foreground {
     /// An agent process owns the PTY. `agent` is the canonical agent name the process was
     /// recognized by (see [`agent_identity`]), so a consumer can pick that agent's discovery
     /// adapter without re-reading the process table.
-    Agent { pid: u32, agent: &'static str },
+    Agent {
+        pid: u32,
+        agent: &'static str,
+    },
     Shell,
     Other,
 }
@@ -374,7 +377,9 @@ impl ProtocolReporters {
                 .shell = Some(group);
         }
         let mut reports = self.reports.lock();
-        let report = reports.get_mut(session_id).filter(|report| report.pending)?;
+        let report = reports
+            .get_mut(session_id)
+            .filter(|report| report.pending)?;
         let left_group = group.is_some_and(|group| report.group.is_some_and(|from| from != group));
         // Whether the report's writer can be told apart from the shell: with process groups only
         // a report from another group, or one that followed a child's hand-back, can; ConPTY has
@@ -394,9 +399,9 @@ impl ProtocolReporters {
             report.pending = false;
             report.group = None;
             report.departed = false;
-            return Some(alone_through.map_or(report.revision, |newest| {
-                newest.max(report.revision)
-            }));
+            return Some(
+                alone_through.map_or(report.revision, |newest| newest.max(report.revision)),
+            );
         }
         None
     }
@@ -463,7 +468,9 @@ fn strip_suffix_ignore_ascii_case<'a>(value: &'a str, suffix: &str) -> &'a str {
 /// Membership in a literal name list, compared without regard to case. The interpreter list
 /// and the agent list both go through here, so the rule lives in one place.
 fn is_named(name: &str, known: &[&str]) -> bool {
-    known.iter().any(|candidate| name.eq_ignore_ascii_case(candidate))
+    known
+        .iter()
+        .any(|candidate| name.eq_ignore_ascii_case(candidate))
 }
 
 /// The final name component of a token: surrounding quotes, either path separator and a
@@ -952,12 +959,16 @@ mod platform {
         let mut accompanied = tty.is_none();
         // Every agent process the pane holds: (pid, parent, in the foreground group, name).
         let mut agents = Vec::new();
-        for process in index.pane_rows(shell, group, tty).into_iter().map(|row| &processes[row]) {
+        for process in index
+            .pane_rows(shell, group, tty)
+            .into_iter()
+            .map(|row| &processes[row])
+        {
             let (pid, parent, pgid) = (process.pid, process.parent, process.pgid);
             group_listed |= pgid == Some(group);
             let on_pane = tty.is_some() && process.tty == tty;
-            accompanied |= pid != Some(shell)
-                && (parent == Some(shell) || pgid == Some(group) || on_pane);
+            accompanied |=
+                pid != Some(shell) && (parent == Some(shell) || pgid == Some(group) || on_pane);
             // A suspended/background agent is still alive: do not call shell ownership exit.
             if pgid == Some(group) || parent == Some(shell) {
                 if let Some(name) = agent_identity(process.command()) {
@@ -1028,15 +1039,24 @@ mod platform {
                 })
             };
             let pane = Some(PTS3);
-            let prompt = [row(1, 0, 1, None, "launchd"), row(100, 1, 100, pane, "-bash")];
+            let prompt = [
+                row(1, 0, 1, None, "launchd"),
+                row(100, 1, 100, pane, "-bash"),
+            ];
             assert_eq!(classify(&prompt, 100, 100, pane), shell(true));
             // A pane whose terminal is unknown cannot prove anything absent.
             assert_eq!(classify(&prompt, 100, 100, None), shell(false));
             // A background job (its own group) is a live child: whatever reported may be it.
-            let job = [row(100, 1, 100, pane, "-bash"), row(300, 100, 300, pane, "sleep")];
+            let job = [
+                row(100, 1, 100, pane, "-bash"),
+                row(300, 100, 300, pane, "sleep"),
+            ];
             assert_eq!(classify(&job, 100, 100, pane), shell(false));
             // A child that has not taken its own group yet, or a zombie not reaped yet.
-            let forked = [row(100, 1, 100, pane, "-bash"), row(301, 100, 100, pane, "bash")];
+            let forked = [
+                row(100, 1, 100, pane, "-bash"),
+                row(301, 100, 100, pane, "bash"),
+            ];
             assert_eq!(classify(&forked, 100, 100, pane), shell(false));
             // A row whose pid did not parse is not evidence of absence.
             let unreadable = [
@@ -1053,7 +1073,10 @@ mod platform {
             ];
             assert_eq!(classify(&unreadable, 100, 100, pane), shell(false));
             // Another program in front is never alone, and a listing without the group is unknown.
-            let other = [row(100, 1, 100, pane, "-bash"), row(400, 100, 400, pane, "vim")];
+            let other = [
+                row(100, 1, 100, pane, "-bash"),
+                row(400, 100, 400, pane, "vim"),
+            ];
             assert_eq!(
                 classify(&other, 100, 400, pane),
                 Some(Observation {
@@ -1079,7 +1102,10 @@ mod platform {
                     row(201, 1, 201, None, "sshd"),
                 ];
                 let observed = classify(&rows, 100, 100, Some(pane)).expect("shell in front");
-                assert!(observed.shell_alone, "{pane:#x}: nothing else is on the pane");
+                assert!(
+                    observed.shell_alone,
+                    "{pane:#x}: nothing else is on the pane"
+                );
                 rows.push(row(500, 1, 500, Some(pane), "reporter --watch"));
                 let observed = classify(&rows, 100, 100, Some(pane)).expect("shell in front");
                 assert_eq!(
@@ -1218,12 +1244,13 @@ mod platform {
         let itself = entries
             .get(&process.pid)
             .is_some_and(|&created| may_match(created, process.created));
-        let parent = entries.get(&process.parent).is_some_and(|&parent| {
-            match (parent, process.created) {
-                (Some(parent), Some(own)) => parent <= own,
-                _ => true,
-            }
-        });
+        let parent =
+            entries
+                .get(&process.parent)
+                .is_some_and(|&parent| match (parent, process.created) {
+                    (Some(parent), Some(own)) => parent <= own,
+                    _ => true,
+                });
         itself || parent
     }
 
@@ -1323,9 +1350,9 @@ mod platform {
                 history.adopted.remove(&p.pid);
             }
             let live = |pid: &u32, created: &mut Option<i64>| {
-                processes.iter().any(|p| {
-                    (p.pid == *pid && may_match(p.created, *created)) || p.parent == *pid
-                })
+                processes
+                    .iter()
+                    .any(|p| (p.pid == *pid && may_match(p.created, *created)) || p.parent == *pid)
             };
             history.seen.retain(live);
             history.adopted.retain(live);
@@ -1854,8 +1881,14 @@ mod tests {
         // token rather than an allocation on the per-tick path.
         assert_eq!(executable_name(r"C:\tools\Claude.EXE"), "Claude");
         assert_eq!(executable_name(r"C:\tools\claude.exe"), "claude");
-        assert_eq!(executable_name(r#""C:\Program Files\Copilot.Exe""#), "Copilot");
-        assert_eq!(executable_name(r"C:\Windows\System32\Notepad.EXE"), "Notepad");
+        assert_eq!(
+            executable_name(r#""C:\Program Files\Copilot.Exe""#),
+            "Copilot"
+        );
+        assert_eq!(
+            executable_name(r"C:\Windows\System32\Notepad.EXE"),
+            "Notepad"
+        );
         assert_eq!(executable_name("node.EXE"), "node");
         // The interpreter entry point is stripped the same way, so `OMO.JS` still names omo.
         assert_eq!(agent_name(r"C:\agents\OMO.JS"), "OMO");
@@ -1914,7 +1947,10 @@ mod tests {
     fn agent_identity_covers_every_supported_agent_name() {
         for name in ["agy", "pi", "omp", "aider", "crush", "droid"] {
             assert!(is_agent(name), "{name}");
-            assert!(is_agent(&format!("/usr/local/bin/{name} --resume")), "{name}");
+            assert!(
+                is_agent(&format!("/usr/local/bin/{name} --resume")),
+                "{name}"
+            );
             assert!(is_agent(&format!("/usr/bin/node /opt/{name}.js")), "{name}");
         }
         assert!(is_agent(r"C:\Users\dev\.local\bin\agy.exe"));
@@ -2027,12 +2063,17 @@ mod tests {
             Some("omp")
         );
         assert_eq!(
-            package_agent(&command_tokens(r"node.exe C:\g\node_modules\omp\dist\index.js")),
+            package_agent(&command_tokens(
+                r"node.exe C:\g\node_modules\omp\dist\index.js"
+            )),
             Some("omp")
         );
         assert!(is_agent(&format!("node {senpi}")));
         assert!(is_agent("node /g/node_modules/oh-my-pi/dist/cli.js"));
-        assert_eq!(package_agent(&command_tokens("node /x/app/dist/cli.js")), None);
+        assert_eq!(
+            package_agent(&command_tokens("node /x/app/dist/cli.js")),
+            None
+        );
     }
 
     #[test]
@@ -2040,7 +2081,10 @@ mod tests {
         let mut observer = ProcessTransition::default();
         assert_eq!(observer.observe(Some(Foreground::Shell)), None);
         assert_eq!(
-            observer.observe(Some(Foreground::Agent { pid: 42, agent: "omo" })),
+            observer.observe(Some(Foreground::Agent {
+                pid: 42,
+                agent: "omo"
+            })),
             Some(AgentProcessEdge::Observed)
         );
         assert_eq!(observer.observe(None), None);
@@ -2059,7 +2103,10 @@ mod tests {
         // silently drops the exit and the pane stays "working" with no agent alive.
         let mut observer = ProcessTransition::default();
         assert_eq!(
-            observer.observe(Some(Foreground::Agent { pid: 42, agent: "omo" })),
+            observer.observe(Some(Foreground::Agent {
+                pid: 42,
+                agent: "omo"
+            })),
             Some(AgentProcessEdge::Observed)
         );
         assert_eq!(observer.observe(Some(Foreground::Other)), None);
@@ -2103,7 +2150,10 @@ mod tests {
     fn keyboard_modes_reset_after_an_agent_exits() {
         let mut modes = KeyboardModeTransition::default();
         assert_eq!(
-            modes.observe(Some(Foreground::Agent { pid: 42, agent: "omo" })),
+            modes.observe(Some(Foreground::Agent {
+                pid: 42,
+                agent: "omo"
+            })),
             None
         );
         assert_eq!(
@@ -2176,7 +2226,9 @@ mod tests {
         // The user is still reading the pane when a program dies, so the restore must be a mode
         // change only: no RIS, no erase-in-display, no alternate-screen switch.
         assert!(
-            !KEYBOARD_MODE_RESET.windows(2).any(|w| w == b"\x1bc".as_slice()),
+            !KEYBOARD_MODE_RESET
+                .windows(2)
+                .any(|w| w == b"\x1bc".as_slice()),
             "a full reset would erase the screen and scrollback"
         );
         assert!(
@@ -2195,11 +2247,17 @@ mod tests {
         // is what re-arms it, so the edge has to be observable.
         let mut observer = ProcessTransition::default();
         assert_eq!(
-            observer.observe(Some(Foreground::Agent { pid: 7, agent: "omo" })),
+            observer.observe(Some(Foreground::Agent {
+                pid: 7,
+                agent: "omo"
+            })),
             Some(AgentProcessEdge::Observed)
         );
         assert_eq!(
-            observer.observe(Some(Foreground::Agent { pid: 7, agent: "omo" })),
+            observer.observe(Some(Foreground::Agent {
+                pid: 7,
+                agent: "omo"
+            })),
             None,
             "a still-running agent is not a new edge"
         );
@@ -2208,7 +2266,10 @@ mod tests {
             Some(AgentProcessEdge::Released)
         );
         assert_eq!(
-            observer.observe(Some(Foreground::Agent { pid: 9, agent: "omo" })),
+            observer.observe(Some(Foreground::Agent {
+                pid: 9,
+                agent: "omo"
+            })),
             Some(AgentProcessEdge::Observed)
         );
     }
@@ -2217,33 +2278,60 @@ mod tests {
     fn a_different_agent_taking_the_pane_is_a_replacement() {
         let mut observer = ProcessTransition::default();
         assert_eq!(
-            observer.observe(Some(Foreground::Agent { pid: 7, agent: "claude" })),
+            observer.observe(Some(Foreground::Agent {
+                pid: 7,
+                agent: "claude"
+            })),
             Some(AgentProcessEdge::Observed)
         );
         // `claude; codex` ran faster than a listing could see the prompt.
         assert_eq!(
-            observer.observe(Some(Foreground::Agent { pid: 9, agent: "codex" })),
+            observer.observe(Some(Foreground::Agent {
+                pid: 9,
+                agent: "codex"
+            })),
             Some(AgentProcessEdge::Replaced)
         );
         assert_eq!(
-            observer.observe(Some(Foreground::Agent { pid: 9, agent: "codex" })),
+            observer.observe(Some(Foreground::Agent {
+                pid: 9,
+                agent: "codex"
+            })),
             None
         );
         // A restarted agent of the same family is not a new identity.
         assert_eq!(
-            observer.observe(Some(Foreground::Agent { pid: 11, agent: "codex" })),
+            observer.observe(Some(Foreground::Agent {
+                pid: 11,
+                agent: "codex"
+            })),
             None
         );
         // Launcher aliases and the omo/maho split are one family.
         let mut cursor = ProcessTransition::default();
-        cursor.observe(Some(Foreground::Agent { pid: 1, agent: "cursor-agent" }));
+        cursor.observe(Some(Foreground::Agent {
+            pid: 1,
+            agent: "cursor-agent",
+        }));
         assert_eq!(
-            cursor.observe(Some(Foreground::Agent { pid: 1, agent: "cursor" })),
+            cursor.observe(Some(Foreground::Agent {
+                pid: 1,
+                agent: "cursor"
+            })),
             None
         );
         let mut mhc = ProcessTransition::default();
-        mhc.observe(Some(Foreground::Agent { pid: 1, agent: "omo" }));
-        assert_eq!(mhc.observe(Some(Foreground::Agent { pid: 1, agent: "maho" })), None);
+        mhc.observe(Some(Foreground::Agent {
+            pid: 1,
+            agent: "omo",
+        }));
+        assert_eq!(
+            mhc.observe(Some(Foreground::Agent {
+                pid: 1,
+                agent: "maho"
+            })),
+            None
+        );
     }
 
     #[test]
@@ -2251,8 +2339,15 @@ mod tests {
         // `claude` quit and `npm run dev` took the pane: no prompt ever shows, so waiting for the
         // shell pinned the pane to the exited agent forever.
         let mut observer = ProcessTransition::default();
-        observer.observe(Some(Foreground::Agent { pid: 7, agent: "claude" }));
-        assert_eq!(observer.observe(Some(Foreground::Other)), None, "one listing is a gap");
+        observer.observe(Some(Foreground::Agent {
+            pid: 7,
+            agent: "claude",
+        }));
+        assert_eq!(
+            observer.observe(Some(Foreground::Other)),
+            None,
+            "one listing is a gap"
+        );
         assert_eq!(
             observer.observe(Some(Foreground::Other)),
             Some(AgentProcessEdge::Released)
@@ -2260,9 +2355,15 @@ mod tests {
         assert_eq!(observer.observe(Some(Foreground::Other)), None);
         assert_eq!(observer.observe(Some(Foreground::Shell)), None);
         // An agent between two Other listings resets the streak.
-        observer.observe(Some(Foreground::Agent { pid: 8, agent: "claude" }));
+        observer.observe(Some(Foreground::Agent {
+            pid: 8,
+            agent: "claude",
+        }));
         observer.observe(Some(Foreground::Other));
-        observer.observe(Some(Foreground::Agent { pid: 8, agent: "claude" }));
+        observer.observe(Some(Foreground::Agent {
+            pid: 8,
+            agent: "claude",
+        }));
         assert_eq!(observer.observe(Some(Foreground::Other)), None);
     }
 
@@ -2274,13 +2375,19 @@ mod tests {
             (Some(10), Some(5), false, "claude"),
             (Some(20), Some(5), true, "codex"),
         ];
-        assert_eq!(pick_agent(&suspended_then_running, no_parents), Some((Some(20), "codex")));
+        assert_eq!(
+            pick_agent(&suspended_then_running, no_parents),
+            Some((Some(20), "codex"))
+        );
         // A hosted child listed before its host still names the host.
         let child_first = [
             (Some(31), Some(30), true, "codex"),
             (Some(30), Some(5), true, "omo"),
         ];
-        assert_eq!(pick_agent(&child_first, no_parents), Some((Some(30), "omo")));
+        assert_eq!(
+            pick_agent(&child_first, no_parents),
+            Some((Some(30), "omo"))
+        );
         // Through an intermediate shell, and even when the hosted agent holds the terminal in a
         // group of its own while the engine does not.
         let hosted_via_shell = [
@@ -2293,7 +2400,10 @@ mod tests {
             5 => Some(1),
             _ => None,
         };
-        assert_eq!(pick_agent(&hosted_via_shell, table), Some((Some(30), "omo")));
+        assert_eq!(
+            pick_agent(&hosted_via_shell, table),
+            Some((Some(30), "omo"))
+        );
         assert_eq!(pick_agent(&[], no_parents), None);
         // Only background agents: the suspended one still holds the pane.
         assert_eq!(
@@ -2349,7 +2459,14 @@ mod tests {
             "one release per report"
         );
         assert!(
-            kept(&reporters, "other", Some(Foreground::Shell), Some(100), Some(1), Some(100)),
+            kept(
+                &reporters,
+                "other",
+                Some(Foreground::Shell),
+                Some(100),
+                Some(1),
+                Some(100)
+            ),
             "a session that never reported has nothing to release"
         );
     }
@@ -2359,8 +2476,18 @@ mod tests {
         let reporters = ProtocolReporters::default();
         reporters.reported("s", 1, true, Some(200));
         let live = Some(200);
-        assert!(kept(&reporters, "s", Some(Foreground::Other), Some(200), None, live));
-        let agent = Foreground::Agent { pid: 200, agent: "claude" };
+        assert!(kept(
+            &reporters,
+            "s",
+            Some(Foreground::Other),
+            Some(200),
+            None,
+            live
+        ));
+        let agent = Foreground::Agent {
+            pid: 200,
+            agent: "claude",
+        };
         assert!(kept(&reporters, "s", Some(agent), Some(200), None, live));
         assert!(
             kept(&reporters, "s", None, Some(100), Some(1), live),
@@ -2384,7 +2511,12 @@ mod tests {
         reporters.reported("s", 1, true, Some(100));
         assert!(!shell_back(&reporters, Some(100), None, Some(100)));
         assert!(
-            !shell_back(&reporters, Some(100), Some(reporters.newest("s")), Some(100)),
+            !shell_back(
+                &reporters,
+                Some(100),
+                Some(reporters.newest("s")),
+                Some(100)
+            ),
             "a lone shell is still the shell that reported"
         );
         // done/error (or a clear) stay until acknowledged, so there is nothing to release.
@@ -2396,7 +2528,14 @@ mod tests {
         assert!(!shell_back(&reporters, Some(100), None, Some(100)));
         reporters.reported("gone", 5, true, Some(200));
         reporters.retain(|id| id != "gone");
-        assert!(kept(&reporters, "gone", Some(Foreground::Shell), Some(100), Some(5), Some(100)));
+        assert!(kept(
+            &reporters,
+            "gone",
+            Some(Foreground::Shell),
+            Some(100),
+            Some(5),
+            Some(100)
+        ));
     }
 
     /// Finding 3: reporter bookkeeping receives changes outside the mirror lock. A stale clear
@@ -2439,7 +2578,14 @@ mod tests {
             "the shell in front with a child left is no exit evidence"
         );
         assert!(
-            kept(&reporters, "s", Some(Foreground::Other), None, Some(requested), None),
+            kept(
+                &reporters,
+                "s",
+                Some(Foreground::Other),
+                None,
+                Some(requested),
+                None
+            ),
             "only a Shell observation carries the shell-alone evidence"
         );
         assert!(
@@ -2470,7 +2616,10 @@ mod tests {
         let edge = reporters.foreground_returned("s", shell, Some(100), None, || Some(100));
         assert_eq!(edge, Some(4));
         reporters.reported("s", 9, true, None);
-        assert_eq!(reporters.foreground_returned("s", shell, None, Some(9), || None), Some(9));
+        assert_eq!(
+            reporters.foreground_returned("s", shell, None, Some(9), || None),
+            Some(9)
+        );
     }
 
     /// ConPTY has no process group, so the report carries none and neither does the observation.
@@ -2484,7 +2633,14 @@ mod tests {
             "no group and no shell-alone listing is no evidence"
         );
         assert!(
-            kept(&reporters, "s", Some(Foreground::Other), None, Some(1), None),
+            kept(
+                &reporters,
+                "s",
+                Some(Foreground::Other),
+                None,
+                Some(1),
+                None
+            ),
             "a descendant still running keeps the report"
         );
         let requested = reporters.newest("s");
@@ -2492,7 +2648,12 @@ mod tests {
         // The next report is pending again, and only a listing requested after it releases it.
         reporters.reported("s", 2, true, None);
         assert!(!shell_back(&reporters, None, Some(requested), None));
-        assert!(shell_back(&reporters, None, Some(reporters.newest("s")), None));
+        assert!(shell_back(
+            &reporters,
+            None,
+            Some(reporters.newest("s")),
+            None
+        ));
     }
 
     /// The listing is taken off the observer's lock. A program that starts, reports and is
@@ -2513,11 +2674,21 @@ mod tests {
         // A stale change arriving late changes nothing either.
         reporters.reported("s", 1, true, None);
         assert!(!shell_back(&reporters, None, Some(requested), None));
-        assert!(shell_back(&reporters, None, Some(reporters.newest("s")), None));
+        assert!(shell_back(
+            &reporters,
+            None,
+            Some(reporters.newest("s")),
+            None
+        ));
         // A report from the shell's own group is never released by a lone shell, fresh or not.
         let reporters = ProtocolReporters::default();
         reporters.reported("s", 1, true, Some(100));
-        assert!(!shell_back(&reporters, Some(100), Some(reporters.newest("s")), Some(100)));
+        assert!(!shell_back(
+            &reporters,
+            Some(100),
+            Some(reporters.newest("s")),
+            Some(100)
+        ));
         // With a group, a reporter that took the foreground after the listing also blocks it.
         let reporters = ProtocolReporters::default();
         reporters.reported("s", 1, true, Some(100));
@@ -2531,7 +2702,10 @@ mod tests {
     fn a_report_attributed_to_the_shell_after_its_child_exited_is_released_by_a_lone_shell() {
         let reporters = ProtocolReporters::default();
         reporters.sampled("s", Some(100));
-        assert!(!shell_back(&reporters, Some(100), None, Some(100)), "nothing pending yet");
+        assert!(
+            !shell_back(&reporters, Some(100), None, Some(100)),
+            "nothing pending yet"
+        );
         // The child's group held the foreground; it reported and exited before the parse.
         reporters.sampled("s", Some(200));
         reporters.reported("s", 1, true, Some(100));
@@ -2553,7 +2727,10 @@ mod tests {
             ),
             Some(1)
         );
-        assert!(!shell_back(&reporters, Some(100), Some(1), Some(100)), "one release per report");
+        assert!(
+            !shell_back(&reporters, Some(100), Some(1), Some(100)),
+            "one release per report"
+        );
         // An unreadable group at publish after a child's hand-back is the child's too.
         reporters.sampled("s", Some(300));
         reporters.reported("s", 2, true, None);
@@ -2568,7 +2745,12 @@ mod tests {
         reporters.sampled("s", Some(100));
         assert!(!shell_back(&reporters, Some(100), None, Some(100)));
         reporters.reported("s", 1, true, Some(100));
-        assert!(!shell_back(&reporters, Some(100), Some(reporters.newest("s")), Some(100)));
+        assert!(!shell_back(
+            &reporters,
+            Some(100),
+            Some(reporters.newest("s")),
+            Some(100)
+        ));
         // A child ran and was sampled, then handed back and was sampled gone before the report.
         reporters.sampled("s", Some(200));
         reporters.sampled("s", Some(100));
@@ -2595,16 +2777,28 @@ mod tests {
         reporters.reported("s", 1, true, None);
         assert!(shell_back(&reporters, None, Some(1), None));
         reporters.transient_applied("s", 2, None);
-        assert!(!shell_back(&reporters, None, Some(1), None), "requested before revision 2");
+        assert!(
+            !shell_back(&reporters, None, Some(1), None),
+            "requested before revision 2"
+        );
         assert!(shell_back(&reporters, None, Some(2), None));
-        assert!(!shell_back(&reporters, None, Some(2), None), "released once");
+        assert!(
+            !shell_back(&reporters, None, Some(2), None),
+            "released once"
+        );
         // The feed's own summary change arrives after it and is ignored; a stale one too.
         reporters.transient_applied("s", 3, Some(200));
         reporters.reported("s", 3, false, None);
         reporters.transient_applied("s", 2, None);
         assert_eq!(reporters.newest("s"), 3);
-        assert!(!shell_back(&reporters, Some(200), None, Some(200)), "still its group");
-        assert!(shell_back(&reporters, Some(100), None, Some(100)), "the group left");
+        assert!(
+            !shell_back(&reporters, Some(200), None, Some(200)),
+            "still its group"
+        );
+        assert!(
+            shell_back(&reporters, Some(100), None, Some(100)),
+            "the group left"
+        );
     }
 
     /// The observer tick captures the process listing once and classifies every live session
@@ -2739,9 +2933,11 @@ mod tests {
         assert_eq!(leader.command(), "sleep 30");
         let observed = {
             let session = Arc::clone(&session);
-            crate::ipc::run_blocking(move || Ok(inspect_with_snapshot(&session, &snapshot).unwrap()))
-                .await
-                .unwrap()
+            crate::ipc::run_blocking(
+                move || Ok(inspect_with_snapshot(&session, &snapshot).unwrap()),
+            )
+            .await
+            .unwrap()
         };
         assert_eq!(observed, Some(Foreground::Other));
 

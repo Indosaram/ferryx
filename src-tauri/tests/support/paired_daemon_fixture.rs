@@ -25,7 +25,13 @@ impl PairedDaemonFixture {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
             }
         }
-        Ok(Self { directory, runtime, data, root, output: HashMap::new() })
+        Ok(Self {
+            directory,
+            runtime,
+            data,
+            root,
+            output: HashMap::new(),
+        })
     }
 
     fn key(host: &str, session: &str) -> (String, String) {
@@ -33,10 +39,16 @@ impl PairedDaemonFixture {
     }
 
     pub fn publish(&mut self, host: &str, session: &str, bytes: &[u8]) {
-        self.output.entry(Self::key(host, session)).or_default().extend_from_slice(bytes);
+        self.output
+            .entry(Self::key(host, session))
+            .or_default()
+            .extend_from_slice(bytes);
     }
 
     pub fn output(&self, host: &str, session: &str) -> &[u8] {
-        self.output.get(&Self::key(host, session)).map(Vec::as_slice).unwrap_or_default()
+        self.output
+            .get(&Self::key(host, session))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 }

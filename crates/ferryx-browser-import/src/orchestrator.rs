@@ -493,7 +493,8 @@ mod tests {
             }
             fn add_history(&self, _: &str, _: &str, _: f64, _: u32) -> bool {
                 self.history_calls.fetch_add(1, Ordering::SeqCst);
-                if let Some(orchestrator) = self.orchestrator.get().and_then(|weak| weak.upgrade()) {
+                if let Some(orchestrator) = self.orchestrator.get().and_then(|weak| weak.upgrade())
+                {
                     orchestrator.cancel();
                 }
                 true
@@ -536,11 +537,18 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let browser = DetectedBrowser {
             profile_path: profile.path().join("Preferences"),
-            ..make_browser(BrowserType::Chrome, ImportServices::HISTORY | ImportServices::COOKIES)
+            ..make_browser(
+                BrowserType::Chrome,
+                ImportServices::HISTORY | ImportServices::COOKIES,
+            )
         };
         // Cookies run after history, so the cancel is seen before they start.
-        orch.start_import(&browser, ImportServices::HISTORY | ImportServices::COOKIES, tx)
-            .unwrap();
+        orch.start_import(
+            &browser,
+            ImportServices::HISTORY | ImportServices::COOKIES,
+            tx,
+        )
+        .unwrap();
 
         let msgs: Vec<_> = rx.try_iter().collect();
         assert_eq!(
@@ -549,7 +557,12 @@ mod tests {
             "the history worker stops at the first write after the cancel"
         );
         assert!(msgs.iter().any(|m| matches!(m, ImportProgress::Error { import_type: None, message } if message == "Cancelled")));
-        assert!(!msgs.iter().any(|m| matches!(m, ImportProgress::Starting { import_type: ImportType::Cookies })));
+        assert!(!msgs.iter().any(|m| matches!(
+            m,
+            ImportProgress::Starting {
+                import_type: ImportType::Cookies
+            }
+        )));
         assert_eq!(
             msgs.last(),
             Some(&ImportProgress::AllComplete),
@@ -611,9 +624,13 @@ mod tests {
             vec![ImportType::Bookmarks, ImportType::History],
             "each failing type reports its own typed error: {msgs:?}"
         );
-        assert!(!msgs
-            .iter()
-            .any(|m| matches!(m, ImportProgress::Error { import_type: None, .. })));
+        assert!(!msgs.iter().any(|m| matches!(
+            m,
+            ImportProgress::Error {
+                import_type: None,
+                ..
+            }
+        )));
         // The import continued past the first failure.
         assert!(msgs.iter().any(|m| matches!(
             m,

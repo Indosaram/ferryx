@@ -1,7 +1,7 @@
 use ferryx_lib::{daemon::server::DaemonServer, remote::server::create_remote_router};
 use futures_util::FutureExt;
-use std::time::Duration;
 use serde_json::{json, Value};
+use std::time::Duration;
 #[path = "support/private_supervisor.rs"]
 mod supervisor;
 
@@ -10,13 +10,22 @@ async fn response(request: reqwest::RequestBuilder, expected: u16) -> Value {
     let status = response.status().as_u16();
     let body = response.text().await.unwrap();
     assert_eq!(status, expected, "HTTP body: {body}");
-    if body.is_empty() { Value::Null } else { serde_json::from_str(&body).unwrap() }
+    if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&body).unwrap()
+    }
 }
 
 async fn shell_proof(backend: &ferryx_lib::terminal::TerminalService, id: &str) -> (u32, String) {
     let (_, mut output) = backend.attach(id).unwrap();
     // The output sentinel is assembled by printf, so echoed input cannot satisfy it.
-    backend.write_input(id, b"printf '\\nA09_%s:%s:%s:END\\nA09_%s:%s:END\\n' PROOF \"$$\" \"$PWD\" SHELL \"$0\"\r").unwrap();
+    backend
+        .write_input(
+            id,
+            b"printf '\\nA09_%s:%s:%s:END\\nA09_%s:%s:END\\n' PROOF \"$$\" \"$PWD\" SHELL \"$0\"\r",
+        )
+        .unwrap();
     let proof = tokio::time::timeout(Duration::from_secs(10), async {
         let mut bytes = Vec::new();
         loop {
@@ -25,17 +34,30 @@ async fn shell_proof(backend: &ferryx_lib::terminal::TerminalService, id: &str) 
             if let Some((_, tail)) = text.split_once("A09_PROOF:") {
                 if let Some((proof, _)) = tail.split_once(":END") {
                     let (pid, cwd) = proof.split_once(':').unwrap();
-                    let Some((_, shell)) = text.split_once("A09_SHELL:") else { continue; };
-                    let Some((shell, _)) = shell.split_once(":END") else { continue; };
-                    let plan = ferryx_lib::terminal::shell::resolve_shell_command_pure(None,
-                        ferryx_lib::terminal::shell::TargetPlatform::CURRENT, |_| false, |key| std::env::var(key).ok());
-                    assert_eq!(std::path::Path::new(shell.trim_start_matches('-')).file_name(), std::path::Path::new(&plan.program).file_name());
+                    let Some((_, shell)) = text.split_once("A09_SHELL:") else {
+                        continue;
+                    };
+                    let Some((shell, _)) = shell.split_once(":END") else {
+                        continue;
+                    };
+                    let plan = ferryx_lib::terminal::shell::resolve_shell_command_pure(
+                        None,
+                        ferryx_lib::terminal::shell::TargetPlatform::CURRENT,
+                        |_| false,
+                        |key| std::env::var(key).ok(),
+                    );
+                    assert_eq!(
+                        std::path::Path::new(shell.trim_start_matches('-')).file_name(),
+                        std::path::Path::new(&plan.program).file_name()
+                    );
                     eprintln!("A09 native shell resolver session={id} shell={shell}");
                     return (pid.parse::<u32>().unwrap(), cwd.to_owned());
                 }
             }
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(backend.get_session(id).unwrap().pid(), Some(proof.0));
     eprintln!("A09 shell session={id} pid={} cwd={}", proof.0, proof.1);
     proof
@@ -43,7 +65,9 @@ async fn shell_proof(backend: &ferryx_lib::terminal::TerminalService, id: &str) 
 
 #[tokio::test]
 async fn machine_session_creation_uses_owner() {
-    if supervisor::run("machine_session_creation_uses_owner").await { return; }
+    if supervisor::run("machine_session_creation_uses_owner").await {
+        return;
+    }
     let (root, owner, token, repo) = tokio::task::spawn_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("project");
@@ -72,7 +96,14 @@ async fn machine_session_creation_uses_owner() {
     let addr = listener.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let router = create_remote_router(state.clone());
-    let task = tokio::spawn(async move { axum::serve(listener, router).with_graceful_shutdown(async { let _ = stopped.await; }).await.unwrap(); });
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
     let result = std::panic::AssertUnwindSafe(async {
         let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(40)).build().unwrap();
         let project_response = client.post(format!("http://{addr}/api/v1/workspace/projects")).bearer_auth(&token).body(serde_json::json!({"requestId":uuid::Uuid::new_v4().to_string(),"repoPath":repo}).to_string()).send().await.unwrap();
@@ -203,7 +234,11 @@ async fn machine_session_creation_uses_owner() {
     drop(state);
     drop(owner);
     assert!(tokio::net::TcpStream::connect(addr).await.is_err());
-    tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
+    tokio::task::spawn_blocking(move || root.close().unwrap())
+        .await
+        .unwrap();
     eprintln!("A09 cleanup: private listener joined; owned sessions closed; private root removed");
-    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }

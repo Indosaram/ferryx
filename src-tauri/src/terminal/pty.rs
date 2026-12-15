@@ -97,9 +97,9 @@ fn close_fence_for(grace: Duration) -> Duration {
 /// This bounds the executor stall to one append, not the whole spawn: making the spawn fully async
 /// is the caller's shape (`session_service`), not this one.
 fn run_admission_io<T>(operation: impl FnOnce() -> T) -> T {
-    if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
-        handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-    }) {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
         return tokio::task::block_in_place(operation);
     }
     operation()
@@ -120,10 +120,7 @@ where
 /// shells (cmd.exe, PowerShell, pwsh) ignore these variables entirely, so an override written
 /// into a Windows pane would be dead logic. The platform decision is a parameter so it stays
 /// testable from every host.
-fn utf8_locale_override_for<E>(
-    get_env: E,
-    is_windows: bool,
-) -> Option<(&'static str, &'static str)>
+fn utf8_locale_override_for<E>(get_env: E, is_windows: bool) -> Option<(&'static str, &'static str)>
 where
     E: Fn(&'static str) -> Option<std::ffi::OsString>,
 {
@@ -224,7 +221,8 @@ pub fn apply_session_env(
 /// the extension enables TCP only when it has a usable port *and* a token.
 #[cfg(not(unix))]
 fn apply_agent_state_tcp_env(cmd: &mut CommandBuilder) {
-    let Ok(record) = std::fs::read_to_string(crate::daemon::get_agent_state_rendezvous_path()) else {
+    let Ok(record) = std::fs::read_to_string(crate::daemon::get_agent_state_rendezvous_path())
+    else {
         return;
     };
     let Some((port, token)) = parse_agent_state_rendezvous(&record) else {
@@ -295,7 +293,10 @@ mod agent_state_rendezvous_tests {
         cmd.env("HERDR_PANE_ID", "herdr-pane-3");
         super::apply_herdr_env(&mut cmd, "session-42", "/tmp/rorca-501/agent-state.sock");
         let get = |key: &str| cmd.get_env(key).and_then(|v| v.to_str()).map(str::to_owned);
-        assert_eq!(get("HERDR_SOCKET_PATH").as_deref(), Some("/run/user/herdr.sock"));
+        assert_eq!(
+            get("HERDR_SOCKET_PATH").as_deref(),
+            Some("/run/user/herdr.sock")
+        );
         assert_eq!(get("HERDR_PANE_ID").as_deref(), Some("herdr-pane-3"));
     }
 
@@ -320,7 +321,10 @@ mod agent_state_rendezvous_tests {
 
         // A token without a usable port is the other half.
         assert_eq!(parse_agent_state_rendezvous("\ntoken-abc\n"), None);
-        assert_eq!(parse_agent_state_rendezvous("not-a-port\ntoken-abc\n"), None);
+        assert_eq!(
+            parse_agent_state_rendezvous("not-a-port\ntoken-abc\n"),
+            None
+        );
         assert_eq!(parse_agent_state_rendezvous("0\ntoken-abc\n"), None);
         assert_eq!(parse_agent_state_rendezvous("70000\ntoken-abc\n"), None);
 
@@ -341,7 +345,9 @@ pub(crate) struct ResolvedSpawnContext {
 #[cfg(test)]
 impl ResolvedSpawnContext {
     fn apply(&self, command: &mut CommandBuilder, session_id: &str) {
-        command.cwd(crate::daemon::session_service::normalize_process_cwd(&self.cwd));
+        command.cwd(crate::daemon::session_service::normalize_process_cwd(
+            &self.cwd,
+        ));
         // A plain-root shell must not inherit the daemon's own managed identity.
         command.env_remove("FERRYX_WORKSPACE_ID");
         apply_session_env(
@@ -514,22 +520,37 @@ mod vault_env_tests {
             )
             .expect("spawn source pane");
 
-        let export = source.export_session(&session_id).expect("export source pane");
+        let export = source
+            .export_session(&session_id)
+            .expect("export source pane");
         let snapshot = export.snapshot();
-        assert_eq!(snapshot.vault_principal.as_deref(), Some(principal.as_str()));
+        assert_eq!(
+            snapshot.vault_principal.as_deref(),
+            Some(principal.as_str())
+        );
         let wire = serde_json::to_string(&snapshot).expect("serialize handover snapshot");
         assert!(wire.contains(&principal));
         assert!(!wire.contains("handover-capability-must-not-serialize"));
         assert!(!wire.contains("capability"));
 
         let successor = super::PtyManager::new();
-        successor.expect_transferred_owner(snapshot).expect("owner record");
-        let _successor_rx = successor.adopt_transferred_export(export).expect("successor adopts");
+        successor
+            .expect_transferred_owner(snapshot)
+            .expect("owner record");
+        let _successor_rx = successor
+            .adopt_transferred_export(export)
+            .expect("successor adopts");
         let adopted = successor.get_session(&session_id).expect("adopted session");
         assert_eq!(adopted.vault_principal(), Some(principal.as_str()));
-        assert!(adopted.claim_vault_revocation(), "successor must own the final revocation");
+        assert!(
+            adopted.claim_vault_revocation(),
+            "successor must own the final revocation"
+        );
         assert!(!adopted.claim_vault_revocation(), "one revocation only");
-        source.close_session(&session_id).await.expect("close source pane");
+        source
+            .close_session(&session_id)
+            .await
+            .expect("close source pane");
     }
 
     #[cfg(unix)]
@@ -557,11 +578,17 @@ mod vault_env_tests {
             )
             .expect("spawn source pane");
 
-        let export = source.export_session(&session_id).expect("export source pane");
+        let export = source
+            .export_session(&session_id)
+            .expect("export source pane");
         let snapshot = export.snapshot();
         let successor = super::PtyManager::new();
-        successor.expect_transferred_owner(snapshot).expect("owner record");
-        let _successor_rx = successor.adopt_transferred_export(export).expect("successor adopts");
+        successor
+            .expect_transferred_owner(snapshot)
+            .expect("owner record");
+        let _successor_rx = successor
+            .adopt_transferred_export(export)
+            .expect("successor adopts");
 
         // The token never crosses the handover, so the successor's revocation must be issued from
         // the principal alone. Requiring the token here consumed the one-shot claim and returned
@@ -576,7 +603,10 @@ mod vault_env_tests {
         // The claim is still one-shot, so a later exit path cannot revoke the same principal twice.
         successor.revoke_vault_capability(&adopted);
         assert_eq!(successor.vault_revocations().len(), 1);
-        source.close_session(&session_id).await.expect("close source pane");
+        source
+            .close_session(&session_id)
+            .await
+            .expect("close source pane");
     }
 
     #[cfg(unix)]
@@ -640,13 +670,24 @@ mod preparation_context_tests {
         context.apply(&mut command, "backend-id");
         assert_eq!(
             command.get_cwd().unwrap().to_str().unwrap(),
-            crate::daemon::session_service::normalize_process_cwd(&cwd).to_str().unwrap()
+            crate::daemon::session_service::normalize_process_cwd(&cwd)
+                .to_str()
+                .unwrap()
         );
         assert_eq!(
-            command.get_env("FERRYX_WORKTREE_PATH").unwrap().to_str().unwrap(),
-            crate::daemon::session_service::normalize_process_cwd(root.path()).to_str().unwrap()
+            command
+                .get_env("FERRYX_WORKTREE_PATH")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            crate::daemon::session_service::normalize_process_cwd(root.path())
+                .to_str()
+                .unwrap()
         );
-        assert_eq!(command.get_env("FERRYX_WORKSPACE_ID").unwrap(), "managed-ws");
+        assert_eq!(
+            command.get_env("FERRYX_WORKSPACE_ID").unwrap(),
+            "managed-ws"
+        );
         assert_eq!(command.get_env("FERRYX_SESSION_ID").unwrap(), "backend-id");
         assert_eq!(command.get_env("PATH").unwrap(), "inherited-path");
         assert_eq!(command.get_argv(), &["shell", "custom-argument"]);
@@ -726,7 +767,14 @@ pub struct PtyManager {
     /// takes it ([`Self::take_keeper_output`]). A keeper pane's output carries log offsets and
     /// in-band seams, which the `Vec<u8>` receiver every spawn returns cannot.
     #[cfg(unix)]
-    keeper_outputs: Arc<Mutex<HashMap<String, tokio::sync::mpsc::Receiver<crate::daemon::keeper_session::KeeperOutput>>>>,
+    keeper_outputs: Arc<
+        Mutex<
+            HashMap<
+                String,
+                tokio::sync::mpsc::Receiver<crate::daemon::keeper_session::KeeperOutput>,
+            >,
+        >,
+    >,
     /// Single manager-level lifecycle watcher state (spawned lazily on 0->1, exits when empty).
     lifecycle_watcher_running: Arc<std::sync::atomic::AtomicBool>,
     lifecycle_wake: Arc<tokio::sync::Notify>,
@@ -759,9 +807,9 @@ impl PtyManager {
             output_hub: Arc::new(RwLock::new(None)),
             #[cfg(unix)]
             keeper: Arc::new(RwLock::new(None)),
-            agent_integration: Arc::new(crate::daemon::agent_extension::AgentIntegration::in_memory(
-                true,
-            )),
+            agent_integration: Arc::new(
+                crate::daemon::agent_extension::AgentIntegration::in_memory(true),
+            ),
             vault_revoker: None,
             #[cfg(test)]
             vault_revocations: Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -895,7 +943,8 @@ impl PtyManager {
         rows: u16,
     ) -> Result<(String, mpsc::Receiver<Vec<u8>>), PtyError> {
         let session_id = Uuid::new_v4().to_string();
-        let rx = self.spawn_with_id_and_worktree(session_id.clone(), cmd, cols, rows, None, None)?;
+        let rx =
+            self.spawn_with_id_and_worktree(session_id.clone(), cmd, cols, rows, None, None)?;
         Ok((session_id, rx))
     }
 
@@ -969,7 +1018,13 @@ impl PtyManager {
         vault_env: Option<VaultSessionEnv>,
     ) -> Result<(String, mpsc::Receiver<Vec<u8>>), PtyError> {
         self.spawn_in_worktree_resolved_with_pane_env(
-            session_id, cmd, cols, rows, canonical_worktree, workspace_id, vault_env,
+            session_id,
+            cmd,
+            cols,
+            rows,
+            canonical_worktree,
+            workspace_id,
+            vault_env,
             super::spawn_env::PaneEnvInputs::default(),
         )
     }
@@ -992,7 +1047,9 @@ impl PtyManager {
             &canonical_worktree.to_string_lossy(),
             workspace_id.as_deref(),
         );
-        let vault_metadata = vault_env.as_ref().map(|env| (env.principal.clone(), env.token.clone()));
+        let vault_metadata = vault_env
+            .as_ref()
+            .map(|env| (env.principal.clone(), env.token.clone()));
         apply_vault_env(&mut cmd, vault_env.as_ref());
         cmd.env("FERRYX_PTY_INCARNATION", Uuid::new_v4().to_string());
         let rx = self.spawn_with_path_policy(
@@ -1116,7 +1173,10 @@ impl PtyManager {
         let Some(hub) = hub else {
             return result;
         };
-        match (&result, dispatched.load(std::sync::atomic::Ordering::Acquire)) {
+        match (
+            &result,
+            dispatched.load(std::sync::atomic::Ordering::Acquire),
+        ) {
             (Ok(_), _) => {
                 if let Some(ledger) = hub.admission() {
                     // Acknowledged: no unanswered request remains for this key.
@@ -1171,7 +1231,8 @@ impl PtyManager {
         let _ = &dispatched;
         let incarnation = Uuid::new_v4().to_string();
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-        let create_mutation_id = super::qa_liveness::record_local_pty_create_request(&session_id, &incarnation);
+        let create_mutation_id =
+            super::qa_liveness::record_local_pty_create_request(&session_id, &incarnation);
         cmd.env("FERRYX_PTY_INCARNATION", &incarnation);
 
         // The agent extension reports state for the pane it runs in, so it needs the session
@@ -1233,7 +1294,8 @@ impl PtyManager {
         }
 
         pane_env.agent_integration_enabled = self.agent_integration.enabled();
-        let inherited: Vec<_> = cmd.iter_full_env_as_str()
+        let inherited: Vec<_> = cmd
+            .iter_full_env_as_str()
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect();
         let composed = super::spawn_env::compose_pane_env(&inherited, &pane_env, cfg!(windows));
@@ -1277,18 +1339,18 @@ impl PtyManager {
         if let Some(keeper) = self.keeper() {
             if keeper.ownership().routes_new_sessions_to_keeper() {
                 if let Some((principal, capability)) = vault_metadata.as_ref() {
-                    self.keeper_vault_sessions.lock().insert(
-                        session_id.clone(),
-                        (principal.clone(), capability.clone()),
-                    );
+                    self.keeper_vault_sessions
+                        .lock()
+                        .insert(session_id.clone(), (principal.clone(), capability.clone()));
                 }
-                let spec = crate::daemon::keeper_session::KeeperSpawnSpec::from_command_with_request_id(
-                    session_id.clone(),
-                    &cmd,
-                    cols,
-                    rows,
-                    request_id,
-                );
+                let spec =
+                    crate::daemon::keeper_session::KeeperSpawnSpec::from_command_with_request_id(
+                        session_id.clone(),
+                        &cmd,
+                        cols,
+                        rows,
+                        request_id,
+                    );
                 // From here the request can reach the keeper, so a failure may still fork.
                 dispatched.store(true, std::sync::atomic::Ordering::Release);
                 let (record, rx) = match keeper.spawn(&spec) {
@@ -1445,7 +1507,9 @@ impl PtyManager {
             rows,
             tx,
             worktree_path,
-            vault_principal: vault_metadata.as_ref().map(|(principal, _)| principal.clone()),
+            vault_principal: vault_metadata
+                .as_ref()
+                .map(|(principal, _)| principal.clone()),
             vault_capability: vault_metadata.map(|(_, capability)| capability),
         })?);
 
@@ -1467,7 +1531,14 @@ impl PtyManager {
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         super::qa_liveness::record_owned_pty_creation(&session);
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-        super::qa_liveness::record_local_pty_event(&session, "create", "delivery", serde_json::json!({"created": true, "mutationId":create_mutation_id}), created_identity, Ok(()));
+        super::qa_liveness::record_local_pty_event(
+            &session,
+            "create",
+            "delivery",
+            serde_json::json!({"created": true, "mutationId":create_mutation_id}),
+            created_identity,
+            Ok(()),
+        );
         self.drive_lifecycle_watcher(spawn_watcher);
         Ok(rx)
     }
@@ -1595,7 +1666,8 @@ impl PtyManager {
                         // going away must not end the child it handed over. A session handed back is
                         // re-checked when `resume_paused_readers` wakes the watcher.
                         Ok(None)
-                            if session.output_receiver_closed() && !session.is_pause_requested() =>
+                            if session.output_receiver_closed()
+                                && !session.is_pause_requested() =>
                         {
                             // Info, not debug: this branch closes (SIGHUP/SIGTERM) a shell that has not
                             // exited, so the log must say why.
@@ -1935,22 +2007,46 @@ impl PtyManager {
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         let session = self.get_session(session_id);
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-        let identity = session.as_ref().and_then(|session| session.qa_owned_identity().ok());
+        let identity = session
+            .as_ref()
+            .and_then(|session| session.qa_owned_identity().ok());
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         let close_mutation_id = session.as_ref().and_then(|session| {
-            super::qa_liveness::record_local_pty_event(session, "close", "request", serde_json::json!({"sessionId": session_id}), identity.clone(), Ok(()))
+            super::qa_liveness::record_local_pty_event(
+                session,
+                "close",
+                "request",
+                serde_json::json!({"sessionId": session_id}),
+                identity.clone(),
+                Ok(()),
+            )
         });
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         if session.is_none() {
-            super::qa_liveness::record_local_pty_missing_session(session_id, "close", Err("session not found".into()));
+            super::qa_liveness::record_local_pty_missing_session(
+                session_id,
+                "close",
+                Err("session not found".into()),
+            );
         }
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-        let result = self.close_authorized(session_id, TERM_GRACE_TIMEOUT, Arc::new(|| Ok(()))).await;
+        let result = self
+            .close_authorized(session_id, TERM_GRACE_TIMEOUT, Arc::new(|| Ok(())))
+            .await;
         #[cfg(not(all(feature = "local-split-qa", feature = "native-terminal")))]
-        let result = self.close_authorized(session_id, TERM_GRACE_TIMEOUT, Arc::new(|| Ok(()))).await;
+        let result = self
+            .close_authorized(session_id, TERM_GRACE_TIMEOUT, Arc::new(|| Ok(())))
+            .await;
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         if let Some(session) = session.as_ref() {
-            let _ = super::qa_liveness::record_local_pty_event(session, "close", "delivery", serde_json::json!({"closed": true, "mutationId": close_mutation_id}), identity.clone(), result.as_ref().map(|_| ()).map_err(ToString::to_string));
+            let _ = super::qa_liveness::record_local_pty_event(
+                session,
+                "close",
+                "delivery",
+                serde_json::json!({"closed": true, "mutationId": close_mutation_id}),
+                identity.clone(),
+                result.as_ref().map(|_| ()).map_err(ToString::to_string),
+            );
         }
         result
     }
@@ -2115,23 +2211,39 @@ impl PtyManager {
     pub fn write_input(&self, session_id: &str, data: &[u8]) -> Result<(), PtyError> {
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         super::qa_liveness::ensure_local_owner_control();
-        let session = self
-            .get_session(session_id)
-            .ok_or_else(|| {
-                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-                super::qa_liveness::record_local_pty_missing_session(session_id, "write", Err("session not found".into()));
-                PtyError::SessionNotFound(session_id.to_string())
-            })?;
+        let session = self.get_session(session_id).ok_or_else(|| {
+            #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
+            super::qa_liveness::record_local_pty_missing_session(
+                session_id,
+                "write",
+                Err("session not found".into()),
+            );
+            PtyError::SessionNotFound(session_id.to_string())
+        })?;
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         let identity = session.qa_owned_identity().ok();
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-        let mutation_id = super::qa_liveness::record_local_pty_event(&session, "write", "request", serde_json::json!({"bytes": data}), identity.clone(), Ok(()));
+        let mutation_id = super::qa_liveness::record_local_pty_event(
+            &session,
+            "write",
+            "request",
+            serde_json::json!({"bytes": data}),
+            identity.clone(),
+            Ok(()),
+        );
         #[cfg(not(all(feature = "local-split-qa", feature = "native-terminal")))]
         let result = session.write_input(data);
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         let result = session.write_input(data);
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-        super::qa_liveness::record_local_pty_event(&session, "write", "delivery", serde_json::json!({"bytesWritten": data.len(), "mutationId": mutation_id}), identity, result.as_ref().map(|_| ()).map_err(ToString::to_string));
+        super::qa_liveness::record_local_pty_event(
+            &session,
+            "write",
+            "delivery",
+            serde_json::json!({"bytesWritten": data.len(), "mutationId": mutation_id}),
+            identity,
+            result.as_ref().map(|_| ()).map_err(ToString::to_string),
+        );
         result
     }
 
@@ -2145,40 +2257,72 @@ impl PtyManager {
     pub fn kill(&self, session_id: &str) -> Result<(), PtyError> {
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         super::qa_liveness::ensure_local_owner_control();
-        let session = self
-            .get_session(session_id)
-            .ok_or_else(|| {
-                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-                super::qa_liveness::record_local_pty_missing_session(session_id, "kill", Err("session not found".into()));
-                PtyError::SessionNotFound(session_id.to_string())
-            })?;
+        let session = self.get_session(session_id).ok_or_else(|| {
+            #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
+            super::qa_liveness::record_local_pty_missing_session(
+                session_id,
+                "kill",
+                Err("session not found".into()),
+            );
+            PtyError::SessionNotFound(session_id.to_string())
+        })?;
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         let identity = session.qa_owned_identity().ok();
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-        let mutation_id = super::qa_liveness::record_local_pty_event(&session, "kill", "request", serde_json::json!({}), identity.clone(), Ok(()));
+        let mutation_id = super::qa_liveness::record_local_pty_event(
+            &session,
+            "kill",
+            "request",
+            serde_json::json!({}),
+            identity.clone(),
+            Ok(()),
+        );
         let result = session.kill();
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-        super::qa_liveness::record_local_pty_event(&session, "kill", "delivery", serde_json::json!({"mutationId": mutation_id}), identity, result.as_ref().map(|_| ()).map_err(ToString::to_string));
+        super::qa_liveness::record_local_pty_event(
+            &session,
+            "kill",
+            "delivery",
+            serde_json::json!({"mutationId": mutation_id}),
+            identity,
+            result.as_ref().map(|_| ()).map_err(ToString::to_string),
+        );
         result
     }
 
     pub fn signal(&self, session_id: &str, signal: TerminalSignal) -> Result<(), PtyError> {
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         super::qa_liveness::ensure_local_owner_control();
-        let session = self
-            .get_session(session_id)
-            .ok_or_else(|| {
-                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-                super::qa_liveness::record_local_pty_missing_session(session_id, "signal", Err("session not found".into()));
-                PtyError::SessionNotFound(session_id.to_string())
-            })?;
+        let session = self.get_session(session_id).ok_or_else(|| {
+            #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
+            super::qa_liveness::record_local_pty_missing_session(
+                session_id,
+                "signal",
+                Err("session not found".into()),
+            );
+            PtyError::SessionNotFound(session_id.to_string())
+        })?;
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         let identity = session.qa_owned_identity().ok();
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-        let mutation_id = super::qa_liveness::record_local_pty_event(&session, "signal", "request", serde_json::json!({"signal": format!("{signal:?}")}), identity.clone(), Ok(()));
+        let mutation_id = super::qa_liveness::record_local_pty_event(
+            &session,
+            "signal",
+            "request",
+            serde_json::json!({"signal": format!("{signal:?}")}),
+            identity.clone(),
+            Ok(()),
+        );
         let result = session.signal(signal);
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-        super::qa_liveness::record_local_pty_event(&session, "signal", "delivery", serde_json::json!({"signal": format!("{signal:?}"), "mutationId": mutation_id}), identity, result.as_ref().map(|_| ()).map_err(ToString::to_string));
+        super::qa_liveness::record_local_pty_event(
+            &session,
+            "signal",
+            "delivery",
+            serde_json::json!({"signal": format!("{signal:?}"), "mutationId": mutation_id}),
+            identity,
+            result.as_ref().map(|_| ()).map_err(ToString::to_string),
+        );
         result
     }
 
@@ -2337,8 +2481,12 @@ impl PtyManager {
     }
 
     /// The publish ack of `session_id`'s output channel, for the task that pumps it into the hub.
-    pub(crate) fn take_publish_ack(&self, session_id: &str) -> Option<super::session::OutputPublishAck> {
-        self.get_session(session_id).map(|session| session.take_publish_ack())
+    pub(crate) fn take_publish_ack(
+        &self,
+        session_id: &str,
+    ) -> Option<super::session::OutputPublishAck> {
+        self.get_session(session_id)
+            .map(|session| session.take_publish_ack())
     }
 
     /// Resumes readers for all registered sessions that were paused.
@@ -2364,7 +2512,9 @@ impl PtyManager {
     /// Non-unix stub for `export_session`.
     #[cfg(not(unix))]
     pub fn export_session(&self, _session_id: &str) -> Result<(), PtyError> {
-        Err(PtyError::Other("PTY export is only supported on Unix".into()))
+        Err(PtyError::Other(
+            "PTY export is only supported on Unix".into(),
+        ))
     }
 
     /// Adopts an exported PTY session into this manager without spawning a command (design doc section 11 'PtyManager adoption').
@@ -2379,11 +2529,7 @@ impl PtyManager {
         snapshot: PtySessionSnapshot,
     ) -> Result<mpsc::Receiver<Vec<u8>>, PtyError> {
         let hub = self.output_hub.read().clone();
-        self.adopt_transferred_session_with_hub(
-            master,
-            snapshot,
-            hub.as_deref(),
-        )
+        self.adopt_transferred_session_with_hub(master, snapshot, hub.as_deref())
     }
 
     /// Adopts a transferred session with an explicit `TerminalOutputHub` reference.
@@ -2396,11 +2542,19 @@ impl PtyManager {
     ) -> Result<mpsc::Receiver<Vec<u8>>, PtyError> {
         let session_id = snapshot.session_id.clone();
         let mut owners = self.transfer_owners.lock();
-        let expected = owners.get(&session_id).ok_or_else(|| PtyError::Other(
-            format!("No authoritative predecessor identity for '{session_id}'; source retained")))?;
+        let expected = owners.get(&session_id).ok_or_else(|| {
+            PtyError::Other(format!(
+                "No authoritative predecessor identity for '{session_id}'; source retained"
+            ))
+        })?;
         validate_transfer_identity(expected, &snapshot)?;
         let mut registry = self.sessions.write();
-        if snapshot.incarnation.as_deref().map(str::is_empty).unwrap_or(true) {
+        if snapshot
+            .incarnation
+            .as_deref()
+            .map(str::is_empty)
+            .unwrap_or(true)
+        {
             return Err(PtyError::Other(format!(
                 "PTY session '{session_id}' has no verifiable incarnation; source ownership retained"
             )));
@@ -2463,10 +2617,18 @@ impl PtyManager {
 
     #[cfg(unix)]
     pub fn expect_transferred_owner(&self, expected: PtySessionSnapshot) -> Result<(), PtyError> {
-        if expected.incarnation.as_ref().is_none_or(|value| value.is_empty()) {
-            return Err(PtyError::Other("Predecessor identity lacks an incarnation".into()));
+        if expected
+            .incarnation
+            .as_ref()
+            .is_none_or(|value| value.is_empty())
+        {
+            return Err(PtyError::Other(
+                "Predecessor identity lacks an incarnation".into(),
+            ));
         }
-        self.transfer_owners.lock().insert(expected.session_id.clone(), expected);
+        self.transfer_owners
+            .lock()
+            .insert(expected.session_id.clone(), expected);
         Ok(())
     }
 
@@ -2479,10 +2641,13 @@ impl PtyManager {
     }
 
     pub async fn relinquish_transferred_session(&self, session_id: &str) -> Result<(), PtyError> {
-        let session = self.get_session(session_id)
+        let session = self
+            .get_session(session_id)
             .ok_or_else(|| PtyError::SessionNotFound(session_id.into()))?;
         if !session.begin_closing() {
-            return Err(PtyError::Other("Successor relinquish conflicts with session teardown".into()));
+            return Err(PtyError::Other(
+                "Successor relinquish conflicts with session teardown".into(),
+            ));
         }
         // The child keeps running under the other daemon (the predecessor after an aborted
         // adoption, the successor after a commit); the writer dropped below must not send it EOF.
@@ -2490,8 +2655,11 @@ impl PtyManager {
         session.release_paused_reader();
         session.close_output();
         if let Some(reader) = session.take_reader_task() {
-            tokio::time::timeout(READER_SHUTDOWN_TIMEOUT, reader).await
-                .map_err(|_| PtyError::Other("Successor reader relinquish was not acknowledged".into()))?
+            tokio::time::timeout(READER_SHUTDOWN_TIMEOUT, reader)
+                .await
+                .map_err(|_| {
+                    PtyError::Other("Successor reader relinquish was not acknowledged".into())
+                })?
                 .map_err(|error| PtyError::Other(error.to_string()))?;
         }
         session.close_io();
@@ -2505,12 +2673,20 @@ impl PtyManager {
 }
 
 #[cfg(unix)]
-fn validate_transfer_identity(expected: &PtySessionSnapshot, actual: &PtySessionSnapshot) -> Result<(), PtyError> {
-    if expected.session_id != actual.session_id || expected.incarnation.is_none()
-        || expected.incarnation != actual.incarnation || expected.pid != actual.pid
-        || expected.pgid != actual.pgid || expected.worktree_path != actual.worktree_path
+fn validate_transfer_identity(
+    expected: &PtySessionSnapshot,
+    actual: &PtySessionSnapshot,
+) -> Result<(), PtyError> {
+    if expected.session_id != actual.session_id
+        || expected.incarnation.is_none()
+        || expected.incarnation != actual.incarnation
+        || expected.pid != actual.pid
+        || expected.pgid != actual.pgid
+        || expected.worktree_path != actual.worktree_path
     {
-        return Err(PtyError::Other("Transferred identity domain differs from authoritative owner; source retained".into()));
+        return Err(PtyError::Other(
+            "Transferred identity domain differs from authoritative owner; source retained".into(),
+        ));
     }
     Ok(())
 }
@@ -2536,7 +2712,10 @@ mod tests {
     fn assert_close_completed(result: Result<(), PtyError>, context: &str) {
         if let Err(error) = result {
             let message = error.to_string();
-            assert!(message.contains(REAP_DEADLINE_REPORT), "{context}: {message}");
+            assert!(
+                message.contains(REAP_DEADLINE_REPORT),
+                "{context}: {message}"
+            );
         }
     }
 
@@ -2609,9 +2788,7 @@ mod tests {
         let deadline = std::time::Instant::now() + LOAD_TOLERANT_BOUND;
         loop {
             let mut status: libc::c_int = 0;
-            let reaped = unsafe {
-                libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG)
-            };
+            let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
             if reaped == pid as libc::pid_t {
                 return true;
             }
@@ -2632,15 +2809,22 @@ mod tests {
     async fn adopted_session_keeps_its_slave_tty_name() {
         let source = super::PtyManager::new();
         let successor = super::PtyManager::new();
-        let (id, _output) = source.spawn(portable_pty::CommandBuilder::new("/bin/sh"), 80, 24).unwrap();
+        let (id, _output) = source
+            .spawn(portable_pty::CommandBuilder::new("/bin/sh"), 80, 24)
+            .unwrap();
         let spawned = source.get_session(&id).unwrap().slave_tty_name();
         assert!(spawned.is_some(), "a spawned session knows its slave tty");
         let export = source.export_session(&id).unwrap();
-        successor.expect_transferred_owner(export.snapshot()).unwrap();
+        successor
+            .expect_transferred_owner(export.snapshot())
+            .unwrap();
         let _adopted_output = successor.adopt_transferred_export(export).unwrap();
         let adopted = successor.get_session(&id).unwrap().slave_tty_name();
         let _ = successor.close_session(&id).await;
-        assert_eq!(adopted, spawned, "the adopted session must keep the same slave tty");
+        assert_eq!(
+            adopted, spawned,
+            "the adopted session must keep the same slave tty"
+        );
     }
 
     #[tokio::test]
@@ -2657,12 +2841,12 @@ mod tests {
         let (id, mut output) = source.spawn(command, 80, 24).unwrap();
         #[cfg(unix)]
         {
-        let export = source.export_session(&id).unwrap();
-        let mut expected = export.snapshot();
-        expected.incarnation = Some("wrong-owner".into());
-        successor.expect_transferred_owner(expected).unwrap();
-        assert!(successor.adopt_transferred_export(export).is_err());
-        assert_eq!(source.resume_paused_readers(), 1);
+            let export = source.export_session(&id).unwrap();
+            let mut expected = export.snapshot();
+            expected.incarnation = Some("wrong-owner".into());
+            successor.expect_transferred_owner(expected).unwrap();
+            assert!(successor.adopt_transferred_export(export).is_err());
+            assert_eq!(source.resume_paused_readers(), 1);
         }
         #[cfg(not(unix))]
         assert!(source.export_session(&id).is_err());
@@ -2670,8 +2854,12 @@ mod tests {
             let mut bytes = Vec::new();
             while let Some(chunk) = output.recv().await {
                 bytes.extend_from_slice(&chunk);
-                if bytes.windows(b"REJECTED_SOURCE_USABLE".len())
-                    .any(|window| window == b"REJECTED_SOURCE_USABLE") { return; }
+                if bytes
+                    .windows(b"REJECTED_SOURCE_USABLE".len())
+                    .any(|window| window == b"REJECTED_SOURCE_USABLE")
+                {
+                    return;
+                }
             }
             panic!("source output ended before marker");
         };
@@ -2685,17 +2873,24 @@ mod tests {
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::join!(observed, trigger);
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         source.close_session(&id).await.unwrap();
     }
 
     #[test]
     fn pane_liveness_identity_rejects_wrong_incarnation_and_domain() {
         let expected = crate::terminal::session::PtySessionSnapshot {
-            session_id: "session".into(), incarnation: Some("owner-a".into()),
-            pid: Some(1), pgid: Some(1), cols: 80, rows: 24,
+            session_id: "session".into(),
+            incarnation: Some("owner-a".into()),
+            pid: Some(1),
+            pgid: Some(1),
+            cols: 80,
+            rows: 24,
             worktree_path: Some(std::path::PathBuf::from("workspace")),
-            state: crate::terminal::PtySessionState::Running, hub_snapshot: None,
+            state: crate::terminal::PtySessionState::Running,
+            hub_snapshot: None,
             suspension_receipt: None,
             vault_principal: None,
         };
@@ -2707,7 +2902,6 @@ mod tests {
         assert!(super::validate_transfer_identity(&expected, &export).is_err());
         assert!(super::validate_transfer_identity(&expected, &expected).is_ok());
     }
-
 
     /// run-q08 Q08: two consecutive aborted handovers (MissingFdKind, then GetsocknameMismatch)
     /// left the predecessor with SESSION_NOT_FOUND for its local session. Each abort makes the
@@ -2722,16 +2916,30 @@ mod tests {
             .expect("spawn PTY session");
         for round in 1..=2 {
             let candidate = super::PtyManager::new();
-            let export = source.export_session(&id).expect("predecessor exports its session");
-            candidate.expect_transferred_owner(export.snapshot()).expect("owner record");
-            let _adopted = candidate.adopt_transferred_export(export).expect("candidate adopts");
+            let export = source
+                .export_session(&id)
+                .expect("predecessor exports its session");
+            candidate
+                .expect_transferred_owner(export.snapshot())
+                .expect("owner record");
+            let _adopted = candidate
+                .adopt_transferred_export(export)
+                .expect("candidate adopts");
             candidate
                 .relinquish_transferred_session(&id)
                 .await
-                .unwrap_or_else(|error| panic!("round {round}: candidate relinquish failed: {error}"));
-            assert_eq!(source.resume_paused_readers(), 1, "round {round}: predecessor resumes the session");
+                .unwrap_or_else(|error| {
+                    panic!("round {round}: candidate relinquish failed: {error}")
+                });
+            assert_eq!(
+                source.resume_paused_readers(),
+                1,
+                "round {round}: predecessor resumes the session"
+            );
         }
-        let third = source.export_session(&id).expect("a third transfer still exports the session");
+        let third = source
+            .export_session(&id)
+            .expect("a third transfer still exports the session");
         drop(third);
         assert_eq!(source.resume_paused_readers(), 1);
         source
@@ -2741,7 +2949,10 @@ mod tests {
             let mut bytes = Vec::new();
             while let Some(chunk) = output.recv().await {
                 bytes.extend_from_slice(&chunk);
-                if bytes.windows(b"AFTER_ABORTS_SERVED".len()).any(|w| w == b"AFTER_ABORTS_SERVED") {
+                if bytes
+                    .windows(b"AFTER_ABORTS_SERVED".len())
+                    .any(|w| w == b"AFTER_ABORTS_SERVED")
+                {
                     return Ok(());
                 }
             }
@@ -2749,15 +2960,24 @@ mod tests {
         })
         .await
         .expect("bounded wait for the marker");
-        assert!(served.is_ok(), "the predecessor's shell ended after the aborts: {served:?}");
-        assert!(source.get_session(&id).is_some(), "the predecessor still owns the session");
+        assert!(
+            served.is_ok(),
+            "the predecessor's shell ended after the aborts: {served:?}"
+        );
+        assert!(
+            source.get_session(&id).is_some(),
+            "the predecessor still owns the session"
+        );
         source.close_session(&id).await.ok();
     }
 
     #[tokio::test]
     async fn pane_liveness_reader_rollback_missing_successor_cannot_acknowledge() {
         let successor = super::PtyManager::new();
-        assert!(successor.relinquish_transferred_session("not-owned").await.is_err());
+        assert!(successor
+            .relinquish_transferred_session("not-owned")
+            .await
+            .is_err());
     }
 
     /// 2026-10-27: a predecessor letting go of 14 handed-over quiet shells timed out on 11 of them
@@ -2776,16 +2996,28 @@ mod tests {
         // `sleep 30` writes nothing, so once the reader issued its read it can only be in `poll`.
         let deadline = tokio::time::Instant::now() + LOAD_TOLERANT_BOUND;
         while session.reader_phase() != "before-read" {
-            assert!(tokio::time::Instant::now() < deadline, "the reader never issued its first read");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the reader never issued its first read"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let export = manager.export_session(&id).expect("export pauses the reader");
+        let export = manager
+            .export_session(&id)
+            .expect("export pauses the reader");
         manager
             .relinquish_transferred_session(&id)
             .await
             .expect("the polling reader of a silent session acknowledges the relinquish");
-        assert!(!manager.has_session(&id), "the relinquished session leaves the registry");
-        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, 0, "the relinquish must not end the shell");
+        assert!(
+            !manager.has_session(&id),
+            "the relinquished session leaves the registry"
+        );
+        assert_eq!(
+            unsafe { libc::kill(pid as i32, 0) },
+            0,
+            "the relinquish must not end the shell"
+        );
         unsafe {
             libc::kill(pid as i32, libc::SIGKILL);
         }
@@ -2803,7 +3035,9 @@ mod tests {
         let cmd = CommandBuilder::new("/bin/sh");
         let (session_id, _rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
 
-        let session = manager.get_session(&session_id).expect("session registered");
+        let session = manager
+            .get_session(&session_id)
+            .expect("session registered");
         assert!(
             !session.is_reader_finished(),
             "a freshly spawned session must have a live reader"
@@ -2822,7 +3056,10 @@ mod tests {
         session.keep_writer_from_sending_eof();
         session.close_io();
         let failed = manager.export_session(&session_id);
-        assert!(failed.is_err(), "exporting a session with no master must fail");
+        assert!(
+            failed.is_err(),
+            "exporting a session with no master must fail"
+        );
         assert!(
             !session.is_reader_finished(),
             "a FAILED export must leave the reader running: this session is staying with the \
@@ -2847,7 +3084,9 @@ mod tests {
         let (session_id, mut rx) = manager
             .spawn(CommandBuilder::new("/bin/sh"), 80, 24)
             .expect("spawn PTY session");
-        let session = manager.get_session(&session_id).expect("session registered");
+        let session = manager
+            .get_session(&session_id)
+            .expect("session registered");
 
         // Force the export to fail the way it fails in the field: the master descriptor is gone.
         // No EOF from the dropped writer, so the shell cannot end the reader by exiting before the
@@ -2855,7 +3094,10 @@ mod tests {
         session.keep_writer_from_sending_eof();
         session.close_io();
         let failed = manager.export_session(&session_id);
-        assert!(failed.is_err(), "exporting a session with no master must fail");
+        assert!(
+            failed.is_err(),
+            "exporting a session with no master must fail"
+        );
         assert!(
             !session.is_reader_finished(),
             "a failed export must leave the reader running"
@@ -2865,7 +3107,10 @@ mod tests {
             .await
             .expect("close must be bounded");
         assert_close_completed(close, "a session whose export failed must still close");
-        assert!(!manager.has_session(&session_id), "a closed session leaves the registry");
+        assert!(
+            !manager.has_session(&session_id),
+            "a closed session leaves the registry"
+        );
 
         // The reader holds the last output sender, so this channel closing is the exact moment the
         // reader thread exited - an event to await, not a delay to wait out.
@@ -2874,7 +3119,10 @@ mod tests {
         })
         .await;
         assert!(ended.is_ok(), "close left the reader running");
-        assert!(session.is_reader_finished(), "close must end the session's reader");
+        assert!(
+            session.is_reader_finished(),
+            "close must end the session's reader"
+        );
     }
 
     /// Regression: a close must end the reader even when it does not own the reader's join handle.
@@ -2889,19 +3137,27 @@ mod tests {
         let (session_id, mut rx) = manager
             .spawn(CommandBuilder::new("/bin/sh"), 80, 24)
             .expect("spawn PTY session");
-        let session = manager.get_session(&session_id).expect("session registered");
+        let session = manager
+            .get_session(&session_id)
+            .expect("session registered");
 
         // Stand in for the lifecycle watcher: take the handle before the close, exactly as
         // `start_lifecycle_watcher` does, and keep it out of the close path's reach. Dropping a
         // JoinHandle detaches, so the reader keeps running - which is the point.
         let taken = session.take_reader_task();
-        assert!(taken.is_some(), "a spawned session's reader handle is takeable");
+        assert!(
+            taken.is_some(),
+            "a spawned session's reader handle is takeable"
+        );
 
         let close = tokio::time::timeout(LOAD_TOLERANT_BOUND, manager.close_session(&session_id))
             .await
             .expect("close must be bounded");
         assert_close_completed(close, "close must not report a reader that would not stop");
-        assert!(!manager.has_session(&session_id), "a closed session leaves the registry");
+        assert!(
+            !manager.has_session(&session_id),
+            "a closed session leaves the registry"
+        );
         assert!(
             session.is_reader_finished(),
             "close must end the reader even when the join handle was taken from it"
@@ -2910,7 +3166,10 @@ mod tests {
             while rx.recv().await.is_some() {}
         })
         .await;
-        assert!(ended.is_ok(), "close left the reader holding the output sender");
+        assert!(
+            ended.is_ok(),
+            "close left the reader holding the output sender"
+        );
         drop(taken);
     }
 
@@ -2921,9 +3180,13 @@ mod tests {
         let manager = PtyManager::new();
         let cmd = CommandBuilder::new("/bin/sh");
         let (session_id, _rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
-        let session = manager.get_session(&session_id).expect("session registered");
+        let session = manager
+            .get_session(&session_id)
+            .expect("session registered");
 
-        let export = manager.export_session(&session_id).expect("export succeeds");
+        let export = manager
+            .export_session(&session_id)
+            .expect("export succeeds");
 
         // Crucial invariant: reader must NOT be finished, because that is the exact predicate
         // the lifecycle watcher uses to close and kill the child process.
@@ -2933,7 +3196,9 @@ mod tests {
         );
 
         // Write input to trigger reader activity so it observes pause_requested
-        manager.write_input(&session_id, b"\n").expect("write input to session");
+        manager
+            .write_input(&session_id, b"\n")
+            .expect("write input to session");
 
         // Await the reader's own act - it parks only once the export and the input have reached it -
         // under a bound that reports a regression instead of hanging on one, not one that grades a
@@ -2947,7 +3212,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(paused, "the reader never parked after the export and the input");
+        assert!(
+            paused,
+            "the reader never parked after the export and the input"
+        );
 
         drop(export);
         let _ = manager.close_session(&session_id).await;
@@ -2979,7 +3247,9 @@ mod tests {
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.args(["-c", "exec yes"]);
         let (session_id, mut rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
-        let session = manager.get_session(&session_id).expect("session registered");
+        let session = manager
+            .get_session(&session_id)
+            .expect("session registered");
 
         // `yes` fills the output channel and nothing receives from it, so the reader ends up blocked
         // in its send with the next chunk in hand. Only a receive frees a slot, so once the channel is
@@ -3042,9 +3312,13 @@ mod tests {
         let (session_id, _rx) = manager
             .spawn(CommandBuilder::new("/bin/cat"), 80, 24)
             .expect("spawn PTY session");
-        let session = manager.get_session(&session_id).expect("session registered");
+        let session = manager
+            .get_session(&session_id)
+            .expect("session registered");
 
-        let export = manager.export_session(&session_id).expect("export succeeds");
+        let export = manager
+            .export_session(&session_id)
+            .expect("export succeeds");
         assert!(
             session.is_reader_paused(),
             "export must return only once the predecessor reader is parked"
@@ -3056,7 +3330,11 @@ mod tests {
         let master = export.master_fd.as_raw_fd();
         let dup = |fd: BorrowedFd<'_>| -> std::fs::File {
             let dup = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-            assert!(dup >= 0, "dup the master: {}", std::io::Error::last_os_error());
+            assert!(
+                dup >= 0,
+                "dup the master: {}",
+                std::io::Error::last_os_error()
+            );
             unsafe { std::fs::File::from_raw_fd(dup) }
         };
         let mut writer = dup(unsafe { BorrowedFd::borrow_raw(master) });
@@ -3112,10 +3390,14 @@ mod tests {
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.args(["-c", "sleep 30"]);
         let (session_id, _rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
-        let session = manager.get_session(&session_id).expect("session registered");
+        let session = manager
+            .get_session(&session_id)
+            .expect("session registered");
         let pid = session.pid().expect("session pid must exist");
 
-        let export = manager.export_session(&session_id).expect("export succeeds");
+        let export = manager
+            .export_session(&session_id)
+            .expect("export succeeds");
 
         // The observation window is legitimate here because the behaviour under test is the absence
         // of a close: no watcher pass, event or fallback poll, may close the exported session.
@@ -3185,7 +3467,9 @@ mod tests {
         cmd.args(["-c", "exit 7"]);
         cmd.cwd(std::env::temp_dir());
         let (session_id, _rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
-        let session = manager.get_session(&session_id).expect("session registered");
+        let session = manager
+            .get_session(&session_id)
+            .expect("session registered");
         await_reader_eof(&session).await;
         let eof_at = tokio::time::Instant::now();
         await_removal(&manager, &session_id).await;
@@ -3209,7 +3493,19 @@ mod tests {
     async fn a_child_that_closes_its_terminal_is_reported_on_exit_not_on_eof() {
         let manager = PtyManager::new();
         let release = std::env::temp_dir().join(format!("ferryx-pty-exit-{}", Uuid::new_v4()));
-        let mut cmd = CommandBuilder::new("/bin/sh");
+        // On macOS `/bin/sh` is bash, and bash and zsh open `/dev/tty` at startup. On Darwin a
+        // session that opened its controlling terminal through `/dev/tty` keeps the slave open
+        // after every descriptor is closed, so the master never reads EOF while the child lives.
+        // dash never opens `/dev/tty`, so closing 0-2 really closes its terminal.
+        #[cfg(target_os = "macos")]
+        let shell = "/bin/dash";
+        #[cfg(not(target_os = "macos"))]
+        let shell = "/bin/sh";
+        assert!(
+            std::path::Path::new(shell).exists(),
+            "{shell} is required to run a child that closes its terminal"
+        );
+        let mut cmd = CommandBuilder::new(shell);
         cmd.args([
             "-c",
             "exec 0<&- 1>&- 2>&-; while [ ! -e \"$0\" ]; do sleep 0.02; done; exit 7",
@@ -3217,7 +3513,9 @@ mod tests {
         ]);
         cmd.cwd(std::env::temp_dir());
         let (session_id, _rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
-        let session = manager.get_session(&session_id).expect("session registered");
+        let session = manager
+            .get_session(&session_id)
+            .expect("session registered");
         await_reader_eof(&session).await;
         let counters = || {
             (
@@ -3268,7 +3566,9 @@ mod tests {
             cmd.args(["-c", "exit 7"]);
             cmd.cwd(std::env::temp_dir());
             let (session_id, _rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
-            let session = manager.get_session(&session_id).expect("session registered");
+            let session = manager
+                .get_session(&session_id)
+                .expect("session registered");
             await_removal(&manager, &session_id).await;
             assert_eq!(session.state(), PtySessionState::Exited { code: Some(7) });
         }
@@ -3278,7 +3578,9 @@ mod tests {
             cmd.args(["-c", "exit 7"]);
             cmd.cwd(std::env::temp_dir());
             let (session_id, rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
-            let session = manager.get_session(&session_id).expect("session registered");
+            let session = manager
+                .get_session(&session_id)
+                .expect("session registered");
             sessions.push((session_id, session, rx));
         }
         for (session_id, session, _rx) in &sessions {
@@ -3294,7 +3596,9 @@ mod tests {
         let cmd = CommandBuilder::new("/bin/sh");
         let (session_id, mut rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
 
-        let export = manager.export_session(&session_id).expect("export succeeds");
+        let export = manager
+            .export_session(&session_id)
+            .expect("export succeeds");
 
         assert_eq!(
             manager.resume_paused_readers(),
@@ -3365,8 +3669,12 @@ mod tests {
             let (session_id, mut rx) = manager
                 .spawn(CommandBuilder::new("/bin/sh"), 80, 24)
                 .expect("spawn PTY session");
-            let session = manager.get_session(&session_id).expect("session registered");
-            let _export = manager.export_session(&session_id).expect("export succeeds");
+            let session = manager
+                .get_session(&session_id)
+                .expect("session registered");
+            let _export = manager
+                .export_session(&session_id)
+                .expect("export succeeds");
             let close = manager.close_session(&session_id).await;
             assert_close_completed(close, "close exported session");
             let released = tokio::time::timeout(LOAD_TOLERANT_BOUND, async {
@@ -3397,12 +3705,18 @@ mod tests {
             let mut cmd = CommandBuilder::new("/bin/sh");
             cmd.args(["-c", "sleep 30"]);
             let (session_id, mut rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
-            let session = manager.get_session(&session_id).expect("session registered");
+            let session = manager
+                .get_session(&session_id)
+                .expect("session registered");
             let child_pid = session.pid();
-            let export = manager.export_session(&session_id).expect("export succeeds");
+            let export = manager
+                .export_session(&session_id)
+                .expect("export succeeds");
             // The tty echo wakes the reader so it reaches the pause point and parks. A parked
             // reader raises no event, so its flag is the only thing to wait on.
-            manager.write_input(&session_id, b"\n").expect("write input");
+            manager
+                .write_input(&session_id, b"\n")
+                .expect("write input");
             let deadline = tokio::time::Instant::now() + LOAD_TOLERANT_BOUND;
             while !session.is_reader_paused() {
                 assert!(
@@ -3650,7 +3964,12 @@ mod tests {
 
         // A verbatim UNC path keeps its share and loses the prefix.
         let mut unc = CommandBuilder::new("/bin/sh");
-        apply_session_env(&mut unc, "session-test-42", r"\\?\UNC\server\share\wt", None);
+        apply_session_env(
+            &mut unc,
+            "session-test-42",
+            r"\\?\UNC\server\share\wt",
+            None,
+        );
         assert_eq!(
             unc.get_env("FERRYX_WORKTREE_PATH").and_then(|s| s.to_str()),
             Some(r"\\server\share\wt")
@@ -3660,7 +3979,9 @@ mod tests {
         let mut plain = CommandBuilder::new("/bin/sh");
         apply_session_env(&mut plain, "session-test-42", "/path/to/worktree", None);
         assert_eq!(
-            plain.get_env("FERRYX_WORKTREE_PATH").and_then(|s| s.to_str()),
+            plain
+                .get_env("FERRYX_WORKTREE_PATH")
+                .and_then(|s| s.to_str()),
             Some("/path/to/worktree")
         );
     }
@@ -3707,7 +4028,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(pre_handover_found, "predecessor hub must capture pre-handover output");
+        assert!(
+            pre_handover_found,
+            "predecessor hub must capture pre-handover output"
+        );
 
         // 3. Export session for transfer
         let export = predecessor_manager
@@ -3718,8 +4042,14 @@ mod tests {
         assert_eq!(export.cols, 80);
         assert_eq!(export.rows, 24);
         assert!(export.pid.is_some(), "exported session must have child PID");
-        assert!(export.hub_snapshot.is_some(), "exported session must have hub snapshot");
-        assert!(export.master_raw_fd >= 0, "duplicated master fd must be valid");
+        assert!(
+            export.hub_snapshot.is_some(),
+            "exported session must have hub snapshot"
+        );
+        assert!(
+            export.master_raw_fd >= 0,
+            "duplicated master fd must be valid"
+        );
 
         // Export now pauses the predecessor's reader, so calling stop_reader is no longer needed -
         // and calling it would stop that reader for good (a stop request plus an abort), which is
@@ -3732,13 +4062,16 @@ mod tests {
 
         // 5. Test duplicate-id adoption rejection
         // Duplicate the master fd to test duplicate adoption attempt
-        let dup_raw = unsafe { libc::fcntl(export.master_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        let dup_raw =
+            unsafe { libc::fcntl(export.master_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         assert!(dup_raw >= 0);
         let dup_fd = unsafe { OwnedFd::from_raw_fd(dup_raw) };
 
         let (master_fd, snapshot) = export.into_parts();
         let snapshot_clone = snapshot.clone();
-        successor_manager.expect_transferred_owner(snapshot.clone()).expect("predecessor identity");
+        successor_manager
+            .expect_transferred_owner(snapshot.clone())
+            .expect("predecessor identity");
 
         // First adoption succeeds
         let mut succ_rx = successor_manager
@@ -3810,7 +4143,9 @@ mod tests {
 
         // 8. Assert adopted session liveness is observable
         assert!(
-            successor_manager.is_alive(&session_id).expect("liveness check"),
+            successor_manager
+                .is_alive(&session_id)
+                .expect("liveness check"),
             "adopted session must be reported alive while shell is running"
         );
         assert!(
@@ -3857,19 +4192,25 @@ mod tests {
         cmd.arg("-c");
         cmd.arg("read line; exit 3");
         let (session_id, _pred_rx) = predecessor.spawn(cmd, 80, 24).expect("spawn shell");
-        let export = predecessor.export_session(&session_id).expect("export session");
+        let export = predecessor
+            .export_session(&session_id)
+            .expect("export session");
         let (master_fd, snapshot) = export.into_parts();
 
         let successor_hub = Arc::new(TerminalOutputHub::new(4096));
         let successor = PtyManager::new().with_output_hub(Arc::clone(&successor_hub));
-        successor.expect_transferred_owner(snapshot.clone()).expect("predecessor identity");
+        successor
+            .expect_transferred_owner(snapshot.clone())
+            .expect("predecessor identity");
         let _succ_rx = successor
             .adopt_transferred_session(master_fd, snapshot)
             .expect("adopt session");
         let adopted = successor.get_session(&session_id).expect("adopted session");
 
         let removal = successor.removal_notify();
-        successor.write_input(&session_id, b"go\n").expect("release the shell");
+        successor
+            .write_input(&session_id, b"go\n")
+            .expect("release the shell");
         tokio::time::timeout(LOAD_TOLERANT_BOUND, async {
             while successor.has_session(&session_id) {
                 let notified = removal.notified();
@@ -3904,7 +4245,9 @@ mod tests {
         cmd.arg("-c");
         cmd.arg("trap '' TERM HUP; set -m; sleep 300; sleep 300");
         let (session_id, _pred_rx) = predecessor.spawn(cmd, 80, 24).expect("spawn shell");
-        let session = predecessor.get_session(&session_id).expect("session registered");
+        let session = predecessor
+            .get_session(&session_id)
+            .expect("session registered");
         let shell_pid = session.pid().expect("shell pid");
 
         // Wait until the job owns the terminal from a group other than the shell's.
@@ -3922,7 +4265,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
 
-        let export = predecessor.export_session(&session_id).expect("export session");
+        let export = predecessor
+            .export_session(&session_id)
+            .expect("export session");
         assert_eq!(
             export.pgid,
             Some(shell_pid),
@@ -3933,7 +4278,9 @@ mod tests {
         let (master_fd, mut snapshot) = export.into_parts();
         snapshot.pgid = Some(job_group);
         let successor = PtyManager::new();
-        successor.expect_transferred_owner(snapshot.clone()).expect("authoritative fixture owner");
+        successor
+            .expect_transferred_owner(snapshot.clone())
+            .expect("authoritative fixture owner");
         let _succ_rx = successor
             .adopt_transferred_session(master_fd, snapshot)
             .expect("adopt session");
@@ -3947,7 +4294,10 @@ mod tests {
         // The shell and its job are proven gone by their own process state, under a bound that reports
         // a regression instead of grading a loaded host: a close that reported the reap deadline still
         // killed them, and a close that signalled only one group leaves the other alive indefinitely.
-        let shell = crate::terminal::session::AdoptedProcess { pid: shell_pid, process_group: None };
+        let shell = crate::terminal::session::AdoptedProcess {
+            pid: shell_pid,
+            process_group: None,
+        };
         let deadline = std::time::Instant::now() + LOAD_TOLERANT_BOUND;
         while shell.is_alive() {
             if std::time::Instant::now() >= deadline {
@@ -4028,15 +4378,21 @@ mod tests {
             let _ = free_rx.recv();
             let _ = released_tx.send(());
         });
-        occupied_rx.recv().expect("the only blocking thread is occupied");
+        occupied_rx
+            .recv()
+            .expect("the only blocking thread is occupied");
 
         let (result, session, child_pid) = rt.block_on(async {
             let manager = PtyManager::new();
             let (session_id, _rx) = manager
                 .spawn(CommandBuilder::new("/bin/sh"), 80, 24)
                 .expect("spawn PTY session");
-            let session = manager.get_session(&session_id).expect("session registered");
-            let child_pid = session.pid().expect("a spawned session records its child pid");
+            let session = manager
+                .get_session(&session_id)
+                .expect("session registered");
+            let child_pid = session
+                .pid()
+                .expect("a spawned session records its child pid");
             (manager.close_session(&session_id).await, session, child_pid)
         });
         free_tx.send(()).expect("free the blocking pool");
@@ -4199,7 +4555,10 @@ mod tests {
         })
         .await
         .expect("the child must announce its trap within the bound");
-        assert!(announced, "the child never announced its installed TERM trap");
+        assert!(
+            announced,
+            "the child never announced its installed TERM trap"
+        );
 
         // The first close spends a whole grace phase refusing to die; the second arrives while it is
         // still in that phase and must wait for it rather than time out against it.
@@ -4219,7 +4578,10 @@ mod tests {
         // proves the escalation, and the second close below is what proves the fence.
         assert_close_completed(first, "the first close must escalate and succeed");
         second.expect("a second close must not time out against a close still in progress");
-        assert!(!manager.has_session(&session_id), "a closed session leaves the registry");
+        assert!(
+            !manager.has_session(&session_id),
+            "a closed session leaves the registry"
+        );
 
         // The close killed and reaped the child itself; prove it is gone rather than leave it behind,
         // by the pid this test recorded at spawn - never by a pattern.
@@ -4266,7 +4628,10 @@ mod tests {
         })
         .await
         .expect("the child must announce its trap within the bound");
-        assert!(announced, "the child never announced its installed TERM trap");
+        assert!(
+            announced,
+            "the child never announced its installed TERM trap"
+        );
 
         // The production machine-close grace, so this exercises the same phase length the fence has to
         // cover on that path: a bound derived from the DEFAULT grace is 5 s short here.
@@ -4294,7 +4659,10 @@ mod tests {
         second.expect(
             "a second close must cover the grace of the close in flight, not its own or the default",
         );
-        assert!(!manager.has_session(&session_id), "a closed session leaves the registry");
+        assert!(
+            !manager.has_session(&session_id),
+            "a closed session leaves the registry"
+        );
     }
     /// A concurrent close must cover a close that spends its WHOLE bound, not only the phase deadlines
     /// that bound is nominally made of.
@@ -4334,7 +4702,9 @@ mod tests {
             let _ = free_rx.recv();
             let _ = released_tx.send(());
         });
-        occupied_rx.recv().expect("the only blocking thread is occupied");
+        occupied_rx
+            .recv()
+            .expect("the only blocking thread is occupied");
 
         // The readiness marker: the trap is installed before the child creates it, so its appearance
         // is the event that says a TERM will be survived. Removed first so a stale file cannot pass
@@ -4351,42 +4721,50 @@ mod tests {
         // (10 s) on its pinned phases alone, and 6 s of grace plus the 2 s observed master release
         // and the bounded reader stage is what does that.
         let grace = Duration::from_secs(6);
-        let (manager, session_id, session, child_pid, first, second, elapsed) = rt.block_on(async {
-            let manager = PtyManager::new();
-            let mut cmd = CommandBuilder::new("/bin/sh");
-            cmd.arg("-c");
-            cmd.arg("trap '' HUP TERM; touch \"$1\"; while true; do sleep 1; done");
-            cmd.arg("ferryx-close-fence");
-            cmd.arg(&marker_arg);
-            let (session_id, _rx) = manager
-                .spawn(cmd, 80, 24)
-                .expect("spawn a TERM-resistant session");
-            let session = manager.get_session(&session_id).expect("session registered");
-            let child_pid = session.pid().expect("a spawned session records its child pid");
+        let (manager, session_id, session, child_pid, first, second, elapsed) =
+            rt.block_on(async {
+                let manager = PtyManager::new();
+                let mut cmd = CommandBuilder::new("/bin/sh");
+                cmd.arg("-c");
+                cmd.arg("trap '' HUP TERM; touch \"$1\"; while true; do sleep 1; done");
+                cmd.arg("ferryx-close-fence");
+                cmd.arg(&marker_arg);
+                let (session_id, _rx) = manager
+                    .spawn(cmd, 80, 24)
+                    .expect("spawn a TERM-resistant session");
+                let session = manager
+                    .get_session(&session_id)
+                    .expect("session registered");
+                let child_pid = session
+                    .pid()
+                    .expect("a spawned session records its child pid");
 
-            // Subscribed to BEFORE the closes and bounded: the child's own act, never a delay.
-            let ready_deadline = std::time::Instant::now() + LOAD_TOLERANT_BOUND;
-            while !marker.exists() {
-                assert!(
-                    std::time::Instant::now() < ready_deadline,
-                    "the child never announced its installed TERM trap"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+                // Subscribed to BEFORE the closes and bounded: the child's own act, never a delay.
+                let ready_deadline = std::time::Instant::now() + LOAD_TOLERANT_BOUND;
+                while !marker.exists() {
+                    assert!(
+                        std::time::Instant::now() < ready_deadline,
+                        "the child never announced its installed TERM trap"
+                    );
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
 
-            let authorize: Arc<dyn Fn() -> Result<(), String> + Send + Sync> = Arc::new(|| Ok(()));
-            let started = tokio::time::Instant::now();
-            let (first, second) = tokio::time::timeout(LOAD_TOLERANT_BOUND, async {
-                tokio::join!(
-                    manager.close_authorized(&session_id, grace, authorize),
-                    manager.close_session(&session_id),
+                let authorize: Arc<dyn Fn() -> Result<(), String> + Send + Sync> =
+                    Arc::new(|| Ok(()));
+                let started = tokio::time::Instant::now();
+                let (first, second) = tokio::time::timeout(LOAD_TOLERANT_BOUND, async {
+                    tokio::join!(
+                        manager.close_authorized(&session_id, grace, authorize),
+                        manager.close_session(&session_id),
+                    )
+                })
+                .await
+                .expect("both closes must be bounded");
+                let elapsed = started.elapsed();
+                (
+                    manager, session_id, session, child_pid, first, second, elapsed,
                 )
-            })
-            .await
-            .expect("both closes must be bounded");
-            let elapsed = started.elapsed();
-            (manager, session_id, session, child_pid, first, second, elapsed)
-        });
+            });
 
         // Free the blocking thread, then prove the pool released it before the runtime is dropped: a
         // runtime dropped while its only blocking thread is held shutdown-drops the closures it
@@ -4430,7 +4808,10 @@ mod tests {
         second.expect(
             "a second close must cover a close that spends its whole bound, not time out against it",
         );
-        assert!(!manager.has_session(&session_id), "a closed session leaves the registry");
+        assert!(
+            !manager.has_session(&session_id),
+            "a closed session leaves the registry"
+        );
 
         // The pool runs what it was holding as soon as the thread is free, the queued reader among
         // it: prove it ended rather than assume it, so the runtime is not dropped under a reader that
@@ -4502,8 +4883,12 @@ mod tests {
         let (session_id, _rx) = manager
             .spawn(CommandBuilder::new("/bin/sh"), 80, 24)
             .expect("spawn PTY session");
-        let session = manager.get_session(&session_id).expect("session registered");
-        let child_pid = session.pid().expect("a spawned session records its child pid");
+        let session = manager
+            .get_session(&session_id)
+            .expect("session registered");
+        let child_pid = session
+            .pid()
+            .expect("a spawned session records its child pid");
 
         // A pool that is ALREADY shutting down. Entering its handle makes it the current runtime for
         // the release below, so the release is handed to a pool that can only cancel it.
@@ -4546,7 +4931,10 @@ mod tests {
             closed,
             "a session whose master release the pool cancelled must still close",
         );
-        assert!(!manager.has_session(&session_id), "a closed session leaves the registry");
+        assert!(
+            !manager.has_session(&session_id),
+            "a closed session leaves the registry"
+        );
 
         assert!(
             wait_until_child_stopped(child_pid),
@@ -4567,11 +4955,15 @@ mod tests {
         let (session_id, mut rx) = manager
             .spawn(CommandBuilder::new("/bin/sh"), 80, 24)
             .expect("spawn PTY session");
-        let session = manager.get_session(&session_id).expect("session registered");
+        let session = manager
+            .get_session(&session_id)
+            .expect("session registered");
 
         // A successful export pauses the reader, and the echo of this input is what returns its read so
         // it reaches the pause point and parks there.
-        let _export = manager.export_session(&session_id).expect("export succeeds");
+        let _export = manager
+            .export_session(&session_id)
+            .expect("export succeeds");
         session.write_input(b"\n").expect("wake the reader");
 
         let parked_deadline = tokio::time::Instant::now() + LOAD_TOLERANT_BOUND;
@@ -4635,7 +5027,9 @@ mod tests {
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.args(["-c", "exec yes"]);
         let (session_id, mut rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
-        let session = manager.get_session(&session_id).expect("session registered");
+        let session = manager
+            .get_session(&session_id)
+            .expect("session registered");
 
         // `yes` fills the output channel and nothing receives from it, so the reader ends up blocked
         // in its send with the next chunk in hand. Only a receive frees a slot, so once the channel is
@@ -4652,7 +5046,9 @@ mod tests {
         }
 
         // A successful export pauses the reader so a successor can own the stream.
-        let export = manager.export_session(&session_id).expect("export succeeds");
+        let export = manager
+            .export_session(&session_id)
+            .expect("export succeeds");
 
         // The release runs inside `close_io`, exactly where the close path applies it.
         session.close_io();
@@ -4675,7 +5071,10 @@ mod tests {
             .await
             .expect("close must be bounded");
         assert_close_completed(close, "a session released while paused must still close");
-        assert!(!manager.has_session(&session_id), "a closed session leaves the registry");
+        assert!(
+            !manager.has_session(&session_id),
+            "a closed session leaves the registry"
+        );
         assert!(
             session.is_reader_finished(),
             "the close must end the reader the release had unblocked"
@@ -4724,7 +5123,9 @@ mod tests {
     #[tokio::test]
     async fn close_preserves_a_background_job_that_ignores_hangup() {
         let manager = PtyManager::new();
-        let (session_id, mut rx) = manager.spawn(interactive_bash(), 80, 24).expect("spawn bash");
+        let (session_id, mut rx) = manager
+            .spawn(interactive_bash(), 80, 24)
+            .expect("spawn bash");
         manager
             .write_input(
                 &session_id,
@@ -4733,16 +5134,26 @@ mod tests {
             .expect("start hangup-resistant background job");
         // The child announces its own PID only after installing the HUP disposition.
         let job = read_tagged_number(&mut rx, "READY=").await;
-        let close = tokio::time::timeout(LOAD_TOLERANT_BOUND, manager.close_session(&session_id)).await;
+        let close =
+            tokio::time::timeout(LOAD_TOLERANT_BOUND, manager.close_session(&session_id)).await;
         let survived = child_is_running(job);
         // Clean up only the exact fixture PID, even when the close assertion fails.
         let cleanup = std::process::Command::new("/bin/kill")
             .args(["-KILL", &job.to_string()])
             .output()
             .expect("clean up the recorded background job");
-        assert!(cleanup.status.success() || !survived, "fixture cleanup failed");
-        assert_close_completed(close.expect("close must be bounded"), "close with HUP ignored");
-        assert!(survived, "closing a pane must not TERM/KILL its HUP-resistant background job");
+        assert!(
+            cleanup.status.success() || !survived,
+            "fixture cleanup failed"
+        );
+        assert_close_completed(
+            close.expect("close must be bounded"),
+            "close with HUP ignored",
+        );
+        assert!(
+            survived,
+            "closing a pane must not TERM/KILL its HUP-resistant background job"
+        );
     }
 
     /// GAP-1: a shell that exits while a background job still holds the terminal open.
@@ -4756,14 +5167,18 @@ mod tests {
         let (session_id, mut rx) = manager
             .spawn(CommandBuilder::new("/bin/sh"), 80, 24)
             .expect("spawn sh");
-        let session = manager.get_session(&session_id).expect("session registered");
+        let session = manager
+            .get_session(&session_id)
+            .expect("session registered");
 
         manager
             .write_input(&session_id, b"sleep 300 & echo BG=$!\n")
             .expect("start background job");
         let job = read_tagged_number(&mut rx, "BG=").await;
 
-        manager.write_input(&session_id, b"exit\n").expect("exit the shell");
+        manager
+            .write_input(&session_id, b"exit\n")
+            .expect("exit the shell");
         let ended = tokio::time::timeout(Duration::from_secs(3), async {
             while rx.recv().await.is_some() {}
         })
@@ -4776,7 +5191,10 @@ mod tests {
         // waits on, so a failing run reports instead of hanging the runtime's shutdown.
         unsafe { libc::kill(job as libc::pid_t, libc::SIGKILL) };
 
-        assert!(ended, "the session's output never ended after the shell exited (reader stuck)");
+        assert!(
+            ended,
+            "the session's output never ended after the shell exited (reader stuck)"
+        );
         assert!(reader_finished, "the reader task must have finished");
         assert!(
             matches!(state, PtySessionState::Exited { .. }),
@@ -4791,13 +5209,18 @@ mod tests {
     #[tokio::test]
     async fn close_ends_a_background_job_of_the_shell() {
         let manager = PtyManager::new();
-        let (session_id, mut rx) = manager.spawn(interactive_bash(), 80, 24).expect("spawn bash");
+        let (session_id, mut rx) = manager
+            .spawn(interactive_bash(), 80, 24)
+            .expect("spawn bash");
 
         manager
             .write_input(&session_id, b"sleep 300 & echo BG=$!\n")
             .expect("start background job");
         let job = read_tagged_number(&mut rx, "BG=").await;
-        assert!(child_is_running(job), "the background job must be running before the close");
+        assert!(
+            child_is_running(job),
+            "the background job must be running before the close"
+        );
 
         let close = tokio::time::timeout(LOAD_TOLERANT_BOUND, manager.close_session(&session_id))
             .await
@@ -4813,7 +5236,10 @@ mod tests {
         if survived {
             unsafe { libc::kill(job as libc::pid_t, libc::SIGKILL) };
         }
-        assert!(!survived, "the background job {job} survived the close of its session");
+        assert!(
+            !survived,
+            "the background job {job} survived the close of its session"
+        );
     }
 
     /// GAP-1: an idle interactive shell closes on SIGHUP, like any terminal emulator's close.
@@ -4823,7 +5249,9 @@ mod tests {
     #[tokio::test]
     async fn close_of_an_idle_bash_session_does_not_wait_out_the_term_grace() {
         let manager = PtyManager::new();
-        let (session_id, mut rx) = manager.spawn(interactive_bash(), 80, 24).expect("spawn bash");
+        let (session_id, mut rx) = manager
+            .spawn(interactive_bash(), 80, 24)
+            .expect("spawn bash");
         manager
             .write_input(&session_id, b"echo READY=$((40+2))\n")
             .expect("probe the shell");
@@ -4852,7 +5280,8 @@ mod tests {
             1024 * 1024,
         ));
         let manager = PtyManager::new().with_output_hub(Arc::clone(&hub));
-        hub.admit_session("the-only-slot").expect("one session fits");
+        hub.admit_session("the-only-slot")
+            .expect("one session fits");
 
         let error = match manager.spawn(CommandBuilder::new("/bin/sh"), 80, 24) {
             Ok((session_id, _rx)) => {
@@ -4872,11 +5301,16 @@ mod tests {
             ),
             "the refusal must carry the configured pair: {error:?}"
         );
-        assert_eq!(manager.session_count(), 0, "a refused spawn registers no session");
+        assert_eq!(
+            manager.session_count(),
+            0,
+            "a refused spawn registers no session"
+        );
     }
 
     #[tokio::test]
-    async fn shared_lifecycle_watcher_spawns_lazily_serves_multiple_sessions_and_exits_when_empty() {
+    async fn shared_lifecycle_watcher_spawns_lazily_serves_multiple_sessions_and_exits_when_empty()
+    {
         use std::sync::atomic::Ordering;
 
         let manager = PtyManager::new();

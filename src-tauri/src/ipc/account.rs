@@ -61,9 +61,7 @@ pub async fn cmd_account_enroll_this_machine(
         }
         record
             .map(|record| Some(record).into())
-            .map_err(|error| {
-                IpcError::new(IpcErrorCode::from_code_str(&error.code), error.message)
-            })
+            .map_err(|error| IpcError::new(IpcErrorCode::from_code_str(&error.code), error.message))
     })
     .await
 }

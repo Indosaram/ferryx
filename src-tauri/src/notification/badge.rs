@@ -179,7 +179,9 @@ mod tests {
         assert_eq!(selected.badge_label, label);
 
         // And: the generic unsupported constructor never carries a label
-        assert!(SetBadgeCountResult::unsupported(count).badge_label.is_none());
+        assert!(SetBadgeCountResult::unsupported(count)
+            .badge_label
+            .is_none());
     }
 
     #[test]

@@ -27,7 +27,9 @@ pub(super) async fn recover(
         return Ok(None);
     }
     state.metadata.remove("omo_thread_id");
-    state.metadata.insert("legacy_recap_pending".into(), json!(true));
+    state
+        .metadata
+        .insert("legacy_recap_pending".into(), json!(true));
     save_state(pool, key, state).await?;
     recap(pool, key).await.map(Some)
 }

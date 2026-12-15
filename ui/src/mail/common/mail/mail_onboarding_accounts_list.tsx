@@ -31,7 +31,7 @@ export function MailOnboardingAccountsList({
             type="button"
             variant="ghost"
             size="icon"
-            className="size-8 text-muted-foreground hover:text-destructive"
+            className="size-11 shrink-0 text-muted-foreground hover:text-destructive sm:size-8 pointer-coarse:size-11"
             aria-label={copy('onboarding.removeAccountLabel', 'Remove {{email}}', {email: account.email})}
             onClick={() => { void onDeleteAccount(account); }}
             disabled={busy}

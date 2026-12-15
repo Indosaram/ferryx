@@ -430,3 +430,45 @@ fn broker_identity(home: &Path) -> keyferryx_core::identity::Identity {
     let device = device_id(home).expect("device id");
     keyferryx_core::identity::load_for_broker(store.as_ref(), device).expect("identity")
 }
+
+#[test]
+fn concurrent_first_reads_share_one_reveal() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    cache_clear();
+    let reveals = Arc::new(AtomicUsize::new(0));
+    let start = Arc::new(Barrier::new(4));
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let reveals = Arc::clone(&reveals);
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                cached_or_reveal_with(|| {
+                    reveals.fetch_add(1, Ordering::SeqCst);
+                    let values = BTreeMap::from([("E2B_API_KEY".to_owned(), "k".to_owned())]);
+                    cache_install(values.clone());
+                    Ok(values)
+                })
+                .expect("reveal")
+            })
+        })
+        .collect();
+    for reader in readers {
+        assert_eq!(
+            reader
+                .join()
+                .expect("reader")
+                .get("E2B_API_KEY")
+                .map(String::as_str),
+            Some("k")
+        );
+    }
+    assert_eq!(
+        reveals.load(Ordering::SeqCst),
+        1,
+        "one prompt for every concurrent reader"
+    );
+    cache_clear();
+}

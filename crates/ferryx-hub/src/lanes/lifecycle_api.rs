@@ -39,7 +39,10 @@ type Reply = (StatusCode, Json<Value>);
 /// Desktop IPC uses the same handlers and wire bodies as HTTP, against the daemon-owned pool.
 /// This is deliberately limited to the lifecycle surface, not a general HTTP proxy.
 pub async fn desktop_request(pool: SqlitePool, operation: &str, body: Value) -> (u16, Value) {
-    let state = State(HttpState { pool, web_root: std::path::PathBuf::new() });
+    let state = State(HttpState {
+        pool,
+        web_root: std::path::PathBuf::new(),
+    });
     let reply = match operation {
         "read" => read(state).await,
         "apply" => match serde_json::from_value(body) {
@@ -64,7 +67,7 @@ pub async fn desktop_request(pool: SqlitePool, operation: &str, body: Value) -> 
         },
         _ => fail(StatusCode::BAD_REQUEST, "unknown lifecycle operation"),
     };
-    (reply.0.as_u16(), reply.1.0)
+    (reply.0.as_u16(), reply.1 .0)
 }
 
 fn fail(status: StatusCode, message: impl Into<String>) -> Reply {
@@ -121,7 +124,10 @@ async fn apply(State(state): State<HttpState>, Json(body): Json<ApplyBody>) -> R
     };
     if let LifecycleOp::Snooze { until: Some(until) } = &op {
         if chrono::DateTime::parse_from_rfc3339(until).is_err() {
-            return fail(StatusCode::BAD_REQUEST, "until must be an RFC 3339 timestamp");
+            return fail(
+                StatusCode::BAD_REQUEST,
+                "until must be an RFC 3339 timestamp",
+            );
         }
     }
     let now = lifecycle::now();
@@ -136,7 +142,10 @@ async fn apply(State(state): State<HttpState>, Json(body): Json<ApplyBody>) -> R
     )
     .await
     {
-        Ok(Applied::Written(row)) => (StatusCode::OK, Json(json!({ "row": row_value(&row), "stale": false }))),
+        Ok(Applied::Written(row)) => (
+            StatusCode::OK,
+            Json(json!({ "row": row_value(&row), "stale": false })),
+        ),
         Ok(Applied::Stale(row)) => (
             StatusCode::CONFLICT,
             Json(json!({ "row": row_value(&row), "stale": true, "error": "the row moved on" })),
@@ -261,7 +270,11 @@ async fn order(State(state): State<HttpState>, Json(body): Json<OrderBody>) -> R
 /// so the two cannot mint two keys for one row. This adds only what the drag path needs beyond
 /// that: a stored row whose `worktree_path` is this identifier's path wins over the derived key,
 /// because it is the row that already carries the owner's state and order.
-async fn resolve_identifier(pool: &SqlitePool, workspace_id: &str, identifier: &str) -> Result<Option<String>> {
+async fn resolve_identifier(
+    pool: &SqlitePool,
+    workspace_id: &str,
+    identifier: &str,
+) -> Result<Option<String>> {
     let trimmed = identifier.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -335,8 +348,13 @@ mod tests {
             .await
             .unwrap();
         let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     #[tokio::test]
@@ -511,8 +529,7 @@ mod tests {
         assert_eq!(linked["pullRequest"]["state"], "merged");
         assert_eq!(linked["pullRequest"]["laneKey"], "ledger");
         assert_eq!(
-            linked["pullRequest"]["headBranch"],
-            "lane/ledger",
+            linked["pullRequest"]["headBranch"], "lane/ledger",
             "the wire names are the camelCase ones the TypeScript view mirrors"
         );
         let unlinked = rows
@@ -581,15 +598,23 @@ mod tests {
     async fn a_path_import_and_slug_render_are_one_row_over_the_real_surface() {
         let pool = crate::storage::memory().await.expect("memory database");
         let app = mounted(pool.clone());
-        let (status, _) = call(&app, "POST", "/import",
-            r#"{"order":{"ferryx":["/code/managed","/code/plain"]}}"#).await;
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/import",
+            r#"{"order":{"ferryx":["/code/managed","/code/plain"]}}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         let identities = json!([{
             "worktreeKey": "w:ferryx/managed", "workspaceId": "ferryx", "path": "/code/managed"
         }]);
         let (status, model) = call(&app, "POST", "/identities", &identities.to_string()).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(model["sections"][0]["rows"][0]["worktreeKey"], "w:ferryx/managed");
+        assert_eq!(
+            model["sections"][0]["rows"][0]["worktreeKey"],
+            "w:ferryx/managed"
+        );
         let (status, _) = call(&app, "POST", "/apply",
             r#"{"worktreeKey":"w:ferryx/managed","workspaceId":"ferryx","path":"/code/managed","action":"activate","expectedRevision":1}"#).await;
         assert_eq!(status, StatusCode::OK);
@@ -605,8 +630,11 @@ mod tests {
         assert_eq!(rows[0]["worktreePath"], "/code/managed");
         assert_eq!(rows[1]["worktreePath"], "/code/plain");
         let aliases: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM lane_lifecycles WHERE worktree_key = 'p:ferryx/code/managed'"
-        ).fetch_one(&pool).await.expect("alias count");
+            "SELECT COUNT(*) FROM lane_lifecycles WHERE worktree_key = 'p:ferryx/code/managed'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("alias count");
         assert_eq!(aliases, 0);
     }
 

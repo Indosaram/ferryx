@@ -61,8 +61,12 @@ pub fn default_scrollback_budget(physical_memory: Option<u64>) -> (usize, usize)
     let Some(memory) = physical_memory.filter(|memory| *memory > 0) else {
         return (DEFAULT_SCROLLBACK_BUDGET_BYTES, MIN_SESSION_HISTORY_BYTES);
     };
-    let share = usize::try_from(memory / 100 * SCROLLBACK_BUDGET_MEMORY_PERCENT).unwrap_or(usize::MAX);
-    let budget = share.clamp(MIN_DEFAULT_SCROLLBACK_BUDGET_BYTES, DEFAULT_SCROLLBACK_BUDGET_BYTES);
+    let share =
+        usize::try_from(memory / 100 * SCROLLBACK_BUDGET_MEMORY_PERCENT).unwrap_or(usize::MAX);
+    let budget = share.clamp(
+        MIN_DEFAULT_SCROLLBACK_BUDGET_BYTES,
+        DEFAULT_SCROLLBACK_BUDGET_BYTES,
+    );
     let min = (budget / MAX_CONCURRENT_SESSIONS).min(MIN_SESSION_HISTORY_BYTES);
     validated_scrollback_budget(budget, min)
 }
@@ -71,7 +75,10 @@ pub fn default_scrollback_budget(physical_memory: Option<u64>) -> (usize, usize)
 /// unusable: unparsable, zero, a minimum at or below libghostty's default, or a minimum larger than
 /// the budget. Pure so the deterministic tests never touch the process environment.
 pub fn scrollback_budget_from(raw: (Option<&str>, Option<&str>)) -> (usize, usize) {
-    scrollback_budget_with_default(raw, (DEFAULT_SCROLLBACK_BUDGET_BYTES, MIN_SESSION_HISTORY_BYTES))
+    scrollback_budget_with_default(
+        raw,
+        (DEFAULT_SCROLLBACK_BUDGET_BYTES, MIN_SESSION_HISTORY_BYTES),
+    )
 }
 
 /// [`scrollback_budget_from`] with `default` standing in for a side that is not overridden.
@@ -642,9 +649,7 @@ fn theme_name_for_appearance(raw: &str, appearance: TerminalAppearance) -> Optio
         TerminalAppearance::Light => (light, dark),
         TerminalAppearance::Dark => (dark, light),
     };
-    preferred
-        .or(fallback)
-        .or_else(|| Some(trimmed.to_string()))
+    preferred.or(fallback).or_else(|| Some(trimmed.to_string()))
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -882,16 +887,22 @@ pub fn load_terminal_preferences_from_path_for(
 ) -> TerminalPreferences {
     match fs::read_to_string(path) {
         Ok(contents) => match parse_ghostty_config(&contents) {
-            Ok(config) => imported_for(resolve_theme(config, appearance), path.to_path_buf(), appearance),
+            Ok(config) => imported_for(
+                resolve_theme(config, appearance),
+                path.to_path_buf(),
+                appearance,
+            ),
             Err(_) => defaults_for(
                 TerminalPreferencesStatus::Malformed,
                 Some(path.to_path_buf()),
                 appearance,
             ),
         },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            defaults_for(TerminalPreferencesStatus::Absent, Some(path.to_path_buf()), appearance)
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => defaults_for(
+            TerminalPreferencesStatus::Absent,
+            Some(path.to_path_buf()),
+            appearance,
+        ),
         Err(_) => defaults_for(
             TerminalPreferencesStatus::Malformed,
             Some(path.to_path_buf()),
@@ -978,7 +989,11 @@ pub fn load_terminal_preferences_for(appearance: TerminalAppearance) -> Terminal
         return load_terminal_preferences_from_path_for(path, appearance);
     }
 
-    defaults_for(TerminalPreferencesStatus::Absent, candidates.into_iter().next(), appearance)
+    defaults_for(
+        TerminalPreferencesStatus::Absent,
+        candidates.into_iter().next(),
+        appearance,
+    )
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1069,14 +1084,29 @@ fn apply_theme_palette_override(
     let Some(palette) = palette else {
         return;
     };
-    if let Some(bg) = palette.background.as_deref().map(str::trim).filter(|v| is_valid_hex_color(v)) {
+    if let Some(bg) = palette
+        .background
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| is_valid_hex_color(v))
+    {
         effective.theme.background = bg.to_string();
         effective.theme.cursor_accent = bg.to_string();
     }
-    if let Some(fg) = palette.foreground.as_deref().map(str::trim).filter(|v| is_valid_hex_color(v)) {
+    if let Some(fg) = palette
+        .foreground
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| is_valid_hex_color(v))
+    {
         effective.theme.foreground = fg.to_string();
     }
-    if let Some(cursor) = palette.cursor.as_deref().map(str::trim).filter(|v| is_valid_hex_color(v)) {
+    if let Some(cursor) = palette
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| is_valid_hex_color(v))
+    {
         effective.theme.cursor = cursor.to_string();
     }
     if let Some(sel) = palette
@@ -1160,7 +1190,12 @@ pub fn reload_terminal_preferences() -> Arc<TerminalPreferences> {
             )
         })
         .unwrap_or((TerminalPreferenceOverrides::default(), appearance, None));
-    let cache = guard.insert(rebuild_cache(imported, overrides, appearance, theme_palette));
+    let cache = guard.insert(rebuild_cache(
+        imported,
+        overrides,
+        appearance,
+        theme_palette,
+    ));
     Arc::clone(&cache.imported)
 }
 
@@ -1177,7 +1212,12 @@ pub fn set_terminal_preference_overrides(
             None,
         ),
     };
-    let cache = guard.insert(rebuild_cache(imported, overrides, appearance, theme_palette));
+    let cache = guard.insert(rebuild_cache(
+        imported,
+        overrides,
+        appearance,
+        theme_palette,
+    ));
     Arc::clone(&cache.effective)
 }
 
@@ -1200,7 +1240,12 @@ pub fn set_terminal_theme_palette_override(
             TerminalAppearance::default(),
         ),
     };
-    *guard = Some(rebuild_cache(imported, overrides, appearance, theme_palette));
+    *guard = Some(rebuild_cache(
+        imported,
+        overrides,
+        appearance,
+        theme_palette,
+    ));
     true
 }
 
@@ -1234,7 +1279,12 @@ pub fn set_terminal_appearance(appearance: TerminalAppearance) -> bool {
         .as_ref()
         .map(|cache| (cache.overrides.clone(), cache.theme_palette.clone()))
         .unwrap_or((TerminalPreferenceOverrides::default(), None));
-    *guard = Some(rebuild_cache(imported, overrides, appearance, theme_palette));
+    *guard = Some(rebuild_cache(
+        imported,
+        overrides,
+        appearance,
+        theme_palette,
+    ));
     true
 }
 
@@ -1264,7 +1314,10 @@ mod tests {
 
     #[test]
     fn light_dark_pair_resolves_per_appearance() {
-        for raw in ["light:Bright Day,dark:Deep Night", "dark:Deep Night,light:Bright Day"] {
+        for raw in [
+            "light:Bright Day,dark:Deep Night",
+            "dark:Deep Night,light:Bright Day",
+        ] {
             assert_eq!(
                 theme_name_for_appearance(raw, TerminalAppearance::Light).as_deref(),
                 Some("Bright Day"),
@@ -1457,9 +1510,14 @@ mod tests {
         };
 
         let config_dirs = roots.config_dirs();
-        assert_eq!(config_dirs, vec![local_app_data.join("ghostty"), app_data.join("ghostty")]);
+        assert_eq!(
+            config_dirs,
+            vec![local_app_data.join("ghostty"), app_data.join("ghostty")]
+        );
         assert!(
-            config_dirs[0].to_string_lossy().starts_with(r"C:\Users\ferryx\AppData\Local"),
+            config_dirs[0]
+                .to_string_lossy()
+                .starts_with(r"C:\Users\ferryx\AppData\Local"),
             "candidate {:?} should be a Windows-shaped path",
             config_dirs[0]
         );
@@ -1476,7 +1534,10 @@ mod tests {
         }
 
         let theme_candidates = theme_candidates_from_roots(&roots, "tokyonight");
-        let expected_theme = local_app_data.join("ghostty").join("themes").join("tokyonight");
+        let expected_theme = local_app_data
+            .join("ghostty")
+            .join("themes")
+            .join("tokyonight");
         assert!(
             theme_candidates.contains(&expected_theme),
             "candidates {theme_candidates:?} should contain {expected_theme:?}"
@@ -1493,7 +1554,9 @@ mod tests {
             unix_roots.config_dirs(),
             vec![
                 PathBuf::from("/home/ferryx/.config").join("ghostty"),
-                PathBuf::from("/home/ferryx").join(".config").join("ghostty"),
+                PathBuf::from("/home/ferryx")
+                    .join(".config")
+                    .join("ghostty"),
             ]
         );
     }
@@ -1546,7 +1609,10 @@ scrollback-limit-lines = 25000
         let absent = parse_ghostty_config("font-size = 14\n").expect("parse config");
         assert_eq!(absent.scrollback_compression, None);
         let imported = TerminalPreferences::imported(absent, PathBuf::from("/tmp/config"));
-        assert!(imported.scrollback_compression, "Ghostty defaults compression to true");
+        assert!(
+            imported.scrollback_compression,
+            "Ghostty defaults compression to true"
+        );
 
         let off = parse_ghostty_config("scrollback-compression = false\n").expect("parse config");
         assert_eq!(off.scrollback_compression, Some(false));
@@ -1579,7 +1645,10 @@ scrollback-limit-lines = 25000
         ))
         .unwrap();
         assert_eq!(value["scrollbackCompression"], serde_json::json!(true));
-        value.as_object_mut().unwrap().remove("scrollbackCompression");
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("scrollbackCompression");
         let restored: TerminalPreferences = serde_json::from_value(value).unwrap();
         assert!(restored.scrollback_compression);
     }
@@ -1594,7 +1663,10 @@ scrollback-limit-lines = 25000
         assert_eq!(imported.scrollback, 50_000);
         let saved = parse_ghostty_config("scrollback-limit = 10000\n").expect("parse config");
         let imported_saved = TerminalPreferences::imported(saved, PathBuf::from("/tmp/config"));
-        assert_eq!(imported_saved.scrollback, 10000, "an explicit 10000 survives the default change");
+        assert_eq!(
+            imported_saved.scrollback, 10000,
+            "an explicit 10000 survives the default change"
+        );
     }
 
     #[test]
@@ -1656,7 +1728,10 @@ scrollback-limit-lines = 25000
     fn max_session_history_override_is_validated_like_the_floor() {
         assert_eq!(max_session_history_from(None), MAX_SESSION_HISTORY_BYTES);
         assert_eq!(max_session_history_from(Some("33554432")), 32 * 1024 * 1024);
-        assert_eq!(max_session_history_from(Some(" 134217728 ")), 128 * 1024 * 1024);
+        assert_eq!(
+            max_session_history_from(Some(" 134217728 ")),
+            128 * 1024 * 1024
+        );
         for unusable in ["", "x", "-1", "0", "10000"] {
             assert_eq!(
                 max_session_history_from(Some(unusable)),
@@ -1671,7 +1746,10 @@ scrollback-limit-lines = 25000
         // The parsed-pair entry point and the env parser must never disagree: a hub built through
         // one and a log line printed through the other would otherwise name different limits.
         let defaults = (DEFAULT_SCROLLBACK_BUDGET_BYTES, MIN_SESSION_HISTORY_BYTES);
-        assert_eq!(validated_scrollback_budget(0, MIN_SESSION_HISTORY_BYTES), defaults);
+        assert_eq!(
+            validated_scrollback_budget(0, MIN_SESSION_HISTORY_BYTES),
+            defaults
+        );
         assert_eq!(
             validated_scrollback_budget(
                 DEFAULT_SCROLLBACK_BUDGET_BYTES,
@@ -1711,8 +1789,14 @@ mod memory_budget_tests {
         assert_eq!(budget, (16 * GIB / 100 * 5) as usize);
         assert!(budget < DEFAULT_SCROLLBACK_BUDGET_BYTES);
         // Large machines keep the old ceiling, small ones the floor.
-        assert_eq!(default_scrollback_budget(Some(64 * GIB)).0, DEFAULT_SCROLLBACK_BUDGET_BYTES);
-        assert_eq!(default_scrollback_budget(Some(2 * GIB)).0, MIN_DEFAULT_SCROLLBACK_BUDGET_BYTES);
+        assert_eq!(
+            default_scrollback_budget(Some(64 * GIB)).0,
+            DEFAULT_SCROLLBACK_BUDGET_BYTES
+        );
+        assert_eq!(
+            default_scrollback_budget(Some(2 * GIB)).0,
+            MIN_DEFAULT_SCROLLBACK_BUDGET_BYTES
+        );
         // An unreadable size keeps the fixed pair.
         let fixed = (DEFAULT_SCROLLBACK_BUDGET_BYTES, MIN_SESSION_HISTORY_BYTES);
         assert_eq!(default_scrollback_budget(None), fixed);
@@ -1737,7 +1821,10 @@ mod memory_budget_tests {
     #[test]
     fn an_override_replaces_only_its_own_side_of_the_memory_default() {
         let memory_default = default_scrollback_budget(Some(16 * GIB));
-        assert_eq!(scrollback_budget_with_default((None, None), memory_default), memory_default);
+        assert_eq!(
+            scrollback_budget_with_default((None, None), memory_default),
+            memory_default
+        );
         assert_eq!(
             scrollback_budget_with_default((Some("268435456"), None), memory_default),
             (256 * 1024 * 1024, memory_default.1)

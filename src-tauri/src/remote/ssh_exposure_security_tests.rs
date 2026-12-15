@@ -76,7 +76,12 @@ fn connected_ssh_in_project(state: &RemoteGatewayState, project_id: &str) {
         )
         .unwrap();
     assert_eq!(
-        state.terminal_service.remote().details("ssh-session").unwrap().state,
+        state
+            .terminal_service
+            .remote()
+            .details("ssh-session")
+            .unwrap()
+            .state,
         RemoteConnectionState::Connected
     );
 }
@@ -114,9 +119,9 @@ impl crate::terminal::remote::Connector for NeverConnects {
 /// `Reconnecting` synchronously, before any redial can land.
 #[cfg(unix)]
 fn state_with_restored_ssh(project_id: &str) -> Arc<RemoteGatewayState> {
-    let terminal_service = Arc::new(
-        TerminalService::with_remote_connector_for_test(Arc::new(NeverConnects)),
-    );
+    let terminal_service = Arc::new(TerminalService::with_remote_connector_for_test(Arc::new(
+        NeverConnects,
+    )));
     let state = Arc::new(RemoteGatewayState::new(
         terminal_service,
         crate::worktree::WorkspaceRegistry::new(),
@@ -127,7 +132,12 @@ fn state_with_restored_ssh(project_id: &str) -> Arc<RemoteGatewayState> {
         .restore(ssh_descriptor(project_id))
         .expect("restore the persisted SSH descriptor");
     assert_eq!(
-        state.terminal_service.remote().details("ssh-session").unwrap().state,
+        state
+            .terminal_service
+            .remote()
+            .details("ssh-session")
+            .unwrap()
+            .state,
         RemoteConnectionState::Reconnecting
     );
     state
@@ -139,7 +149,11 @@ async fn connected_ssh_requires_exact_desktop_exposure_for_view_and_control() {
     connected_ssh(&state);
     // TerminalService describes local PTYs only; SSH validity must use the
     // connected runtime fallback in the production handler.
-    assert!(state.session_backend.describe_session("ssh-session").await.is_err());
+    assert!(state
+        .session_backend
+        .describe_session("ssh-session")
+        .await
+        .is_err());
     let (view, _) = pair(&state, DevicePermission::View);
     let (control, _) = pair(&state, DevicePermission::Control);
     let server = SecurityServer::start(state.clone()).await;
@@ -156,18 +170,19 @@ async fn connected_ssh_requires_exact_desktop_exposure_for_view_and_control() {
         for (permission, token) in [("view", &view), ("control", &control)] {
             for target in ["ssh-session", "test-host::ssh-session"] {
                 for render in ["", "?render=grid"] {
-                    let mut request = format!(
-                        "ws://{}/api/v1/terminal/{target}{render}", server.addr
-                    ).into_client_request().unwrap();
-                    request.headers_mut().insert(
-                        "Authorization",
-                        format!("Bearer {token}").parse().unwrap(),
-                    );
+                    let mut request =
+                        format!("ws://{}/api/v1/terminal/{target}{render}", server.addr)
+                            .into_client_request()
+                            .unwrap();
+                    request
+                        .headers_mut()
+                        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
                     // Await the actual parsed HTTP upgrade response, not a sleep
                     // or a single TCP read that could contain a partial header.
-                    let result = tokio::time::timeout(
-                        DEADLINE, tokio_tungstenite::connect_async(request)
-                    ).await.expect("bounded exposure handshake");
+                    let result =
+                        tokio::time::timeout(DEADLINE, tokio_tungstenite::connect_async(request))
+                            .await
+                            .expect("bounded exposure handshake");
                     let status = match result {
                         Ok((socket, response)) => {
                             drop(socket);
@@ -189,34 +204,49 @@ async fn paired_session_requires_exact_desktop_exposure_for_view_and_control() {
     use crate::scoped_contracts::Epoch;
     use crate::terminal::paired_daemon::{Descriptor, Proxy};
     let state = state();
-    let proxy = Proxy::new(Descriptor {
-        host_id: "https://paired-exposure.invalid".into(),
-        generation: Epoch(1),
-        target: crate::remote::machine_protocol::RemoteTerminalTarget {
-            machine_id: "paired-exposure".into(),
-            daemon_epoch: Epoch(1),
-            session_id: uuid::Uuid::new_v4().to_string(),
+    let proxy = Proxy::new(
+        Descriptor {
+            host_id: "https://paired-exposure.invalid".into(),
+            generation: Epoch(1),
+            target: crate::remote::machine_protocol::RemoteTerminalTarget {
+                machine_id: "paired-exposure".into(),
+                daemon_epoch: Epoch(1),
+                session_id: uuid::Uuid::new_v4().to_string(),
+            },
+            after_sequence: None,
         },
-        after_sequence: None,
-    }, state.terminal_service.output_hub().clone()).unwrap();
+        state.terminal_service.output_hub().clone(),
+    )
+    .unwrap();
     let id = state.terminal_service.paired().install(proxy).unwrap();
     let (view, _) = pair(&state, DevicePermission::View);
     let (control, _) = pair(&state, DevicePermission::Control);
     let server = SecurityServer::start(state.clone()).await;
     for (selection, expected) in [
-        (None, 403), (Some(None), 403),
-        (Some(Some(id.as_str())), 101), (Some(Some("other-session")), 403),
+        (None, 403),
+        (Some(None), 403),
+        (Some(Some(id.as_str())), 101),
+        (Some(Some("other-session")), 403),
     ] {
         state.set_active_selection_opt(selection.map(|session_id| RemoteActiveDesktopSelection {
-            session_id: session_id.map(str::to_string), ..Default::default()
+            session_id: session_id.map(str::to_string),
+            ..Default::default()
         }));
         for token in [&view, &control] {
             let mut request = format!("ws://{}/api/v1/terminal/{id}", server.addr)
-                .into_client_request().unwrap();
-            request.headers_mut().insert("Authorization", format!("Bearer {token}").parse().unwrap());
-            let result = tokio::time::timeout(DEADLINE, tokio_tungstenite::connect_async(request)).await.unwrap();
+                .into_client_request()
+                .unwrap();
+            request
+                .headers_mut()
+                .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+            let result = tokio::time::timeout(DEADLINE, tokio_tungstenite::connect_async(request))
+                .await
+                .unwrap();
             let status = match result {
-                Ok((socket, response)) => { drop(socket); response.status().as_u16() },
+                Ok((socket, response)) => {
+                    drop(socket);
+                    response.status().as_u16()
+                }
                 Err(Error::Http(response)) => response.status().as_u16(),
                 Err(error) => panic!("unexpected handshake failure: {error}"),
             };
@@ -231,28 +261,49 @@ async fn assert_mirror_ssh_inventory(state: Arc<RemoteGatewayState>) {
     let (view, _) = pair(&state, DevicePermission::View);
     let (control, _) = pair(&state, DevicePermission::Control);
     let server = SecurityServer::start(state.clone()).await;
-    for (shape, selection) in [("none", None), ("empty", Some(None)),
-        ("matching", Some(Some("ssh-session"))), ("other", Some(Some("other-session")))] {
+    for (shape, selection) in [
+        ("none", None),
+        ("empty", Some(None)),
+        ("matching", Some(Some("ssh-session"))),
+        ("other", Some(Some("other-session"))),
+    ] {
         state.set_active_selection_opt(selection.map(|sid| RemoteActiveDesktopSelection {
-            session_id: sid.map(str::to_string), ..Default::default()
+            session_id: sid.map(str::to_string),
+            ..Default::default()
         }));
         let exposed = selection == Some(Some("ssh-session"));
         for token in [&view, &control] {
-            let (status, body) = server.request("GET", "/api/v1/sessions", Some(token.as_str()), None).await;
+            let (status, body) = server
+                .request("GET", "/api/v1/sessions", Some(token.as_str()), None)
+                .await;
             assert_eq!(status, 200, "{shape}: {body}");
             let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
             if exposed {
                 assert_eq!(rows.len(), 1, "{shape}: {body}");
                 assert_eq!(rows[0]["sessionId"], "ssh-session");
                 assert_eq!(rows[0]["running"], true);
-            } else { assert!(rows.is_empty(), "{shape}: private session in mirror list: {body}"); }
-            let (status, body) = server.request("GET", "/api/v1/workspace/state", Some(token.as_str()), None).await;
+            } else {
+                assert!(
+                    rows.is_empty(),
+                    "{shape}: private session in mirror list: {body}"
+                );
+            }
+            let (status, body) = server
+                .request("GET", "/api/v1/workspace/state", Some(token.as_str()), None)
+                .await;
             assert_eq!(status, 200, "{shape}: {body}");
             let workspace: serde_json::Value = serde_json::from_str(&body).unwrap();
-            let listed = workspace["sessions"].as_array().unwrap().iter().any(|row| row["sessionId"] == "ssh-session");
+            let listed = workspace["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["sessionId"] == "ssh-session");
             assert_eq!(listed, exposed, "{shape}: workspace inventory");
             if !exposed {
-                assert_ne!(workspace["activeContext"]["sessionId"], "ssh-session", "{shape}: synthesized active session");
+                assert_ne!(
+                    workspace["activeContext"]["sessionId"], "ssh-session",
+                    "{shape}: synthesized active session"
+                );
             }
         }
     }
@@ -278,17 +329,19 @@ async fn session_list_hides_connected_ssh_session_of_a_removed_project() {
         ("matching", Some(Some("ssh-session"))),
         ("other", Some(Some("other-session"))),
     ] {
-        state.set_active_selection_opt(selection.map(|session_id| {
-            RemoteActiveDesktopSelection {
-                session_id: session_id.map(str::to_string),
-                ..Default::default()
-            }
+        state.set_active_selection_opt(selection.map(|session_id| RemoteActiveDesktopSelection {
+            session_id: session_id.map(str::to_string),
+            ..Default::default()
         }));
         let (status, body) = server
             .request("GET", "/api/v1/sessions", Some(control.as_str()), None)
             .await;
         assert_eq!(status, 200, "{shape}: list refused: {body}");
-        assert_eq!(body.trim(), "[]", "{shape}: a removed SSH project was listed: {body}");
+        assert_eq!(
+            body.trim(),
+            "[]",
+            "{shape}: a removed SSH project was listed: {body}"
+        );
     }
     server.stop().await;
 }
@@ -315,11 +368,9 @@ async fn session_list_hides_restored_reconnecting_ssh_session_of_a_removed_proje
         ("matching", Some(Some("ssh-session"))),
         ("other", Some(Some("other-session"))),
     ] {
-        state.set_active_selection_opt(selection.map(|session_id| {
-            RemoteActiveDesktopSelection {
-                session_id: session_id.map(str::to_string),
-                ..Default::default()
-            }
+        state.set_active_selection_opt(selection.map(|session_id| RemoteActiveDesktopSelection {
+            session_id: session_id.map(str::to_string),
+            ..Default::default()
         }));
         let (status, body) = server
             .request("GET", "/api/v1/sessions", Some(control.as_str()), None)
@@ -361,28 +412,35 @@ async fn session_list_routes_machine_scope_to_machine_endpoint_not_mirror_exposu
         .request("GET", "/api/v1/sessions", Some(mirror.as_str()), None)
         .await;
     assert_eq!(status, 200, "mirror list refused: {body}");
-    assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&body).unwrap().len(), 0);
+    assert_eq!(
+        serde_json::from_str::<Vec<serde_json::Value>>(&body)
+            .unwrap()
+            .len(),
+        0
+    );
     let (status, body) = server
         .request("GET", "/api/v1/sessions", Some(machine.as_str()), None)
         .await;
-    assert_eq!(status, 503, "service-less fixture must not fall back to mirror inventory");
-    let refusal: crate::remote::machine_protocol::ErrorEnvelope = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        status, 503,
+        "service-less fixture must not fall back to mirror inventory"
+    );
+    let refusal: crate::remote::machine_protocol::ErrorEnvelope =
+        serde_json::from_str(&body).unwrap();
     assert_eq!(refusal.error.code, "MACHINE_SERVICE_UNAVAILABLE");
-    let epoch = state.daemon_epoch.load(std::sync::atomic::Ordering::Acquire);
-    for (label, token, expected) in [
-        ("mirror", &mirror, 403),
-        ("machine", &machine, 503),
-    ] {
+    let epoch = state
+        .daemon_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    for (label, token, expected) in [("mirror", &mirror, 403), ("machine", &machine, 503)] {
         let mut request = format!(
             "ws://{}/api/v1/terminal/ssh-session?daemonEpoch={epoch}",
             server.addr
         )
         .into_client_request()
         .unwrap();
-        request.headers_mut().insert(
-            "Authorization",
-            format!("Bearer {token}").parse().unwrap(),
-        );
+        request
+            .headers_mut()
+            .insert("Authorization", format!("Bearer {token}").parse().unwrap());
         let result = tokio::time::timeout(DEADLINE, tokio_tungstenite::connect_async(request))
             .await
             .expect("bounded scope-routing handshake");
@@ -402,7 +460,10 @@ async fn session_list_routes_machine_scope_to_machine_endpoint_not_mirror_exposu
             }
             Err(error) => panic!("{label}: unexpected handshake failure: {error}"),
         };
-        assert_eq!(status, expected, "{label}: routed to the wrong endpoint: {body}");
+        assert_eq!(
+            status, expected,
+            "{label}: routed to the wrong endpoint: {body}"
+        );
         if label == "machine" {
             assert!(
                 body.contains("MACHINE_SERVICE_UNAVAILABLE"),
@@ -430,18 +491,20 @@ async fn session_list_visibility_does_not_widen_terminal_upgrade_authority() {
         ("matching", Some(Some("ssh-session")), 101),
         ("other", Some(Some("other-session")), 403),
     ] {
-        state.set_active_selection_opt(selection.map(|session_id| {
-            RemoteActiveDesktopSelection {
-                session_id: session_id.map(str::to_string),
-                ..Default::default()
-            }
+        state.set_active_selection_opt(selection.map(|session_id| RemoteActiveDesktopSelection {
+            session_id: session_id.map(str::to_string),
+            ..Default::default()
         }));
         let (status, body) = server
             .request("GET", "/api/v1/sessions", Some(control.as_str()), None)
             .await;
         assert_eq!(status, 200, "{shape}: list refused: {body}");
         let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
-        assert_eq!(rows.iter().any(|row| row["sessionId"] == "ssh-session"), expected == 101, "{shape}");
+        assert_eq!(
+            rows.iter().any(|row| row["sessionId"] == "ssh-session"),
+            expected == 101,
+            "{shape}"
+        );
         let mut request = format!("ws://{}/api/v1/terminal/ssh-session", server.addr)
             .into_client_request()
             .unwrap();
@@ -460,7 +523,10 @@ async fn session_list_visibility_does_not_widen_terminal_upgrade_authority() {
             Err(Error::Http(response)) => response.status().as_u16(),
             Err(error) => panic!("unexpected handshake failure: {error}"),
         };
-        assert_eq!(upgrade, expected, "{shape}: listing changed upgrade authority");
+        assert_eq!(
+            upgrade, expected,
+            "{shape}: listing changed upgrade authority"
+        );
     }
     server.stop().await;
 }

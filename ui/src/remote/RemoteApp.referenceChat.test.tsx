@@ -4973,13 +4973,14 @@ describe("reference history delta sync", () => {
           startedAt: "2026-10-06T00:00:01Z",
           parts: [
             { kind: "text", text: "The parser now streams line by line." },
-            { kind: "diff", patch: { ref: "patch-1", byteLength: 12, digest: "abc", truncated: false } },
+            { kind: "tool", name: "read", summary: "parser.rs", input: "parser.rs", output: "head", outputPayload: { ref: "out-1", byteLength: 12, digest: "abc", truncated: false } },
           ],
         }],
       }));
     });
     render(<RemoteApp />);
     await laneReady();
+    fireEvent.click(await screen.findByTestId("work-row"));
     expect(screen.queryByTestId("reference-load-payload")).toBeNull();
   });
 
@@ -5006,7 +5007,7 @@ describe("reference history delta sync", () => {
             startedAt: "2026-10-06T00:00:01Z",
             parts: [
               { kind: "text", text: "The parser now streams line by line." },
-              { kind: "diff", patch: { ref: "patch-1", byteLength: 12, digest: "abc", truncated: false } },
+              { kind: "tool", name: "read", summary: "parser.rs", input: "parser.rs", output: "head", outputPayload: { ref: "out-1", byteLength: 12, digest: "abc", truncated: false } },
             ],
           }],
         }));
@@ -5016,6 +5017,7 @@ describe("reference history delta sync", () => {
     });
     render(<RemoteApp />);
     await laneReady();
+    fireEvent.click(await screen.findByTestId("work-row"));
     const button = await screen.findByTestId("reference-load-payload");
     const seen = waitFor(() => {
       expect(calls.some((call) => call.url.includes("/payload"))).toBe(true);
@@ -5028,7 +5030,7 @@ describe("reference history delta sync", () => {
     expect(payload).toHaveLength(1);
     expect(payload[0].authorization).toBe("Bearer test-token");
     const query = new URL(payload[0].url, "http://harness.invalid").searchParams;
-    expect(query.get("ref")).toBe("patch-1");
+    expect(query.get("ref")).toBe("out-1");
     expect(query.get("registryId")).toBe("claude");
     expect(query.get("epoch")).toBe(DAEMON_EPOCH);
     expect(query.get("ownerId")).toBe(REFERENCE_OWNER_ID);

@@ -21,7 +21,10 @@ impl RecoveryScheduler {
         let mut interrupted = Vec::new();
         let mut retired = Vec::new();
         for row in rows {
-            if row.incident_key.starts_with(super::super::GOAL_QUOTA_PREFIX) {
+            if row
+                .incident_key
+                .starts_with(super::super::GOAL_QUOTA_PREFIX)
+            {
                 if row.live {
                     retired.push(row);
                 }

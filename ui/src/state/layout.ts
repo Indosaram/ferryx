@@ -1,6 +1,5 @@
 import {
   createBrowserPaneContent,
-  createChangesPaneContent,
   createDagPaneContent,
   createFilePaneContent,
   createMailPaneContent,
@@ -8,7 +7,6 @@ import {
   createTerminalPaneContent,
   isTerminalTab,
   type BrowserPaneState,
-  type ChangesPaneContent,
   type DagPaneState,
   type LayoutState,
   type PaneContent,
@@ -177,7 +175,7 @@ export function layoutReducer(inputState: LayoutState, action: LayoutAction): La
           tabs,
           activeTabId: action.activate === false ? state.activeTabId : action.tab.id,
           returnTabIdByTabId:
-            !exists && action.activate !== false && (action.tab.kind === "file" || action.tab.kind === "browser" || action.tab.kind === "changes" || action.tab.kind === "remoteDesktop" || action.tab.kind === "mail") && state.activeTabId
+            !exists && action.activate !== false && (action.tab.kind === "file" || action.tab.kind === "browser" || action.tab.kind === "remoteDesktop" || action.tab.kind === "mail") && state.activeTabId
               ? { ...state.returnTabIdByTabId, [action.tab.id]: state.activeTabId }
               : state.returnTabIdByTabId,
           layoutsByTabId,
@@ -940,16 +938,6 @@ export function toPaneContent(raw: unknown, fallbackSessionId = ""): PaneContent
         ...(typeof file.customLabel === "string" ? { customLabel: file.customLabel } : {}),
       });
     }
-    if (item.kind === "changes") {
-      const changes = item as Partial<ChangesPaneContent>;
-      if (changes.workspaceId && changes.worktreePath && changes.worktree !== undefined) {
-        return createChangesPaneContent({
-          workspaceId: changes.workspaceId,
-          worktreePath: changes.worktreePath,
-          worktree: changes.worktree,
-        });
-      }
-    }
     if (item.kind === "remoteDesktop") {
       const hostId = (item as { hostId?: unknown }).hostId;
       if (typeof hostId === "string" && hostId) return createRemoteDesktopPaneContent(hostId);
@@ -990,9 +978,6 @@ export function defaultContentForTab(tab: WorkspaceTab, sessionIdOverride?: stri
       ...(tab.remote ? { remote: tab.remote } : {}),
       ...(tab.customLabel !== undefined ? { customLabel: tab.customLabel } : {}),
     });
-  }
-  if (tab.kind === "changes") {
-    return createChangesPaneContent({ workspaceId: tab.workspaceId, worktreePath: tab.worktreePath, worktree: tab.worktree });
   }
   if (tab.kind === "remoteDesktop") {
     return createRemoteDesktopPaneContent(tab.hostId);
@@ -1097,14 +1082,6 @@ export function createTabForPaneContent(
         previewId: content.previewId,
         ...(content.remote ? { remote: content.remote } : {}),
         ...(content.customLabel !== undefined ? { customLabel: content.customLabel } : {}),
-      };
-    case "changes":
-      return {
-        kind: "changes",
-        ...base,
-        workspaceId: content.workspaceId,
-        worktreePath: content.worktreePath,
-        worktree: content.worktree,
       };
     case "remoteDesktop":
       return { kind: "remoteDesktop", ...base, hostId: content.hostId, sessionId: "" };

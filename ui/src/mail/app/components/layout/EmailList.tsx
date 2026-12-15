@@ -36,7 +36,7 @@ import { SmartInboxList, type SmartSectionKey } from "../inbox/SmartInboxList";
 import * as api from "../../api";
 import type { AccountSummary, EmailSummary, SearchResult, SmartCategory } from "../../types";
 import { displayFor, useAccountDisplay } from "../../account_display";
-import { useToast } from "../ui/Toast";
+import { errorToastMessage, useToast } from "../ui/Toast";
 import { useConfirm } from "../ui/ConfirmDialog";
 import { Avatar } from "../ui/Avatar";
 import { Badge } from "../ui/Badge";
@@ -46,15 +46,15 @@ import { formatRelativeDate } from "../ui/utils";
 import { useTranslation } from "react-i18next";
 import i18n from "i18next";
 import { useIsMobile } from "../../utils/platform";
-import { cn, getErrorMessage } from "../../lib/utils";
-import { isMailAuthError } from "../../mail_errors";
+import { cn } from "../../lib/utils";
+import { isMailAuthError, mailErrorMessage } from "../../mail_errors";
 import { deleteOrConfirmPermanent } from "../../delete_flow";
 import { usePullToRefresh } from "../../hooks/usePullToRefresh";
 import { useLongPress } from "../../hooks/useLongPress";
 import { useVirtualKeyboard } from "../../hooks/useVirtualKeyboard";
 import { emitMailUpdated } from "../../hooks/usePopoutWindow";
 
-type SearchScope = "current" | "folder" | "all";
+type SearchScope = "current" | "all";
 
 const SEARCH_HISTORY_STORAGE_KEY = MAIL_SEARCH_HISTORY_STORAGE_KEY;
 const SEARCH_HISTORY_LIMIT = 8;
@@ -192,12 +192,9 @@ function removeEmailsFromSearchResult(current: SearchResult | null, emailIds: It
   };
 }
 
-function getSearchScopeOptions(accountId?: string, folderId?: string): SearchScopeOption[] {
-  const options: SearchScopeOption[] = [{ value: "current", label: i18n.t("search.scopeCurrentView") }];
-
-  if (folderId) {
-    options.push({ value: "folder", label: i18n.t("search.scopeThisFolder") });
-  }
+/** The scope choices, named after what they search: the open mailbox, or all mail. */
+function getSearchScopeOptions(mailboxLabel: string, accountId?: string, folderId?: string): SearchScopeOption[] {
+  const options: SearchScopeOption[] = [{ value: "current", label: mailboxLabel }];
 
   if (accountId || folderId) {
     options.push({ value: "all", label: i18n.t("search.scopeAllMail") });
@@ -206,22 +203,8 @@ function getSearchScopeOptions(accountId?: string, folderId?: string): SearchSco
   return options;
 }
 
-function getSearchScopeLabel(scope: SearchScope, accountId?: string, folderId?: string) {
-  switch (scope) {
-    case "folder":
-      return i18n.t(folderId ? "search.scopeThisFolder" : "search.scopeCurrentView");
-    case "all":
-      return i18n.t(accountId || folderId ? "search.scopeAllMail" : "search.scopeCurrentView");
-    case "current":
-    default:
-      return i18n.t(folderId ? "search.scopeCurrentFolder" : accountId ? "search.scopeCurrentAccount" : "search.scopeCurrentView");
-  }
-}
-
 function resolveSearchScope(scope: SearchScope, accountId?: string, folderId?: string) {
   switch (scope) {
-    case "folder":
-      return { accountId, folderId };
     case "all":
       return { accountId: undefined, folderId: undefined };
     case "current":
@@ -444,6 +427,20 @@ interface EmailListProps {
   onDeleteEmail?: (email: EmailSummary, restoreInList: () => void) => void;
   /** The selection's Delete, with Undo like `onDeleteEmail`. */
   onDeleteEmails?: (emails: EmailSummary[], restoreInList: () => void) => void;
+  /**
+   * Moves several emails to one folder with the app's Undo toast (selection Archive, Smart Inbox
+   * "Archive all in section"). Without it the list moves them at once itself.
+   */
+  /**
+   * Moves with one Undo. `target` is a folder id, or target folder id -> email ids when the emails
+   * go to different folders (each account's Archive); `onRestore` puts them back in search results.
+   */
+  onMoveEmailsWithUndo?: (
+    emails: EmailSummary[],
+    target: string | ReadonlyMap<string, readonly string[]>,
+    successMessage: string,
+    onRestore?: () => void,
+  ) => void;
   /** Applies server-confirmed read/star changes to the parent's list state. */
   onEmailsUpdated?: (ids: string[], patch: EmailStatePatch) => void;
   /** IDs of emails pinned on the server; seeds the row pin state. */
@@ -681,13 +678,6 @@ const EmailRow = React.memo(function EmailRow({
                 : "hover:bg-surface-hover"
             }`}
           >
-            {!email.is_read && (
-              <span
-                aria-hidden="true"
-                data-unread-dot
-                className="absolute left-1 top-1/2 h-1.5 w-1.5 -translate-y-1/2 rounded-full bg-primary"
-              />
-            )}
             <div role="gridcell" className={cn("flex min-w-0 flex-1 items-start", isMobile ? "gap-2.5" : "gap-0")}>
             <div className={cn("relative shrink-0", isMobile ? "mt-0 flex h-11 w-11 items-center justify-center" : "mt-0.5 h-8 w-8")}>
               <Avatar
@@ -723,13 +713,24 @@ const EmailRow = React.memo(function EmailRow({
               >
                 {isSelected ? <CheckSquare size={isMobile ? 18 : 16} className="text-primary" /> : <Square size={isMobile ? 18 : 16} />}
               </button>
+              {!email.is_read && !batchMode && !isSelected && (
+                // Sits on the avatar's corner, inside the row, instead of floating at the pane edge.
+                <span
+                  aria-hidden="true"
+                  data-unread-dot
+                  className={cn(
+                    "pointer-events-none absolute h-2.5 w-2.5 rounded-full bg-primary ring-2 ring-card",
+                    isMobile ? "left-0.5 top-0.5" : "-left-0.5 -top-0.5",
+                  )}
+                />
+              )}
             </div>
              <div className={cn("min-w-0 flex-1", isMobile ? "pt-0.5" : "ml-2.5")}>
-               <div className="flex items-start gap-2">
+               <div className={cn("flex gap-2", isMobile ? "items-center" : "items-start")}>
                  <div className="min-w-0 flex-1">
                    <div className="flex items-center gap-2">
                     <span
-                      className={`truncate text-sm ${
+                      className={`min-w-0 truncate text-sm ${
                         email.is_read
                           ? "font-medium text-muted-foreground"
                           : "font-semibold text-foreground"
@@ -740,10 +741,11 @@ const EmailRow = React.memo(function EmailRow({
                     {account && (
                       <span
                         data-account-label
-                        className="flex min-w-0 shrink items-center gap-1 text-xs text-muted-foreground"
+                        className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground"
                       >
                         <span aria-hidden="true" className="size-2 shrink-0 rounded-full" style={{ backgroundColor: account.color }} />
-                        <span className="truncate">{account.label}</span>
+                        {/* The sender gives way first; the account keeps a readable width. */}
+                        <span className="max-w-[7rem] truncate">{account.label}</span>
                       </span>
                     )}
                     {isPinned && (
@@ -753,7 +755,7 @@ const EmailRow = React.memo(function EmailRow({
                       <Star size={13} className="shrink-0 fill-amber-400 text-amber-400" aria-label={t("email.row.starred")} />
                     )}
                     {email.is_draft && (
-                      <span className="shrink-0 rounded-sm bg-status-warning-container px-1 text-[10px] font-semibold uppercase tracking-wide text-status-warning-on">
+                      <span className={cn("shrink-0 rounded-sm bg-status-warning-container px-1 font-semibold uppercase tracking-wide text-status-warning-on", isMobile ? "text-xs" : "text-[10px]")}>
                         {t("email.row.draft")}
                       </span>
                     )}
@@ -911,19 +913,15 @@ const EmailRow = React.memo(function EmailRow({
                       </div>
                     </div>
                     <span className={cn(
-                      "whitespace-nowrap text-right leading-4",
-                      isMobile ? "hidden" : "mail-row-date pt-0.5 tabular-nums group-hover:opacity-0 group-focus-within:opacity-0",
+                      "whitespace-nowrap text-right leading-4 tabular-nums",
+                      // A phone keeps the time on the sender line, left of the More button.
+                      isMobile ? "order-first self-center pr-1" : "mail-row-date pt-0.5 group-hover:opacity-0 group-focus-within:opacity-0",
                     )}>
                       {formatRelativeDate(email.date)}
                     </span>
                   </div>
                 </div>
               </div>
-              {isMobile && (
-                <span className="mt-1 block text-[11px] text-muted-foreground">
-                  {formatRelativeDate(email.date)}
-                </span>
-              )}
                <span
                  className={`mt-0.5 block truncate text-sm ${
                    email.is_read ? "text-muted-foreground" : "font-medium text-foreground"
@@ -935,7 +933,7 @@ const EmailRow = React.memo(function EmailRow({
                 {highlightText(email.snippet, highlightQuery ?? "")}
               </span>
               {(email.snoozed_until || email.reminder_at) && (
-                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+                <div className={cn("mt-1.5 flex flex-wrap items-center gap-1.5", isMobile ? "text-xs" : "text-[11px]")}>
                   {email.snoozed_until && (
                     <span className="inline-flex items-center gap-1 rounded-md bg-secondary px-1.5 py-0.5 text-foreground">
                       <Clock size={11} className="shrink-0 text-primary" aria-hidden="true" />
@@ -1027,6 +1025,7 @@ export function EmailList({
   onArchiveEmail,
   onDeleteEmail,
   onDeleteEmails,
+  onMoveEmailsWithUndo,
   onEmailsUpdated,
   pinnedIds,
   searchRequest,
@@ -1047,7 +1046,7 @@ export function EmailList({
   smartCategory,
   onSmartCategoryChange,
   density = 'comfortable',
-  mailboxTitle = 'Inbox',
+  mailboxTitle,
   onCompose,
   onSync,
   composeDisabled,
@@ -1074,6 +1073,9 @@ export function EmailList({
   const confirm = useConfirm();
   const { t } = useTranslation();
   const isMobile = useIsMobile();
+  const mailboxLabel = mailboxTitle ?? t("sidebar.inbox");
+  // Secondary text stays legible on a phone (12px floor).
+  const smallText = isMobile ? "text-xs" : "text-[11px]";
   // No Trash folder on the account: the delete would be permanent, so ask first (B10).
   const confirmNoTrashDelete = useCallback(
     (count: number) =>
@@ -1113,7 +1115,7 @@ export function EmailList({
   const [isSelectionMode, setIsSelectionMode] = useState(false);
   const batchMode = isMobile ? isSelectionMode : selectedIds.size > 0;
   const [searchFilters, setSearchFilters] = useState<SearchFilters>({});
-  const scopeOptions = useMemo(() => getSearchScopeOptions(accountId, folderId), [accountId, folderId]);
+  const scopeOptions = useMemo(() => getSearchScopeOptions(mailboxLabel, accountId, folderId), [mailboxLabel, accountId, folderId]);
   const effectiveSearchScope = scopeOptions.some((option) => option.value === searchScope)
     ? searchScope
     : scopeOptions[0]?.value ?? "current";
@@ -1124,7 +1126,7 @@ export function EmailList({
   const hasFilters = Object.keys(sanitizedSearchFilters).length > 0;
   const isSearchActive = (normalized.length > 0 || naturalLanguage || hasFilters) && searchResults !== null;
   const highlightQuery = !naturalLanguage && searchResults ? normalized : "";
-  const searchScopeLabel = getSearchScopeLabel(effectiveSearchScope, accountId, folderId);
+  const searchScopeLabel = scopeOptions.find((option) => option.value === effectiveSearchScope)?.label ?? mailboxLabel;
   const shouldShowIdlePanel = isSearchFocused && !searchLoading && normalized.length === 0 && !hasFilters && searchResults === null;
   const showsSyncErrorCard = !!syncError && !(loading && emails.length === 0) && !shouldShowIdlePanel && displayEmails.length === 0;
   useEffect(() => {
@@ -1190,7 +1192,7 @@ export function EmailList({
       setSaveSearchName("");
       window.dispatchEvent(new CustomEvent("maho-saved-searches-changed"));
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("search.saveFailed"));
+      toast("error", errorToastMessage(err, t("search.saveFailed")));
     }
   }, [saveSearchName, searchQuery, sanitizedSearchFilters, effectiveSearchScope, accountId, folderId, toast, t]);
 
@@ -1225,9 +1227,13 @@ export function EmailList({
   const searchGeneration = useRef(0);
   useEffect(() => {
     searchGeneration.current += 1;
-    setSearchResults(null);
     return () => { searchGeneration.current += 1; };
   }, [searchQuery, effectiveSearchScope, searchFilters, accountId, folderId, searchRequest]);
+  // While a refined query or filter is debounced, the previous results stay up (with the spinner)
+  // instead of the unfiltered folder flashing in; another mailbox's results never carry over.
+  useEffect(() => {
+    setSearchResults(null);
+  }, [accountId, folderId]);
 
   async function runSearch(query: string, offset = 0) {
     const generation = ++searchGeneration.current;
@@ -1270,7 +1276,7 @@ export function EmailList({
       if (!offset) setSearchResults(null);
       toast(
         "error",
-        err instanceof Error ? err.message : t("search.searchFailed"),
+        errorToastMessage(err, t("search.searchFailed")),
       );
     } finally {
       if (generation === searchGeneration.current) setSearchLoading(false);
@@ -1326,7 +1332,7 @@ export function EmailList({
         return;
       }
 
-      toast("error", err instanceof Error ? err.message : t("email.list.deleteFailed"));
+      toast("error", errorToastMessage(err, t("email.list.deleteFailed")));
     }
   }, [accountId, confirm, confirmNoTrashDelete, emailById, enqueueRetry, t, toast, onEmailsRemoved, onDeleteEmail, takeFromSearchResults]);
 
@@ -1353,15 +1359,7 @@ export function EmailList({
         return;
       }
 
-      const msg =
-        err instanceof Error
-          ? err.message
-          : typeof err === "string"
-            ? err
-            : (err && typeof err === "object" && "message" in err && typeof err.message === "string")
-              ? err.message
-              : JSON.stringify(err);
-      toast("error", t("email.list.archiveFailed", { message: msg }));
+      toast("error", t("email.list.archiveFailed", { message: mailErrorMessage(err, t("email.list.updateFailed")) }));
     }
   }, [accountId, archiveFolderId, archiveFolders, emailById, enqueueRetry, t, toast, onEmailsRemoved, onArchiveEmail, takeFromSearchResults]);
 
@@ -1391,7 +1389,7 @@ export function EmailList({
       }
       toast("success", t("email.list.blocked", { sender }));
     } catch (err) {
-      toast("error", getErrorMessage(err, t("email.list.blockFailed", { sender })));
+      toast("error", errorToastMessage(err, t("email.list.blockFailed", { sender })));
     }
   }, [confirm, emailById, emails, onEmailsRemoved, t, toast]);
 
@@ -1402,7 +1400,7 @@ export function EmailList({
       void emitMailUpdated(emailId, "move");
       toast("success", t("email.unsnoozed"));
     } catch (err) {
-      toast("error", getErrorMessage(err, t("email.list.updateFailed")));
+      toast("error", errorToastMessage(err, t("email.list.updateFailed")));
     }
   }, [onEmailsRemoved, t, toast]);
 
@@ -1413,7 +1411,7 @@ export function EmailList({
       void emitMailUpdated(emailId, "move");
       toast("success", t("email.reminderCleared"));
     } catch (err) {
-      toast("error", getErrorMessage(err, t("email.list.updateFailed")));
+      toast("error", errorToastMessage(err, t("email.list.updateFailed")));
     }
   }, [onEmailsRemoved, t, toast]);
 
@@ -1447,7 +1445,7 @@ export function EmailList({
         }),
       );
     } catch (err) {
-      toast("error", getErrorMessage(err, t("search.serverSearchFailed")));
+      toast("error", errorToastMessage(err, t("search.serverSearchFailed")));
     } finally {
       setRemoteSearchLoading(false);
     }
@@ -1491,7 +1489,7 @@ export function EmailList({
         return;
       }
 
-      toast("error", err instanceof Error ? err.message : t("email.list.updateFailed"));
+      toast("error", errorToastMessage(err, t("email.list.updateFailed")));
     }
   }, [applyEmailPatch, enqueueRetry, t, toast]);
 
@@ -1547,6 +1545,8 @@ export function EmailList({
     }
   }, [onPin]);
 
+  const moreRowsExist = searchResults ? searchResults.emails.length < searchResults.total_count : Boolean(hasMore);
+
   function selectAll() {
     setSelectedIds(new Set(displayEmails.map((e) => e.id)));
   }
@@ -1564,7 +1564,7 @@ export function EmailList({
       toast("success", t("email.batchMarkedRead", { count: selectedIds.size }));
       clearSelection();
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("email.list.batchFailed"));
+      toast("error", errorToastMessage(err, t("email.list.batchFailed")));
     }
   }
 
@@ -1576,7 +1576,7 @@ export function EmailList({
       toast("success", t("email.batchMarkedUnread", { count: selectedIds.size }));
       clearSelection();
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("email.list.batchFailed"));
+      toast("error", errorToastMessage(err, t("email.list.batchFailed")));
     }
   }
 
@@ -1609,40 +1609,74 @@ export function EmailList({
       toast("success", t("email.batchDeleted", { count: selectedIds.size }));
       clearSelection();
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("email.batchFailed"));
+      toast("error", errorToastMessage(err, t("email.batchFailed")));
     }
   }
+
+  // Like Gmail: Star when any selected email is unstarred (stars them all), else Unstar them all.
+  const selectionHasUnstarred = Array.from(selectedIds).some((id) => !emailById.get(id)?.is_starred);
 
   async function handleBatchStar() {
-    // The backend flips each email's star, so report per resulting state.
+    // The backend flips each email's star, so only the emails that must change are sent.
     const ids = Array.from(selectedIds);
-    const starredIds = ids.filter((id) => !emailById.get(id)?.is_starred);
-    const unstarredIds = ids.filter((id) => emailById.get(id)?.is_starred);
+    const star = ids.some((id) => !emailById.get(id)?.is_starred);
+    const changing = ids.filter((id) => Boolean(emailById.get(id)?.is_starred) !== star);
     try {
-      await api.batchToggleStar({ email_ids: ids });
-      if (starredIds.length > 0) applyEmailPatch(starredIds, { is_starred: true }, "toggleStar");
-      if (unstarredIds.length > 0) applyEmailPatch(unstarredIds, { is_starred: false }, "toggleStar");
-      const message = unstarredIds.length === 0
-        ? t("email.batchStarred", { count: starredIds.length })
-        : starredIds.length === 0
-          ? t("email.batchUnstarred", { count: unstarredIds.length })
-          : t("email.batchStarMixed", { starred: starredIds.length, unstarred: unstarredIds.length });
-      toast("success", message);
+      if (changing.length > 0) {
+        await api.batchToggleStar({ email_ids: changing });
+        applyEmailPatch(changing, { is_starred: star }, "toggleStar");
+      }
+      toast("success", star
+        ? t("email.batchStarred", { count: ids.length })
+        : t("email.batchUnstarred", { count: ids.length }));
       clearSelection();
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("email.batchFailed"));
+      toast("error", errorToastMessage(err, t("email.batchFailed")));
     }
   }
 
-  async function handleBatchArchive() {
-    if (!archiveFolderId) return;
-    // Each email goes to its own account's Archive folder, as single archive does.
+  /** Each email goes to its own account's Archive folder, as single archive does. */
+  const groupByArchiveFolder = useCallback((ids: Iterable<string>) => {
     const idsByTarget = new Map<string, string[]>();
-    for (const id of selectedIds) {
+    for (const id of ids) {
       const target = archiveFolders?.find((folder) => folder.account_id === emailById.get(id)?.account_id)?.id ?? archiveFolderId;
+      if (!target) continue;
       const group = idsByTarget.get(target);
       if (group) group.push(id);
       else idsByTarget.set(target, [id]);
+    }
+    return idsByTarget;
+  }, [archiveFolderId, archiveFolders, emailById]);
+
+  /**
+   * Hands grouped moves to the app's Undo flow. Returns false when the app has none, or when an
+   * email is no longer listed, so the caller moves them itself.
+   */
+  const moveWithUndo = useCallback((idsByTarget: Map<string, string[]>, message: (count: number) => string) => {
+    if (!onMoveEmailsWithUndo) return false;
+    const groups = Array.from(idsByTarget, ([target, ids]) => ({
+      target,
+      emails: ids.map((id) => emailById.get(id)).filter((email): email is EmailSummary => email !== undefined),
+      ids,
+    }));
+    if (groups.some((group) => group.emails.length !== group.ids.length)) return false;
+    const ids = groups.flatMap((group) => group.ids);
+    const restores = ids.map((id) => takeFromSearchResults(id));
+    onMoveEmailsWithUndo(
+      groups.flatMap((group) => group.emails),
+      groups.length === 1 ? groups[0].target : idsByTarget,
+      message(ids.length),
+      () => { for (const restore of restores) restore(); },
+    );
+    return true;
+  }, [emailById, onMoveEmailsWithUndo, takeFromSearchResults]);
+
+  async function handleBatchArchive() {
+    if (!archiveFolderId) return;
+    const idsByTarget = groupByArchiveFolder(selectedIds);
+    if (moveWithUndo(idsByTarget, (count) => t("email.batchArchived", { count }))) {
+      clearSelection();
+      return;
     }
     const archived: string[] = [];
     try {
@@ -1653,7 +1687,7 @@ export function EmailList({
       toast("success", t("email.batchArchived", { count: archived.length }));
       clearSelection();
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("email.batchFailed"));
+      toast("error", errorToastMessage(err, t("email.batchFailed")));
     } finally {
       if (archived.length > 0) {
         setSearchResults((prev) => removeEmailsFromSearchResult(prev, archived));
@@ -1674,24 +1708,19 @@ export function EmailList({
 
   const handleArchiveSection = useCallback(async (sectionKey: SmartSectionKey, sectionIds: string[]) => {
     if (sectionIds.length === 0) return;
-    const idsByTarget = new Map<string, string[]>();
-    for (const id of sectionIds) {
-      const target = archiveFolders?.find((folder) => folder.account_id === emailById.get(id)?.account_id)?.id ?? archiveFolderId;
-      if (!target) continue;
-      const group = idsByTarget.get(target);
-      if (group) group.push(id);
-      else idsByTarget.set(target, [id]);
-    }
+    const idsByTarget = groupByArchiveFolder(sectionIds);
     if (idsByTarget.size === 0) return;
+    const section = t(`smartInbox.${sectionKey === "personal" ? "priority" : sectionKey === "notification" ? "notifications" : sectionKey === "newsletter" ? "newsletters" : sectionKey === "promotion" ? "promotions" : "pinned"}`);
+    if (moveWithUndo(idsByTarget, (count) => t("smartInbox.archivedSection", { count, section }))) return;
     const archived: string[] = [];
     try {
       const failure = await archiveByTarget(idsByTarget, archived);
       if (failure) throw failure.reason;
       if (archived.length > 0) {
-        toast("success", t("smartInbox.archivedSection", { count: archived.length, section: t(`smartInbox.${sectionKey === "personal" ? "priority" : sectionKey === "notification" ? "notifications" : sectionKey === "newsletter" ? "newsletters" : sectionKey === "promotion" ? "promotions" : "pinned"}`) }));
+        toast("success", t("smartInbox.archivedSection", { count: archived.length, section }));
       }
     } catch (err) {
-      toast("error", getErrorMessage(err, t("email.batchFailed")));
+      toast("error", errorToastMessage(err, t("email.batchFailed")));
     } finally {
       // Folders that moved leave the list even when another folder's move failed.
       if (archived.length > 0) {
@@ -1699,7 +1728,7 @@ export function EmailList({
         archived.forEach((id) => void emitMailUpdated(id, "move"));
       }
     }
-  }, [archiveFolderId, archiveFolders, emailById, onEmailsRemoved, t, toast]);
+  }, [groupByArchiveFolder, moveWithUndo, onEmailsRemoved, t, toast]);
 
   const appliedSearchRequest = useRef<{query: string} | null>(null);
   useEffect(() => {
@@ -1806,7 +1835,7 @@ export function EmailList({
     getScrollElement: () => parentRef.current,
     estimateSize: () => {
       if (isMobile) {
-        return 140;
+        return 116;
       }
 
       return density === 'compact' ? 62 : 82;
@@ -1855,56 +1884,29 @@ export function EmailList({
     <div className="flex h-full w-full flex-col bg-card/55">
       <div className="relative border-b border-border/60 bg-card/75 px-4 pb-3 pt-4 backdrop-blur-xl">
         <div ref={searchContainerRef} className="flex flex-col gap-3">
+          {/* Title and count get the row's free width (the view toggle sits with the scope below), so a
+              narrow list never cuts the mailbox name short or breaks the count across lines. */}
           <div className="flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <h1 className="truncate text-lg font-semibold tracking-tight text-foreground">{mailboxTitle}</h1>
-              <p className="text-xs text-muted-foreground">
-                {isSearchActive && searchResults
-                  ? formatSearchCount(searchResults.total_count)
-                  : t("email.list.messageCount", { count: displayEmails.length })}
-              </p>
+            <div className="min-w-0 flex-1">
+              <h1 className="truncate text-lg font-semibold tracking-tight text-foreground">{mailboxLabel}</h1>
+              {!showsSyncErrorCard && (
+                <p className="truncate text-xs text-muted-foreground">
+                  {isSearchActive && searchResults
+                    ? formatSearchCount(searchResults.total_count)
+                    : t("email.list.messageCount", { count: displayEmails.length })}
+                </p>
+              )}
             </div>
             <div className="flex shrink-0 items-center gap-1.5" role="toolbar" aria-label={t("a11y.globalActions")}>
-              {isInboxView && !isSearchActive && smartCategory == null && (
-                <div
-                  role="group"
-                  aria-label={t("email.inboxMode.label")}
-                  className="inline-flex h-8 items-center rounded-lg border border-border/70 bg-background/70 p-0.5 text-xs"
-                >
-                  <button
-                    type="button"
-                    aria-pressed={inboxMode === "smart"}
-                    onClick={() => handleInboxModeChange("smart")}
-                    className={cn(
-                      "rounded-md px-2 py-1 font-medium transition-colors",
-                      inboxMode === "smart"
-                        ? "bg-accent text-foreground"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    {t("email.inboxMode.smart")}
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={inboxMode === "classic"}
-                    onClick={() => handleInboxModeChange("classic")}
-                    className={cn(
-                      "rounded-md px-2 py-1 font-medium transition-colors",
-                      inboxMode === "classic"
-                        ? "bg-accent text-foreground"
-                        : "text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    {t("email.inboxMode.classic")}
-                  </button>
-                </div>
-              )}
               {onSync && (
                 <button
                   type="button"
                   onClick={onSync}
                   disabled={syncBusy}
-                  className="mail-pressable flex h-9 w-9 items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11 pointer-coarse:w-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
+                  className={cn(
+                    "mail-pressable flex items-center justify-center rounded-lg text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50",
+                    isMobile ? "h-11 w-11" : "h-9 w-9 pointer-coarse:h-11 pointer-coarse:w-11",
+                  )}
                   aria-label={t("app.syncFolders")}
                   title={t("app.syncFolders")}
                 >
@@ -1916,7 +1918,10 @@ export function EmailList({
                   type="button"
                   onClick={onCompose}
                   disabled={composeDisabled}
-                  className="flex h-9 items-center gap-2 mail-pressable rounded-lg bg-primary px-3.5 pointer-coarse:h-11 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 disabled:opacity-50"
+                  className={cn(
+                    "mail-pressable flex items-center gap-2 rounded-lg bg-primary px-3.5 text-sm font-semibold text-primary-foreground shadow-sm hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 disabled:opacity-50",
+                    isMobile ? "h-11" : "h-9 pointer-coarse:h-11",
+                  )}
                   aria-label={t("app.compose")}
                   title={t("app.compose")}
                 >
@@ -1927,8 +1932,8 @@ export function EmailList({
             </div>
           </div>
           <div className="flex items-center gap-2">
-            <div className="relative flex h-10 min-w-0 flex-1 items-center gap-2 rounded-xl border border-border/60 bg-background/70 px-3 pointer-coarse:h-12 shadow-sm transition-colors hover:border-foreground/20 focus-within:border-primary/50 focus-within:bg-background">
-              <Search size={16} className="text-muted-foreground" />
+            <div className={cn("relative flex min-w-0 flex-1 items-center rounded-xl border border-border/60 bg-background/70 shadow-sm", isMobile ? "h-12 gap-0 pl-3 pr-0.5" : "h-10 gap-2 px-3 pointer-coarse:h-12", "transition-colors hover:border-foreground/20 focus-within:border-primary/50 focus-within:bg-background")}>
+              <Search size={16} className="shrink-0 text-muted-foreground" />
               <input
                 type="text"
                 placeholder={t("search.placeholder")}
@@ -1937,9 +1942,9 @@ export function EmailList({
                 onFocus={() => { setIsSearchFocused(true); setShowAutocomplete(true); }}
                 data-mail-search-input
                 aria-label={t("a11y.searchEmails")}
-                className="min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none"
+                className={cn("min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none", isMobile && "h-11 pl-2")}
               />
-              <AdvancedSearchPanel filters={searchFilters} onChange={setSearchFilters} />
+              <AdvancedSearchPanel filters={searchFilters} onChange={setSearchFilters} touch={isMobile} />
               <button
                 type="button"
                 onClick={() => {
@@ -1951,7 +1956,10 @@ export function EmailList({
                   setSearchLoading(true);
                   void runSearch(query);
                 }}
-                className="mail-pressable flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground pointer-coarse:h-11 pointer-coarse:w-11 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                className={cn(
+                  "mail-pressable flex shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+                  isMobile ? "h-11 w-11" : "h-7 w-7 pointer-coarse:h-11 pointer-coarse:w-11",
+                )}
                 title={t("email.naturalLanguageSearch")}
                 aria-label={t("email.askAboutMail")}
               >
@@ -1972,7 +1980,7 @@ export function EmailList({
               {activeOperators.map((op) => (
                 <span
                   key={op}
-                  className="rounded-md bg-primary/10 px-1.5 py-0.5 text-[10px] font-semibold text-primary"
+                  className={cn("rounded-md bg-primary/10 px-1.5 py-0.5 font-semibold text-primary", isMobile ? "text-xs" : "text-[10px]")}
                 >
                   {op}
                 </span>
@@ -1987,12 +1995,37 @@ export function EmailList({
                 onChange={(value) => setSearchScope(value as SearchScope)}
                 options={scopeOptions}
                 className="min-w-[8.5rem]"
+                triggerClassName={isMobile ? "h-11" : undefined}
               />
             </div>
-            {isSearchActive && searchResults && (
+            {isSearchActive && searchResults ? (
               <div className="text-right text-xs text-muted-foreground">
                 <span className="font-medium text-foreground">{formatSearchCount(searchResults.total_count)}</span>
                 <span className="ml-1.5">{t("search.inScope", { scope: searchScopeLabel })}</span>
+              </div>
+            ) : isInboxView && smartCategory == null && (
+              <div
+                role="group"
+                aria-label={t("email.inboxMode.label")}
+                className="inline-flex shrink-0 items-center rounded-lg border border-border/70 bg-background/70 p-0.5"
+              >
+                {(["smart", "classic"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={inboxMode === mode}
+                    onClick={() => handleInboxModeChange(mode)}
+                    className={cn(
+                      "flex items-center rounded-md font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
+                      isMobile ? "h-11 min-w-11 justify-center px-3 text-sm" : "h-7 px-2.5 text-xs pointer-coarse:min-h-11",
+                      inboxMode === mode
+                        ? "bg-accent text-foreground"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {t(`email.inboxMode.${mode}`)}
+                  </button>
+                ))}
               </div>
             )}
           </div>
@@ -2008,7 +2041,7 @@ export function EmailList({
                       {t("search.idleBodyEnd")}
                     </p>
                   </div>
-                  <span className="rounded-full border border-border bg-background px-2 py-1 text-[11px] font-medium uppercase tracking-[0.16em] text-muted-foreground">
+                  <span className={cn("rounded-full border border-border bg-background px-2 py-1 font-medium uppercase tracking-[0.16em] text-muted-foreground", smallText)}>
                     {searchScopeLabel}
                   </span>
                 </div>
@@ -2019,7 +2052,7 @@ export function EmailList({
                       <p className="text-xs font-medium uppercase tracking-[0.16em] text-muted-foreground">
                         {t("search.recentSearches")}
                       </p>
-                      <span className="text-[11px] text-muted-foreground">{t("search.recentSavedHint")}</span>
+                      <span className={cn("text-muted-foreground", smallText)}>{t("search.recentSavedHint")}</span>
                     </div>
                     <div className="flex flex-wrap gap-2">
                       {recentSearches.map((entry) => (
@@ -2054,10 +2087,10 @@ export function EmailList({
                         onClick={() => { setSearchQuery(op.prefix); }}
                         className="flex items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                       >
-                        <code className="rounded bg-primary/10 px-1.5 py-0.5 text-[11px] font-semibold text-primary">
+                        <code className={cn("rounded bg-primary/10 px-1.5 py-0.5 font-semibold text-primary", smallText)}>
                           {op.prefix}
                         </code>
-                        <span className="truncate text-[11px] text-muted-foreground">{op.example}</span>
+                        <span className={cn("truncate text-muted-foreground", smallText)}>{op.example}</span>
                       </button>
                     ))}
                   </div>
@@ -2076,11 +2109,11 @@ export function EmailList({
                         className="rounded-xl border border-border bg-background/80 px-3 py-2 text-left transition-colors hover:border-foreground/20 hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
                       >
                         <div className="flex items-center gap-2">
-                          <span className="rounded-lg bg-primary/10 px-2 py-1 text-[11px] font-medium text-primary">
+                          <span className={cn("rounded-lg bg-primary/10 px-2 py-1 font-medium text-primary", smallText)}>
                             {tip.label}
                           </span>
                           {tip.query ? (
-                            <span className="truncate text-[11px] text-muted-foreground">{tip.query}</span>
+                            <span className={cn("truncate text-muted-foreground", smallText)}>{tip.query}</span>
                           ) : null}
                         </div>
                         <p className="mt-2 text-xs leading-5 text-muted-foreground">{tip.description}</p>
@@ -2220,14 +2253,19 @@ export function EmailList({
             {isMobile && <span className="ml-2 text-sm">{t("email.batch.cancel")}</span>}
           </button>
           <span className="text-sm font-semibold text-foreground">{t("email.batch.selected", { count: selectedIds.size })}</span>
-          {!isMobile && (
+          {selectedIds.size < displayEmails.length && (
+            // Only the loaded rows can be selected; when more pages exist the label says so.
             <button
               type="button"
               onClick={selectAll}
-              className="rounded-md px-2 py-1 text-xs font-medium text-primary hover:bg-primary/10 pointer-coarse:min-h-11"
-              aria-label={t("email.batch.selectAll")}
+              className={cn(
+                "rounded-md font-medium text-primary hover:bg-primary/10",
+                isMobile ? "flex h-11 items-center px-3 text-sm" : "px-2 py-1 text-xs pointer-coarse:min-h-11",
+              )}
             >
-              {t("email.batch.selectAll")}
+              {moreRowsExist
+                ? t("email.batch.selectLoaded", { count: displayEmails.length })
+                : t("email.batch.selectAll")}
             </button>
           )}
           <div className="flex-1" />
@@ -2264,11 +2302,11 @@ export function EmailList({
               "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
               isMobile ? "flex h-11 min-w-11 items-center justify-center rounded-lg px-3" : "mail-pressable flex h-8 w-8 items-center justify-center rounded-md",
             )}
-            title={t("email.batch.toggleStar")}
-            aria-label={t("email.batch.toggleStar")}
+            title={selectionHasUnstarred ? t("email.row.star") : t("email.row.unstar")}
+            aria-label={selectionHasUnstarred ? t("email.row.star") : t("email.row.unstar")}
           >
-            <Star size={14} />
-            {isMobile && <span className="ml-2 text-xs font-medium">{t("email.row.star")}</span>}
+            <Star size={14} className={selectionHasUnstarred ? undefined : "fill-amber-400 text-amber-400"} />
+            {isMobile && <span className="ml-2 text-xs font-medium">{selectionHasUnstarred ? t("email.row.star") : t("email.row.unstar")}</span>}
           </button>
           {onBatchSnooze && (
             <button
@@ -2350,15 +2388,18 @@ export function EmailList({
             <div className="max-w-sm rounded-2xl border border-destructive/30 bg-destructive/10 px-6 py-5 text-center">
               <h3 className="font-semibold text-foreground">{t("email.syncFailedTitle")}</h3>
               <p className="mt-2 text-sm leading-6 text-muted-foreground">{t("email.syncFailedBody")}</p>
-              <details className="mt-2 text-xs text-muted-foreground">
+              <details className="group mt-2 text-xs text-muted-foreground">
                 <summary className="cursor-pointer select-none">{t("email.syncFailedDetails")}</summary>
-                <p className="mt-1 select-text break-words">{syncError}</p>
+                <p className="mt-1 hidden select-text break-words group-open:block">{syncError}</p>
               </details>
               {onSync && (
                 <button
                   type="button"
                   onClick={onSync}
-                  className="mt-4 rounded-xl bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-11"
+                  className={cn(
+                    "mx-auto mt-4 flex items-center justify-center rounded-xl bg-primary px-4 text-sm font-semibold text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    isMobile ? "h-11" : "h-9 pointer-coarse:h-11",
+                  )}
                 >
                   {t("email.syncFailedRetry")}
                 </button>
@@ -2370,9 +2411,14 @@ export function EmailList({
             <EmptyState
               title={normalized || hasFilters
                 ? t("email.noResultsTitle", { query: searchQuery || t("email.currentFilters") })
-                : t("email.allCaughtUpTitle")}
+                : isInboxView
+                  ? t("email.allCaughtUpTitle")
+                  : t("email.emptyFolderTitle", { mailbox: mailboxLabel })}
+              // "All caught up" is an Inbox idea; an empty Sent, Drafts or Trash just has no mail.
               description={normalized || hasFilters ? t("email.noResultsBody") : t("email.allCaughtUpBody")}
-              icon={normalized || hasFilters ? <Search size={28} className="text-muted-foreground" /> : <CheckCircle2 size={28} className="text-muted-foreground" />}
+              icon={normalized || hasFilters
+                ? <Search size={28} className="text-muted-foreground" />
+                : isInboxView ? <CheckCircle2 size={28} className="text-muted-foreground" /> : undefined}
             />
           </div>
         ) : (
@@ -2492,7 +2538,17 @@ export function EmailList({
             </div>
              )}
             {searchResults && !naturalLanguage && searchResults.emails.length < searchResults.total_count && (
-              <button type="button" disabled={searchLoading} onClick={() => void runSearch(searchQuery, searchResults.emails.length)} className="w-full p-3 text-sm text-primary disabled:opacity-50">
+              <button
+                type="button"
+                disabled={searchLoading}
+                aria-busy={searchLoading}
+                onClick={() => void runSearch(searchQuery, searchResults.emails.length)}
+                className={cn(
+                  "flex w-full items-center justify-center gap-2 p-3 text-sm text-primary hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary disabled:opacity-60",
+                  isMobile ? "min-h-11" : "pointer-coarse:min-h-11",
+                )}
+              >
+                {searchLoading && <Loader2 size={14} className="animate-spin" aria-hidden="true" />}
                 {t("email.list.loadMoreResults")}
               </button>
             )}

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ReactNode, type TouchEvent } from "re
 import { useTranslation } from "react-i18next";
 import { useFocusTrap } from "../../hooks/useFocusTrap";
 import { cn } from "../../lib/utils";
+import { useMailHost } from "../../pane_scope";
 
 interface MobileDrawerProps {
   isOpen: boolean;
@@ -14,6 +15,8 @@ const SWIPE_CLOSE_THRESHOLD = 50;
 
 export function MobileDrawer({ isOpen, onClose, children }: MobileDrawerProps) {
   const { t } = useTranslation();
+  // The remote phone home screen already pads Mail by the safe area on every edge.
+  const insetsApplied = useMailHost() === "remote-phone";
   const drawerRef = useRef<HTMLDivElement>(null);
   const [touchStartX, setTouchStartX] = useState<number | null>(null);
   const [dragOffset, setDragOffset] = useState(0);
@@ -121,7 +124,7 @@ export function MobileDrawer({ isOpen, onClose, children }: MobileDrawerProps) {
       >
         <div
           className="h-full overflow-y-auto overscroll-contain"
-          style={{
+          style={insetsApplied ? undefined : {
             paddingTop: "env(safe-area-inset-top)",
             paddingLeft: "env(safe-area-inset-left)",
             paddingRight: "env(safe-area-inset-right)",

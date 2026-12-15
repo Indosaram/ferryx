@@ -1,5 +1,5 @@
-use super::*;
 use super::super::super::helper::{read_frame, write_frame, Request, Runtime};
+use super::*;
 use serde_json::{json, Value};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
@@ -44,7 +44,9 @@ impl Write for ClientOutput {
                 break;
             }
             let bytes: Vec<u8> = self.1.drain(..4 + len).collect();
-            let frame = read_mux_frame(&mut std::io::Cursor::new(bytes)).unwrap().unwrap();
+            let frame = read_mux_frame(&mut std::io::Cursor::new(bytes))
+                .unwrap()
+                .unwrap();
             let _ = self.0.send(frame);
         }
         Ok(bytes.len())
@@ -63,7 +65,15 @@ struct Client {
 impl Client {
     fn send(&self, channel: u32, kind: Kind, payload: Vec<u8>) {
         let mut bytes = Vec::new();
-        write_mux_frame(&mut bytes, &MuxFrame { channel, kind, payload }).unwrap();
+        write_mux_frame(
+            &mut bytes,
+            &MuxFrame {
+                channel,
+                kind,
+                payload,
+            },
+        )
+        .unwrap();
         self.input.as_ref().unwrap().send(bytes).unwrap();
     }
 
@@ -78,7 +88,9 @@ impl Client {
     }
 
     fn next(&self) -> MuxFrame {
-        self.output.recv_timeout(BOUND).expect("mux frame within the bound")
+        self.output
+            .recv_timeout(BOUND)
+            .expect("mux frame within the bound")
     }
 
     fn reply(&mut self) -> (u32, Value) {
@@ -89,12 +101,13 @@ impl Client {
                     let buffer = self.partial.entry(frame.channel).or_default();
                     buffer.extend_from_slice(&frame.payload);
                     if buffer.len() >= 4 {
-                        let len =
-                            u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
+                        let len = u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]])
+                            as usize;
                         if buffer.len() == 4 + len {
                             let bytes = self.partial.remove(&frame.channel).unwrap();
-                            let value =
-                                read_frame(&mut std::io::Cursor::new(bytes)).unwrap().unwrap();
+                            let value = read_frame(&mut std::io::Cursor::new(bytes))
+                                .unwrap()
+                                .unwrap();
                             return (frame.channel, value);
                         }
                     }
@@ -124,7 +137,11 @@ fn start_mux(root: &Path, idle: Duration) -> (Client, std::thread::JoinHandle<Re
             idle,
         )
     });
-    let client = Client { input: Some(input_tx), output: output_rx, partial: HashMap::new() };
+    let client = Client {
+        input: Some(input_tx),
+        output: output_rx,
+        partial: HashMap::new(),
+    };
     (client, handle)
 }
 
@@ -139,11 +156,21 @@ fn expect_hello(client: &Client) -> Value {
 
 #[test]
 fn mux_frame_round_trips_and_rejects_bad_headers() {
-    let frame = MuxFrame { channel: 7, kind: Kind::Data, payload: b"abc".to_vec() };
+    let frame = MuxFrame {
+        channel: 7,
+        kind: Kind::Data,
+        payload: b"abc".to_vec(),
+    };
     let mut bytes = Vec::new();
     write_mux_frame(&mut bytes, &frame).unwrap();
-    assert_eq!(read_mux_frame(&mut std::io::Cursor::new(bytes.clone())).unwrap(), Some(frame));
-    assert_eq!(read_mux_frame(&mut std::io::Cursor::new(Vec::<u8>::new())).unwrap(), None);
+    assert_eq!(
+        read_mux_frame(&mut std::io::Cursor::new(bytes.clone())).unwrap(),
+        Some(frame)
+    );
+    assert_eq!(
+        read_mux_frame(&mut std::io::Cursor::new(Vec::<u8>::new())).unwrap(),
+        None
+    );
 
     let mut unknown = bytes.clone();
     unknown[8] = 99;
@@ -172,7 +199,10 @@ fn mux_says_hello_and_serves_requests_on_independent_channels() {
         replies.insert(channel, value);
     }
     assert_eq!(replies[&1]["data"]["hostId"], json!("qa-mux-basic"));
-    assert_eq!(replies[&2]["error"], json!("UNSUPPORTED: operation not allowlisted"));
+    assert_eq!(
+        replies[&2]["error"],
+        json!("UNSUPPORTED: operation not allowlisted")
+    );
 
     client.input.take();
     assert!(handle.join().unwrap().is_ok());
@@ -248,9 +278,15 @@ fn mux_segments_large_replies_and_interleaves_channels() {
         order.push(frame.channel);
     }
     assert!(outbox.is_empty());
-    assert_eq!(reassembled, frame, "segments of channel 1 rebuild the helper frame");
+    assert_eq!(
+        reassembled, frame,
+        "segments of channel 1 rebuild the helper frame"
+    );
     let small_at = order.iter().position(|&channel| channel == 2).unwrap();
-    assert_eq!(small_at, 1, "channel 2 is served right after one channel 1 segment: {order:?}");
+    assert_eq!(
+        small_at, 1,
+        "channel 2 is served right after one channel 1 segment: {order:?}"
+    );
 }
 
 #[test]
@@ -265,10 +301,24 @@ fn mux_attach_is_refused_without_the_endpoint_token() {
 #[test]
 fn mux_decodes_frames_from_a_buffer_like_from_a_stream() {
     let mut bytes = Vec::new();
-    write_mux_frame(&mut bytes, &MuxFrame { channel: 3, kind: Kind::Open, payload: Vec::new() })
-        .unwrap();
-    write_mux_frame(&mut bytes, &MuxFrame { channel: 3, kind: Kind::Data, payload: b"x".to_vec() })
-        .unwrap();
+    write_mux_frame(
+        &mut bytes,
+        &MuxFrame {
+            channel: 3,
+            kind: Kind::Open,
+            payload: Vec::new(),
+        },
+    )
+    .unwrap();
+    write_mux_frame(
+        &mut bytes,
+        &MuxFrame {
+            channel: 3,
+            kind: Kind::Data,
+            payload: b"x".to_vec(),
+        },
+    )
+    .unwrap();
     assert!(decode_mux_frame(&bytes[..8]).unwrap().is_none());
     let (first, used) = decode_mux_frame(&bytes).unwrap().unwrap();
     assert_eq!((first.channel, first.kind), (3, Kind::Open));
@@ -287,12 +337,19 @@ fn mux_reassembles_a_request_split_across_data_frames() {
     expect_hello(&client);
     client.open(1);
     let mut frame = Vec::new();
-    write_frame(&mut frame, &json!({"protocol":1,"op":"handshake","params":{}})).unwrap();
+    write_frame(
+        &mut frame,
+        &json!({"protocol":1,"op":"handshake","params":{}}),
+    )
+    .unwrap();
     let (head, tail) = frame.split_at(3);
     client.send(1, Kind::Data, head.to_vec());
     client.send(1, Kind::Data, tail.to_vec());
     let (channel, value) = client.reply();
-    assert_eq!((channel, value["data"]["hostId"].clone()), (1, json!("qa-mux-split")));
+    assert_eq!(
+        (channel, value["data"]["hostId"].clone()),
+        (1, json!("qa-mux-split"))
+    );
 
     client.input.take();
     assert!(handle.join().unwrap().is_ok());
@@ -306,7 +363,10 @@ fn mux_answers_ping_and_exits_after_idle_bound() {
     expect_hello(&client);
     client.send(0, Kind::Ping, b"7".to_vec());
     let pong = client.next();
-    assert_eq!((pong.channel, pong.kind, pong.payload), (0, Kind::Pong, b"7".to_vec()));
+    assert_eq!(
+        (pong.channel, pong.kind, pong.payload),
+        (0, Kind::Pong, b"7".to_vec())
+    );
 
     let started = Instant::now();
     let result = handle.join().unwrap();
@@ -356,5 +416,8 @@ fn mux_fails_before_hello_without_a_daemon() {
     let (client, handle) = start_mux(dir.path(), MUX_IDLE_TIMEOUT);
     let result = handle.join().unwrap();
     assert!(result.is_err());
-    assert!(client.output.try_recv().is_err(), "no hello without a daemon");
+    assert!(
+        client.output.try_recv().is_err(),
+        "no hello without a daemon"
+    );
 }

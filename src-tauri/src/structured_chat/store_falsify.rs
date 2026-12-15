@@ -100,7 +100,10 @@ struct WireTransport {
 impl AppServerTransport for WireTransport {
     fn split(self: Box<Self>) -> (Box<dyn AppServerReader>, Box<dyn AppServerWriter>) {
         let WireTransport { wire, reader } = *self;
-        let reader = reader.into_inner().expect("reader lock").expect("reader taken once");
+        let reader = reader
+            .into_inner()
+            .expect("reader lock")
+            .expect("reader taken once");
         let shared = Arc::new(wire);
         (
             Box::new(WireReader {
@@ -236,7 +239,10 @@ impl FakeChild {
     async fn next_approval(&mut self, within: Duration) -> (String, String) {
         loop {
             if let ProviderEvent::Part(PartDraft {
-                payload: PartKind::ApprovalRequest { request_id, kind, .. },
+                payload:
+                    PartKind::ApprovalRequest {
+                        request_id, kind, ..
+                    },
                 ..
             }) = self.next_event(within).await
             {
@@ -292,7 +298,10 @@ async fn unknown_server_request_method_is_refused_and_the_connection_survives() 
         .expect("the connection survived the unknown request");
     assert_eq!(turn.turn_id, "turn-1");
     let refusal = child.frame_for(700, Duration::from_secs(5)).await;
-    assert!(refusal.get("method").is_none(), "the refusal is a response frame");
+    assert!(
+        refusal.get("method").is_none(),
+        "the refusal is a response frame"
+    );
     assert_eq!(refusal["error"]["code"], -32601);
 }
 
@@ -430,7 +439,8 @@ async fn approval_answered_after_the_turn_ended_is_refused() {
         .expect("turn started");
     let (request_id, _) = child.next_approval(Duration::from_secs(5)).await;
     loop {
-        if let ProviderEvent::TurnCompleted { .. } = child.next_event(Duration::from_secs(5)).await {
+        if let ProviderEvent::TurnCompleted { .. } = child.next_event(Duration::from_secs(5)).await
+        {
             break;
         }
     }
@@ -557,7 +567,10 @@ fn turn_error_object_surfaces_its_message() {
         .as_deref(),
         Some("try again later")
     );
-    assert_eq!(turn_error_message(&serde_json::json!({"status": "completed"})), None);
+    assert_eq!(
+        turn_error_message(&serde_json::json!({"status": "completed"})),
+        None
+    );
     assert_eq!(
         turn_error_message(&serde_json::json!({"error": {"message": ""}, "status": "failed"}))
             .as_deref(),
@@ -619,7 +632,11 @@ async fn resume_provider_failure_stays_a_provider_failure() {
     ));
     let child = FakeChild::started(script).await;
     let error = child.provider.resume().await.unwrap_err();
-    assert_eq!(error.code(), "PROVIDER_FAILED", "a -32603 is not a state conflict");
+    assert_eq!(
+        error.code(),
+        "PROVIDER_FAILED",
+        "a -32603 is not a state conflict"
+    );
 }
 
 /// Cheap guard on the classifier the reader depends on: an error body is a response, not a
@@ -630,7 +647,10 @@ fn frame_classifier_keeps_error_responses_out_of_the_request_branch() {
         classify_frame("{\"id\":7,\"error\":{\"code\":-32600,\"message\":\"queue is empty\"}}"),
         InboundFrame::Response { result: Err(_), .. }
     ));
-    assert!(matches!(classify_frame("\u{feff}{}"), InboundFrame::Malformed));
+    assert!(matches!(
+        classify_frame("\u{feff}{}"),
+        InboundFrame::Malformed
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -976,7 +996,10 @@ async fn rollback_is_refused_while_a_turn_is_running() {
     let (mut provider, rx) = ProbeProvider::new(Arc::clone(&calls));
     provider.complete = false;
     session_with(&store, &temp, "s-run", provider, rx).await;
-    store.start_turn("s-run", &turn("long")).await.expect("turn");
+    store
+        .start_turn("s-run", &turn("long"))
+        .await
+        .expect("turn");
     let refused = store.rollback("s-run", 1).await;
     assert!(
         matches!(refused, Err(StructuredChatError::Conflict(_))),
@@ -984,7 +1007,11 @@ async fn rollback_is_refused_while_a_turn_is_running() {
         calls.lock().expect("calls")
     );
     assert!(
-        calls.lock().expect("calls").iter().all(|call| !call.starts_with("rollback:")),
+        calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .all(|call| !call.starts_with("rollback:")),
         "the provider was asked to revert a running thread"
     );
     let _ = tokio::fs::remove_dir_all(&temp).await;
@@ -1244,6 +1271,9 @@ async fn session_summary_carries_the_in_flight_turn() {
     // The turn completes: the field goes away again.
     handle.inner.lock().await.active_turn = None;
     let done = serde_json::to_value(store.list_sessions().await.remove(0)).expect("summary");
-    assert!(done.get("activeTurnId").is_none(), "a finished turn stayed in flight: {done}");
+    assert!(
+        done.get("activeTurnId").is_none(),
+        "a finished turn stayed in flight: {done}"
+    );
     let _ = tokio::fs::remove_dir_all(&temp).await;
 }

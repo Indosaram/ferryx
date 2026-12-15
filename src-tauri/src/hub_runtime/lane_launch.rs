@@ -164,7 +164,10 @@ fn detected(screen: &str) -> Option<(String, String, crate::agent_detect::AgentA
 fn names_exactly(screen: &str, path: &str) -> bool {
     let path = path.trim_end_matches(['/', '\\']);
     screen.lines().any(|line| {
-        let line = line.trim().trim_matches(|ch: char| ch == '│' || ch == '|').trim();
+        let line = line
+            .trim()
+            .trim_matches(|ch: char| ch == '│' || ch == '|')
+            .trim();
         let line = line
             .strip_prefix("> You are in ")
             .or_else(|| line.strip_prefix("You are in "))
@@ -233,19 +236,30 @@ pub(crate) async fn accept_trust_dialog(
                         labels
                             .iter()
                             .position(|label| {
-                                dialog.answers.contains(&label.trim().to_ascii_lowercase().as_str())
+                                dialog
+                                    .answers
+                                    .contains(&label.trim().to_ascii_lowercase().as_str())
                             })
                             .map(|index| (id.clone(), index))
                     });
                     match (view.state, accept, view.revision.as_deref()) {
-                        (Some(AgentControlState::Blocked), Some((prompt_id, index)), Some(revision)) => {
+                        (
+                            Some(AgentControlState::Blocked),
+                            Some((prompt_id, index)),
+                            Some(revision),
+                        ) => {
                             let option = u32::try_from(index).map_err(|error| error.to_string())?;
                             pane.answer(session_id, &prompt_id, revision, option)
                                 .await
                                 .map_err(|error| {
                                     format!("answering {agent}'s trust dialog for {worktree} failed: {error}")
                                 })?;
-                            tracing::info!(session_id, worktree, agent, "accepted the agent's trust dialog for a hub-created lane worktree");
+                            tracing::info!(
+                                session_id,
+                                worktree,
+                                agent,
+                                "accepted the agent's trust dialog for a hub-created lane worktree"
+                            );
                             answered = true;
                         }
                         _ => {
@@ -338,7 +352,9 @@ pub(crate) async fn agent_trusts_repo(agent: &str, repo: &str) -> bool {
     let home = ferryx_hub::hub_env::home_dir();
     let path = match agent {
         "claude" => rules::claude_config_path(
-            ferryx_hub::hub_env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
+            ferryx_hub::hub_env::var("CLAUDE_CONFIG_DIR")
+                .ok()
+                .as_deref(),
             home.as_deref(),
         ),
         "codex" => ferryx_hub::hub_env::var("CODEX_HOME")
@@ -360,7 +376,8 @@ pub(crate) async fn agent_trusts_repo(agent: &str, repo: &str) -> bool {
         Ok(match agent.as_str() {
             "claude" => serde_json::from_str::<Value>(&text)
                 .is_ok_and(|config| rules::claude_trusts(&config, &repo)),
-            _ => toml::from_str::<toml::Value>(&text).is_ok_and(|config| codex_trusts(&config, &repo)),
+            _ => toml::from_str::<toml::Value>(&text)
+                .is_ok_and(|config| codex_trusts(&config, &repo)),
         })
     })
     .await
@@ -382,7 +399,8 @@ pub(crate) async fn settle_new_pane(
     if let Some(dialog) = trust_dialog(agent) {
         match rules::auto_trust(lane, cwd, agent_trusts) {
             Ok(tree) => {
-                accept_trust_dialog(pane, dialog, session_id, &tree.path, LANE_START_WINDOW).await?;
+                accept_trust_dialog(pane, dialog, session_id, &tree.path, LANE_START_WINDOW)
+                    .await?;
             }
             Err(why) => {
                 if lane.owned_worktree.is_some() {
@@ -473,16 +491,25 @@ pub(crate) fn pane_view(read: &Value) -> PaneView {
         .cloned()
         .and_then(|state| serde_json::from_value::<AgentControlState>(state).ok());
     let screen = session.get("screen").filter(|screen| !screen.is_null());
-    let prompt = session.get("pending").filter(|pending| !pending.is_null()).and_then(|pending| {
-        let id = pending.get("id")?.as_str()?.to_owned();
-        let labels: Vec<String> = pending
-            .get("options")?
-            .as_array()?
-            .iter()
-            .map(|option| option.get("label").and_then(Value::as_str).unwrap_or("").to_owned())
-            .collect();
-        Some((id, labels))
-    });
+    let prompt = session
+        .get("pending")
+        .filter(|pending| !pending.is_null())
+        .and_then(|pending| {
+            let id = pending.get("id")?.as_str()?.to_owned();
+            let labels: Vec<String> = pending
+                .get("options")?
+                .as_array()?
+                .iter()
+                .map(|option| {
+                    option
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned()
+                })
+                .collect();
+            Some((id, labels))
+        });
     PaneView {
         state,
         screen: screen
@@ -647,14 +674,19 @@ mod tests {
         let error = accept_trust_dialog(&pane, claude(), "pane-1", TREE, LANE_START_WINDOW)
             .await
             .unwrap_err();
-        assert!(error.contains("does not name the hub's worktree"), "{error}");
+        assert!(
+            error.contains("does not name the hub's worktree"),
+            "{error}"
+        );
         assert!(pane.answers.lock().unwrap().is_empty());
         // A longer path that only starts with the worktree's is another folder too.
         let deeper = TRUST.replace(TREE, &format!("{TREE}/sub"));
         let pane = FakePane::showing(vec![trust_view(&deeper)]);
-        assert!(accept_trust_dialog(&pane, claude(), "pane-1", TREE, LANE_START_WINDOW)
-            .await
-            .is_err());
+        assert!(
+            accept_trust_dialog(&pane, claude(), "pane-1", TREE, LANE_START_WINDOW)
+                .await
+                .is_err()
+        );
         assert!(pane.answers.lock().unwrap().is_empty());
     }
 
@@ -674,9 +706,11 @@ mod tests {
         let mut other = trust_view(TRUST);
         other.prompt = Some(("p".into(), vec!["No, exit".into()]));
         let pane = FakePane::showing(vec![other]);
-        assert!(accept_trust_dialog(&pane, claude(), "pane-1", TREE, LANE_START_WINDOW)
-            .await
-            .is_err());
+        assert!(
+            accept_trust_dialog(&pane, claude(), "pane-1", TREE, LANE_START_WINDOW)
+                .await
+                .is_err()
+        );
         assert!(pane.answers.lock().unwrap().is_empty());
     }
 
@@ -686,7 +720,10 @@ mod tests {
         let error = accept_trust_dialog(&pane, claude(), "pane-1", TREE, LANE_START_WINDOW)
             .await
             .unwrap_err();
-        assert!(error.contains("still open after it was answered"), "{error}");
+        assert!(
+            error.contains("still open after it was answered"),
+            "{error}"
+        );
         assert_eq!(pane.answers.lock().unwrap().len(), 1);
     }
 
@@ -823,7 +860,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(error.contains(ferryx_hub::agent_control::LANE_MODEL_UNVERIFIED), "{error}");
+        assert!(
+            error.contains(ferryx_hub::agent_control::LANE_MODEL_UNVERIFIED),
+            "{error}"
+        );
     }
 
     #[test]
@@ -846,7 +886,9 @@ mod tests {
             }
         );
         assert_eq!(
-            pane_view(&serde_json::json!({"session": {"state": "idle", "screen": null, "pending": null}})),
+            pane_view(
+                &serde_json::json!({"session": {"state": "idle", "screen": null, "pending": null}})
+            ),
             PaneView {
                 state: Some(AgentControlState::Idle),
                 ..PaneView::default()
@@ -864,7 +906,10 @@ mod tests {
         assert!(codex_trusts(&config, "/code/app/"));
         assert!(!codex_trusts(&config, "/code/half"));
         assert!(!codex_trusts(&config, "/code/app/sub"));
-        assert!(!codex_trusts(&toml::Value::Table(Default::default()), "/code/app"));
+        assert!(!codex_trusts(
+            &toml::Value::Table(Default::default()),
+            "/code/app"
+        ));
     }
 
     #[test]
@@ -873,7 +918,10 @@ mod tests {
         assert!(names_exactly(TRUST, TREE));
         assert!(names_exactly(TRUST, &format!("{TREE}/")));
         assert!(!names_exactly(TRUST, "/Users/owner/code/project-lanes"));
-        assert!(!names_exactly(TRUST, "/Users/owner/code/project-lanes/lane"));
+        assert!(!names_exactly(
+            TRUST,
+            "/Users/owner/code/project-lanes/lane"
+        ));
         let boxed = "│ /Users/owner/code/project-lanes/lane-7      │";
         assert!(names_exactly(boxed, TREE));
     }

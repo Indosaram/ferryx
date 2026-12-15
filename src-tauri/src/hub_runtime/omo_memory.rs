@@ -82,11 +82,15 @@ fn class_of(relative: &Path) -> Option<Class> {
 /// Every regular `.md` file under `dir`, depth first in name order, skipping [`SKIPPED_DIRS`]
 /// and symlinks (a link could lead outside the repo).
 fn markdown_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     let mut entries: Vec<_> = entries.flatten().collect();
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
-        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
         if kind.is_dir() {
             let name = entry.file_name();
@@ -109,7 +113,10 @@ fn read_capped(path: &Path) -> Option<String> {
 
 /// `(frontmatter, body)`: the leading `---` block, when the text opens with one.
 fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
-    let Some(rest) = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")) else {
+    let Some(rest) = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+    else {
         return (None, text);
     };
     let mut offset = 0;
@@ -127,7 +134,12 @@ fn description(frontmatter: Option<&str>) -> String {
         .into_iter()
         .flat_map(str::lines)
         .find_map(|line| line.strip_prefix("description:"))
-        .map(|value| value.trim().trim_matches(|c| c == '"' || c == '\'').to_owned())
+        .map(|value| {
+            value
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .to_owned()
+        })
         .unwrap_or_default()
 }
 
@@ -153,7 +165,12 @@ fn head(text: &str, max_bytes: usize) -> &str {
 fn core_paragraphs(body: &str) -> Vec<String> {
     super::seed::paragraphs(body, usize::MAX)
         .into_iter()
-        .filter(|turn| !turn.text.lines().all(|line| line.trim_start().starts_with('#')))
+        .filter(|turn| {
+            !turn
+                .text
+                .lines()
+                .all(|line| line.trim_start().starts_with('#'))
+        })
         .filter_map(|turn| memory_import::owner_turn_text(&turn.text, MAX_PARAGRAPH_CHARS))
         .take(MAX_PARAGRAPHS_PER_FILE)
         .collect()
@@ -174,7 +191,9 @@ fn scan(home: &Path) -> Scan {
         shown
     }
     let mut scan = Scan::default();
-    let Ok(agents) = std::fs::read_dir(root.join("agents")) else { return scan };
+    let Ok(agents) = std::fs::read_dir(root.join("agents")) else {
+        return scan;
+    };
     let mut agents: Vec<_> = agents.flatten().collect();
     agents.sort_by_key(|entry| entry.file_name());
     let mut seen = std::collections::HashSet::new();
@@ -189,9 +208,15 @@ fn scan(home: &Path) -> Scan {
         let mut files = Vec::new();
         markdown_files(&repo, &mut files);
         for path in files {
-            let Ok(relative) = path.strip_prefix(&repo) else { continue };
-            let Some(class) = class_of(relative) else { continue };
-            let Some(text) = read_capped(&path) else { continue };
+            let Ok(relative) = path.strip_prefix(&repo) else {
+                continue;
+            };
+            let Some(class) = class_of(relative) else {
+                continue;
+            };
+            let Some(text) = read_capped(&path) else {
+                continue;
+            };
             let text = text.replace("\r\n", "\n");
             match class {
                 Class::Core => {
@@ -205,15 +230,29 @@ fn scan(home: &Path) -> Scan {
                     if paragraphs.is_empty() {
                         continue;
                     }
-                    let first = relative.components().next().and_then(|part| part.as_os_str().to_str());
-                    let kind = if first == Some("people") { MemoryKind::Person } else { MemoryKind::System };
-                    scan.files.push(MirrorFile { path: memory_ref(&agent_name, relative), kind, paragraphs });
+                    let first = relative
+                        .components()
+                        .next()
+                        .and_then(|part| part.as_os_str().to_str());
+                    let kind = if first == Some("people") {
+                        MemoryKind::Person
+                    } else {
+                        MemoryKind::System
+                    };
+                    scan.files.push(MirrorFile {
+                        path: memory_ref(&agent_name, relative),
+                        kind,
+                        paragraphs,
+                    });
                 }
                 Class::Reference => {
                     let (frontmatter, body) = split_frontmatter(&text);
                     let description = without_secret_lines(&description(frontmatter));
                     let shown = memory_ref(&agent_name, relative);
-                    let keyed = without_secret_lines(&format!("{shown}\n{description}\n{}", head(body, INDEX_BODY_BYTES)));
+                    let keyed = without_secret_lines(&format!(
+                        "{shown}\n{description}\n{}",
+                        head(body, INDEX_BODY_BYTES)
+                    ));
                     scan.docs.push(ReferenceDoc {
                         path: shown,
                         agent: agent_name.clone(),
@@ -236,10 +275,12 @@ pub(crate) async fn seed_omo_memory(
     home: PathBuf,
 ) -> Result<OmoMemoryReport, SupervisorError> {
     let started_at = ferryx_hub::storage::now_rfc3339();
-    let scan = tokio::task::spawn_blocking(move || scan(&home)).await.map_err(|error| {
-        tracing::warn!(%error, "reading the agent memory failed");
-        SupervisorError::Invalid(format!("reading the agent memory failed: {error}"))
-    })?;
+    let scan = tokio::task::spawn_blocking(move || scan(&home))
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "reading the agent memory failed");
+            SupervisorError::Invalid(format!("reading the agent memory failed: {error}"))
+        })?;
     let index = reference_docs::index_reference_docs(pool, &scan.docs).await?;
     let distinct = scan.files.len();
     let mirror = owner_memory::mirror_agent_memory(pool, &scan.files).await?;
@@ -281,7 +322,10 @@ pub(crate) async fn pass_if_wanted(
     let status = match ferryx_hub::supervisor::setup::setup_status(pool, Default::default()).await {
         Ok(status) => status,
         Err(error) => {
-            tracing::warn!(code = error.code(), "setup status was not read for the agent memory pass");
+            tracing::warn!(
+                code = error.code(),
+                "setup status was not read for the agent memory pass"
+            );
             return;
         }
     };
@@ -313,8 +357,10 @@ pub(crate) async fn pass_if_wanted(
 
 /// Runs `pass` on every transition of `health` to Ready and every [`PASS_INTERVAL`] while it
 /// stays Ready. Returns when the channel closes (the generation ended).
-pub(crate) async fn on_ready_and_hourly<F, Fut>(mut health: tokio::sync::watch::Receiver<SupervisorHealth>, mut pass: F)
-where
+pub(crate) async fn on_ready_and_hourly<F, Fut>(
+    mut health: tokio::sync::watch::Receiver<SupervisorHealth>,
+    mut pass: F,
+) where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
@@ -360,7 +406,9 @@ mod tests {
 
     async fn store() -> ferryx_hub::goals::SqlitePool {
         let pool = ferryx_hub::storage::memory().await.unwrap();
-        ferryx_hub::supervisor::provision_identity(&pool, "local:tester").await.unwrap();
+        ferryx_hub::supervisor::provision_identity(&pool, "local:tester")
+            .await
+            .unwrap();
         pool
     }
 
@@ -379,21 +427,52 @@ mod tests {
             &b.join("system").join("human.md"),
             "---\ndescription: Person - Human\n---\nPrefer small focused commits.\n\nOPENAI_API_KEY=sk-test-0123456789abcdef\n",
         );
-        write(&a.join("system").join("human").join("preferences.md"), "Answer in Korean when I write Korean.\n");
-        write(&a.join("people").join("kim").join("card.md"), "Kim reviews the mobile builds.\n");
-        write(&a.join("people").join("kim").join("misc.md"), "never read: not a card or observations\n");
+        write(
+            &a.join("system").join("human").join("preferences.md"),
+            "Answer in Korean when I write Korean.\n",
+        );
+        write(
+            &a.join("people").join("kim").join("card.md"),
+            "Kim reviews the mobile builds.\n",
+        );
+        write(
+            &a.join("people").join("kim").join("misc.md"),
+            "never read: not a card or observations\n",
+        );
         write(&a.join("skills").join("x.md"), "never read: skills\n");
         write(
             &a.join("notes").join("ferryx").join("build-host.md"),
             "---\ndescription: Ferryx builds run on maho-mac\n---\ncargo test only on maho-mac.\nGITHUB_TOKEN=ghp_abcdefghijklmnop\n",
         );
-        write(&b.join("reference").join("cooking.md"), "---\ndescription: Recipes\n---\npasta\n");
-        write(&a.join(".git").join("notes").join("x.md"), "never read: git\n");
-        write(&a.join("transient-runs").join("system").join("t.md"), "never read: transient\n");
-        write(&a.join("runtime").join("system").join("r.md"), "never read: runtime\n");
+        write(
+            &b.join("reference").join("cooking.md"),
+            "---\ndescription: Recipes\n---\npasta\n",
+        );
+        write(
+            &a.join(".git").join("notes").join("x.md"),
+            "never read: git\n",
+        );
+        write(
+            &a.join("transient-runs").join("system").join("t.md"),
+            "never read: transient\n",
+        );
+        write(
+            &a.join("runtime").join("system").join("r.md"),
+            "never read: runtime\n",
+        );
         // Outside agents/*/repo.
-        write(&memory.join("reference").join("root.md"), "never read: outside agents\n");
-        write(&memory.join("agents").join("alpha").join("system").join("x.md"), "never read: outside repo\n");
+        write(
+            &memory.join("reference").join("root.md"),
+            "never read: outside agents\n",
+        );
+        write(
+            &memory
+                .join("agents")
+                .join("alpha")
+                .join("system")
+                .join("x.md"),
+            "never read: outside repo\n",
+        );
         home
     }
 
@@ -401,50 +480,143 @@ mod tests {
     async fn core_memory_is_mirrored_without_an_engine_call_and_notes_are_only_indexed() {
         let home = tree();
         let pool = store().await;
-        let first = seed_omo_memory(&pool, home.path().to_path_buf()).await.unwrap();
-        assert_eq!((first.mirror.files, first.mirror.added, first.mirror.unchanged), (3, 3, false), "{first:?}");
-        assert_eq!(first.index, IndexReport { indexed: 2, unchanged: 0 });
+        let first = seed_omo_memory(&pool, home.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                first.mirror.files,
+                first.mirror.added,
+                first.mirror.unchanged
+            ),
+            (3, 3, false),
+            "{first:?}"
+        );
+        assert_eq!(
+            first.index,
+            IndexReport {
+                indexed: 2,
+                unchanged: 0
+            }
+        );
         assert_eq!(
             rows(&pool).await,
             [
-                ("system".to_owned(), "Answer in Korean when I write Korean.".to_owned(), "agents/alpha/repo/system/human/preferences.md".to_owned()),
-                ("person".to_owned(), "Kim reviews the mobile builds.".to_owned(), "agents/alpha/repo/people/kim/card.md".to_owned()),
-                ("system".to_owned(), "Prefer small focused commits.".to_owned(), "agents/alpha/repo/system/human.md".to_owned()),
+                (
+                    "system".to_owned(),
+                    "Answer in Korean when I write Korean.".to_owned(),
+                    "agents/alpha/repo/system/human/preferences.md".to_owned()
+                ),
+                (
+                    "person".to_owned(),
+                    "Kim reviews the mobile builds.".to_owned(),
+                    "agents/alpha/repo/people/kim/card.md".to_owned()
+                ),
+                (
+                    "system".to_owned(),
+                    "Prefer small focused commits.".to_owned(),
+                    "agents/alpha/repo/system/human.md".to_owned()
+                ),
             ]
         );
         let stored = format!("{:?}", rows(&pool).await);
-        for unwanted in ["never read", "sk-test", "ghp_", "description:", "maho-mac", "pasta"] {
-            assert!(!stored.contains(unwanted), "{unwanted} was stored: {stored}");
+        for unwanted in [
+            "never read",
+            "sk-test",
+            "ghp_",
+            "description:",
+            "maho-mac",
+            "pasta",
+        ] {
+            assert!(
+                !stored.contains(unwanted),
+                "{unwanted} was stored: {stored}"
+            );
         }
         // The mirror queues nothing for an engine turn (and makes none: `engineCalls` below).
-        assert!(ferryx_hub::supervisor::memory::queued_owner_text(&pool).await.unwrap().is_empty());
+        assert!(ferryx_hub::supervisor::memory::queued_owner_text(&pool)
+            .await
+            .unwrap()
+            .is_empty());
 
-        let hits = reference_docs::search_reference(&pool, "maho-mac build", 5).await.unwrap();
+        let hits = reference_docs::search_reference(&pool, "maho-mac build", 5)
+            .await
+            .unwrap();
         assert_eq!(hits[0].path, "agents/alpha/repo/notes/ferryx/build-host.md");
         assert_eq!(hits[0].description, "Ferryx builds run on maho-mac");
-        assert!(reference_docs::search_reference(&pool, "ghp_abcdefghijklmnop", 5).await.unwrap().is_empty());
-        assert!(reference_docs::search_reference(&pool, "never", 5).await.unwrap().is_empty());
+        assert!(
+            reference_docs::search_reference(&pool, "ghp_abcdefghijklmnop", 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(reference_docs::search_reference(&pool, "never", 5)
+            .await
+            .unwrap()
+            .is_empty());
 
         // Unchanged: nothing is rewritten.
-        let again = seed_omo_memory(&pool, home.path().to_path_buf()).await.unwrap();
+        let again = seed_omo_memory(&pool, home.path().to_path_buf())
+            .await
+            .unwrap();
         assert!(again.mirror.unchanged, "{again:?}");
-        assert_eq!(again.index, IndexReport { indexed: 0, unchanged: 2 });
+        assert_eq!(
+            again.index,
+            IndexReport {
+                indexed: 0,
+                unchanged: 2
+            }
+        );
 
         // A changed card adds its new paragraph; a changed note is re-indexed.
         let repo = home.path().join(".omo/memory/agents/alpha/repo");
-        write(&repo.join("people/kim/card.md"), "# Kim\n\nKim reviews the mobile builds.\n\nKim prefers Slack threads.\n");
-        write(&repo.join("notes/ferryx/build-host.md"), "---\ndescription: Builds\n---\nmaho-mac only\n");
-        let changed = seed_omo_memory(&pool, home.path().to_path_buf()).await.unwrap();
-        assert_eq!((changed.mirror.added, changed.mirror.removed), (1, 0), "{changed:?}");
-        assert_eq!(changed.index, IndexReport { indexed: 1, unchanged: 1 });
-        let texts: Vec<String> = rows(&pool).await.into_iter().map(|(_, text, _)| text).collect();
-        assert!(texts.contains(&"Kim prefers Slack threads.".to_owned()), "{texts:?}");
-        assert!(!texts.contains(&"# Kim".to_owned()), "a heading alone is not memory: {texts:?}");
+        write(
+            &repo.join("people/kim/card.md"),
+            "# Kim\n\nKim reviews the mobile builds.\n\nKim prefers Slack threads.\n",
+        );
+        write(
+            &repo.join("notes/ferryx/build-host.md"),
+            "---\ndescription: Builds\n---\nmaho-mac only\n",
+        );
+        let changed = seed_omo_memory(&pool, home.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(
+            (changed.mirror.added, changed.mirror.removed),
+            (1, 0),
+            "{changed:?}"
+        );
+        assert_eq!(
+            changed.index,
+            IndexReport {
+                indexed: 1,
+                unchanged: 1
+            }
+        );
+        let texts: Vec<String> = rows(&pool)
+            .await
+            .into_iter()
+            .map(|(_, text, _)| text)
+            .collect();
+        assert!(
+            texts.contains(&"Kim prefers Slack threads.".to_owned()),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.contains(&"# Kim".to_owned()),
+            "a heading alone is not memory: {texts:?}"
+        );
 
         // The agent-memory pass never counts as the session seed having run.
-        assert_eq!(memory_import::import_totals(&pool).await.unwrap().last_at, None);
+        assert_eq!(
+            memory_import::import_totals(&pool).await.unwrap().last_at,
+            None
+        );
 
-        let pass = memory_import::last_pass(&pool, memory_import::OMO_MEMORY_PASS_KEY).await.unwrap().unwrap();
+        let pass = memory_import::last_pass(&pool, memory_import::OMO_MEMORY_PASS_KEY)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(pass["mirror"]["added"], 1);
         assert_eq!(pass["engineCalls"], 0);
         assert_eq!(pass["coreFiles"], 4);
@@ -453,11 +625,18 @@ mod tests {
 
     #[test]
     fn frontmatter_is_split_off() {
-        let (frontmatter, body) = split_frontmatter("---\ndescription: \"Explicit facts\"\nkind: x\n---\nbody\n");
+        let (frontmatter, body) =
+            split_frontmatter("---\ndescription: \"Explicit facts\"\nkind: x\n---\nbody\n");
         assert_eq!(description(frontmatter), "Explicit facts");
         assert_eq!(body, "body\n");
-        assert_eq!(split_frontmatter("no frontmatter\n"), (None, "no frontmatter\n"));
-        assert_eq!(split_frontmatter("---\nunterminated\n"), (None, "---\nunterminated\n"));
+        assert_eq!(
+            split_frontmatter("no frontmatter\n"),
+            (None, "no frontmatter\n")
+        );
+        assert_eq!(
+            split_frontmatter("---\nunterminated\n"),
+            (None, "---\nunterminated\n")
+        );
     }
 
     fn health(state: HealthState) -> SupervisorHealth {
@@ -491,10 +670,20 @@ mod tests {
 
         let bound = PASS_INTERVAL * 2;
         sender.send(health(HealthState::Ready)).unwrap();
-        tokio::time::timeout(bound, pass_rx.recv()).await.expect("a pass on Ready").unwrap();
+        tokio::time::timeout(bound, pass_rx.recv())
+            .await
+            .expect("a pass on Ready")
+            .unwrap();
         let started = tokio::time::Instant::now();
-        tokio::time::timeout(bound, pass_rx.recv()).await.expect("an hourly pass").unwrap();
-        assert_eq!(started.elapsed(), PASS_INTERVAL, "the next pass waits one interval");
+        tokio::time::timeout(bound, pass_rx.recv())
+            .await
+            .expect("an hourly pass")
+            .unwrap();
+        assert_eq!(
+            started.elapsed(),
+            PASS_INTERVAL,
+            "the next pass waits one interval"
+        );
 
         sender.send(health(HealthState::Exited)).unwrap();
         tokio::task::yield_now().await;
@@ -503,8 +692,14 @@ mod tests {
         assert!(!next(&mut pass_rx), "no pass while not Ready");
 
         sender.send(health(HealthState::Ready)).unwrap();
-        tokio::time::timeout(bound, pass_rx.recv()).await.expect("a pass on the next Ready").unwrap();
+        tokio::time::timeout(bound, pass_rx.recv())
+            .await
+            .expect("a pass on the next Ready")
+            .unwrap();
         drop(sender);
-        tokio::time::timeout(Duration::from_secs(10), task).await.expect("loop ends with its channel").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("loop ends with its channel")
+            .unwrap();
     }
 }

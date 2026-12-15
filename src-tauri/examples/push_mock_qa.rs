@@ -61,12 +61,17 @@ async fn main() -> Result<()> {
     let mock_addr = mock_listener.local_addr()?;
     tokio::spawn(async move { axum::serve(mock_listener, mock).await });
 
-    let code = state.auth_manager.create_pairing_code(DevicePermission::Control);
+    let code = state
+        .auth_manager
+        .create_pairing_code(DevicePermission::Control);
     let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&code, "QA phone")
         .map_err(|e| anyhow!("pair: {e}"))?;
-    println!("paired device={} gateway=http://{gateway_addr} mock=http://{mock_addr}", device.id);
+    println!(
+        "paired device={} gateway=http://{gateway_addr} mock=http://{mock_addr}",
+        device.id
+    );
 
     let http = reqwest::Client::builder().no_proxy().build()?;
     let vapid: serde_json::Value = http
@@ -122,8 +127,12 @@ async fn main() -> Result<()> {
                 .await
                 .context("no push reached the mock endpoint within 10s")?
                 .context("mock closed")?;
-            let plain = ece::decrypt(&components, &auth, &body).map_err(|e| anyhow!("decrypt: {e}"))?;
-            println!("mock endpoint received POST content-encoding={encoding:?} ciphertext_bytes={}", body.len());
+            let plain =
+                ece::decrypt(&components, &auth, &body).map_err(|e| anyhow!("decrypt: {e}"))?;
+            println!(
+                "mock endpoint received POST content-encoding={encoding:?} ciphertext_bytes={}",
+                body.len()
+            );
             println!("decrypted payload: {}", String::from_utf8_lossy(&plain));
             let payload: serde_json::Value = serde_json::from_slice(&plain)?;
             if payload["state"] != "waiting_input" {
@@ -134,12 +143,17 @@ async fn main() -> Result<()> {
                 .bearer_auth(&token)
                 .send()
                 .await?;
-            println!("POST /api/v1/push/test -> {} {}", test.status(), test.text().await?);
+            println!(
+                "POST /api/v1/push/test -> {} {}",
+                test.status(),
+                test.text().await?
+            );
             let (_, body) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
                 .await
                 .context("test push did not arrive")?
                 .context("mock closed")?;
-            let plain = ece::decrypt(&components, &auth, &body).map_err(|e| anyhow!("decrypt: {e}"))?;
+            let plain =
+                ece::decrypt(&components, &auth, &body).map_err(|e| anyhow!("decrypt: {e}"))?;
             println!("test push payload: {}", String::from_utf8_lossy(&plain));
             println!("RESULT PASS happy: payload state waiting_input");
         }
@@ -150,8 +164,15 @@ async fn main() -> Result<()> {
             publish(AgentControlState::Blocked);
             println!("published agent transition working -> blocked; waiting 5s for any request");
             match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
-                Err(_) => println!("RESULT PASS suppressed: no request reached the mock endpoint within 5s"),
-                Ok(received) => return Err(anyhow!("a push arrived while focused: {:?}", received.map(|r| r.1.len()))),
+                Err(_) => println!(
+                    "RESULT PASS suppressed: no request reached the mock endpoint within 5s"
+                ),
+                Ok(received) => {
+                    return Err(anyhow!(
+                        "a push arrived while focused: {:?}",
+                        received.map(|r| r.1.len())
+                    ))
+                }
             }
         }
         other => return Err(anyhow!("unknown scenario {other}")),

@@ -1520,9 +1520,10 @@ mod tests {
         )
         .expect("forward spec");
 
-        let started = tokio::time::timeout(Duration::from_secs(25), start_with_files(&files, &spec))
-            .await
-            .expect("an unreachable alias must not spend the whole bind budget");
+        let started =
+            tokio::time::timeout(Duration::from_secs(25), start_with_files(&files, &spec))
+                .await
+                .expect("an unreachable alias must not spend the whole bind budget");
         let error = started
             .err()
             .expect("an unreachable alias must not report success");
@@ -1691,7 +1692,10 @@ mod tests {
         );
         // The bounds every other provider gets still apply with a proxy in place.
         assert!(text.contains("  BatchMode yes\n"), "{text}");
-        assert!(text.contains("  StrictHostKeyChecking accept-new\n"), "{text}");
+        assert!(
+            text.contains("  StrictHostKeyChecking accept-new\n"),
+            "{text}"
+        );
         assert_eq!(mode_of(&files.conf), 0o600);
     }
 
@@ -1898,11 +1902,7 @@ mod tests {
         };
         let error = write_machine_files_in(dir.path(), &machine)
             .expect_err("a multi-line ProxyCommand must not reach the conf");
-        assert!(
-            error.message.contains("ProxyCommand"),
-            "{}",
-            error.message
-        );
+        assert!(error.message.contains("ProxyCommand"), "{}", error.message);
         // Nothing was written for that machine.
         assert!(!dir.path().join("fx-inject.conf").exists());
     }
@@ -2396,7 +2396,11 @@ mod tests {
         }
     }
 
-    const PYTHON3: &[&str] = &["/usr/bin/python3", "/usr/local/bin/python3", "/opt/homebrew/bin/python3"];
+    const PYTHON3: &[&str] = &[
+        "/usr/bin/python3",
+        "/usr/local/bin/python3",
+        "/opt/homebrew/bin/python3",
+    ];
 
     /// F2: the ssh child must not outlive the process that owns the forward, even on `SIGKILL`.
     ///
@@ -2432,9 +2436,15 @@ mod tests {
                 "--nocapture",
             ])
             .env(ENV_OWNER_FILES, files.conf.to_string_lossy().into_owned())
-            .env(ENV_OWNER_LOCAL, spec.local_socket.to_string_lossy().into_owned())
+            .env(
+                ENV_OWNER_LOCAL,
+                spec.local_socket.to_string_lossy().into_owned(),
+            )
             .env(ENV_OWNER_CONF, files.conf.to_string_lossy().into_owned())
-            .env(ENV_OWNER_KNOWN, files.known_hosts.to_string_lossy().into_owned())
+            .env(
+                ENV_OWNER_KNOWN,
+                files.known_hosts.to_string_lossy().into_owned(),
+            )
             .env(ENV_OWNER_ALIAS, files.alias.clone())
             .env(ENV_OWNER_REMOTE, spec.remote_socket.clone())
             .stdin(Stdio::null())

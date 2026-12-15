@@ -83,9 +83,9 @@ impl SplitJournal {
         validate_request_id(&entry.request_id)?;
         let _guard = self.lock()?;
         let mut entries = self.read_entries()?;
-        if entries.get(&entry.request_id).is_some_and(|previous|
-            !previous.fingerprint.is_empty() && previous.fingerprint != entry.fingerprint)
-        {
+        if entries.get(&entry.request_id).is_some_and(|previous| {
+            !previous.fingerprint.is_empty() && previous.fingerprint != entry.fingerprint
+        }) {
             return Err(SplitJournalError::Conflict);
         }
         if entries
@@ -93,7 +93,9 @@ impl SplitJournal {
             .is_some_and(|existing| existing.tombstone || existing.cancel_requested)
         {
             if let Some(existing) = entries.get_mut(&entry.request_id) {
-                if existing.session_id.is_none() { existing.session_id = entry.session_id.clone(); }
+                if existing.session_id.is_none() {
+                    existing.session_id = entry.session_id.clone();
+                }
             }
             self.write_entries(&entries)?;
             return Ok(());
@@ -114,11 +116,7 @@ impl SplitJournal {
     }
 
     /// Marks a request non-creatable, retaining the fingerprint and any outcome.
-    pub fn tombstone(
-        &self,
-        request_id: &str,
-        fingerprint: &str,
-    ) -> Result<(), SplitJournalError> {
+    pub fn tombstone(&self, request_id: &str, fingerprint: &str) -> Result<(), SplitJournalError> {
         validate_request_id(request_id)?;
         let _guard = self.lock()?;
         let mut entries = self.read_entries()?;
@@ -145,7 +143,8 @@ impl SplitJournal {
         let mut entries = self.read_entries()?;
         let mut removed = 0;
         for entry in entries.values_mut() {
-            if entry.expires_at_unix_ms <= now_unix_ms && !entry.tombstone
+            if entry.expires_at_unix_ms <= now_unix_ms
+                && !entry.tombstone
                 && (entry.cancel_requested || entry.session_id.is_some())
             {
                 entry.tombstone = true;
@@ -206,7 +205,9 @@ impl SplitJournal {
         entries: &BTreeMap<String, SplitJournalEntry>,
     ) -> Result<(), SplitJournalError> {
         let path = self.dir.join(JOURNAL_FILE);
-        let temp = self.dir.join(temp_journal_file_name(std::thread::current().name()));
+        let temp = self
+            .dir
+            .join(temp_journal_file_name(std::thread::current().name()));
         let bytes = serde_json::to_vec(&entries.values().collect::<Vec<_>>())
             .map_err(|error| SplitJournalError::CorruptEntry(error.to_string()))?;
         let result = (|| -> Result<(), std::io::Error> {
@@ -337,8 +338,12 @@ mod tests {
     fn local_split_reliability_tombstone_is_idempotent_and_blocks_creation() {
         let dir = tempdir().expect("temporary journal directory");
         let journal = SplitJournal::open(dir.path()).expect("open");
-        journal.tombstone("request-2", "fingerprint-request-2").expect("tombstone");
-        journal.tombstone("request-2", "fingerprint-request-2").expect("repeat tombstone");
+        journal
+            .tombstone("request-2", "fingerprint-request-2")
+            .expect("tombstone");
+        journal
+            .tombstone("request-2", "fingerprint-request-2")
+            .expect("repeat tombstone");
         let cancelled = journal.load("request-2").expect("load").expect("record");
         assert!(cancelled.cancel_requested && cancelled.tombstone);
         journal
@@ -352,16 +357,26 @@ mod tests {
     fn local_split_reliability_expired_records_keep_creation_fences() {
         let dir = tempdir().expect("temporary journal directory");
         let journal = SplitJournal::open(dir.path()).expect("open");
-        journal.upsert(&entry("pending", 10, None)).expect("pending");
-        journal.upsert(&entry("created", 10, Some("s1"))).expect("created");
-        journal.upsert(&entry("future", 100, Some("s2"))).expect("future");
+        journal
+            .upsert(&entry("pending", 10, None))
+            .expect("pending");
+        journal
+            .upsert(&entry("created", 10, Some("s1")))
+            .expect("created");
+        journal
+            .upsert(&entry("future", 100, Some("s2")))
+            .expect("future");
         journal.tombstone("cancelled", "fp").expect("cancelled");
         assert_eq!(journal.purge_expired(10).expect("purge"), 1);
         let remaining = journal.list().expect("list");
         assert!(remaining.iter().any(|item| item.request_id == "pending"));
         assert!(remaining.iter().any(|item| item.request_id == "future"));
-        assert!(remaining.iter().any(|item| item.request_id == "created" && item.tombstone));
-        assert!(remaining.iter().any(|item| item.request_id == "cancelled" && item.tombstone));
+        assert!(remaining
+            .iter()
+            .any(|item| item.request_id == "created" && item.tombstone));
+        assert!(remaining
+            .iter()
+            .any(|item| item.request_id == "cancelled" && item.tombstone));
     }
 
     #[test]
@@ -375,7 +390,10 @@ mod tests {
         assert!(!journal.begin(&pending).unwrap());
         let mut conflicting = pending;
         conflicting.fingerprint = "different".into();
-        assert!(matches!(journal.begin(&conflicting), Err(SplitJournalError::Conflict)));
+        assert!(matches!(
+            journal.begin(&conflicting),
+            Err(SplitJournalError::Conflict)
+        ));
     }
 
     #[test]
@@ -384,16 +402,25 @@ mod tests {
         let journal = SplitJournal::open(dir.path()).expect("open");
         let pending = entry("late-child", 900, None);
         assert!(journal.begin(&pending).expect("reserve"));
-        journal.tombstone("late-child", &pending.fingerprint).expect("cancel");
+        journal
+            .tombstone("late-child", &pending.fingerprint)
+            .expect("cancel");
 
-        journal.upsert(&entry("late-child", 900, Some("owned-child")))
+        journal
+            .upsert(&entry("late-child", 900, Some("owned-child")))
             .expect("publish after cancellation");
 
-        let record = SplitJournal::open(dir.path()).expect("reopen")
-            .load("late-child").expect("load").expect("record");
+        let record = SplitJournal::open(dir.path())
+            .expect("reopen")
+            .load("late-child")
+            .expect("load")
+            .expect("record");
         assert_eq!(record.session_id.as_deref(), Some("owned-child"));
         assert!(record.cancel_requested && record.tombstone);
-        assert_eq!(record.outcome, Some(crate::daemon::protocol::SplitOperationResult::Cancelled));
+        assert_eq!(
+            record.outcome,
+            Some(crate::daemon::protocol::SplitOperationResult::Cancelled)
+        );
         assert!(!journal.begin(&pending).expect("cancelled reservation"));
     }
 
@@ -427,7 +454,10 @@ mod tests {
         }
         assert_ne!(first, second, "successive temp names must be unique");
 
-        assert_eq!(sanitize_temp_name_tag(test_thread_name).len(), TEMP_NAME_TAG_MAX_CHARS);
+        assert_eq!(
+            sanitize_temp_name_tag(test_thread_name).len(),
+            TEMP_NAME_TAG_MAX_CHARS
+        );
         assert_eq!(sanitize_temp_name_tag(""), "writer");
     }
 }

@@ -224,8 +224,11 @@ impl WorkspaceRegistry {
             })?;
         manager.canonical_allowed_path(&worktree.path)?;
         WorktreeManager::format_branch_name(&identity.ws_id, &identity.slug)?;
-        if !manager.is_identity_branch(worktree.branch_short_name(), &identity.ws_id, &identity.slug)
-        {
+        if !manager.is_identity_branch(
+            worktree.branch_short_name(),
+            &identity.ws_id,
+            &identity.slug,
+        ) {
             return Err(WorktreeError::WorktreeIdentityNotFound {
                 workspace_id: workspace_id.to_string(),
                 ws_id: identity.ws_id.clone(),
@@ -233,29 +236,6 @@ impl WorkspaceRegistry {
             });
         }
         Ok((manager, worktree))
-    }
-
-    /// Resolves a checkout addressed by path for the Changes panel: the main checkout or any
-    /// worktree Git records for this repository, as long as it sits inside the project root
-    /// jail. Worktrees outside the root (external imports) are refused.
-    pub fn resolve_checkout_path(
-        &self,
-        workspace_id: &str,
-        path: &Path,
-    ) -> Result<PathBuf, WorktreeError> {
-        let manager = self.manager(workspace_id)?;
-        let canonical = manager.canonical_allowed_path(path)?;
-        if manager
-            .list_worktrees()?
-            .iter()
-            .any(|worktree| worktree.path == canonical && !worktree.bare)
-        {
-            Ok(canonical)
-        } else {
-            Err(WorktreeError::WorktreeNotFound {
-                path: path.to_path_buf(),
-            })
-        }
     }
 
     pub(crate) fn resolve_deletion_worktree(
@@ -267,7 +247,8 @@ impl WorkspaceRegistry {
         let target = manager.worktree_path_for(&identity.ws_id, &identity.slug)?;
         let record = manager.deletion_record(&target)?;
         WorktreeManager::format_branch_name(&identity.ws_id, &identity.slug)?;
-        if !manager.is_identity_branch(record.branch_short_name(), &identity.ws_id, &identity.slug) {
+        if !manager.is_identity_branch(record.branch_short_name(), &identity.ws_id, &identity.slug)
+        {
             return Err(WorktreeError::WorktreeIdentityNotFound {
                 workspace_id: workspace_id.into(),
                 ws_id: identity.ws_id.clone(),

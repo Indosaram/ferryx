@@ -229,17 +229,23 @@ struct OmoShownRow {
 
 fn ansi_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("the pinned ansi pattern is valid"))
+    RE.get_or_init(|| {
+        Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("the pinned ansi pattern is valid")
+    })
 }
 
 fn divider_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[\s╭╮╰╯├┤┬┴┼─━═╌▔]+$").expect("the pinned divider pattern is valid"))
+    RE.get_or_init(|| {
+        Regex::new(r"^[\s╭╮╰╯├┤┬┴┼─━═╌▔]+$").expect("the pinned divider pattern is valid")
+    })
 }
 
 fn ask_title_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^Ask user(?:\s+·.*)?$").expect("the pinned title pattern is valid"))
+    RE.get_or_init(|| {
+        Regex::new(r"^Ask user(?:\s+·.*)?$").expect("the pinned title pattern is valid")
+    })
 }
 
 fn options_hint_re() -> &'static Regex {
@@ -268,12 +274,16 @@ fn typing_hint_re() -> &'static Regex {
 
 fn hint_end_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\besc (?:cancel|back|discard)$").expect("the pinned hint end is valid"))
+    RE.get_or_init(|| {
+        Regex::new(r"\besc (?:cancel|back|discard)$").expect("the pinned hint end is valid")
+    })
 }
 
 fn not_footer_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[>❯›➜λ$%#]|[$%#>❯›λ]$").expect("the pinned footer exclusion is valid"))
+    RE.get_or_init(|| {
+        Regex::new(r"^[>❯›➜λ$%#]|[$%#>❯›λ]$").expect("the pinned footer exclusion is valid")
+    })
 }
 
 fn pending_status_re() -> &'static Regex {
@@ -305,14 +315,18 @@ fn solid_rule_re() -> &'static Regex {
 fn form_marker_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\b1-9 select\b|enter save and next|\btab next question\b|\bor just type your reply\b")
-            .expect("the pinned form marker is valid")
+        Regex::new(
+            r"\b1-9 select\b|enter save and next|\btab next question\b|\bor just type your reply\b",
+        )
+        .expect("the pinned form marker is valid")
     })
 }
 
 fn submit_end_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?:^|\s)(?:→\s)?Submit$").expect("the pinned submit tab is valid"))
+    RE.get_or_init(|| {
+        Regex::new(r"(?:^|\s)(?:→\s)?Submit$").expect("the pinned submit tab is valid")
+    })
 }
 
 fn label_split_re() -> &'static Regex {
@@ -337,13 +351,16 @@ fn current_marker_re() -> &'static Regex {
 
 fn your_answer_label_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^Your answer \(").expect("the pinned typed answer label is valid"))
+    RE.get_or_init(|| {
+        Regex::new(r"^Your answer \(").expect("the pinned typed answer label is valid")
+    })
 }
 
 fn submit_count_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"Submit \(([0-9]+)/[0-9]+ answered\)").expect("the pinned answered count is valid")
+        Regex::new(r"Submit \(([0-9]+)/[0-9]+ answered\)")
+            .expect("the pinned answered count is valid")
     })
 }
 
@@ -355,7 +372,8 @@ fn comment_label_re() -> &'static Regex {
 fn own_answer_typed_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^(?:→\s+)?Type your own answer\.\.\.:").expect("the pinned typed own answer is valid")
+        Regex::new(r"^(?:→\s+)?Type your own answer\.\.\.:")
+            .expect("the pinned typed own answer is valid")
     })
 }
 
@@ -370,7 +388,8 @@ fn ask_record_re() -> &'static Regex {
 fn answer_frame_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^\[Answer to question ([^\]\r\n]+)\]\r?\n").expect("the pinned answer frame is valid")
+        Regex::new(r"^\[Answer to question ([^\]\r\n]+)\]\r?\n")
+            .expect("the pinned answer frame is valid")
     })
 }
 
@@ -393,7 +412,11 @@ pub fn omo_ask_record_interesting(line: &str) -> bool {
 /// not.
 pub fn omo_ask_waits(args: &Value) -> bool {
     let record = args.as_object();
-    match record.and_then(|record| record.get("waitForAnswer").or_else(|| record.get("wait_for_answer"))) {
+    match record.and_then(|record| {
+        record
+            .get("waitForAnswer")
+            .or_else(|| record.get("wait_for_answer"))
+    }) {
         Some(value) => value.as_bool() != Some(false),
         None => true,
     }
@@ -417,7 +440,9 @@ pub fn omo_asks_after(open: Vec<OmoAskCall>, entry: &Value) -> Vec<OmoAskCall> {
             None => open,
         };
     }
-    let Some(message) = entry.get("message") else { return open };
+    let Some(message) = entry.get("message") else {
+        return open;
+    };
     match message.get("role").and_then(Value::as_str) {
         Some("assistant") => {
             let calls: Vec<OmoAskCall> = message
@@ -431,14 +456,20 @@ pub fn omo_asks_after(open: Vec<OmoAskCall>, entry: &Value) -> Vec<OmoAskCall> {
                                 return None;
                             }
                             let id = part.get("id").and_then(Value::as_str)?;
-                            if !omo_ask_tool(part.get("name").and_then(Value::as_str).unwrap_or_default()) {
+                            if !omo_ask_tool(
+                                part.get("name").and_then(Value::as_str).unwrap_or_default(),
+                            ) {
                                 return None;
                             }
                             if part.get("incomplete").and_then(Value::as_bool) == Some(true) {
                                 return None;
                             }
                             let args = part.get("arguments").cloned().unwrap_or(Value::Null);
-                            Some(OmoAskCall { id: id.to_string(), wait: omo_ask_waits(&args), args })
+                            Some(OmoAskCall {
+                                id: id.to_string(),
+                                wait: omo_ask_waits(&args),
+                                args,
+                            })
                         })
                         .collect()
                 })
@@ -448,17 +479,27 @@ pub fn omo_asks_after(open: Vec<OmoAskCall>, entry: &Value) -> Vec<OmoAskCall> {
                 return open;
             }
             let ids: Vec<&str> = calls.iter().map(|call| call.id.as_str()).collect();
-            let mut next: Vec<OmoAskCall> =
-                open.into_iter().filter(|call| !ids.contains(&call.id.as_str())).collect();
+            let mut next: Vec<OmoAskCall> = open
+                .into_iter()
+                .filter(|call| !ids.contains(&call.id.as_str()))
+                .collect();
             next.extend(calls);
             next
         }
         Some("toolResult") => {
-            let Some(tool_call_id) = message.get("toolCallId").and_then(Value::as_str) else { return open };
+            let Some(tool_call_id) = message.get("toolCallId").and_then(Value::as_str) else {
+                return open;
+            };
             let details = message.get("details");
             let accepted = message.get("isError").and_then(Value::as_bool) != Some(true)
-                && details.and_then(|details| details.get("accepted")).and_then(Value::as_bool) == Some(true)
-                && details.and_then(|details| details.get("status")).and_then(Value::as_str) == Some("pending");
+                && details
+                    .and_then(|details| details.get("accepted"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                && details
+                    .and_then(|details| details.get("status"))
+                    .and_then(Value::as_str)
+                    == Some("pending");
             if accepted {
                 open
             } else {
@@ -479,10 +520,12 @@ pub fn omo_asks_after(open: Vec<OmoAskCall>, entry: &Value) -> Vec<OmoAskCall> {
                     .collect(),
                 _ => Vec::new(),
             };
-            texts.into_iter().fold(open, |rest, text| match answer_frame_id(&text) {
-                Some(id) => omo_asks_without(rest, &id),
-                None => rest,
-            })
+            texts
+                .into_iter()
+                .fold(open, |rest, text| match answer_frame_id(&text) {
+                    Some(id) => omo_asks_without(rest, &id),
+                    None => rest,
+                })
         }
         _ => open,
     }
@@ -497,7 +540,10 @@ fn omo_asks_without(open: Vec<OmoAskCall>, id: &str) -> Vec<OmoAskCall> {
 }
 
 fn answer_frame_id(text: &str) -> Option<String> {
-    answer_frame_re().captures(text)?.get(1).map(|id| id.as_str().to_string())
+    answer_frame_re()
+        .captures(text)?
+        .get(1)
+        .map(|id| id.as_str().to_string())
 }
 
 /// A call's questions, or `None` for arguments that are not the shape OmO asks with.
@@ -517,9 +563,17 @@ pub fn omo_ask_of(call: &OmoAskCall) -> Option<OmoAsk> {
             }
         }
         let mut parsed_options: Vec<OmoAskOption> = Vec::new();
-        let options = question.get("options").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+        let options = question
+            .get("options")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         for option in options {
-            let label = option.get("label").and_then(Value::as_str).unwrap_or_default().to_string();
+            let label = option
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
             if label.is_empty() {
                 return None;
             }
@@ -537,7 +591,11 @@ pub fn omo_ask_of(call: &OmoAskCall) -> Option<OmoAsk> {
             options: parsed_options,
         });
     }
-    Some(OmoAsk { id: call.id.clone(), wait: call.wait, questions: parsed })
+    Some(OmoAsk {
+        id: call.id.clone(),
+        wait: call.wait,
+        questions: parsed,
+    })
 }
 
 /// The questions a session's bytes still have open, newest first. Upstream `openOmoAsks`.
@@ -547,7 +605,9 @@ pub fn open_omo_asks(jsonl: &str) -> Vec<OmoAsk> {
         if !omo_ask_record_interesting(line) {
             continue;
         }
-        let Ok(entry) = serde_json::from_str::<Value>(line) else { continue };
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
         if entry.is_object() {
             open = omo_asks_after(open, &entry);
         }
@@ -635,7 +695,9 @@ fn find_last_index<F>(lines: &[String], predicate: F) -> Option<usize>
 where
     F: Fn(&str, usize) -> bool,
 {
-    (0..lines.len()).rev().find(|index| predicate(&lines[*index], *index))
+    (0..lines.len())
+        .rev()
+        .find(|index| predicate(&lines[*index], *index))
 }
 
 /// A line and the lines after it, as one: a narrow pane wraps a hint line, so hints are matched
@@ -694,7 +756,11 @@ fn is_unanswered_row(label: &str) -> bool {
 fn starts_with_word(text: &str, word: &str) -> bool {
     match text.strip_prefix(word) {
         None => false,
-        Some(rest) => rest.chars().next().map(|c| !(c.is_alphanumeric() || c == '_')).unwrap_or(true),
+        Some(rest) => rest
+            .chars()
+            .next()
+            .map(|c| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(true),
     }
 }
 
@@ -738,7 +804,11 @@ pub fn omo_string_width(text: &str) -> usize {
 
 /// The pane's width as the screen shows it: OmO's rules and its footer span all of it.
 fn screen_width(lines: &[String]) -> usize {
-    lines.iter().map(|line| omo_string_width(line.trim_end())).max().unwrap_or(0)
+    lines
+        .iter()
+        .map(|line| omo_string_width(line.trim_end()))
+        .max()
+        .unwrap_or(0)
 }
 
 /// The compatibility folds this lane compares with: fullwidth ASCII and the ideographic space.
@@ -775,7 +845,9 @@ fn same_text(shown: &str, asked: &str) -> bool {
     let left = omo_comparable(shown);
     let right = omo_comparable(asked);
     left == right
-        || (shown.trim_end().ends_with('…') && left.chars().count() >= 24 && right.starts_with(&left))
+        || (shown.trim_end().ends_with('…')
+            && left.chars().count() >= 24
+            && right.starts_with(&left))
 }
 
 /// A tab shows its question's header, cut with an ellipsis when the pane is too narrow for it.
@@ -822,7 +894,11 @@ fn omo_title(tabs: &[OmoTab], index: usize, ask: Option<&OmoAsk>) -> String {
     }
     ask.and_then(|ask| ask.questions.get(index))
         .map(|question| question.header.clone())
-        .unwrap_or_else(|| tabs.get(index).map(|tab| tab.label.clone()).unwrap_or_default())
+        .unwrap_or_else(|| {
+            tabs.get(index)
+                .map(|tab| tab.label.clone())
+                .unwrap_or_default()
+        })
 }
 
 /// Keys from OmO's cursor to a row of its list. Without a cursor on screen (its row above the
@@ -839,11 +915,15 @@ fn omo_walk(to: usize, from: Option<usize>, rows: usize) -> Vec<&'static str> {
 }
 
 fn navigation_keys(delta: i64) -> Vec<&'static str> {
-    (0..delta.abs()).map(|_| if delta > 0 { "down" } else { "up" }).collect()
+    (0..delta.abs())
+        .map(|_| if delta > 0 { "down" } else { "up" })
+        .collect()
 }
 
 fn key_steps(keys: &[&str]) -> Vec<ReferenceKeyStep> {
-    keys.iter().map(|key| ReferenceKeyStep::keys([*key])).collect()
+    keys.iter()
+        .map(|key| ReferenceKeyStep::keys([*key]))
+        .collect()
 }
 
 /// Lines a narrow pane wrapped, joined back into one text (the first line's lead, a row's
@@ -869,8 +949,13 @@ fn join_wrapped(raw: &[String], width: usize, lead: Option<&Regex>) -> String {
         let last_of_previous = previous.trim_end().chars().last().unwrap_or(' ');
         let glued = !text.is_empty()
             && char_width(last_of_previous) == 2
-            && (char_width(first) == 2 || matches!(first, '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '…'))
-            && (omo_string_width(previous.trim_end()) + char_width(first)) as i64 > width as i64 - 1;
+            && (char_width(first) == 2
+                || matches!(
+                    first,
+                    '.' | ',' | '!' | '?' | ';' | ':' | ')' | ']' | '}' | '…'
+                ))
+            && (omo_string_width(previous.trim_end()) + char_width(first)) as i64
+                > width as i64 - 1;
         if text.is_empty() || glued {
             text.push_str(&cleaned);
         } else {
@@ -891,7 +976,12 @@ fn omo_answered_count(lines: &[String], from: usize, to: usize) -> Option<usize>
         .map(|line| clean_line(line))
         .collect::<Vec<_>>()
         .join(" ");
-    submit_count_re().captures(&joined)?.get(1)?.as_str().parse().ok()
+    submit_count_re()
+        .captures(&joined)?
+        .get(1)?
+        .as_str()
+        .parse()
+        .ok()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -901,8 +991,9 @@ fn omo_answered_count(lines: &[String], from: usize, to: usize) -> Option<usize>
 /// The head of OmO's form above its hint: the `Ask user` title, then the tab bar, each tab whole
 /// on its line and Submit last. Upstream `omoForm`.
 fn omo_form(lines: &[String], hint_index: usize) -> Option<OmoForm> {
-    let title_index =
-        find_last_index(&lines[..hint_index], |line, _| ask_title_re().is_match(&clean_line(line)))?;
+    let title_index = find_last_index(&lines[..hint_index], |line, _| {
+        ask_title_re().is_match(&clean_line(line))
+    })?;
     if hint_index - title_index > 120 {
         return None;
     }
@@ -919,7 +1010,10 @@ fn omo_form(lines: &[String], hint_index: usize) -> Option<OmoForm> {
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("  ");
-    let mut labels: Vec<String> = label_split_re().split(&joined).map(str::to_string).collect();
+    let mut labels: Vec<String> = label_split_re()
+        .split(&joined)
+        .map(str::to_string)
+        .collect();
     let submit = labels.pop()?;
     let tabs: Vec<OmoTab> = labels
         .iter()
@@ -937,13 +1031,21 @@ fn omo_form(lines: &[String], hint_index: usize) -> Option<OmoForm> {
     if current != if reviewing { 0 } else { 1 } {
         return None;
     }
-    Some(OmoForm { bar_end, tabs, reviewing })
+    Some(OmoForm {
+        bar_end,
+        tabs,
+        reviewing,
+    })
 }
 
 /// The question, its numbered options with descriptions indented under them, and the row for a
 /// typed answer, between `start` and `end`. Upstream `omoQuestionView`.
 fn omo_question_view(lines: &[String], start: usize, end: usize, cut: bool) -> OmoQuestionView {
-    let mut view = OmoQuestionView { question: Vec::new(), rows: Vec::new(), own: None };
+    let mut view = OmoQuestionView {
+        question: Vec::new(),
+        rows: Vec::new(),
+        own: None,
+    };
     let mut index = start;
     while index < end && view.own.is_none() {
         let raw = &lines[index];
@@ -952,7 +1054,10 @@ fn omo_question_view(lines: &[String], start: usize, end: usize, cut: bool) -> O
             index += 1;
             continue;
         }
-        let indent = raw.chars().position(|character| !character.is_whitespace()).unwrap_or(0);
+        let indent = raw
+            .chars()
+            .position(|character| !character.is_whitespace())
+            .unwrap_or(0);
         let selected = line.starts_with('→');
         let text = strip_current_marker(&line);
         // The row's label, cut by a narrow pane: "Type your own" / "answer..."
@@ -1042,7 +1147,12 @@ fn strip_row_prefix(label: &str) -> String {
 
 /// Where the form stands when its tabs are out of view: the question asked now, answered ones
 /// before it when the count says so, none after it. Upstream `cutSteps`.
-fn cut_steps(ask: &OmoAsk, current: usize, current_answered: bool, answered_count: Option<usize>) -> Vec<OmoTab> {
+fn cut_steps(
+    ask: &OmoAsk,
+    current: usize,
+    current_answered: bool,
+    answered_count: Option<usize>,
+) -> Vec<OmoTab> {
     let in_order = answered_count
         .map(|count| count as i64 - i64::from(current_answered) == current as i64)
         .unwrap_or(false);
@@ -1051,7 +1161,11 @@ fn cut_steps(ask: &OmoAsk, current: usize, current_answered: bool, answered_coun
         .enumerate()
         .map(|(index, question)| OmoTab {
             label: question.header.clone(),
-            answered: if index == current { current_answered } else { in_order && index < current },
+            answered: if index == current {
+                current_answered
+            } else {
+                in_order && index < current
+            },
             current: index == current,
         })
         .collect()
@@ -1063,7 +1177,9 @@ fn parse_omo_question(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> 
         options_hint_re().is_match(&wrapped_lines(lines, index, OMO_HINT_LINES))
     })?;
     let form = omo_form(lines, hint_index);
-    if form.as_ref().map(|form| form.reviewing).unwrap_or(false) || (form.is_none() && ask.is_none()) {
+    if form.as_ref().map(|form| form.reviewing).unwrap_or(false)
+        || (form.is_none() && ask.is_none())
+    {
         return None;
     }
     let known: Option<&OmoAsk> = match (ask, form.as_ref()) {
@@ -1083,8 +1199,11 @@ fn parse_omo_question(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> 
     if view.rows.is_empty() && known.is_none() {
         return None;
     }
-    let multi_select =
-        options_hint_re().captures(&wrapped_lines(lines, hint_index, OMO_HINT_LINES))?.get(1)?.as_str() == "toggle";
+    let multi_select = options_hint_re()
+        .captures(&wrapped_lines(lines, hint_index, OMO_HINT_LINES))?
+        .get(1)?
+        .as_str()
+        == "toggle";
     let width = screen_width(lines);
     let shown_labels: Vec<String> = view
         .rows
@@ -1128,7 +1247,12 @@ fn parse_omo_question(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> 
             }
             let tabs = match form.as_ref() {
                 Some(form) => form.tabs.clone(),
-                None => cut_steps(ask, index, current_answered, omo_answered_count(lines, own_index, hint_index)),
+                None => cut_steps(
+                    ask,
+                    index,
+                    current_answered,
+                    omo_answered_count(lines, own_index, hint_index),
+                ),
             };
             let options = asked
                 .options
@@ -1157,15 +1281,28 @@ fn parse_omo_question(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> 
                         .map(|row| join_wrapped(&row.description, width, None)),
                 })
                 .collect();
-            (index, form.tabs.clone(), join_wrapped(&view.question, width, None), options)
+            (
+                index,
+                form.tabs.clone(),
+                join_wrapped(&view.question, width, None),
+                options,
+            )
         };
     let highlighted = view.rows.iter().find(|row| row.selected);
-    let selected_index = if own_selected { Some(options.len()) } else { highlighted.map(|row| row.number - 1) };
+    let selected_index = if own_selected {
+        Some(options.len())
+    } else {
+        highlighted.map(|row| row.number - 1)
+    };
     let option_count = options.len();
     let rows = option_count + 1;
     // A row's checked state is known only when every option row is in view.
     let checked = (view.rows.len() == option_count
-        && view.rows.iter().enumerate().all(|(at, row)| row.number == at + 1))
+        && view
+            .rows
+            .iter()
+            .enumerate()
+            .all(|(at, row)| row.number == at + 1))
     .then(|| {
         view.rows
             .iter()
@@ -1195,13 +1332,24 @@ fn parse_omo_question(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> 
         body: None,
         options,
         multi_select,
-        custom_option_index: if multi_select { None } else { Some(option_count as u32) },
+        custom_option_index: if multi_select {
+            None
+        } else {
+            Some(option_count as u32)
+        },
         steps: omo_steps(&tabs, known),
         responder: OmoResponder::Question,
         call: known.map(|ask| ask.id.as_str()),
         option_plans,
-        custom_plan: Some(OmoCustomPlan { lead: custom_lead, tail: key_steps(&["enter"]) }),
-        multi_plan: Some(OmoMultiPlan { cursor: selected_index, rows, checked }),
+        custom_plan: Some(OmoCustomPlan {
+            lead: custom_lead,
+            tail: key_steps(&["enter"]),
+        }),
+        multi_plan: Some(OmoMultiPlan {
+            cursor: selected_index,
+            rows,
+            checked,
+        }),
         reject_with_escape_index: None,
         selected_index,
     }))
@@ -1214,7 +1362,9 @@ fn parse_omo_typing(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> Op
         typing_hint_re().is_match(&wrapped_lines(lines, index, OMO_HINT_LINES))
     })?;
     let form = omo_form(lines, hint_index);
-    if form.as_ref().map(|form| form.reviewing).unwrap_or(false) || (form.is_none() && ask.is_none()) {
+    if form.as_ref().map(|form| form.reviewing).unwrap_or(false)
+        || (form.is_none() && ask.is_none())
+    {
         return None;
     }
     let known: Option<&OmoAsk> = match (ask, form.as_ref()) {
@@ -1224,7 +1374,9 @@ fn parse_omo_typing(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> Op
     if !trusted && known.is_none() {
         return None;
     }
-    let label = find_last_index(&lines[..hint_index], |line, _| your_answer_label_re().is_match(&clean_line(line)))?;
+    let label = find_last_index(&lines[..hint_index], |line, _| {
+        your_answer_label_re().is_match(&clean_line(line))
+    })?;
     let field = find_last_index(&lines[..hint_index], |line, index| {
         index > label && clean_line(line).starts_with('>')
     })?;
@@ -1244,13 +1396,22 @@ fn parse_omo_typing(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> Op
     let (index, tabs, question): (usize, Vec<OmoTab>, String) = if let Some(ask) = known {
         let index = match form.as_ref() {
             Some(form) => form.tabs.iter().position(|tab| tab.current),
-            None => if view.rows.is_empty() { None } else { asked_question(&view, ask) },
+            None => {
+                if view.rows.is_empty() {
+                    None
+                } else {
+                    asked_question(&view, ask)
+                }
+            }
         }?;
         let tabs = match form.as_ref() {
             Some(form) => form.tabs.clone(),
             None => cut_steps(ask, index, false, None),
         };
-        let question = ask.questions.get(index).map(|question| normalize_text(&question.question))?;
+        let question = ask
+            .questions
+            .get(index)
+            .map(|question| normalize_text(&question.question))?;
         (index, tabs, question)
     } else {
         let form = form.as_ref()?;
@@ -1258,7 +1419,11 @@ fn parse_omo_typing(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> Op
             return None;
         }
         let index = form.tabs.iter().position(|tab| tab.current)?;
-        (index, form.tabs.clone(), join_wrapped(&view.question, width, None))
+        (
+            index,
+            form.tabs.clone(),
+            join_wrapped(&view.question, width, None),
+        )
     };
     let choices: Vec<(String, Option<String>, Vec<ReferenceKeyStep>)> = vec![
         (
@@ -1300,7 +1465,9 @@ fn parse_omo_review(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> Op
         review_hint_re().is_match(&wrapped_lines(lines, index, OMO_HINT_LINES))
     })?;
     let form = omo_form(lines, hint_index);
-    if form.as_ref().map(|form| !form.reviewing).unwrap_or(false) || (form.is_none() && ask.is_none()) {
+    if form.as_ref().map(|form| !form.reviewing).unwrap_or(false)
+        || (form.is_none() && ask.is_none())
+    {
         return None;
     }
     let known: Option<&OmoAsk> = match (ask, form.as_ref()) {
@@ -1334,7 +1501,10 @@ fn parse_omo_review(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> Op
             continue;
         }
         let selected = line.starts_with('→');
-        let indent = raw.chars().position(|character| !character.is_whitespace()).unwrap_or(0);
+        let indent = raw
+            .chars()
+            .position(|character| !character.is_whitespace())
+            .unwrap_or(0);
         if selected || indent >= 2 {
             rows.push((vec![raw.clone()], selected));
         } else if let Some(last) = rows.last_mut() {
@@ -1350,7 +1520,9 @@ fn parse_omo_review(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> Op
             selected: *selected,
         })
         .collect();
-    let count = known.map(|ask| ask.questions.len()).unwrap_or_else(|| form.as_ref().map(|form| form.tabs.len()).unwrap_or(0));
+    let count = known
+        .map(|ask| ask.questions.len())
+        .unwrap_or_else(|| form.as_ref().map(|form| form.tabs.len()).unwrap_or(0));
     let row_of: Vec<Option<usize>> = match known {
         Some(ask) => ask
             .questions
@@ -1384,10 +1556,16 @@ fn parse_omo_review(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> Op
         .filter(|line| !clean_line(line).is_empty() && !is_divider(line))
         .cloned()
         .collect();
-    let field = rest.iter().position(|line| clean_line(line).starts_with('>'))?;
+    let field = rest
+        .iter()
+        .position(|line| clean_line(line).starts_with('>'))?;
     let comment_label = {
         let joined = join_wrapped(&rest[..field], width, None);
-        if joined.is_empty() { "Comment".to_string() } else { joined }
+        if joined.is_empty() {
+            "Comment".to_string()
+        } else {
+            joined
+        }
     };
     let comment = clean_line(&rest[field])
         .strip_prefix('>')
@@ -1401,7 +1579,11 @@ fn parse_omo_review(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> Op
         Some(at) => after[..at].to_string(),
         None => after.clone(),
     };
-    let notice = notice.strip_prefix('!').unwrap_or(notice.as_str()).trim().to_string();
+    let notice = notice
+        .strip_prefix('!')
+        .unwrap_or(notice.as_str())
+        .trim()
+        .to_string();
     let answered_count = omo_answered_count(lines, index, hint_index);
     let on_comment = review_hint_re()
         .captures(&wrapped_lines(lines, hint_index, OMO_HINT_LINES))?
@@ -1411,7 +1593,9 @@ fn parse_omo_review(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> Op
     let selected_index = if on_comment {
         Some(count)
     } else {
-        row_of.iter().position(|row| row.map(|index| shown[index].selected).unwrap_or(false))
+        row_of
+            .iter()
+            .position(|row| row.map(|index| shown[index].selected).unwrap_or(false))
     };
     let tabs: Vec<OmoTab> = match form.as_ref() {
         Some(form) => form.tabs.clone(),
@@ -1446,23 +1630,43 @@ fn parse_omo_review(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> Op
             key_steps(&keys)
         })
         .collect();
-    let mut options: Vec<ReferencePromptOption> =
-        std::iter::once(ReferencePromptOption { label: "Submit".to_string(), description: None })
-            .chain(labels.iter().map(|label| ReferencePromptOption { label: label.clone(), description: None }))
-            .collect();
-    options.push(ReferencePromptOption { label: comment_label.clone(), description: None });
-    let mut option_plans: Vec<Vec<ReferenceKeyStep>> = std::iter::once(submit_plan).chain(row_plans).collect();
+    let mut options: Vec<ReferencePromptOption> = std::iter::once(ReferencePromptOption {
+        label: "Submit".to_string(),
+        description: None,
+    })
+    .chain(labels.iter().map(|label| ReferencePromptOption {
+        label: label.clone(),
+        description: None,
+    }))
+    .collect();
+    options.push(ReferencePromptOption {
+        label: comment_label.clone(),
+        description: None,
+    });
+    let mut option_plans: Vec<Vec<ReferenceKeyStep>> =
+        std::iter::once(submit_plan).chain(row_plans).collect();
     option_plans.push(Vec::new());
     let question = match submit_at {
         Some(at) => after[at..].to_string(),
         None => "Submit your answers?".to_string(),
     };
     let body = {
-        let parts: Vec<String> = [notice, if comment.is_empty() { String::new() } else { format!("Comment: {comment}") }]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect();
-        if parts.is_empty() { None } else { Some(parts.join("\n")) }
+        let parts: Vec<String> = [
+            notice,
+            if comment.is_empty() {
+                String::new()
+            } else {
+                format!("Comment: {comment}")
+            },
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n"))
+        }
     };
     Some(finish_omo_card(OmoCardParts {
         agent: "omo",
@@ -1490,16 +1694,23 @@ fn parse_omo_review(lines: &[String], ask: Option<&OmoAsk>, trusted: bool) -> Op
 /// The card OmO's folded widget makes, over its input box, for a question asked without waiting.
 /// Upstream `parseOmoPending`.
 fn parse_omo_pending(lines: &[String], pending: &[OmoAsk]) -> Option<OmoCard> {
-    let hint_index =
-        find_last_index(lines, |_, index| pending_hint_re().is_match(&wrapped_lines(lines, index, 3)))?;
-    let status_index = find_last_index(&lines[..hint_index], |line, _| pending_status_re().is_match(&clean_line(line)))?;
+    let hint_index = find_last_index(lines, |_, index| {
+        pending_hint_re().is_match(&wrapped_lines(lines, index, 3))
+    })?;
+    let status_index = find_last_index(&lines[..hint_index], |line, _| {
+        pending_status_re().is_match(&clean_line(line))
+    })?;
     if hint_index - status_index > 12 {
         return None;
     }
     let status_line = clean_line(&lines[status_index]);
     let status = pending_status_re().captures(&status_line)?;
     let unanswered = status.get(1).map(|value| value.as_str().to_string());
-    let shown = lines.get(status_index + 1).map(String::as_str).map(clean_line).unwrap_or_default();
+    let shown = lines
+        .get(status_index + 1)
+        .map(String::as_str)
+        .map(clean_line)
+        .unwrap_or_default();
     let (header, question_text) = split_em_dash(&shown)?;
     // The line is cut at the pane's edge.
     let start = omo_comparable(question_text.trim_end_matches('…').trim_end_matches("..."));
@@ -1542,14 +1753,25 @@ fn parse_omo_pending(lines: &[String], pending: &[OmoAsk]) -> Option<OmoCard> {
         // The pin's own value (`prompt.ts:1058`): one past the options, the same number the form
         // this widget opens reports, so the two cards carry one id. The row past the options is
         // the widget's own "Type your reply" in the private menu, which the card does not show.
-        custom_option_index: if asked.multi_select { None } else { Some(option_count as u32) },
+        custom_option_index: if asked.multi_select {
+            None
+        } else {
+            Some(option_count as u32)
+        },
         steps: omo_steps(&tabs, Some(ask)),
         responder: OmoResponder::Pending,
         call: Some(ask.id.as_str()),
         // Validation only: execution requires the opened form and its freshly read cursor.
         option_plans: vec![Vec::new(); option_count],
-        custom_plan: Some(OmoCustomPlan { lead: Vec::new(), tail: Vec::new() }),
-        multi_plan: Some(OmoMultiPlan { cursor: None, rows: option_count, checked: None }),
+        custom_plan: Some(OmoCustomPlan {
+            lead: Vec::new(),
+            tail: Vec::new(),
+        }),
+        multi_plan: Some(OmoMultiPlan {
+            cursor: None,
+            rows: option_count,
+            checked: None,
+        }),
         reject_with_escape_index: None,
         // The widget draws no rows: the opened form's own highlight is read instead.
         selected_index: None,
@@ -1598,7 +1820,10 @@ fn omo_prompt_id(parts: &OmoCardParts<'_>, body: Option<&str>) -> String {
     root.insert("body".to_string(), json!(body));
     root.insert("options".to_string(), json!(parts.options));
     root.insert("multiSelect".to_string(), json!(parts.multi_select));
-    root.insert("customOptionIndex".to_string(), json!(parts.custom_option_index));
+    root.insert(
+        "customOptionIndex".to_string(),
+        json!(parts.custom_option_index),
+    );
     if !parts.steps.is_empty() {
         root.insert("steps".to_string(), json!(parts.steps));
     }
@@ -1612,7 +1837,9 @@ fn omo_prompt_id(parts: &OmoCardParts<'_>, body: Option<&str>) -> String {
 
 fn finish_omo_card(parts: OmoCardParts<'_>) -> OmoCard {
     let id = omo_prompt_id(&parts, parts.body.as_deref());
-    let body = parts.body.map(|body| body.chars().take(OMO_PROMPT_BODY_MAX_CHARS).collect());
+    let body = parts
+        .body
+        .map(|body| body.chars().take(OMO_PROMPT_BODY_MAX_CHARS).collect());
     let prompt = ReferencePrompt {
         id,
         agent: parts.agent.to_string(),
@@ -1641,7 +1868,12 @@ fn finish_omo_card(parts: OmoCardParts<'_>) -> OmoCard {
 
 fn omo_prompt_registry() -> &'static Mutex<OmoPromptRegistry> {
     static REGISTRY: OnceLock<Mutex<OmoPromptRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(OmoPromptRegistry { order: VecDeque::new(), cards: HashMap::new() }))
+    REGISTRY.get_or_init(|| {
+        Mutex::new(OmoPromptRegistry {
+            order: VecDeque::new(),
+            cards: HashMap::new(),
+        })
+    })
 }
 
 struct OmoPromptRegistry {
@@ -1667,7 +1899,12 @@ fn register_omo_card(card: OmoCard) -> OmoCard {
 
 /// The card a detected prompt came from, for a caller that has the prompt in hand.
 pub fn omo_card_for_prompt(prompt: &ReferencePrompt) -> Option<OmoCard> {
-    omo_prompt_registry().lock().ok()?.cards.get(&prompt.id).cloned()
+    omo_prompt_registry()
+        .lock()
+        .ok()?
+        .cards
+        .get(&prompt.id)
+        .cloned()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1718,7 +1955,9 @@ pub fn omo_card_for_screen(
         }
     }
     candidates.extend(parse_omo_pending(&lines, open));
-    candidates.into_iter().find(|card| prompt_tail_is_active(card.responder, screen))
+    candidates
+        .into_iter()
+        .find(|card| prompt_tail_is_active(card.responder, screen))
 }
 
 /// The public prompt a screen makes, for a caller that only wants the card.
@@ -1751,7 +1990,10 @@ pub fn omo_answer_planner() -> ReferenceAnswerPlanner {
     omo_answer_planner_fn
 }
 
-fn omo_answer_planner_fn(prompt: &ReferencePrompt, answer: &ReferencePromptAnswer) -> Result<Vec<ReferenceKeyStep>, String> {
+fn omo_answer_planner_fn(
+    prompt: &ReferencePrompt,
+    answer: &ReferencePromptAnswer,
+) -> Result<Vec<ReferenceKeyStep>, String> {
     reference_omo_answer_keys(prompt, answer).map_err(omo_answer_error_message)
 }
 
@@ -1772,7 +2014,11 @@ fn omo_answer_error_message(code: ScopeErrorCode) -> String {
 /// be typed into that program. The widget is live over the input box the same way. Upstream
 /// `promptTailIsActive`'s omo arms.
 fn prompt_tail_is_active(responder: OmoResponder, screen: &str) -> bool {
-    let clean_lines: Vec<String> = screen_lines(screen).iter().map(String::as_str).map(clean_line).collect();
+    let clean_lines: Vec<String> = screen_lines(screen)
+        .iter()
+        .map(String::as_str)
+        .map(clean_line)
+        .collect();
     let form_hint = match responder {
         OmoResponder::Question => Some(options_hint_re()),
         OmoResponder::Review => Some(review_hint_re()),
@@ -1856,7 +2102,10 @@ pub fn reference_omo_answer_keys(
 }
 
 /// The keys that answer one card. Upstream `answerKeys`.
-pub fn omo_answer_plan(card: &OmoCard, answer: &ReferencePromptAnswer) -> Result<Vec<ReferenceKeyStep>, ScopeErrorCode> {
+pub fn omo_answer_plan(
+    card: &OmoCard,
+    answer: &ReferencePromptAnswer,
+) -> Result<Vec<ReferenceKeyStep>, ScopeErrorCode> {
     let supplied = [
         answer.option_index.is_some(),
         answer.option_indices.is_some(),
@@ -1874,7 +2123,10 @@ pub fn omo_answer_plan(card: &OmoCard, answer: &ReferencePromptAnswer) -> Result
         if text.is_empty() || prompt.custom_option_index.is_none() || prompt.multi_select {
             return Err(ScopeErrorCode::InvalidRequest);
         }
-        let plan = card.custom_plan.as_ref().ok_or(ScopeErrorCode::InvalidRequest)?;
+        let plan = card
+            .custom_plan
+            .as_ref()
+            .ok_or(ScopeErrorCode::InvalidRequest)?;
         // The folded widget's plans are empty on purpose: the route opens the form with its own
         // key and plans from the opened form, so an answer here sends no keys at all. Upstream
         // `customSteps: () => []` for `omo-pending` (`prompt.ts:2674-2702`).
@@ -1896,17 +2148,26 @@ pub fn omo_answer_plan(card: &OmoCard, answer: &ReferencePromptAnswer) -> Result
                 choices.push(*index);
             }
         }
-        if choices.iter().any(|choice| *choice as usize >= prompt.options.len()) {
+        if choices
+            .iter()
+            .any(|choice| *choice as usize >= prompt.options.len())
+        {
             return Err(ScopeErrorCode::InvalidRequest);
         }
-        let multi = card.multi_plan.as_ref().ok_or(ScopeErrorCode::InvalidRequest)?;
+        let multi = card
+            .multi_plan
+            .as_ref()
+            .ok_or(ScopeErrorCode::InvalidRequest)?;
         // Validation only, as above: the folded widget's `multiSteps` is `() => []`.
         if card.responder == OmoResponder::Pending {
             return Ok(Vec::new());
         }
         // Toggle only the rows whose shown state differs from the answer; a row out of view has
         // an unknown state, so the answer is refused rather than guessed.
-        let checked = multi.checked.as_ref().ok_or(ScopeErrorCode::InvalidRequest)?;
+        let checked = multi
+            .checked
+            .as_ref()
+            .ok_or(ScopeErrorCode::InvalidRequest)?;
         let mut keys: Vec<&'static str> = vec!["backspace"];
         let mut at = multi.cursor;
         for option in 0..prompt.options.len() {
@@ -1967,25 +2228,44 @@ mod tests {
     fn card_for(agent: &str, screen: &str, session: &str) -> Option<OmoCard> {
         let ask = pending_omo_ask(session);
         let open = open_omo_asks(session);
-        omo_card_for_screen(agent, screen, ask.as_ref(), omo_form_is_trusted(agent, None), &open)
+        omo_card_for_screen(
+            agent,
+            screen,
+            ask.as_ref(),
+            omo_form_is_trusted(agent, None),
+            &open,
+        )
     }
 
     fn option(label: &str, description: Option<&str>) -> ReferencePromptOption {
-        ReferencePromptOption { label: label.to_string(), description: description.map(str::to_string) }
+        ReferencePromptOption {
+            label: label.to_string(),
+            description: description.map(str::to_string),
+        }
     }
 
     fn step(label: &str, answered: bool, current: bool) -> ReferencePromptStep {
-        ReferencePromptStep { label: label.to_string(), answered, current }
+        ReferencePromptStep {
+            label: label.to_string(),
+            answered,
+            current,
+        }
     }
 
     fn option_answer(index: u32) -> ReferencePromptAnswer {
-        ReferencePromptAnswer { option_index: Some(index), ..Default::default() }
+        ReferencePromptAnswer {
+            option_index: Some(index),
+            ..Default::default()
+        }
     }
 
     #[test]
     fn a_hint_that_does_not_end_in_an_esc_phrase_at_the_screens_end_is_no_card() {
         let lines: Vec<&str> = FORM_TABBED.lines().collect();
-        let hint = lines.iter().position(|line| line.contains("esc cancel")).expect("the form has a hint");
+        let hint = lines
+            .iter()
+            .position(|line| line.contains("esc cancel"))
+            .expect("the form has a hint");
         let mut cut: Vec<String> = lines[..hint].iter().map(|line| line.to_string()).collect();
         cut.push(format!("{}  x", lines[hint]));
         let screen = cut.join("\n");
@@ -1994,13 +2274,17 @@ mod tests {
 
     #[test]
     fn the_tabbed_form_reads_its_question_options_and_steps() {
-        let card = card_for("omo", FORM_TABBED, ASKS_TWO_QUESTIONS).expect("the whole form is a card");
+        let card =
+            card_for("omo", FORM_TABBED, ASKS_TWO_QUESTIONS).expect("the whole form is a card");
         assert_eq!(card.responder, OmoResponder::Question);
         assert_eq!(card.responder.as_str(), "omo-question");
         let prompt = &card.prompt;
         assert_eq!(prompt.agent, "omo");
         assert_eq!(prompt.kind, ReferencePromptKind::Question);
-        assert_eq!(prompt.title, "Question 2 of 2", "the tab bar says where the question stands");
+        assert_eq!(
+            prompt.title, "Question 2 of 2",
+            "the tab bar says where the question stands"
+        );
         assert_eq!(prompt.question, "월 한도를 얼마로 할까요?");
         assert_eq!(prompt.body, None);
         assert_eq!(
@@ -2011,7 +2295,11 @@ mod tests {
             ]
         );
         assert!(!prompt.multi_select);
-        assert_eq!(prompt.custom_option_index, Some(2), "the own-answer row is the last one");
+        assert_eq!(
+            prompt.custom_option_index,
+            Some(2),
+            "the own-answer row is the last one"
+        );
         assert_eq!(
             prompt.steps,
             vec![step("표시 위치", true, false), step("월 한도", false, true)],
@@ -2024,22 +2312,30 @@ mod tests {
 
     #[test]
     fn the_same_question_parses_from_the_screen_alone() {
-        let card = card_for("omo", FORM_TABBED, ASKS_NONE).expect("a whole form reads without the session");
+        let card = card_for("omo", FORM_TABBED, ASKS_NONE)
+            .expect("a whole form reads without the session");
         assert_eq!(card.responder, OmoResponder::Question);
         assert_eq!(card.prompt.title, "Question 2 of 2");
         assert_eq!(card.prompt.question, "월 한도를 얼마로 할까요?");
         assert_eq!(card.prompt.options[0].label, "월 $5 한도");
-        assert_eq!(card.prompt.options[0].description.as_deref(), Some("추정 비용이 넘으면 알려줍니다"));
+        assert_eq!(
+            card.prompt.options[0].description.as_deref(),
+            Some("추정 비용이 넘으면 알려줍니다")
+        );
         assert_eq!(card.prompt.custom_option_index, Some(2));
         // The call's own text is what names a session-backed card, so the two ids differ.
-        let with_session = card_for("omo", FORM_TABBED, ASKS_TWO_QUESTIONS).expect("the form is a card");
+        let with_session =
+            card_for("omo", FORM_TABBED, ASKS_TWO_QUESTIONS).expect("the form is a card");
         assert_ne!(card.prompt.id, with_session.prompt.id);
     }
 
     #[test]
     fn an_untrusted_form_without_the_session_call_is_not_a_card() {
         let lines = screen_lines(FORM_TABBED);
-        assert!(parse_omo_question(&lines, None, false).is_none(), "the reference trusts a form it cannot name");
+        assert!(
+            parse_omo_question(&lines, None, false).is_none(),
+            "the reference trusts a form it cannot name"
+        );
         assert!(parse_omo_question(&lines, None, true).is_some());
         // A pane herdr names claude is omo's only while it is blocked; the route passes the status.
         assert!(omo_card_for_screen("claude", FORM_TABBED, None, false, &[]).is_none());
@@ -2062,10 +2358,14 @@ mod tests {
 
     #[test]
     fn the_cut_form_reads_the_question_the_session_call_names() {
-        let card = card_for("omo", FORM_CUT, ASKS_CUT_THREE).expect("the cut form is the call's question");
+        let card =
+            card_for("omo", FORM_CUT, ASKS_CUT_THREE).expect("the cut form is the call's question");
         assert_eq!(card.responder, OmoResponder::Question);
         assert_eq!(card.prompt.title, "Question 1 of 2");
-        assert_eq!(card.prompt.question, "음성 사용량과 추정 비용을 어디에 보여줄까요?");
+        assert_eq!(
+            card.prompt.question,
+            "음성 사용량과 추정 비용을 어디에 보여줄까요?"
+        );
         assert_eq!(card.prompt.options.len(), 2);
         assert_eq!(card.prompt.options[0].label, "설정 > 음성 입력 (추천)");
         assert_eq!(
@@ -2075,7 +2375,10 @@ mod tests {
         );
         assert_eq!(
             card.prompt.steps,
-            vec![step("표시 위치", false, true), step("월 한도", false, false)],
+            vec![
+                step("표시 위치", false, true),
+                step("월 한도", false, false)
+            ],
             "the tabs are out of view: the call's questions stand in for them"
         );
         // Without the call the cut form has no tab bar and no question to stand on.
@@ -2084,7 +2387,10 @@ mod tests {
 
     #[test]
     fn a_cut_form_matching_two_open_calls_is_refused() {
-        assert!(card_for("omo", FORM_AMBIGUOUS, ASKS_AMBIGUOUS).is_none(), "nothing says which call the screen answers");
+        assert!(
+            card_for("omo", FORM_AMBIGUOUS, ASKS_AMBIGUOUS).is_none(),
+            "nothing says which call the screen answers"
+        );
         let open = open_omo_asks(ASKS_AMBIGUOUS);
         let single = [open[0].clone()];
         let lines = screen_lines(FORM_AMBIGUOUS);
@@ -2101,7 +2407,10 @@ mod tests {
             })
             .collect();
         assert_eq!(matched.len(), 1, "one call of that shape answers the form");
-        assert_eq!(matched[0].prompt.question, "음성 사용량과 추정 비용을 어디에 보여줄까요?");
+        assert_eq!(
+            matched[0].prompt.question,
+            "음성 사용량과 추정 비용을 어디에 보여줄까요?"
+        );
     }
 
     #[test]
@@ -2109,14 +2418,33 @@ mod tests {
         let card = card_for("omo", FORM_MULTI, ASKS_MULTI).expect("the multiple choice is a card");
         let prompt = &card.prompt;
         assert!(prompt.multi_select, "the hint says the form toggles");
-        assert_eq!(prompt.custom_option_index, None, "a multiple choice has no single own-answer row");
+        assert_eq!(
+            prompt.custom_option_index, None,
+            "a multiple choice has no single own-answer row"
+        );
         assert_eq!(prompt.title, "표시 위치");
-        assert!(prompt.steps.is_empty(), "one question: the card shows no steps");
+        assert!(
+            prompt.steps.is_empty(),
+            "one question: the card shows no steps"
+        );
         assert_eq!(card.option_plans[0], key_steps(&["enter"]));
         assert_eq!(card.option_plans[1], key_steps(&["down", "enter"]));
-        assert_eq!(card.multi_plan, Some(OmoMultiPlan { cursor: Some(0), rows: 3, checked: Some(vec![1]) }));
         assert_eq!(
-            omo_answer_plan(&card, &ReferencePromptAnswer { option_indices: Some(vec![0, 1]), ..Default::default() }),
+            card.multi_plan,
+            Some(OmoMultiPlan {
+                cursor: Some(0),
+                rows: 3,
+                checked: Some(vec![1])
+            })
+        );
+        assert_eq!(
+            omo_answer_plan(
+                &card,
+                &ReferencePromptAnswer {
+                    option_indices: Some(vec![0, 1]),
+                    ..Default::default()
+                }
+            ),
             Ok(key_steps(&["backspace", "space", "tab"])),
             "the unchecked row is toggled on, the checked one kept, then the form moves on"
         );
@@ -2125,19 +2453,28 @@ mod tests {
     #[test]
     fn a_multi_select_answer_leaves_already_checked_rows_ticked() {
         let card = card_for("omo", FORM_MULTI, ASKS_MULTI).expect("the multiple choice is a card");
-        let both = ReferencePromptAnswer { option_indices: Some(vec![0, 1]), ..Default::default() };
+        let both = ReferencePromptAnswer {
+            option_indices: Some(vec![0, 1]),
+            ..Default::default()
+        };
         assert_eq!(
             omo_answer_plan(&card, &both),
             Ok(key_steps(&["backspace", "space", "tab"])),
             "row 2 is already checked: only row 1 is toggled on"
         );
-        let first_only = ReferencePromptAnswer { option_indices: Some(vec![0]), ..Default::default() };
+        let first_only = ReferencePromptAnswer {
+            option_indices: Some(vec![0]),
+            ..Default::default()
+        };
         assert_eq!(
             omo_answer_plan(&card, &first_only),
             Ok(key_steps(&["backspace", "space", "down", "space", "tab"])),
             "row 1 is toggled on and the checked row 2 toggled off"
         );
-        let second_only = ReferencePromptAnswer { option_indices: Some(vec![1]), ..Default::default() };
+        let second_only = ReferencePromptAnswer {
+            option_indices: Some(vec![1]),
+            ..Default::default()
+        };
         assert_eq!(
             omo_answer_plan(&card, &second_only),
             Ok(key_steps(&["backspace", "tab"])),
@@ -2147,11 +2484,22 @@ mod tests {
 
     #[test]
     fn a_multi_select_answer_is_refused_when_an_option_row_is_out_of_view() {
-        let mut card = card_for("omo", FORM_MULTI, ASKS_MULTI).expect("the multiple choice is a card");
-        let multi = card.multi_plan.as_mut().expect("a multiple choice has a plan");
-        assert_eq!(multi.checked, Some(vec![1]), "every row is in view: row 2 reads as checked");
+        let mut card =
+            card_for("omo", FORM_MULTI, ASKS_MULTI).expect("the multiple choice is a card");
+        let multi = card
+            .multi_plan
+            .as_mut()
+            .expect("a multiple choice has a plan");
+        assert_eq!(
+            multi.checked,
+            Some(vec![1]),
+            "every row is in view: row 2 reads as checked"
+        );
         multi.checked = None;
-        let both = ReferencePromptAnswer { option_indices: Some(vec![0, 1]), ..Default::default() };
+        let both = ReferencePromptAnswer {
+            option_indices: Some(vec![0, 1]),
+            ..Default::default()
+        };
         assert_eq!(
             omo_answer_plan(&card, &both),
             Err(ScopeErrorCode::InvalidRequest),
@@ -2163,9 +2511,16 @@ mod tests {
     fn the_typed_answer_card_offers_save_and_discard() {
         let card = card_for("omo", FORM_TYPING, ASKS_CUT_THREE).expect("the typed row is a card");
         assert_eq!(card.responder, OmoResponder::Typing);
-        assert_eq!(card.prompt.kind, ReferencePromptKind::Menu, "a number typed in the chat acts on the terminal's input");
+        assert_eq!(
+            card.prompt.kind,
+            ReferencePromptKind::Menu,
+            "a number typed in the chat acts on the terminal's input"
+        );
         assert_eq!(card.prompt.title, "Question 1 of 2");
-        assert_eq!(card.prompt.question, "음성 사용량과 추정 비용을 어디에 보여줄까요?");
+        assert_eq!(
+            card.prompt.question,
+            "음성 사용량과 추정 비용을 어디에 보여줄까요?"
+        );
         assert_eq!(
             card.prompt.options,
             vec![
@@ -2177,7 +2532,13 @@ mod tests {
         assert_eq!(card.option_plans[0], key_steps(&["enter"]));
         assert_eq!(card.option_plans[1], key_steps(&["esc"]));
         assert_eq!(
-            omo_answer_plan(&card, &ReferencePromptAnswer { custom_text: Some("무엇이든".to_string()), ..Default::default() }),
+            omo_answer_plan(
+                &card,
+                &ReferencePromptAnswer {
+                    custom_text: Some("무엇이든".to_string()),
+                    ..Default::default()
+                }
+            ),
             Err(ScopeErrorCode::InvalidRequest),
             "the card takes no typed answer of its own"
         );
@@ -2185,29 +2546,56 @@ mod tests {
 
     #[test]
     fn the_review_card_lists_submit_each_answer_and_the_comment() {
-        let card = card_for("omo", FORM_REVIEW, ASKS_TWO_QUESTIONS).expect("the Submit tab is a card");
+        let card =
+            card_for("omo", FORM_REVIEW, ASKS_TWO_QUESTIONS).expect("the Submit tab is a card");
         assert_eq!(card.responder, OmoResponder::Review);
         assert_eq!(card.prompt.kind, ReferencePromptKind::Menu);
         assert_eq!(card.prompt.title, "Review your answers");
         assert_eq!(card.prompt.question, "Submit (2/2 answered)");
-        assert_eq!(card.prompt.body, None, "no notice and no comment are on this screen");
+        assert_eq!(
+            card.prompt.body, None,
+            "no notice and no comment are on this screen"
+        );
         assert_eq!(
             card.prompt.options,
             vec![
                 option("Submit", None),
                 option("표시 위치: 설정 > 음성 입력 (추천)", None),
                 option("월 한도: 월 $5 한도", None),
-                option("Comment (optional; unanswered questions are reported)", None),
+                option(
+                    "Comment (optional; unanswered questions are reported)",
+                    None
+                ),
             ]
         );
-        assert_eq!(card.prompt.custom_option_index, Some(3), "the comment row is the custom one");
-        assert_eq!(card.option_plans[0], key_steps(&["enter"]), "the cursor sits on the comment, below the rows");
+        assert_eq!(
+            card.prompt.custom_option_index,
+            Some(3),
+            "the comment row is the custom one"
+        );
+        assert_eq!(
+            card.option_plans[0],
+            key_steps(&["enter"]),
+            "the cursor sits on the comment, below the rows"
+        );
         assert_eq!(card.option_plans[1], key_steps(&["up", "up", "enter"]));
         assert_eq!(card.option_plans[2], key_steps(&["up", "enter"]));
-        assert!(card.option_plans[3].is_empty(), "the comment row answers with the typed answer alone");
+        assert!(
+            card.option_plans[3].is_empty(),
+            "the comment row answers with the typed answer alone"
+        );
         assert_eq!(
-            omo_answer_plan(&card, &ReferencePromptAnswer { custom_text: Some("확인해 주세요".to_string()), ..Default::default() }),
-            Ok(vec![ReferenceKeyStep::typed("확인해 주세요"), ReferenceKeyStep::keys(["enter"])])
+            omo_answer_plan(
+                &card,
+                &ReferencePromptAnswer {
+                    custom_text: Some("확인해 주세요".to_string()),
+                    ..Default::default()
+                }
+            ),
+            Ok(vec![
+                ReferenceKeyStep::typed("확인해 주세요"),
+                ReferenceKeyStep::keys(["enter"])
+            ])
         );
     }
 
@@ -2217,25 +2605,35 @@ mod tests {
         assert_eq!(card.responder, OmoResponder::Pending);
         assert_eq!(card.prompt.kind, ReferencePromptKind::Question);
         assert_eq!(card.prompt.title, "표시 위치");
-        assert_eq!(card.prompt.question, "음성 사용량과 추정 비용을 어디에 보여줄까요?");
+        assert_eq!(
+            card.prompt.question,
+            "음성 사용량과 추정 비용을 어디에 보여줄까요?"
+        );
         assert_eq!(card.prompt.options.len(), 2);
         assert_eq!(card.prompt.custom_option_index, Some(2));
         assert!(card.prompt.steps.is_empty());
         // The route opens the form with its own key and plans from there: this card validates only.
         assert_eq!(REFERENCE_OMO_OPEN_FORM_KEY, "alt+up");
         assert!(card.option_plans.iter().all(|plan| plan.is_empty()));
-        assert!(omo_answer_plan(&card, &option_answer(0)).expect("the card is answerable").is_empty());
-        assert!(
-            omo_answer_plan(&card, &ReferencePromptAnswer { custom_text: Some("내 답".to_string()), ..Default::default() })
-                .expect("the card takes a typed answer")
-                .is_empty()
-        );
+        assert!(omo_answer_plan(&card, &option_answer(0))
+            .expect("the card is answerable")
+            .is_empty());
+        assert!(omo_answer_plan(
+            &card,
+            &ReferencePromptAnswer {
+                custom_text: Some("내 답".to_string()),
+                ..Default::default()
+            }
+        )
+        .expect("the card takes a typed answer")
+        .is_empty());
     }
 
     #[test]
     fn the_folded_widget_and_its_opened_form_share_one_id() {
         let folded = card_for("omo", WIDGET_PENDING, ASKS_FOLDED).expect("the widget is a card");
-        let opened = card_for("omo", FORM_WIDGET_OPENED, ASKS_FOLDED).expect("the opened form is a card");
+        let opened =
+            card_for("omo", FORM_WIDGET_OPENED, ASKS_FOLDED).expect("the opened form is a card");
         assert_eq!(folded.responder, OmoResponder::Pending);
         assert_eq!(opened.responder, OmoResponder::Question);
         assert_eq!(
@@ -2246,12 +2644,18 @@ mod tests {
 
     #[test]
     fn a_form_that_no_longer_ends_the_screen_is_not_a_card() {
-        assert!(card_for("omo", FORM_STALE, ASKS_TWO_QUESTIONS).is_none(), "the input box under the form is not OmO's footer");
+        assert!(
+            card_for("omo", FORM_STALE, ASKS_TWO_QUESTIONS).is_none(),
+            "the input box under the form is not OmO's footer"
+        );
     }
 
     #[test]
     fn a_form_quoted_in_a_shell_is_not_a_card() {
-        assert!(card_for("omo", FORM_SHELL_QUOTED, ASKS_NONE).is_none(), "a shell prompt after the footer is not the form");
+        assert!(
+            card_for("omo", FORM_SHELL_QUOTED, ASKS_NONE).is_none(),
+            "a shell prompt after the footer is not the form"
+        );
     }
 
     #[test]
@@ -2262,7 +2666,10 @@ mod tests {
             ("an input box under it", FORM_BOX_UNDER),
             ("more footer lines than OmO draws", FORM_LONG_FOOTER),
         ] {
-            assert!(card_for("omo", screen, ASKS_NONE).is_none(), "a form with {name} is not a card");
+            assert!(
+                card_for("omo", screen, ASKS_NONE).is_none(),
+                "a form with {name} is not a card"
+            );
         }
         // The tabbed form, whose footer is OmO's own, is a card: the rule is not "any rule".
         assert!(card_for("omo", FORM_TABBED, ASKS_NONE).is_some());
@@ -2270,8 +2677,14 @@ mod tests {
 
     #[test]
     fn a_widget_without_its_input_box_is_not_a_card() {
-        assert!(card_for("omo", WIDGET_NO_BOX, ASKS_FOLDED).is_none(), "the widget lives over the input box");
-        assert!(card_for("omo", WIDGET_FAR_BOX, ASKS_FOLDED).is_none(), "the box is out of the widget's reach");
+        assert!(
+            card_for("omo", WIDGET_NO_BOX, ASKS_FOLDED).is_none(),
+            "the widget lives over the input box"
+        );
+        assert!(
+            card_for("omo", WIDGET_FAR_BOX, ASKS_FOLDED).is_none(),
+            "the box is out of the widget's reach"
+        );
         assert!(card_for("omo", WIDGET_PENDING, ASKS_FOLDED).is_some());
     }
 
@@ -2289,7 +2702,10 @@ mod tests {
             card_for("", FORM_TABBED, ASKS_NONE).is_none(),
             "an unnamed pane with nothing to name the form is not omo's (pin parity, prompt.ts:2476)"
         );
-        assert!(card_for("pi", FORM_TABBED, ASKS_NONE).is_some(), "herdr names an omo pane pi while it waits");
+        assert!(
+            card_for("pi", FORM_TABBED, ASKS_NONE).is_some(),
+            "herdr names an omo pane pi while it waits"
+        );
         assert!(
             card_for("claude", FORM_TABBED, ASKS_TWO_QUESTIONS).is_some(),
             "herdr names an omo pane claude while its claude-sdk child runs, and the call on screen is the form"
@@ -2301,21 +2717,38 @@ mod tests {
         assert!(omo_form_is_trusted("claude", Some("blocked")));
         assert!(!omo_form_is_trusted("claude", Some("idle")));
         assert!(omo_form_is_trusted("omo", None));
-        assert!(omo_form_is_trusted("pi", None), "herdr names an omo pane pi while it waits");
+        assert!(
+            omo_form_is_trusted("pi", None),
+            "herdr names an omo pane pi while it waits"
+        );
         // pin parity (prompt.ts:2476): `agent !== "claude" && agent !== ""`
-        assert!(!omo_form_is_trusted("", None), "an unnamed pane reads the form only on evidence");
+        assert!(
+            !omo_form_is_trusted("", None),
+            "an unnamed pane reads the form only on evidence"
+        );
         for agent in ["omp", "codex", "opencode", "grok", "cursor"] {
-            assert!(!omo_reads_forms(agent), "{agent} never reaches the omo family");
-            assert!(card_for(agent, FORM_TABBED, ASKS_NONE).is_none(), "{agent} is not an omo form's reader");
+            assert!(
+                !omo_reads_forms(agent),
+                "{agent} never reaches the omo family"
+            );
+            assert!(
+                card_for(agent, FORM_TABBED, ASKS_NONE).is_none(),
+                "{agent} is not an omo form's reader"
+            );
         }
     }
 
     #[test]
     fn the_form_marker_and_the_trust_rule_follow_the_route() {
-        assert!(omo_form_on_screen(FORM_TABBED), "the hint is what makes a pane's session worth reading");
+        assert!(
+            omo_form_on_screen(FORM_TABBED),
+            "the hint is what makes a pane's session worth reading"
+        );
         assert!(omo_form_on_screen(WIDGET_PENDING));
         assert!(!omo_form_on_screen("hello world"));
-        assert!(!omo_form_on_screen(&FORM_STALE.lines().take(2).collect::<Vec<_>>().join("\n")));
+        assert!(!omo_form_on_screen(
+            &FORM_STALE.lines().take(2).collect::<Vec<_>>().join("\n")
+        ));
     }
 
     #[test]
@@ -2326,21 +2759,40 @@ mod tests {
             options_hint_re().is_match(&wrapped_lines(&lines, index, OMO_HINT_LINES))
         })
         .expect("the options hint is on the screen");
-        let bar_end = omo_form(&lines, hint).expect("the tab bar is whole").bar_end;
+        let bar_end = omo_form(&lines, hint)
+            .expect("the tab bar is whole")
+            .bar_end;
         let view = omo_question_view(&lines, bar_end + 1, hint, false);
         let own = view.own.expect("the own-answer row is in view");
-        assert_eq!(clean_line(&lines[own.1]), OMO_OWN_ANSWER, "the row the view takes is the one the pin names");
+        assert_eq!(
+            clean_line(&lines[own.1]),
+            OMO_OWN_ANSWER,
+            "the row the view takes is the one the pin names"
+        );
     }
 
     #[test]
     fn the_answer_plan_walks_the_cursor_to_the_chosen_row() {
         let card = card_for("omo", FORM_TABBED, ASKS_TWO_QUESTIONS).expect("the form is a card");
-        assert_eq!(card.option_plans[0], key_steps(&["enter"]), "the cursor is already on the first row");
+        assert_eq!(
+            card.option_plans[0],
+            key_steps(&["enter"]),
+            "the cursor is already on the first row"
+        );
         assert_eq!(card.option_plans[1], key_steps(&["down", "enter"]));
-        assert_eq!(omo_answer_plan(&card, &option_answer(1)), Ok(key_steps(&["down", "enter"])));
+        assert_eq!(
+            omo_answer_plan(&card, &option_answer(1)),
+            Ok(key_steps(&["down", "enter"]))
+        );
         // From the first row, two moves reach the own-answer row; the text follows, then Enter.
         assert_eq!(
-            omo_answer_plan(&card, &ReferencePromptAnswer { custom_text: Some("월 $7 한도".to_string()), ..Default::default() }),
+            omo_answer_plan(
+                &card,
+                &ReferencePromptAnswer {
+                    custom_text: Some("월 $7 한도".to_string()),
+                    ..Default::default()
+                }
+            ),
             Ok(vec![
                 ReferenceKeyStep::keys(["backspace"]),
                 ReferenceKeyStep::keys(["down"]),
@@ -2355,25 +2807,70 @@ mod tests {
     #[test]
     fn an_answer_that_is_not_exactly_one_shape_is_refused() {
         let card = card_for("omo", FORM_TABBED, ASKS_TWO_QUESTIONS).expect("the form is a card");
-        assert_eq!(omo_answer_plan(&card, &ReferencePromptAnswer::default()), Err(ScopeErrorCode::InvalidRequest));
-        let two = ReferencePromptAnswer { option_index: Some(0), custom_text: Some("x".to_string()), ..Default::default() };
-        assert_eq!(omo_answer_plan(&card, &two), Err(ScopeErrorCode::InvalidRequest));
-        let blank = ReferencePromptAnswer { custom_text: Some("   ".to_string()), ..Default::default() };
-        assert_eq!(omo_answer_plan(&card, &blank), Err(ScopeErrorCode::InvalidRequest));
-        assert_eq!(omo_answer_plan(&card, &option_answer(2)), Err(ScopeErrorCode::InvalidRequest), "the own-answer row is not an option");
-        assert_eq!(omo_answer_plan(&card, &option_answer(9)), Err(ScopeErrorCode::InvalidRequest));
-        let list = ReferencePromptAnswer { option_indices: Some(vec![0]), ..Default::default() };
-        assert_eq!(omo_answer_plan(&card, &list), Err(ScopeErrorCode::InvalidRequest), "a single choice takes no list");
+        assert_eq!(
+            omo_answer_plan(&card, &ReferencePromptAnswer::default()),
+            Err(ScopeErrorCode::InvalidRequest)
+        );
+        let two = ReferencePromptAnswer {
+            option_index: Some(0),
+            custom_text: Some("x".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            omo_answer_plan(&card, &two),
+            Err(ScopeErrorCode::InvalidRequest)
+        );
+        let blank = ReferencePromptAnswer {
+            custom_text: Some("   ".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            omo_answer_plan(&card, &blank),
+            Err(ScopeErrorCode::InvalidRequest)
+        );
+        assert_eq!(
+            omo_answer_plan(&card, &option_answer(2)),
+            Err(ScopeErrorCode::InvalidRequest),
+            "the own-answer row is not an option"
+        );
+        assert_eq!(
+            omo_answer_plan(&card, &option_answer(9)),
+            Err(ScopeErrorCode::InvalidRequest)
+        );
+        let list = ReferencePromptAnswer {
+            option_indices: Some(vec![0]),
+            ..Default::default()
+        };
+        assert_eq!(
+            omo_answer_plan(&card, &list),
+            Err(ScopeErrorCode::InvalidRequest),
+            "a single choice takes no list"
+        );
     }
 
     #[test]
     fn a_multi_select_card_refuses_one_index_and_an_empty_list() {
         let multi = card_for("omo", FORM_MULTI, ASKS_MULTI).expect("the multiple choice is a card");
-        assert_eq!(omo_answer_plan(&multi, &option_answer(0)), Err(ScopeErrorCode::InvalidRequest));
-        let empty = ReferencePromptAnswer { option_indices: Some(Vec::new()), ..Default::default() };
-        assert_eq!(omo_answer_plan(&multi, &empty), Err(ScopeErrorCode::InvalidRequest));
-        let out_of_range = ReferencePromptAnswer { option_indices: Some(vec![0, 5]), ..Default::default() };
-        assert_eq!(omo_answer_plan(&multi, &out_of_range), Err(ScopeErrorCode::InvalidRequest));
+        assert_eq!(
+            omo_answer_plan(&multi, &option_answer(0)),
+            Err(ScopeErrorCode::InvalidRequest)
+        );
+        let empty = ReferencePromptAnswer {
+            option_indices: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert_eq!(
+            omo_answer_plan(&multi, &empty),
+            Err(ScopeErrorCode::InvalidRequest)
+        );
+        let out_of_range = ReferencePromptAnswer {
+            option_indices: Some(vec![0, 5]),
+            ..Default::default()
+        };
+        assert_eq!(
+            omo_answer_plan(&multi, &out_of_range),
+            Err(ScopeErrorCode::InvalidRequest)
+        );
     }
 
     #[test]
@@ -2393,10 +2890,16 @@ mod tests {
             fallback: None,
             answer_status: None,
         };
-        assert_eq!(reference_omo_answer_keys(&stranger, &option_answer(0)), Err(ScopeErrorCode::InvalidRequest));
+        assert_eq!(
+            reference_omo_answer_keys(&stranger, &option_answer(0)),
+            Err(ScopeErrorCode::InvalidRequest)
+        );
         // A parsed card resolves through the same entry point.
         let card = card_for("omo", FORM_TABBED, ASKS_TWO_QUESTIONS).expect("the form is a card");
-        assert_eq!(reference_omo_answer_keys(&card.prompt, &option_answer(1)), Ok(key_steps(&["down", "enter"])));
+        assert_eq!(
+            reference_omo_answer_keys(&card.prompt, &option_answer(1)),
+            Ok(key_steps(&["down", "enter"]))
+        );
     }
 
     #[test]
@@ -2409,22 +2912,41 @@ mod tests {
         assert_eq!(ask.questions.len(), 2);
         assert_eq!(ask.questions[0].header, "표시 위치");
         assert_eq!(ask.questions[1].options.len(), 2);
-        assert_eq!(pending_omo_ask(ASKS_LIFECYCLE).map(|ask| ask.id), Some("call-waiting".to_string()));
-        assert!(open_omo_asks(ASKS_NONE).is_empty(), "a session with no ask call has nothing open");
+        assert_eq!(
+            pending_omo_ask(ASKS_LIFECYCLE).map(|ask| ask.id),
+            Some("call-waiting".to_string())
+        );
+        assert!(
+            open_omo_asks(ASKS_NONE).is_empty(),
+            "a session with no ask call has nothing open"
+        );
     }
 
     #[test]
     fn a_call_that_does_not_wait_stays_open_until_it_is_settled() {
         let open = open_omo_asks(ASKS_FOLDED);
-        assert_eq!(open.len(), 1, "an accepted pending result keeps the call open");
+        assert_eq!(
+            open.len(),
+            1,
+            "an accepted pending result keeps the call open"
+        );
         assert!(!open[0].wait);
-        let settled = format!("{ASKS_FOLDED}{}\n", r#"{"type":"custom","customType":"ask-user:settlement","data":{"requestId":"call-folded"}}"#);
-        assert!(open_omo_asks(&settled).is_empty(), "the extension's own record settles it");
+        let settled = format!(
+            "{ASKS_FOLDED}{}\n",
+            r#"{"type":"custom","customType":"ask-user:settlement","data":{"requestId":"call-folded"}}"#
+        );
+        assert!(
+            open_omo_asks(&settled).is_empty(),
+            "the extension's own record settles it"
+        );
         let answered = format!(
             "{ASKS_FOLDED}{}\n",
             r#"{"type":"message","id":"u","message":{"role":"user","content":"[Answer to question call-folded]\n설정 > 음성 입력 (추천)"}}"#
         );
-        assert!(open_omo_asks(&answered).is_empty(), "the answer delivered as a user message settles it");
+        assert!(
+            open_omo_asks(&answered).is_empty(),
+            "the answer delivered as a user message settles it"
+        );
     }
 
     #[test]
@@ -2436,21 +2958,33 @@ mod tests {
         assert!(omo_ask_waits(&json!({})));
         assert!(!omo_ask_waits(&json!({ "waitForAnswer": false })));
         assert!(!omo_ask_waits(&json!({ "wait_for_answer": false })));
-        assert!(omo_ask_record_interesting(r#"{"message":{"role":"assistant"}}"#));
-        assert!(omo_ask_record_interesting(r#"{"customType":"ask-user:settlement"}"#));
-        assert!(!omo_ask_record_interesting(r#"{"type":"custom_message","customType":"info"}"#));
+        assert!(omo_ask_record_interesting(
+            r#"{"message":{"role":"assistant"}}"#
+        ));
+        assert!(omo_ask_record_interesting(
+            r#"{"customType":"ask-user:settlement"}"#
+        ));
+        assert!(!omo_ask_record_interesting(
+            r#"{"type":"custom_message","customType":"info"}"#
+        ));
         let call = OmoAskCall {
             id: "call-1".to_string(),
             wait: true,
             args: json!({ "questions": [ { "header": "h" } ] }),
         };
-        assert!(omo_ask_of(&call).is_none(), "a question without its own text is not the shape OmO asks with");
+        assert!(
+            omo_ask_of(&call).is_none(),
+            "a question without its own text is not the shape OmO asks with"
+        );
         let call = OmoAskCall {
             id: "call-1".to_string(),
             wait: true,
             args: json!({ "questions": [ { "header": "h", "question": "q", "options": [ { "description": "no label" } ] } ] }),
         };
-        assert!(omo_ask_of(&call).is_none(), "an option without a label drops the call");
+        assert!(
+            omo_ask_of(&call).is_none(),
+            "an option without a label drops the call"
+        );
     }
 
     #[test]
@@ -2458,10 +2992,19 @@ mod tests {
         let detector: ReferencePromptDetector = omo_prompt_detector();
         let card = detector("omo", FORM_TABBED).expect("the detector reads a whole form");
         assert_eq!(card.question, "월 한도를 얼마로 할까요?");
-        assert!(detector("omo", FORM_CUT).is_none(), "a cut form needs the session's call");
-        assert!(detector("grok", FORM_TABBED).is_none(), "a detector must not claim a provider the reference does not name");
+        assert!(
+            detector("omo", FORM_CUT).is_none(),
+            "a cut form needs the session's call"
+        );
+        assert!(
+            detector("grok", FORM_TABBED).is_none(),
+            "a detector must not claim a provider the reference does not name"
+        );
         let planner: ReferenceAnswerPlanner = omo_answer_planner();
-        assert_eq!(planner(&card, &option_answer(1)), Ok(key_steps(&["down", "enter"])));
+        assert_eq!(
+            planner(&card, &option_answer(1)),
+            Ok(key_steps(&["down", "enter"]))
+        );
         let unusable = ReferencePromptAnswer::default();
         assert_eq!(planner(&card, &unusable), Err("invalid_answer".to_string()));
     }
@@ -2479,11 +3022,11 @@ mod tests {
             " omo 5.1.19 ·  · 12.3k tokens",
         ]
         .join("\n");
-        let card = card_for("omo", &screen, session).expect("the cut form's row 1 is the call's only option");
+        let card = card_for("omo", &screen, session)
+            .expect("the cut form's row 1 is the call's only option");
         assert_eq!(card.prompt.options, vec![option("Alpha", None)]);
         // Row 0 is no option, so the cursor on it is not in the list: the plan starts from the top.
         assert_eq!(card.multi_plan.as_ref().map(|plan| plan.cursor), Some(None));
         assert_eq!(card.option_plans[0], key_steps(&["up", "up", "enter"]));
     }
 }
-

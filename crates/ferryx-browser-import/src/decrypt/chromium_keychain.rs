@@ -271,11 +271,16 @@ mod tests {
             let plain = vec![b'A'; len];
             let mut buf = vec![0; len + 16];
             buf[..len].copy_from_slice(&plain);
-            let encrypted = cbc::Encryptor::<aes::Aes128>::new(TEST_KEY_BYTES.as_ref().into(), &IV.into())
-                .encrypt_padded_mut::<Pkcs7>(&mut buf, len).unwrap();
+            let encrypted =
+                cbc::Encryptor::<aes::Aes128>::new(TEST_KEY_BYTES.as_ref().into(), &IV.into())
+                    .encrypt_padded_mut::<Pkcs7>(&mut buf, len)
+                    .unwrap();
             let mut blob = b"v10".to_vec();
             blob.extend_from_slice(encrypted);
-            assert_eq!(decrypt_cookie_v10(&blob, &test_key(), 23, ".example.com").unwrap(), "A".repeat(len));
+            assert_eq!(
+                decrypt_cookie_v10(&blob, &test_key(), 23, ".example.com").unwrap(),
+                "A".repeat(len)
+            );
         }
     }
 
@@ -287,13 +292,24 @@ mod tests {
         plain.extend_from_slice(b"session-value");
         let mut buf = vec![0; plain.len() + 16];
         buf[..plain.len()].copy_from_slice(&plain);
-        let encrypted = cbc::Encryptor::<aes::Aes128>::new(TEST_KEY_BYTES.as_ref().into(), &IV.into())
-            .encrypt_padded_mut::<Pkcs7>(&mut buf, plain.len()).unwrap();
+        let encrypted =
+            cbc::Encryptor::<aes::Aes128>::new(TEST_KEY_BYTES.as_ref().into(), &IV.into())
+                .encrypt_padded_mut::<Pkcs7>(&mut buf, plain.len())
+                .unwrap();
         let mut blob = b"v10".to_vec();
         blob.extend_from_slice(encrypted);
-        assert_eq!(decrypt_cookie_v10(&blob, &test_key(), 24, ".example.com").unwrap(), "session-value");
-        assert!(matches!(decrypt_cookie_v10(&blob, &test_key(), 24, "example.com"), Err(DecryptError::HostBindingMismatch)));
-        assert!(matches!(decrypt_cookie_v10(TEST_CIPHERTEXT, &test_key(), 24, ".example.com"), Err(DecryptError::HostBindingMismatch)));
+        assert_eq!(
+            decrypt_cookie_v10(&blob, &test_key(), 24, ".example.com").unwrap(),
+            "session-value"
+        );
+        assert!(matches!(
+            decrypt_cookie_v10(&blob, &test_key(), 24, "example.com"),
+            Err(DecryptError::HostBindingMismatch)
+        ));
+        assert!(matches!(
+            decrypt_cookie_v10(TEST_CIPHERTEXT, &test_key(), 24, ".example.com"),
+            Err(DecryptError::HostBindingMismatch)
+        ));
     }
 
     #[test]

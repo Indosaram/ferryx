@@ -91,7 +91,12 @@ fn spawn_failure(provider: &'static str, exe: &str, error: &std::io::Error) -> S
             format!("`{exe}` is not on PATH; install it and sign it in, then retry"),
         );
     }
-    SandboxError::new(ErrorKind::Retryable, provider, "cli_spawn_failed", error.to_string())
+    SandboxError::new(
+        ErrorKind::Retryable,
+        provider,
+        "cli_spawn_failed",
+        error.to_string(),
+    )
 }
 
 /// Wording shared by all three CLIs for the four failure families the trait distinguishes.
@@ -261,7 +266,11 @@ fn first_meaningful_line(text: &str) -> Option<String> {
 /// `gh` prints (`✓`, `·`) are multi-byte.
 fn meaningful_lines(text: &str) -> Option<String> {
     let mut kept = String::new();
-    for line in text.lines().map(str::trim).filter(|line| is_meaningful(line)) {
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|line| is_meaningful(line))
+    {
         let separator = if kept.is_empty() { 0 } else { 1 };
         if kept.len() + separator + line.len() > MAX_DETAIL_BYTES {
             // A single line over the cap is the one case with nothing whole to keep.
@@ -319,12 +328,19 @@ mod tests {
             1,
         );
         assert_eq!(classify(&output), Some(ErrorKind::Conflict));
-        assert_eq!(failure("instabox", "instabox", &output).kind, ErrorKind::Conflict);
+        assert_eq!(
+            failure("instabox", "instabox", &output).kind,
+            ErrorKind::Conflict
+        );
     }
 
     #[test]
     fn expired_session_on_stdout_is_config() {
-        let output = out("instabox: session expired (unauthenticated); run `instabox login`", "", 1);
+        let output = out(
+            "instabox: session expired (unauthenticated); run `instabox login`",
+            "",
+            1,
+        );
         assert_eq!(classify(&output), Some(ErrorKind::Config));
     }
 
@@ -346,9 +362,15 @@ mod tests {
 
     #[test]
     fn transient_failures_are_retryable_and_unknown_ones_are_fatal() {
-        assert_eq!(classify(&out("", "service temporarily unavailable", 1)), Some(ErrorKind::Retryable));
+        assert_eq!(
+            classify(&out("", "service temporarily unavailable", 1)),
+            Some(ErrorKind::Retryable)
+        );
         assert_eq!(classify(&out("", "something odd happened", 3)), None);
-        assert_eq!(failure("codespaces", "gh", &out("", "something odd happened", 3)).kind, ErrorKind::Fatal);
+        assert_eq!(
+            failure("codespaces", "gh", &out("", "something odd happened", 3)).kind,
+            ErrorKind::Fatal
+        );
     }
 
     #[test]
@@ -379,7 +401,11 @@ mod tests {
 
     #[test]
     fn instabox_no_sandbox_message_is_not_found() {
-        let output = out("", "instabox: no sandbox with ID or name \"fx-nonexistent-t9\"", 1);
+        let output = out(
+            "",
+            "instabox: no sandbox with ID or name \"fx-nonexistent-t9\"",
+            1,
+        );
         assert_eq!(classify(&output), Some(ErrorKind::NotFound));
     }
 
@@ -425,20 +451,31 @@ mod tests {
         assert_eq!(error.provider_code, "tl_exit_2");
 
         // stderr empty: the stdout stream is the whole story, and comments/blank lines drop.
-        let stdout_only = out("# banner\ninstabox: session expired (unauthenticated)\n", "", 1);
+        let stdout_only = out(
+            "# banner\ninstabox: session expired (unauthenticated)\n",
+            "",
+            1,
+        );
         let error = failure_full("instabox", "instabox", &stdout_only);
         assert_eq!(error.message, "instabox: session expired (unauthenticated)");
         assert_eq!(error.kind, ErrorKind::Config);
 
         // No output at all is still a reportable message, not an empty one.
-        assert_eq!(failure_full("codespaces", "gh", &out("", "", 1)).message, "no output");
+        assert_eq!(
+            failure_full("codespaces", "gh", &out("", "", 1)).message,
+            "no output"
+        );
     }
 
     /// stderr wins over stdout as a stream: `gh` writes progress to stderr and data to stdout, and
     /// interleaving the two would put a printed name in the middle of an error message.
     #[test]
     fn failure_full_prefers_stderr_and_never_mixes_streams() {
-        let output = out("some-name-printed-here\n", "the real error\nsecond line\n", 1);
+        let output = out(
+            "some-name-printed-here\n",
+            "the real error\nsecond line\n",
+            1,
+        );
         let error = failure_full("codespaces", "gh", &output);
         assert_eq!(error.message, "the real error\nsecond line");
     }
@@ -449,19 +486,39 @@ mod tests {
         // glyphs `gh` prints are multi-byte.
         let long = "\u{2713} ".repeat(MAX_DETAIL_BYTES);
         let error = failure_full("codespaces", "gh", &out("", &long, 1));
-        assert!(error.message.len() <= MAX_DETAIL_BYTES, "{} bytes", error.message.len());
-        assert!(error.message.starts_with('\u{2713}'), "head kept: {:?}", error.message);
+        assert!(
+            error.message.len() <= MAX_DETAIL_BYTES,
+            "{} bytes",
+            error.message.len()
+        );
+        assert!(
+            error.message.starts_with('\u{2713}'),
+            "head kept: {:?}",
+            error.message
+        );
 
         // Many short lines are capped at a whole-line boundary, so no message ends mid-word.
         let many: String = (0..500).map(|n| format!("line {n}\n")).collect();
         let error = failure_full("codespaces", "gh", &out("", &many, 1));
-        assert!(error.message.len() <= MAX_DETAIL_BYTES, "{} bytes", error.message.len());
-        assert!(error.message.starts_with("line 0\nline 1\n"), "{:?}", error.message);
-        assert!(!error.message.contains("line 499"), "the tail must be cut: {:?}", error.message);
         assert!(
+            error.message.len() <= MAX_DETAIL_BYTES,
+            "{} bytes",
+            error.message.len()
+        );
+        assert!(
+            error.message.starts_with("line 0\nline 1\n"),
+            "{:?}",
             error.message
-                .lines()
-                .all(|line| line.strip_prefix("line ").is_some_and(|n| n.parse::<u32>().is_ok())),
+        );
+        assert!(
+            !error.message.contains("line 499"),
+            "the tail must be cut: {:?}",
+            error.message
+        );
+        assert!(
+            error.message.lines().all(|line| line
+                .strip_prefix("line ")
+                .is_some_and(|n| n.parse::<u32>().is_ok())),
             "every kept line is whole: {:?}",
             error.message
         );
@@ -477,12 +534,24 @@ mod tests {
                 "error creating codespace: HTTP 402: You have exceeded your spending limit",
                 ErrorKind::Config,
             ),
-            ("error creating codespace: payment required", ErrorKind::Config),
-            ("GitHub Codespaces is not enabled for this repository", ErrorKind::Config),
+            (
+                "error creating codespace: payment required",
+                ErrorKind::Config,
+            ),
+            (
+                "GitHub Codespaces is not enabled for this repository",
+                ErrorKind::Config,
+            ),
             ("not enabled for this account", ErrorKind::Config),
-            ("error creating codespace: too many codespaces", ErrorKind::Conflict),
+            (
+                "error creating codespace: too many codespaces",
+                ErrorKind::Conflict,
+            ),
             ("codespace limit reached (2 of 2)", ErrorKind::Conflict),
-            ("codespaces usage limit reached for this billing period", ErrorKind::Conflict),
+            (
+                "codespaces usage limit reached for this billing period",
+                ErrorKind::Conflict,
+            ),
             ("quota exceeded", ErrorKind::Conflict),
         ] {
             assert_eq!(classify(&out("", stderr, 1)), Some(expected), "{stderr}");
@@ -494,6 +563,9 @@ mod tests {
         // treating it as quota wording would relabel every codespace error.
         let notice = "Codespaces usage for this repository is paid for by Indosaram";
         assert_eq!(classify(&out("", notice, 1)), None);
-        assert_eq!(failure_full("codespaces", "gh", &out("", notice, 1)).kind, ErrorKind::Fatal);
+        assert_eq!(
+            failure_full("codespaces", "gh", &out("", notice, 1)).kind,
+            ErrorKind::Fatal
+        );
     }
 }

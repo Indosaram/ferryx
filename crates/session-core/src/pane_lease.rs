@@ -28,10 +28,27 @@ pub struct Lease {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Out {
-    Acquire { id: u64, session: u64 },
-    Reclaim { id: u64, session: u64, epoch: u64 },
-    Release { id: u64, session: u64, epoch: u64 },
-    Resize { session: u64, epoch: u64, seq: u64, cols: u16, rows: u16 },
+    Acquire {
+        id: u64,
+        session: u64,
+    },
+    Reclaim {
+        id: u64,
+        session: u64,
+        epoch: u64,
+    },
+    Release {
+        id: u64,
+        session: u64,
+        epoch: u64,
+    },
+    Resize {
+        session: u64,
+        epoch: u64,
+        seq: u64,
+        cols: u16,
+        rows: u16,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -74,7 +91,11 @@ impl PaneLease {
 
     fn eligible(&self) -> bool {
         let p = &self.policy;
-        !p.tombstoned && p.bound_session.is_some() && p.visible_focused && p.gpu_ready && !self.suppressed
+        !p.tombstoned
+            && p.bound_session.is_some()
+            && p.visible_focused
+            && p.gpu_ready
+            && !self.suppressed
             && p.visible_applied_generation == Some(p.generation)
     }
 
@@ -108,7 +129,11 @@ impl PaneLease {
     fn relinquish(&mut self) {
         if let Some(l) = self.lease {
             let id = self.new_id();
-            self.out.push(Out::Release { id, session: l.session, epoch: l.epoch });
+            self.out.push(Out::Release {
+                id,
+                session: l.session,
+                epoch: l.epoch,
+            });
             self.disowned.insert(l.session);
             self.invalidate();
         }
@@ -120,11 +145,25 @@ impl PaneLease {
 
     fn send(&mut self, kind: PendingKind, session: u64, generation: u64, requested_epoch: u64) {
         let id = self.new_id();
-        self.pending = Some(Pending { id, kind, session, generation, requested_epoch });
+        self.pending = Some(Pending {
+            id,
+            kind,
+            session,
+            generation,
+            requested_epoch,
+        });
         self.out.push(match kind {
             PendingKind::Acquire => Out::Acquire { id, session },
-            PendingKind::Reclaim | PendingKind::Probe => Out::Reclaim { id, session, epoch: requested_epoch },
-            PendingKind::Release => Out::Release { id, session, epoch: 0 },
+            PendingKind::Reclaim | PendingKind::Probe => Out::Reclaim {
+                id,
+                session,
+                epoch: requested_epoch,
+            },
+            PendingKind::Release => Out::Release {
+                id,
+                session,
+                epoch: 0,
+            },
         });
     }
 
@@ -138,10 +177,25 @@ impl PaneLease {
         let generation = self.policy.generation;
         if let (Some(l), true) = (self.lease, self.needs_reclaim) {
             self.send(PendingKind::Reclaim, l.session, l.generation, l.epoch);
-        } else if let (None, true, true, Some(session)) = (self.lease, self.suppressed, self.needs_probe, self.policy.bound_session) {
-            self.send(PendingKind::Probe, session, generation, self.suppressed_epoch);
+        } else if let (None, true, true, Some(session)) = (
+            self.lease,
+            self.suppressed,
+            self.needs_probe,
+            self.policy.bound_session,
+        ) {
+            self.send(
+                PendingKind::Probe,
+                session,
+                generation,
+                self.suppressed_epoch,
+            );
         } else if self.eligible() && self.lease.is_none() {
-            self.send(PendingKind::Acquire, self.policy.bound_session.unwrap(), generation, 0);
+            self.send(
+                PendingKind::Acquire,
+                self.policy.bound_session.unwrap(),
+                generation,
+                0,
+            );
         } else if let Some(session) = self.disowned.first().copied() {
             debug_assert!(self.lease.map_or(true, |l| l.session != session));
             self.send(PendingKind::Release, session, generation, 0);
@@ -150,21 +204,33 @@ impl PaneLease {
 
     fn pty_sync(&mut self) {
         let Some(l) = self.lease else { return };
-        let Some((cols, rows)) = self.pty_desired else { return };
+        let Some((cols, rows)) = self.pty_desired else {
+            return;
+        };
         if self.needs_reclaim || !self.eligible() || l.generation != self.policy.generation {
             return;
         }
-        if self.latest_sent.is_some_and(|(_, c, r)| (c, r) == (cols, rows)) {
+        if self
+            .latest_sent
+            .is_some_and(|(_, c, r)| (c, r) == (cols, rows))
+        {
             return;
         }
         self.next_seq += 1;
         let seq = self.next_seq;
         self.latest_sent = Some((seq, cols, rows));
-        self.out.push(Out::Resize { session: l.session, epoch: l.epoch, seq, cols, rows });
+        self.out.push(Out::Resize {
+            session: l.session,
+            epoch: l.epoch,
+            seq,
+            cols,
+            rows,
+        });
     }
 
     pub fn set_policy(&mut self, p: Policy, user_intent: bool) {
-        let rebound = p.bound_session != self.policy.bound_session || p.generation != self.policy.generation;
+        let rebound =
+            p.bound_session != self.policy.bound_session || p.generation != self.policy.generation;
         self.policy = p;
         if user_intent {
             self.unsuppress();
@@ -209,7 +275,10 @@ impl PaneLease {
     }
 
     pub fn on_released(&mut self, id: u64) {
-        if let Some(p) = self.pending.filter(|p| p.id == id && p.kind == PendingKind::Release) {
+        if let Some(p) = self
+            .pending
+            .filter(|p| p.id == id && p.kind == PendingKind::Release)
+        {
             self.pending = None;
             self.disowned.remove(&p.session);
         }
@@ -235,8 +304,16 @@ impl PaneLease {
         match self.pending {
             Some(p) if p.kind == PendingKind::Acquire && p.id == id => {
                 self.pending = None;
-                if p.session == session && self.policy.bound_session == Some(p.session) && self.policy.generation == p.generation && self.eligible() {
-                    self.lease = Some(Lease { session, generation: p.generation, epoch });
+                if p.session == session
+                    && self.policy.bound_session == Some(p.session)
+                    && self.policy.generation == p.generation
+                    && self.eligible()
+                {
+                    self.lease = Some(Lease {
+                        session,
+                        generation: p.generation,
+                        epoch,
+                    });
                     self.disowned.remove(&session);
                     self.needs_reclaim = false;
                     self.unsuppress();
@@ -254,14 +331,21 @@ impl PaneLease {
     }
 
     pub fn on_reclaim_result(&mut self, id: u64, ok: bool, current_epoch: u64, applied_seq: u64) {
-        let Some(p) = self.pending.filter(|p| p.id == id && matches!(p.kind, PendingKind::Reclaim | PendingKind::Probe)) else { return self.reevaluate() };
+        let Some(p) = self
+            .pending
+            .filter(|p| p.id == id && matches!(p.kind, PendingKind::Reclaim | PendingKind::Probe))
+        else {
+            return self.reevaluate();
+        };
         self.pending = None;
         if p.kind == PendingKind::Probe {
             self.needs_probe = false;
             if current_epoch == 0 {
                 self.unsuppress();
             }
-        } else if let Some(l) = self.lease.filter(|l| l.epoch == p.requested_epoch && l.generation == p.generation && l.session == p.session) {
+        } else if let Some(l) = self.lease.filter(|l| {
+            l.epoch == p.requested_epoch && l.generation == p.generation && l.session == p.session
+        }) {
             if ok && current_epoch == l.epoch {
                 self.needs_reclaim = false;
                 self.next_seq = self.next_seq.max(applied_seq);
@@ -278,7 +362,10 @@ impl PaneLease {
     }
 
     pub fn on_revoked(&mut self, session: u64, revoked_epoch: u64, new_epoch: u64) {
-        if self.lease.is_some_and(|l| l.session == session && l.epoch == revoked_epoch) {
+        if self
+            .lease
+            .is_some_and(|l| l.session == session && l.epoch == revoked_epoch)
+        {
             self.invalidate();
             if new_epoch != 0 {
                 self.suppress(revoked_epoch);
@@ -293,7 +380,11 @@ impl PaneLease {
     }
 
     pub fn on_resize_ack(&mut self, session: u64, epoch: u64, seq: u64) {
-        if self.lease.is_some_and(|l| l.session == session && l.epoch == epoch) && self.pty_acked.map_or(true, |a| seq > a) {
+        if self
+            .lease
+            .is_some_and(|l| l.session == session && l.epoch == epoch)
+            && self.pty_acked.map_or(true, |a| seq > a)
+        {
             self.pty_acked = Some(seq);
         }
         self.pty_sync();
@@ -310,7 +401,10 @@ impl PaneLease {
     }
 
     pub fn on_stale_lease(&mut self, session: u64, epoch: u64, current_epoch: u64) {
-        if self.lease.is_some_and(|l| l.session == session && l.epoch == epoch) {
+        if self
+            .lease
+            .is_some_and(|l| l.session == session && l.epoch == epoch)
+        {
             self.invalidate();
             if current_epoch != 0 {
                 self.suppress(epoch);
@@ -320,7 +414,10 @@ impl PaneLease {
     }
 
     pub fn on_unacked_timeout(&mut self) {
-        if self.latest_sent.is_some_and(|(s, _, _)| self.pty_acked.map_or(true, |a| a < s)) {
+        if self
+            .latest_sent
+            .is_some_and(|(s, _, _)| self.pty_acked.map_or(true, |a| a < s))
+        {
             self.latest_sent = None;
             self.pty_sync();
         }

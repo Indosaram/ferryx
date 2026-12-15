@@ -14,9 +14,19 @@ pub const SEND_DEADLINE_MS: u64 = 30_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BudgetState {
     Idle,
-    Waiting { request_seq: u64 },
-    Sending { reservation_id: u64, snapshot_id: u64, deadline_ms: u64 },
-    Draining { reservation_id: u64, snapshot_id: u64, deadline_ms: u64 },
+    Waiting {
+        request_seq: u64,
+    },
+    Sending {
+        reservation_id: u64,
+        snapshot_id: u64,
+        deadline_ms: u64,
+    },
+    Draining {
+        reservation_id: u64,
+        snapshot_id: u64,
+        deadline_ms: u64,
+    },
     Closed,
 }
 
@@ -24,14 +34,38 @@ pub enum BudgetState {
 pub enum Effect {
     SendAck(SubscribeAck),
     SendDelta(Delta),
-    RequestReservation { subscription_id: u64, request_seq: u64 },
-    CancelRequest { subscription_id: u64, request_seq: u64 },
-    ReturnReservation { reservation_id: u64 },
-    BuildSnapshot { subscription_id: u64, snapshot_id: u64, reservation_id: u64 },
-    DropPending { subscription_id: u64, snapshot_id: u64 },
-    ArmDeadline { subscription_id: u64, reservation_id: u64, snapshot_id: u64, at_ms: u64 },
-    CancelDeadline { subscription_id: u64 },
-    CloseSlowConsumer { subscription_id: u64 },
+    RequestReservation {
+        subscription_id: u64,
+        request_seq: u64,
+    },
+    CancelRequest {
+        subscription_id: u64,
+        request_seq: u64,
+    },
+    ReturnReservation {
+        reservation_id: u64,
+    },
+    BuildSnapshot {
+        subscription_id: u64,
+        snapshot_id: u64,
+        reservation_id: u64,
+    },
+    DropPending {
+        subscription_id: u64,
+        snapshot_id: u64,
+    },
+    ArmDeadline {
+        subscription_id: u64,
+        reservation_id: u64,
+        snapshot_id: u64,
+        at_ms: u64,
+    },
+    CancelDeadline {
+        subscription_id: u64,
+    },
+    CloseSlowConsumer {
+        subscription_id: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -72,12 +106,30 @@ impl Subscription {
         self.budget == BudgetState::Closed
     }
 
-    pub fn start_with_ack(&mut self, incarnation: Uuid, revision: u64, known: Option<(u64, Uuid)>, fx: &mut Vec<Effect>) {
+    pub fn start_with_ack(
+        &mut self,
+        incarnation: Uuid,
+        revision: u64,
+        known: Option<(u64, Uuid)>,
+        fx: &mut Vec<Effect>,
+    ) {
         if known == Some((revision, incarnation)) {
-            fx.push(Effect::SendAck(SubscribeAck { attach_seq: self.attach_seq, subscription_id: self.id, session_incarnation: incarnation, revision, snapshot_follows: false }));
+            fx.push(Effect::SendAck(SubscribeAck {
+                attach_seq: self.attach_seq,
+                subscription_id: self.id,
+                session_incarnation: incarnation,
+                revision,
+                snapshot_follows: false,
+            }));
             self.base = revision;
         } else {
-            fx.push(Effect::SendAck(SubscribeAck { attach_seq: self.attach_seq, subscription_id: self.id, session_incarnation: incarnation, revision: 0, snapshot_follows: true }));
+            fx.push(Effect::SendAck(SubscribeAck {
+                attach_seq: self.attach_seq,
+                subscription_id: self.id,
+                session_incarnation: incarnation,
+                revision: 0,
+                snapshot_follows: true,
+            }));
             self.resync(fx);
         }
     }
@@ -90,9 +142,20 @@ impl Subscription {
         self.queue_bytes = 0;
         self.resync_pending = true;
         match self.budget {
-            BudgetState::Sending { reservation_id, snapshot_id, deadline_ms } => {
-                fx.push(Effect::DropPending { subscription_id: self.id, snapshot_id });
-                self.budget = BudgetState::Draining { reservation_id, snapshot_id, deadline_ms };
+            BudgetState::Sending {
+                reservation_id,
+                snapshot_id,
+                deadline_ms,
+            } => {
+                fx.push(Effect::DropPending {
+                    subscription_id: self.id,
+                    snapshot_id,
+                });
+                self.budget = BudgetState::Draining {
+                    reservation_id,
+                    snapshot_id,
+                    deadline_ms,
+                };
             }
             BudgetState::Idle => self.request(fx),
             _ => {}
@@ -101,11 +164,23 @@ impl Subscription {
 
     fn request(&mut self, fx: &mut Vec<Effect>) {
         self.request_seq += 1;
-        self.budget = BudgetState::Waiting { request_seq: self.request_seq };
-        fx.push(Effect::RequestReservation { subscription_id: self.id, request_seq: self.request_seq });
+        self.budget = BudgetState::Waiting {
+            request_seq: self.request_seq,
+        };
+        fx.push(Effect::RequestReservation {
+            subscription_id: self.id,
+            request_seq: self.request_seq,
+        });
     }
 
-    pub fn on_budget_available(&mut self, request_seq: u64, reservation_id: u64, revision: u64, now_ms: u64, fx: &mut Vec<Effect>) {
+    pub fn on_budget_available(
+        &mut self,
+        request_seq: u64,
+        reservation_id: u64,
+        revision: u64,
+        now_ms: u64,
+        fx: &mut Vec<Effect>,
+    ) {
         match self.budget {
             BudgetState::Waiting { request_seq: q } if q == request_seq => {
                 let snapshot_id = self.next_snapshot_id;
@@ -113,9 +188,22 @@ impl Subscription {
                 let deadline_ms = now_ms + SEND_DEADLINE_MS;
                 self.base = revision;
                 self.resync_pending = false;
-                self.budget = BudgetState::Sending { reservation_id, snapshot_id, deadline_ms };
-                fx.push(Effect::BuildSnapshot { subscription_id: self.id, snapshot_id, reservation_id });
-                fx.push(Effect::ArmDeadline { subscription_id: self.id, reservation_id, snapshot_id, at_ms: deadline_ms });
+                self.budget = BudgetState::Sending {
+                    reservation_id,
+                    snapshot_id,
+                    deadline_ms,
+                };
+                fx.push(Effect::BuildSnapshot {
+                    subscription_id: self.id,
+                    snapshot_id,
+                    reservation_id,
+                });
+                fx.push(Effect::ArmDeadline {
+                    subscription_id: self.id,
+                    reservation_id,
+                    snapshot_id,
+                    at_ms: deadline_ms,
+                });
             }
             _ => fx.push(Effect::ReturnReservation { reservation_id }),
         }
@@ -127,18 +215,40 @@ impl Subscription {
             if r == reservation_id && s == snapshot_id)
     }
 
-    pub fn on_frame_written(&mut self, reservation_id: u64, snapshot_id: u64, last: bool, fx: &mut Vec<Effect>) {
+    pub fn on_frame_written(
+        &mut self,
+        reservation_id: u64,
+        snapshot_id: u64,
+        last: bool,
+        fx: &mut Vec<Effect>,
+    ) {
         if !last || !self.matches(reservation_id, snapshot_id) {
             return;
         }
-        if let BudgetState::Sending { reservation_id, snapshot_id, deadline_ms } = self.budget {
-            fx.push(Effect::CancelDeadline { subscription_id: self.id });
-            self.budget = BudgetState::Draining { reservation_id, snapshot_id, deadline_ms };
+        if let BudgetState::Sending {
+            reservation_id,
+            snapshot_id,
+            deadline_ms,
+        } = self.budget
+        {
+            fx.push(Effect::CancelDeadline {
+                subscription_id: self.id,
+            });
+            self.budget = BudgetState::Draining {
+                reservation_id,
+                snapshot_id,
+                deadline_ms,
+            };
             self.resync_count = 0;
         }
     }
 
-    pub fn on_buffer_released(&mut self, reservation_id: u64, snapshot_id: u64, fx: &mut Vec<Effect>) {
+    pub fn on_buffer_released(
+        &mut self,
+        reservation_id: u64,
+        snapshot_id: u64,
+        fx: &mut Vec<Effect>,
+    ) {
         if let Some(pos) = self.unreturned.iter().position(|r| *r == reservation_id) {
             self.unreturned.remove(pos);
             fx.push(Effect::ReturnReservation { reservation_id });
@@ -166,18 +276,35 @@ impl Subscription {
 
     pub fn on_deadline(&mut self, reservation_id: u64, snapshot_id: u64, fx: &mut Vec<Effect>) {
         if self.matches(reservation_id, snapshot_id) {
-            fx.push(Effect::CloseSlowConsumer { subscription_id: self.id });
+            fx.push(Effect::CloseSlowConsumer {
+                subscription_id: self.id,
+            });
             self.close(fx);
         }
     }
 
     pub fn close(&mut self, fx: &mut Vec<Effect>) {
         match self.budget {
-            BudgetState::Sending { reservation_id, snapshot_id, .. } | BudgetState::Draining { reservation_id, snapshot_id, .. } => {
-                fx.push(Effect::DropPending { subscription_id: self.id, snapshot_id });
+            BudgetState::Sending {
+                reservation_id,
+                snapshot_id,
+                ..
+            }
+            | BudgetState::Draining {
+                reservation_id,
+                snapshot_id,
+                ..
+            } => {
+                fx.push(Effect::DropPending {
+                    subscription_id: self.id,
+                    snapshot_id,
+                });
                 self.unreturned.push(reservation_id);
             }
-            BudgetState::Waiting { request_seq } => fx.push(Effect::CancelRequest { subscription_id: self.id, request_seq }),
+            BudgetState::Waiting { request_seq } => fx.push(Effect::CancelRequest {
+                subscription_id: self.id,
+                request_seq,
+            }),
             BudgetState::Idle | BudgetState::Closed => {}
         }
         self.queue.clear();
@@ -186,7 +313,13 @@ impl Subscription {
     }
 
     pub fn push_delta(&mut self, mut d: Delta, fx: &mut Vec<Effect>) {
-        if self.is_closed() || self.resync_pending || !matches!(self.budget, BudgetState::Idle | BudgetState::Draining { .. } | BudgetState::Sending { .. }) {
+        if self.is_closed()
+            || self.resync_pending
+            || !matches!(
+                self.budget,
+                BudgetState::Idle | BudgetState::Draining { .. } | BudgetState::Sending { .. }
+            )
+        {
             return;
         }
         d.subscription_id = self.id;
@@ -200,7 +333,9 @@ impl Subscription {
         if self.queue_bytes > QUEUE_BYTES_LIMIT || self.queue.len() > QUEUE_MSG_LIMIT {
             self.resync_count += 1;
             if self.resync_count >= SLOW_RESYNC_LIMIT {
-                fx.push(Effect::CloseSlowConsumer { subscription_id: self.id });
+                fx.push(Effect::CloseSlowConsumer {
+                    subscription_id: self.id,
+                });
                 self.close(fx);
             } else {
                 self.resync(fx);

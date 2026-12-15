@@ -46,7 +46,10 @@ pub struct EnginePaths {
 fn parse_profile(profile: Option<String>) -> Result<BrowserProfileId, IpcError> {
     let raw = profile.unwrap_or_else(|| "default".to_string());
     BrowserProfileId::from_id(&raw).ok_or_else(|| {
-        IpcError::new(IpcErrorCode::InvalidArgument, format!("invalid browser profile: {raw}"))
+        IpcError::new(
+            IpcErrorCode::InvalidArgument,
+            format!("invalid browser profile: {raw}"),
+        )
     })
 }
 
@@ -67,14 +70,20 @@ fn check_extension_id(id: &str) -> Result<(), IpcError> {
     if extensions::is_valid_extension_id(id) {
         Ok(())
     } else {
-        Err(IpcError::new(IpcErrorCode::InvalidArgument, format!("invalid extension id: {id}")))
+        Err(IpcError::new(
+            IpcErrorCode::InvalidArgument,
+            format!("invalid extension id: {id}"),
+        ))
     }
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 fn engine_not_installed() -> IpcError {
-    IpcError::new(IpcErrorCode::UnsupportedCapability, "the Chromium engine is not installed")
-        .with_details(json!({ "reason": "engineNotInstalled" }))
+    IpcError::new(
+        IpcErrorCode::UnsupportedCapability,
+        "the Chromium engine is not installed",
+    )
+    .with_details(json!({ "reason": "engineNotInstalled" }))
 }
 
 /// The Chromium data dir the engine uses for `profile`.
@@ -92,7 +101,10 @@ fn installed(data: &Path, profile: &BrowserProfileId) -> Result<Vec<InstalledExt
 }
 
 /// The listing from the profile's files (the engine is not running, or not consulted).
-async fn files_listing(data: PathBuf, profile: BrowserProfileId) -> Result<ExtensionsListing, IpcError> {
+async fn files_listing(
+    data: PathBuf,
+    profile: BrowserProfileId,
+) -> Result<ExtensionsListing, IpcError> {
     crate::ipc::run_blocking(move || {
         let engine_installed = matches!(
             engine_install::status(&data, ENGINE_EXECUTABLE),
@@ -153,7 +165,10 @@ async fn engine_listing(profile: &BrowserProfileId) -> Result<Vec<InstalledExten
 
 /// The listing of a running engine.
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-fn engine_running_listing(profile: &BrowserProfileId, extensions: Vec<InstalledExtension>) -> ExtensionsListing {
+fn engine_running_listing(
+    profile: &BrowserProfileId,
+    extensions: Vec<InstalledExtension>,
+) -> ExtensionsListing {
     ExtensionsListing {
         profile: profile.as_str().to_string(),
         engine_installed: true,
@@ -169,7 +184,11 @@ fn engine_running_listing(profile: &BrowserProfileId, extensions: Vec<InstalledE
 fn change_error(error: crate::browser::BrowserError) -> IpcError {
     use crate::browser::{cef_engine, BrowserError};
     let reason = match &error {
-        BrowserError::AutomationFailed(message) if message == cef_engine::EXTENSION_CALL_CANCELLED => "cancelled",
+        BrowserError::AutomationFailed(message)
+            if message == cef_engine::EXTENSION_CALL_CANCELLED =>
+        {
+            "cancelled"
+        }
         _ => "engineCallFailed",
     };
     IpcError::from(error).with_details(json!({ "reason": reason }))
@@ -186,7 +205,10 @@ fn call_extension(call: &ExtensionCall) -> Option<&str> {
 }
 
 /// Checks a change's profile and extension id before anything starts.
-fn check_change(profile: Option<String>, call: &ExtensionCall) -> Result<BrowserProfileId, IpcError> {
+fn check_change(
+    profile: Option<String>,
+    call: &ExtensionCall,
+) -> Result<BrowserProfileId, IpcError> {
     let profile = parse_change_profile(profile)?;
     check_extension_id(call_extension(call).unwrap_or_default())?;
     Ok(profile)
@@ -216,10 +238,14 @@ async fn change_extension<R: tauri::Runtime>(
         } else {
             ENGINE_CALL_TIMEOUT
         };
-        cef_engine::extensions(profile.as_str(), call, timeout).await.map_err(change_error)?;
+        cef_engine::extensions(profile.as_str(), call, timeout)
+            .await
+            .map_err(change_error)?;
         let _ = app.emit(
             BROWSER_EXTENSIONS_CHANGED_EVENT,
-            ExtensionsChanged { profile: profile.as_str().to_string() },
+            ExtensionsChanged {
+                profile: profile.as_str().to_string(),
+            },
         );
         let extensions = engine_listing(&profile).await?;
         Ok(engine_running_listing(&profile, extensions))
@@ -249,8 +275,16 @@ pub async fn cmd_browser_extensions_set_enabled<R: tauri::Runtime>(
     extension_id: String,
     enabled: bool,
 ) -> Result<ExtensionsListing, IpcError> {
-    change_extension(app, manager.inner(), profile, ExtensionCall::SetEnabled { extension: extension_id, enabled })
-        .await
+    change_extension(
+        app,
+        manager.inner(),
+        profile,
+        ExtensionCall::SetEnabled {
+            extension: extension_id,
+            enabled,
+        },
+    )
+    .await
 }
 
 /// Removes an extension from the profile. Chrome asks the user to confirm in its own dialog.
@@ -281,7 +315,15 @@ pub async fn remove_extension<R: tauri::Runtime>(
     profile: Option<String>,
     extension_id: String,
 ) -> Result<ExtensionsListing, IpcError> {
-    change_extension(app, manager, profile, ExtensionCall::Remove { extension: extension_id }).await
+    change_extension(
+        app,
+        manager,
+        profile,
+        ExtensionCall::Remove {
+            extension: extension_id,
+        },
+    )
+    .await
 }
 
 /// Pins or unpins an extension's toolbar button in the profile's engine.
@@ -293,7 +335,16 @@ pub async fn cmd_browser_extensions_set_pinned<R: tauri::Runtime>(
     extension_id: String,
     pinned: bool,
 ) -> Result<ExtensionsListing, IpcError> {
-    change_extension(app, manager.inner(), profile, ExtensionCall::Pin { extension: extension_id, pinned }).await
+    change_extension(
+        app,
+        manager.inner(),
+        profile,
+        ExtensionCall::Pin {
+            extension: extension_id,
+            pinned,
+        },
+    )
+    .await
 }
 
 /// Opens Chrome's extensions page (or an extension's options page) in a new Chromium tab of
@@ -360,9 +411,15 @@ async fn open_page<R: tauri::Runtime>(
     };
     let state = manager.register_session(request).map_err(IpcError::from)?;
     crate::ipc::browser::record_session_created(&state.browser_id);
-    let state =
-        crate::ipc::browser::create_cef_browser_session(app, manager, state, engine_dir, Some(url), None)
-            .await?;
+    let state = crate::ipc::browser::create_cef_browser_session(
+        app,
+        manager,
+        state,
+        engine_dir,
+        Some(url),
+        None,
+    )
+    .await?;
     let _ = app.emit(
         crate::browser::guest::BROWSER_SESSION_CREATED_EVENT,
         crate::browser::model::BrowserSessionCreatedPayload {
@@ -381,7 +438,9 @@ pub async fn cmd_browser_engine_paths<R: tauri::Runtime>(
 ) -> Result<EnginePaths, IpcError> {
     let data = engine_data_dir(&app)?;
     Ok(EnginePaths {
-        install_dir: engine_install::install_dir(&data).to_string_lossy().into_owned(),
+        install_dir: engine_install::install_dir(&data)
+            .to_string_lossy()
+            .into_owned(),
         profiles_dir: data.join("browser-cef").to_string_lossy().into_owned(),
     })
 }
@@ -398,8 +457,13 @@ mod tests {
 
     #[test]
     fn a_change_needs_a_stored_profile_and_a_valid_extension_id() {
-        let call = ExtensionCall::Remove { extension: ID.into() };
-        assert_eq!(check_change(None, &call).unwrap(), BrowserProfileId::Default);
+        let call = ExtensionCall::Remove {
+            extension: ID.into(),
+        };
+        assert_eq!(
+            check_change(None, &call).unwrap(),
+            BrowserProfileId::Default
+        );
         assert_eq!(
             check_change(Some("work".into()), &call).unwrap(),
             BrowserProfileId::Named("work".into())
@@ -413,19 +477,36 @@ mod tests {
         assert_eq!(bad_profile.code, IpcErrorCode::InvalidArgument);
 
         let upper = ID.to_uppercase();
-        let bad_ids: [&str; 5] = ["", "../../etc", &upper, &ID[..31], "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"];
+        let bad_ids: [&str; 5] = [
+            "",
+            "../../etc",
+            &upper,
+            &ID[..31],
+            "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq",
+        ];
         for bad in bad_ids {
             let calls = [
-                ExtensionCall::SetEnabled { extension: bad.to_string(), enabled: true },
-                ExtensionCall::Remove { extension: bad.to_string() },
-                ExtensionCall::Pin { extension: bad.to_string(), pinned: false },
+                ExtensionCall::SetEnabled {
+                    extension: bad.to_string(),
+                    enabled: true,
+                },
+                ExtensionCall::Remove {
+                    extension: bad.to_string(),
+                },
+                ExtensionCall::Pin {
+                    extension: bad.to_string(),
+                    pinned: false,
+                },
             ];
             for call in calls {
                 let error = check_change(None, &call).unwrap_err();
                 assert_eq!(error.code, IpcErrorCode::InvalidArgument, "{bad}");
             }
         }
-        assert_eq!(check_change(None, &ExtensionCall::List).unwrap_err().code, IpcErrorCode::InvalidArgument);
+        assert_eq!(
+            check_change(None, &ExtensionCall::List).unwrap_err().code,
+            IpcErrorCode::InvalidArgument
+        );
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -436,11 +517,15 @@ mod tests {
         assert_eq!(missing.code, IpcErrorCode::UnsupportedCapability);
         assert_eq!(reason(&missing), Some("engineNotInstalled"));
 
-        let cancelled = change_error(BrowserError::AutomationFailed(cef_engine::EXTENSION_CALL_CANCELLED.into()));
+        let cancelled = change_error(BrowserError::AutomationFailed(
+            cef_engine::EXTENSION_CALL_CANCELLED.into(),
+        ));
         assert_eq!(cancelled.code, IpcErrorCode::BrowserAutomationFailed);
         assert_eq!(reason(&cancelled), Some("cancelled"));
 
-        let failed = change_error(BrowserError::AutomationFailed("the Chromium engine stopped".into()));
+        let failed = change_error(BrowserError::AutomationFailed(
+            "the Chromium engine stopped".into(),
+        ));
         assert_eq!(failed.code, IpcErrorCode::BrowserAutomationFailed);
         assert_eq!(reason(&failed), Some("engineCallFailed"));
     }
@@ -457,8 +542,16 @@ mod tests {
 
     #[test]
     fn the_extensions_changed_payload_names_the_profile_in_camel_case() {
-        let payload = ExtensionsChanged { profile: "default".into() };
-        assert_eq!(serde_json::to_value(&payload).unwrap(), json!({ "profile": "default" }));
-        assert_eq!(BROWSER_EXTENSIONS_CHANGED_EVENT, "browser_extensions_changed");
+        let payload = ExtensionsChanged {
+            profile: "default".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&payload).unwrap(),
+            json!({ "profile": "default" })
+        );
+        assert_eq!(
+            BROWSER_EXTENSIONS_CHANGED_EVENT,
+            "browser_extensions_changed"
+        );
     }
 }

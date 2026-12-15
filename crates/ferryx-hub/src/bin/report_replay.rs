@@ -297,7 +297,6 @@ enum Producer {
         session: SessionKey,
         trigger: String,
         status_ts: Option<String>,
-        background: bool,
         /// Required: whether the audited text was the turn's final answer. Never inferred from text.
         final_answer: bool,
         #[serde(default)]
@@ -506,7 +505,6 @@ async fn admit(
             session,
             trigger,
             status_ts,
-            background,
             final_answer,
             inbox_item,
         } => {
@@ -542,7 +540,6 @@ async fn admit(
                     key: session,
                     text: trigger,
                     status_ts,
-                    background,
                 };
                 let owner = turn.key.user_id.clone();
                 // Production tracks commitments only on final replies, before the gate.
@@ -567,7 +564,7 @@ async fn admit(
             }
             #[cfg(not(feature = "hub-slack"))]
             {
-                let _ = (session, trigger, status_ts, background, final_answer);
+                let _ = (session, trigger, status_ts, final_answer);
                 if let Some(InboxSource {
                     item_id,
                     source,

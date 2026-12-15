@@ -44,19 +44,83 @@ pub struct KeySpec {
 /// symbol of its key.
 fn ansi_key(c: char) -> Option<(u16, bool)> {
     const BASE: &[(char, u16)] = &[
-        ('a', 0), ('s', 1), ('d', 2), ('f', 3), ('h', 4), ('g', 5), ('z', 6), ('x', 7), ('c', 8),
-        ('v', 9), ('b', 11), ('q', 12), ('w', 13), ('e', 14), ('r', 15), ('y', 16), ('t', 17),
-        ('1', 18), ('2', 19), ('3', 20), ('4', 21), ('6', 22), ('5', 23), ('=', 24), ('9', 25),
-        ('7', 26), ('-', 27), ('8', 28), ('0', 29), (']', 30), ('o', 31), ('u', 32), ('[', 33),
-        ('i', 34), ('p', 35), ('l', 37), ('j', 38), ('\'', 39), ('k', 40), (';', 41), ('\\', 42),
-        (',', 43), ('/', 44), ('n', 45), ('m', 46), ('.', 47), (' ', 49), ('`', 50),
+        ('a', 0),
+        ('s', 1),
+        ('d', 2),
+        ('f', 3),
+        ('h', 4),
+        ('g', 5),
+        ('z', 6),
+        ('x', 7),
+        ('c', 8),
+        ('v', 9),
+        ('b', 11),
+        ('q', 12),
+        ('w', 13),
+        ('e', 14),
+        ('r', 15),
+        ('y', 16),
+        ('t', 17),
+        ('1', 18),
+        ('2', 19),
+        ('3', 20),
+        ('4', 21),
+        ('6', 22),
+        ('5', 23),
+        ('=', 24),
+        ('9', 25),
+        ('7', 26),
+        ('-', 27),
+        ('8', 28),
+        ('0', 29),
+        (']', 30),
+        ('o', 31),
+        ('u', 32),
+        ('[', 33),
+        ('i', 34),
+        ('p', 35),
+        ('l', 37),
+        ('j', 38),
+        ('\'', 39),
+        ('k', 40),
+        (';', 41),
+        ('\\', 42),
+        (',', 43),
+        ('/', 44),
+        ('n', 45),
+        ('m', 46),
+        ('.', 47),
+        (' ', 49),
+        ('`', 50),
     ];
     const SHIFTED: &[(char, char)] = &[
-        ('!', '1'), ('@', '2'), ('#', '3'), ('$', '4'), ('%', '5'), ('^', '6'), ('&', '7'),
-        ('*', '8'), ('(', '9'), (')', '0'), ('_', '-'), ('+', '='), ('{', '['), ('}', ']'),
-        ('|', '\\'), (':', ';'), ('"', '\''), ('<', ','), ('>', '.'), ('?', '/'), ('~', '`'),
+        ('!', '1'),
+        ('@', '2'),
+        ('#', '3'),
+        ('$', '4'),
+        ('%', '5'),
+        ('^', '6'),
+        ('&', '7'),
+        ('*', '8'),
+        ('(', '9'),
+        (')', '0'),
+        ('_', '-'),
+        ('+', '='),
+        ('{', '['),
+        ('}', ']'),
+        ('|', '\\'),
+        (':', ';'),
+        ('"', '\''),
+        ('<', ','),
+        ('>', '.'),
+        ('?', '/'),
+        ('~', '`'),
     ];
-    let lookup = |c: char| BASE.iter().find(|(key, _)| *key == c).map(|(_, code)| *code);
+    let lookup = |c: char| {
+        BASE.iter()
+            .find(|(key, _)| *key == c)
+            .map(|(_, code)| *code)
+    };
     if c.is_ascii_uppercase() {
         return lookup(c.to_ascii_lowercase()).map(|code| (code, true));
     }
@@ -86,7 +150,9 @@ pub fn key_spec(keypress: &ParsedKeypress) -> Option<KeySpec> {
         "Tab" => ('\t', 48, false),
         single => {
             let mut chars = single.chars();
-            let (Some(c), None) = (chars.next(), chars.next()) else { return None };
+            let (Some(c), None) = (chars.next(), chars.next()) else {
+                return None;
+            };
             let (code, shifted) = ansi_key(c)?;
             (c, code, shifted)
         }
@@ -142,7 +208,9 @@ mod dispatch_impl {
         if NSEvent::pressedMouseButtons() != 0 {
             return Err(user_busy_error());
         }
-        let window = view.window().ok_or_else(|| failed("the tab's webview is not in a window"))?;
+        let window = view
+            .window()
+            .ok_or_else(|| failed("the tab's webview is not in a window"))?;
         Ok(window.windowNumber())
     }
 
@@ -151,14 +219,29 @@ mod dispatch_impl {
         let nsview: &NSView = view;
         // A click is hit-tested where it lands: a hidden tab has nowhere for it to go.
         if nsview.isHiddenOrHasHiddenAncestor() {
-            return Err(failed("the tab's webview is hidden; show the tab before a trusted click"));
+            return Err(failed(
+                "the tab's webview is hidden; show the tab before a trusted click",
+            ));
         }
         let bounds = nsview.bounds();
         // SAFETY: plain property reads on the main-thread WKWebView.
         let zoom = unsafe { view.pageZoom() * view.magnification() };
-        let (vx, vy) = css_to_view(x, y, zoom, bounds.size.width, bounds.size.height, nsview.isFlipped())
-            .ok_or_else(|| failed("the click point is outside the tab's visible page"))?;
-        let location = nsview.convertPoint_toView(NSPoint { x: bounds.origin.x + vx, y: bounds.origin.y + vy }, None);
+        let (vx, vy) = css_to_view(
+            x,
+            y,
+            zoom,
+            bounds.size.width,
+            bounds.size.height,
+            nsview.isFlipped(),
+        )
+        .ok_or_else(|| failed("the click point is outside the tab's visible page"))?;
+        let location = nsview.convertPoint_toView(
+            NSPoint {
+                x: bounds.origin.x + vx,
+                y: bounds.origin.y + vy,
+            },
+            None,
+        );
         let uptime = NSProcessInfo::processInfo().systemUptime();
         for (index, (kind, clicks)) in click_events(count).into_iter().enumerate() {
             let event_type = match kind {
@@ -219,7 +302,10 @@ mod dispatch_impl {
     fn insert_text(view: &WKWebView, text: &str) -> Result<(), BrowserError> {
         target(view)?;
         let text = NSString::from_str(text);
-        let range = NSRange { location: NOT_FOUND, length: 0 };
+        let range = NSRange {
+            location: NOT_FOUND,
+            length: 0,
+        };
         // SAFETY: WKWebView implements NSTextInputClient's `insertText:replacementRange:`;
         // called on the main thread with a live NSString and a by-value range.
         let () = unsafe { msg_send![view, insertText: &*text, replacementRange: range] };
@@ -227,7 +313,10 @@ mod dispatch_impl {
     }
 
     /// Dispatches one step to the tab's WKWebView on the main thread.
-    pub(crate) async fn dispatch<R: tauri::Runtime>(webview: &tauri::Webview<R>, step: Step) -> Result<(), BrowserError> {
+    pub(crate) async fn dispatch<R: tauri::Runtime>(
+        webview: &tauri::Webview<R>,
+        step: Step,
+    ) -> Result<(), BrowserError> {
         // Translate before going to the main thread, so an unmapped key is refused in place.
         let mapped = match &step {
             Step::Key(keypress) => Some(key_spec(keypress).ok_or_else(|| {
@@ -272,19 +361,45 @@ mod tests {
     fn a_click_is_a_move_then_a_down_up_pair_per_click() {
         assert_eq!(
             click_events(2),
-            [(MouseKind::Moved, 0), (MouseKind::Down, 1), (MouseKind::Up, 1), (MouseKind::Down, 2), (MouseKind::Up, 2)]
+            [
+                (MouseKind::Moved, 0),
+                (MouseKind::Down, 1),
+                (MouseKind::Up, 1),
+                (MouseKind::Down, 2),
+                (MouseKind::Up, 2)
+            ]
         );
-        assert_eq!(click_events(0), [(MouseKind::Moved, 0), (MouseKind::Down, 1), (MouseKind::Up, 1)]);
+        assert_eq!(
+            click_events(0),
+            [
+                (MouseKind::Moved, 0),
+                (MouseKind::Down, 1),
+                (MouseKind::Up, 1)
+            ]
+        );
     }
 
     #[test]
     fn named_keys_use_appkit_function_characters_and_keep_modifiers() {
         let meta_left = spec("Meta+ArrowLeft").expect("Meta+ArrowLeft");
-        assert_eq!((meta_left.characters.as_str(), meta_left.key_code, meta_left.command), ("\u{f702}", 123, true));
+        assert_eq!(
+            (
+                meta_left.characters.as_str(),
+                meta_left.key_code,
+                meta_left.command
+            ),
+            ("\u{f702}", 123, true)
+        );
         let select = spec("Ctrl+Shift+ArrowRight").expect("Ctrl+Shift+ArrowRight");
-        assert_eq!((select.key_code, select.control, select.shift, select.option), (124, true, true, false));
+        assert_eq!(
+            (select.key_code, select.control, select.shift, select.option),
+            (124, true, true, false)
+        );
         let word = spec("Alt+Backspace").expect("Alt+Backspace");
-        assert_eq!((word.characters.as_str(), word.key_code, word.option), ("\u{8}", 51, true));
+        assert_eq!(
+            (word.characters.as_str(), word.key_code, word.option),
+            ("\u{8}", 51, true)
+        );
         assert_eq!(spec("Meta+Delete").expect("Meta+Delete").key_code, 117);
         assert_eq!(spec("Enter").expect("Enter").characters, "\r");
     }
@@ -292,9 +407,15 @@ mod tests {
     #[test]
     fn printable_keys_use_their_ansi_key_code_and_shifted_symbols_hold_shift() {
         let a = spec("a").expect("a");
-        assert_eq!((a.characters.as_str(), a.key_code, a.shift), ("a", 0, false));
+        assert_eq!(
+            (a.characters.as_str(), a.key_code, a.shift),
+            ("a", 0, false)
+        );
         let upper = spec("A").expect("A");
-        assert_eq!((upper.characters.as_str(), upper.key_code, upper.shift), ("A", 0, true));
+        assert_eq!(
+            (upper.characters.as_str(), upper.key_code, upper.shift),
+            ("A", 0, true)
+        );
         let select_all = spec("Meta+a").expect("Meta+a");
         assert_eq!((select_all.key_code, select_all.command), (0, true));
         let bang = spec("!").expect("!");

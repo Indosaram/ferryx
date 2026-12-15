@@ -71,14 +71,21 @@ async fn wait_until<T>(what: &str, budget: Duration, mut probe: impl FnMut() -> 
         if let Some(value) = probe() {
             return value;
         }
-        assert!(Instant::now() < deadline, "{what} did not happen within {budget:?}");
+        assert!(
+            Instant::now() < deadline,
+            "{what} did not happen within {budget:?}"
+        );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
 /// Await a row by `specId`. A stopped definition has no runtime id, so this is the only way
 /// to observe a stop.
-async fn await_row(connection: &mut Connection, spec_id: &str, want: TunnelState) -> TestResult<()> {
+async fn await_row(
+    connection: &mut Connection,
+    spec_id: &str,
+    want: TunnelState,
+) -> TestResult<()> {
     let deadline = Instant::now() + TEARDOWN_BUDGET;
     let mut last;
     loop {
@@ -415,7 +422,9 @@ impl Fixture {
             .map(|records| {
                 records
                     .values()
-                    .filter(|record| record.get("intent").and_then(Value::as_str) == Some("running"))
+                    .filter(|record| {
+                        record.get("intent").and_then(Value::as_str) == Some("running")
+                    })
                     .cloned()
                     .collect()
             })
@@ -521,7 +530,14 @@ impl Isolation {
         let data = root.join("data");
         let home = root.join("home");
         let bin = root.join("bin");
-        for path in [&runtime, &data, &home, &bin, &root.join("sessions"), &root.join("tmp")] {
+        for path in [
+            &runtime,
+            &data,
+            &home,
+            &bin,
+            &root.join("sessions"),
+            &root.join("tmp"),
+        ] {
             std::fs::create_dir_all(path).expect("create an isolated daemon directory");
         }
         set_mode(&runtime, 0o700);
@@ -583,13 +599,24 @@ impl Drop for Daemon {
             return;
         };
         let records = envelope.get("records").and_then(Value::as_object);
-        for record in records.map(|map| map.values().cloned()).into_iter().flatten() {
-            if record.get("owner").and_then(|owner| owner.get("ownerPid")).and_then(Value::as_u64)
+        for record in records
+            .map(|map| map.values().cloned())
+            .into_iter()
+            .flatten()
+        {
+            if record
+                .get("owner")
+                .and_then(|owner| owner.get("ownerPid"))
+                .and_then(Value::as_u64)
                 != Some(u64::from(self.pid))
             {
                 continue;
             }
-            let Some(pid) = record.get("pid").and_then(Value::as_u64).map(|pid| pid as u32) else {
+            let Some(pid) = record
+                .get("pid")
+                .and_then(Value::as_u64)
+                .map(|pid| pid as u32)
+            else {
                 continue;
             };
             let Some(pgid) = record.get("pgid").and_then(Value::as_i64) else {
@@ -612,10 +639,9 @@ impl Daemon {
         // is the bare name on Unix), so the fixture's pinned launcher is prepended here. The
         // builder's `ssh -G` oracle runs in this same process and resolves the same program,
         // so the equivalence check and the live child see one trust file.
-        let path = std::env::join_paths(
-            std::iter::once(isolation.bin.clone())
-                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
-        )
+        let path = std::env::join_paths(std::iter::once(isolation.bin.clone()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
         .map_err(|error| format!("build the daemon PATH: {error}"))?;
         let mut child = Command::new(env!("CARGO_BIN_EXE_ferryx"))
             .arg("--daemon")
@@ -636,7 +662,8 @@ impl Daemon {
             .stderr(Stdio::inherit())
             .spawn()?;
         let pid = child.id().ok_or("the spawned daemon has no pid")?;
-        let mut stdout = BufReader::new(child.stdout.take().ok_or("missing daemon stdout")?).lines();
+        let mut stdout =
+            BufReader::new(child.stdout.take().ok_or("missing daemon stdout")?).lines();
         let line = tokio::time::timeout(START_BUDGET, stdout.next_line())
             .await
             .map_err(|_| format!("daemon {pid} never announced readiness"))??;
@@ -669,7 +696,8 @@ impl Daemon {
         if self.child.try_wait().ok().flatten().is_some() {
             return;
         }
-        if let Ok(mut connection) = Connection::open(&isolation.runtime.join("daemon.sock"), self.pid).await
+        if let Ok(mut connection) =
+            Connection::open(&isolation.runtime.join("daemon.sock"), self.pid).await
         {
             let _ = connection.send(DaemonRequest::Shutdown).await;
         }
@@ -872,7 +900,12 @@ async fn sigkill_daemon_reaps_orphan_child_and_releases_port() -> TestResult<()>
     connection
         .save_specs(
             &host_id,
-            vec![spec("saved-one", "postgres", local_port, fixture.destination_port)],
+            vec![spec(
+                "saved-one",
+                "postgres",
+                local_port,
+                fixture.destination_port,
+            )],
         )
         .await?;
     let started = connection.start_saved(&host_id, "saved-one").await?;
@@ -886,7 +919,9 @@ async fn sigkill_daemon_reaps_orphan_child_and_releases_port() -> TestResult<()>
         fixture
             .running_records(&isolation.data)
             .into_iter()
-            .find(|record| record.get("runtimeId").and_then(Value::as_str) == Some(runtime_id.as_str()))
+            .find(|record| {
+                record.get("runtimeId").and_then(Value::as_str) == Some(runtime_id.as_str())
+            })
     })
     .await;
     let orphan_pid = u32::try_from(record["pid"].as_u64().expect("a pid record carries pid"))?;
@@ -912,9 +947,16 @@ async fn sigkill_daemon_reaps_orphan_child_and_releases_port() -> TestResult<()>
 
     // The successor reclaims on its boot sweep: the first tick of its never-cancelled timer.
     let mut second = Daemon::spawn(&isolation).await?;
-    wait_until("the successor's sweep to retire the dead instance's record", TEARDOWN_BUDGET, || {
-        fixture.running_records(&isolation.data).is_empty().then_some(())
-    })
+    wait_until(
+        "the successor's sweep to retire the dead instance's record",
+        TEARDOWN_BUDGET,
+        || {
+            fixture
+                .running_records(&isolation.data)
+                .is_empty()
+                .then_some(())
+        },
+    )
     .await;
     await_port_free(local_port, "the reclaimed port must be bindable").await;
     // The spec's observable is the port and the record, not a process liveness probe: a
@@ -981,7 +1023,12 @@ async fn host_record_change_tears_down_live_tunnel() -> TestResult<()> {
             &host_id,
             vec![
                 spec("saved-one", "cache", first_port, fixture.destination_port),
-                spec("saved-two", "database", second_port, fixture.destination_port),
+                spec(
+                    "saved-two",
+                    "database",
+                    second_port,
+                    fixture.destination_port,
+                ),
             ],
         )
         .await?;
@@ -1006,7 +1053,11 @@ async fn host_record_change_tears_down_live_tunnel() -> TestResult<()> {
         Some(TunnelFailureCode::HostChanged),
         "the teardown reason is typed, not prose: {torn:?}"
     );
-    assert_eq!(torn.state, TunnelState::Failed, "a torn-down runtime is failed: {torn:?}");
+    assert_eq!(
+        torn.state,
+        TunnelState::Failed,
+        "a torn-down runtime is failed: {torn:?}"
+    );
 
     // -- the re-arm row -----------------------------------------------------
     assert!(
@@ -1030,7 +1081,11 @@ async fn host_record_change_tears_down_live_tunnel() -> TestResult<()> {
     edited_again.disabled = None;
     fixture.write_host_record(&isolation.data, &edited_again)?;
 
-    await_port_free(second_port, "the re-armed observer must release the second port").await;
+    await_port_free(
+        second_port,
+        "the re-armed observer must release the second port",
+    )
+    .await;
     let torn = single_view(&mut connection, &second_runtime).await?;
     assert_eq!(
         torn.failure,
@@ -1091,7 +1146,12 @@ async fn paired_peer_cannot_write_definitions() -> TestResult<()> {
             .send(DaemonRequest::SshTunnelSpecsSave {
                 request: TunnelSpecsSaveRequest {
                     host_id: host_id.clone(),
-                    specs: vec![spec("saved-one", "cache", free_port(), fixture.destination_port)],
+                    specs: vec![spec(
+                        "saved-one",
+                        "cache",
+                        free_port(),
+                        fixture.destination_port,
+                    )],
                     expected_revision: Some(0),
                     force: false,
                     discard_invalid: false,
@@ -1103,7 +1163,10 @@ async fn paired_peer_cannot_write_definitions() -> TestResult<()> {
             other => return Err(format!("the owner's save must succeed: {other:?}").into()),
         }
         let bytes = std::fs::read(&definitions)?;
-        assert!(!bytes.is_empty(), "the owner's save created the definitions file");
+        assert!(
+            !bytes.is_empty(),
+            "the owner's save created the definitions file"
+        );
         bytes
     };
     owner.abort();
@@ -1168,7 +1231,10 @@ async fn paired_peer_cannot_write_definitions() -> TestResult<()> {
     );
     let persisted: Value = serde_json::from_slice(&std::fs::read(&definitions)?)?;
     assert_eq!(
-        persisted["hosts"].get(&host_id).and_then(Value::as_array).map(Vec::len),
+        persisted["hosts"]
+            .get(&host_id)
+            .and_then(Value::as_array)
+            .map(Vec::len),
         Some(1),
         "the paired peer removed nothing: {persisted}"
     );

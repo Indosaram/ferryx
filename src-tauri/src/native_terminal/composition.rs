@@ -433,7 +433,9 @@ mod tests {
             layer_backed: false,
         };
         assert!(!unbacked_root_desc.target_kind.is_child_compositor());
-        let err = unbacked_root_desc.validate_desktop_composition().unwrap_err();
+        let err = unbacked_root_desc
+            .validate_desktop_composition()
+            .unwrap_err();
         assert!(
             matches!(&err, NativeTerminalError::GpuPipelineError(msg) if msg.contains("Root WebviewWindow")),
             "Expected Root WebviewWindow error, got: {err:?}"

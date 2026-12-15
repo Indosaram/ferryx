@@ -157,9 +157,15 @@ impl BlaxelProvider {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request.send().await.map_err(|error| transport_error(&error))?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| transport_error(&error))?;
         let status = response.status().as_u16();
-        let body = response.text().await.map_err(|error| transport_error(&error))?;
+        let body = response
+            .text()
+            .await
+            .map_err(|error| transport_error(&error))?;
         Ok(ApiResponse { status, body })
     }
 
@@ -183,9 +189,15 @@ impl BlaxelProvider {
         if let Some(timeout) = timeout {
             request = request.timeout(timeout);
         }
-        let response = request.send().await.map_err(|error| transport_error(&error))?;
+        let response = request
+            .send()
+            .await
+            .map_err(|error| transport_error(&error))?;
         let status = response.status().as_u16();
-        let body = response.text().await.map_err(|error| transport_error(&error))?;
+        let body = response
+            .text()
+            .await
+            .map_err(|error| transport_error(&error))?;
         Ok(ApiResponse { status, body })
     }
 
@@ -217,7 +229,9 @@ impl BlaxelProvider {
 
     /// Seconds, clamped to the documented `ttl-max-age` window.
     fn ttl_seconds(ttl_seconds: Option<u64>) -> u64 {
-        ttl_seconds.unwrap_or(DEFAULT_TTL_SECONDS).clamp(MIN_TTL_SECONDS, MAX_TTL_SECONDS)
+        ttl_seconds
+            .unwrap_or(DEFAULT_TTL_SECONDS)
+            .clamp(MIN_TTL_SECONDS, MAX_TTL_SECONDS)
     }
 
     /// `"3600s"`: the API accepts `s`, `m`, `h`, `d` and `w` suffixes.
@@ -277,7 +291,11 @@ impl SandboxProvider for BlaxelProvider {
         // `createIfNotExist` makes the create idempotent on the name: a retry after a dropped
         // response returns the sandbox that already exists instead of a 409.
         let response = self
-            .control(reqwest::Method::POST, "/sandboxes?createIfNotExist=true", Some(body))
+            .control(
+                reqwest::Method::POST,
+                "/sandboxes?createIfNotExist=true",
+                Some(body),
+            )
             .await?;
         match response.status {
             200 | 201 => {
@@ -306,8 +324,7 @@ impl SandboxProvider for BlaxelProvider {
                 None => SandboxState::Provisioning,
             },
         };
-        let error = (state == SandboxState::Error)
-            .then(|| format!("sandbox status is {status}"));
+        let error = (state == SandboxState::Error).then(|| format!("sandbox status is {status}"));
         Ok(SandboxInfo { state, error })
     }
 
@@ -318,7 +335,13 @@ impl SandboxProvider for BlaxelProvider {
         }
         let base = self.data_base(sandbox_id).await?;
         let response = self
-            .data(reqwest::Method::POST, &base, "/standby?force=true", Some(json!({})), None)
+            .data(
+                reqwest::Method::POST,
+                &base,
+                "/standby?force=true",
+                Some(json!({})),
+                None,
+            )
             .await?;
         match response.status {
             // 202 is only "accepted": the host may ignore it and idle the sandbox later.
@@ -330,8 +353,15 @@ impl SandboxProvider for BlaxelProvider {
 
     async fn resume(&self, sandbox_id: &str, ttl_seconds: Option<u64>) -> Result<(), SandboxError> {
         let base = self.data_base(sandbox_id).await?;
-        let response =
-            self.data(reqwest::Method::POST, &base, "/resume", Some(json!({})), None).await?;
+        let response = self
+            .data(
+                reqwest::Method::POST,
+                &base,
+                "/resume",
+                Some(json!({})),
+                None,
+            )
+            .await?;
         if response.status != 200 && response.status != 202 {
             return Err(status_error(response.status, &response.body, "resume"));
         }
@@ -344,7 +374,11 @@ impl SandboxProvider for BlaxelProvider {
 
     async fn delete(&self, sandbox_id: &str) -> Result<(), SandboxError> {
         let response = self
-            .control(reqwest::Method::DELETE, &format!("/sandboxes/{sandbox_id}"), None)
+            .control(
+                reqwest::Method::DELETE,
+                &format!("/sandboxes/{sandbox_id}"),
+                None,
+            )
             .await?;
         match response.status {
             200 | 202 | 204 => Ok(()),
@@ -360,7 +394,8 @@ impl SandboxProvider for BlaxelProvider {
         let existing = self.sandbox(sandbox_id).await?;
         let runtime = existing.spec.runtime.unwrap_or_default();
         // `PUT` replaces the whole sandbox, so only the fields a caller may write are re-sent.
-        let mut runtime_body = json!({ "image": runtime.image.unwrap_or_else(|| self.image.clone()) });
+        let mut runtime_body =
+            json!({ "image": runtime.image.unwrap_or_else(|| self.image.clone()) });
         if let Some(memory) = runtime.memory {
             runtime_body["memory"] = json!(memory);
         }
@@ -372,7 +407,11 @@ impl SandboxProvider for BlaxelProvider {
             },
         });
         let response = self
-            .control(reqwest::Method::PUT, &format!("/sandboxes/{sandbox_id}"), Some(body))
+            .control(
+                reqwest::Method::PUT,
+                &format!("/sandboxes/{sandbox_id}"),
+                Some(body),
+            )
             .await?;
         match response.status {
             200 | 201 => Ok(()),
@@ -401,7 +440,9 @@ impl SandboxProvider for BlaxelProvider {
                 &base,
                 "/process",
                 Some(body),
-                Some(Duration::from_secs(timeout_seconds.max(1).saturating_add(30))),
+                Some(Duration::from_secs(
+                    timeout_seconds.max(1).saturating_add(30),
+                )),
             )
             .await;
         let response = match response {
@@ -431,7 +472,10 @@ impl SandboxProvider for BlaxelProvider {
         mode: u32,
     ) -> Result<(), SandboxError> {
         if !path.starts_with('/') {
-            return Err(config("path_not_absolute", "write_file needs an absolute path"));
+            return Err(config(
+                "path_not_absolute",
+                "write_file needs an absolute path",
+            ));
         }
         ensure_header_safe(path)?;
         let base = self.data_base(sandbox_id).await?;
@@ -446,7 +490,10 @@ impl SandboxProvider for BlaxelProvider {
             .put(&url)
             .header("X-Blaxel-Authorization", format!("Bearer {token}"))
             .header("X-Blaxel-Workspace", workspace)
-            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
             .timeout(Duration::from_secs(120))
             .body(body)
             .send()
@@ -461,7 +508,11 @@ impl SandboxProvider for BlaxelProvider {
         // existing file keeps that file's mode. The trait promises the mode in the same call, so
         // it is applied explicitly here. Only the filename travels through exec.
         let chmod = self
-            .exec(sandbox_id, &chmod_command(path, mode), CHMOD_TIMEOUT_SECONDS)
+            .exec(
+                sandbox_id,
+                &chmod_command(path, mode),
+                CHMOD_TIMEOUT_SECONDS,
+            )
             .await?;
         if chmod.exit_code == Some(0) {
             Ok(())
@@ -589,7 +640,10 @@ impl ListedSandboxWire {
                 _ => SandboxState::Provisioning,
             },
         };
-        let metadata = self.metadata.unwrap_or(ListedMetadata { name: None, created_at: None });
+        let metadata = self.metadata.unwrap_or(ListedMetadata {
+            name: None,
+            created_at: None,
+        });
         ListedSandbox {
             sandbox_id: metadata.name.clone().unwrap_or_default(),
             state,
@@ -607,11 +661,17 @@ struct ListPage {
 
 fn parse_list(body: &str) -> Result<ListPage, SandboxError> {
     let value: Value = serde_json::from_str(body).map_err(|error| {
-        fatal("unexpected_body", format!("list: the API answered with a bad body: {error}"))
+        fatal(
+            "unexpected_body",
+            format!("list: the API answered with a bad body: {error}"),
+        )
     })?;
     if value.is_array() {
         let rows: Vec<ListedSandboxWire> = serde_json::from_value(value).map_err(|error| {
-            fatal("unexpected_body", format!("list: unexpected row shape: {error}"))
+            fatal(
+                "unexpected_body",
+                format!("list: unexpected row shape: {error}"),
+            )
         })?;
         return Ok(ListPage { rows, cursor: None });
     }
@@ -620,11 +680,18 @@ fn parse_list(body: &str) -> Result<ListPage, SandboxError> {
         .and_then(|meta| meta.get("nextCursor").or_else(|| meta.get("next_cursor")))
         .and_then(Value::as_str)
         .map(str::to_string);
-    let rows: Vec<ListedSandboxWire> =
-        serde_json::from_value(value.get("data").cloned().unwrap_or(Value::Array(Vec::new())))
-            .map_err(|error| {
-                fatal("unexpected_body", format!("list: unexpected row shape: {error}"))
-            })?;
+    let rows: Vec<ListedSandboxWire> = serde_json::from_value(
+        value
+            .get("data")
+            .cloned()
+            .unwrap_or(Value::Array(Vec::new())),
+    )
+    .map_err(|error| {
+        fatal(
+            "unexpected_body",
+            format!("list: unexpected row shape: {error}"),
+        )
+    })?;
     Ok(ListPage { rows, cursor })
 }
 
@@ -641,7 +708,11 @@ fn parse_process(body: &str) -> Result<ExecResult, SandboxError> {
     // `status: "killed"` is what the provider reports for a process the API timed out.
     let timed_out = parsed.status.as_deref() == Some("killed");
     Ok(ExecResult {
-        exit_code: if timed_out { None } else { parsed.exit_code.map(|code| code as i32) },
+        exit_code: if timed_out {
+            None
+        } else {
+            parsed.exit_code.map(|code| code as i32)
+        },
         stdout,
         stderr,
         timed_out,
@@ -649,7 +720,12 @@ fn parse_process(body: &str) -> Result<ExecResult, SandboxError> {
 }
 
 fn timed_out() -> ExecResult {
-    ExecResult { exit_code: None, stdout: String::new(), stderr: String::new(), timed_out: true }
+    ExecResult {
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        timed_out: true,
+    }
 }
 
 /// The data plane's timed-out run: status 408/504, or any status whose body says the process
@@ -696,7 +772,11 @@ fn multipart_body(boundary: &str, path: &str, bytes: &[u8], mode: u32) -> Vec<u8
     let filename = path.rsplit('/').next().unwrap_or("file");
     field("file", bytes, Some(filename));
     // Applied when the file is created, which is the same call that writes it.
-    field("permissions", format!("{:04o}", mode & 0o7777).as_bytes(), None);
+    field(
+        "permissions",
+        format!("{:04o}", mode & 0o7777).as_bytes(),
+        None,
+    );
     out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
     out
 }
@@ -849,7 +929,12 @@ fn status_error(status: u16, body: &str, call: &str) -> SandboxError {
         (429 | 500..=599, _) => ErrorKind::Retryable,
         _ => ErrorKind::Fatal,
     };
-    SandboxError::new(kind, PROVIDER, code, format!("{call}: HTTP {status}: {detail}"))
+    SandboxError::new(
+        kind,
+        PROVIDER,
+        code,
+        format!("{call}: HTTP {status}: {detail}"),
+    )
 }
 
 fn transport_error(error: &reqwest::Error) -> SandboxError {
@@ -859,7 +944,12 @@ fn transport_error(error: &reqwest::Error) -> SandboxError {
         ErrorKind::Fatal
     };
     // Never include the request in the message: the headers carry the key and the workspace.
-    SandboxError::new(kind, PROVIDER, "transport", format!("request failed: {error}"))
+    SandboxError::new(
+        kind,
+        PROVIDER,
+        "transport",
+        format!("request failed: {error}"),
+    )
 }
 
 #[cfg(test)]
@@ -895,7 +985,14 @@ mod tests {
             created.metadata.url.as_deref(),
             Some("https://sbx-fx-blaxel-1-main.us-pdx-1.bl.run")
         );
-        assert_eq!(created.spec.runtime.and_then(|runtime| runtime.image).as_deref(), Some("blaxel/base-image:latest"));
+        assert_eq!(
+            created
+                .spec
+                .runtime
+                .and_then(|runtime| runtime.image)
+                .as_deref(),
+            Some("blaxel/base-image:latest")
+        );
     }
 
     #[test]
@@ -929,8 +1026,11 @@ mod tests {
         let array = parse_list(LIST_ARRAY_FIXTURE).expect("array");
         assert_eq!(array.rows.len(), 2);
         assert!(array.cursor.is_none());
-        let listed: Vec<ListedSandbox> =
-            array.rows.into_iter().map(ListedSandboxWire::into_listed).collect();
+        let listed: Vec<ListedSandbox> = array
+            .rows
+            .into_iter()
+            .map(ListedSandboxWire::into_listed)
+            .collect();
         assert_eq!(listed[0].sandbox_id, "fx-blaxel-1");
         assert_eq!(listed[0].state, SandboxState::Ready);
         assert_eq!(listed[1].state, SandboxState::Stopped);
@@ -996,8 +1096,14 @@ mod tests {
 
     #[test]
     fn a_missing_sandbox_is_not_found_and_a_bad_key_is_config() {
-        assert_eq!(status_error(404, ERROR_404_FIXTURE, "get").kind, ErrorKind::NotFound);
-        assert_eq!(status_error(401, ERROR_401_FIXTURE, "get").kind, ErrorKind::Config);
+        assert_eq!(
+            status_error(404, ERROR_404_FIXTURE, "get").kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            status_error(401, ERROR_401_FIXTURE, "get").kind,
+            ErrorKind::Config
+        );
         let quota = r#"{"code":"QUOTA_EXCEEDED","message":"too many sandboxes"}"#;
         assert_eq!(status_error(400, quota, "create").kind, ErrorKind::Config);
     }
@@ -1010,7 +1116,11 @@ mod tests {
         let unauthorised = status_error(401, ERROR_401_FIXTURE, "get");
         assert_eq!(unauthorised.kind, ErrorKind::Config);
         assert_eq!(unauthorised.provider_code, "unauthorized");
-        assert!(unauthorised.message.contains("Unauthorized"), "{}", unauthorised.message);
+        assert!(
+            unauthorised.message.contains("Unauthorized"),
+            "{}",
+            unauthorised.message
+        );
 
         let not_found = status_error(404, ERROR_404_FIXTURE, "get");
         assert_eq!(not_found.kind, ErrorKind::NotFound);
@@ -1018,24 +1128,38 @@ mod tests {
 
         // A symbolic code the provider does send (2026-04-28 control plane) still wins.
         let quota = r#"{"code":"QUOTA_EXCEEDED","message":"too many sandboxes"}"#;
-        assert_eq!(status_error(400, quota, "create").provider_code, "QUOTA_EXCEEDED");
+        assert_eq!(
+            status_error(400, quota, "create").provider_code,
+            "QUOTA_EXCEEDED"
+        );
 
         // The data plane wraps an upstream failure in an object under `error`.
-        let upstream = r#"{"error":{"code":"UPSTREAM_ERROR","message":"could not proxy","status":502}}"#;
+        let upstream =
+            r#"{"error":{"code":"UPSTREAM_ERROR","message":"could not proxy","status":502}}"#;
         let error = status_error(502, upstream, "exec");
         assert_eq!(error.kind, ErrorKind::Retryable);
         assert_eq!(error.provider_code, "UPSTREAM_ERROR");
-        assert!(error.message.contains("could not proxy"), "{}", error.message);
+        assert!(
+            error.message.contains("could not proxy"),
+            "{}",
+            error.message
+        );
 
         // An unknown shape still names the status rather than falling back to `http_error`.
-        assert_eq!(status_error(400, "not json", "create").provider_code, "bad_request");
+        assert_eq!(
+            status_error(400, "not json", "create").provider_code,
+            "bad_request"
+        );
     }
 
     #[test]
     fn the_ttl_is_clamped_to_the_documented_window() {
         assert_eq!(BlaxelProvider::duration_text(3_600), "3600s");
         assert_eq!(BlaxelProvider::ttl_seconds(Some(10)), MIN_TTL_SECONDS);
-        assert_eq!(BlaxelProvider::ttl_seconds(Some(10 * 86_400)), MAX_TTL_SECONDS);
+        assert_eq!(
+            BlaxelProvider::ttl_seconds(Some(10 * 86_400)),
+            MAX_TTL_SECONDS
+        );
     }
 
     #[test]
@@ -1049,7 +1173,12 @@ mod tests {
 
     #[test]
     fn the_upload_is_multipart_with_the_mode_in_the_same_body() {
-        let body = multipart_body("fx-boundary-test", "/home/user/.fx-test", b"0123456789", 0o600);
+        let body = multipart_body(
+            "fx-boundary-test",
+            "/home/user/.fx-test",
+            b"0123456789",
+            0o600,
+        );
         let text = String::from_utf8_lossy(&body);
         assert!(text.starts_with("--fx-boundary-test\r\n"));
         assert!(text.contains("name=\"file\"; filename=\".fx-test\""));
@@ -1063,7 +1192,10 @@ mod tests {
         assert_eq!(encode_path("home/user/.fx-test"), "home/user/.fx-test");
         assert_eq!(encode_path("home/user/a b"), "home/user/a%20b");
         // The `%2F` is added by the caller; the rest must not re-encode the separators.
-        assert_eq!(encode_path("workspace/archive.tar"), "workspace/archive.tar");
+        assert_eq!(
+            encode_path("workspace/archive.tar"),
+            "workspace/archive.tar"
+        );
     }
 
     #[test]
@@ -1099,14 +1231,22 @@ mod tests {
         let provider = provider_for(&fake.base);
 
         let error = provider
-            .write_file("fx-blaxel-1", "/workspace/a\r\nX-Injected: 1", vec![1u8; 8], 0o600)
+            .write_file(
+                "fx-blaxel-1",
+                "/workspace/a\r\nX-Injected: 1",
+                vec![1u8; 8],
+                0o600,
+            )
             .await
             .expect_err("a CRLF basename must be refused");
         assert_eq!(error.kind, ErrorKind::Config);
         assert_eq!(error.provider_code, "path_not_header_safe");
         // Nothing reached the data plane: a Config error means the caller must fix the path, and
         // an upload that already happened would be a write the caller never gets to undo.
-        assert!(fake.calls().await.is_empty(), "no request may precede the refusal");
+        assert!(
+            fake.calls().await.is_empty(),
+            "no request may precede the refusal"
+        );
     }
 
     #[test]
@@ -1173,7 +1313,10 @@ mod tests {
                                 headers: headers
                                     .iter()
                                     .map(|(name, value)| {
-                                        (name.as_str().to_string(), value.to_str().unwrap_or("<binary>").to_string())
+                                        (
+                                            name.as_str().to_string(),
+                                            value.to_str().unwrap_or("<binary>").to_string(),
+                                        )
                                     })
                                     .collect(),
                             });
@@ -1188,9 +1331,9 @@ mod tests {
                     "/process",
                     post(
                         move |State(seen): State<Seen>,
-                         uri: axum::http::Uri,
-                         headers: axum::http::HeaderMap,
-                         body: axum::body::Bytes| async move {
+                              uri: axum::http::Uri,
+                              headers: axum::http::HeaderMap,
+                              body: axum::body::Bytes| async move {
                             seen.lock().await.push(Recorded {
                                 method: "POST".to_string(),
                                 uri: uri.to_string(),
@@ -1198,7 +1341,10 @@ mod tests {
                                 headers: headers
                                     .iter()
                                     .map(|(name, value)| {
-                                        (name.as_str().to_string(), value.to_str().unwrap_or("<binary>").to_string())
+                                        (
+                                            name.as_str().to_string(),
+                                            value.to_str().unwrap_or("<binary>").to_string(),
+                                        )
                                     })
                                     .collect(),
                             });
@@ -1207,12 +1353,17 @@ mod tests {
                     ),
                 )
                 .with_state(seen.clone());
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
             let addr = listener.local_addr().expect("addr");
             tokio::spawn(async move {
                 let _ = axum::serve(listener, app).await;
             });
-            Self { base: format!("http://{addr}"), seen }
+            Self {
+                base: format!("http://{addr}"),
+                seen,
+            }
         }
 
         async fn calls(&self) -> Vec<Recorded> {
@@ -1221,8 +1372,11 @@ mod tests {
     }
 
     fn provider_for(base: &str) -> BlaxelProvider {
-        let mut provider =
-            BlaxelProvider::new(Some("bl-key".into()), Some("main".into()), DEFAULT_IMAGE.into());
+        let mut provider = BlaxelProvider::new(
+            Some("bl-key".into()),
+            Some("main".into()),
+            DEFAULT_IMAGE.into(),
+        );
         provider.data_base = Some(base.to_string());
         provider
     }
@@ -1239,7 +1393,10 @@ mod tests {
         // Live 2026-11-22: the `permissions` form field applies only when the file is created; a
         // 0666 file stayed 0666 after an upload asking for 0600. The trait requires the mode in
         // the same call, so this asserts the chmod command is issued right after the PUT.
-        assert_eq!(chmod_command("/workspace/.fx-mode", 0o600), "chmod 0600 -- '/workspace/.fx-mode'");
+        assert_eq!(
+            chmod_command("/workspace/.fx-mode", 0o600),
+            "chmod 0600 -- '/workspace/.fx-mode'"
+        );
         assert_eq!(format_mode(0o600), "0600");
         assert_eq!(format_mode(0o644), "0644");
         // A quote in the name cannot escape the quoting.
@@ -1265,9 +1422,19 @@ mod tests {
 
         // 1) the upload: an absolute path with the leading slash as %2F, the bytes, the mode.
         assert_eq!(calls[0].method, "PUT");
-        assert!(calls[0].uri.starts_with("/filesystem/%2Fworkspace/.fx-secret"), "{}", calls[0].uri);
-        assert!(calls[0].body.contains("name=\"permissions\"\r\n\r\n0600\r\n"));
-        assert!(calls[0].body.contains("Content-Disposition: form-data; name=\"file\""));
+        assert!(
+            calls[0]
+                .uri
+                .starts_with("/filesystem/%2Fworkspace/.fx-secret"),
+            "{}",
+            calls[0].uri
+        );
+        assert!(calls[0]
+            .body
+            .contains("name=\"permissions\"\r\n\r\n0600\r\n"));
+        assert!(calls[0]
+            .body
+            .contains("Content-Disposition: form-data; name=\"file\""));
         // The key goes to the sandbox as a bearer; the workspace header has no business there.
         assert!(calls[0]
             .headers
@@ -1287,7 +1454,8 @@ mod tests {
     #[tokio::test]
     async fn a_failed_chmod_is_reported_instead_of_a_silent_success() {
         // A chmod that cannot do its job must not be swallowed: the caller asked for 0600.
-        let reply = r#"{"status":"failed","exitCode":1,"stderr":"chmod: Operation not permitted\n"}"#;
+        let reply =
+            r#"{"status":"failed","exitCode":1,"stderr":"chmod: Operation not permitted\n"}"#;
         let fake = FakeSandbox::start(reply).await;
         let provider = provider_for(&fake.base);
 
@@ -1297,9 +1465,17 @@ mod tests {
             .expect_err("the chmod failed");
         assert_eq!(error.kind, ErrorKind::Fatal);
         assert_eq!(error.provider_code, "chmod_failed");
-        assert!(error.message.contains("Operation not permitted"), "{}", error.message);
+        assert!(
+            error.message.contains("Operation not permitted"),
+            "{}",
+            error.message
+        );
         // The file was written before the chmod was attempted; say so.
-        assert!(error.message.contains("the file was written"), "{}", error.message);
+        assert!(
+            error.message.contains("the file was written"),
+            "{}",
+            error.message
+        );
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1400,7 +1576,11 @@ mod tests {
                 .exec(&id, "ls -a /blaxel | grep -c 'fx-a' || true", 30)
                 .await
                 .expect("ls");
-            assert_eq!(listing.stdout.trim(), "0", "nothing may be written: {listing:?}");
+            assert_eq!(
+                listing.stdout.trim(),
+                "0",
+                "nothing may be written: {listing:?}"
+            );
 
             // A plain name in the same directory still writes, so the refusal is about the path
             // and not a broken upload.
@@ -1458,7 +1638,10 @@ mod tests {
     #[ignore = "live: creates a billable Blaxel sandbox; needs BL_API_KEY and BL_WORKSPACE"]
     async fn live_exec_bounds_exit_codes_and_the_provider_timed_out_answer() {
         with_live_sandbox("codes", |provider, id| async move {
-            let seven = provider.exec(&id, "echo hi; exit 7", 30).await.expect("exit 7");
+            let seven = provider
+                .exec(&id, "echo hi; exit 7", 30)
+                .await
+                .expect("exit 7");
             assert_eq!(seven.exit_code, Some(7));
             assert!(!seven.timed_out);
             assert_eq!(seven.stdout.trim(), "hi");
@@ -1466,8 +1649,14 @@ mod tests {
             // A signal death must NOT be reported as a timeout: `timed_out` means the bound
             // expired. The provider reports a self-inflicted SIGKILL as `Some(-1)` (its "killed by
             // a signal" code) or as no code at all - neither is a timeout.
-            let killed = provider.exec(&id, "kill -KILL $$", 30).await.expect("sigkill");
-            println!("kill -KILL $$ -> timed_out={} exit={:?}", killed.timed_out, killed.exit_code);
+            let killed = provider
+                .exec(&id, "kill -KILL $$", 30)
+                .await
+                .expect("sigkill");
+            println!(
+                "kill -KILL $$ -> timed_out={} exit={:?}",
+                killed.timed_out, killed.exit_code
+            );
             assert!(!killed.timed_out, "a signal death is not a timeout");
             assert!(
                 matches!(killed.exit_code, Some(-1) | None),
@@ -1478,7 +1667,10 @@ mod tests {
             // The provider kills the process at its own bound and answers 422 with a body that
             // says so; that is the documented timed-out run.
             let bound = provider.exec(&id, "sleep 20", 5).await.expect("bounded");
-            println!("sleep 20 @5s -> timed_out={} exit={:?}", bound.timed_out, bound.exit_code);
+            println!(
+                "sleep 20 @5s -> timed_out={} exit={:?}",
+                bound.timed_out, bound.exit_code
+            );
             assert!(bound.timed_out, "the provider's bound did not expire");
 
             // After a provider-side kill nothing survives, unlike the E2B client-only path.
@@ -1487,7 +1679,11 @@ mod tests {
                 .exec(&id, "ps -eo args | grep -cE '^sleep 20'", 30)
                 .await
                 .expect("ps");
-            assert_eq!(ps.stdout.trim(), "0", "a process survived the provider timeout");
+            assert_eq!(
+                ps.stdout.trim(),
+                "0",
+                "a process survived the provider timeout"
+            );
         })
         .await;
     }
@@ -1496,7 +1692,10 @@ mod tests {
     #[ignore = "live: needs BL_API_KEY and BL_WORKSPACE"]
     async fn live_error_bodies_map_to_their_real_codes() {
         let provider = BlaxelProvider::from_env();
-        let missing = provider.get("fx-does-not-exist-t10").await.expect_err("404");
+        let missing = provider
+            .get("fx-does-not-exist-t10")
+            .await
+            .expect_err("404");
         println!("404 -> {} / {}", missing.provider_code, missing.message);
         assert_eq!(missing.kind, ErrorKind::NotFound);
         assert_eq!(missing.provider_code, "not_found");

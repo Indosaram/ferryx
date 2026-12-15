@@ -311,7 +311,7 @@ pub mod macos {
 #[cfg(test)]
 mod authorization_wait_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::{mpsc, Arc};
     use std::thread;
     use std::time::Duration;
 
@@ -380,6 +380,9 @@ mod authorization_wait_tests {
             authorization_wait(),
         );
         assert!(!granted);
-        assert_eq!(error.as_deref(), Some("notifications require a bundled .app"));
+        assert_eq!(
+            error.as_deref(),
+            Some("notifications require a bundled .app")
+        );
     }
 }

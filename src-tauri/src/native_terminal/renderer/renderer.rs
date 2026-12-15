@@ -425,12 +425,7 @@ impl NativeTerminalRenderer {
         selection: Option<&SelectionSnapshot>,
         options: SurfaceViewportOptions<'_>,
     ) -> Result<(u16, u16), NativeTerminalError> {
-        self.render_to_surface_viewport_internal(
-            snapshot,
-            selection,
-            options,
-            false,
-        )
+        self.render_to_surface_viewport_internal(snapshot, selection, options, false)
     }
 
     fn render_to_surface_viewport_internal(
@@ -502,12 +497,13 @@ impl NativeTerminalRenderer {
             rect: [vx, vy, viewport.width as f32, viewport.height as f32],
             color: default_bg_color,
         });
-        self.viewport_bg_scratch.extend(bg_src.iter().map(|instance| {
-            let mut shifted = *instance;
-            shifted.rect[0] += vx;
-            shifted.rect[1] += vy;
-            shifted
-        }));
+        self.viewport_bg_scratch
+            .extend(bg_src.iter().map(|instance| {
+                let mut shifted = *instance;
+                shifted.rect[0] += vx;
+                shifted.rect[1] += vy;
+                shifted
+            }));
         if viewport.x != 0 || viewport.y != 0 {
             for instance in self.row_cache.glyph_instances_mut() {
                 instance.rect[0] += vx;
@@ -633,8 +629,11 @@ impl NativeTerminalRenderer {
         options: OffscreenViewportOptions<'_>,
     ) -> Result<OffscreenFrame, NativeTerminalError> {
         let OffscreenViewportOptions {
-            width: surface_width_px, height: surface_height_px,
-            viewport, scrollbar_overlay, attention_frame,
+            width: surface_width_px,
+            height: surface_height_px,
+            viewport,
+            scrollbar_overlay,
+            attention_frame,
         } = options;
         let target = RenderTarget::new(&self.gpu.device, surface_width_px, surface_height_px);
         let (rebuilt, reused) = self.render_to_surface_viewport_internal(
@@ -724,11 +723,14 @@ mod tests {
 
     #[test]
     fn surface_renderers_share_the_gpu_device_and_queue() {
-        let first = NativeTerminalRenderer::with_shared_surface_gpu(RendererConfig::default())
-            .unwrap();
-        let second = NativeTerminalRenderer::with_shared_surface_gpu(RendererConfig::default())
-            .unwrap();
-        assert!(std::sync::Arc::ptr_eq(&first.gpu.device, &second.gpu.device));
+        let first =
+            NativeTerminalRenderer::with_shared_surface_gpu(RendererConfig::default()).unwrap();
+        let second =
+            NativeTerminalRenderer::with_shared_surface_gpu(RendererConfig::default()).unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &first.gpu.device,
+            &second.gpu.device
+        ));
         assert!(std::sync::Arc::ptr_eq(&first.gpu.queue, &second.gpu.queue));
         assert!(std::sync::Arc::ptr_eq(&first.pipelines, &second.pipelines));
     }
@@ -770,9 +772,15 @@ mod tests {
 
         let atlas = Arc::downgrade(&first.atlas);
         drop(first);
-        assert!(atlas.upgrade().is_some(), "a remaining holder keeps the atlas");
+        assert!(
+            atlas.upgrade().is_some(),
+            "a remaining holder keeps the atlas"
+        );
         drop(second);
-        assert!(atlas.upgrade().is_none(), "the last holder evicts the atlas");
+        assert!(
+            atlas.upgrade().is_none(),
+            "the last holder evicts the atlas"
+        );
         let rejoined = shared_surface_renderer(config);
         assert_eq!(rejoined.glyph_atlas_stats().entry_count, 0);
     }
@@ -810,7 +818,10 @@ mod tests {
             assert_eq!(frame.pixels, right_expected.pixels, "right round {round}");
             save_frame(&format!("shared-right-{round}"), &frame);
             let frame = other.render_snapshot(&right_text, None).unwrap();
-            assert_eq!(frame.pixels, small_expected.pixels, "small font round {round}");
+            assert_eq!(
+                frame.pixels, small_expected.pixels,
+                "small font round {round}"
+            );
             save_frame(&format!("shared-small-font-{round}"), &frame);
         }
 
@@ -844,19 +855,32 @@ mod tests {
         let first_frame = first.render_snapshot(&first_text, None).unwrap();
         let second_again = second.render_snapshot(&second_text, None).unwrap();
         assert_eq!(
-            (second_again.rebuilt_row_count, second_again.reused_row_count),
+            (
+                second_again.rebuilt_row_count,
+                second_again.reused_row_count
+            ),
             (0, 23),
             "the other pane's frame must not evict this pane's glyphs"
         );
         assert_eq!(second.atlas().growth_count, 1);
         assert_eq!(second.glyph_atlas_stats().entry_count, 1800);
-        assert_eq!(first_frame.pixels, independent_frame(config, &first_text).pixels);
+        assert_eq!(
+            first_frame.pixels,
+            independent_frame(config, &first_text).pixels
+        );
         assert_eq!(second_frame.pixels, second_again.pixels);
-        assert_eq!(second_again.pixels, independent_frame(config, &second_text).pixels);
+        assert_eq!(
+            second_again.pixels,
+            independent_frame(config, &second_text).pixels
+        );
         let before = rasterization_count();
         first.render_snapshot(&first_text, None).unwrap();
         second.render_snapshot(&second_text, None).unwrap();
-        assert_eq!(rasterization_count(), before, "settled shared frames rasterize nothing");
+        assert_eq!(
+            rasterization_count(),
+            before,
+            "settled shared frames rasterize nothing"
+        );
     }
 
     #[test]
@@ -919,12 +943,20 @@ mod tests {
             .unwrap()
             .glyph_atlas_stats()
             .allocated_bytes;
-        println!("ATLAS_ACCOUNTING (panes, atlases, bytes)={totals:?} unshared_per_pane={per_renderer}");
-        assert!(totals.iter().all(|&(_, atlases, bytes)| atlases == 1 && bytes == totals[0].2));
-        assert_eq!(totals[0].2, 1024 * 1024 * 5 + 60 * std::mem::size_of::<(
-            super::super::atlas::GlyphKey,
-            super::super::atlas::AtlasEntry,
-        )>());
+        println!(
+            "ATLAS_ACCOUNTING (panes, atlases, bytes)={totals:?} unshared_per_pane={per_renderer}"
+        );
+        assert!(totals
+            .iter()
+            .all(|&(_, atlases, bytes)| atlases == 1 && bytes == totals[0].2));
+        assert_eq!(
+            totals[0].2,
+            1024 * 1024 * 5
+                + 60 * std::mem::size_of::<(
+                    super::super::atlas::GlyphKey,
+                    super::super::atlas::AtlasEntry,
+                )>()
+        );
     }
 
     #[test]
@@ -959,16 +991,25 @@ mod tests {
             );
         }
         let quiet_frame = quiet.render_snapshot(&quiet_text, None).unwrap();
-        assert_eq!(quiet_frame.pixels, independent_frame(config, &quiet_text).pixels);
+        assert_eq!(
+            quiet_frame.pixels,
+            independent_frame(config, &quiet_text).pixels
+        );
         let streamed = stream(11);
         let busy_frame = busy.render_snapshot(&streamed, None).unwrap();
-        assert_eq!(busy_frame.pixels, independent_frame(config, &streamed).pixels);
+        assert_eq!(
+            busy_frame.pixels,
+            independent_frame(config, &streamed).pixels
+        );
 
         // When the quiet pane closes, the busy pane's glyphs fit the base atlas again.
         drop(quiet);
         assert_eq!(busy.atlas().dimension, 1024);
         let busy_frame = busy.render_snapshot(&streamed, None).unwrap();
-        assert_eq!(busy_frame.pixels, independent_frame(config, &streamed).pixels);
+        assert_eq!(
+            busy_frame.pixels,
+            independent_frame(config, &streamed).pixels
+        );
     }
 
     #[test]
@@ -1159,7 +1200,8 @@ mod tests {
                 .render_snapshot(&dense_snapshot(160, 8, start as u32, count), None)
                 .unwrap();
             assert_eq!(
-                reference.atlas().dimension, 1024,
+                reference.atlas().dimension,
+                1024,
                 "independent batch fits base"
             );
             save_frame(&format!("dense4000-reference-{start}"), &batch);
@@ -1566,7 +1608,12 @@ mod tests {
             let frame = renderer.render_snapshot(&small, None).unwrap();
             let mut fresh = NativeTerminalRenderer::new(updated).unwrap();
             let reference = fresh.render_snapshot(&small, None).unwrap();
-            assert!(reference.pixels.as_chunks::<4>().0.iter().any(|p| p[0] != 0));
+            assert!(reference
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0] != 0));
             assert_eq!(frame.pixels, reference.pixels);
             assert_payload(&renderer, "repopulated");
             save_frame(label, &frame);

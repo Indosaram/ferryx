@@ -27,7 +27,13 @@ pub struct Allocator {
 impl Allocator {
     pub fn new(budget: u64, reservation_size: u64) -> Self {
         assert!(reservation_size > 0 && reservation_size <= budget);
-        Allocator { budget, reservation_size, queue: VecDeque::new(), issued: BTreeMap::new(), next_reservation: 1 }
+        Allocator {
+            budget,
+            reservation_size,
+            queue: VecDeque::new(),
+            issued: BTreeMap::new(),
+            next_reservation: 1,
+        }
     }
 
     pub fn issued_bytes(&self) -> u64 {
@@ -43,7 +49,10 @@ impl Allocator {
     }
 
     pub fn request(&mut self, key: RequestKey) -> Vec<Grant> {
-        let dup = self.queue.iter().any(|k| k.session == key.session && k.subscription_id == key.subscription_id);
+        let dup = self
+            .queue
+            .iter()
+            .any(|k| k.session == key.session && k.subscription_id == key.subscription_id);
         if !dup {
             self.queue.push_back(key);
         }
@@ -70,7 +79,10 @@ impl Allocator {
             let id = self.next_reservation;
             self.next_reservation += 1;
             self.issued.insert(id, head);
-            out.push(Grant { key: head, reservation_id: id });
+            out.push(Grant {
+                key: head,
+                reservation_id: id,
+            });
         }
         out
     }

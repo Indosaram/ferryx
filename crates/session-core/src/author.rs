@@ -15,12 +15,39 @@ pub enum Status {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Out {
-    Acquire { id: u64, session: u64 },
-    Reclaim { id: u64, session: u64, epoch: u64 },
-    Release { id: u64, session: u64, epoch: u64 },
-    Write { attempt: u64, session: u64, epoch: u64, start: u64, bytes: Vec<u8> },
-    GetEpochState { id: u64, session: u64, epoch: u64 },
-    Classified { session: u64, epoch: u64, first_offset: u64, bytes: Vec<u8>, statuses: Vec<Status> },
+    Acquire {
+        id: u64,
+        session: u64,
+    },
+    Reclaim {
+        id: u64,
+        session: u64,
+        epoch: u64,
+    },
+    Release {
+        id: u64,
+        session: u64,
+        epoch: u64,
+    },
+    Write {
+        attempt: u64,
+        session: u64,
+        epoch: u64,
+        start: u64,
+        bytes: Vec<u8>,
+    },
+    GetEpochState {
+        id: u64,
+        session: u64,
+        epoch: u64,
+    },
+    Classified {
+        session: u64,
+        epoch: u64,
+        first_offset: u64,
+        bytes: Vec<u8>,
+        statuses: Vec<Status>,
+    },
 }
 
 type EpochKey = (u64, u64);
@@ -87,7 +114,10 @@ pub struct Author {
 
 impl Author {
     pub fn new(session: u64) -> Self {
-        Author { session, ..Default::default() }
+        Author {
+            session,
+            ..Default::default()
+        }
     }
 
     pub fn take_out(&mut self) -> Vec<Out> {
@@ -107,7 +137,9 @@ impl Author {
     }
 
     pub fn unaccepted_len(&self) -> u64 {
-        self.cur.as_ref().map_or(0, |c| c.seg.base + c.seg.bytes.len() as u64 - c.accepted)
+        self.cur
+            .as_ref()
+            .map_or(0, |c| c.seg.base + c.seg.bytes.len() as u64 - c.accepted)
     }
 
     fn id(&mut self) -> u64 {
@@ -116,7 +148,9 @@ impl Author {
     }
 
     fn holds(&self, session: u64, epoch: u64) -> bool {
-        self.cur.as_ref().is_some_and(|c| c.session == session && c.epoch == epoch)
+        self.cur
+            .as_ref()
+            .is_some_and(|c| c.session == session && c.epoch == epoch)
     }
 
     fn acquire_cond(&self) -> bool {
@@ -129,8 +163,16 @@ impl Author {
         self.out.push(match kind {
             PendingKind::Acquire => Out::Acquire { id, session },
             PendingKind::Reclaim(epoch) => Out::Reclaim { id, session, epoch },
-            PendingKind::Probe => Out::Reclaim { id, session, epoch: self.suppressed_epoch },
-            PendingKind::Release => Out::Release { id, session, epoch: 0 },
+            PendingKind::Probe => Out::Reclaim {
+                id,
+                session,
+                epoch: self.suppressed_epoch,
+            },
+            PendingKind::Release => Out::Release {
+                id,
+                session,
+                epoch: 0,
+            },
         });
     }
 
@@ -140,13 +182,22 @@ impl Author {
     }
 
     fn reevaluate(&mut self) {
-        let due: Vec<EpochKey> = self.finalizing.iter().filter(|(_, f)| f.query.is_none() && !f.retry).map(|(k, _)| *k).collect();
+        let due: Vec<EpochKey> = self
+            .finalizing
+            .iter()
+            .filter(|(_, f)| f.query.is_none() && !f.retry)
+            .map(|(k, _)| *k)
+            .collect();
         for (session, epoch) in due {
             let id = self.id();
             self.finalizing.get_mut(&(session, epoch)).unwrap().query = Some(id);
             self.out.push(Out::GetEpochState { id, session, epoch });
         }
-        if self.cur.is_some() && !self.focused && self.unaccepted_len() == 0 && self.inflight.is_empty() {
+        if self.cur.is_some()
+            && !self.focused
+            && self.unaccepted_len() == 0
+            && self.inflight.is_empty()
+        {
             self.release_cur();
         }
         if self.pending.is_none() && !self.retry_timer {
@@ -165,7 +216,9 @@ impl Author {
     }
 
     fn release_cur(&mut self) {
-        let Some((session, epoch)) = self.current() else { return };
+        let Some((session, epoch)) = self.current() else {
+            return;
+        };
         let id = self.id();
         self.out.push(Out::Release { id, session, epoch });
         self.lose(session, epoch, None, false);
@@ -179,14 +232,27 @@ impl Author {
         let (session, epoch, accepted) = (c.session, c.epoch, c.accepted);
         let end = c.seg.base + c.seg.bytes.len() as u64;
         let window_end = end.min(accepted + SEND_WINDOW);
-        let mut next = self.inflight.values().map(|(_, e)| *e).max().unwrap_or(accepted).max(accepted);
+        let mut next = self
+            .inflight
+            .values()
+            .map(|(_, e)| *e)
+            .max()
+            .unwrap_or(accepted)
+            .max(accepted);
         while self.inflight.len() < MAX_INFLIGHT && next < window_end {
             let stop = window_end.min(next + CHUNK as u64);
             let c = self.cur.as_ref().unwrap();
-            let bytes = c.seg.bytes[(next - c.seg.base) as usize..(stop - c.seg.base) as usize].to_vec();
+            let bytes =
+                c.seg.bytes[(next - c.seg.base) as usize..(stop - c.seg.base) as usize].to_vec();
             let attempt = self.id();
             self.inflight.insert(attempt, (next, stop));
-            self.out.push(Out::Write { attempt, session, epoch, start: next, bytes });
+            self.out.push(Out::Write {
+                attempt,
+                session,
+                epoch,
+                start: next,
+                bytes,
+            });
             next = stop;
         }
     }
@@ -199,10 +265,22 @@ impl Author {
         self.inflight.clear();
         self.needs_reclaim = false;
         self.send_timer = false;
-        if self.pending.is_some_and(|p| p.session == session && p.kind == PendingKind::Reclaim(epoch)) {
+        if self
+            .pending
+            .is_some_and(|p| p.session == session && p.kind == PendingKind::Reclaim(epoch))
+        {
             self.pending = None;
         }
-        self.finalizing.insert((session, epoch), Finalizing { seg: c.seg, query: None, retry: false, high_accepted: c.accepted, high_committed: c.committed });
+        self.finalizing.insert(
+            (session, epoch),
+            Finalizing {
+                seg: c.seg,
+                query: None,
+                retry: false,
+                high_accepted: c.accepted,
+                high_committed: c.committed,
+            },
+        );
         if other {
             self.suppressed = true;
             self.suppressed_epoch = epoch;
@@ -213,7 +291,9 @@ impl Author {
     }
 
     fn classify(&mut self, session: u64, epoch: u64, finals: Option<(u64, u64, u64)>) {
-        let Some(f) = self.finalizing.remove(&(session, epoch)) else { return };
+        let Some(f) = self.finalizing.remove(&(session, epoch)) else {
+            return;
+        };
         let statuses = (0..f.seg.bytes.len() as u64)
             .map(|i| {
                 let off = f.seg.base + i;
@@ -221,13 +301,21 @@ impl Author {
                     None if off < f.high_committed => Status::Written,
                     None => Status::OutcomeUnknown,
                     Some((_, cm, _)) if off < cm => Status::Written,
-                    Some((fa, _, pd)) if off < fa.saturating_sub(pd) => Status::AcceptedPendingWrite,
+                    Some((fa, _, pd)) if off < fa.saturating_sub(pd) => {
+                        Status::AcceptedPendingWrite
+                    }
                     Some((fa, _, _)) if off < fa => Status::AcceptedThenDropped,
                     Some(_) => Status::NotDelivered,
                 }
             })
             .collect();
-        self.out.push(Out::Classified { session, epoch, first_offset: f.seg.base, bytes: f.seg.bytes, statuses });
+        self.out.push(Out::Classified {
+            session,
+            epoch,
+            first_offset: f.seg.base,
+            bytes: f.seg.bytes,
+            statuses,
+        });
     }
 
     pub fn type_bytes(&mut self, b: &[u8]) {
@@ -264,7 +352,13 @@ impl Author {
         if !self.unassigned.is_empty() {
             let bytes = std::mem::take(&mut self.unassigned);
             let statuses = vec![Status::NotDelivered; bytes.len()];
-            self.out.push(Out::Classified { session: old, epoch: 0, first_offset: 0, bytes, statuses });
+            self.out.push(Out::Classified {
+                session: old,
+                epoch: 0,
+                first_offset: 0,
+                bytes,
+                statuses,
+            });
         }
         self.session = session;
         self.typing = false;
@@ -276,9 +370,19 @@ impl Author {
         match self.pending {
             Some(p) if p.id == id && p.kind == PendingKind::Acquire => {
                 self.pending = None;
-                if p.session == session && session == self.session && self.focused && !self.suppressed {
+                if p.session == session
+                    && session == self.session
+                    && self.focused
+                    && !self.suppressed
+                {
                     let bytes = std::mem::take(&mut self.unassigned);
-                    self.cur = Some(Cur { session, epoch, accepted: 0, committed: 0, seg: Segment { base: 0, bytes } });
+                    self.cur = Some(Cur {
+                        session,
+                        epoch,
+                        accepted: 0,
+                        committed: 0,
+                        seg: Segment { base: 0, bytes },
+                    });
                     self.inflight.clear();
                     self.disowned.remove(&session);
                 } else {
@@ -299,7 +403,10 @@ impl Author {
     }
 
     pub fn on_released(&mut self, id: u64) {
-        if let Some(p) = self.pending.filter(|p| p.id == id && p.kind == PendingKind::Release) {
+        if let Some(p) = self
+            .pending
+            .filter(|p| p.id == id && p.kind == PendingKind::Release)
+        {
             self.pending = None;
             self.disowned.remove(&p.session);
         }
@@ -307,7 +414,11 @@ impl Author {
     }
 
     fn ack(&mut self, session: u64, epoch: u64, accepted: u64, committed: u64) -> bool {
-        if let Some(c) = self.cur.as_mut().filter(|c| c.session == session && c.epoch == epoch) {
+        if let Some(c) = self
+            .cur
+            .as_mut()
+            .filter(|c| c.session == session && c.epoch == epoch)
+        {
             let grew = accepted > c.accepted || committed > c.committed;
             c.accepted = c.accepted.max(accepted);
             c.committed = c.committed.max(committed);
@@ -325,7 +436,14 @@ impl Author {
         false
     }
 
-    pub fn on_input_ack(&mut self, attempt: Option<u64>, session: u64, epoch: u64, accepted: u64, committed: u64) {
+    pub fn on_input_ack(
+        &mut self,
+        attempt: Option<u64>,
+        session: u64,
+        epoch: u64,
+        accepted: u64,
+        committed: u64,
+    ) {
         if let (Some(a), true) = (attempt, self.holds(session, epoch)) {
             self.inflight.remove(&a);
         }
@@ -337,7 +455,13 @@ impl Author {
         self.reevaluate();
     }
 
-    pub fn on_write_retryable(&mut self, attempt: u64, session: u64, epoch: u64, gap_accepted: Option<u64>) {
+    pub fn on_write_retryable(
+        &mut self,
+        attempt: u64,
+        session: u64,
+        epoch: u64,
+        gap_accepted: Option<u64>,
+    ) {
         if !self.holds(session, epoch) || !self.inflight.contains_key(&attempt) {
             return;
         }
@@ -366,8 +490,20 @@ impl Author {
         self.reevaluate();
     }
 
-    pub fn on_reclaim_result(&mut self, id: u64, ok: bool, current_epoch: u64, accepted: u64, committed: u64, finals: Option<(u64, u64, u64)>) {
-        let Some(p) = self.pending.filter(|p| p.id == id && matches!(p.kind, PendingKind::Reclaim(_) | PendingKind::Probe)) else { return };
+    pub fn on_reclaim_result(
+        &mut self,
+        id: u64,
+        ok: bool,
+        current_epoch: u64,
+        accepted: u64,
+        committed: u64,
+        finals: Option<(u64, u64, u64)>,
+    ) {
+        let Some(p) = self.pending.filter(|p| {
+            p.id == id && matches!(p.kind, PendingKind::Reclaim(_) | PendingKind::Probe)
+        }) else {
+            return;
+        };
         self.pending = None;
         match p.kind {
             PendingKind::Probe if p.session == self.session => {
@@ -391,7 +527,9 @@ impl Author {
     }
 
     pub fn on_reclaim_epoch_unknown(&mut self, id: u64) {
-        let Some(p) = self.pending.filter(|p| p.id == id) else { return };
+        let Some(p) = self.pending.filter(|p| p.id == id) else {
+            return;
+        };
         self.pending = None;
         if let PendingKind::Reclaim(e) = p.kind {
             self.lose(p.session, e, None, true);
@@ -399,15 +537,34 @@ impl Author {
         self.reevaluate();
     }
 
-    pub fn on_epoch_state(&mut self, id: u64, session: u64, epoch: u64, fa: u64, cm: u64, pd: u64, fenced: bool) {
-        let Some(f) = self.finalizing.get_mut(&(session, epoch)).filter(|f| f.query == Some(id)) else { return };
+    pub fn on_epoch_state(
+        &mut self,
+        id: u64,
+        session: u64,
+        epoch: u64,
+        fa: u64,
+        cm: u64,
+        pd: u64,
+        fenced: bool,
+    ) {
+        let Some(f) = self
+            .finalizing
+            .get_mut(&(session, epoch))
+            .filter(|f| f.query == Some(id))
+        else {
+            return;
+        };
         f.query = None;
         if fenced {
             self.classify(session, epoch, Some((fa, cm, pd)));
         } else {
             f.retry = true;
             let rid = self.id();
-            self.out.push(Out::Release { id: rid, session, epoch });
+            self.out.push(Out::Release {
+                id: rid,
+                session,
+                epoch,
+            });
         }
         self.reevaluate();
     }
@@ -467,7 +624,12 @@ impl Author {
         if let Some((s, e)) = self.current().filter(|(s, _)| *s == session) {
             self.lose(s, e, None, false);
         }
-        let lost: Vec<EpochKey> = self.finalizing.keys().copied().filter(|(s, _)| *s == session).collect();
+        let lost: Vec<EpochKey> = self
+            .finalizing
+            .keys()
+            .copied()
+            .filter(|(s, _)| *s == session)
+            .collect();
         for (s, e) in lost {
             self.classify(s, e, None);
         }

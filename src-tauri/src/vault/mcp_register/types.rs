@@ -24,7 +24,10 @@ pub struct McpServerSpec {
 }
 
 /// `ferryx-cli vault mcp`, registered as `ferryx-vault`.
-pub const VAULT_SERVER: McpServerSpec = McpServerSpec { name: MCP_SERVER_NAME, args: &MCP_ARGS };
+pub const VAULT_SERVER: McpServerSpec = McpServerSpec {
+    name: MCP_SERVER_NAME,
+    args: &MCP_ARGS,
+};
 
 /// Agents Ferryx detects and runs but has no safe MCP registration path for.
 ///
@@ -79,7 +82,9 @@ impl McpAgent {
             "codex" => Ok(Self::Codex),
             "opencode" => Ok(Self::OpenCode),
             "mhc" => Ok(Self::Mhc),
-            _ => Err(McpRegisterError::AgentUnsupported { agent: raw.to_owned() }),
+            _ => Err(McpRegisterError::AgentUnsupported {
+                agent: raw.to_owned(),
+            }),
         }
     }
 
@@ -91,13 +96,26 @@ impl McpAgent {
         }
     }
 
-    pub(crate) fn cli_add_spec(self, server: McpServerSpec, cli_path: &str) -> Option<(&'static str, Vec<String>)> {
+    pub(crate) fn cli_add_spec(
+        self,
+        server: McpServerSpec,
+        cli_path: &str,
+    ) -> Option<(&'static str, Vec<String>)> {
         let (program, mut args): (&'static str, Vec<String>) = match self {
             Self::Claude => (
                 "claude",
-                vec!["mcp".into(), "add".into(), "--scope".into(), "user".into(), server.name.into()],
+                vec![
+                    "mcp".into(),
+                    "add".into(),
+                    "--scope".into(),
+                    "user".into(),
+                    server.name.into(),
+                ],
             ),
-            Self::Codex => ("codex", vec!["mcp".into(), "add".into(), server.name.into()]),
+            Self::Codex => (
+                "codex",
+                vec!["mcp".into(), "add".into(), server.name.into()],
+            ),
             Self::OpenCode | Self::Mhc => return None,
         };
         args.push("--".into());
@@ -223,11 +241,19 @@ pub enum McpRegisterError {
         "agent {agent} already has a user-managed \"{server}\" entry in {}",
         path.display()
     )]
-    NameTaken { agent: McpAgent, server: &'static str, path: PathBuf },
+    NameTaken {
+        agent: McpAgent,
+        server: &'static str,
+        path: PathBuf,
+    },
     #[error("could not determine user home directory")]
     HomeUnavailable,
     #[error("agent CLI `{program}` failed (exit {status:?}): {stderr}")]
-    CliFailed { program: String, status: Option<i32>, stderr: String },
+    CliFailed {
+        program: String,
+        status: Option<i32>,
+        stderr: String,
+    },
     #[error("filesystem error at {}: {source}", path.display())]
     Io {
         path: PathBuf,
@@ -262,13 +288,21 @@ impl McpRegisterError {
                 "path": path.to_string_lossy(),
                 "detail": detail,
             }),
-            Self::NameTaken { agent, server, path } => json!({
+            Self::NameTaken {
+                agent,
+                server,
+                path,
+            } => json!({
                 "agent": agent.as_str(),
                 "serverName": server,
                 "path": path.to_string_lossy(),
             }),
             Self::HomeUnavailable => json!({}),
-            Self::CliFailed { program, status, stderr } => json!({
+            Self::CliFailed {
+                program,
+                status,
+                stderr,
+            } => json!({
                 "program": program,
                 "exitCode": status,
                 "stderr": stderr,

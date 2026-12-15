@@ -23,12 +23,20 @@ pub enum Command {
 pub fn parse(words: &[String]) -> Option<Command> {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     Some(match words.as_slice() {
-        ["settings", flags @ ..] => Command::Settings(flags.iter().map(|flag| (*flag).to_owned()).collect()),
+        ["settings", flags @ ..] => {
+            Command::Settings(flags.iter().map(|flag| (*flag).to_owned()).collect())
+        }
         ["jobs"] => Command::Jobs { all: false },
         ["jobs", "--all"] => Command::Jobs { all: true },
         ["cancel", id] => Command::Cancel((*id).to_owned()),
-        ["approve", id] => Command::Decide { id: (*id).to_owned(), approve: true },
-        ["decline", id] => Command::Decide { id: (*id).to_owned(), approve: false },
+        ["approve", id] => Command::Decide {
+            id: (*id).to_owned(),
+            approve: true,
+        },
+        ["decline", id] => Command::Decide {
+            id: (*id).to_owned(),
+            approve: false,
+        },
         _ => return None,
     })
 }
@@ -145,11 +153,20 @@ mod tests {
 
     #[test]
     fn commands_parse() {
-        assert_eq!(parse(&words("jobs --all")), Some(Command::Jobs { all: true }));
-        assert_eq!(parse(&words("cancel rem-1")), Some(Command::Cancel("rem-1".into())));
+        assert_eq!(
+            parse(&words("jobs --all")),
+            Some(Command::Jobs { all: true })
+        );
+        assert_eq!(
+            parse(&words("cancel rem-1")),
+            Some(Command::Cancel("rem-1".into()))
+        );
         assert_eq!(
             parse(&words("approve cal-1")),
-            Some(Command::Decide { id: "cal-1".into(), approve: true })
+            Some(Command::Decide {
+                id: "cal-1".into(),
+                approve: true
+            })
         );
         assert_eq!(
             parse(&words("settings --brief off")),
@@ -162,10 +179,17 @@ mod tests {
     #[tokio::test]
     async fn settings_jobs_cancel_and_decline_run_on_the_store() {
         let pool = crate::storage::memory().await.unwrap();
-        let shown = run(&pool, Command::Settings(words("--away off")), no_calendar).await.unwrap();
+        let shown = run(&pool, Command::Settings(words("--away off")), no_calendar)
+            .await
+            .unwrap();
         assert!(shown.contains("\"awayEnabled\": false"), "{shown}");
         assert!(!super::super::settings(&pool).await.away_enabled);
-        assert_eq!(run(&pool, Command::Jobs { all: false }, no_calendar).await.unwrap(), "No secretary jobs.");
+        assert_eq!(
+            run(&pool, Command::Jobs { all: false }, no_calendar)
+                .await
+                .unwrap(),
+            "No secretary jobs."
+        );
         let now = chrono::Utc::now();
         let origin = store::Origin {
             principal: "desktop:owner".into(),
@@ -173,30 +197,58 @@ mod tests {
             message_id: "app:1".into(),
             binding_id: None,
         };
-        let remind = tools::parse("remind", serde_json::json!({ "text": "tea", "inSeconds": 600 })).unwrap();
-        let job = tools::plan(&remind, "app:1", now, chrono_tz::Asia::Seoul).unwrap().unwrap();
+        let remind = tools::parse(
+            "remind",
+            serde_json::json!({ "text": "tea", "inSeconds": 600 }),
+        )
+        .unwrap();
+        let job = tools::plan(&remind, "app:1", now, chrono_tz::Asia::Seoul)
+            .unwrap()
+            .unwrap();
         store::insert(&pool, &job, &origin, now).await.unwrap();
-        let listed = run(&pool, Command::Jobs { all: false }, no_calendar).await.unwrap();
+        let listed = run(&pool, Command::Jobs { all: false }, no_calendar)
+            .await
+            .unwrap();
         assert!(listed.starts_with(&job.job_id), "{listed}");
         assert_eq!(
-            run(&pool, Command::Cancel(job.job_id.clone()), no_calendar).await.unwrap(),
+            run(&pool, Command::Cancel(job.job_id.clone()), no_calendar)
+                .await
+                .unwrap(),
             format!("Cancelled {}.", job.job_id)
         );
-        assert!(run(&pool, Command::Cancel(job.job_id.clone()), no_calendar).await.is_err());
+        assert!(run(&pool, Command::Cancel(job.job_id.clone()), no_calendar)
+            .await
+            .is_err());
         let propose = tools::parse(
             "calendar_propose_event",
             serde_json::json!({ "title": "Dentist", "start": "2099-12-11 09:00", "end": "2099-12-11 10:00" }),
         )
         .unwrap();
-        let proposal = tools::plan(&propose, "app:2", now, chrono_tz::Asia::Seoul).unwrap().unwrap();
-        store::insert(&pool, &proposal, &origin, now).await.unwrap();
-        let declined = run(&pool, Command::Decide { id: proposal.job_id.clone(), approve: false }, no_calendar)
-            .await
+        let proposal = tools::plan(&propose, "app:2", now, chrono_tz::Asia::Seoul)
+            .unwrap()
             .unwrap();
+        store::insert(&pool, &proposal, &origin, now).await.unwrap();
+        let declined = run(
+            &pool,
+            Command::Decide {
+                id: proposal.job_id.clone(),
+                approve: false,
+            },
+            no_calendar,
+        )
+        .await
+        .unwrap();
         assert_eq!(declined, format!("Declined {}.", proposal.job_id));
         // A decided proposal is not pending any more: approving it writes nothing.
-        assert!(run(&pool, Command::Decide { id: proposal.job_id, approve: true }, no_calendar)
-            .await
-            .is_err());
+        assert!(run(
+            &pool,
+            Command::Decide {
+                id: proposal.job_id,
+                approve: true
+            },
+            no_calendar
+        )
+        .await
+        .is_err());
     }
 }

@@ -191,6 +191,8 @@ export function createRemoteMailTransport(options: RemoteMailTransportOptions): 
             return;
           }
           activeSocket = socket;
+          // A socket that opens after failed attempts missed events while it was down.
+          const recovering = failures > 0;
           failures = 0;
 
           const onMessage = (raw: unknown) => {
@@ -218,7 +220,7 @@ export function createRemoteMailTransport(options: RemoteMailTransportOptions): 
           };
 
           const onOpen = () => {
-            if (connectedOnce && !disposed) {
+            if ((connectedOnce || recovering) && !disposed) {
               listener({ kind: "accountsChanged", accountId: "" });
             }
             connectedOnce = true;

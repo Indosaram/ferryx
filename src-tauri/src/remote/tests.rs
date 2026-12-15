@@ -51,11 +51,19 @@ fn test_auth_manager_pairing_and_revocation() {
 #[test]
 fn paired_outcome_wire_preserves_atomic_identity_and_unknown_generation() {
     let outcome = crate::remote::backend::RemotePairedRecoveryOutcome {
-        backend_session_id: "paired-1".into(), daemon_epoch: "epoch-1".into(),
-        incarnation: "incarnation-1".into(), generation: Some(u64::MAX),
-        state: "blocked".into(), blocked_reason: Some("permission_denied".into()), exit_code: None,
+        backend_session_id: "paired-1".into(),
+        daemon_epoch: "epoch-1".into(),
+        incarnation: "incarnation-1".into(),
+        generation: Some(u64::MAX),
+        state: "blocked".into(),
+        blocked_reason: Some("permission_denied".into()),
+        exit_code: None,
     };
-    let axum::extract::ws::Message::Text(text) = crate::remote::server::terminal_outcome_message("paired-1", outcome.clone()) else { panic!("expected text"); };
+    let axum::extract::ws::Message::Text(text) =
+        crate::remote::server::terminal_outcome_message("paired-1", outcome.clone())
+    else {
+        panic!("expected text");
+    };
     let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(frame["target"]["daemonEpoch"], "epoch-1");
     assert_eq!(frame["target"]["backendSessionId"], "paired-1");
@@ -64,7 +72,11 @@ fn paired_outcome_wire_preserves_atomic_identity_and_unknown_generation() {
     assert_eq!(frame["blockedReason"], "permission_denied");
     let mut unknown = outcome;
     unknown.generation = None;
-    let axum::extract::ws::Message::Text(text) = crate::remote::server::terminal_outcome_message("paired-1", unknown) else { panic!("expected text"); };
+    let axum::extract::ws::Message::Text(text) =
+        crate::remote::server::terminal_outcome_message("paired-1", unknown)
+    else {
+        panic!("expected text");
+    };
     let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert!(frame["generation"].is_null());
     assert!(frame["exitCode"].is_null());
@@ -126,12 +138,10 @@ async fn test_remote_server_health_and_lifecycle() {
         relay_url: None,
     };
 
-    let (handle, addr) = start_remote_server_with_resolver(
-        Arc::clone(&state),
-        Arc::new(LoopbackOverlayResolver),
-    )
-    .await
-    .expect("start server");
+    let (handle, addr) =
+        start_remote_server_with_resolver(Arc::clone(&state), Arc::new(LoopbackOverlayResolver))
+            .await
+            .expect("start server");
     assert!(addr.ip().is_unspecified() || addr.ip().is_loopback());
 
     // Health endpoint
@@ -1911,14 +1921,21 @@ async fn test_grid_three_phone_sockets_busy_measurement() {
     command.arg("sleep 60");
     let harness = GridSocketTestHarness::start(command, 80, 24).await;
     let mut readers = Vec::new();
-    let counts: Vec<_> = (0..3).map(|_| Arc::new(std::sync::atomic::AtomicUsize::new(0))).collect();
+    let counts: Vec<_> = (0..3)
+        .map(|_| Arc::new(std::sync::atomic::AtomicUsize::new(0)))
+        .collect();
     for count in &counts {
         let mut socket = open_grid_socket(&harness).await;
         assert_eq!(read_grid_text_frame(&mut socket).await["type"], "grid");
         let count = Arc::clone(count);
         readers.push(tokio::spawn(async move {
             loop {
-                match tokio::time::timeout(std::time::Duration::from_secs(2), read_server_ws_frame(&mut socket)).await {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    read_server_ws_frame(&mut socket),
+                )
+                .await
+                {
                     Ok(ServerWebSocketFrame::Text(text)) => {
                         let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
                         assert!(matches!(frame["type"].as_str(), Some("grid" | "gridDiff")));
@@ -1931,21 +1948,41 @@ async fn test_grid_three_phone_sockets_busy_measurement() {
     }
     let cpu_ticks = || {
         let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
-        let fields: Vec<_> = stat.rsplit_once(')').unwrap().1.split_whitespace().collect();
+        let fields: Vec<_> = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .collect();
         fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
     };
     let mut payload = Vec::new();
     for row in 0..160 {
-        payload.extend_from_slice(format!("\x1b[{};1H\x1b[32m{row:04} busy terminal redraw {:064}\x1b[0m", row % 24 + 1, row).as_bytes());
+        payload.extend_from_slice(
+            format!(
+                "\x1b[{};1H\x1b[32m{row:04} busy terminal redraw {:064}\x1b[0m",
+                row % 24 + 1,
+                row
+            )
+            .as_bytes(),
+        );
     }
     let hub = harness.terminal_service.output_hub();
     let mut ingest = Vec::new();
     let cpu_before = cpu_ticks();
     let start = std::time::Instant::now();
     for _ in 0..300 {
-        let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
-        let published = hub.publish_with_read_timestamp(&harness.session_id, payload.clone(), Some(timestamp)).unwrap();
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros() as u64;
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
+        let published = hub
+            .publish_with_read_timestamp(&harness.session_id, payload.clone(), Some(timestamp))
+            .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros() as u64;
         ingest.push(now - published.metrics_read_unix_micros.unwrap());
         tokio::time::sleep(std::time::Duration::from_millis(16)).await;
     }
@@ -1953,15 +1990,26 @@ async fn test_grid_three_phone_sockets_busy_measurement() {
     let elapsed = start.elapsed().as_secs_f64();
     ingest.sort_unstable();
     let p99 = ingest[ingest.len() * 99 / 100];
-    let counts: Vec<_> = counts.iter().map(|count| count.load(std::sync::atomic::Ordering::Relaxed)).collect();
-    assert!(counts.iter().all(|count| *count >= 100), "every viewer must receive the busy stream: {counts:?}");
-    for reader in readers { reader.abort(); }
-    println!("L24_MEASUREMENT {}", serde_json::json!({
-        "viewers": 3, "samples": ingest.len(), "cpu_ticks": cpu,
-        "elapsed_s": elapsed, "ingest_p99_us": p99,
-        "payload_bytes": payload.len(), "ticks_per_second": cpu as f64 / elapsed,
-        "frames_per_viewer": counts,
-    }));
+    let counts: Vec<_> = counts
+        .iter()
+        .map(|count| count.load(std::sync::atomic::Ordering::Relaxed))
+        .collect();
+    assert!(
+        counts.iter().all(|count| *count >= 100),
+        "every viewer must receive the busy stream: {counts:?}"
+    );
+    for reader in readers {
+        reader.abort();
+    }
+    println!(
+        "L24_MEASUREMENT {}",
+        serde_json::json!({
+            "viewers": 3, "samples": ingest.len(), "cpu_ticks": cpu,
+            "elapsed_s": elapsed, "ingest_p99_us": p99,
+            "payload_bytes": payload.len(), "ticks_per_second": cpu as f64 / elapsed,
+            "frames_per_viewer": counts,
+        })
+    );
     harness.stop().await;
 }
 
@@ -2089,7 +2137,8 @@ async fn read_grid_text_until(
 }
 
 #[tokio::test]
-async fn recovery_consistency_grid_socket_replay_gap_recovers_retained_snapshot_prior_to_new_output() {
+async fn recovery_consistency_grid_socket_replay_gap_recovers_retained_snapshot_prior_to_new_output(
+) {
     let (tx, _) = tokio::sync::broadcast::channel(16);
     let session_id = "test-gap-retained-snapshot".to_string();
     let marker = "RETAINED_BEFORE_GAP";
@@ -2099,16 +2148,38 @@ async fn recovery_consistency_grid_socket_replay_gap_recovers_retained_snapshot_
         snapshot_history: format!("{marker}\r\n").into_bytes(),
         snapshot_sequence: 10,
     });
-    let state = Arc::new(RemoteGatewayState::new_with_backend(backend, crate::worktree::WorkspaceRegistry::new()));
-    *state.config.write() = RemoteGatewayConfig { mode: RemoteNetworkMode::LocalNetwork, port: 0, allow_control: true, relay_url: None };
-    state.set_active_selection(RemoteActiveDesktopSelection { session_id: Some(session_id.clone()), ..Default::default() });
-    let pairing_code = state.auth_manager.create_pairing_code(DevicePermission::Control);
-    let (token, _) = state.auth_manager.exchange_pairing_code(&pairing_code, "GridSocketTest").expect("pair client");
+    let state = Arc::new(RemoteGatewayState::new_with_backend(
+        backend,
+        crate::worktree::WorkspaceRegistry::new(),
+    ));
+    *state.config.write() = RemoteGatewayConfig {
+        mode: RemoteNetworkMode::LocalNetwork,
+        port: 0,
+        allow_control: true,
+        relay_url: None,
+    };
+    state.set_active_selection(RemoteActiveDesktopSelection {
+        session_id: Some(session_id.clone()),
+        ..Default::default()
+    });
+    let pairing_code = state
+        .auth_manager
+        .create_pairing_code(DevicePermission::Control);
+    let (token, _) = state
+        .auth_manager
+        .exchange_pairing_code(&pairing_code, "GridSocketTest")
+        .expect("pair client");
     let (handle, addr) = start_remote_server(state).await.expect("start server");
     let mut stream = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        open_ws_stream(addr, &format!("/api/v1/terminal/{session_id}?render=grid"), Some(&token)),
-    ).await.expect("timed out opening grid websocket");
+        open_ws_stream(
+            addr,
+            &format!("/api/v1/terminal/{session_id}?render=grid"),
+            Some(&token),
+        ),
+    )
+    .await
+    .expect("timed out opening grid websocket");
 
     let initial = read_grid_text_frame(&mut stream).await;
     assert_eq!(initial["type"], "grid");
@@ -2120,7 +2191,10 @@ async fn recovery_consistency_grid_socket_replay_gap_recovers_retained_snapshot_
     // Observe that the gap immediately produces a full grid frame carrying the retained screen content,
     // PRIOR to any subsequent new output being published.
     let gap_frame = read_grid_text_frame(&mut stream).await;
-    assert_eq!(gap_frame["type"], "grid", "gap recovery must emit a full grid frame");
+    assert_eq!(
+        gap_frame["type"], "grid",
+        "gap recovery must emit a full grid frame"
+    );
     assert_eq!(gap_frame["cols"], 80);
     assert_eq!(gap_frame["rows"], 24);
     let rendered = render_frame_text(&gap_frame);
@@ -2162,7 +2236,8 @@ fn backend_test_send_gap(
             requested_after_sequence: sequence.saturating_sub(1),
             available_from_sequence: sequence,
         }),
-    }).expect("grid websocket receiver must be subscribed before test event");
+    })
+    .expect("grid websocket receiver must be subscribed before test event");
 }
 
 fn backend_test_send_output(
@@ -2175,7 +2250,8 @@ fn backend_test_send_output(
         bytes: bytes.into(),
         metrics_read_unix_micros: None,
         replay_gap: None,
-    }).expect("grid websocket receiver must be subscribed before test event");
+    })
+    .expect("grid websocket receiver must be subscribed before test event");
 }
 
 impl RemoteSessionBackend for GapChunkTestBackend {
@@ -2222,19 +2298,33 @@ impl RemoteSessionBackend for GapChunkTestBackend {
         };
         Box::pin(async move { Ok(attachment) })
     }
-    fn write_input<'a>(&'a self, _session_id: &'a str, _data: &'a [u8]) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+    fn write_input<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _data: &'a [u8],
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
-    fn resize<'a>(&'a self, _session_id: &'a str, _cols: u16, _rows: u16) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+    fn resize<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _cols: u16,
+        _rows: u16,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
-    fn signal<'a>(&'a self, _session_id: &'a str, _signal: crate::terminal::TerminalSignal) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+    fn signal<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _signal: crate::terminal::TerminalSignal,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
 }
 
 #[tokio::test]
-async fn recovery_consistency_grid_socket_non_empty_gap_chunk_covered_by_snapshot_does_not_duplicate() {
+async fn recovery_consistency_grid_socket_non_empty_gap_chunk_covered_by_snapshot_does_not_duplicate(
+) {
     let (tx, _rx) = tokio::sync::broadcast::channel(16);
     let session_id = "test-gap-non-empty-session".to_string();
     let backend = Arc::new(GapChunkTestBackend {
@@ -2635,7 +2725,17 @@ async fn test_daemon_owned_remote_chain_end_to_end() {
     // 3. Spawn real daemon PTY terminal
     let client_req_id = uuid::Uuid::new_v4().to_string();
     let session_id = daemon_client
-        .spawn_terminal(client_req_id, ws_id.to_string(), crate::daemon::session_service::SpawnOptions { worktree: None, cwd: Some(repo_dir.to_str().unwrap().to_string()), cols: 80, rows: 24, shell: None })
+        .spawn_terminal(
+            client_req_id,
+            ws_id.to_string(),
+            crate::daemon::session_service::SpawnOptions {
+                worktree: None,
+                cwd: Some(repo_dir.to_str().unwrap().to_string()),
+                cols: 80,
+                rows: 24,
+                shell: None,
+            },
+        )
         .await
         .expect("spawn daemon terminal");
 
@@ -2849,12 +2949,10 @@ async fn test_daemon_remote_worktree_selection_then_grid_terminal_control() {
     )
     .await;
     assert_eq!(machine_pair_status, 200);
-    let machine_pair_response =
-        serde_json::from_str::<serde_json::Value>(&machine_pair_body)
-            .expect("machine pair response JSON");
+    let machine_pair_response = serde_json::from_str::<serde_json::Value>(&machine_pair_body)
+        .expect("machine pair response JSON");
     assert_eq!(
-        machine_pair_response["device"]["accessScope"],
-        "machine",
+        machine_pair_response["device"]["accessScope"], "machine",
         "workspace projection uses an explicitly machine-scoped pairing"
     );
     let machine_token = machine_pair_response["token"]
@@ -2911,16 +3009,26 @@ async fn test_daemon_remote_worktree_selection_then_grid_terminal_control() {
     command.arg("-c");
     command.arg("IFS= read -r line; printf '%s\\n' \"$line\"; sleep 30");
     let session_id = daemon_client
-        .spawn_terminal(uuid::Uuid::new_v4().to_string(), workspace_id.to_string(), crate::daemon::session_service::SpawnOptions { worktree: Some(WorktreeIdentity {
-                ws_id: workspace_id.to_string(),
-                slug: worktree_slug.to_string(),
-            }), cwd: Some(
-                worktree
-                    .path
-                    .to_str()
-                    .expect("worktree path utf-8")
-                    .to_string(),
-            ), cols: 80, rows: 24, shell: None })
+        .spawn_terminal(
+            uuid::Uuid::new_v4().to_string(),
+            workspace_id.to_string(),
+            crate::daemon::session_service::SpawnOptions {
+                worktree: Some(WorktreeIdentity {
+                    ws_id: workspace_id.to_string(),
+                    slug: worktree_slug.to_string(),
+                }),
+                cwd: Some(
+                    worktree
+                        .path
+                        .to_str()
+                        .expect("worktree path utf-8")
+                        .to_string(),
+                ),
+                cols: 80,
+                rows: 24,
+                shell: None,
+            },
+        )
         .await
         .expect("spawn selected-worktree terminal");
 
@@ -4460,12 +4568,10 @@ async fn test_remote_gateway_legacy_peer_attach_write_output_exit_and_listing() 
         .exchange_pairing_code(&pairing_code, "LegacyPeerTestDevice")
         .expect("pair device");
 
-    let (server_handle, addr) = start_remote_server_with_resolver(
-        Arc::clone(&state),
-        Arc::new(LoopbackOverlayResolver),
-    )
-    .await
-    .expect("start remote server");
+    let (server_handle, addr) =
+        start_remote_server_with_resolver(Arc::clone(&state), Arc::new(LoopbackOverlayResolver))
+            .await
+            .expect("start remote server");
 
     // Set active desktop selection to legacy session
     state.set_active_selection(RemoteActiveDesktopSelection {
@@ -4539,8 +4645,10 @@ async fn test_remote_gateway_legacy_peer_attach_write_output_exit_and_listing() 
 
     // Recovery classification returns no remote-runtime metadata for this local
     // PTY. That must not evict the route needed by the subsequent input write.
-    assert!(legacy_peer.contains_session(&legacy_session_id),
-        "local legacy PTY route must survive absent remote-runtime metadata");
+    assert!(
+        legacy_peer.contains_session(&legacy_session_id),
+        "local legacy PTY route must survive absent remote-runtime metadata"
+    );
 
     // 5. Send binary input over WS and verify mock server receives it
     tokio::time::timeout(
@@ -4778,12 +4886,10 @@ async fn test_headless_handover_workspace_state_selects_live_session_without_des
         .exchange_pairing_code(&pairing_code, "HandoverTestDevice")
         .expect("pair device");
 
-    let (server_handle, addr) = start_remote_server_with_resolver(
-        Arc::clone(&state),
-        Arc::new(LoopbackOverlayResolver),
-    )
-    .await
-    .expect("start remote server");
+    let (server_handle, addr) =
+        start_remote_server_with_resolver(Arc::clone(&state), Arc::new(LoopbackOverlayResolver))
+            .await
+            .expect("start remote server");
 
     // CRITICAL: Ensure NO desktop selection is active (headless handover state)
     assert!(state.active_selection.read().is_none());

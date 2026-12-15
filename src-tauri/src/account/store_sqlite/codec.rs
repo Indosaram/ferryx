@@ -2,8 +2,9 @@ use rusqlite::{params, Connection, Transaction};
 
 use crate::account::store::{
     AccountStore, BillingStateRecord, DeviceAuthRecord, EnrollmentCodeRecord, GrantRecord,
-    LoginCodeRecord, MachineRecord, MachineRequestRecord, OrgInviteRecord, OrgMemberRecord, OrgRecord, PaymentEventRecord,
-    SessionRecord, SubscriptionRecord, SupervisorLeaseRecord, UserRecord,
+    LoginCodeRecord, MachineRecord, MachineRequestRecord, OrgInviteRecord, OrgMemberRecord,
+    OrgRecord, PaymentEventRecord, SessionRecord, SubscriptionRecord, SupervisorLeaseRecord,
+    UserRecord,
 };
 
 /// Column list shared by every `supervisor_leases` read; matches [`supervisor_lease_from_row`].
@@ -11,7 +12,9 @@ pub const SUPERVISOR_LEASE_SELECT: &str = "SELECT user_id, holder_machine_id, fe
      checkpoint_id, checkpoint_at, released, reserved_for, reserved_fence, updated_at \
      FROM supervisor_leases";
 
-pub fn supervisor_lease_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SupervisorLeaseRecord> {
+pub fn supervisor_lease_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<SupervisorLeaseRecord> {
     let checkpoint_at: Option<i64> = row.get(5)?;
     let reserved_fence: Option<i64> = row.get(8)?;
     Ok(SupervisorLeaseRecord {
@@ -376,9 +379,7 @@ pub fn load_store_from_connection(conn: &Connection) -> Result<AccountStore, Str
             .map_err(|err| format!("Failed to query org_invites: {err}"))?;
         for invite in rows {
             let record = invite.map_err(|err| format!("Failed to read org_invite row: {err}"))?;
-            store
-                .org_invites
-                .insert(record.token_hash.clone(), record);
+            store.org_invites.insert(record.token_hash.clone(), record);
         }
     }
 
@@ -577,7 +578,10 @@ pub fn save_store_to_transaction(tx: &Transaction, store: &AccountStore) -> Resu
                     machine.last_seen_at as i64
                 ])
                 .map_err(|e| {
-                    format!("Failed to upsert machine {}: {e}", machine.machine_record_id)
+                    format!(
+                        "Failed to upsert machine {}: {e}",
+                        machine.machine_record_id
+                    )
                 })?;
         }
     }
@@ -821,7 +825,10 @@ pub fn save_store_to_transaction(tx: &Transaction, store: &AccountStore) -> Resu
                     auth.expires_at as i64
                 ])
                 .map_err(|e| {
-                    format!("Failed to upsert device_auth {}: {e}", auth.device_code_hash)
+                    format!(
+                        "Failed to upsert device_auth {}: {e}",
+                        auth.device_code_hash
+                    )
                 })?;
         }
     }
@@ -894,7 +901,8 @@ pub fn save_store_to_transaction(tx: &Transaction, store: &AccountStore) -> Resu
                 .query_map([], |r| r.get::<_, String>(0))
                 .map_err(|e| format!("Failed to query billing_state keys: {e}"))?;
             for k in rows {
-                existing_keys.push(k.map_err(|e| format!("Failed to read billing_state key: {e}"))?);
+                existing_keys
+                    .push(k.map_err(|e| format!("Failed to read billing_state key: {e}"))?);
             }
         }
         let mut del_stmt = tx
@@ -938,7 +946,8 @@ pub fn save_store_to_transaction(tx: &Transaction, store: &AccountStore) -> Resu
                 .query_map([], |r| r.get::<_, String>(0))
                 .map_err(|e| format!("Failed to query payment_event keys: {e}"))?;
             for k in rows {
-                existing_keys.push(k.map_err(|e| format!("Failed to read payment_event key: {e}"))?);
+                existing_keys
+                    .push(k.map_err(|e| format!("Failed to read payment_event key: {e}"))?);
             }
         }
         let mut del_stmt = tx
@@ -1060,9 +1069,7 @@ pub fn save_store_to_transaction(tx: &Transaction, store: &AccountStore) -> Resu
                     invite.email,
                     invite.expires_at as i64
                 ])
-                .map_err(|e| {
-                    format!("Failed to upsert org_invite {}: {e}", invite.token_hash)
-                })?;
+                .map_err(|e| format!("Failed to upsert org_invite {}: {e}", invite.token_hash))?;
         }
     }
 
@@ -1130,7 +1137,10 @@ pub fn save_store_to_transaction(tx: &Transaction, store: &AccountStore) -> Resu
                     request.last_polled_at.map(|v| v as i64)
                 ])
                 .map_err(|e| {
-                    format!("Failed to upsert machine_request {}: {e}", request.request_id)
+                    format!(
+                        "Failed to upsert machine_request {}: {e}",
+                        request.request_id
+                    )
                 })?;
         }
     }
@@ -1181,7 +1191,10 @@ pub fn save_store_to_transaction(tx: &Transaction, store: &AccountStore) -> Resu
             fence_stmt
                 .execute(params![lease.user_id, lease.fence as i64])
                 .map_err(|e| {
-                    format!("Failed to upsert supervisor_lease_fence {}: {e}", lease.user_id)
+                    format!(
+                        "Failed to upsert supervisor_lease_fence {}: {e}",
+                        lease.user_id
+                    )
                 })?;
         }
     }

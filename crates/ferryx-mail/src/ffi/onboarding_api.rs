@@ -531,8 +531,9 @@ pub extern "C" fn MahoMailUpdateAccount(
 
                 let param_refs: Vec<&dyn rusqlite::types::ToSql> =
                     params.iter().map(|p| p.as_ref()).collect();
-                db.execute(&sql, param_refs.as_slice())
-                    .map_err(|e| MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e)))?;
+                db.execute(&sql, param_refs.as_slice()).map_err(|e| {
+                    MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e))
+                })?;
 
                 let row = db.query_row(
                     "SELECT id, email, display_name, auth_type, imap_host, imap_port, imap_encryption, smtp_host, smtp_port, smtp_encryption, username, oauth2_client_id, created_at, updated_at FROM accounts WHERE id = ?1",

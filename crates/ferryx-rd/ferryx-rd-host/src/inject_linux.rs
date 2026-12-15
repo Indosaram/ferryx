@@ -726,7 +726,9 @@ impl UinputInputInjector {
                 Ok(())
             }
             InputEventType::FlagsChanged => {
-                let actions = self.modifiers.flags_changed(event.key_code, event.modifiers);
+                let actions = self
+                    .modifiers
+                    .flags_changed(event.key_code, event.modifiers);
                 self.emit_modifiers(&actions)
             }
             InputEventType::UnicodeChar => {

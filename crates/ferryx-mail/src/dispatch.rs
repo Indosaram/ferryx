@@ -142,13 +142,12 @@ use crate::ffi::organize_api::MahoMailListSavedSearches;
 use crate::ffi::organize_api::MahoMailListScheduledSends;
 use crate::ffi::organize_api::MahoMailListSnoozedEmails;
 use crate::ffi::organize_api::MahoMailMuteThread;
-use crate::ffi::organize_api::{MahoMailGetEmailNote, MahoMailSetEmailNote};
 use crate::ffi::organize_api::MahoMailPinEmail;
 use crate::ffi::organize_api::MahoMailRemoveLabelFromEmail;
 use crate::ffi::organize_api::MahoMailReorderMailRules;
+use crate::ffi::organize_api::MahoMailRetryScheduledSend;
 use crate::ffi::organize_api::MahoMailSaveSearch;
 use crate::ffi::organize_api::MahoMailScheduleSend;
-use crate::ffi::organize_api::MahoMailRetryScheduledSend;
 use crate::ffi::organize_api::MahoMailSetReminder;
 use crate::ffi::organize_api::MahoMailSnoozeEmail;
 use crate::ffi::organize_api::MahoMailStartScheduler;
@@ -157,6 +156,7 @@ use crate::ffi::organize_api::MahoMailUnmuteThread;
 use crate::ffi::organize_api::MahoMailUnpinEmail;
 use crate::ffi::organize_api::MahoMailUnsnoozeEmail;
 use crate::ffi::organize_api::MahoMailUpdateMailRule;
+use crate::ffi::organize_api::{MahoMailGetEmailNote, MahoMailSetEmailNote};
 use crate::ffi::otp_api::MahoMailExtractOtp;
 use crate::ffi::read_api::MahoMailGetEmail;
 use crate::ffi::read_api::MahoMailListAccounts;
@@ -238,7 +238,9 @@ impl DispatchError {
                 crate::ffi::crypto_api::MAIL_PGP_PASSPHRASE_INCORRECT
             }
             // No AI provider configured: the UI offers the AI settings.
-            Self::Failed(message) if message.contains(crate::ffi::ai_api::MAIL_AI_NOT_CONFIGURED) => {
+            Self::Failed(message)
+                if message.contains(crate::ffi::ai_api::MAIL_AI_NOT_CONFIGURED) =>
+            {
                 crate::ffi::ai_api::MAIL_AI_NOT_CONFIGURED
             }
             // An agent-facing read of an account the owner keeps from the assistant (A3).
@@ -291,18 +293,38 @@ pub fn owner_only_reason(method: &str, args: &Value) -> Option<&'static str> {
         "SignEmailPgp" | "SignEmailSmime" | "DecryptEmailPgp" | "DecryptEmailSmime" => {
             Some("uses the owner's private key")
         }
-        "GeneratePgpKey" | "ImportPgpKey" | "DeletePgpKey" | "SetDefaultPgpKey"
-        | "ImportSmimeIdentity" | "DeleteSmimeIdentity" | "SetDefaultSmimeIdentity"
+        "GeneratePgpKey"
+        | "ImportPgpKey"
+        | "DeletePgpKey"
+        | "SetDefaultPgpKey"
+        | "ImportSmimeIdentity"
+        | "DeleteSmimeIdentity"
+        | "SetDefaultSmimeIdentity"
         | "CleanupSmimeForAccount" => Some("changes the owner's keys"),
-        "AddAccount" | "UpdateAccount" | "DeleteAccount" | "ReconnectAccount" | "TestConnection"
-        | "OAuthStartUrl" | "OAuthComplete" | "OAuthLoopbackSignIn" | "OAuthCancel"
-        | "RefreshOAuthToken" | "DeleteFolder" => Some("changes mail accounts"),
-        "SetAppSetting" | "UpdateBehaviorSetting" | "SaveAiConfig" | "DeleteAiConfig"
+        "AddAccount"
+        | "UpdateAccount"
+        | "DeleteAccount"
+        | "ReconnectAccount"
+        | "TestConnection"
+        | "OAuthStartUrl"
+        | "OAuthComplete"
+        | "OAuthLoopbackSignIn"
+        | "OAuthCancel"
+        | "RefreshOAuthToken"
+        | "DeleteFolder" => Some("changes mail accounts"),
+        "SetAppSetting"
+        | "UpdateBehaviorSetting"
+        | "SaveAiConfig"
+        | "DeleteAiConfig"
         | "TestAiConnection" => Some("changes mail settings"),
-        "CreateMailRule" | "UpdateMailRule" | "DeleteMailRule" | "ReorderMailRules"
-        | "ApproveSender" | "BlockSender" | "UnblockSender" | "SetGatekeeperEnabled" => {
-            Some("changes mail rules")
-        }
+        "CreateMailRule"
+        | "UpdateMailRule"
+        | "DeleteMailRule"
+        | "ReorderMailRules"
+        | "ApproveSender"
+        | "BlockSender"
+        | "UnblockSender"
+        | "SetGatekeeperEnabled" => Some("changes mail rules"),
         "ConfigureCaldav" => Some("changes mail accounts"),
         "ImportEmlContent" | "ImportMboxContent" => Some("imports mail into the store"),
         _ => None,
@@ -641,7 +663,9 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
         // ListEmails/SearchEmails/GetEmail they honor `mail.ai_excluded_accounts` (A3).
         "AgentGetEmail" => {
             let email_id = args.str(0, "email_id")?;
-            return crate::read::assistant::get(email_id).await.map_err(assistant_error);
+            return crate::read::assistant::get(email_id)
+                .await
+                .map_err(assistant_error);
         }
         "AgentListInbox" => {
             let limit = args.i64(0, "limit")?;
@@ -813,8 +837,7 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
             .await
             .map_err(|e| DispatchError::Failed(format!("ConfigureCaldav join error: {e}")))?
             .map_err(|e| DispatchError::Failed(e.to_string()))?;
-            return serde_json::to_value(config)
-                .map_err(|e| DispatchError::Failed(e.to_string()));
+            return serde_json::to_value(config).map_err(|e| DispatchError::Failed(e.to_string()));
         }
         "CreateCalendarCategory" => {
             let account_id = cstr(args.str(0, "account_id")?)?;
@@ -1158,12 +1181,16 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
         // Ferryx additions, not in the Maho mojom: the owner's private note on a message.
         "GetEmailNote" => {
             let email_id = cstr(args.str(0, "email_id")?)?;
-            call(method, |cb, ud| MahoMailGetEmailNote(email_id.as_ptr(), cb, ud))
+            call(method, |cb, ud| {
+                MahoMailGetEmailNote(email_id.as_ptr(), cb, ud)
+            })
         }
         "SetEmailNote" => {
             let email_id = cstr(args.str(0, "email_id")?)?;
             let body = cstr(args.str(1, "body")?)?;
-            call(method, |cb, ud| MahoMailSetEmailNote(email_id.as_ptr(), body.as_ptr(), cb, ud))
+            call(method, |cb, ud| {
+                MahoMailSetEmailNote(email_id.as_ptr(), body.as_ptr(), cb, ud)
+            })
         }
         "GetEmailSummary" => {
             let account_id = cstr(args.str(0, "account_id")?)?;
@@ -1194,12 +1221,14 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
         }
         "GetUnreadSummary" => {
             let ctx = crate::state::ctx().map_err(|e| DispatchError::Failed(e.to_string()))?;
-            let summary = tokio::task::spawn_blocking(move || crate::read::get_unread_summary(&ctx))
-                .await
-                .map_err(|e| DispatchError::Failed(format!("GetUnreadSummary join error: {e}")))?
-                .map_err(|e| DispatchError::Failed(e.to_string()))?;
-            return serde_json::to_value(summary)
-                .map_err(|e| DispatchError::Failed(e.to_string()));
+            let summary =
+                tokio::task::spawn_blocking(move || crate::read::get_unread_summary(&ctx))
+                    .await
+                    .map_err(|e| {
+                        DispatchError::Failed(format!("GetUnreadSummary join error: {e}"))
+                    })?
+                    .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            return serde_json::to_value(summary).map_err(|e| DispatchError::Failed(e.to_string()));
         }
         "GoogleCalendarFreeBusy" => {
             let request_json = cstr(args.str(0, "request_json")?)?;
@@ -1331,8 +1360,7 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
             .await
             .map_err(|e| DispatchError::Failed(format!("ListGatekeeperPending join error: {e}")))?
             .map_err(|e| DispatchError::Failed(e.to_string()))?;
-            return serde_json::to_value(items)
-                .map_err(|e| DispatchError::Failed(e.to_string()));
+            return serde_json::to_value(items).map_err(|e| DispatchError::Failed(e.to_string()));
         }
         "ListLabels" => {
             let account_id = cstr(args.str(0, "account_id")?)?;
@@ -1418,8 +1446,7 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
             .await
             .map_err(|e| DispatchError::Failed(format!("ListScreenedSenders join error: {e}")))?
             .map_err(|e| DispatchError::Failed(e.to_string()))?;
-            return serde_json::to_value(items)
-                .map_err(|e| DispatchError::Failed(e.to_string()));
+            return serde_json::to_value(items).map_err(|e| DispatchError::Failed(e.to_string()));
         }
         "ListSignatures" => {
             let account_id = cstr(args.str(0, "account_id")?)?;
@@ -1641,8 +1668,8 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
         }
         "SearchEmailsRemote" => {
             let query_json = args.str(0, "query_json")?;
-            let params: crate::read::SearchParams = serde_json::from_str(&query_json)
-                .map_err(|e| DispatchError::InvalidArgument {
+            let params: crate::read::SearchParams =
+                serde_json::from_str(&query_json).map_err(|e| DispatchError::InvalidArgument {
                     name: "query_json".into(),
                     reason: e.to_string(),
                 })?;
@@ -1650,8 +1677,7 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
             let result = crate::read::search_emails_remote(ctx, params)
                 .await
                 .map_err(|e| DispatchError::Failed(e.to_string()))?;
-            return serde_json::to_value(result)
-                .map_err(|e| DispatchError::Failed(e.to_string()));
+            return serde_json::to_value(result).map_err(|e| DispatchError::Failed(e.to_string()));
         }
         "SendEmail" => {
             let request_json = cstr(args.str(0, "request_json")?)?;
@@ -1736,12 +1762,10 @@ pub async fn dispatch(method: &str, args: Value) -> Result<Value, DispatchError>
         "SyncAccountCalendar" => {
             let account_id = args.str(0, "account_id")?;
             let ctx = crate::state::ctx().map_err(|e| DispatchError::Failed(e.to_string()))?;
-            let result =
-                crate::ffi::calendar_providers::sync_account_calendar(&ctx, &account_id)
-                    .await
-                    .map_err(|e| DispatchError::Failed(e.to_string()))?;
-            return serde_json::to_value(result)
-                .map_err(|e| DispatchError::Failed(e.to_string()));
+            let result = crate::ffi::calendar_providers::sync_account_calendar(&ctx, &account_id)
+                .await
+                .map_err(|e| DispatchError::Failed(e.to_string()))?;
+            return serde_json::to_value(result).map_err(|e| DispatchError::Failed(e.to_string()));
         }
         "SyncFolder" => {
             let account_id = cstr(args.str(0, "account_id")?)?;

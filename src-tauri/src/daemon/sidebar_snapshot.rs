@@ -239,7 +239,9 @@ impl SidebarSnapshotStore {
         &self,
         events: &crate::remote::machine_events::MachineEvents,
     ) -> Result<Option<Arc<Value>>, SidebarRejection> {
-        let Some(current) = self.model() else { return Ok(None); };
+        let Some(current) = self.model() else {
+            return Ok(None);
+        };
         let mut model = (*current).clone();
         strip_live(&mut model);
         let revision = current["revision"]
@@ -265,7 +267,12 @@ impl SidebarSnapshotStore {
 }
 
 fn announce(events: &crate::remote::machine_events::MachineEvents, revision: u64) {
-    events.publish("sidebarChanged", None, None, serde_json::json!({"revision": revision}));
+    events.publish(
+        "sidebarChanged",
+        None,
+        None,
+        serde_json::json!({"revision": revision}),
+    );
 }
 
 /// Removes the live signals; true when the model carried any.

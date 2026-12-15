@@ -50,7 +50,11 @@ pub enum DoneSignal {
     /// given, a stdout match of `stdout_regex`.
     Command {
         argv: Vec<String>,
-        #[serde(default, alias = "stdout_pattern", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            alias = "stdout_pattern",
+            skip_serializing_if = "Option::is_none"
+        )]
         stdout_regex: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
@@ -77,12 +81,18 @@ pub enum DoneSignal {
         url: String,
         #[serde(default = "default_http_status")]
         status: u16,
-        #[serde(default, alias = "body_pattern", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            alias = "body_pattern",
+            skip_serializing_if = "Option::is_none"
+        )]
         body_regex: Option<String>,
     },
     /// Nothing Ferryx can run: the owner answers `question`. The explicit last resort, held for
     /// the owner after every other check passed; the owner's waiver is the confirmation.
-    OwnerConfirms { question: String },
+    OwnerConfirms {
+        question: String,
+    },
 }
 
 /// Longest a command check may run; a longer `timeout_secs` is refused at admission.
@@ -138,9 +148,9 @@ async fn check_signals_on_host(
     let mut results = Vec::with_capacity(signals.len());
     for signal in signals {
         let result = match signal {
-            DoneSignal::Merged { .. } | DoneSignal::Url { .. } | DoneSignal::OwnerConfirms { .. } => {
-                check_one(signal, cwd).await
-            }
+            DoneSignal::Merged { .. }
+            | DoneSignal::Url { .. }
+            | DoneSignal::OwnerConfirms { .. } => check_one(signal, cwd).await,
             _ => check_one_on_host(paired.as_ref(), host, signal, cwd).await,
         };
         results.push(result);
@@ -188,31 +198,66 @@ async fn check_one_on_host(
             let read = read_on_host(paired, host, &root, path).await;
             file_result(label, sha256.as_deref(), read, path.display().to_string())
         }
-        DoneSignal::JsonField { path, pointer, equals } => {
+        DoneSignal::JsonField {
+            path,
+            pointer,
+            equals,
+        } => {
             let label = format!("json_field {}{pointer}", path.display());
             if let Err(refusal) = paired.check_capability(host).await {
                 return refused(label, refusal);
             }
-            json_result(label, pointer, equals, read_on_host(paired, host, &root, path).await)
+            json_result(
+                label,
+                pointer,
+                equals,
+                read_on_host(paired, host, &root, path).await,
+            )
         }
-        DoneSignal::Command { argv, stdout_regex, cwd: subdir, timeout_secs } => {
+        DoneSignal::Command {
+            argv,
+            stdout_regex,
+            cwd: subdir,
+            timeout_secs,
+        } => {
             let label = format!("command {argv:?}");
             if argv.is_empty() {
-                return SignalResult { signal: label, passed: false, detail: "empty argv".into() };
+                return SignalResult {
+                    signal: label,
+                    passed: false,
+                    detail: "empty argv".into(),
+                };
             }
             let dir = match subdir {
                 Some(subdir) => match jailed(cwd, Path::new(subdir)) {
                     Ok(dir) => dir,
-                    Err(detail) => return SignalResult { signal: label, passed: false, detail },
+                    Err(detail) => {
+                        return SignalResult {
+                            signal: label,
+                            passed: false,
+                            detail,
+                        }
+                    }
                 },
                 None => root.clone().into_owned(),
             };
             let limit = command_limit(*timeout_secs);
             match paired.run_command(host, &dir, argv, limit).await {
-                Ok(run) => command_result(label, stdout_regex.as_deref(), Ok((run.exit_code == Some(0), run.exit_code.map_or_else(|| "a signal".to_owned(), |code| code.to_string()), run.stdout))),
-                Err(refusal) if refusal.code == "TIMED_OUT" => {
-                    SignalResult { signal: label, passed: false, detail: "timed out".into() }
-                }
+                Ok(run) => command_result(
+                    label,
+                    stdout_regex.as_deref(),
+                    Ok((
+                        run.exit_code == Some(0),
+                        run.exit_code
+                            .map_or_else(|| "a signal".to_owned(), |code| code.to_string()),
+                        run.stdout,
+                    )),
+                ),
+                Err(refusal) if refusal.code == "TIMED_OUT" => SignalResult {
+                    signal: label,
+                    passed: false,
+                    detail: "timed out".into(),
+                },
                 Err(refusal) => refused(label, refusal),
             }
         }
@@ -233,7 +278,12 @@ async fn read_on_host(
 ) -> Result<Vec<u8>, String> {
     let relative = jailed(Path::new(""), path)?;
     paired
-        .read_file(host, root, &relative, crate::paired_lane::CHECK_FILE_MAX_BYTES)
+        .read_file(
+            host,
+            root,
+            &relative,
+            crate::paired_lane::CHECK_FILE_MAX_BYTES,
+        )
         .await
         .map_err(|refusal| refusal.to_string())
 }
@@ -263,7 +313,11 @@ fn file_result(
     shown: String,
 ) -> SignalResult {
     match read {
-        Err(detail) => SignalResult { signal: label, passed: false, detail },
+        Err(detail) => SignalResult {
+            signal: label,
+            passed: false,
+            detail,
+        },
         Ok(bytes) => SignalResult {
             signal: label,
             passed: sha256.is_none_or(|expected| sha256_matches(&bytes, expected)),
@@ -284,7 +338,11 @@ fn json_result(
             .map_err(|error| format!("not JSON: {error}"))
     });
     match value {
-        Err(detail) => SignalResult { signal: label, passed: false, detail },
+        Err(detail) => SignalResult {
+            signal: label,
+            passed: false,
+            detail,
+        },
         Ok(value) => match value.pointer(pointer) {
             None => SignalResult {
                 signal: label,
@@ -316,8 +374,9 @@ fn command_result(
     match ended {
         Ok((true, _, stdout)) => SignalResult {
             signal: label,
-            passed: stdout_regex
-                .is_none_or(|pattern| regex::Regex::new(pattern).is_ok_and(|re| re.is_match(&stdout))),
+            passed: stdout_regex.is_none_or(|pattern| {
+                regex::Regex::new(pattern).is_ok_and(|re| re.is_match(&stdout))
+            }),
             detail: stdout.trim().to_owned(),
         },
         Ok((false, exit, _)) => SignalResult {
@@ -325,7 +384,11 @@ fn command_result(
             passed: false,
             detail: format!("exit {exit}"),
         },
-        Err(detail) => SignalResult { signal: label, passed: false, detail },
+        Err(detail) => SignalResult {
+            signal: label,
+            passed: false,
+            detail,
+        },
     }
 }
 
@@ -345,7 +408,11 @@ pub fn strip_done_prefix(raw: &str) -> &str {
 
 pub fn parse_signals(input: &str) -> Result<Vec<DoneSignal>, SignalParseError> {
     if let Ok(signals) = serde_json::from_str::<Vec<DoneSignal>>(input.trim()) {
-        return if signals.is_empty() { Err(SignalParseError::Empty) } else { Ok(signals) };
+        return if signals.is_empty() {
+            Err(SignalParseError::Empty)
+        } else {
+            Ok(signals)
+        };
     }
     let trimmed = strip_done_prefix(input).trim();
     if trimmed.is_empty() {
@@ -622,8 +689,12 @@ pub async fn check_signals(signals: &[DoneSignal], cwd: &Path) -> Vec<SignalResu
 /// child process with a bounded run time, so no HTTP client is linked for them.
 #[async_trait::async_trait]
 pub trait NetworkChecks: Send + Sync {
-    async fn pr_merged(&self, owner_repo: &str, number: Option<u64>, branch: Option<&str>)
-        -> SignalResult;
+    async fn pr_merged(
+        &self,
+        owner_repo: &str,
+        number: Option<u64>,
+        branch: Option<&str>,
+    ) -> SignalResult;
     async fn http(&self, url: &str, status: u16, body_regex: Option<&str>) -> SignalResult;
 }
 
@@ -704,7 +775,9 @@ impl NetworkChecks for ProcessChecks {
             }
         };
         let mut command = crate::child_env::command("gh");
-        command.args(["pr", "view", &target, "--repo", owner_repo, "--json", "state", "--jq", ".state"]);
+        command.args([
+            "pr", "view", &target, "--repo", owner_repo, "--json", "state", "--jq", ".state",
+        ]);
         match tokio::time::timeout(NETWORK_TIMEOUT, command.output()).await {
             Ok(Ok(output)) if output.status.success() => {
                 let state = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -739,7 +812,16 @@ impl NetworkChecks for ProcessChecks {
     async fn http(&self, url: &str, status: u16, body_regex: Option<&str>) -> SignalResult {
         let signal = format!("http {url}");
         let mut command = crate::child_env::command("curl");
-        command.args(["-sS", "-L", "--max-time", "30", "-w", "\n%{http_code}", "--", url]);
+        command.args([
+            "-sS",
+            "-L",
+            "--max-time",
+            "30",
+            "-w",
+            "\n%{http_code}",
+            "--",
+            url,
+        ]);
         match tokio::time::timeout(NETWORK_TIMEOUT, command.output()).await {
             Ok(Ok(output)) => {
                 let text = String::from_utf8_lossy(&output.stdout);
@@ -755,7 +837,11 @@ impl NetworkChecks for ProcessChecks {
                     passed: code == status && matched,
                     detail: format!(
                         "status {code} (expected {status}){}",
-                        if matched { "" } else { "; the body does not match" }
+                        if matched {
+                            ""
+                        } else {
+                            "; the body does not match"
+                        }
                     ),
                 }
             }
@@ -810,7 +896,11 @@ async fn check_one(signal: &DoneSignal, cwd: &Path) -> SignalResult {
             timeout_secs,
         } => {
             let Some(executable) = argv.first() else {
-                return SignalResult { signal: format!("command {argv:?}"), passed: false, detail: "empty argv".into() };
+                return SignalResult {
+                    signal: format!("command {argv:?}"),
+                    passed: false,
+                    detail: "empty argv".into(),
+                };
             };
             let dir = match subdir {
                 Some(subdir) => cwd.join(subdir),
@@ -818,15 +908,16 @@ async fn check_one(signal: &DoneSignal, cwd: &Path) -> SignalResult {
             };
             let mut command = crate::child_env::command(executable);
             command.args(&argv[1..]).current_dir(dir);
-            let ended = match tokio::time::timeout(command_limit(*timeout_secs), command.output()).await {
-                Ok(Ok(output)) => Ok((
-                    output.status.success(),
-                    output.status.to_string(),
-                    String::from_utf8_lossy(&output.stdout).into_owned(),
-                )),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(_) => Err("timed out".to_owned()),
-            };
+            let ended =
+                match tokio::time::timeout(command_limit(*timeout_secs), command.output()).await {
+                    Ok(Ok(output)) => Ok((
+                        output.status.success(),
+                        output.status.to_string(),
+                        String::from_utf8_lossy(&output.stdout).into_owned(),
+                    )),
+                    Ok(Err(error)) => Err(error.to_string()),
+                    Err(_) => Err("timed out".to_owned()),
+                };
             command_result(format!("command {argv:?}"), stdout_regex.as_deref(), ended)
         }
         DoneSignal::Merged {
@@ -842,7 +933,11 @@ async fn check_one(signal: &DoneSignal, cwd: &Path) -> SignalResult {
             url,
             status,
             body_regex,
-        } => network_checks().http(url, *status, body_regex.as_deref()).await,
+        } => {
+            network_checks()
+                .http(url, *status, body_regex.as_deref())
+                .await
+        }
         DoneSignal::OwnerConfirms { question } => SignalResult {
             signal: format!("owner_confirms {question}"),
             passed: false,
@@ -866,7 +961,10 @@ mod tests {
         assert!(matches!(signals[0], DoneSignal::File { .. }));
         assert!(matches!(
             signals[1],
-            DoneSignal::Merged { pr_number: Some(12), .. }
+            DoneSignal::Merged {
+                pr_number: Some(12),
+                ..
+            }
         ));
         let error = parse_signals(r#"command ["true"]"#).unwrap_err();
         assert!(matches!(error, SignalParseError::UncheckableCommand(_)));
@@ -890,35 +988,69 @@ mod tests {
         // No transport: each worktree check fails typed; nothing runs on this machine.
         let unwired = check_signals_for_host(&signals, tree, Some("far")).await;
         assert!(unwired.iter().all(|result| !result.passed), "{unwired:?}");
-        assert!(unwired[0].detail.starts_with(REMOTE_CHECK_UNAVAILABLE), "{unwired:?}");
+        assert!(
+            unwired[0].detail.starts_with(REMOTE_CHECK_UNAVAILABLE),
+            "{unwired:?}"
+        );
 
         let host = Arc::new(FakeHost::default());
         host.answer("cargo test", 0, "test result: ok");
         host.answer("make", 2, "");
-        host.files.lock().unwrap().insert("out.txt".into(), b"READY".to_vec());
+        host.files
+            .lock()
+            .unwrap()
+            .insert("out.txt".into(), b"READY".to_vec());
         host.files
             .lock()
             .unwrap()
             .insert("report.json".into(), br#"{"status":"ok"}"#.to_vec());
-        let results = scoped(host.clone(), check_signals_for_host(&signals, tree, Some("far"))).await;
+        let results = scoped(
+            host.clone(),
+            check_signals_for_host(&signals, tree, Some("far")),
+        )
+        .await;
         assert!(results[0].passed, "{results:?}");
-        assert_eq!((results[1].passed, results[1].detail.as_str()), (false, "exit 2"));
+        assert_eq!(
+            (results[1].passed, results[1].detail.as_str()),
+            (false, "exit 2")
+        );
         // The hash is checked here, of the host's bytes.
         assert!(!results[2].passed);
         assert!(results[3].passed, "{results:?}");
-        assert!(results[4].detail.contains("outside the lane worktree"), "{results:?}");
+        assert!(
+            results[4].detail.contains("outside the lane worktree"),
+            "{results:?}"
+        );
         let root = tree.to_string_lossy();
         let calls = host.calls();
         // Clamped to 120 s, no shell, run in the worktree (or its subdirectory) on the host.
-        assert!(calls.contains(&format!("run far {root} cargo test 120s")), "{calls:?}");
-        assert!(calls.contains(&format!("run far {} make 120s", tree.join("sub").display())), "{calls:?}");
-        assert!(calls.iter().all(|call| !call.contains("escape")), "{calls:?}");
+        assert!(
+            calls.contains(&format!("run far {root} cargo test 120s")),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&format!("run far {} make 120s", tree.join("sub").display())),
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().all(|call| !call.contains("escape")),
+            "{calls:?}"
+        );
 
         // A host that cannot run checks says so, per check.
-        *host.no_checks.lock().unwrap() =
-            Some(HostRefusal::new("PAIRED_HOST_CAPABILITY_UNAVAILABLE", "old host"));
-        let refused = scoped(host, check_signals_for_host(&signals[..1], tree, Some("far"))).await;
-        assert!(refused[0].detail.starts_with(REMOTE_CHECK_UNAVAILABLE), "{refused:?}");
+        *host.no_checks.lock().unwrap() = Some(HostRefusal::new(
+            "PAIRED_HOST_CAPABILITY_UNAVAILABLE",
+            "old host",
+        ));
+        let refused = scoped(
+            host,
+            check_signals_for_host(&signals[..1], tree, Some("far")),
+        )
+        .await;
+        assert!(
+            refused[0].detail.starts_with(REMOTE_CHECK_UNAVAILABLE),
+            "{refused:?}"
+        );
         assert!(refused[0].detail.contains("old host"), "{refused:?}");
     }
 

@@ -143,7 +143,12 @@ fn kinfo_proc_stat(pid: u32) -> Option<u32> {
     // (identical on arm64 and x86_64: 648-byte struct, p_stat at 36).
     const KINFO_PROC_SIZE: usize = 648;
     const P_STAT_OFFSET: usize = 36;
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid as i32];
+    let mut mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_PID,
+        pid as i32,
+    ];
     let mut info = [0u8; KINFO_PROC_SIZE];
     let mut len = info.len();
     let read = unsafe {
@@ -280,16 +285,29 @@ pub(crate) struct QaOwnedChild {
 
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
 impl QaOwnedChild {
-    pub(crate) fn capture<T>(&self, read: impl FnOnce(u32) -> Result<T, String>) -> Result<T, String> {
+    pub(crate) fn capture<T>(
+        &self,
+        read: impl FnOnce(u32) -> Result<T, String>,
+    ) -> Result<T, String> {
         let mut slot = self.child.lock();
         let Some(ProcessHandle::Spawned(child)) = slot.as_mut() else {
             return Err("creation child was removed or adopted".into());
         };
-        if child.process_id() != Some(self.pid) || child.try_wait().map_err(|error| error.to_string())?.is_some() {
+        if child.process_id() != Some(self.pid)
+            || child
+                .try_wait()
+                .map_err(|error| error.to_string())?
+                .is_some()
+        {
             return Err("creation child exited or changed PID".into());
         }
         let identity = read(self.pid)?;
-        if child.process_id() != Some(self.pid) || child.try_wait().map_err(|error| error.to_string())?.is_some() {
+        if child.process_id() != Some(self.pid)
+            || child
+                .try_wait()
+                .map_err(|error| error.to_string())?
+                .is_some()
+        {
             return Err("creation child exited during identity capture".into());
         }
         Ok(identity)
@@ -365,16 +383,24 @@ pub struct SuspensionReceiptWire {
 
 impl SuspensionReceiptWire {
     pub fn matches(&self, pid: Option<u32>, incarnation: Option<&str>) -> bool {
-        pid == Some(self.pid) && incarnation == Some(self.incarnation.as_str())
+        pid == Some(self.pid)
+            && incarnation == Some(self.incarnation.as_str())
             && !self.incarnation.is_empty()
     }
 
     pub fn receipt(&self) -> super::ActuationReceipt {
-        super::ActuationReceipt { pid: self.pid, incarnation: self.incarnation.clone(),
-            source: super::SuspensionSource::FerryxOwned, actuated_at_unix_ms: self.actuated_at_unix_ms,
+        super::ActuationReceipt {
+            pid: self.pid,
+            incarnation: self.incarnation.clone(),
+            source: super::SuspensionSource::FerryxOwned,
+            actuated_at_unix_ms: self.actuated_at_unix_ms,
             stop_observed: self.stop_observed,
-            guarantee: if self.stop_observed { super::StopGuarantee::IdentityBoundObservedStop }
-                else { super::StopGuarantee::IdentityBoundUnverifiedStop } }
+            guarantee: if self.stop_observed {
+                super::StopGuarantee::IdentityBoundObservedStop
+            } else {
+                super::StopGuarantee::IdentityBoundUnverifiedStop
+            },
+        }
     }
 }
 
@@ -433,8 +459,10 @@ impl PtySessionExport {
             worktree_path: self.worktree_path.clone(),
             state: self.state.clone(),
             hub_snapshot: self.hub_snapshot.clone(),
-            suspension_receipt: self.suspension_receipt.clone().filter(|receipt|
-                receipt.matches(self.pid, self.incarnation.as_deref())),
+            suspension_receipt: self
+                .suspension_receipt
+                .clone()
+                .filter(|receipt| receipt.matches(self.pid, self.incarnation.as_deref())),
             vault_principal: self.vault_principal.clone(),
         }
     }
@@ -447,8 +475,10 @@ impl PtySessionExport {
     pub fn from_parts(snapshot: PtySessionSnapshot, master_fd: std::os::fd::OwnedFd) -> Self {
         use std::os::fd::AsRawFd;
         let master_raw_fd = master_fd.as_raw_fd();
-        let suspension_receipt = snapshot.suspension_receipt.clone().filter(|receipt|
-            receipt.matches(snapshot.pid, snapshot.incarnation.as_deref()));
+        let suspension_receipt = snapshot
+            .suspension_receipt
+            .clone()
+            .filter(|receipt| receipt.matches(snapshot.pid, snapshot.incarnation.as_deref()));
         Self {
             session_id: snapshot.session_id,
             incarnation: snapshot.incarnation,
@@ -704,15 +734,25 @@ pub(crate) struct PtyInputWriter {
 #[cfg(unix)]
 impl PtyInputWriter {
     /// A writer on a duplicate of `raw` (the master), plus its EOF-on-drop switch.
-    pub(crate) fn from_master_fd(raw: std::os::fd::RawFd) -> Result<(Self, Arc<AtomicBool>), PtyError> {
+    pub(crate) fn from_master_fd(
+        raw: std::os::fd::RawFd,
+    ) -> Result<(Self, Arc<AtomicBool>), PtyError> {
         use std::os::fd::FromRawFd;
         let dup = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 0) };
         if dup < 0 {
-            return Err(PtyError::IoError(std::io::Error::last_os_error().to_string()));
+            return Err(PtyError::IoError(
+                std::io::Error::last_os_error().to_string(),
+            ));
         }
         let eof_on_drop = Arc::new(AtomicBool::new(true));
         let file = unsafe { std::fs::File::from_raw_fd(dup) };
-        Ok((Self { file, eof_on_drop: Arc::clone(&eof_on_drop) }, eof_on_drop))
+        Ok((
+            Self {
+                file,
+                eof_on_drop: Arc::clone(&eof_on_drop),
+            },
+            eof_on_drop,
+        ))
     }
 }
 
@@ -767,7 +807,9 @@ fn last_output_age_from(last_output_millis: u64) -> Option<u64> {
 #[derive(Debug)]
 pub enum InputStop {
     /// The token fired at an await point; `bytes_written` bytes of this call were accepted.
-    Cancelled { bytes_written: usize },
+    Cancelled {
+        bytes_written: usize,
+    },
     Failed(PtyError),
 }
 
@@ -872,10 +914,14 @@ fn signal_for_frame(frame: &[u8], lflag: libc::tcflag_t, cc: &[libc::cc_t]) -> O
         if byte == 0 || byte == 0xff {
             return None; // _POSIX_VDISABLE on Linux and macOS respectively.
         }
-        [(libc::VINTR, libc::SIGINT), (libc::VQUIT, libc::SIGQUIT), (libc::VSUSP, libc::SIGTSTP)]
-            .into_iter()
-            .find(|(index, _)| cc.get(*index) == Some(&byte))
-            .map(|(_, signal)| signal)
+        [
+            (libc::VINTR, libc::SIGINT),
+            (libc::VQUIT, libc::SIGQUIT),
+            (libc::VSUSP, libc::SIGTSTP),
+        ]
+        .into_iter()
+        .find(|(index, _)| cc.get(*index) == Some(&byte))
+        .map(|(_, signal)| signal)
     };
     let (&last, prefix) = frame.split_last()?;
     let signal = signal_of(last)?;
@@ -1050,63 +1096,106 @@ impl PtySession {
     }
 
     #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-    pub(crate) fn qa_owned_identity(&self) -> Result<super::qa_liveness::OwnedProcessIdentity, String> {
+    pub(crate) fn qa_owned_identity(
+        &self,
+    ) -> Result<super::qa_liveness::OwnedProcessIdentity, String> {
         let mut slot = self.child.lock();
         let Some(ProcessHandle::Spawned(child)) = slot.as_mut() else {
             return Err("session has no live Ferryx-owned child".into());
         };
-        let pid = child.process_id().ok_or_else(|| "owned child PID unavailable".to_string())?;
-        let incarnation = self.incarnation.clone().filter(|value| !value.is_empty())
+        let pid = child
+            .process_id()
+            .ok_or_else(|| "owned child PID unavailable".to_string())?;
+        let incarnation = self
+            .incarnation
+            .clone()
+            .filter(|value| !value.is_empty())
             .ok_or_else(|| "PTY incarnation unavailable".to_string())?;
         match child.try_wait().map_err(|error| error.to_string())? {
             Some(_) => return Err("owned child already exited".into()),
             None => {}
         }
         let identity = super::qa_liveness::capture_owned_identity(pid)?;
-        if child.process_id() != Some(pid) || self.incarnation.as_deref() != Some(incarnation.as_str())
-            || child.try_wait().map_err(|error| error.to_string())?.is_some() {
+        if child.process_id() != Some(pid)
+            || self.incarnation.as_deref() != Some(incarnation.as_str())
+            || child
+                .try_wait()
+                .map_err(|error| error.to_string())?
+                .is_some()
+        {
             return Err("owned child identity changed during capture".into());
         }
-        Ok(super::qa_liveness::OwnedProcessIdentity { pid, incarnation, executable: identity.executable,
-            process_start: identity.process_start })
+        Ok(super::qa_liveness::OwnedProcessIdentity {
+            pid,
+            incarnation,
+            executable: identity.executable,
+            process_start: identity.process_start,
+        })
     }
 
     pub(crate) fn set_suspension_receipt(&self, receipt: Option<super::ActuationReceipt>) {
-        *self.suspension_receipt.lock() = receipt.filter(|receipt|
-            receipt.source == super::SuspensionSource::FerryxOwned && self.pid() == Some(receipt.pid)
-                && self.incarnation() == Some(receipt.incarnation.as_str()))
-            .map(|receipt| SuspensionReceiptWire { pid: receipt.pid, incarnation: receipt.incarnation,
-                actuated_at_unix_ms: receipt.actuated_at_unix_ms, stop_observed: receipt.stop_observed });
+        *self.suspension_receipt.lock() = receipt
+            .filter(|receipt| {
+                receipt.source == super::SuspensionSource::FerryxOwned
+                    && self.pid() == Some(receipt.pid)
+                    && self.incarnation() == Some(receipt.incarnation.as_str())
+            })
+            .map(|receipt| SuspensionReceiptWire {
+                pid: receipt.pid,
+                incarnation: receipt.incarnation,
+                actuated_at_unix_ms: receipt.actuated_at_unix_ms,
+                stop_observed: receipt.stop_observed,
+            });
     }
 
     pub(crate) fn suspension_receipt(&self) -> Option<super::ActuationReceipt> {
-        self.suspension_receipt.lock().as_ref().filter(|receipt|
-            receipt.matches(self.pid(), self.incarnation())).map(SuspensionReceiptWire::receipt)
+        self.suspension_receipt
+            .lock()
+            .as_ref()
+            .filter(|receipt| receipt.matches(self.pid(), self.incarnation()))
+            .map(SuspensionReceiptWire::receipt)
     }
 
     /// Blocking kernel identity lookup; callers must use `run_blocking`.
     pub(crate) fn suspension_target(&self) -> Result<super::SuspensionTarget, PtyError> {
-        let pid = self.pid().ok_or_else(|| PtyError::Other("Missing suspension PID".into()))?;
-        let incarnation = self.incarnation().filter(|value| !value.is_empty())
-            .ok_or_else(|| PtyError::Other("Missing PTY incarnation".into()))?.to_owned();
+        let pid = self
+            .pid()
+            .ok_or_else(|| PtyError::Other("Missing suspension PID".into()))?;
+        let incarnation = self
+            .incarnation()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| PtyError::Other("Missing PTY incarnation".into()))?
+            .to_owned();
         #[cfg(target_os = "linux")]
         let started_at_unix_ms = {
             let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
                 .map_err(|error| PtyError::Other(error.to_string()))?;
-            let start = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(19))
+            let start = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().nth(19))
                 .and_then(|value| value.parse::<u64>().ok())
                 .ok_or_else(|| PtyError::Other("Invalid process start ticks".into()))?;
             let boot = std::fs::read_to_string("/proc/stat")
                 .map_err(|error| PtyError::Other(error.to_string()))?;
-            let boot = boot.lines().find_map(|line| line.strip_prefix("btime "))
+            let boot = boot
+                .lines()
+                .find_map(|line| line.strip_prefix("btime "))
                 .and_then(|value| value.parse::<u64>().ok())
                 .ok_or_else(|| PtyError::Other("Invalid kernel boot time".into()))?;
             // SAFETY: sysconf takes a constant selector and no pointers.
             let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-            if ticks <= 0 { return Err(PtyError::Other("Invalid kernel clock ticks".into())); }
-            Some(boot.checked_mul(1000).and_then(|base| start.checked_mul(1000)
-                .and_then(|elapsed| base.checked_add(elapsed / ticks as u64)))
-                .ok_or_else(|| PtyError::Other("Process start time overflow".into()))?)
+            if ticks <= 0 {
+                return Err(PtyError::Other("Invalid kernel clock ticks".into()));
+            }
+            Some(
+                boot.checked_mul(1000)
+                    .and_then(|base| {
+                        start
+                            .checked_mul(1000)
+                            .and_then(|elapsed| base.checked_add(elapsed / ticks as u64))
+                    })
+                    .ok_or_else(|| PtyError::Other("Process start time overflow".into()))?,
+            )
         };
         #[cfg(target_os = "macos")]
         let started_at_unix_ms = {
@@ -1114,19 +1203,34 @@ impl PtySession {
             let mut info = unsafe { std::mem::zeroed::<libc::proc_bsdinfo>() };
             let size = std::mem::size_of_val(&info) as i32;
             // SAFETY: info is writable for size bytes for the duration of this call.
-            let count = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0,
-                (&mut info as *mut libc::proc_bsdinfo).cast(), size) };
+            let count = unsafe {
+                libc::proc_pidinfo(
+                    pid as i32,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    (&mut info as *mut libc::proc_bsdinfo).cast(),
+                    size,
+                )
+            };
             if count != size || info.pbi_pid != pid {
                 return Err(PtyError::Other("Cannot verify process start time".into()));
             }
-            Some(info.pbi_start_tvsec.checked_mul(1_000_000)
-                .and_then(|value| value.checked_add(info.pbi_start_tvusec))
-                .ok_or_else(|| PtyError::Other("Process start time overflow".into()))? / 1000)
+            Some(
+                info.pbi_start_tvsec
+                    .checked_mul(1_000_000)
+                    .and_then(|value| value.checked_add(info.pbi_start_tvusec))
+                    .ok_or_else(|| PtyError::Other("Process start time overflow".into()))?
+                    / 1000,
+            )
         };
         // The delivered Windows/other-platform backend reports UnsupportedPlatform.
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let started_at_unix_ms = None;
-        Ok(super::SuspensionTarget { pid, incarnation, started_at_unix_ms })
+        Ok(super::SuspensionTarget {
+            pid,
+            incarnation,
+            started_at_unix_ms,
+        })
     }
 
     /// Milliseconds since the PTY child last produced output, or `None` when no
@@ -1221,10 +1325,7 @@ impl PtySession {
     }
 
     pub fn pid(&self) -> Option<u32> {
-        self.child
-            .lock()
-            .as_ref()
-            .and_then(|child| child.pid())
+        self.child.lock().as_ref().and_then(|child| child.pid())
     }
 
     #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
@@ -1233,11 +1334,21 @@ impl PtySession {
         let Some(ProcessHandle::Spawned(child)) = slot.as_ref() else {
             return Err("creation child is no longer owned".into());
         };
-        let pid = child.process_id().filter(|pid| *pid > 0)
+        let pid = child
+            .process_id()
+            .filter(|pid| *pid > 0)
             .ok_or("spawned child has no PID")?;
-        let incarnation = self.incarnation.as_ref().filter(|value| !value.is_empty())
-            .ok_or("spawned child has no incarnation")?.clone();
-        Ok(QaOwnedChild { child: Arc::clone(&self.child), pid, incarnation })
+        let incarnation = self
+            .incarnation
+            .as_ref()
+            .filter(|value| !value.is_empty())
+            .ok_or("spawned child has no incarnation")?
+            .clone();
+        Ok(QaOwnedChild {
+            child: Arc::clone(&self.child),
+            pid,
+            incarnation,
+        })
     }
 
     /// The shell's own process group. This is what handover records and what lifecycle
@@ -1626,13 +1737,15 @@ impl PtySession {
     /// A partial failure must never be retried as a complete frame.
     #[cfg(any(unix, windows))]
     pub async fn write_input_cancellable(&self, data: &[u8]) -> Result<(), PtyError> {
-        self.write_input_bounded(data, None, None).await.map_err(|stop| match stop {
-            InputStop::Failed(error) => error,
-            InputStop::Cancelled { bytes_written } => PtyError::InputError {
-                bytes_written,
-                message: "PTY_INPUT_CANCELLED".into(),
-            },
-        })
+        self.write_input_bounded(data, None, None)
+            .await
+            .map_err(|stop| match stop {
+                InputStop::Failed(error) => error,
+                InputStop::Cancelled { bytes_written } => PtyError::InputError {
+                    bytes_written,
+                    message: "PTY_INPUT_CANCELLED".into(),
+                },
+            })
     }
 
     /// The same bounded write, additionally stopped by `cancel` at its next await point (the
@@ -1648,7 +1761,8 @@ impl PtySession {
         cancel: &tokio_util::sync::CancellationToken,
         progress: &std::sync::atomic::AtomicU64,
     ) -> Result<(), InputStop> {
-        self.write_input_bounded(data, Some(cancel), Some(progress)).await
+        self.write_input_bounded(data, Some(cancel), Some(progress))
+            .await
     }
 
     #[cfg(unix)]
@@ -1660,91 +1774,42 @@ impl PtySession {
     ) -> Result<(), InputStop> {
         use std::os::fd::AsRawFd;
         if data.len() > 65536 {
-            return Err(InputStop::Failed(PtyError::InputError { bytes_written: 0, message: "PTY_INPUT_TOO_LARGE".into() }));
+            return Err(InputStop::Failed(PtyError::InputError {
+                bytes_written: 0,
+                message: "PTY_INPUT_TOO_LARGE".into(),
+            }));
         }
         let mut bytes_written = 0;
-        let result: Result<(), WriteStop> = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            let _gate = until_cancelled(cancel, self.input_gate.lock()).await?;
-            let mut remaining = data;
-            // A signal character the kernel accepts can still sit behind unread input: once the
-            // line discipline's queue is full it stops taking bytes, so a 0x03 accepted into the
-            // pty buffer is never seen as a signal. With input already pending, do now what the
-            // line discipline does on receipt.
-            if could_be_signal_frame(remaining) && self.signal_char_past_full_queue(remaining, false)? {
-                bytes_written += remaining.len();
-                if let Some(progress) = progress {
-                    progress.fetch_add(remaining.len() as u64, Ordering::AcqRel);
-                }
-                return Ok(());
-            }
-            // Write readiness is edge-triggered: after an earlier write was refused, `writable()`
-            // waits for the queue to drain, which never happens while nothing reads it. Attempt
-            // first, so a full queue shows up as a refused write and a signal character still
-            // does what the line discipline would have done.
-            match self.try_write_input_now(remaining)? {
-                Some(n) => {
-                    bytes_written += n;
+        let result: Result<(), WriteStop> =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let _gate = until_cancelled(cancel, self.input_gate.lock()).await?;
+                let mut remaining = data;
+                // A signal character the kernel accepts can still sit behind unread input: once the
+                // line discipline's queue is full it stops taking bytes, so a 0x03 accepted into the
+                // pty buffer is never seen as a signal. With input already pending, do now what the
+                // line discipline does on receipt.
+                if could_be_signal_frame(remaining)
+                    && self.signal_char_past_full_queue(remaining, false)?
+                {
+                    bytes_written += remaining.len();
                     if let Some(progress) = progress {
-                        progress.fetch_add(n as u64, Ordering::AcqRel);
+                        progress.fetch_add(remaining.len() as u64, Ordering::AcqRel);
                     }
-                    remaining = &remaining[n..];
+                    return Ok(());
                 }
-                None => {
-                    if self.signal_char_past_full_queue(remaining, true)? {
-                        bytes_written += remaining.len();
-                        if let Some(progress) = progress {
-                            progress.fetch_add(remaining.len() as u64, Ordering::AcqRel);
-                        }
-                        return Ok(());
-                    }
-                }
-            }
-            while !remaining.is_empty() {
-                let mut ready = until_cancelled(cancel, self.input.writable())
-                    .await?
-                    .map_err(|e| PtyError::IoError(e.to_string()))?;
-                // Do not wait behind a synchronous legacy writer or closed I/O.
-                let writer = self
-                    .writer
-                    .try_lock()
-                    .ok_or_else(|| PtyError::IoError("PTY_INPUT_BUSY".into()))?;
-                if writer.is_none() {
-                    return Err(PtyError::IoError("PTY_INPUT_CLOSED".into()).into());
-                }
-                let state = self.state.lock();
-                if !matches!(*state, PtySessionState::Starting | PtySessionState::Running) {
-                    return Err(PtyError::IoError("PTY_INPUT_CLOSED".into()).into());
-                }
-                let result = ready.try_io(|fd| {
-                    let n = unsafe {
-                        libc::write(
-                            fd.get_ref().as_raw_fd(),
-                            remaining.as_ptr().cast(),
-                            remaining.len(),
-                        )
-                    };
-                    if n < 0 {
-                        Err(std::io::Error::last_os_error())
-                    } else {
-                        Ok(n as usize)
-                    }
-                });
-                drop(state);
-                drop(writer);
-                match result {
-                    Ok(Ok(0)) => return Err(PtyError::IoError("PTY write returned zero".into()).into()),
-                    Ok(Ok(n)) => {
+                // Write readiness is edge-triggered: after an earlier write was refused, `writable()`
+                // waits for the queue to drain, which never happens while nothing reads it. Attempt
+                // first, so a full queue shows up as a refused write and a signal character still
+                // does what the line discipline would have done.
+                match self.try_write_input_now(remaining)? {
+                    Some(n) => {
                         bytes_written += n;
                         if let Some(progress) = progress {
                             progress.fetch_add(n as u64, Ordering::AcqRel);
                         }
                         remaining = &remaining[n..];
                     }
-                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Ok(Err(e)) => return Err(PtyError::IoError(e.to_string()).into()),
-                    // The kernel refused every byte: the tty input queue is full. A signal
-                    // character can still do what the line discipline would have done.
-                    Err(_) => {
+                    None => {
                         if self.signal_char_past_full_queue(remaining, true)? {
                             bytes_written += remaining.len();
                             if let Some(progress) = progress {
@@ -1752,17 +1817,77 @@ impl PtySession {
                             }
                             return Ok(());
                         }
-                        continue;
                     }
                 }
-            }
-            Ok::<(), WriteStop>(())
-        })
-        .await
-        .unwrap_or_else(|_| Err(PtyError::IoError("PTY_INPUT_TIMEOUT".into()).into()));
+                while !remaining.is_empty() {
+                    let mut ready = until_cancelled(cancel, self.input.writable())
+                        .await?
+                        .map_err(|e| PtyError::IoError(e.to_string()))?;
+                    // Do not wait behind a synchronous legacy writer or closed I/O.
+                    let writer = self
+                        .writer
+                        .try_lock()
+                        .ok_or_else(|| PtyError::IoError("PTY_INPUT_BUSY".into()))?;
+                    if writer.is_none() {
+                        return Err(PtyError::IoError("PTY_INPUT_CLOSED".into()).into());
+                    }
+                    let state = self.state.lock();
+                    if !matches!(*state, PtySessionState::Starting | PtySessionState::Running) {
+                        return Err(PtyError::IoError("PTY_INPUT_CLOSED".into()).into());
+                    }
+                    let result = ready.try_io(|fd| {
+                        let n = unsafe {
+                            libc::write(
+                                fd.get_ref().as_raw_fd(),
+                                remaining.as_ptr().cast(),
+                                remaining.len(),
+                            )
+                        };
+                        if n < 0 {
+                            Err(std::io::Error::last_os_error())
+                        } else {
+                            Ok(n as usize)
+                        }
+                    });
+                    drop(state);
+                    drop(writer);
+                    match result {
+                        Ok(Ok(0)) => {
+                            return Err(PtyError::IoError("PTY write returned zero".into()).into())
+                        }
+                        Ok(Ok(n)) => {
+                            bytes_written += n;
+                            if let Some(progress) = progress {
+                                progress.fetch_add(n as u64, Ordering::AcqRel);
+                            }
+                            remaining = &remaining[n..];
+                        }
+                        Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Ok(Err(e)) => return Err(PtyError::IoError(e.to_string()).into()),
+                        // The kernel refused every byte: the tty input queue is full. A signal
+                        // character can still do what the line discipline would have done.
+                        Err(_) => {
+                            if self.signal_char_past_full_queue(remaining, true)? {
+                                bytes_written += remaining.len();
+                                if let Some(progress) = progress {
+                                    progress.fetch_add(remaining.len() as u64, Ordering::AcqRel);
+                                }
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                    }
+                }
+                Ok::<(), WriteStop>(())
+            })
+            .await
+            .unwrap_or_else(|_| Err(PtyError::IoError("PTY_INPUT_TIMEOUT".into()).into()));
         result.map_err(|stop| match stop {
             WriteStop::Cancelled => InputStop::Cancelled { bytes_written },
-            WriteStop::Io(error) => InputStop::Failed(PtyError::InputError { bytes_written, message: error.to_string() }),
+            WriteStop::Io(error) => InputStop::Failed(PtyError::InputError {
+                bytes_written,
+                message: error.to_string(),
+            }),
         })
     }
 
@@ -1774,7 +1899,10 @@ impl PtySession {
         if data.is_empty() {
             return Ok(Some(0));
         }
-        let writer = self.writer.try_lock().ok_or_else(|| PtyError::IoError("PTY_INPUT_BUSY".into()))?;
+        let writer = self
+            .writer
+            .try_lock()
+            .ok_or_else(|| PtyError::IoError("PTY_INPUT_BUSY".into()))?;
         if writer.is_none() {
             return Err(PtyError::IoError("PTY_INPUT_CLOSED".into()));
         }
@@ -1784,7 +1912,13 @@ impl PtySession {
         }
         let (n, error) = loop {
             // SAFETY: `data` is valid for its length; the session owns the nonblocking master fd.
-            let n = unsafe { libc::write(self.input.get_ref().as_raw_fd(), data.as_ptr().cast(), data.len()) };
+            let n = unsafe {
+                libc::write(
+                    self.input.get_ref().as_raw_fd(),
+                    data.as_ptr().cast(),
+                    data.len(),
+                )
+            };
             let error = (n < 0).then(std::io::Error::last_os_error);
             if !matches!(&error, Some(e) if e.kind() == std::io::ErrorKind::Interrupted) {
                 break (n, error);
@@ -1844,14 +1978,22 @@ impl PtySession {
         if !refused {
             let mut pending: libc::c_int = 0;
             // SAFETY: `slave` is an open tty fd; FIONREAD writes one c_int.
-            if unsafe { libc::ioctl(slave.as_raw_fd(), libc::FIONREAD, &mut pending) } != 0 || pending <= 0 {
+            if unsafe { libc::ioctl(slave.as_raw_fd(), libc::FIONREAD, &mut pending) } != 0
+                || pending <= 0
+            {
                 return Ok(false);
             }
         }
-        if !matches!(*self.state.lock(), PtySessionState::Starting | PtySessionState::Running) {
+        if !matches!(
+            *self.state.lock(),
+            PtySessionState::Starting | PtySessionState::Running
+        ) {
             return Ok(false);
         }
-        let Some(group) = self.foreground_process_group().map_err(|e| PtyError::IoError(e.to_string()))? else {
+        let Some(group) = self
+            .foreground_process_group()
+            .map_err(|e| PtyError::IoError(e.to_string()))?
+        else {
             return Ok(false);
         };
         if group == 0 {
@@ -1893,34 +2035,45 @@ impl PtySession {
         progress: Option<&std::sync::atomic::AtomicU64>,
     ) -> Result<(), InputStop> {
         if data.len() > 65536 {
-            return Err(InputStop::Failed(PtyError::InputError { bytes_written: 0, message: "PTY_INPUT_TOO_LARGE".into() }));
+            return Err(InputStop::Failed(PtyError::InputError {
+                bytes_written: 0,
+                message: "PTY_INPUT_TOO_LARGE".into(),
+            }));
         }
         let mut bytes_written = 0;
-        let result: Result<(), WriteStop> = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            let _gate = until_cancelled(cancel, self.input_gate.lock()).await?;
-            if self.writer.try_lock().is_none_or(|w| w.is_none()) {
-                return Err(PtyError::IoError("PTY_INPUT_BUSY_OR_CLOSED".into()).into());
-            }
-            let mut bytes = data;
-            while !bytes.is_empty() {
-                let n = self.write_input_slice(bytes)?;
-                if n == 0 {
-                    until_cancelled(cancel, tokio::time::sleep(std::time::Duration::from_millis(1))).await?;
-                } else {
-                    bytes_written += n;
-                    if let Some(progress) = progress {
-                        progress.fetch_add(n as u64, Ordering::AcqRel);
-                    }
-                    bytes = &bytes[n..];
+        let result: Result<(), WriteStop> =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let _gate = until_cancelled(cancel, self.input_gate.lock()).await?;
+                if self.writer.try_lock().is_none_or(|w| w.is_none()) {
+                    return Err(PtyError::IoError("PTY_INPUT_BUSY_OR_CLOSED".into()).into());
                 }
-            }
-            Ok::<(), WriteStop>(())
-        })
-        .await
-        .unwrap_or_else(|_| Err(PtyError::IoError("PTY_INPUT_TIMEOUT".into()).into()));
+                let mut bytes = data;
+                while !bytes.is_empty() {
+                    let n = self.write_input_slice(bytes)?;
+                    if n == 0 {
+                        until_cancelled(
+                            cancel,
+                            tokio::time::sleep(std::time::Duration::from_millis(1)),
+                        )
+                        .await?;
+                    } else {
+                        bytes_written += n;
+                        if let Some(progress) = progress {
+                            progress.fetch_add(n as u64, Ordering::AcqRel);
+                        }
+                        bytes = &bytes[n..];
+                    }
+                }
+                Ok::<(), WriteStop>(())
+            })
+            .await
+            .unwrap_or_else(|_| Err(PtyError::IoError("PTY_INPUT_TIMEOUT".into()).into()));
         result.map_err(|stop| match stop {
             WriteStop::Cancelled => InputStop::Cancelled { bytes_written },
-            WriteStop::Io(error) => InputStop::Failed(PtyError::InputError { bytes_written, message: error.to_string() }),
+            WriteStop::Io(error) => InputStop::Failed(PtyError::InputError {
+                bytes_written,
+                message: error.to_string(),
+            }),
         })
     }
 
@@ -2398,8 +2551,11 @@ impl PtySession {
             worktree_path,
             state,
             hub_snapshot,
-            suspension_receipt: self.suspension_receipt.lock().clone().filter(|receipt|
-                receipt.matches(pid, self.incarnation())),
+            suspension_receipt: self
+                .suspension_receipt
+                .lock()
+                .clone()
+                .filter(|receipt| receipt.matches(pid, self.incarnation())),
             vault_principal: self.vault_principal.clone(),
             master_raw_fd,
             master_fd,
@@ -2425,8 +2581,9 @@ impl PtySession {
         // The slave path is not part of the handover snapshot; derive it from the master so an
         // adopted session keeps every slave-side operation (termios, input flush) it had before.
         let slave_path = slave_path_of_master(master.as_raw_fd());
-        let master_pty = portable_pty::master_from_owned_fd(master, slave_path)
-            .map_err(|e| PtyError::PtyCreationError(format!("Failed to adopt master PTY fd: {e}")))?;
+        let master_pty = portable_pty::master_from_owned_fd(master, slave_path).map_err(|e| {
+            PtyError::PtyCreationError(format!("Failed to adopt master PTY fd: {e}"))
+        })?;
 
         // Mirror the existing nonblocking-input pattern in PtyManager::spawn_with_id_and_worktree
         let raw = master_pty
@@ -2434,23 +2591,21 @@ impl PtySession {
             .ok_or_else(|| PtyError::IoError("PTY descriptor unavailable".into()))?;
         let duplicate = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 0) };
         if duplicate < 0 {
-            return Err(PtyError::IoError(std::io::Error::last_os_error().to_string()));
+            return Err(PtyError::IoError(
+                std::io::Error::last_os_error().to_string(),
+            ));
         }
         let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(duplicate) };
         let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
         if flags < 0
-            || unsafe {
-                libc::fcntl(
-                    fd.as_raw_fd(),
-                    libc::F_SETFL,
-                    flags | libc::O_NONBLOCK,
-                )
-            } < 0
+            || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
         {
-            return Err(PtyError::IoError(std::io::Error::last_os_error().to_string()));
+            return Err(PtyError::IoError(
+                std::io::Error::last_os_error().to_string(),
+            ));
         }
-        let input = tokio::io::unix::AsyncFd::new(fd)
-            .map_err(|e| PtyError::IoError(e.to_string()))?;
+        let input =
+            tokio::io::unix::AsyncFd::new(fd).map_err(|e| PtyError::IoError(e.to_string()))?;
 
         let reader = master_pty
             .try_clone_reader()
@@ -2538,50 +2693,52 @@ impl PtySession {
         let adopted_vault_principal = snapshot.vault_principal.clone();
         let adopted_vault_revoked = AtomicBool::new(adopted_vault_principal.is_none());
 
-        let session = Self {
-            input,
-            input_gate: tokio::sync::Mutex::new(()),
-            id: snapshot.session_id,
-            relinquish_wake: Some(wake_write),
-            // The adopted reader has its own wake (above); its stop semantics stay unchanged.
-            reader_wake: None,
-            writer_eof,
-            suspension_receipt: Mutex::new(snapshot.suspension_receipt.filter(|receipt|
-                receipt.matches(snapshot.pid, snapshot.incarnation.as_deref()))),
-            incarnation: snapshot.incarnation,
-            master: Arc::new(Mutex::new(Some(master_pty))),
-            reader_interrupt: Arc::new(Mutex::new(reader_interrupt)),
-            master_release: Arc::new(Mutex::new(None)),
-            writer: Arc::new(Mutex::new(Some(writer))),
-            child: Arc::new(Mutex::new(child_handle)),
-            reader_task: Arc::new(Mutex::new(Some(reader_task))),
-            output_tx,
-            worktree_path: snapshot.worktree_path,
-            // Only the principal crosses the handover; the capability token never does. The
-            // successor owns the live lease and must revoke by principal when it finally exits.
-            vault_principal: adopted_vault_principal,
-            vault_capability: None,
-            vault_revoked: adopted_vault_revoked,
-            reader_finished,
-            reader_finished_notify,
-            reader_stop_requested,
-            reader_phase,
-            last_output_at,
-            reaped: Arc::new(AtomicBool::new(false)),
-            exit_watch: Mutex::new(None),
-            state: Arc::new(Mutex::new(snapshot.state)),
-            cols: Arc::new(Mutex::new(snapshot.cols)),
-            rows: Arc::new(Mutex::new(snapshot.rows)),
-            output_hub: Arc::new(RwLock::new(None)),
-            exit_status: RwLock::new(None),
-            pause_requested,
-            reader_paused,
-            pause_released,
-            reader_park,
-            output_in_flight,
-            publish_ack_attached: AtomicBool::new(false),
-            close_grace: Arc::new(Mutex::new(None)),
-        };
+        let session =
+            Self {
+                input,
+                input_gate: tokio::sync::Mutex::new(()),
+                id: snapshot.session_id,
+                relinquish_wake: Some(wake_write),
+                // The adopted reader has its own wake (above); its stop semantics stay unchanged.
+                reader_wake: None,
+                writer_eof,
+                suspension_receipt: Mutex::new(snapshot.suspension_receipt.filter(|receipt| {
+                    receipt.matches(snapshot.pid, snapshot.incarnation.as_deref())
+                })),
+                incarnation: snapshot.incarnation,
+                master: Arc::new(Mutex::new(Some(master_pty))),
+                reader_interrupt: Arc::new(Mutex::new(reader_interrupt)),
+                master_release: Arc::new(Mutex::new(None)),
+                writer: Arc::new(Mutex::new(Some(writer))),
+                child: Arc::new(Mutex::new(child_handle)),
+                reader_task: Arc::new(Mutex::new(Some(reader_task))),
+                output_tx,
+                worktree_path: snapshot.worktree_path,
+                // Only the principal crosses the handover; the capability token never does. The
+                // successor owns the live lease and must revoke by principal when it finally exits.
+                vault_principal: adopted_vault_principal,
+                vault_capability: None,
+                vault_revoked: adopted_vault_revoked,
+                reader_finished,
+                reader_finished_notify,
+                reader_stop_requested,
+                reader_phase,
+                last_output_at,
+                reaped: Arc::new(AtomicBool::new(false)),
+                exit_watch: Mutex::new(None),
+                state: Arc::new(Mutex::new(snapshot.state)),
+                cols: Arc::new(Mutex::new(snapshot.cols)),
+                rows: Arc::new(Mutex::new(snapshot.rows)),
+                output_hub: Arc::new(RwLock::new(None)),
+                exit_status: RwLock::new(None),
+                pause_requested,
+                reader_paused,
+                pause_released,
+                reader_park,
+                output_in_flight,
+                publish_ack_attached: AtomicBool::new(false),
+                close_grace: Arc::new(Mutex::new(None)),
+            };
 
         Ok((session, rx))
     }
@@ -2669,7 +2826,10 @@ mod tests {
         assert!(ready, "fixture never announced READY");
         assert!(filled, "line-discipline queue never filled: {}", pending());
         assert!(control.is_ok(), "Ctrl+C write failed: {control:?}");
-        assert!(interrupted, "a 0x03 behind a full tty queue never raised SIGINT");
+        assert!(
+            interrupted,
+            "a 0x03 behind a full tty queue never raised SIGINT"
+        );
     }
 
     #[cfg(unix)]
@@ -2685,19 +2845,35 @@ mod tests {
             },
         );
         assert!(refused.is_err(), "a refused signal is reported");
-        assert_eq!(flushed.get(), 0, "pending input must survive a refused signal");
+        assert_eq!(
+            flushed.get(),
+            0,
+            "pending input must survive a refused signal"
+        );
 
-        let delivered = super::signal_then_flush(false, || Ok(()), || {
-            flushed.set(flushed.get() + 1);
-            Ok(())
-        });
+        let delivered = super::signal_then_flush(
+            false,
+            || Ok(()),
+            || {
+                flushed.set(flushed.get() + 1);
+                Ok(())
+            },
+        );
         assert!(delivered.is_ok());
-        assert_eq!(flushed.get(), 1, "a delivered signal discards pending input");
+        assert_eq!(
+            flushed.get(),
+            1,
+            "a delivered signal discards pending input"
+        );
 
-        let kept = super::signal_then_flush(true, || Ok(()), || {
-            flushed.set(flushed.get() + 1);
-            Ok(())
-        });
+        let kept = super::signal_then_flush(
+            true,
+            || Ok(()),
+            || {
+                flushed.set(flushed.get() + 1);
+                Ok(())
+            },
+        );
         assert!(kept.is_ok());
         assert_eq!(flushed.get(), 1, "NOFLSH keeps pending input");
     }
@@ -2709,30 +2885,62 @@ mod tests {
         termios.c_cc[libc::VQUIT] = 0x1c;
         termios.c_cc[libc::VSUSP] = 0x1a;
         let cc = &termios.c_cc[..];
-        assert_eq!(signal_for_frame(b"\x03", libc::ISIG, cc), Some(libc::SIGINT));
-        assert_eq!(signal_for_frame(b"\x1b[201~\x03", libc::ISIG, cc), Some(libc::SIGINT));
-        assert_eq!(signal_for_frame(b"\x1c", libc::ISIG, cc), Some(libc::SIGQUIT));
-        assert_eq!(signal_for_frame(b"\x1a", libc::ISIG, cc), Some(libc::SIGTSTP));
-        assert_eq!(signal_for_frame(b"\x03", 0, cc), None, "ISIG off (raw mode, vim): Ctrl+C is ordinary input");
-        assert_eq!(signal_for_frame(b"\x03", libc::ISIG | libc::NOFLSH, cc), Some(libc::SIGINT));
-        assert_eq!(signal_for_frame(b"x\x03", libc::ISIG | libc::NOFLSH, cc), None, "NOFLSH would keep the prefix queued");
+        assert_eq!(
+            signal_for_frame(b"\x03", libc::ISIG, cc),
+            Some(libc::SIGINT)
+        );
+        assert_eq!(
+            signal_for_frame(b"\x1b[201~\x03", libc::ISIG, cc),
+            Some(libc::SIGINT)
+        );
+        assert_eq!(
+            signal_for_frame(b"\x1c", libc::ISIG, cc),
+            Some(libc::SIGQUIT)
+        );
+        assert_eq!(
+            signal_for_frame(b"\x1a", libc::ISIG, cc),
+            Some(libc::SIGTSTP)
+        );
+        assert_eq!(
+            signal_for_frame(b"\x03", 0, cc),
+            None,
+            "ISIG off (raw mode, vim): Ctrl+C is ordinary input"
+        );
+        assert_eq!(
+            signal_for_frame(b"\x03", libc::ISIG | libc::NOFLSH, cc),
+            Some(libc::SIGINT)
+        );
+        assert_eq!(
+            signal_for_frame(b"x\x03", libc::ISIG | libc::NOFLSH, cc),
+            None,
+            "NOFLSH would keep the prefix queued"
+        );
         assert_eq!(signal_for_frame(b"\x03\x03", libc::ISIG, cc), None);
         assert_eq!(signal_for_frame(b"a", libc::ISIG, cc), None);
         assert_eq!(signal_for_frame(b"", libc::ISIG, cc), None);
         termios.c_cc[libc::VINTR] = 0;
-        assert_eq!(signal_for_frame(b"\x00", libc::ISIG, &termios.c_cc[..]), None);
+        assert_eq!(
+            signal_for_frame(b"\x00", libc::ISIG, &termios.c_cc[..]),
+            None
+        );
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn process_stop_state_tracks_sigstop_and_sigcont() {
-        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         let pid = child.id();
         let wait_for = |want: bool| {
             // Signal delivery is asynchronous; the kernel state settles within milliseconds.
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             while process_is_stopped(pid) != want {
-                assert!(std::time::Instant::now() < deadline, "stop state never became {want}");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "stop state never became {want}"
+                );
                 std::thread::yield_now();
             }
         };
@@ -2751,8 +2959,12 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let age = last_output_age_from(now_millis - 5_000).expect("age must be set for a stamped output");
-        assert!(age >= 5_000, "age must count from the stamped output, got {age}");
+        let age =
+            last_output_age_from(now_millis - 5_000).expect("age must be set for a stamped output");
+        assert!(
+            age >= 5_000,
+            "age must count from the stamped output, got {age}"
+        );
     }
 
     #[test]
@@ -2778,18 +2990,33 @@ mod tests {
             pid: 999_999_999,
             process_group: None,
         };
-        assert!(!dead_proc.is_alive(), "non-existent process must not be alive");
+        assert!(
+            !dead_proc.is_alive(),
+            "non-existent process must not be alive"
+        );
     }
 
     #[test]
     fn pane_liveness_suspension_receipt_handover_roundtrip_matches_identity() {
-        let receipt = SuspensionReceiptWire { pid: 12345, incarnation: "owner-a".into(), actuated_at_unix_ms: 42, stop_observed: true };
-        let decoded: SuspensionReceiptWire = serde_json::from_slice(&serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let receipt = SuspensionReceiptWire {
+            pid: 12345,
+            incarnation: "owner-a".into(),
+            actuated_at_unix_ms: 42,
+            stop_observed: true,
+        };
+        let decoded: SuspensionReceiptWire =
+            serde_json::from_slice(&serde_json::to_vec(&receipt).unwrap()).unwrap();
         assert!(decoded.matches(Some(12345), Some("owner-a")));
         assert!(!decoded.matches(Some(12346), Some("owner-a")));
         assert!(!decoded.matches(Some(12345), Some("owner-b")));
-        assert_eq!(decoded.receipt().source, super::super::SuspensionSource::FerryxOwned);
-        assert_eq!(decoded.receipt().guarantee, super::super::StopGuarantee::IdentityBoundObservedStop);
+        assert_eq!(
+            decoded.receipt().source,
+            super::super::SuspensionSource::FerryxOwned
+        );
+        assert_eq!(
+            decoded.receipt().guarantee,
+            super::super::StopGuarantee::IdentityBoundObservedStop
+        );
     }
 
     #[test]
@@ -2811,7 +3038,8 @@ mod tests {
         let json = serde_json::to_string(&snapshot).expect("serialize snapshot");
         assert!(json.contains("ferryx:ws-roundtrip:test-roundtrip-id"));
         assert!(!json.contains("capability"));
-        let decoded: PtySessionSnapshot = serde_json::from_str(&json).expect("deserialize snapshot");
+        let decoded: PtySessionSnapshot =
+            serde_json::from_str(&json).expect("deserialize snapshot");
         assert_eq!(decoded, snapshot);
     }
 
@@ -3000,7 +3228,9 @@ mod windows_reader_tests {
         let (session_id, mut rx) = manager
             .spawn(CommandBuilder::new("cmd.exe"), 80, 24)
             .expect("spawn a ConPTY session");
-        let session = manager.get_session(&session_id).expect("session registered");
+        let session = manager
+            .get_session(&session_id)
+            .expect("session registered");
 
         // ARMED BEFORE THE CLOSE: the gauge is subscribed to on a blocking thread, which waits on
         // the state itself - a read the kernel owns, right now - instead of polling for it.
@@ -3040,7 +3270,9 @@ mod windows_reader_tests {
         let (session_id, mut rx) = manager
             .spawn(CommandBuilder::new("cmd.exe"), 80, 24)
             .expect("spawn a ConPTY session");
-        let session = manager.get_session(&session_id).expect("session registered");
+        let session = manager
+            .get_session(&session_id)
+            .expect("session registered");
         // ARMED BEFORE THE CLOSE, and driven off the runtime because the subscription blocks.
         assert!(
             await_session_outstanding_read(&session).await,
@@ -3052,13 +3284,19 @@ mod windows_reader_tests {
             .expect("close must be bounded")
             .expect("close must not report a reader that would not stop");
 
-        assert!(!manager.has_session(&session_id), "a closed session leaves the registry");
+        assert!(
+            !manager.has_session(&session_id),
+            "a closed session leaves the registry"
+        );
         let ended = tokio::time::timeout(Duration::from_secs(10), async {
             while rx.recv().await.is_some() {}
         })
         .await;
         assert!(ended.is_ok(), "close left the reader running");
-        assert!(session.is_reader_finished(), "close must end the session's reader");
+        assert!(
+            session.is_reader_finished(),
+            "close must end the session's reader"
+        );
     }
 
     /// A handle to a process the test does not own, opened by PID before the close so the wait
@@ -3166,7 +3404,9 @@ mod windows_reader_tests {
 #[cfg(all(test, windows))]
 async fn await_session_outstanding_read(session: &Arc<PtySession>) -> bool {
     let session = Arc::clone(session);
-    tokio::task::spawn_blocking(move || session.await_outstanding_reader_for_test(Duration::from_secs(10)))
-        .await
-        .expect("the subscription thread ends")
+    tokio::task::spawn_blocking(move || {
+        session.await_outstanding_reader_for_test(Duration::from_secs(10))
+    })
+    .await
+    .expect("the subscription thread ends")
 }

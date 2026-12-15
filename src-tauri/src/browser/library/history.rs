@@ -81,7 +81,10 @@ pub struct ClearedRange {
 /// The sync GUID of a URL: the same URL gets the same GUID on every device.
 pub fn history_guid(url: &str) -> String {
     use sha2::{Digest as _, Sha256};
-    let digest = Sha256::new().chain_update(b"ferryx-history-guid-v1\0").chain_update(url.trim().as_bytes()).finalize();
+    let digest = Sha256::new()
+        .chain_update(b"ferryx-history-guid-v1\0")
+        .chain_update(url.trim().as_bytes())
+        .finalize();
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     uuid::Builder::from_bytes(bytes).into_uuid().to_string()
@@ -130,11 +133,19 @@ fn now_ms() -> i64 {
 }
 
 fn escape_like(term: &str) -> String {
-    term.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    term.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 /// Upserts one url row and adds its visit on `conn`, which the caller wraps in a transaction.
-fn insert_row(conn: &Connection, url: &str, title: Option<&str>, visited_at: i64, count: u32) -> Result<(), HistoryError> {
+fn insert_row(
+    conn: &Connection,
+    url: &str,
+    title: Option<&str>,
+    visited_at: i64,
+    count: u32,
+) -> Result<(), HistoryError> {
     let title = title.map(str::trim).filter(|title| !title.is_empty());
     conn.execute(
         "INSERT INTO urls (url, title, visit_count, last_visited_at, guid, updated_at, device_id)
@@ -147,8 +158,13 @@ fn insert_row(conn: &Connection, url: &str, title: Option<&str>, visited_at: i64
              device_id = ''",
         params![url, title, count.max(1), visited_at, history_guid(url)],
     )?;
-    let url_id: i64 = conn.query_row("SELECT id FROM urls WHERE url = ?1", [url], |row| row.get(0))?;
-    conn.execute("INSERT INTO visits (url_id, visited_at) VALUES (?1, ?2)", params![url_id, visited_at])?;
+    let url_id: i64 = conn.query_row("SELECT id FROM urls WHERE url = ?1", [url], |row| {
+        row.get(0)
+    })?;
+    conn.execute(
+        "INSERT INTO visits (url_id, visited_at) VALUES (?1, ?2)",
+        params![url_id, visited_at],
+    )?;
     conn.execute(
         "DELETE FROM visits WHERE url_id = ?1 AND id NOT IN
              (SELECT id FROM visits WHERE url_id = ?1 ORDER BY visited_at DESC LIMIT ?2)",
@@ -204,11 +220,15 @@ impl HistoryStore {
     /// Version 0 -> 1: sync columns on `urls` (backfilled from each row), the tombstone and
     /// cleared-range tables. Additive and in one transaction, so a failure leaves version 0.
     fn migrate(&mut self) -> Result<(), HistoryError> {
-        let version: i64 = self.conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version >= SCHEMA_VERSION {
             return Ok(());
         }
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "ALTER TABLE urls ADD COLUMN guid TEXT;
              ALTER TABLE urls ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
@@ -260,7 +280,13 @@ impl HistoryStore {
         Ok(true)
     }
 
-    fn insert(&mut self, url: &str, title: Option<&str>, visited_at: i64, count: u32) -> Result<(), HistoryError> {
+    fn insert(
+        &mut self,
+        url: &str,
+        title: Option<&str>,
+        visited_at: i64,
+        count: u32,
+    ) -> Result<(), HistoryError> {
         let tx = self.conn.transaction()?;
         insert_row(&tx, url, title, visited_at, count)?;
         tx.commit()?;
@@ -295,21 +321,36 @@ impl HistoryStore {
 
     /// Newest first; `query` filters by every whitespace-separated term in url or title;
     /// `before` pages by last visit time (exclusive).
-    pub fn list(&self, query: &str, before: Option<i64>, limit: usize) -> Result<Vec<HistoryEntry>, HistoryError> {
+    pub fn list(
+        &self,
+        query: &str,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<HistoryEntry>, HistoryError> {
         let now = now_ms();
-        let terms: Vec<String> = query.split_whitespace().map(|t| format!("%{}%", escape_like(&t.to_lowercase()))).collect();
-        let mut sql = String::from("SELECT url, title, visit_count, last_visited_at FROM urls WHERE last_visited_at < ?1");
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(|t| format!("%{}%", escape_like(&t.to_lowercase())))
+            .collect();
+        let mut sql = String::from(
+            "SELECT url, title, visit_count, last_visited_at FROM urls WHERE last_visited_at < ?1",
+        );
         for index in 0..terms.len() {
             let n = index + 2;
             sql.push_str(&format!(
                 " AND (lower(url) LIKE ?{n} ESCAPE '\\' OR lower(COALESCE(title, '')) LIKE ?{n} ESCAPE '\\')"
             ));
         }
-        sql.push_str(&format!(" ORDER BY last_visited_at DESC LIMIT {}", limit.min(10_000)));
+        sql.push_str(&format!(
+            " ORDER BY last_visited_at DESC LIMIT {}",
+            limit.min(10_000)
+        ));
         let mut statement = self.conn.prepare(&sql)?;
         let mut values: Vec<rusqlite::types::Value> = vec![before.unwrap_or(i64::MAX).into()];
         values.extend(terms.into_iter().map(rusqlite::types::Value::from));
-        let rows = statement.query_map(rusqlite::params_from_iter(values), |row| Self::map_entry(row, now))?;
+        let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
+            Self::map_entry(row, now)
+        })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -317,7 +358,11 @@ impl HistoryStore {
     /// scored in the UI, which merges these with bookmarks and open tabs).
     pub fn suggest(&self, query: &str, limit: usize) -> Result<Vec<HistoryEntry>, HistoryError> {
         let mut entries = self.list(query, None, 500)?;
-        entries.sort_by(|a, b| b.frecency.total_cmp(&a.frecency).then(b.last_visited_at.cmp(&a.last_visited_at)));
+        entries.sort_by(|a, b| {
+            b.frecency
+                .total_cmp(&a.frecency)
+                .then(b.last_visited_at.cmp(&a.last_visited_at))
+        });
         entries.truncate(limit);
         Ok(entries)
     }
@@ -349,7 +394,10 @@ impl HistoryStore {
     /// their last visit and count recomputed. Returns the number of URLs removed.
     pub fn clear_range(&mut self, from: i64, to: i64) -> Result<usize, HistoryError> {
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM visits WHERE visited_at >= ?1 AND visited_at < ?2", params![from, to])?;
+        tx.execute(
+            "DELETE FROM visits WHERE visited_at >= ?1 AND visited_at < ?2",
+            params![from, to],
+        )?;
         // URLs touched in the range that kept no visit row.
         let removed = tx.execute(
             "DELETE FROM urls WHERE last_visited_at >= ?1 AND last_visited_at < ?2
@@ -378,7 +426,11 @@ impl HistoryStore {
 
     /// Live URLs visited at or after `since` (newest first, at most `limit`) plus every
     /// tombstone newer than `since`: what this device offers to sync.
-    pub fn sync_export(&self, since: i64, limit: usize) -> Result<Vec<HistoryUrlState>, HistoryError> {
+    pub fn sync_export(
+        &self,
+        since: i64,
+        limit: usize,
+    ) -> Result<Vec<HistoryUrlState>, HistoryError> {
         let mut out = Vec::new();
         {
             let mut urls = self.conn.prepare(
@@ -390,11 +442,32 @@ impl HistoryStore {
             let mut visits = self.conn.prepare(
                 "SELECT visited_at FROM visits WHERE url_id = ?1 ORDER BY visited_at DESC LIMIT ?2",
             )?;
-            type Row = (i64, Option<String>, String, Option<String>, u32, i64, String, Option<i64>);
+            type Row = (
+                i64,
+                Option<String>,
+                String,
+                Option<String>,
+                u32,
+                i64,
+                String,
+                Option<i64>,
+            );
             let rows: Vec<Row> = urls
-                .query_map(params![since, i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?))
-                })?
+                .query_map(
+                    params![since, i64::try_from(limit).unwrap_or(i64::MAX)],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                            row.get(7)?,
+                        ))
+                    },
+                )?
                 .collect::<Result<_, _>>()?;
             for (id, guid, url, title, visit_count, updated_at, device_id, deleted_at) in rows {
                 let mut times: Vec<i64> = visits
@@ -455,20 +528,24 @@ impl HistoryStore {
             )
             .optional()?;
         let Some((id, url, title, visit_count, updated_at, device_id)) = row else {
-            return Ok(tombstone.map(|(url, deleted_at, device_id)| HistoryUrlState {
-                guid: guid.to_string(),
-                url,
-                title: None,
-                visit_count: 0,
-                visits: Vec::new(),
-                updated_at: deleted_at,
-                device_id,
-                deleted_at: Some(deleted_at),
-            }));
+            return Ok(
+                tombstone.map(|(url, deleted_at, device_id)| HistoryUrlState {
+                    guid: guid.to_string(),
+                    url,
+                    title: None,
+                    visit_count: 0,
+                    visits: Vec::new(),
+                    updated_at: deleted_at,
+                    device_id,
+                    deleted_at: Some(deleted_at),
+                }),
+            );
         };
         let visits: Vec<i64> = self
             .conn
-            .prepare("SELECT visited_at FROM visits WHERE url_id = ?1 ORDER BY visited_at DESC LIMIT ?2")?
+            .prepare(
+                "SELECT visited_at FROM visits WHERE url_id = ?1 ORDER BY visited_at DESC LIMIT ?2",
+            )?
             .query_map(params![id, VISITS_PER_URL], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
         Ok(Some(HistoryUrlState {
@@ -503,8 +580,14 @@ impl HistoryStore {
     /// Writes merged sync state in one transaction: each URL's visits, title, count and
     /// tombstone become exactly `states`' values, and remote cleared ranges are recorded and
     /// applied. A URL left with no visit is removed (its tombstone, if any, stays).
-    pub fn sync_apply(&mut self, states: &[HistoryUrlState], ranges: &[ClearedRange]) -> Result<(), HistoryError> {
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    pub fn sync_apply(
+        &mut self,
+        states: &[HistoryUrlState],
+        ranges: &[ClearedRange],
+    ) -> Result<(), HistoryError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for range in ranges {
             let inserted = tx.execute(
                 "INSERT INTO cleared_ranges (id, from_ms, to_ms, created_at, device_id) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -512,7 +595,10 @@ impl HistoryStore {
                 params![range.id, range.from, range.to, range.created_at, range.device_id],
             )?;
             if inserted > 0 {
-                tx.execute("DELETE FROM visits WHERE visited_at >= ?1 AND visited_at < ?2", params![range.from, range.to])?;
+                tx.execute(
+                    "DELETE FROM visits WHERE visited_at >= ?1 AND visited_at < ?2",
+                    params![range.from, range.to],
+                )?;
                 tx.execute(
                     "DELETE FROM urls WHERE NOT EXISTS (SELECT 1 FROM visits WHERE visits.url_id = urls.id)",
                     [],
@@ -545,7 +631,11 @@ impl HistoryStore {
                 continue;
             }
             let last = state.visits.iter().copied().max().unwrap_or(0);
-            let title = state.title.as_deref().map(str::trim).filter(|title| !title.is_empty());
+            let title = state
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty());
             tx.execute(
                 "INSERT INTO urls (url, title, visit_count, last_visited_at, guid, updated_at, device_id)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -554,10 +644,19 @@ impl HistoryStore {
                      updated_at = excluded.updated_at, device_id = excluded.device_id",
                 params![url, title, state.visit_count.max(1), last, state.guid, state.updated_at, state.device_id],
             )?;
-            let url_id: i64 = tx.query_row("SELECT id FROM urls WHERE url = ?1", [url], |row| row.get(0))?;
+            let url_id: i64 = tx.query_row("SELECT id FROM urls WHERE url = ?1", [url], |row| {
+                row.get(0)
+            })?;
             tx.execute("DELETE FROM visits WHERE url_id = ?1", [url_id])?;
-            for visited_at in state.visits.iter().take(usize::try_from(VISITS_PER_URL).unwrap_or(50)) {
-                tx.execute("INSERT INTO visits (url_id, visited_at) VALUES (?1, ?2)", params![url_id, visited_at])?;
+            for visited_at in state
+                .visits
+                .iter()
+                .take(usize::try_from(VISITS_PER_URL).unwrap_or(50))
+            {
+                tx.execute(
+                    "INSERT INTO visits (url_id, visited_at) VALUES (?1, ?2)",
+                    params![url_id, visited_at],
+                )?;
             }
         }
         tx.commit()?;
@@ -566,8 +665,10 @@ impl HistoryStore {
 
     /// Drops tombstones and cleared ranges older than `before` (ms).
     pub fn prune_sync_markers(&mut self, before: i64) -> Result<(), HistoryError> {
-        self.conn.execute("DELETE FROM tombstones WHERE deleted_at < ?1", [before])?;
-        self.conn.execute("DELETE FROM cleared_ranges WHERE created_at < ?1", [before])?;
+        self.conn
+            .execute("DELETE FROM tombstones WHERE deleted_at < ?1", [before])?;
+        self.conn
+            .execute("DELETE FROM cleared_ranges WHERE created_at < ?1", [before])?;
         Ok(())
     }
 
@@ -578,7 +679,12 @@ impl HistoryStore {
             if !is_recordable_url(&visit.url) || visit.visited_at <= 0 {
                 continue;
             }
-            self.insert(visit.url.trim(), visit.title.as_deref(), visit.visited_at, visit.visit_count)?;
+            self.insert(
+                visit.url.trim(),
+                visit.title.as_deref(),
+                visit.visited_at,
+                visit.visit_count,
+            )?;
             inserted += 1;
         }
         Ok(inserted)
@@ -587,9 +693,19 @@ impl HistoryStore {
     /// One-time import guarded by meta `key`: the check, every visit and `key = stamp` commit in
     /// one transaction, so a failure leaves nothing behind and a retry starts over. Returns the
     /// rows inserted, or `None` when `key` is already set.
-    pub fn import_once(&mut self, key: &str, stamp: &str, visits: &[ImportedVisit]) -> Result<Option<usize>, HistoryError> {
-        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let done = tx.query_row("SELECT 1 FROM meta WHERE key = ?1", [key], |_| Ok(())).optional()?.is_some();
+    pub fn import_once(
+        &mut self,
+        key: &str,
+        stamp: &str,
+        visits: &[ImportedVisit],
+    ) -> Result<Option<usize>, HistoryError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let done = tx
+            .query_row("SELECT 1 FROM meta WHERE key = ?1", [key], |_| Ok(()))
+            .optional()?
+            .is_some();
         if done {
             return Ok(None);
         }
@@ -598,10 +714,19 @@ impl HistoryStore {
             if !is_recordable_url(&visit.url) || visit.visited_at <= 0 {
                 continue;
             }
-            insert_row(&tx, visit.url.trim(), visit.title.as_deref(), visit.visited_at, visit.visit_count)?;
+            insert_row(
+                &tx,
+                visit.url.trim(),
+                visit.title.as_deref(),
+                visit.visited_at,
+                visit.visit_count,
+            )?;
             inserted += 1;
         }
-        tx.execute("INSERT INTO meta (key, value) VALUES (?1, ?2)", params![key, stamp])?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+            params![key, stamp],
+        )?;
         tx.commit()?;
         Ok(Some(inserted))
     }
@@ -625,7 +750,12 @@ impl HistoryStore {
                 duplicates += 1;
                 continue;
             }
-            self.insert(url, visit.title.as_deref(), visit.visited_at, visit.visit_count)?;
+            self.insert(
+                url,
+                visit.title.as_deref(),
+                visit.visited_at,
+                visit.visit_count,
+            )?;
             inserted += 1;
         }
         Ok((inserted, duplicates))
@@ -634,7 +764,9 @@ impl HistoryStore {
     pub fn meta(&self, key: &str) -> Result<Option<String>, HistoryError> {
         Ok(self
             .conn
-            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| row.get(0))
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
             .optional()?)
     }
 

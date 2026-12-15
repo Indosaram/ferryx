@@ -112,7 +112,7 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
           <a
             href={primaryAsset.url}
             data-ferryx-location="navbar_primary"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-page rounded-l-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
+            className="inline-flex h-9 items-center gap-1.5 px-3 text-xs font-medium text-page rounded-l-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
           >
             <Download className="h-3.5 w-3.5" />
             <span>{locale.code === 'en' ? 'Download' : '下载'}</span>
@@ -122,7 +122,7 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
             onClick={toggleMenu}
             aria-label={locale.download.platform}
             aria-expanded={expanded}
-            className="inline-flex items-center px-2 py-1.5 border-l border-page/15 text-page/80 hover:text-page rounded-r-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
+            className="inline-flex h-9 items-center px-2 border-l border-page/15 text-page/80 hover:text-page rounded-r-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
           >
             <ChevronDown className={cn('h-3.5 w-3.5 transition-transform motion-reduce:transition-none', expanded && 'rotate-180')} />
           </button>

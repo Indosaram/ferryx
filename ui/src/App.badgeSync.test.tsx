@@ -239,7 +239,6 @@ describe("App badge synchronization across Dock, Inbox, and Worktrees rail", () 
     openTab: vi.fn(async () => "tab-new"),
     createBrowserTab: vi.fn(async () => "tab-browser"),
     openFilePreviewTab: vi.fn(),
-    openChangesTab: vi.fn(),
     adoptBrowserSession: vi.fn(),
     adoptBackendSession: vi.fn(),
     releaseTabsForMove: vi.fn(),

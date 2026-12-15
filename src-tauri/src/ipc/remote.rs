@@ -180,6 +180,10 @@ pub struct RemoteGatewayStatusResponse {
     /// Origins a paired device may dial without the relay, as the gateway publishes them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub route_hints: Vec<crate::paired_host::inventory::PublishedOrigin>,
+    /// Direct-path telemetry of the process that runs the direct paths (the daemon, or this
+    /// process when it owns the gateway). Empty against a daemon that predates it.
+    #[serde(default)]
+    pub direct_path: crate::paired_host::direct_metrics::DirectPathStatusResponse,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,10 +244,9 @@ pub async fn cmd_remote_status(
     manager: State<'_, Arc<RemoteGatewayManager>>,
 ) -> Result<RemoteGatewayStatusResponse, IpcError> {
     let local_ip = get_local_ip();
-    let local_insecure = crate::ipc::run_blocking(|| {
-        Ok(crate::remote::security_settings::active_insecure_modes())
-    })
-    .await?;
+    let local_insecure =
+        crate::ipc::run_blocking(|| Ok(crate::remote::security_settings::active_insecure_modes()))
+            .await?;
     let machine_attach_pubkey = crate::ipc::run_blocking(|| {
         crate::remote::attach_identity::load_or_generate_canonical_attach_identity()
             .map(|identity| identity.public_key)
@@ -289,6 +292,10 @@ pub async fn cmd_remote_status(
                 pairing_window: status.pairing_window.unwrap_or_default(),
                 machine_attach_pubkey,
                 route_hints: status.published_origins,
+                direct_path: client.direct_path_status().await.unwrap_or_else(|error| {
+                    tracing::debug!(error = %error.message, "direct-path status unavailable");
+                    Default::default()
+                }),
             })
         }
         RemoteGatewayManagerInner::State {
@@ -342,6 +349,7 @@ pub async fn cmd_remote_status(
                 insecure_modes: local_insecure,
                 machine_attach_pubkey,
                 route_hints: state.published_origins.read().clone(),
+                direct_path: crate::paired_host::direct_metrics::GLOBAL_DIRECT_METRICS.snapshot(),
             })
         }
     }
@@ -549,7 +557,9 @@ pub(crate) async fn set_device_permission(
 ) -> Result<DeviceInfo, IpcError> {
     match &manager.inner {
         RemoteGatewayManagerInner::Daemon(client) => {
-            client.remote_set_device_permission(&device_id, permission).await
+            client
+                .remote_set_device_permission(&device_id, permission)
+                .await
         }
         RemoteGatewayManagerInner::State { state, .. } => {
             let auth = Arc::clone(&state.auth_manager);
@@ -685,10 +695,7 @@ fn sanitize_published_provider_session(
     }
     let transcript_path = session.transcript_path.as_deref().and_then(|path| {
         let trimmed = path.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > 4096
-            || trimmed.chars().any(char::is_control)
-        {
+        if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_control) {
             return None;
         }
         let path = std::path::Path::new(trimmed);
@@ -809,7 +816,9 @@ pub async fn cmd_remote_set_window_focused(
     focused: bool,
 ) -> Result<(), IpcError> {
     match &manager.inner {
-        RemoteGatewayManagerInner::Daemon(client) => client.remote_set_window_focused(focused).await,
+        RemoteGatewayManagerInner::Daemon(client) => {
+            client.remote_set_window_focused(focused).await
+        }
         RemoteGatewayManagerInner::State { state, .. } => {
             state.set_desktop_window_focused(focused);
             Ok(())

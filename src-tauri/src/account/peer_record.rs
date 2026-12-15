@@ -156,11 +156,14 @@ pub(crate) mod test_support {
         let tmp = tempfile::tempdir().unwrap();
         let mut store = AccountStore::load(tmp.path()).unwrap();
         for (index, (owner, machine_id, public_key)) in machines.iter().enumerate() {
-            store.users.entry(owner.to_string()).or_insert_with(|| UserRecord {
-                user_id: owner.to_string(),
-                email: format!("{owner}@test.local"),
-                created_at: 1,
-            });
+            store
+                .users
+                .entry(owner.to_string())
+                .or_insert_with(|| UserRecord {
+                    user_id: owner.to_string(),
+                    email: format!("{owner}@test.local"),
+                    created_at: 1,
+                });
             store.machines.insert(
                 format!("rec-{machine_id}"),
                 MachineRecord {
@@ -179,7 +182,9 @@ pub(crate) mod test_support {
             );
         }
         store.save(tmp.path()).unwrap();
-        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            tmp.path().join("mail"),
+        ));
         let state = Arc::new(crate::account::service::AccountState::new(
             tmp.path(),
             "https://relay.test",
@@ -242,7 +247,9 @@ mod route_tests {
         target: &str,
         caller: Option<(&crate::remote::auth::MachineIdentity, &str)>,
     ) -> (u16, serde_json::Value) {
-        let mut builder = http().get(format!("{origin}/api/account/v1/machines/{target}/peer-record"));
+        let mut builder = http().get(format!(
+            "{origin}/api/account/v1/machines/{target}/peer-record"
+        ));
         if let Some((identity, nonce_target)) = caller {
             let ts = now_secs();
             let nonce = peer_record_auth_nonce(&identity.machine_id, nonce_target);
@@ -252,14 +259,24 @@ mod route_tests {
                 .header(PEER_AUTH_TS_HEADER, ts.to_string())
                 .header(PEER_AUTH_SIG_HEADER, sig);
         }
-        let response = tokio::time::timeout(LIMIT, builder.send()).await.expect("bounded").unwrap();
+        let response = tokio::time::timeout(LIMIT, builder.send())
+            .await
+            .expect("bounded")
+            .unwrap();
         let status = response.status().as_u16();
-        (status, response.json().await.unwrap_or(serde_json::Value::Null))
+        (
+            status,
+            response.json().await.unwrap_or(serde_json::Value::Null),
+        )
     }
 
     #[tokio::test]
     async fn peer_record_route_enforces_machine_auth_and_owner() {
-        let (a, b, c) = (identity("mach-a", 21), identity("mach-b", 22), identity("mach-c", 23));
+        let (a, b, c) = (
+            identity("mach-a", 21),
+            identity("mach-b", 22),
+            identity("mach-c", 23),
+        );
         let fx = spawn_account(&[
             ("user-1", "mach-a", &a.public_key),
             ("user-1", "mach-b", &b.public_key),
@@ -300,7 +317,8 @@ mod route_tests {
         let (status, body) = request(&fx.origin, "mach-b", Some((&a, "mach-b"))).await;
         assert_eq!(status, 200, "{body}");
         let record = body["record"].as_str().unwrap();
-        let claims = verify_peer_record(&fx.account_public_key, "mach-b", record, now_secs()).unwrap();
+        let claims =
+            verify_peer_record(&fx.account_public_key, "mach-b", record, now_secs()).unwrap();
         assert_eq!(claims.public_key, b.public_key);
         assert_eq!(claims.owner_key, "user-1");
         assert_eq!(claims.enrollment_epoch, 2);
@@ -308,7 +326,6 @@ mod route_tests {
         assert!(verify_peer_record(&fx.account_public_key, "mach-a", record, now_secs()).is_none());
     }
 }
-
 
 #[cfg(test)]
 mod tests {

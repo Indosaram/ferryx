@@ -613,11 +613,8 @@ impl X11InputInjector {
             InputEventType::ScrollWheel => {
                 // Wire scroll is in browser pixels (positive dy scrolls content
                 // down, as on uinput and Windows); X11 has only whole notches.
-                let (dx, dy) = x11_wheel_notches(
-                    &mut self.wheel_remainder,
-                    event.scroll_dx,
-                    event.scroll_dy,
-                );
+                let (dx, dy) =
+                    x11_wheel_notches(&mut self.wheel_remainder, event.scroll_dx, event.scroll_dy);
                 let steps_y = dy.abs().clamp(0, 10);
                 let btn_y = if dy < 0 { 4u32 } else { 5u32 };
                 for _ in 0..steps_y {
@@ -652,7 +649,9 @@ impl X11InputInjector {
                 }
             }
             InputEventType::FlagsChanged => {
-                let actions = self.modifiers.flags_changed(event.key_code, event.modifiers);
+                let actions = self
+                    .modifiers
+                    .flags_changed(event.key_code, event.modifiers);
                 self.apply_modifiers(&actions);
             }
             InputEventType::UnicodeChar => {

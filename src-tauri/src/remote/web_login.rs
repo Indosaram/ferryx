@@ -213,7 +213,9 @@ impl HmacKeyRing {
                 "web login signing key file holds an invalid key",
             )
         };
-        let bytes = STANDARD.decode(persisted.key.as_bytes()).map_err(|_| invalid())?;
+        let bytes = STANDARD
+            .decode(persisted.key.as_bytes())
+            .map_err(|_| invalid())?;
         let key: [u8; HMAC_KEY_BYTES] = bytes.try_into().map_err(|_| invalid())?;
         Ok(Self {
             key_id: persisted.key_id,
@@ -373,8 +375,7 @@ impl std::fmt::Debug for WebSessionClaims {
 
 impl WebSessionClaims {
     fn issue(device_id: String, bound_port: u16, now_ms: u64) -> Self {
-        let absolute_expires_at_ms =
-            now_ms.saturating_add(WEB_SESSION_ABSOLUTE_TTL_SECS * 1000);
+        let absolute_expires_at_ms = now_ms.saturating_add(WEB_SESSION_ABSOLUTE_TTL_SECS * 1000);
         Self {
             device_id,
             bound_port,
@@ -416,9 +417,8 @@ pub fn csrf_cookie_name(bound_port: u16) -> String {
 
 /// Signs `claims` as `v1.<key_id>.<payload_b64>.<sig_b64>`.
 pub fn sign_session_cookie(ring: &HmacKeyRing, claims: &WebSessionClaims) -> String {
-    let payload = URL_SAFE_NO_PAD.encode(
-        serde_json::to_vec(claims).expect("session claims always serialize to JSON"),
-    );
+    let payload = URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(claims).expect("session claims always serialize to JSON"));
     let signed = format!("{COOKIE_VERSION}.{}.{payload}", ring.key_id);
     let mut mac = ring.mac();
     mac.update(signed.as_bytes());
@@ -720,7 +720,8 @@ impl WebLoginService {
         device_id: &str,
         bound_port: u16,
     ) -> Result<MintedTicket, TicketMintError> {
-        self.tickets.mint(device_id, bound_port, self.clock.now_ms())
+        self.tickets
+            .mint(device_id, bound_port, self.clock.now_ms())
     }
 
     /// [`extract_cookie_or_bearer`] against the active key and the current time. Never touches
@@ -977,7 +978,10 @@ impl WebLoginRouteState {
             return guard_rejection(error);
         }
         let Ok(request) = serde_json::from_slice::<ExchangeRequest>(body) else {
-            return reject(StatusCode::BAD_REQUEST, "Expected a JSON body with a ticket");
+            return reject(
+                StatusCode::BAD_REQUEST,
+                "Expected a JSON body with a ticket",
+            );
         };
         let now_ms = self.service.now_ms();
         let device_id = match self
@@ -1304,7 +1308,11 @@ mod tests {
             .0;
         let expected_hash = STANDARD.encode(Sha256::digest(script.as_bytes()));
         assert!(csp.contains(&format!("script-src 'sha256-{expected_hash}'")));
-        assert_eq!(html.matches("<script").count(), 1, "exactly one inline script");
+        assert_eq!(
+            html.matches("<script").count(),
+            1,
+            "exactly one inline script"
+        );
         let scrub = script
             .find("history.replaceState(null, \"\", \"/__ferryx/web\")")
             .unwrap();
@@ -1324,8 +1332,7 @@ mod tests {
             .iter()
             .find(|cookie| cookie.starts_with(&session_cookie_name(PORT)))
             .unwrap();
-        assert!(session_header
-            .ends_with("; HttpOnly; SameSite=Strict; Path=/; Max-Age=3600"));
+        assert!(session_header.ends_with("; HttpOnly; SameSite=Strict; Path=/; Max-Age=3600"));
         let csrf_header = cookies
             .iter()
             .find(|cookie| cookie.starts_with(&csrf_cookie_name(PORT)))
@@ -1339,7 +1346,10 @@ mod tests {
         let csrf_pair = cookie_pair(&cookies, &csrf_cookie_name(PORT));
         assert!(pair_value(&session_pair).starts_with("v1.1."));
         let exchanged = body_json(exchanged).await;
-        assert_eq!(exchanged["csrfToken"].as_str().unwrap(), pair_value(&csrf_pair));
+        assert_eq!(
+            exchanged["csrfToken"].as_str().unwrap(),
+            pair_value(&csrf_pair)
+        );
 
         // Session status from an empty browser storage: the cookie alone authenticates.
         let session = state.session_status_response(
@@ -1352,7 +1362,10 @@ mod tests {
         assert_eq!(session["authenticated"], true);
         assert_eq!(session["mode"], "cookie");
         assert_eq!(session["deviceId"], DEVICE_ID);
-        assert_eq!(session["csrfToken"].as_str().unwrap(), pair_value(&csrf_pair));
+        assert_eq!(
+            session["csrfToken"].as_str().unwrap(),
+            pair_value(&csrf_pair)
+        );
         assert_eq!(
             session["expiresAtMs"].as_u64().unwrap(),
             START_MS + WEB_SESSION_IDLE_TTL_SECS * 1000
@@ -1377,10 +1390,8 @@ mod tests {
         }
 
         // Logout clears both cookies.
-        let logout = state.logout_response(
-            loopback(),
-            &headers(&[("host", HOST), ("origin", ORIGIN)]),
-        );
+        let logout =
+            state.logout_response(loopback(), &headers(&[("host", HOST), ("origin", ORIGIN)]));
         assert_eq!(logout.status(), StatusCode::NO_CONTENT);
         let cleared = set_cookies(&logout);
         assert_eq!(cleared.len(), 2);
@@ -1498,7 +1509,10 @@ mod tests {
         ] {
             let response = state.session_status_response(
                 loopback(),
-                &headers(&[("host", bad_host.as_str()), ("cookie", session_pair.as_str())]),
+                &headers(&[
+                    ("host", bad_host.as_str()),
+                    ("cookie", session_pair.as_str()),
+                ]),
             );
             assert_eq!(response.status(), StatusCode::FORBIDDEN, "{bad_host}");
         }
@@ -1621,7 +1635,10 @@ mod tests {
             "wrong CSRF header"
         );
         assert_eq!(
-            write(&[("origin", "https://evil.example"), (CSRF_HEADER, csrf.as_str())]),
+            write(&[
+                ("origin", "https://evil.example"),
+                (CSRF_HEADER, csrf.as_str())
+            ]),
             Err(WebAuthRejection::Forbidden),
             "cross-origin write"
         );
@@ -1630,7 +1647,10 @@ mod tests {
             Err(WebAuthRejection::Forbidden),
             "write without Origin"
         );
-        assert_eq!(write(&[("origin", ORIGIN), (CSRF_HEADER, csrf.as_str())]), Ok(()));
+        assert_eq!(
+            write(&[("origin", ORIGIN), (CSRF_HEADER, csrf.as_str())]),
+            Ok(())
+        );
         for method in [Method::PUT, Method::PATCH, Method::DELETE] {
             let map = headers(&[
                 ("host", HOST),
@@ -1717,7 +1737,10 @@ mod tests {
             false,
             &headers(&[
                 ("host", format!("127.0.0.1:{other_port}").as_str()),
-                ("cookie", format!("{}={value}", session_cookie_name(other_port)).as_str()),
+                (
+                    "cookie",
+                    format!("{}={value}", session_cookie_name(other_port)).as_str(),
+                ),
             ]),
             other_port,
             &ring,
@@ -1765,15 +1788,15 @@ mod tests {
         let (state, clock) = fixture();
         let (session_pair, _) = login(&state);
         let status = |pair: &str| {
-            state.session_status_response(
-                loopback(),
-                &headers(&[("host", HOST), ("cookie", pair)]),
-            )
+            state.session_status_response(loopback(), &headers(&[("host", HOST), ("cookie", pair)]))
         };
 
         // Idle for just over an hour: expired.
         clock.advance_secs(WEB_SESSION_IDLE_TTL_SECS + 1);
-        assert_eq!(status(session_pair.as_str()).status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            status(session_pair.as_str()).status(),
+            StatusCode::UNAUTHORIZED
+        );
 
         // Used every 50 minutes, the cookie keeps sliding until the 12-hour cap.
         let (mut current, _) = login(&state);
@@ -1830,7 +1853,11 @@ mod tests {
         assert_ne!(after.ring.read().key, first_key);
         assert_eq!(after.ring.read().rotated_at_ms(), START_MS);
 
-        std::fs::write(&path, b"{\"keyId\":3,\"rotatedAtMs\":0,\"key\":\"c2hvcnQ=\"}").unwrap();
+        std::fs::write(
+            &path,
+            b"{\"keyId\":3,\"rotatedAtMs\":0,\"key\":\"c2hvcnQ=\"}",
+        )
+        .unwrap();
         assert!(WebLoginService::load_or_create(path, clock).is_err());
     }
 }

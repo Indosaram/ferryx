@@ -87,7 +87,10 @@ pub async fn close_fully(pool: &SqlitePool) {
         }
         tokio::time::sleep(CLOSE_ROUND_PAUSE).await;
     }
-    tracing::warn!(open = pool.size(), "hub database pool still has open connections after close");
+    tracing::warn!(
+        open = pool.size(),
+        "hub database pool still has open connections after close"
+    );
 }
 
 const CLOSE_ROUNDS: usize = 200;
@@ -319,7 +322,10 @@ mod tests {
             pool.close().await;
             rewritten += 1;
         }
-        assert!(rewritten >= 1, "at least one line-ending variant differs from the embedded text");
+        assert!(
+            rewritten >= 1,
+            "at least one line-ending variant differs from the embedded text"
+        );
     }
 
     /// A checksum of genuinely different SQL is still reported as a modified migration.
@@ -331,7 +337,9 @@ mod tests {
         let modified = sha384(&format!("{}\n-- modified\n", first.sql));
         set_checksum(&pool, 1, &modified).await;
 
-        migrate(&pool).await.expect_err("a modified migration is still detected");
+        migrate(&pool)
+            .await
+            .expect_err("a modified migration is still detected");
         assert_eq!(stored_checksum(&pool, 1).await, modified);
         pool.close().await;
     }
@@ -498,7 +506,9 @@ mod tests {
                 .map(|_| {
                     let pool = pool.clone();
                     tokio::spawn(async move {
-                        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sqlite_master").fetch_one(&pool).await
+                        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sqlite_master")
+                            .fetch_one(&pool)
+                            .await
                     })
                 })
                 .collect();
@@ -512,9 +522,15 @@ mod tests {
             )
             .await
             .unwrap();
-            let mode: String = sqlx::query_scalar("PRAGMA journal_mode=DELETE").fetch_one(&mut conn).await.unwrap();
+            let mode: String = sqlx::query_scalar("PRAGMA journal_mode=DELETE")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
             assert_eq!(mode.to_ascii_lowercase(), "delete", "round {round}");
-            let back: String = sqlx::query_scalar("PRAGMA journal_mode=WAL").fetch_one(&mut conn).await.unwrap();
+            let back: String = sqlx::query_scalar("PRAGMA journal_mode=WAL")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
             assert_eq!(back.to_ascii_lowercase(), "wal", "round {round}");
             sqlx::Connection::close(conn).await.unwrap();
         }

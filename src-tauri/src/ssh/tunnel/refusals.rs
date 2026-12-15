@@ -25,12 +25,14 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::daemon::protocol::{DaemonResponse, SSH_TUNNEL_CAPABILITY, TunnelStartRequest};
-    use crate::daemon::server::{ConnectionTransport, Target, capability_vector, is_local_transport};
+    use crate::daemon::protocol::{DaemonResponse, TunnelStartRequest, SSH_TUNNEL_CAPABILITY};
+    use crate::daemon::server::{
+        capability_vector, is_local_transport, ConnectionTransport, Target,
+    };
     use crate::daemon::tunnel_dispatch::{TunnelDispatch, TunnelPaths};
-    use crate::ipc::IpcErrorCode;
     use crate::ipc::ssh_tunnel::Refusal;
-    use crate::ssh::master::{ConnectionKey, client_reuse_args, master_args};
+    use crate::ipc::IpcErrorCode;
+    use crate::ssh::master::{client_reuse_args, master_args, ConnectionKey};
     use crate::ssh::tunnel::{TunnelSpec, TunnelSpecId};
     use crate::ssh::{SshAuthMethod, SshHost, SshHostSource};
     use std::path::Path;
@@ -115,7 +117,10 @@ mod tests {
         assert_eq!(details["missingFacility"], "control_socket");
         // No child was spawned, so no runtime record and no sidecar exist; and the
         // refusal precedes the store, so the definitions file was never created.
-        assert!(!definitions.exists(), "a refused start writes no definition");
+        assert!(
+            !definitions.exists(),
+            "a refused start writes no definition"
+        );
         assert!(
             !directory.path().join("ssh_tunnel_runtimes.json").exists(),
             "a refused start spawns no child, so no runtime record exists"
@@ -142,7 +147,10 @@ mod tests {
         // (1) The daemon-side predicate, passed a peer. A paired peer is not local,
         // and that is precisely what removes the capability from the vector.
         let paired = ConnectionTransport::Paired;
-        assert!(!is_local_transport(paired), "a paired connection is not the local socket");
+        assert!(
+            !is_local_transport(paired),
+            "a paired connection is not the local socket"
+        );
         assert!(is_local_transport(ConnectionTransport::Local));
         assert!(
             !capability_vector(is_local_transport(paired), Target::Unix)
@@ -228,7 +236,10 @@ mod tests {
             forward_flags(&interactive.args)
         );
         assert!(
-            !interactive.args.iter().any(|arg| arg == "ClearAllForwardings=yes"),
+            !interactive
+                .args
+                .iter()
+                .any(|arg| arg == "ClearAllForwardings=yes"),
             "clear-all is scoped to the non-interactive path"
         );
 

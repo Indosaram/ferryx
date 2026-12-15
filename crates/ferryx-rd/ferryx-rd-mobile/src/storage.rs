@@ -131,9 +131,7 @@ impl MobilePairingStore {
 
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     pub fn default_keychain() -> Self {
-        Self::new(Box::new(IosKeychainStorage::new(
-            "app.ferryx.rd.pairing",
-        )))
+        Self::new(Box::new(IosKeychainStorage::new("app.ferryx.rd.pairing")))
     }
 
     #[cfg(not(any(target_os = "ios", target_os = "macos")))]

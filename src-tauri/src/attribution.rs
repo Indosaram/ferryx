@@ -128,7 +128,9 @@ pub fn score_commit(
                 continue;
             }
             let record = tokens.get(token);
-            let session_id = record.map(|record| record.session_id.clone()).filter(|id| !id.is_empty());
+            let session_id = record
+                .map(|record| record.session_id.clone())
+                .filter(|id| !id.is_empty());
             if let Some(session) = &session_id {
                 if !attributed_sessions.insert(session.clone()) {
                     continue;
@@ -227,7 +229,10 @@ fn path_matches(stamp: &str, file: &str) -> bool {
 }
 
 pub fn is_attribution_token(text: &str) -> bool {
-    text.len() == TOKEN_LEN && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    text.len() == TOKEN_LEN
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn is_agent_char(c: char) -> bool {
@@ -292,7 +297,9 @@ pub struct CompanionCommitOwnerLookup {
 
 impl CompanionCommitOwnerLookup {
     pub fn open(path: PathBuf) -> Result<Self, String> {
-        CompanionStateStore::open(path).map(|store| Self { store }).map_err(|error| error.to_string())
+        CompanionStateStore::open(path)
+            .map(|store| Self { store })
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -309,7 +316,11 @@ impl CommitOwnerLookup for CompanionCommitOwnerLookup {
                     .get(&token)
                     .and_then(|record| public_label(&record.actor_id, is_agent_char));
                 // The companion record carries no provider-reported model, so none is published.
-                Ok(CommitOwner { token, public_model: None, agent })
+                Ok(CommitOwner {
+                    token,
+                    public_model: None,
+                    agent,
+                })
             })
             .map_err(|error| error.to_string())
     }
@@ -352,7 +363,9 @@ fn stdout_of(output: std::process::Output) -> Result<String, WhyError> {
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
-        Err(WhyError::Git(String::from_utf8_lossy(&output.stderr).trim().to_string()))
+        Err(WhyError::Git(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ))
     }
 }
 
@@ -364,7 +377,9 @@ fn trailer_tokens(message: &str) -> Vec<String> {
         .lines()
         .filter_map(|line| {
             let (key, value) = line.split_once(':')?;
-            key.trim().eq_ignore_ascii_case(ATTRIBUTION_TRAILER).then(|| value.trim().to_string())
+            key.trim()
+                .eq_ignore_ascii_case(ATTRIBUTION_TRAILER)
+                .then(|| value.trim().to_string())
         })
         .filter(|token| is_attribution_token(token))
         .collect()
@@ -383,24 +398,74 @@ fn note_tokens(note: &str) -> Vec<String> {
 /// Reads `sha` from the repository at `repo`. Blocking: runs git.
 pub fn read_commit(git: &OsStr, repo: &Path, sha: &str) -> Result<CommitInfo, WhyError> {
     let sha = sha.trim();
-    if sha.is_empty() || sha.starts_with('-') || sha.len() > 256 || sha.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(WhyError::InvalidRequest(format!("invalid commit name {sha:?}")));
+    if sha.is_empty()
+        || sha.starts_with('-')
+        || sha.len() > 256
+        || sha.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(WhyError::InvalidRequest(format!(
+            "invalid commit name {sha:?}"
+        )));
     }
-    if !run_git(git, repo, &["rev-parse", "--git-dir"])?.status.success() {
+    if !run_git(git, repo, &["rev-parse", "--git-dir"])?
+        .status
+        .success()
+    {
         return Err(WhyError::NotAGitRepository(repo.display().to_string()));
     }
-    let resolved = run_git(git, repo, &["rev-parse", "--verify", "--quiet", &format!("{sha}^{{commit}}")])?;
+    let resolved = run_git(
+        git,
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{sha}^{{commit}}"),
+        ],
+    )?;
     if !resolved.status.success() {
         return Err(WhyError::NotFound(sha.to_string()));
     }
     let full = String::from_utf8_lossy(&resolved.stdout).trim().to_string();
-    let header = stdout_of(run_git(git, repo, &["show", "-s", "--format=%ct%x00%B", &full])?)?;
+    let header = stdout_of(run_git(
+        git,
+        repo,
+        &["show", "-s", "--format=%ct%x00%B", &full],
+    )?)?;
     let (seconds, message) = header.split_once('\0').unwrap_or((header.as_str(), ""));
-    let seconds: u64 = seconds.trim().parse().map_err(|_| WhyError::Git(format!("unreadable commit time {seconds:?}")))?;
-    let listed = stdout_of(run_git(git, repo, &["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--root", "-z", &full])?)?;
-    let files: BTreeSet<String> = listed.split('\0').filter(|path| !path.is_empty()).map(str::to_string).collect();
-    let note = run_git(git, repo, &["notes", &format!("--ref={NOTES_REF}"), "show", &full])?;
-    let note_tokens = if note.status.success() { note_tokens(&String::from_utf8_lossy(&note.stdout)) } else { Vec::new() };
+    let seconds: u64 = seconds
+        .trim()
+        .parse()
+        .map_err(|_| WhyError::Git(format!("unreadable commit time {seconds:?}")))?;
+    let listed = stdout_of(run_git(
+        git,
+        repo,
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "-m",
+            "--root",
+            "-z",
+            &full,
+        ],
+    )?)?;
+    let files: BTreeSet<String> = listed
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect();
+    let note = run_git(
+        git,
+        repo,
+        &["notes", &format!("--ref={NOTES_REF}"), "show", &full],
+    )?;
+    let note_tokens = if note.status.success() {
+        note_tokens(&String::from_utf8_lossy(&note.stdout))
+    } else {
+        Vec::new()
+    };
     Ok(CommitInfo {
         sha: full,
         committed_at_ms: seconds.saturating_mul(1000),
@@ -411,21 +476,49 @@ pub fn read_commit(git: &OsStr, repo: &Path, sha: &str) -> Result<CommitInfo, Wh
 }
 
 /// `ferryx why`: reads the commit and the companion state at `state_path`, then scores. Blocking.
-pub fn why(git: &OsStr, repo: &Path, sha: &str, state_path: &Path, window_ms: u64) -> Result<WhyReport, WhyError> {
+pub fn why(
+    git: &OsStr,
+    repo: &Path,
+    sha: &str,
+    state_path: &Path,
+    window_ms: u64,
+) -> Result<WhyReport, WhyError> {
     let commit = read_commit(git, repo, sha)?;
     let state = read_companion_state(state_path)?;
-    let candidates = score_commit(&commit, &state.attribution_tokens, &state.session_file_edits, window_ms);
-    Ok(WhyReport { sha: commit.sha, committed_at_ms: commit.committed_at_ms, files: commit.files, candidates })
+    let candidates = score_commit(
+        &commit,
+        &state.attribution_tokens,
+        &state.session_file_edits,
+        window_ms,
+    );
+    Ok(WhyReport {
+        sha: commit.sha,
+        committed_at_ms: commit.committed_at_ms,
+        files: commit.files,
+        candidates,
+    })
 }
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
-pub async fn cmd_attribution_why(repo: String, sha: String) -> Result<WhyReport, crate::ipc::IpcError> {
+pub async fn cmd_attribution_why(
+    repo: String,
+    sha: String,
+) -> Result<WhyReport, crate::ipc::IpcError> {
     use crate::ipc::{IpcError, IpcErrorCode};
     crate::ipc::run_blocking(move || {
         let data = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
-            .ok_or_else(|| IpcError::new(IpcErrorCode::IoError, "Ferryx data directory unavailable"))?;
-        why(OsStr::new("git"), Path::new(&repo), &sha, &companion_state_path(&data), DEFAULT_WINDOW_MS).map_err(|error| {
+            .ok_or_else(|| {
+                IpcError::new(IpcErrorCode::IoError, "Ferryx data directory unavailable")
+            })?;
+        why(
+            OsStr::new("git"),
+            Path::new(&repo),
+            &sha,
+            &companion_state_path(&data),
+            DEFAULT_WINDOW_MS,
+        )
+        .map_err(|error| {
             let code = match error {
                 WhyError::NotFound(_) => IpcErrorCode::NotFound,
                 WhyError::InvalidRequest(_) => IpcErrorCode::InvalidRequest,
@@ -458,13 +551,33 @@ mod tests {
 
     fn tokens() -> BTreeMap<String, AttributionRecord> {
         BTreeMap::from([
-            (TOKEN_A.to_string(), AttributionRecord { session_id: "session-a".into(), actor_id: "claude".into(), issued_at_ms: 1, expires_at_ms: None }),
-            (TOKEN_B.to_string(), AttributionRecord { session_id: "session-b".into(), actor_id: String::new(), issued_at_ms: 1, expires_at_ms: None }),
+            (
+                TOKEN_A.to_string(),
+                AttributionRecord {
+                    session_id: "session-a".into(),
+                    actor_id: "claude".into(),
+                    issued_at_ms: 1,
+                    expires_at_ms: None,
+                },
+            ),
+            (
+                TOKEN_B.to_string(),
+                AttributionRecord {
+                    session_id: "session-b".into(),
+                    actor_id: String::new(),
+                    issued_at_ms: 1,
+                    expires_at_ms: None,
+                },
+            ),
         ])
     }
 
     fn stamp(path: &str, token: &str, edited_at_ms: u64) -> FileEditStamp {
-        FileEditStamp { path: path.into(), attribution_token: token.into(), edited_at_ms }
+        FileEditStamp {
+            path: path.into(),
+            attribution_token: token.into(),
+            edited_at_ms,
+        }
     }
 
     fn close(actual: f64, expected: f64) -> bool {
@@ -491,26 +604,54 @@ mod tests {
         let mut info = commit(&["a.rs"]);
         info.trailer_tokens = vec![TOKEN_A.into()];
         info.note_tokens = vec![TOKEN_A.into(), TOKEN_B.into()];
-        let edits = BTreeMap::from([("session-a".to_string(), vec![stamp("a.rs", TOKEN_A, COMMIT_MS)])]);
+        let edits = BTreeMap::from([(
+            "session-a".to_string(),
+            vec![stamp("a.rs", TOKEN_A, COMMIT_MS)],
+        )]);
         let ranked = score_commit(&info, &tokens(), &edits, DEFAULT_WINDOW_MS);
         assert_eq!(ranked.len(), 2);
-        assert_eq!((ranked[0].session_id.as_deref(), ranked[0].source), (Some("session-a"), AttributionSource::Trailer));
-        assert_eq!((ranked[1].session_id.as_deref(), ranked[1].source), (Some("session-b"), AttributionSource::Note));
+        assert_eq!(
+            (ranked[0].session_id.as_deref(), ranked[0].source),
+            (Some("session-a"), AttributionSource::Trailer)
+        );
+        assert_eq!(
+            (ranked[1].session_id.as_deref(), ranked[1].source),
+            (Some("session-b"), AttributionSource::Note)
+        );
         assert!(ranked.iter().all(|candidate| candidate.confidence == 1.0));
     }
 
     #[test]
     fn partial_overlap_scores_eighty_percent_of_the_share_plus_fifteen() {
         // Given a session that edited one of a commit's two files, by absolute path, 10 s earlier.
-        let edits = BTreeMap::from([("session-b".to_string(), vec![stamp("/home/dev/repo/src/a.rs", TOKEN_B, COMMIT_MS - 10_000)])]);
+        let edits = BTreeMap::from([(
+            "session-b".to_string(),
+            vec![stamp(
+                "/home/dev/repo/src/a.rs",
+                TOKEN_B,
+                COMMIT_MS - 10_000,
+            )],
+        )]);
         // When the commit is scored.
-        let ranked = score_commit(&commit(&["src/a.rs", "src/b.rs"]), &tokens(), &edits, DEFAULT_WINDOW_MS);
+        let ranked = score_commit(
+            &commit(&["src/a.rs", "src/b.rs"]),
+            &tokens(),
+            &edits,
+            DEFAULT_WINDOW_MS,
+        );
         // Then the score is 0.8 * 0.5 + 0.15 with the evidence attached.
         assert_eq!(ranked.len(), 1);
-        assert!(close(ranked[0].confidence, 0.55), "{}", ranked[0].confidence);
+        assert!(
+            close(ranked[0].confidence, 0.55),
+            "{}",
+            ranked[0].confidence
+        );
         assert_eq!(ranked[0].source, AttributionSource::FileOverlap);
         assert_eq!(ranked[0].token.as_deref(), Some(TOKEN_B));
-        assert_eq!(ranked[0].evidence.matched_files, vec!["src/a.rs".to_string()]);
+        assert_eq!(
+            ranked[0].evidence.matched_files,
+            vec!["src/a.rs".to_string()]
+        );
         assert_eq!(ranked[0].evidence.delta_ms, Some(10_000));
         assert_eq!(ranked[0].evidence.session_alive, None);
     }
@@ -518,10 +659,24 @@ mod tests {
     #[test]
     fn full_overlap_is_capped_below_an_exact_match_and_ranked_first() {
         let edits = BTreeMap::from([
-            ("session-a".to_string(), vec![stamp("a.rs", TOKEN_A, COMMIT_MS), stamp("b.rs", TOKEN_A, COMMIT_MS + 60_000)]),
-            ("session-b".to_string(), vec![stamp("b.rs", TOKEN_B, COMMIT_MS - 1)]),
+            (
+                "session-a".to_string(),
+                vec![
+                    stamp("a.rs", TOKEN_A, COMMIT_MS),
+                    stamp("b.rs", TOKEN_A, COMMIT_MS + 60_000),
+                ],
+            ),
+            (
+                "session-b".to_string(),
+                vec![stamp("b.rs", TOKEN_B, COMMIT_MS - 1)],
+            ),
         ]);
-        let ranked = score_commit(&commit(&["a.rs", "b.rs"]), &tokens(), &edits, DEFAULT_WINDOW_MS);
+        let ranked = score_commit(
+            &commit(&["a.rs", "b.rs"]),
+            &tokens(),
+            &edits,
+            DEFAULT_WINDOW_MS,
+        );
         assert_eq!(ranked.len(), 2);
         assert_eq!(ranked[0].session_id.as_deref(), Some("session-a"));
         assert_eq!(ranked[0].confidence, 0.95);
@@ -533,28 +688,58 @@ mod tests {
     fn edits_outside_the_window_score_nothing() {
         let edits = BTreeMap::from([(
             "session-a".to_string(),
-            vec![stamp("a.rs", TOKEN_A, COMMIT_MS - DEFAULT_WINDOW_MS - 1), stamp("a.rs", TOKEN_A, COMMIT_MS + FUTURE_SLACK_MS + 1)],
+            vec![
+                stamp("a.rs", TOKEN_A, COMMIT_MS - DEFAULT_WINDOW_MS - 1),
+                stamp("a.rs", TOKEN_A, COMMIT_MS + FUTURE_SLACK_MS + 1),
+            ],
         )]);
         assert!(score_commit(&commit(&["a.rs"]), &tokens(), &edits, DEFAULT_WINDOW_MS).is_empty());
         // The window edges themselves are inside.
-        let edges = BTreeMap::from([("session-a".to_string(), vec![stamp("a.rs", TOKEN_A, COMMIT_MS - DEFAULT_WINDOW_MS)])]);
-        assert_eq!(score_commit(&commit(&["a.rs"]), &tokens(), &edges, DEFAULT_WINDOW_MS).len(), 1);
+        let edges = BTreeMap::from([(
+            "session-a".to_string(),
+            vec![stamp("a.rs", TOKEN_A, COMMIT_MS - DEFAULT_WINDOW_MS)],
+        )]);
+        assert_eq!(
+            score_commit(&commit(&["a.rs"]), &tokens(), &edges, DEFAULT_WINDOW_MS).len(),
+            1
+        );
     }
 
     #[test]
     fn unrelated_files_and_suffix_lookalikes_do_not_match() {
-        let edits = BTreeMap::from([("session-a".to_string(), vec![stamp("/repo/notlib.rs", TOKEN_A, COMMIT_MS)])]);
-        assert!(score_commit(&commit(&["lib.rs"]), &tokens(), &edits, DEFAULT_WINDOW_MS).is_empty());
-        let windows = BTreeMap::from([("session-a".to_string(), vec![stamp(r"C:\repo\src\lib.rs", TOKEN_A, COMMIT_MS)])]);
-        assert_eq!(score_commit(&commit(&["src/lib.rs"]), &tokens(), &windows, DEFAULT_WINDOW_MS).len(), 1);
+        let edits = BTreeMap::from([(
+            "session-a".to_string(),
+            vec![stamp("/repo/notlib.rs", TOKEN_A, COMMIT_MS)],
+        )]);
+        assert!(
+            score_commit(&commit(&["lib.rs"]), &tokens(), &edits, DEFAULT_WINDOW_MS).is_empty()
+        );
+        let windows = BTreeMap::from([(
+            "session-a".to_string(),
+            vec![stamp(r"C:\repo\src\lib.rs", TOKEN_A, COMMIT_MS)],
+        )]);
+        assert_eq!(
+            score_commit(
+                &commit(&["src/lib.rs"]),
+                &tokens(),
+                &windows,
+                DEFAULT_WINDOW_MS
+            )
+            .len(),
+            1
+        );
     }
 
     #[test]
     fn trailers_are_read_from_the_last_paragraph_only() {
         let message = format!("fix: thing\n\nFerryx-Attribution: {TOKEN_B} quoted in the body\n\nSigned-off-by: A <a@b>\nFerryx-Attribution: {TOKEN_A}\nFerryx-Attribution: not-a-token\n");
         assert_eq!(trailer_tokens(&message), vec![TOKEN_A.to_string()]);
-        let note = format!("{{\"v\":1,\"token\":\"{TOKEN_A}\"}}\n\n{{\"v\":1,\"token\":\"{TOKEN_B}\"}}\n");
-        assert_eq!(note_tokens(&note), vec![TOKEN_A.to_string(), TOKEN_B.to_string()]);
+        let note =
+            format!("{{\"v\":1,\"token\":\"{TOKEN_A}\"}}\n\n{{\"v\":1,\"token\":\"{TOKEN_B}\"}}\n");
+        assert_eq!(
+            note_tokens(&note),
+            vec![TOKEN_A.to_string(), TOKEN_B.to_string()]
+        );
     }
 
     #[test]
@@ -573,7 +758,10 @@ mod tests {
         assert!(!first.token.contains("secret"));
         assert_eq!(first.public_model, None);
         let state = read_companion_state(&companion_state_path(dir.path())).unwrap();
-        assert_eq!(state.attribution_tokens[&first.token].session_id, "backend-secret-session-1");
+        assert_eq!(
+            state.attribution_tokens[&first.token].session_id,
+            "backend-secret-session-1"
+        );
         assert!(lookup.commit_owner("  ", 8).is_err());
     }
 
@@ -581,14 +769,23 @@ mod tests {
     fn reading_a_missing_state_creates_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let path = companion_state_path(dir.path());
-        assert_eq!(read_companion_state(&path).unwrap(), CompanionState::default());
+        assert_eq!(
+            read_companion_state(&path).unwrap(),
+            CompanionState::default()
+        );
         assert!(!path.exists());
     }
 
     #[test]
     fn public_labels_withhold_anything_unsafe_for_a_trailer() {
-        assert_eq!(public_model("claude-opus-4.5"), Some("claude-opus-4.5".into()));
-        assert_eq!(public_model("vendor/model@v2"), Some("vendor/model@v2".into()));
+        assert_eq!(
+            public_model("claude-opus-4.5"),
+            Some("claude-opus-4.5".into())
+        );
+        assert_eq!(
+            public_model("vendor/model@v2"),
+            Some("vendor/model@v2".into())
+        );
         assert_eq!(public_model(""), None);
         assert_eq!(public_model("two words"), None);
         assert_eq!(public_model("x\nFerryx-Attribution: forged"), None);

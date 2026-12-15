@@ -2,10 +2,7 @@
 use crate::daemon::client::DaemonClient;
 use crate::daemon::server::DaemonServer;
 use crate::ipc::terminal::{
-    get_cached_cwd,
-    is_retryable_paired_transport_error,
-    process_cwd,
-    should_reconcile_create_error,
+    get_cached_cwd, is_retryable_paired_transport_error, process_cwd, should_reconcile_create_error,
 };
 use crate::ipc::*;
 use crate::remote::{RemoteNetworkMode, RemoteRestartPolicy};
@@ -81,7 +78,9 @@ const REAL_SHELL_OUTPUT_DEADLINE: tokio::time::Duration = tokio::time::Duration:
 /// Output bytes the managed pumps sent on the binary channel, routed per session. The channel is
 /// one process-wide registration, so every test shares a single router and reads its own session.
 fn subscribe_output_frames(session_id: &str) -> tokio::sync::mpsc::UnboundedReceiver<Vec<u8>> {
-    type Routes = parking_lot::Mutex<std::collections::HashMap<String, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>;
+    type Routes = parking_lot::Mutex<
+        std::collections::HashMap<String, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    >;
     static ROUTES: std::sync::LazyLock<Routes> = std::sync::LazyLock::new(Default::default);
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {
@@ -109,7 +108,11 @@ fn split_output_frame(frame: &[u8]) -> Option<(String, Vec<u8>)> {
     let session_len = usize::from(u16::from_le_bytes(frame.get(2..4)?.try_into().ok()?));
     let session_end = FIXED + session_len;
     let session_id = String::from_utf8(frame.get(FIXED..session_end)?.to_vec()).ok()?;
-    let data_start = if frame[1] & HAS_GAP != 0 { session_end + 32 } else { session_end };
+    let data_start = if frame[1] & HAS_GAP != 0 {
+        session_end + 32
+    } else {
+        session_end
+    };
     Some((session_id, frame.get(data_start..)?.to_vec()))
 }
 
@@ -134,7 +137,10 @@ fn local_spawn_request(session_id: Option<String>) -> SpawnTerminalRequest {
 /// Spawns a session a JS output listener already consumes, so its managed pump carries bytes.
 async fn spawn_listened_session<R: tauri::Runtime>(
     app: &tauri::App<R>,
-) -> (SpawnTerminalResponse, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+) -> (
+    SpawnTerminalResponse,
+    tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+) {
     let session_id = uuid::Uuid::new_v4().to_string();
     let frames = subscribe_output_frames(&session_id);
     cmd_terminal_output_listen(app.handle().clone(), app.state(), session_id.clone(), true)
@@ -148,7 +154,10 @@ async fn spawn_listened_session<R: tauri::Runtime>(
     )
     .await
     .expect("spawn");
-    assert_eq!(spawned.session_id, session_id, "the daemon honours the GUI-minted session id");
+    assert_eq!(
+        spawned.session_id, session_id,
+        "the daemon honours the GUI-minted session id"
+    );
     (spawned, frames)
 }
 
@@ -1740,9 +1749,11 @@ async fn test_p10_background_reconciler_adopts_delayed_completed_session() {
                                                 result: OperationResult::Operation(
                                                     m::Operation::Completed {
                                                         request_id,
-                                                        outcome: Box::new(m::OperationOutcome::Session {
-                                                            session: fixture.clone(),
-                                                        }),
+                                                        outcome: Box::new(
+                                                            m::OperationOutcome::Session {
+                                                                session: fixture.clone(),
+                                                            },
+                                                        ),
                                                     },
                                                 ),
                                             },
@@ -1916,9 +1927,11 @@ async fn test_p10_background_reconciler_closes_cancelled_delayed_completed_sessi
                                             result: OperationResult::Operation(
                                                 m::Operation::Completed {
                                                     request_id,
-                                                    outcome: Box::new(m::OperationOutcome::Session {
-                                                        session: fixture.clone(),
-                                                    }),
+                                                    outcome: Box::new(
+                                                        m::OperationOutcome::Session {
+                                                            session: fixture.clone(),
+                                                        },
+                                                    ),
                                                 },
                                             ),
                                         },
@@ -2082,7 +2095,9 @@ async fn test_p11_reattach_failure_cleanup_reconciles_and_reaps_unknown() {
                                             result: OperationResult::Operation(
                                                 m::Operation::Completed {
                                                     request_id,
-                                                    outcome: Box::new(m::OperationOutcome::NoContent),
+                                                    outcome: Box::new(
+                                                        m::OperationOutcome::NoContent,
+                                                    ),
                                                 },
                                             ),
                                         },
@@ -2732,7 +2747,9 @@ async fn test_p11_start_cleanup_reaper_schedules_background_resolution() {
                                             crate::paired_host::client::OperationResult::Operation(
                                                 m::Operation::Completed {
                                                     request_id,
-                                                    outcome: Box::new(m::OperationOutcome::NoContent),
+                                                    outcome: Box::new(
+                                                        m::OperationOutcome::NoContent,
+                                                    ),
                                                 },
                                             ),
                                     },
@@ -3490,21 +3507,26 @@ async fn test_p13_attach_routes_through_descriptor_and_reinstalls_proxy() {
                         DaemonRequest::DescribeSession { session_id } => {
                             if session_id == P13_PROXY_SESSION_ID {
                                 let mut session =
-                                    crate::daemon::protocol::DaemonSessionDetails::new(crate::daemon::protocol::DaemonSessionDetailsParams {
-                                        session_id: P13_PROXY_SESSION_ID.into(),
-                                        workspace_id: None,
-                                        worktree: None,
-                                        cwd: None,
-                                        cols: 80,
-                                        rows: 24,
-                                        running: true,
-                                        start_sequence: Some(42),
-                                        end_sequence: Some(43),
-                                        last_output_age_ms: None,
-                                        suspended: false,
-                                    });
+                                    crate::daemon::protocol::DaemonSessionDetails::new(
+                                        crate::daemon::protocol::DaemonSessionDetailsParams {
+                                            session_id: P13_PROXY_SESSION_ID.into(),
+                                            workspace_id: None,
+                                            worktree: None,
+                                            cwd: None,
+                                            cols: 80,
+                                            rows: 24,
+                                            running: true,
+                                            start_sequence: Some(42),
+                                            end_sequence: Some(43),
+                                            last_output_age_ms: None,
+                                            suspended: false,
+                                        },
+                                    );
                                 session.incarnation = Some(P13_PROXY_INCARNATION.into());
-                                DaemonResponse::DescribeSessionOk { session, daemon_epoch: None }
+                                DaemonResponse::DescribeSessionOk {
+                                    session,
+                                    daemon_epoch: None,
+                                }
                             } else {
                                 DaemonResponse::Error {
                                     message: format!("Session '{session_id}' not found"),
@@ -3608,7 +3630,10 @@ async fn test_p13_paired_attach_keeps_the_target_epoch_on_the_binding_and_report
                 while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
                     let req: DaemonRequest = match serde_json::from_str(line.trim()) {
                         Ok(r) => r,
-                        Err(_) => { line.clear(); continue; }
+                        Err(_) => {
+                            line.clear();
+                            continue;
+                        }
                     };
                     line.clear();
                     let resp = match req {
@@ -3626,13 +3651,23 @@ async fn test_p13_paired_attach_keeps_the_target_epoch_on_the_binding_and_report
                             let mut session = crate::daemon::protocol::DaemonSessionDetails::new(
                                 crate::daemon::protocol::DaemonSessionDetailsParams {
                                     session_id: session_id.clone(),
-                                    workspace_id: None, worktree: None, cwd: None,
-                                    cols: 80, rows: 24, running: true,
-                                    start_sequence: Some(0), end_sequence: Some(1),
-                                    last_output_age_ms: None, suspended: false,
-                                });
+                                    workspace_id: None,
+                                    worktree: None,
+                                    cwd: None,
+                                    cols: 80,
+                                    rows: 24,
+                                    running: true,
+                                    start_sequence: Some(0),
+                                    end_sequence: Some(1),
+                                    last_output_age_ms: None,
+                                    suspended: false,
+                                },
+                            );
                             session.incarnation = Some(P13_PROXY_INCARNATION.into());
-                            DaemonResponse::DescribeSessionOk { session, daemon_epoch: None }
+                            DaemonResponse::DescribeSessionOk {
+                                session,
+                                daemon_epoch: None,
+                            }
                         }
                         DaemonRequest::Attach { session_id, .. } => DaemonResponse::AttachOk {
                             epoch: SERVED_EPOCH,
@@ -3648,7 +3683,9 @@ async fn test_p13_paired_attach_keeps_the_target_epoch_on_the_binding_and_report
                             binary_output: false,
                         },
                         _ => DaemonResponse::Error {
-                            message: "unexpected req".into(), code: None, details: None,
+                            message: "unexpected req".into(),
+                            code: None,
+                            details: None,
                         },
                     };
                     let bytes = serde_json::to_vec(&resp).unwrap();
@@ -3678,19 +3715,30 @@ async fn test_p13_paired_attach_keeps_the_target_epoch_on_the_binding_and_report
     };
 
     let res = cmd_terminal_attach(
-        app.handle().clone(), client_state, P13_PROXY_SESSION_ID.into(),
-        None, None, Some(binding),
-    ).await.expect("paired attach must succeed");
+        app.handle().clone(),
+        client_state,
+        P13_PROXY_SESSION_ID.into(),
+        None,
+        None,
+        Some(binding),
+    )
+    .await
+    .expect("paired attach must succeed");
 
     // The binding keeps the target machine's epoch, which is what retry_owned, the remote status
     // payload and the host's target validation all compare against.
     assert_eq!(
-        res.attach_tuple.expect("attach reports the binding").daemon_epoch,
+        res.attach_tuple
+            .expect("attach reports the binding")
+            .daemon_epoch,
         TARGET_EPOCH.to_string(),
         "a paired binding must keep the paired machine's daemon epoch"
     );
     // The response still reports the epoch that actually served this attach.
-    assert_eq!(res.daemon_epoch.as_deref(), Some(SERVED_EPOCH.to_string().as_str()));
+    assert_eq!(
+        res.daemon_epoch.as_deref(),
+        Some(SERVED_EPOCH.to_string().as_str())
+    );
 
     server.abort();
 }
@@ -4098,9 +4146,15 @@ fn paired_create_retry_policy_covers_lost_responses() {
 fn paired_create_reconcile_policy_covers_lost_responses() {
     // A create response that never arrived intact must flow into the bounded
     // journal reconcile instead of failing the user action outright.
-    assert!(should_reconcile_create_error(false, "PAIRED_HOST_INVALID_RESPONSE"));
+    assert!(should_reconcile_create_error(
+        false,
+        "PAIRED_HOST_INVALID_RESPONSE"
+    ));
     assert!(should_reconcile_create_error(false, "TIMEOUT"));
-    assert!(should_reconcile_create_error(false, "OPERATION_OUTCOME_UNKNOWN"));
+    assert!(should_reconcile_create_error(
+        false,
+        "OPERATION_OUTCOME_UNKNOWN"
+    ));
     assert!(should_reconcile_create_error(true, "ANYTHING"));
     for code in ["INVALID_REQUEST", "WORKSPACE_NOT_FOUND", "UNAUTHORIZED"] {
         assert!(
@@ -4136,15 +4190,23 @@ async fn native_session_has_one_output_attach_and_one_control_attach() {
         .expect("mock app");
     let client_state = app.state::<Arc<DaemonClient>>();
 
-    let spawned = cmd_terminal_spawn(app.handle().clone(), app.state(), app.state(), local_spawn_request(None))
-        .await
-        .expect("spawn");
+    let spawned = cmd_terminal_spawn(
+        app.handle().clone(),
+        app.state(),
+        app.state(),
+        local_spawn_request(None),
+    )
+    .await
+    .expect("spawn");
     let described = cmd_terminal_describe(client_state.clone(), spawned.session_id.clone())
         .await
         .expect("describe after spawn");
     assert_eq!(
         described.stream_attachments,
-        Some(StreamAttachmentCounts { output: 0, control: 1 }),
+        Some(StreamAttachmentCounts {
+            output: 0,
+            control: 1
+        }),
         "the managed pump of a session nobody reads output from must not carry bytes"
     );
 
@@ -4156,10 +4218,18 @@ async fn native_session_has_one_output_attach_and_one_control_attach() {
     let described = cmd_terminal_describe(client_state.clone(), spawned.session_id.clone())
         .await
         .expect("describe with a surface");
-    assert_eq!(described.stream_attachments, Some(StreamAttachmentCounts { output: 1, control: 1 }));
+    assert_eq!(
+        described.stream_attachments,
+        Some(StreamAttachmentCounts {
+            output: 1,
+            control: 1
+        })
+    );
 
     surface.stream_task.abort();
-    cmd_terminal_close(client_state, spawned.session_id).await.expect("close");
+    cmd_terminal_close(client_state, spawned.session_id)
+        .await
+        .expect("close");
     server_task.abort();
 }
 
@@ -4181,7 +4251,8 @@ async fn hidden_native_pane_receives_its_exit_code_through_the_control_stream() 
     let client_state = app.state::<Arc<DaemonClient>>();
     let session_id = uuid::Uuid::new_v4().to_string();
     let mut frames = subscribe_output_frames(&session_id);
-    let (lifecycle_tx, mut lifecycle_rx) = tokio::sync::mpsc::unbounded_channel::<TerminalLifecyclePayload>();
+    let (lifecycle_tx, mut lifecycle_rx) =
+        tokio::sync::mpsc::unbounded_channel::<TerminalLifecyclePayload>();
     let watched = session_id.clone();
     app.listen(TERMINAL_LIFECYCLE_EVENT, move |event: tauri::Event| {
         if let Ok(payload) = serde_json::from_str::<TerminalLifecyclePayload>(event.payload()) {
@@ -4199,9 +4270,13 @@ async fn hidden_native_pane_receives_its_exit_code_through_the_control_stream() 
     )
     .await
     .expect("spawn");
-    cmd_terminal_write(client_state.clone(), session_id.clone(), "echo hidden_pane_output; exit 7\n".into())
-        .await
-        .expect("write");
+    cmd_terminal_write(
+        client_state.clone(),
+        session_id.clone(),
+        "echo hidden_pane_output; exit 7\n".into(),
+    )
+    .await
+    .expect("write");
 
     let exited = tokio::time::timeout(REAL_SHELL_OUTPUT_DEADLINE, lifecycle_rx.recv())
         .await
@@ -4219,7 +4294,9 @@ async fn hidden_native_pane_receives_its_exit_code_through_the_control_stream() 
 /// Serves one pane to `cmd_terminal_attach` the way an older daemon does (it ignores `controlOnly`
 /// and streams output) while advertising `capabilities`, and reports the attach's `controlOnly`.
 async fn attach_against_mock_daemon(capabilities: Vec<String>) -> (bool, Option<Vec<u8>>) {
-    use crate::daemon::protocol::{DaemonRequest, DaemonResponse, DaemonStreamMessage, DAEMON_PROTOCOL_VERSION};
+    use crate::daemon::protocol::{
+        DaemonRequest, DaemonResponse, DaemonStreamMessage, DAEMON_PROTOCOL_VERSION,
+    };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     const INCARNATION: &str = "control-stream-incarnation";
 
@@ -4240,33 +4317,66 @@ async fn attach_against_mock_daemon(capabilities: Vec<String>) -> (bool, Option<
                     let mut stream_after = None;
                     let response = match serde_json::from_str::<DaemonRequest>(&line) {
                         Ok(DaemonRequest::Handshake { .. }) => DaemonResponse::HandshakeOk {
-                            version: DAEMON_PROTOCOL_VERSION, pid: std::process::id(), epoch: 5,
-                            binary_path: None, binary_mtime_ms: None, daemon_version: None,
-                            capabilities: Vec::new(), admission_time_unix_ms: None,
+                            version: DAEMON_PROTOCOL_VERSION,
+                            pid: std::process::id(),
+                            epoch: 5,
+                            binary_path: None,
+                            binary_mtime_ms: None,
+                            daemon_version: None,
+                            capabilities: Vec::new(),
+                            admission_time_unix_ms: None,
                         },
-                        Ok(DaemonRequest::GetCapabilities) => DaemonResponse::CapabilitiesOk { capabilities: capabilities.clone() },
+                        Ok(DaemonRequest::GetCapabilities) => DaemonResponse::CapabilitiesOk {
+                            capabilities: capabilities.clone(),
+                        },
                         Ok(DaemonRequest::DescribeSession { session_id }) => {
                             let mut session = crate::daemon::protocol::DaemonSessionDetails::new(
                                 crate::daemon::protocol::DaemonSessionDetailsParams {
-                                    session_id, workspace_id: None, worktree: None, cwd: None,
-                                    cols: 80, rows: 24, running: true, start_sequence: Some(1),
-                                    end_sequence: Some(1), last_output_age_ms: None, suspended: false,
-                                });
+                                    session_id,
+                                    workspace_id: None,
+                                    worktree: None,
+                                    cwd: None,
+                                    cols: 80,
+                                    rows: 24,
+                                    running: true,
+                                    start_sequence: Some(1),
+                                    end_sequence: Some(1),
+                                    last_output_age_ms: None,
+                                    suspended: false,
+                                },
+                            );
                             session.incarnation = Some(INCARNATION.into());
-                            DaemonResponse::DescribeSessionOk { session, daemon_epoch: None }
+                            DaemonResponse::DescribeSessionOk {
+                                session,
+                                daemon_epoch: None,
+                            }
                         }
-                        Ok(DaemonRequest::Attach { session_id, control_only, .. }) => {
+                        Ok(DaemonRequest::Attach {
+                            session_id,
+                            control_only,
+                            ..
+                        }) => {
                             let _ = control_tx.send(control_only);
                             stream_after = Some(session_id.clone());
                             DaemonResponse::AttachOk {
-                                epoch: 5, session_id, start_sequence: Some(1), end_sequence: Some(1),
-                                gap: None, history: bytes::Bytes::from_static(b"h"),
-                                pty_cols: Some(80), pty_rows: Some(24), history_segments: vec![],
+                                epoch: 5,
+                                session_id,
+                                start_sequence: Some(1),
+                                end_sequence: Some(1),
+                                gap: None,
+                                history: bytes::Bytes::from_static(b"h"),
+                                pty_cols: Some(80),
+                                pty_rows: Some(24),
+                                history_segments: vec![],
                                 remote_generation: None,
                                 binary_output: false,
                             }
                         }
-                        _ => DaemonResponse::Error { message: "unexpected req".into(), code: None, details: None },
+                        _ => DaemonResponse::Error {
+                            message: "unexpected req".into(),
+                            code: None,
+                            details: None,
+                        },
                     };
                     let mut bytes = serde_json::to_vec(&response).unwrap();
                     bytes.push(b'\n');
@@ -4274,12 +4384,14 @@ async fn attach_against_mock_daemon(capabilities: Vec<String>) -> (bool, Option<
                         return;
                     }
                     if let Some(session_id) = stream_after {
-                        let frame = crate::daemon::protocol::encode_daemon_stream_frame(&DaemonStreamMessage::Output {
-                            session_id: std::borrow::Cow::Owned(session_id),
-                            sequence: 2,
-                            data: bytes::Bytes::from_static(b"legacy-bytes"),
-                            metrics_read_unix_micros: None,
-                        })
+                        let frame = crate::daemon::protocol::encode_daemon_stream_frame(
+                            &DaemonStreamMessage::Output {
+                                session_id: std::borrow::Cow::Owned(session_id),
+                                sequence: 2,
+                                data: bytes::Bytes::from_static(b"legacy-bytes"),
+                                metrics_read_unix_micros: None,
+                            },
+                        )
                         .unwrap();
                         let _ = write.write_all(frame.as_bytes()).await;
                     }
@@ -4302,9 +4414,16 @@ async fn attach_against_mock_daemon(capabilities: Vec<String>) -> (bool, Option<
         binding_key: "control-stream-binding".into(),
         attempt_generation: 1,
     };
-    cmd_terminal_attach(app.handle().clone(), app.state(), session_id.clone(), None, None, Some(binding))
-        .await
-        .expect("attach");
+    cmd_terminal_attach(
+        app.handle().clone(),
+        app.state(),
+        session_id.clone(),
+        None,
+        None,
+        Some(binding),
+    )
+    .await
+    .expect("attach");
     let control_only = control_rx.recv().await.expect("attach reached the daemon");
     // The mock streams output whatever it was asked, like a daemon that ignores the flag; only a
     // byte pump forwards it, so wait for it only when the GUI asked for one.
@@ -4325,7 +4444,10 @@ async fn attach_against_mock_daemon(capabilities: Vec<String>) -> (bool, Option<
 #[tokio::test]
 async fn daemon_without_control_stream_capability_keeps_the_byte_pump() {
     let (control_only, forwarded) = attach_against_mock_daemon(Vec::new()).await;
-    assert!(!control_only, "a daemon without the capability must never be asked for controlOnly");
+    assert!(
+        !control_only,
+        "a daemon without the capability must never be asked for controlOnly"
+    );
     assert_eq!(forwarded.as_deref(), Some(&b"legacy-bytes"[..]));
 }
 

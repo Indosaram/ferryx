@@ -81,7 +81,12 @@ pub(super) fn hook_files(platform: RemotePlatform) -> Vec<RemoteHookFile> {
             });
         }
         if let Some((_, rel)) = SKILL_FILES.iter().find(|(name, _)| *name == agent) {
-            files.push(RemoteHookFile { agent, dir, rel: rel.to_string(), kind: Kind::Skill });
+            files.push(RemoteHookFile {
+                agent,
+                dir,
+                rel: rel.to_string(),
+                kind: Kind::Skill,
+            });
         }
     }
     files
@@ -100,7 +105,10 @@ pub(super) enum Found {
 }
 
 pub(super) fn parse_found(output: &[u8]) -> Result<Found, IpcError> {
-    let split = output.iter().position(|byte| *byte == b'\n').unwrap_or(output.len());
+    let split = output
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .unwrap_or(output.len());
     let (head, rest) = output.split_at(split);
     let rest = rest.get(1..).unwrap_or_default();
     match String::from_utf8_lossy(head).trim() {
@@ -129,7 +137,11 @@ fn posix_locate(file: &RemoteHookFile) -> String {
         ),
         None => format!("\"$HOME\"/{}", direct::quote_posix(file.dir)),
     };
-    let root = if file.kind == Kind::Skill { "\"$HOME\"" } else { "\"$d\"" };
+    let root = if file.kind == Kind::Skill {
+        "\"$HOME\""
+    } else {
+        "\"$d\""
+    };
     format!("d={dir}; f={root}/{};", direct::quote_posix(&file.rel))
 }
 
@@ -141,7 +153,11 @@ fn windows_locate(file: &RemoteHookFile) -> String {
         ),
         None => format!("$d=Join-Path $homeRoot {};", powershell_data(file.dir)),
     };
-    let root = if file.kind == Kind::Skill { "$homeRoot" } else { "$d" };
+    let root = if file.kind == Kind::Skill {
+        "$homeRoot"
+    } else {
+        "$d"
+    };
     format!(
         "{dir} $f=Join-Path {root} {};",
         powershell_data(&file.rel.replace('/', "\\"))
@@ -323,7 +339,12 @@ pub(super) enum Step {
     Write(String, Vec<u8>),
 }
 
-fn write_step(platform: RemotePlatform, file: &RemoteHookFile, expect: Expect, change: Change) -> Step {
+fn write_step(
+    platform: RemotePlatform,
+    file: &RemoteHookFile,
+    expect: Expect,
+    change: Change,
+) -> Step {
     let script = write_script(platform, file, &expect, &change);
     let mut bytes = match expect {
         Expect::Absent => Vec::new(),
@@ -365,7 +386,10 @@ pub(super) fn install_change(
             match merged_settings_text(shape, file.agent, events, reporter, existing.as_deref()) {
                 Ok(Some(text)) => Some((
                     expect,
-                    Change::Write { bytes: text.into_bytes(), executable: false },
+                    Change::Write {
+                        bytes: text.into_bytes(),
+                        executable: false,
+                    },
                 )),
                 Ok(None) => None,
                 Err(error) => {
@@ -380,14 +404,23 @@ pub(super) fn install_change(
                 Some(text) if text == body => None,
                 // Cline runs one script per event: a script Ferryx did not write is the user's own.
                 Some(text) if ferryx_script_event(text, file.agent).is_none() => None,
-                _ => Some((expect, Change::Write { bytes: body.into_bytes(), executable: true })),
+                _ => Some((
+                    expect,
+                    Change::Write {
+                        bytes: body.into_bytes(),
+                        executable: true,
+                    },
+                )),
             }
         }
         Kind::Skill => match existing.as_deref() {
             Some(text) if text == SKILL_SOURCE || !is_ferryx_skill(text) => None,
             _ => Some((
                 expect,
-                Change::Write { bytes: SKILL_SOURCE.as_bytes().to_vec(), executable: false },
+                Change::Write {
+                    bytes: SKILL_SOURCE.as_bytes().to_vec(),
+                    executable: false,
+                },
             )),
         },
     }
@@ -399,13 +432,18 @@ pub(super) fn removal_change(
     file: &RemoteHookFile,
     found: Found,
 ) -> Result<Option<(Expect, Change)>, ()> {
-    let Found::File(bytes) = found else { return Ok(None) };
+    let Found::File(bytes) = found else {
+        return Ok(None);
+    };
     let text = String::from_utf8(bytes.clone()).map_err(|_| ())?;
     match file.kind {
         Kind::Settings(shape, _) => match stripped_settings_text(shape, file.agent, &text) {
             Ok(Some(rest)) => Ok(Some((
                 Expect::Bytes(bytes),
-                Change::Write { bytes: rest.into_bytes(), executable: false },
+                Change::Write {
+                    bytes: rest.into_bytes(),
+                    executable: false,
+                },
             ))),
             Ok(None) => Ok(None),
             Err(_) => Err(()),
@@ -612,7 +650,10 @@ async fn answers_agent_hook(host: &SshHost, environment: &RemoteEnvironment, exe
 pub(super) fn advertises_agent_hook(stdout: &[u8]) -> bool {
     std::str::from_utf8(stdout)
         .ok()
-        .and_then(|text| text.lines().find_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok()))
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        })
         .and_then(|report| report.get("capabilities")?.as_array().cloned())
         .is_some_and(|caps| {
             caps.iter().any(|cap| {
@@ -628,8 +669,14 @@ async fn exec(
 ) -> Result<Vec<u8>, IpcError> {
     match step {
         Step::Write(script, bytes) => {
-            super::operations::run_integration_script(host, environment, &script, bytes, "agent_hooks")
-                .await
+            super::operations::run_integration_script(
+                host,
+                environment,
+                &script,
+                bytes,
+                "agent_hooks",
+            )
+            .await
         }
         Step::Read(script) => {
             environment.platform.validate_path(&environment.home)?;
@@ -658,7 +705,10 @@ pub async fn install(host: &SshHost, environment: &RemoteEnvironment) -> Result<
         tracing::info!(host = %host.id, "No staged remote helper; remote agent hooks not installed");
         return Ok(());
     };
-    install_with(environment.platform, &reporter, |step| exec(host, environment, step)).await?;
+    install_with(environment.platform, &reporter, |step| {
+        exec(host, environment, step)
+    })
+    .await?;
     Ok(())
 }
 
@@ -668,7 +718,10 @@ pub async fn remove(
     environment: &RemoteEnvironment,
     report: &mut RemoteRemovalReport,
 ) -> Result<(), IpcError> {
-    remove_with(environment.platform, report, |step| exec(host, environment, step)).await
+    remove_with(environment.platform, report, |step| {
+        exec(host, environment, step)
+    })
+    .await
 }
 
 #[cfg(test)]

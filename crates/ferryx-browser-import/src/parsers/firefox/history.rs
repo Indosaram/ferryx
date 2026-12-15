@@ -2,8 +2,8 @@
 //!
 //! Ports `maho-chromium/browser/importer/firefox_history_parser.cc`.
 
-use std::path::Path;
 use crate::{HistoryEntry, ImportError, ImportResult};
+use std::path::Path;
 
 const MAX_HISTORY_ROWS: u32 = 100_000;
 

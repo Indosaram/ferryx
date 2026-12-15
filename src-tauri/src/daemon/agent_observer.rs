@@ -173,8 +173,14 @@ fn provider_report(states: &AgentStateHub, session_id: &str) -> Option<ProviderR
 }
 
 /// The session's mirrored screen, or `None` once the service or the session is gone.
-fn read_screen(terminals: &std::sync::Weak<TerminalService>, session_id: &str) -> Option<VisibleScreen> {
-    terminals.upgrade()?.output_hub().visible_screen_text(session_id)
+fn read_screen(
+    terminals: &std::sync::Weak<TerminalService>,
+    session_id: &str,
+) -> Option<VisibleScreen> {
+    terminals
+        .upgrade()?
+        .output_hub()
+        .visible_screen_text(session_id)
 }
 
 #[derive(Clone, Copy)]
@@ -185,7 +191,10 @@ struct PublishFlags {
 }
 
 fn is_live(state: AgentControlState) -> bool {
-    matches!(state, AgentControlState::Working | AgentControlState::Blocked)
+    matches!(
+        state,
+        AgentControlState::Working | AgentControlState::Blocked
+    )
 }
 
 /// Whether the session's reading on the bus is live (Working or Blocked), kept from the bus's
@@ -226,11 +235,20 @@ fn publish_if_changed(
 ) -> Option<AgentObservation> {
     let previous = bus.latest(session_id);
     // A heartbeat renews only a reading the bus still holds as live.
-    if flags.heartbeat && !previous.as_ref().is_some_and(|reading| is_live(reading.state)) {
+    if flags.heartbeat
+        && !previous
+            .as_ref()
+            .is_some_and(|reading| is_live(reading.state))
+    {
         return previous;
     }
     let mut draft = classify_screen(
-        provider, screen.cols, screen.rows, &screen.text, &screen.title, flags.quiet_elapsed,
+        provider,
+        screen.cols,
+        screen.rows,
+        &screen.text,
+        &screen.title,
+        flags.quiet_elapsed,
     );
     let live = is_live(draft.state);
     let expires = live.then(|| bus.lease_deadline(SESSION_STALE_MS));
@@ -466,7 +484,14 @@ mod tests {
         let screen = hub.visible_screen_text("title-only").unwrap();
         assert!(screen.text.is_empty());
         for quiet in [false, true] {
-            let reading = classify_screen(None, screen.cols, screen.rows, &screen.text, &screen.title, quiet);
+            let reading = classify_screen(
+                None,
+                screen.cols,
+                screen.rows,
+                &screen.text,
+                &screen.title,
+                quiet,
+            );
             assert_eq!(reading.state, AgentControlState::Working);
         }
     }
@@ -476,12 +501,18 @@ mod tests {
         use std::sync::atomic::AtomicI64;
         let now = Arc::new(AtomicI64::new(1_000));
         let clock = Arc::clone(&now);
-        let bus = Arc::new(AgentEventBus::with_clock(32, Box::new(move || clock.load(Ordering::SeqCst))));
+        let bus = Arc::new(AgentEventBus::with_clock(
+            32,
+            Box::new(move || clock.load(Ordering::SeqCst)),
+        ));
         let terminals = Arc::new(TerminalService::default());
-        let observers = AgentObserverHub::with_timing(Arc::clone(&terminals), Arc::clone(&bus), timing());
+        let observers =
+            AgentObserverHub::with_timing(Arc::clone(&terminals), Arc::clone(&bus), timing());
         let session = "heartbeat-working";
         terminals.output_hub().register_session(session);
-        terminals.output_hub().publish(session, "\x1b]2;⠋ Claude Code\x07".as_bytes().to_vec());
+        terminals
+            .output_hub()
+            .publish(session, "\x1b]2;⠋ Claude Code\x07".as_bytes().to_vec());
         let mut readings = bus.subscribe();
         observers.watch(session);
         let initial = next_reading(&mut readings, session, AgentControlState::Working).await;
@@ -492,7 +523,10 @@ mod tests {
             assert!(renewed.sequence > initial.sequence);
             assert_eq!(renewed.screen_revision, initial.screen_revision);
             assert_eq!(renewed.state_since_ms, initial.state_since_ms);
-            assert_eq!(bus.verified_lease(session), Some(1_000 + tick * 100 + SESSION_STALE_MS));
+            assert_eq!(
+                bus.verified_lease(session),
+                Some(1_000 + tick * 100 + SESSION_STALE_MS)
+            );
         }
         observers.unwatch(session);
     }
@@ -502,7 +536,8 @@ mod tests {
         let terminals = Arc::new(TerminalService::default());
         let bus = Arc::new(AgentEventBus::new(32));
         let observers = AgentObserverHub::with_timing(
-            Arc::clone(&terminals), Arc::clone(&bus),
+            Arc::clone(&terminals),
+            Arc::clone(&bus),
             ObserverTiming {
                 quiet: Duration::from_secs(4),
                 heartbeat: Duration::from_secs(4),
@@ -511,15 +546,22 @@ mod tests {
         );
         let session = "quiet-working-title";
         terminals.output_hub().register_session(session);
-        terminals.output_hub().publish(session, "\x1b]2;⠋ Claude Code\x07".as_bytes().to_vec());
+        terminals
+            .output_hub()
+            .publish(session, "\x1b]2;⠋ Claude Code\x07".as_bytes().to_vec());
         let mut readings = bus.subscribe();
         observers.watch(session);
         next_reading(&mut readings, session, AgentControlState::Working).await;
         // The heartbeat is after the quiet deadline and unchanged Working is only
         // published by that arm. Await that event, not a guessed scheduling delay.
         next_reading(&mut readings, session, AgentControlState::Working).await;
-        assert_eq!(bus.latest(session).unwrap().state, AgentControlState::Working);
-        terminals.output_hub().publish(session, b"\x1b]2;\x07$ ".to_vec());
+        assert_eq!(
+            bus.latest(session).unwrap().state,
+            AgentControlState::Working
+        );
+        terminals
+            .output_hub()
+            .publish(session, b"\x1b]2;\x07$ ".to_vec());
         next_reading(&mut readings, session, AgentControlState::Idle).await;
         assert_eq!(bus.verified_lease(session), None);
         observers.unwatch(session);
@@ -562,7 +604,11 @@ mod tests {
             sequence,
             "the same idle reading is not published again when the pane stays quiet"
         );
-        assert_eq!(bus.verified_lease(session), None, "idle never writes a heartbeat lease");
+        assert_eq!(
+            bus.verified_lease(session),
+            None,
+            "idle never writes a heartbeat lease"
+        );
         observers.unwatch(session);
     }
 
@@ -642,7 +688,9 @@ mod tests {
         let (terminals, bus, observers) = hub();
         let session = "observer-working-to-idle";
         terminals.output_hub().register_session(session);
-        terminals.output_hub().publish(session, "\x1b]2;⠋ Claude Code\x07".as_bytes().to_vec());
+        terminals
+            .output_hub()
+            .publish(session, "\x1b]2;⠋ Claude Code\x07".as_bytes().to_vec());
         let mut readings = bus.subscribe();
         observers.watch(session);
         next_reading(&mut readings, session, AgentControlState::Working).await;
@@ -652,10 +700,18 @@ mod tests {
             .output_hub()
             .publish(session, b"\x1b]2;\x07compiled 3 crates\r\n".to_vec());
         let idle = next_reading(&mut readings, session, AgentControlState::Idle).await;
-        assert!(cue_cleared.elapsed() >= timing().quiet, "idle after {:?}", cue_cleared.elapsed());
+        assert!(
+            cue_cleared.elapsed() >= timing().quiet,
+            "idle after {:?}",
+            cue_cleared.elapsed()
+        );
         assert_eq!(bus.verified_lease(session), None);
         tokio::time::advance(timing().heartbeat * 5).await;
-        assert_eq!(bus.latest(session).unwrap().sequence, idle.sequence, "an idle pane is not renewed");
+        assert_eq!(
+            bus.latest(session).unwrap().sequence,
+            idle.sequence,
+            "an idle pane is not renewed"
+        );
         observers.unwatch(session);
     }
 
@@ -694,7 +750,9 @@ mod tests {
         let (terminals, bus, observers) = hub();
         let session = "observer-foreign-working";
         terminals.output_hub().register_session(session);
-        terminals.output_hub().publish(session, b"plain output\r\n".to_vec());
+        terminals
+            .output_hub()
+            .publish(session, b"plain output\r\n".to_vec());
         let mut readings = bus.subscribe();
         assert!(observers.watch(session));
         next_reading(&mut readings, session, AgentControlState::Idle).await;
@@ -825,10 +883,14 @@ mod tests {
     async fn eighty_sessions_are_all_observed_and_classified() {
         let (terminals, bus, observers) = hub();
         let mut readings = bus.subscribe();
-        let sessions: Vec<String> = (0..80).map(|index| format!("observer-many-{index}")).collect();
+        let sessions: Vec<String> = (0..80)
+            .map(|index| format!("observer-many-{index}"))
+            .collect();
         for session in &sessions {
             terminals.output_hub().register_session(session);
-            terminals.output_hub().publish(session, format!("{session}\r\n$ ").into_bytes());
+            terminals
+                .output_hub()
+                .publish(session, format!("{session}\r\n$ ").into_bytes());
             assert!(observers.watch(session));
         }
         assert_eq!(observers.watched(), sessions.len());
@@ -918,7 +980,14 @@ mod tests {
         for report in [None, Some(&provider)] {
             for quiet in [false, true] {
                 assert_eq!(
-                    classify_screen(report, mirror.cols, mirror.rows, &mirror.text, &mirror.title, quiet),
+                    classify_screen(
+                        report,
+                        mirror.cols,
+                        mirror.rows,
+                        &mirror.text,
+                        &mirror.title,
+                        quiet
+                    ),
                     classify_screen(report, old.cols, old.rows, &old.text, &old.title, quiet),
                 );
             }
@@ -944,7 +1013,11 @@ mod tests {
 
     #[test]
     fn mirror_text_classifies_like_the_old_engine_for_the_same_bytes() {
-        let chunks: [&[u8]; 3] = [&scrolling_output(60), b"\x1b[31mcolored\x1b[0m\r\n", PERMISSION_SCREEN];
+        let chunks: [&[u8]; 3] = [
+            &scrolling_output(60),
+            b"\x1b[31mcolored\x1b[0m\r\n",
+            PERMISSION_SCREEN,
+        ];
         let session = "observer-equal";
         let hub = mirrored(80, 24, session);
         let mut old = OldEngine::new(80, 24);
@@ -952,7 +1025,10 @@ mod tests {
             hub.publish(session, chunk.to_vec());
             old.feed(chunk);
             let screen = hub.visible_screen_text(session).unwrap();
-            assert!(!screen.text.contains("output line 0\n"), "scrollback is not part of the screen");
+            assert!(
+                !screen.text.contains("output line 0\n"),
+                "scrollback is not part of the screen"
+            );
             assert_same_classification(&screen, &old.screen());
         }
     }
@@ -969,7 +1045,11 @@ mod tests {
         old.feed(&bytes);
         let screen = hub.visible_screen_text(session).unwrap();
         assert!(screen.alt_screen);
-        assert!(screen.text.starts_with("  Run this command?"), "{:?}", screen.text);
+        assert!(
+            screen.text.starts_with("  Run this command?"),
+            "{:?}",
+            screen.text
+        );
         assert_same_classification(&screen, &old.screen());
 
         hub.publish(session, b"\x1b[?1049l".to_vec());
@@ -1020,7 +1100,11 @@ mod tests {
             old.feed(&scrolling_output(30));
             hub.publish_gap(&session).unwrap();
             let screen = hub.visible_screen_text(&session).unwrap();
-            assert!(!screen.text.contains("Ferryx: output stream gap"), "{:?}", screen.text);
+            assert!(
+                !screen.text.contains("Ferryx: output stream gap"),
+                "{:?}",
+                screen.text
+            );
             assert_same_classification(&screen, &old.screen());
 
             hub.publish(&session, b"after the gap\r\n".to_vec());
@@ -1029,7 +1113,11 @@ mod tests {
             hub.publish(&session, PERMISSION_SCREEN.to_vec());
             old.feed(PERMISSION_SCREEN);
             let screen = hub.visible_screen_text(&session).unwrap();
-            assert!(!screen.text.contains("Ferryx: output stream gap"), "{:?}", screen.text);
+            assert!(
+                !screen.text.contains("Ferryx: output stream gap"),
+                "{:?}",
+                screen.text
+            );
             assert_same_classification(&screen, &old.screen());
         }
     }
@@ -1066,7 +1154,13 @@ mod tests {
         ($agent:literal, $name:literal) => {
             (
                 concat!($agent, "/", $name),
-                include_str!(concat!("../agent_detect/fixtures/screens/", $agent, "/", $name, ".screen")),
+                include_str!(concat!(
+                    "../agent_detect/fixtures/screens/",
+                    $agent,
+                    "/",
+                    $name,
+                    ".screen"
+                )),
             )
         };
     }
@@ -1108,7 +1202,12 @@ mod tests {
     /// then the rows.
     fn draw(title: &str, screen: &str) -> Vec<u8> {
         let mut bytes = format!("\x1b]2;{title}\x07\x1b[2J\x1b[H").into_bytes();
-        bytes.extend_from_slice(screen.trim_end_matches('\n').replace('\n', "\r\n").as_bytes());
+        bytes.extend_from_slice(
+            screen
+                .trim_end_matches('\n')
+                .replace('\n', "\r\n")
+                .as_bytes(),
+        );
         bytes
     }
 
@@ -1121,12 +1220,18 @@ mod tests {
         let mut states = std::collections::BTreeMap::<String, usize>::new();
         let mut compared = 0;
         for (name, text) in AGENT_SCREENS {
-            let width = text.lines().map(|line| line.chars().count()).max().unwrap_or(0);
+            let width = text
+                .lines()
+                .map(|line| line.chars().count())
+                .max()
+                .unwrap_or(0);
             let cols = u16::try_from(width.max(80)).unwrap();
             let rows = u16::try_from(text.lines().count().max(24)).unwrap();
             let mut prelude = Vec::new();
             for line in 0..2_500 {
-                prelude.extend_from_slice(format!("line {line:05} {}\r\n", "y".repeat(280)).as_bytes());
+                prelude.extend_from_slice(
+                    format!("line {line:05} {}\r\n", "y".repeat(280)).as_bytes(),
+                );
             }
             for (geometry, (cols, rows), history) in [
                 ("session", (cols, rows), &[][..]),
@@ -1144,9 +1249,20 @@ mod tests {
                     hub.publish(&session, bytes.clone());
                     old.feed(&bytes);
                     let screen = hub.visible_screen_text(&session).unwrap();
-                    assert_eq!((screen.cols, screen.rows), (cols, rows), "{name} {geometry}");
+                    assert_eq!(
+                        (screen.cols, screen.rows),
+                        (cols, rows),
+                        "{name} {geometry}"
+                    );
                     assert_same_classification(&screen, &old.screen());
-                    let verdict = classify_screen(None, screen.cols, screen.rows, &screen.text, &screen.title, false);
+                    let verdict = classify_screen(
+                        None,
+                        screen.cols,
+                        screen.rows,
+                        &screen.text,
+                        &screen.title,
+                        false,
+                    );
                     eprintln!(
                         "L26_PARITY fixture={name} geometry={geometry}({cols}x{rows}) title={title:?} state={:?} source={:?} prompt={} identical=true",
                         verdict.state,
@@ -1160,7 +1276,10 @@ mod tests {
         }
         eprintln!("L26_PARITY_SUMMARY compared={compared} states={states:?}");
         for state in ["Working", "Blocked", "Idle"] {
-            assert!(states.contains_key(state), "the fixture set reaches {state}: {states:?}");
+            assert!(
+                states.contains_key(state),
+                "the fixture set reaches {state}: {states:?}"
+            );
         }
     }
 

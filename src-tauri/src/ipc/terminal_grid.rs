@@ -89,8 +89,9 @@ async fn open_grid_upstream(
     daemon_client: &DaemonClient,
     session_id: &str,
 ) -> Result<(GridUpstream, Option<RemoteGridFrame>), IpcError> {
-    if let Some((frames, resize)) =
-        daemon_client.subscribe_grid(session_id, GRID_MAX_COLS, GRID_MAX_ROWS).await?
+    if let Some((frames, resize)) = daemon_client
+        .subscribe_grid(session_id, GRID_MAX_COLS, GRID_MAX_ROWS)
+        .await?
     {
         return Ok((GridUpstream::Daemon { frames, resize }, None));
     }
@@ -102,7 +103,9 @@ async fn open_grid_upstream(
     );
     let mut mirror = RemoteTerminalMirror::new(cols, rows).map_err(mirror_error)?;
     if !attachment.history_segments.is_empty() {
-        mirror.feed_segments(&attachment.history_segments).map_err(mirror_error)?;
+        mirror
+            .feed_segments(&attachment.history_segments)
+            .map_err(mirror_error)?;
     } else if !attachment.history.is_empty() {
         mirror.feed(&attachment.history).map_err(mirror_error)?;
     }
@@ -111,7 +114,11 @@ async fn open_grid_upstream(
     }
     let initial = mirror.full_frame().map_err(mirror_error)?;
     Ok((
-        GridUpstream::Local { mirror: Box::new(mirror), messages: attachment.messages, _attachment: attached },
+        GridUpstream::Local {
+            mirror: Box::new(mirror),
+            messages: attachment.messages,
+            _attachment: attached,
+        },
         Some(initial),
     ))
 }
@@ -139,7 +146,11 @@ async fn pump_grid_stream(
                 }
             }
         },
-        GridUpstream::Local { mirror, mut messages, _attachment } => {
+        GridUpstream::Local {
+            mirror,
+            mut messages,
+            _attachment,
+        } => {
             let mut mirror = *mirror;
             // Idle scrollback compression of the mirror: output restarts the idle delay and a
             // third select arm runs one bounded step when the scheduler's deadline passes. The
@@ -251,7 +262,11 @@ pub async fn cmd_terminal_grid_attach(
         let mut map = streams.streams.lock();
         map.insert(
             stream_id.clone(),
-            GridStream { commands: command_tx, task, exited: Arc::clone(&exited) },
+            GridStream {
+                commands: command_tx,
+                task,
+                exited: Arc::clone(&exited),
+            },
         );
         // The task can finish (immediately failed send, instant exit) before this insert runs; its
         // own prune then found nothing to remove, so the freshly inserted dead entry is dropped
@@ -274,7 +289,9 @@ pub async fn cmd_terminal_grid_resize(
     rows: u16,
 ) -> Result<(), IpcError> {
     let (cols, rows) = clamp_geometry(cols, rows);
-    daemon_client.resize_terminal(&session_id, cols, rows).await?;
+    daemon_client
+        .resize_terminal(&session_id, cols, rows)
+        .await?;
     if let Some(stream) = streams.streams.lock().get(&stream_id) {
         let _ = stream.commands.send(GridCommand::Resize(cols, rows));
     }
@@ -334,7 +351,10 @@ mod tests {
                 let mut reader = BufReader::new(reader);
                 let mut line = String::new();
                 reader.read_line(&mut line).await.expect("handshake");
-                assert!(matches!(serde_json::from_str::<DaemonRequest>(&line).expect("handshake request"), DaemonRequest::Handshake { .. }));
+                assert!(matches!(
+                    serde_json::from_str::<DaemonRequest>(&line).expect("handshake request"),
+                    DaemonRequest::Handshake { .. }
+                ));
                 writer.write_all(format!("{{\"type\":\"handshakeOk\",\"version\":{DAEMON_PROTOCOL_VERSION},\"pid\":1,\"epoch\":1}}\n").as_bytes()).await.expect("handshake reply");
                 line.clear();
                 reader.read_line(&mut line).await.expect("request");
@@ -342,13 +362,21 @@ mod tests {
                 let mut wire = Vec::new();
                 match &request {
                     DaemonRequest::GetCapabilities => {
-                        let caps = DaemonResponse::CapabilitiesOk { capabilities: vec!["binaryStreamV1".into()] };
+                        let caps = DaemonResponse::CapabilitiesOk {
+                            capabilities: vec!["binaryStreamV1".into()],
+                        };
                         serde_json::to_writer(&mut wire, &caps).expect("capabilities");
                         wire.push(b'\n');
                         writer.write_all(&wire).await.expect("capability reply");
                         line.clear();
-                        let next = reader.read_line(&mut line).await.expect("next request or EOF");
-                        assert_eq!(next, 0, "a predecessor must never receive SubscribeGrid: {line}");
+                        let next = reader
+                            .read_line(&mut line)
+                            .await
+                            .expect("next request or EOF");
+                        assert_eq!(
+                            next, 0,
+                            "a predecessor must never receive SubscribeGrid: {line}"
+                        );
                     }
                     DaemonRequest::Attach { session_id, .. } => {
                         assert_eq!(session_id, "s1");
@@ -373,7 +401,8 @@ mod tests {
                             data: bytes::Bytes::from_static(b"\r\nLIVE_OUTPUT"),
                             metrics_read_unix_micros: None,
                         };
-                        encode_daemon_stream_message(&output, false, &mut wire).expect("output frame");
+                        encode_daemon_stream_message(&output, false, &mut wire)
+                            .expect("output frame");
                         writer.write_all(&wire).await.expect("attach stream");
                         // Hold the stream open until the subscriber detaches.
                         line.clear();
@@ -387,17 +416,26 @@ mod tests {
         });
 
         let client = DaemonClient::new_with_socket(socket);
-        let (upstream, initial) = tokio::time::timeout(Duration::from_secs(5), open_grid_upstream(&client, "s1"))
-            .await
-            .expect("bounded open")
-            .expect("fallback opens");
-        assert!(matches!(upstream, GridUpstream::Local { .. }), "capability absent must select the local parser");
+        let (upstream, initial) =
+            tokio::time::timeout(Duration::from_secs(5), open_grid_upstream(&client, "s1"))
+                .await
+                .expect("bounded open")
+                .expect("fallback opens");
+        assert!(
+            matches!(upstream, GridUpstream::Local { .. }),
+            "capability absent must select the local parser"
+        );
         let initial = grid_text(&initial.expect("local initial frame")).unwrap();
-        assert!(initial.contains("OLD_DAEMON_HISTORY") && initial.contains("\"type\":\"grid\""), "{initial}");
+        assert!(
+            initial.contains("OLD_DAEMON_HISTORY") && initial.contains("\"type\":\"grid\""),
+            "{initial}"
+        );
 
         let (frames_tx, mut frames_rx) = mpsc::unbounded_channel();
         let (commands, command_rx) = mpsc::unbounded_channel();
-        let pump = tokio::spawn(pump_grid_stream(upstream, command_rx, move |text| frames_tx.send(text).is_ok()));
+        let pump = tokio::spawn(pump_grid_stream(upstream, command_rx, move |text| {
+            frames_tx.send(text).is_ok()
+        }));
         let live = tokio::time::timeout(Duration::from_secs(5), frames_rx.recv())
             .await
             .expect("live frame within bound")
@@ -409,10 +447,25 @@ mod tests {
             .expect("resize frame within bound")
             .expect("stream open");
         let resized: serde_json::Value = serde_json::from_str(&resized).unwrap();
-        assert_eq!((resized["cols"].as_u64(), resized["rows"].as_u64()), (Some(20), Some(2)));
+        assert_eq!(
+            (resized["cols"].as_u64(), resized["rows"].as_u64()),
+            (Some(20), Some(2))
+        );
         drop(commands);
-        tokio::time::timeout(Duration::from_secs(5), pump).await.expect("detach ends the pump").unwrap();
-        let requests = tokio::time::timeout(Duration::from_secs(5), predecessor).await.expect("predecessor done").unwrap();
-        assert!(matches!(requests.as_slice(), [DaemonRequest::GetCapabilities, DaemonRequest::Attach { .. }]), "{requests:?}");
+        tokio::time::timeout(Duration::from_secs(5), pump)
+            .await
+            .expect("detach ends the pump")
+            .unwrap();
+        let requests = tokio::time::timeout(Duration::from_secs(5), predecessor)
+            .await
+            .expect("predecessor done")
+            .unwrap();
+        assert!(
+            matches!(
+                requests.as_slice(),
+                [DaemonRequest::GetCapabilities, DaemonRequest::Attach { .. }]
+            ),
+            "{requests:?}"
+        );
     }
 }

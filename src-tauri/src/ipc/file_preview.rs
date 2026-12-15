@@ -29,6 +29,7 @@ use crate::ipc::file_preview_contract::{
     limits, preview_error, FilePreviewChildAsset, FilePreviewEncoding, FilePreviewErrorReason,
     FilePreviewKind, FilePreviewPayload, FilePreviewResolved,
 };
+pub use crate::ipc::file_preview_text::{count_lines, decode_text, is_binary_plist};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -63,10 +64,9 @@ const DEV_ORIGINS: &[&str] = &["http://127.0.0.1:5173", "http://localhost:5173"]
 /// not support. They are refused as `UnsupportedFormat` instead of being
 /// mis-decoded as text.
 const UNSUPPORTED_EXTENSIONS: &[&str] = &[
-    "heic", "heif", "avif", "tiff", "tif", "icns", "psd", "mkv", "avi", "wmv", "flv",
-    "mpg", "mpeg", "3gp", "zip", "gz",
-    "bz2", "xz", "tar", "7z", "rar", "exe", "dll", "so", "dylib", "wasm", "bin", "class", "jar",
-    "o", "a", "pyc", "woff", "woff2", "ttf", "otf",
+    "heic", "heif", "avif", "tiff", "tif", "icns", "psd", "mkv", "avi", "wmv", "flv", "mpg",
+    "mpeg", "3gp", "zip", "gz", "bz2", "xz", "tar", "7z", "rar", "exe", "dll", "so", "dylib",
+    "wasm", "bin", "class", "jar", "o", "a", "pyc", "woff", "woff2", "ttf", "otf",
 ];
 
 // ---------------------------------------------------------------- pure logic
@@ -182,10 +182,31 @@ pub fn is_explicit_classify_extension(name: &str) -> bool {
     let ext = extension_of(name);
     matches!(
         ext.as_str(),
-        "md" | "markdown" | "html" | "htm" | "xhtml"
-            | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg"
-            | "mp4" | "m4v" | "mov" | "webm" | "ogv"
-            | "mp3" | "m4a" | "wav" | "flac" | "aac" | "ogg" | "opus" | "oga"
+        "md" | "markdown"
+            | "html"
+            | "htm"
+            | "xhtml"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "ico"
+            | "svg"
+            | "mp4"
+            | "m4v"
+            | "mov"
+            | "webm"
+            | "ogv"
+            | "mp3"
+            | "m4a"
+            | "wav"
+            | "flac"
+            | "aac"
+            | "ogg"
+            | "opus"
+            | "oga"
             | "pdf"
     ) || UNSUPPORTED_EXTENSIONS.contains(&ext.as_str())
 }
@@ -396,95 +417,6 @@ fn jpeg_signature(bytes: &[u8]) -> Option<ImageSignature> {
         at += 2 + length;
     }
     None
-}
-
-/// True when the first 8 bytes match the Apple binary property list header `bplist00`.
-pub fn is_binary_plist(prefix: &[u8]) -> bool {
-    prefix.starts_with(b"bplist00")
-}
-
-/// Strict text decoding: UTF-8 (with or without BOM) and BOM-tagged UTF-16
-/// LE/BE. Anything else - other encodings, malformed sequences, NUL bytes or
-/// control-heavy binary - is refused rather than lossily decoded.
-pub fn decode_text(bytes: &[u8]) -> Option<(String, FilePreviewEncoding)> {
-    if is_binary_plist(bytes) {
-        return None;
-    }
-    let (text, encoding) = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        (
-            decode_utf16(rest, u16::from_le_bytes)?,
-            FilePreviewEncoding::Utf16Le,
-        )
-    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        (
-            decode_utf16(rest, u16::from_be_bytes)?,
-            FilePreviewEncoding::Utf16Be,
-        )
-    } else {
-        let rest = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-        (
-            std::str::from_utf8(rest).ok()?.to_string(),
-            FilePreviewEncoding::Utf8,
-        )
-    };
-    if is_binary_like(&text) {
-        return None;
-    }
-    Some((text, encoding))
-}
-
-fn decode_utf16(bytes: &[u8], convert: fn([u8; 2]) -> u16) -> Option<String> {
-    if !bytes.len().is_multiple_of(2) {
-        return None;
-    }
-    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| convert(*pair)).collect();
-    String::from_utf16(&units).ok()
-}
-
-/// A NUL byte, or more than 1% control characters, marks binary content.
-fn is_binary_like(text: &str) -> bool {
-    if text.contains('\0') {
-        return true;
-    }
-    let mut total = 0usize;
-    let mut control = 0usize;
-    for scalar in text.chars() {
-        total += 1;
-        if scalar.is_control() && !matches!(scalar, '\n' | '\r' | '\t' | '\u{b}' | '\u{c}') {
-            control += 1;
-        }
-    }
-    total > 0 && control * 100 > total
-}
-
-/// Counts lines with the same universal-newline rule the renderer uses:
-/// \r\n, lone \r and lone \n each end exactly one line, so CR-only files
-/// cannot exceed the rendered-line budget.
-pub fn count_lines(text: &str) -> usize {
-    if text.is_empty() {
-        return 0;
-    }
-    let bytes = text.as_bytes();
-    let mut lines = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\r' => {
-                lines += 1;
-                if bytes.get(i + 1) == Some(&b'\n') {
-                    i += 1;
-                }
-            }
-            b'\n' => lines += 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    if bytes.ends_with(b"\n") || bytes.ends_with(b"\r") {
-        lines
-    } else {
-        lines + 1
-    }
 }
 
 /// Clamps a 1-based line/column request to the decoded document. Columns count
@@ -779,15 +711,16 @@ impl FilePreviewService {
         // discarded instead of revoking the newer preview.
         let epoch = self.begin_main_open(&slot);
         let opened =
-            crate::ipc::run_blocking(move || open_blocking(&path, cwd.as_deref(), line, col))
-                .await;
+            crate::ipc::run_blocking(move || open_blocking(&path, cwd.as_deref(), line, col)).await;
         let opened = match opened {
             Ok(opened) => opened,
             Err(error) => {
                 let mut registry = self.registry.lock();
                 if registry.windows.get(&slot).is_some_and(|owner| {
-                    owner.epoch == epoch && owner.main.is_none()
-                        && owner.children.is_empty() && owner.pending_children == 0
+                    owner.epoch == epoch
+                        && owner.main.is_none()
+                        && owner.children.is_empty()
+                        && owner.pending_children == 0
                 }) {
                     registry.windows.remove(&slot);
                 }
@@ -899,7 +832,9 @@ impl FilePreviewService {
             if !window_owns_key(window_label, key) {
                 return None;
             }
-            if slot.main.as_deref() == Some(handle) || slot.children.iter().any(|child| child == handle) {
+            if slot.main.as_deref() == Some(handle)
+                || slot.children.iter().any(|child| child == handle)
+            {
                 Some(key.clone())
             } else {
                 None
@@ -969,7 +904,11 @@ impl FilePreviewService {
                         self.started_at.elapsed().as_millis() as u64,
                         Ordering::Relaxed,
                     );
-                    (record.resolved_path.clone(), record.byte_length, record.modified)
+                    (
+                        record.resolved_path.clone(),
+                        record.byte_length,
+                        record.modified,
+                    )
                 }
                 _ => {
                     return Err(preview_error(
@@ -990,7 +929,8 @@ impl FilePreviewService {
             .windows
             .iter()
             .find_map(|(key, slot)| {
-                if window_owns_key(window_label, key) && slot.main.as_deref() == Some(parent_handle) {
+                if window_owns_key(window_label, key) && slot.main.as_deref() == Some(parent_handle)
+                {
                     Some(key.clone())
                 } else {
                     None
@@ -1418,7 +1358,11 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     }
     if let Some(rest) = text.strip_prefix(r"\\?\") {
         let bytes = rest.as_bytes();
-        if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
             return PathBuf::from(rest);
         }
     }
@@ -1757,14 +1701,15 @@ fn resolve_contained_child(boundary: &ChildBoundary, relative: &str) -> Result<P
         return Err(outside_boundary(relative));
     }
     let candidate = boundary.dir.join(relative);
-    let canonical = canonical_path(&candidate).map_err(|error| match io_failure_reason(&error) {
-        FilePreviewErrorReason::MissingFile => preview_error(
-            FilePreviewErrorReason::MissingFile,
-            "this document reference does not exist",
-            Some(json!({ "displayName": relative })),
-        ),
-        _ => outside_boundary(relative),
-    })?;
+    let canonical =
+        canonical_path(&candidate).map_err(|error| match io_failure_reason(&error) {
+            FilePreviewErrorReason::MissingFile => preview_error(
+                FilePreviewErrorReason::MissingFile,
+                "this document reference does not exist",
+                Some(json!({ "displayName": relative })),
+            ),
+            _ => outside_boundary(relative),
+        })?;
     if !canonical.starts_with(&boundary.dir) {
         return Err(outside_boundary(relative));
     }
@@ -2016,7 +1961,10 @@ fn chunk_stream(
             if state.remaining == 0 {
                 return None;
             }
-            let record = state.permit.as_ref().map(|permit| Arc::clone(&permit.record))?;
+            let record = state
+                .permit
+                .as_ref()
+                .map(|permit| Arc::clone(&permit.record))?;
             if record.revoked.load(Ordering::SeqCst) {
                 state.permit.take();
                 return Some((
@@ -2252,7 +2200,11 @@ pub async fn cmd_file_preview_resolve<R: tauri::Runtime>(
         ));
     }
     crate::ipc::run_blocking(move || {
-        Ok(resolve_preview_target(&path, cwd.as_deref(), crate::ipc::file_link::home_dir()))
+        Ok(resolve_preview_target(
+            &path,
+            cwd.as_deref(),
+            crate::ipc::file_link::home_dir(),
+        ))
     })
     .await
 }

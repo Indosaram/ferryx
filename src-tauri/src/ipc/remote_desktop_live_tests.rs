@@ -59,7 +59,10 @@ enum Message {
     Video(VideoFrame),
     Cursor,
     NativePresented,
-    Status { state: String, reason: Option<String> },
+    Status {
+        state: String,
+        reason: Option<String>,
+    },
     Meta,
     Audio,
     Clipboard,
@@ -68,7 +71,10 @@ enum Message {
 fn parse_message(bytes: &[u8]) -> Message {
     match bytes.first() {
         Some(&wire::FRAME_KIND_VIDEO) => {
-            assert!(bytes.len() > 17, "video message carries a header and JPEG bytes");
+            assert!(
+                bytes.len() > 17,
+                "video message carries a header and JPEG bytes"
+            );
             let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
             let jpeg = &bytes[17..];
             assert!(jpeg.starts_with(&[0xFF, 0xD8]), "frame payload is a JPEG");
@@ -92,7 +98,11 @@ fn parse_message(bytes: &[u8]) -> Message {
             Message::Cursor
         }
         Some(&wire::FRAME_KIND_NATIVE_PRESENTED) => {
-            assert_eq!(bytes.len(), 9, "native presentation carries width and height");
+            assert_eq!(
+                bytes.len(),
+                9,
+                "native presentation carries width and height"
+            );
             let width = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
             let height = u32::from_le_bytes(bytes[5..9].try_into().unwrap());
             assert!(width > 0 && height > 0, "empty native frame size");
@@ -224,7 +234,10 @@ fn remote_desktop_session_streams_frames_end_to_end() {
                 .expect("bridge udp"),
         )
     });
-    let loopback_tcp = bridge_listener.local_addr().expect("bridge tcp addr").port();
+    let loopback_tcp = bridge_listener
+        .local_addr()
+        .expect("bridge tcp addr")
+        .port();
     let loopback_udp = bridge_udp.local_addr().expect("bridge udp addr").port();
     let (bridge_stop, bridge_stopped) = tokio::sync::watch::channel(false);
     // A reopen (only after the first TCP connection drops) targets an unknown paired host and
@@ -261,7 +274,11 @@ fn remote_desktop_session_streams_frames_end_to_end() {
         crate::ipc::display_refresh::DEFAULT_REFRESH_HZ,
         ferryx_rd_app::frame_queue::PlayoutMode::Immediate,
     );
-    let runtime = Arc::new(viewer::ViewerRuntime::new("direct", channel, shared.clone()));
+    let runtime = Arc::new(viewer::ViewerRuntime::new(
+        "direct",
+        channel,
+        shared.clone(),
+    ));
     let viewer_config = viewer::ViewerConfig {
         session: session.clone(),
         pairing,
@@ -276,7 +293,11 @@ fn remote_desktop_session_streams_frames_end_to_end() {
     let viewer_thread = std::thread::Builder::new()
         .name("rd-live-e2e-viewer".to_owned())
         .spawn(move || {
-            viewer::run_with(viewer_config, viewer_shared, viewer::ViewerOptions::default())
+            viewer::run_with(
+                viewer_config,
+                viewer_shared,
+                viewer::ViewerOptions::default(),
+            )
         })
         .expect("viewer thread");
 
@@ -324,9 +345,15 @@ fn remote_desktop_session_streams_frames_end_to_end() {
         "frame ids increase"
     );
     let stats = shared.telemetry.lock().snapshot(None, Instant::now());
-    assert!(stats.present_fps > 0.0, "viewer records presentation cadence");
+    assert!(
+        stats.present_fps > 0.0,
+        "viewer records presentation cadence"
+    );
     assert!(stats.decode_us.is_some(), "viewer records decode latency");
-    assert!(stats.present_us.is_some(), "viewer records presentation latency");
+    assert!(
+        stats.present_us.is_some(),
+        "viewer records presentation latency"
+    );
     println!(
         "RD_LIVE_STATS_JSON={}",
         serde_json::to_string(&stats).expect("serialize live stats")
@@ -356,7 +383,10 @@ fn remote_desktop_session_streams_frames_end_to_end() {
     let sessions = wait_for_sessions(&host, &events, |count| count == 0);
     assert_eq!(sessions, 0, "host session count returns to 0");
 
-    assert!(!server.is_finished(), "gateway kept serving for the whole session");
+    assert!(
+        !server.is_finished(),
+        "gateway kept serving for the whole session"
+    );
     server.abort();
     let stopped = host.set(false, true, true).expect("disable the host");
     assert!(!stopped.running && stopped.sessions.is_empty());

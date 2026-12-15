@@ -1,10 +1,10 @@
 //! MachineClient hooks for the direct path: pick the request base, report direct
 //! transport loss, and start the background negotiator once trust is known.
 
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
-use parking_lot::Mutex;
 use url::Url;
 
 const UNPINNED_KICK_TTL: Duration = Duration::from_secs(60);
@@ -83,7 +83,10 @@ pub(crate) fn request_base(host: &HostView) -> Result<RequestBase, ClientError> 
     let invalid = || ClientError::local("INVALID_REQUEST");
     if let Some((origin, epoch)) = GLOBAL_DIRECT_ROUTES.direct_for(&host.host_id) {
         if let Ok(url) = Url::parse(&origin) {
-            return Ok(RequestBase { url, direct_epoch: Some(epoch) });
+            return Ok(RequestBase {
+                url,
+                direct_epoch: Some(epoch),
+            });
         }
     }
     Ok(RequestBase {
@@ -236,7 +239,7 @@ pub(crate) fn kick(http: &reqwest::Client, host: &HostView, lease: &CredentialLe
     });
 }
 
-async fn load_attempt(
+pub(crate) async fn load_attempt(
     dir: std::path::PathBuf,
     host: &HostView,
     bearer: String,
@@ -305,7 +308,9 @@ async fn load_attempt_with_pinned(
             let (http, account_public_key) = auto_trust?;
             let enrollment_dir = dir.clone();
             let enrollment = crate::ipc::run_blocking(move || {
-                Ok(crate::remote::direct_lease::load_host_enrollment(Some(&enrollment_dir)))
+                Ok(crate::remote::direct_lease::load_host_enrollment(Some(
+                    &enrollment_dir,
+                )))
             })
             .await
             .ok()
@@ -337,7 +342,11 @@ async fn load_attempt_with_pinned(
         }
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
-    let seed: [u8; 32] = STANDARD.decode(&identity.private_key).ok()?.try_into().ok()?;
+    let seed: [u8; 32] = STANDARD
+        .decode(&identity.private_key)
+        .ok()?
+        .try_into()
+        .ok()?;
     Some(DirectAttempt {
         host_id: host.host_id.clone(),
         base_url: host.host_id.clone(),
@@ -352,8 +361,8 @@ async fn load_attempt_with_pinned(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account::peer_record::{sign_peer_record, test_support::*};
     use crate::account::enroll_client::{AccountEnrollmentRecord, ACCOUNT_ENROLLMENT_FILE};
+    use crate::account::peer_record::{sign_peer_record, test_support::*};
     use crate::paired_host::inventory::{AuthStatus, GrantScope};
     use crate::scoped_contracts::Epoch;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -748,7 +757,12 @@ mod tests {
         let http = http();
         tokio::time::timeout(
             LIMIT,
-            load_attempt_in(dir.to_path_buf(), host, "bearer".into(), account_key.map(|k| (&http, k))),
+            load_attempt_in(
+                dir.to_path_buf(),
+                host,
+                "bearer".into(),
+                account_key.map(|k| (&http, k)),
+            ),
         )
         .await
         .expect("bounded attempt")
@@ -766,17 +780,29 @@ mod tests {
         ])
         .await;
         let (dir, _) = client_dir(&fx.origin);
-        std::fs::copy(probe.path().join("identity.json"), dir.path().join("identity.json")).unwrap();
+        std::fs::copy(
+            probe.path().join("identity.json"),
+            dir.path().join("identity.json"),
+        )
+        .unwrap();
 
         let store = DirectTrustStore::at(dir.path());
         assert_eq!(store.trusted_key("host-m").unwrap(), None);
-        let attempt = attempt(dir.path(), &host_view("host-m"), Some(&fx.account_public_key))
-            .await
-            .expect("an account-attested host key lets the direct attempt proceed");
+        let attempt = attempt(
+            dir.path(),
+            &host_view("host-m"),
+            Some(&fx.account_public_key),
+        )
+        .await
+        .expect("an account-attested host key lets the direct attempt proceed");
         let expected = super::super::direct_trust::parse_verifying_key(&host.public_key).unwrap();
         assert_eq!(attempt.host_key, expected);
         assert_eq!(attempt.own_machine_id, client.machine_id);
-        assert_eq!(store.trusted_key("host-m").unwrap(), Some(expected), "the key is pinned");
+        assert_eq!(
+            store.trusted_key("host-m").unwrap(),
+            Some(expected),
+            "the key is pinned"
+        );
     }
 
     #[tokio::test]
@@ -788,13 +814,29 @@ mod tests {
         let now = crate::remote::direct_lease::unix_now_secs();
         let forged =
             sign_peer_record(&forger, "host-m", &host.public_key, "user-1", 1, now + 600).unwrap();
-        let wrong_machine =
-            sign_peer_record(&account, "host-other", &host.public_key, "user-1", 1, now + 600).unwrap();
+        let wrong_machine = sign_peer_record(
+            &account,
+            "host-other",
+            &host.public_key,
+            "user-1",
+            1,
+            now + 600,
+        )
+        .unwrap();
         for record in [forged, "unsigned-garbage".to_string(), wrong_machine] {
             let (origin, stub) = spawn_record_stub(record).await;
             let (dir, _) = client_dir(&origin);
-            assert!(attempt(dir.path(), &host_view("host-m"), Some(&account_public)).await.is_none());
-            assert_eq!(DirectTrustStore::at(dir.path()).trusted_key("host-m").unwrap(), None);
+            assert!(
+                attempt(dir.path(), &host_view("host-m"), Some(&account_public))
+                    .await
+                    .is_none()
+            );
+            assert_eq!(
+                DirectTrustStore::at(dir.path())
+                    .trusted_key("host-m")
+                    .unwrap(),
+                None
+            );
             stub.abort();
         }
     }
@@ -805,16 +847,33 @@ mod tests {
         let account = ed25519_dalek::SigningKey::from_bytes(&[41; 32]);
         let account_public = STANDARD.encode(account.verifying_key().to_bytes());
         let now = crate::remote::direct_lease::unix_now_secs();
-        let record = sign_peer_record(&account, "host-m", &host.public_key, "u", 1, now + 600).unwrap();
+        let record =
+            sign_peer_record(&account, "host-m", &host.public_key, "u", 1, now + 600).unwrap();
         let (origin, stub) = spawn_record_stub(record).await;
         // Opt-out (no account key passed): nothing is fetched or pinned.
         let (dir, _) = client_dir(&origin);
-        assert!(attempt(dir.path(), &host_view("host-m"), None).await.is_none());
-        assert_eq!(DirectTrustStore::at(dir.path()).trusted_key("host-m").unwrap(), None);
+        assert!(attempt(dir.path(), &host_view("host-m"), None)
+            .await
+            .is_none());
+        assert_eq!(
+            DirectTrustStore::at(dir.path())
+                .trusted_key("host-m")
+                .unwrap(),
+            None
+        );
         // Not account-enrolled: skipped silently.
         let bare = tempfile::tempdir().unwrap();
-        assert!(attempt(bare.path(), &host_view("host-m"), Some(&account_public)).await.is_none());
-        assert_eq!(DirectTrustStore::at(bare.path()).trusted_key("host-m").unwrap(), None);
+        assert!(
+            attempt(bare.path(), &host_view("host-m"), Some(&account_public))
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            DirectTrustStore::at(bare.path())
+                .trusted_key("host-m")
+                .unwrap(),
+            None
+        );
         stub.abort();
     }
 
@@ -841,4 +900,3 @@ mod tests {
         state.remove(&(host.to_owned(), 2));
     }
 }
-

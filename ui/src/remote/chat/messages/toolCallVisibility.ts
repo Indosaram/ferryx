@@ -16,11 +16,9 @@ export { TOOL_CALL_VISIBILITIES, isToolCallVisibility } from "../../../lib/paneC
 /** Re-exported from the binding this module imports, so the union has one source. */
 export type { ToolCallVisibility };
 
-/** A work part a visibility mode may hide: calls and their diffs and results. */
+/** A work part a visibility mode may hide: calls and their results. */
 function isHideableWork(part: ReferencePart): boolean {
-  return (
-    part.kind === "tool" || part.kind === "diff" || part.kind === "taskResult"
-  );
+  return part.kind === "tool" || part.kind === "taskResult";
 }
 
 /** Errors always show, in every mode, exactly as the reference promises. */
@@ -77,8 +75,8 @@ export function zenHidesTurn(
 
 /**
  * The parts zen keeps on an in-between reply: only errors (approvals, questions,
- * and errors always show). A running call is not an error; a diff has no error
- * flag and never survives zen on its own.
+ * and errors always show). A running call is not an error and never survives zen
+ * on its own.
  */
 export function zenErrorParts(parts: readonly ReferencePart[]): ReferencePart[] {
   return parts.filter((part) => {

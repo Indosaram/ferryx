@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { fromZonedTime, toZonedTime } from "date-fns-tz";
 import { Search, Loader2, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import * as api from "../../api";
@@ -11,6 +12,10 @@ interface SchedulingAssistantProps {
   attendees: string[];
   onPickSlot: (startIso: string, endIso: string) => void;
   durationMinutes: number;
+  /** The event's own time zone: working hours and slot labels are read in it. */
+  timeZone: string;
+  /** The start the user entered (datetime-local in `timeZone`); the search begins there, never before now. */
+  searchFrom?: string;
 }
 
 type FreeBusyItem = { start: string; end: string };
@@ -34,22 +39,24 @@ function overlapsBusy(startMs: number, endMs: number, busy: FreeBusyItem[]): boo
   return false;
 }
 
-function formatSlotLabel(ms: number): string {
-  return new Intl.DateTimeFormat(mailIntlLocale(), {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: false,
-  }).format(new Date(ms));
+function formatSlotLabel(startMs: number, endMs: number, timeZone: string): string {
+  const time: Intl.DateTimeFormatOptions = { timeZone, hour: "numeric", minute: "2-digit", hour12: false };
+  const start = new Intl.DateTimeFormat(mailIntlLocale(), { ...time, weekday: "short", month: "short", day: "numeric" }).format(new Date(startMs));
+  const end = new Intl.DateTimeFormat(mailIntlLocale(), time).format(new Date(endMs));
+  return `${start} – ${end}`;
+}
+
+function parseClockMinutes(value: string | null, fallbackHour: number): number {
+  if (!value) return fallbackHour * 60;
+  const [h, m] = value.split(":").map(Number);
+  return Number.isFinite(h) ? h * 60 + (Number.isFinite(m) ? m : 0) : fallbackHour * 60;
 }
 
 function toIso(ms: number): string {
   return new Date(ms).toISOString();
 }
 
-export function SchedulingAssistant({ accountId, attendees, onPickSlot, durationMinutes }: SchedulingAssistantProps) {
+export function SchedulingAssistant({ accountId, attendees, onPickSlot, durationMinutes, timeZone, searchFrom }: SchedulingAssistantProps) {
   const { toast } = useToast();
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
@@ -91,40 +98,25 @@ export function SchedulingAssistant({ accountId, attendees, onPickSlot, duration
       setQuerying(true);
       setWarnings([]);
 
-      let workStart = 9;
-      let workEnd = 18;
+      let workStartMin = 9 * 60;
+      let workEndMin = 18 * 60;
       let hideWeekends = false;
 
       try {
-        const startStr = await api.getAppSetting("calendar.working_hours_start");
-        if (startStr) workStart = Number(startStr.split(":")[0]);
-        const endStr = await api.getAppSetting("calendar.working_hours_end");
-        if (endStr) workEnd = Number(endStr.split(":")[0]);
-        const hwStr = await api.getAppSetting("calendar.hide_weekends");
-        hideWeekends = hwStr === "true";
+        workStartMin = parseClockMinutes(await api.getAppSetting("calendar.working_hours_start"), 9);
+        workEndMin = parseClockMinutes(await api.getAppSetting("calendar.working_hours_end"), 18);
+        hideWeekends = (await api.getAppSetting("calendar.hide_weekends")) === "true";
       } catch (err) {
         console.error("Failed to load settings in SchedulingAssistant", err);
       }
 
-      const now = new Date();
-      let timeMin = new Date(now.getTime() + 30 * 60 * 1000);
       const isWeekend = (day: number) => day === 0 || day === 6;
-
-      const currentHour = timeMin.getHours();
-      const currentDay = timeMin.getDay();
-
-      if (currentHour < workStart) {
-        timeMin.setHours(workStart, 0, 0, 0);
-      } else if (currentHour >= workEnd || (hideWeekends && isWeekend(currentDay))) {
-        timeMin.setDate(timeMin.getDate() + 1);
-        timeMin.setHours(workStart, 0, 0, 0);
-      }
-
-      while (hideWeekends && isWeekend(timeMin.getDay())) {
-        timeMin.setDate(timeMin.getDate() + 1);
-        timeMin.setHours(workStart, 0, 0, 0);
-      }
-
+      const stepMinutes = Math.min(15, durationMinutes);
+      const stepMs = stepMinutes * 60 * 1000;
+      const earliest = Date.now() + 30 * 60 * 1000;
+      const requested = searchFrom ? fromZonedTime(searchFrom, timeZone).getTime() : NaN;
+      const fromMs = Number.isFinite(requested) ? Math.max(requested, earliest) : earliest;
+      const timeMin = new Date(Math.ceil(fromMs / stepMs) * stepMs);
       const timeMax = new Date(timeMin.getTime() + 7 * 24 * 60 * 60 * 1000);
 
       const sortedAttendees = [...attendees].sort().join(",");
@@ -165,24 +157,21 @@ export function SchedulingAssistant({ accountId, attendees, onPickSlot, duration
       }
 
       const durationMs = durationMinutes * 60 * 1000;
-      const stepMinutes = Math.min(15, durationMinutes);
-      const stepMs = stepMinutes * 60 * 1000;
       const found: Array<{ startMs: number; endMs: number }> = [];
       let cursor = timeMin.getTime();
       const end = timeMax.getTime();
 
       while (cursor + durationMs <= end && found.length < 10) {
-        const cursorDate = new Date(cursor);
-        const localHour = cursorDate.getHours();
-        const localDay = cursorDate.getDay();
-
-        let valid = true;
-        if (hideWeekends && isWeekend(localDay)) {
-          valid = false;
-        }
-        if (localHour < workStart || localHour + Math.ceil(durationMinutes / 60) > workEnd) {
-          valid = false;
-        }
+        // Wall-clock start and end in the event's zone, not the device's.
+        const zonedStart = toZonedTime(new Date(cursor), timeZone);
+        const zonedEnd = toZonedTime(new Date(cursor + durationMs), timeZone);
+        const startMin = zonedStart.getHours() * 60 + zonedStart.getMinutes();
+        const endMin = zonedEnd.getHours() * 60 + zonedEnd.getMinutes();
+        const sameDay = zonedStart.toDateString() === zonedEnd.toDateString();
+        const valid = sameDay
+          && !(hideWeekends && isWeekend(zonedStart.getDay()))
+          && startMin >= workStartMin
+          && endMin <= workEndMin;
 
         if (valid) {
           if (!overlapsBusy(cursor, cursor + durationMs, allBusy)) {
@@ -208,9 +197,9 @@ export function SchedulingAssistant({ accountId, attendees, onPickSlot, duration
       <button
         type="button"
         onClick={() => setExpanded(true)}
-        className="flex items-center gap-1.5 self-start text-xs text-muted-foreground hover:text-foreground transition-colors"
+        className="flex items-center gap-1.5 self-start text-xs text-muted-foreground hover:text-foreground transition-colors pointer-coarse:min-h-11"
       >
-        <Search size={12} />
+        <Search size={12} aria-hidden="true" />
         {t("calendar.scheduling.open")}
       </button>
     );
@@ -223,7 +212,7 @@ export function SchedulingAssistant({ accountId, attendees, onPickSlot, duration
         <button
           type="button"
           onClick={() => setExpanded(false)}
-          className="text-xs text-muted-foreground hover:text-foreground"
+          className="text-xs text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:px-2"
         >
           {t("calendar.scheduling.hide")}
         </button>
@@ -236,30 +225,30 @@ export function SchedulingAssistant({ accountId, attendees, onPickSlot, duration
       )}
 
       <div className="flex items-center justify-between gap-2">
-        <p className="text-[11px] text-muted-foreground">
+        <p className="text-xs text-muted-foreground">
           {t("calendar.scheduling.hint", { count: attendees.length, minutes: durationMinutes })}
         </p>
         <button
           type="button"
           onClick={() => void runQuery()}
           disabled={querying || attendees.length === 0}
-          className="flex items-center gap-1 rounded bg-primary px-2 py-1 text-[11px] font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+          className="flex shrink-0 items-center gap-1 rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50 pointer-coarse:min-h-11"
         >
-          {querying ? <Loader2 size={10} className="animate-spin" /> : <Search size={10} />}
+          {querying ? <Loader2 size={12} className="animate-spin" aria-hidden="true" /> : <Search size={12} aria-hidden="true" />}
           {t("common.search")}
         </button>
       </div>
 
       {suggestions.length > 0 && (
-        <div className="space-y-1 max-h-40 overflow-y-auto">
+        <div className="space-y-1 max-h-48 overflow-y-auto">
           {suggestions.map(({ startMs, endMs }) => (
             <button
               key={startMs}
               type="button"
               onClick={() => onPickSlot(toIso(startMs), toIso(endMs))}
-              className="w-full text-left rounded bg-background/60 px-2 py-1.5 text-xs hover:bg-background/90 transition-colors"
+              className="w-full text-left rounded-md bg-background/60 px-2 py-1.5 text-xs hover:bg-background/90 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-11"
             >
-              {formatSlotLabel(startMs)}
+              {formatSlotLabel(startMs, endMs, timeZone)}
             </button>
           ))}
         </div>

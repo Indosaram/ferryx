@@ -7,7 +7,7 @@
 use sqlx::SqlitePool;
 
 use crate::error::{HubError, Result};
-use crate::storage::{WriteTx, now_rfc3339};
+use crate::storage::{now_rfc3339, WriteTx};
 
 /// Rendered example alerts are cut to this many characters.
 const EXAMPLE_MAX_CHARS: usize = 160;
@@ -178,10 +178,19 @@ pub fn scope_from_alert(
 /// A newer scope supersedes an older rule only when it covers all of that rule's items.
 fn covers(newer: &Scope, older: &Scope) -> bool {
     newer.source == older.source
-        && newer.sender_key.as_ref().is_none_or(|key| older.sender_key.as_ref() == Some(key))
-        && newer.topic_key.as_ref().is_none_or(|key| older.topic_key.as_ref() == Some(key))
+        && newer
+            .sender_key
+            .as_ref()
+            .is_none_or(|key| older.sender_key.as_ref() == Some(key))
+        && newer
+            .topic_key
+            .as_ref()
+            .is_none_or(|key| older.topic_key.as_ref() == Some(key))
         && newer.pattern.as_ref().is_none_or(|pattern| {
-            older.pattern.as_ref().is_some_and(|old| old.contains(pattern))
+            older
+                .pattern
+                .as_ref()
+                .is_some_and(|old| old.contains(pattern))
         })
 }
 
@@ -442,7 +451,10 @@ pub fn confirmation_ko(rule: &Rule, superseded: Option<&Rule>) -> String {
             Effect::Send => format!("From now on I'll send {description} right away."),
         };
         if let Some(older) = superseded.filter(|older| older.effect != rule.effect) {
-            text.push_str(&format!("\nThis replaces the earlier rule for {}.", describe_ko(older)));
+            text.push_str(&format!(
+                "\nThis replaces the earlier rule for {}.",
+                describe_ko(older)
+            ));
         }
         return text;
     }
@@ -506,31 +518,33 @@ pub async fn labelled_examples(pool: &SqlitePool, limit: i64) -> Result<Vec<Labe
     .fetch_all(pool)
     .await?;
     rows.into_iter()
-        .map(|(effect, owner_words, title, snippet)| -> Result<LabelledExample> {
-            let alert = match (title, snippet) {
-                (Some(title), Some(snippet)) => format!("{title}: {snippet}"),
-                (Some(text), None) | (None, Some(text)) => text,
-                (None, None) => owner_words,
-            };
-            let alert: String = alert
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(EXAMPLE_MAX_CHARS)
-                .collect();
-            Ok(LabelledExample {
-                effect: Effect::parse(&effect)?,
-                alert,
-            })
-        })
+        .map(
+            |(effect, owner_words, title, snippet)| -> Result<LabelledExample> {
+                let alert = match (title, snippet) {
+                    (Some(title), Some(snippet)) => format!("{title}: {snippet}"),
+                    (Some(text), None) | (None, Some(text)) => text,
+                    (None, None) => owner_words,
+                };
+                let alert: String = alert
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(EXAMPLE_MAX_CHARS)
+                    .collect();
+                Ok(LabelledExample {
+                    effect: Effect::parse(&effect)?,
+                    alert,
+                })
+            },
+        )
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inbox::{Class, classify_pending};
+    use crate::inbox::{classify_pending, Class};
     use chrono::{DateTime, TimeDelta, Utc};
 
     async fn mail(pool: &SqlitePool, id: &str, sender: &str, subject: &str, at: DateTime<Utc>) {
@@ -628,7 +642,9 @@ mod tests {
             .unwrap();
         assert_eq!(found.effect, Effect::Send);
         let text = confirmation_ko(&send, Some(&closed[0]));
-        assert!(text.starts_with("앞으로 gitlab@mg.gitlab.com의 'gitlab.com sign-in from new location' 메일 알림은 바로"));
+        assert!(text.starts_with(
+            "앞으로 gitlab@mg.gitlab.com의 'gitlab.com sign-in from new location' 메일 알림은 바로"
+        ));
         assert!(text.contains("이전 규칙"));
         let muted = confirmation_ko(&mute, None);
         assert!(muted.contains("보내지 않습니다. 다시 받으시려면 '이건 다시 보내'라고 해 주세요."));
@@ -652,32 +668,95 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let login = scope_from_alert("mail", Some(GITLAB), Some(GITLAB_SIGN_IN), None);
         let expiry = scope_from_alert("mail", Some(GITLAB), Some("Token expires"), None);
-        record(&pool, &login, Effect::Mute, "stop login", None).await.unwrap();
-        record(&pool, &expiry, Effect::Mute, "stop expiry", None).await.unwrap();
+        record(&pool, &login, Effect::Mute, "stop login", None)
+            .await
+            .unwrap();
+        record(&pool, &expiry, Effect::Mute, "stop expiry", None)
+            .await
+            .unwrap();
         assert_eq!(active_rules(&pool).await.unwrap().len(), 2);
         for subject in [GITLAB_SIGN_IN, "Token expires"] {
-            assert_eq!(matching_rule(&pool, "mail", Some(GITLAB), Some(subject), None)
-                .await.unwrap().unwrap().effect, Effect::Mute);
+            assert_eq!(
+                matching_rule(&pool, "mail", Some(GITLAB), Some(subject), None)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .effect,
+                Effect::Mute
+            );
         }
-        let all_mail = Scope { source: "mail".into(), sender_key: None, topic_key: None, pattern: None };
-        record(&pool, &all_mail, Effect::Mute, "stop mail", None).await.unwrap();
-        let exception = record(&pool, &login, Effect::Send, "send login", None).await.unwrap();
+        let all_mail = Scope {
+            source: "mail".into(),
+            sender_key: None,
+            topic_key: None,
+            pattern: None,
+        };
+        record(&pool, &all_mail, Effect::Mute, "stop mail", None)
+            .await
+            .unwrap();
+        let exception = record(&pool, &login, Effect::Send, "send login", None)
+            .await
+            .unwrap();
         assert_eq!(active_rules(&pool).await.unwrap().len(), 2);
-        let report = Report::new("first", "mail", "inbox:first", Salience::Action, "확인이 필요한 메일입니다.")
-            .with_sender(GITLAB).with_quote(GITLAB_SIGN_IN);
-        assert_eq!(queue(&pool, "owner", &report, false).await.unwrap().0, Decision::Sent);
-        assert_eq!(matching_rule(&pool, "mail", Some(GITLAB), Some(GITLAB_SIGN_IN), None)
-            .await.unwrap().unwrap().id, exception.id);
-        let other = Report::new("other", "mail", "inbox:other", Salience::Action, "확인이 필요한 메일입니다.")
-            .with_sender(GITLAB).with_quote("Token expires");
-        assert_eq!(queue(&pool, "owner", &other, false).await.unwrap().0, Decision::Muted);
-        let newest = record(&pool, &all_mail, Effect::Mute, "stop all again", None).await.unwrap();
+        let report = Report::new(
+            "first",
+            "mail",
+            "inbox:first",
+            Salience::Action,
+            "확인이 필요한 메일입니다.",
+        )
+        .with_sender(GITLAB)
+        .with_quote(GITLAB_SIGN_IN);
+        assert_eq!(
+            queue(&pool, "owner", &report, false).await.unwrap().0,
+            Decision::Sent
+        );
+        assert_eq!(
+            matching_rule(&pool, "mail", Some(GITLAB), Some(GITLAB_SIGN_IN), None)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            exception.id
+        );
+        let other = Report::new(
+            "other",
+            "mail",
+            "inbox:other",
+            Salience::Action,
+            "확인이 필요한 메일입니다.",
+        )
+        .with_sender(GITLAB)
+        .with_quote("Token expires");
+        assert_eq!(
+            queue(&pool, "owner", &other, false).await.unwrap().0,
+            Decision::Muted
+        );
+        let newest = record(&pool, &all_mail, Effect::Mute, "stop all again", None)
+            .await
+            .unwrap();
         assert_eq!(active_rules(&pool).await.unwrap().len(), 1);
-        let later = Report::new("later", "mail", "inbox:later", Salience::Action, "확인이 필요한 메일입니다.")
-            .with_sender(GITLAB).with_quote(GITLAB_SIGN_IN);
-        assert_eq!(queue(&pool, "owner", &later, false).await.unwrap().0, Decision::Muted);
-        assert_eq!(matching_rule(&pool, "mail", Some(GITLAB), Some(GITLAB_SIGN_IN), None)
-            .await.unwrap().unwrap().id, newest.id);
+        let later = Report::new(
+            "later",
+            "mail",
+            "inbox:later",
+            Salience::Action,
+            "확인이 필요한 메일입니다.",
+        )
+        .with_sender(GITLAB)
+        .with_quote(GITLAB_SIGN_IN);
+        assert_eq!(
+            queue(&pool, "owner", &later, false).await.unwrap().0,
+            Decision::Muted
+        );
+        assert_eq!(
+            matching_rule(&pool, "mail", Some(GITLAB), Some(GITLAB_SIGN_IN), None)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            newest.id
+        );
     }
 
     #[tokio::test]
@@ -687,9 +766,16 @@ mod tests {
         assert!(is_task_only("once: stop sending this"));
         assert!(!is_task_only("이건 이제 그만 보내"));
         let scope = scope_from_alert("mail", Some(GITLAB), Some(GITLAB_SIGN_IN), None);
-        let stored = object(&pool, &scope, Effect::Mute, "이번만: 그만 보내", Some("m1"), None)
-            .await
-            .unwrap();
+        let stored = object(
+            &pool,
+            &scope,
+            Effect::Mute,
+            "이번만: 그만 보내",
+            Some("m1"),
+            None,
+        )
+        .await
+        .unwrap();
         assert!(stored.is_none());
         assert!(active_rules(&pool).await.unwrap().is_empty());
         let stored = object(
@@ -711,10 +797,7 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let judge = crate::judge::Judge::forced("owner_must_act");
         let at = Utc::now() - TimeDelta::minutes(10);
-        let google = (
-            "Google <no-reply@accounts.google.com>",
-            "Security alert",
-        );
+        let google = ("Google <no-reply@accounts.google.com>", "Security alert");
         let gitlab_sign_in = (GITLAB, GITLAB_SIGN_IN);
         let gitlab_tokens = (
             GITLAB,
@@ -746,9 +829,15 @@ mod tests {
 
         // The owner mutes the GitLab sign-in kind on the delivered r2 alert.
         let scope = scope_from_alert("mail", Some(GITLAB), Some(GITLAB_SIGN_IN), None);
-        let mute = record(&pool, &scope, Effect::Mute, "이건 이제 그만 보내", Some("r2"))
-            .await
-            .unwrap();
+        let mute = record(
+            &pool,
+            &scope,
+            Effect::Mute,
+            "이건 이제 그만 보내",
+            Some("r2"),
+        )
+        .await
+        .unwrap();
         let at = Utc::now() - TimeDelta::minutes(5);
         mail(&pool, "n1", GITLAB, GITLAB_SIGN_IN, at).await;
         mail(&pool, "n2", google.0, google.1, at).await;
@@ -765,14 +854,18 @@ mod tests {
         let send = record(&pool, &scope, Effect::Send, "이건 다시 보내", Some("n1"))
             .await
             .unwrap();
-        mail(&pool, "s1", GITLAB, GITLAB_SIGN_IN, Utc::now() - TimeDelta::minutes(1)).await;
+        mail(
+            &pool,
+            "s1",
+            GITLAB,
+            GITLAB_SIGN_IN,
+            Utc::now() - TimeDelta::minutes(1),
+        )
+        .await;
         assert_eq!(triage(&pool, &judge).await, 1);
         let (class, reason) = decision(&pool, "s1").await;
         assert_eq!(class, "owner");
         assert!(reason.ends_with(&format!("send:{}", send.id)), "{reason}");
-        assert_eq!(
-            superseded(&pool, &send.id).await.unwrap()[0].id,
-            mute.id
-        );
+        assert_eq!(superseded(&pool, &send.id).await.unwrap()[0].id, mute.id);
     }
 }

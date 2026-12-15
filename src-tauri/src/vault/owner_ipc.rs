@@ -817,7 +817,8 @@ fn dispatch_browser_sync_key(
                 .map_err(|_| invalid())?,
         );
         let key: &[u8; SYNC_KEY_LEN] = raw.as_slice().try_into().map_err(|_| invalid())?;
-        let sealed = seal_for_devices(identity, devices, account_id, key_id, key).map_err(refusal)?;
+        let sealed =
+            seal_for_devices(identity, devices, account_id, key_id, key).map_err(refusal)?;
         return Ok(json!({ "sealed": sealed }));
     }
     let sealed: SealedSyncKey = params
@@ -1143,15 +1144,11 @@ fn dispatch_cloud_secrets(
                 ))
             })?;
             // One read per process, like `cloud.provider_status`: an earlier read already
-            // answered and prompting again for the next key would be a second, pointless gate.
-            let value = if cloud_secrets::cache_is_populated() {
-                cloud_secrets::cached(key)
-            } else {
-                cloud_secrets::reveal_as_internal_principal(broker, presence)
-                    .map_err(cloud_error_to_ipc)?
-                    .get(key)
-                    .cloned()
-            };
+            // answered, and concurrent first reads share a single prompt.
+            let value = cloud_secrets::cached_or_reveal(broker, presence)
+                .map_err(cloud_error_to_ipc)?
+                .get(key)
+                .cloned();
             Ok(match value {
                 Some(value) => json!({ "key": key, "value": value }),
                 None => json!({ "key": key, "value": null }),

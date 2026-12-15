@@ -282,13 +282,28 @@ fn format_imap_date(raw: &str) -> Option<String> {
 /// Returns `None` when no criteria were provided.
 pub fn build_imap_search_query(criteria: &ImapSearchCriteria) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
-    if let Some(from) = criteria.from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(from) = criteria
+        .from
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         parts.push(format!("FROM {}", escape_imap_quoted(from)));
     }
-    if let Some(to) = criteria.to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(to) = criteria
+        .to
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         parts.push(format!("TO {}", escape_imap_quoted(to)));
     }
-    if let Some(subject) = criteria.subject.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(subject) = criteria
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         parts.push(format!("SUBJECT {}", escape_imap_quoted(subject)));
     }
     if let Some(since) = criteria.since.as_deref().and_then(format_imap_date) {
@@ -305,7 +320,12 @@ pub fn build_imap_search_query(criteria: &ImapSearchCriteria) -> Option<String> 
     if criteria.is_starred == Some(true) {
         parts.push("FLAGGED".to_string());
     }
-    if let Some(text) = criteria.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(text) = criteria
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         parts.push(format!("TEXT {}", escape_imap_quoted(text)));
     }
     if parts.is_empty() {
@@ -384,7 +404,10 @@ impl ImapClient {
         }
         let res = self.session().capabilities();
         let capabilities = res.map_err(|e| self.map_imap_err(e))?;
-        let caps = (capabilities.has_str("UIDPLUS"), capabilities.has_str("MOVE"));
+        let caps = (
+            capabilities.has_str("UIDPLUS"),
+            capabilities.has_str("MOVE"),
+        );
         self.cached_capabilities = Some(caps);
         Ok(caps)
     }
@@ -462,7 +485,9 @@ impl ImapClient {
         password: &str,
         connector: impl Into<RustlsConnector>,
     ) -> Result<Self, AppError> {
-        let tls = connector.into().connect(server_name, tcp)
+        let tls = connector
+            .into()
+            .connect(server_name, tcp)
             .map_err(|e| AppError::Network(e.to_string()))?;
         let session = imap::Client::new(ImapTlsStream(tls))
             .login(username, password)
@@ -761,14 +786,18 @@ impl ImapClient {
         folder: &str,
         before_uid: u32,
     ) -> Result<(Vec<ImapEnvelope>, u32), AppError> {
-        let mailbox = self.session().select(folder)
+        let mailbox = self
+            .session()
+            .select(folder)
             .map_err(|error| AppError::Network(format!("Failed to select folder: {error}")))?;
         self.selected_folder = Some(folder.to_string());
         let epoch = mailbox.uid_validity.unwrap_or(0);
         if mailbox.exists == 0 || before_uid <= 1 {
             return Ok((Vec::new(), epoch));
         }
-        let matches = self.session().search(format!("UID 1:{}", before_uid - 1))
+        let matches = self
+            .session()
+            .search(format!("UID 1:{}", before_uid - 1))
             .map_err(|error| AppError::Network(error.to_string()))?;
         let Some(last_sequence) = matches.into_iter().max() else {
             return Ok((Vec::new(), epoch));
@@ -787,14 +816,31 @@ impl ImapClient {
         if uids.is_empty() {
             return Ok((Vec::new(), epoch));
         }
-        let range = uids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-        let messages = self.session().uid_fetch(range, "(UID FLAGS)")
+        let range = uids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let messages = self
+            .session()
+            .uid_fetch(range, "(UID FLAGS)")
             .map_err(|error| AppError::Network(error.to_string()))?;
         let mut flags = Vec::new();
         for message in messages.iter() {
-            let uid = message.uid.ok_or_else(|| AppError::Network("Missing UID in flag response".into()))?;
-            flags.push((uid, message.flags().iter().any(|flag| matches!(flag, imap::types::Flag::Seen)),
-                message.flags().iter().any(|flag| matches!(flag, imap::types::Flag::Flagged))));
+            let uid = message
+                .uid
+                .ok_or_else(|| AppError::Network("Missing UID in flag response".into()))?;
+            flags.push((
+                uid,
+                message
+                    .flags()
+                    .iter()
+                    .any(|flag| matches!(flag, imap::types::Flag::Seen)),
+                message
+                    .flags()
+                    .iter()
+                    .any(|flag| matches!(flag, imap::types::Flag::Flagged)),
+            ));
         }
         Ok((flags, epoch))
     }
@@ -839,7 +885,8 @@ impl ImapClient {
     #[allow(dead_code)]
     pub fn get_uid_validity(&mut self, folder: &str) -> Result<u32, AppError> {
         let res = self.session().select(folder);
-        let mailbox = res.map_err(|e| self.map_imap_err_with_prefix("Failed to select folder", e))?;
+        let mailbox =
+            res.map_err(|e| self.map_imap_err_with_prefix("Failed to select folder", e))?;
         self.selected_folder = Some(folder.to_string());
         Ok(mailbox.uid_validity.unwrap_or(0))
     }
@@ -847,7 +894,9 @@ impl ImapClient {
     /// Select and verify the mailbox epoch before any UID mutation.
     pub fn validate_uid_validity(&mut self, folder: &str, expected: u32) -> Result<(), AppError> {
         if expected == 0 || self.get_uid_validity(folder)? != expected {
-            return Err(AppError::Validation("Mailbox UIDVALIDITY changed; resync required".into()));
+            return Err(AppError::Validation(
+                "Mailbox UIDVALIDITY changed; resync required".into(),
+            ));
         }
         Ok(())
     }
@@ -1607,16 +1656,26 @@ mod tests {
 
         let drafts = NameAttribute::from("\\Drafts");
         assert_eq!(name_attribute_string(&drafts), "\\Drafts");
-        assert_eq!(name_attribute_string(&NameAttribute::NoSelect), "\\Noselect");
+        assert_eq!(
+            name_attribute_string(&NameAttribute::NoSelect),
+            "\\Noselect"
+        );
 
         let attrs = [name_attribute_string(&drafts)];
         let refs: Vec<&str> = attrs.iter().map(String::as_str).collect();
-        let metadata = normalize_folder("[Gmail]/Drafts", "[Gmail]/Drafts".to_string(), &refs, Some("/"));
+        let metadata = normalize_folder(
+            "[Gmail]/Drafts",
+            "[Gmail]/Drafts".to_string(),
+            &refs,
+            Some("/"),
+        );
         assert!(matches!(classify_folder(&metadata), FolderType::Drafts));
 
         let noselect = [name_attribute_string(&NameAttribute::NoSelect)];
         let refs: Vec<&str> = noselect.iter().map(String::as_str).collect();
-        assert!(!normalize_folder("[Gmail]", "[Gmail]".to_string(), &refs, Some("/")).is_selectable);
+        assert!(
+            !normalize_folder("[Gmail]", "[Gmail]".to_string(), &refs, Some("/")).is_selectable
+        );
     }
 
     #[test]
@@ -1801,7 +1860,9 @@ mod tests {
         client
             .remove_flags_bulk("INBOX", &[4, 5], "\\Flagged")
             .unwrap();
-        client.move_emails_bulk("INBOX", &[1, 2], "Archive").unwrap();
+        client
+            .move_emails_bulk("INBOX", &[1, 2], "Archive")
+            .unwrap();
         client.delete_emails_bulk("INBOX", &[3, 4]).unwrap();
         client.move_email("INBOX", 6, "Archive").unwrap();
         client.delete_email("INBOX", 7).unwrap();
@@ -1879,7 +1940,10 @@ mod tests {
 
     #[test]
     fn test_build_imap_search_query_formats_and_escapes_criteria() {
-        assert_eq!(build_imap_search_query(&ImapSearchCriteria::default()), None);
+        assert_eq!(
+            build_imap_search_query(&ImapSearchCriteria::default()),
+            None
+        );
 
         let criteria = ImapSearchCriteria {
             text: Some("quarterly \"report\"".to_string()),

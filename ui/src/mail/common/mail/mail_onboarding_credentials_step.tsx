@@ -19,6 +19,15 @@ type MailOnboardingCredentialsStepProps = {
 
 export function MailOnboardingCredentialsStep({state, actions, copy}: MailOnboardingCredentialsStepProps) {
   const setupGuide = state.selectedProvider ? PROVIDER_SETUP_GUIDES[state.selectedProvider] : undefined;
+  // Name what still blocks Add/Test, and open the server settings when a server field is what's missing.
+  const missing = [
+    !state.email ? copy('account.emailAddress', 'Email address') : null,
+    !state.password ? copy('account.password', 'Password') : null,
+    !state.imapHost ? copy('onboarding.missingImapHost', 'IMAP server') : null,
+    !state.smtpHost ? copy('onboarding.missingSmtpHost', 'SMTP server') : null,
+  ].filter((label): label is string => label !== null);
+  const serverMissing = !state.imapHost || !state.smtpHost;
+  const showAdvanced = state.showAdvanced || (serverMissing && state.email.includes('@') && state.password !== '');
   return (
     <div className="w-full">
       <Button
@@ -44,7 +53,7 @@ export function MailOnboardingCredentialsStep({state, actions, copy}: MailOnboar
           </div>
           <ol className="ml-5 list-decimal space-y-1">
             {setupGuide.steps.map(guideStep => (
-              <li key={guideStep[0]} className="text-[10px] text-muted-foreground leading-relaxed">{copy(guideStep[0], guideStep[1])}</li>
+              <li key={guideStep[0]} className="text-xs text-muted-foreground leading-relaxed">{copy(guideStep[0], guideStep[1])}</li>
             ))}
           </ol>
         </div>
@@ -93,28 +102,35 @@ export function MailOnboardingCredentialsStep({state, actions, copy}: MailOnboar
 
         <button
           type="button"
+          aria-expanded={showAdvanced}
           onClick={actions.onToggleAdvanced}
           className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors mt-2 pointer-coarse:min-h-11"
         >
-          {state.showAdvanced ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+          {showAdvanced ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
           {copy('onboarding.advancedSettings', 'Advanced server settings')}
         </button>
 
-        {state.showAdvanced && <MailServerAdvancedSettings state={state} actions={actions} copy={copy} />}
+        {showAdvanced && <MailServerAdvancedSettings state={state} actions={actions} copy={copy} />}
 
         {state.error && (
           <Alert variant="destructive" className="mt-2.5">
             <AlertTriangle className="size-3.5" />
-            <AlertDescription className="text-[10px]">{state.error}</AlertDescription>
+            <AlertDescription className="text-xs">{state.error}</AlertDescription>
           </Alert>
         )}
 
         {state.testSuccess && (
           <Alert variant="success" className="mt-2.5">
             <CheckCircle className="size-3.5" />
-            <AlertDescription className="text-[10px]">{copy('account.connectionSuccess', 'Connection successful!')}</AlertDescription>
+            <AlertDescription className="text-xs">{copy('account.connectionSuccess', 'Connection successful!')}</AlertDescription>
           </Alert>
         )}
+
+        {missing.length > 0 && !state.busy && (state.email || state.password) ? (
+          <p className="mt-3 text-xs text-muted-foreground" role="status">
+            {copy('onboarding.missingFields', 'Still needed: {{fields}}', {fields: missing.join(', ')})}
+          </p>
+        ) : null}
 
         <div className="flex items-center gap-3 mt-4">
           <Button
@@ -166,18 +182,18 @@ function MailServerAdvancedSettings({state, actions, copy}: MailServerAdvancedSe
   return (
     <div className="space-y-4 mt-3 border-l border-border pl-3">
       <div>
-        <h3 className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground mb-1.5">{copy('account.imapIncoming', 'IMAP (Incoming)')}</h3>
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-1.5">{copy('account.imapIncoming', 'IMAP (Incoming)')}</h3>
         <div className="grid grid-cols-3 gap-2">
           <div className="col-span-3 space-y-1">
-            <Label htmlFor="imap-host" className="text-[10px]">{copy('account.host', 'Host')}</Label>
+            <Label htmlFor="imap-host" className="text-xs">{copy('account.host', 'Host')}</Label>
             <Input id="imap-host" className="h-8 bg-background text-xs" value={state.imapHost} onChange={(event) => actions.onImapHostChange(event.target.value)} placeholder={copy('onboarding.imapHostPlaceholder', 'imap.example.com')} disabled={state.busy} />
           </div>
           <div className="space-y-1">
-            <Label htmlFor="imap-port" className="text-[10px]">{copy('account.port', 'Port')}</Label>
+            <Label htmlFor="imap-port" className="text-xs">{copy('account.port', 'Port')}</Label>
             <Input id="imap-port" type="number" className="h-8 bg-background text-xs" value={state.imapPortText} onChange={(event) => actions.onImapPortTextChange(event.target.value)} disabled={state.busy} />
           </div>
           <div className="col-span-2 space-y-1">
-            <Label htmlFor="imap-encryption" className="text-[10px]">{copy('account.encryption', 'Encryption')}</Label>
+            <Label htmlFor="imap-encryption" className="text-xs">{copy('account.encryption', 'Encryption')}</Label>
             <Select value={state.imapEncryption} onValueChange={(value) => { if (isMailServerEncryption(value)) actions.onImapEncryptionChange(value); }} disabled={state.busy}>
               <SelectTrigger id="imap-encryption" className="h-8 bg-background text-xs">
                 <SelectValue placeholder={copy('account.encryptionSelect', 'Select')} />
@@ -193,18 +209,18 @@ function MailServerAdvancedSettings({state, actions, copy}: MailServerAdvancedSe
       </div>
 
       <div>
-        <h3 className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground mb-1.5">{copy('account.smtpOutgoing', 'SMTP (Outgoing)')}</h3>
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-1.5">{copy('account.smtpOutgoing', 'SMTP (Outgoing)')}</h3>
         <div className="grid grid-cols-3 gap-2">
           <div className="col-span-3 space-y-1">
-            <Label htmlFor="smtp-host" className="text-[10px]">{copy('account.host', 'Host')}</Label>
+            <Label htmlFor="smtp-host" className="text-xs">{copy('account.host', 'Host')}</Label>
             <Input id="smtp-host" className="h-8 bg-background text-xs" value={state.smtpHost} onChange={(event) => actions.onSmtpHostChange(event.target.value)} placeholder={copy('onboarding.smtpHostPlaceholder', 'smtp.example.com')} disabled={state.busy} />
           </div>
           <div className="space-y-1">
-            <Label htmlFor="smtp-port" className="text-[10px]">{copy('account.port', 'Port')}</Label>
+            <Label htmlFor="smtp-port" className="text-xs">{copy('account.port', 'Port')}</Label>
             <Input id="smtp-port" type="number" className="h-8 bg-background text-xs" value={state.smtpPortText} onChange={(event) => actions.onSmtpPortTextChange(event.target.value)} disabled={state.busy} />
           </div>
           <div className="col-span-2 space-y-1">
-            <Label htmlFor="smtp-encryption" className="text-[10px]">{copy('account.encryption', 'Encryption')}</Label>
+            <Label htmlFor="smtp-encryption" className="text-xs">{copy('account.encryption', 'Encryption')}</Label>
             <Select value={state.smtpEncryption} onValueChange={(value) => { if (isMailServerEncryption(value)) actions.onSmtpEncryptionChange(value); }} disabled={state.busy}>
               <SelectTrigger id="smtp-encryption" className="h-8 bg-background text-xs">
                 <SelectValue placeholder={copy('account.encryptionSelect', 'Select')} />

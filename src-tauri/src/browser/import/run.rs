@@ -8,7 +8,9 @@ use super::{
     ImportTypeResult, ImportedBookmark, ImportedHistoryEntry, ImportedPassword, SinkError,
     SinkOutcome,
 };
-use ferryx_browser_import::orchestrator::{ImportDestination, ImportProgress, ImportType, Orchestrator};
+use ferryx_browser_import::orchestrator::{
+    ImportDestination, ImportProgress, ImportType, Orchestrator,
+};
 use ferryx_browser_import::{BrowserType, PasswordEntry};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -136,7 +138,10 @@ impl ImportSink for ProfileSink {
     fn finish(&self, data_type: ImportDataType) -> Result<SinkOutcome, SinkError> {
         if data_type != ImportDataType::Cookies {
             let kept = self.staging.finish(data_type)?;
-            return Ok(SinkOutcome { kept, ..Default::default() });
+            return Ok(SinkOutcome {
+                kept,
+                ..Default::default()
+            });
         }
         let delivery = self.cookies.finish()?;
         if delivery.cookies > 0 && !delivery.staged_for_engine && delivery.webviews == 0 {
@@ -214,7 +219,8 @@ impl ImportDestination for Adapter {
             url: url.to_string(),
             folder_path: folder_path.to_vec(),
         };
-        self.record(self.sink.add_bookmark(bookmark)).map(|()| String::new())
+        self.record(self.sink.add_bookmark(bookmark))
+            .map(|()| String::new())
     }
     fn add_history(&self, url: &str, title: &str, visit_time: f64, visit_count: u32) -> bool {
         let entry = ImportedHistoryEntry {
@@ -267,25 +273,41 @@ fn cancelled_result(data_type: ImportDataType) -> ImportTypeResult {
         conflicts: 0,
         skipped: 0,
         notes: Vec::new(),
-        error: Some(ImportTypeError::new("cancelled", "the import was cancelled")),
+        error: Some(ImportTypeError::new(
+            "cancelled",
+            "the import was cancelled",
+        )),
     }
 }
 
 impl ImportRun {
     pub fn new(sink: Arc<dyn ImportSink>, password_csv_path: Option<PathBuf>) -> Self {
-        let adapter = Arc::new(Adapter { sink, error: Mutex::new(None), skipped: Mutex::new(0) });
-        let mut orchestrator = Orchestrator::new(Arc::clone(&adapter) as Arc<dyn ImportDestination>);
+        let adapter = Arc::new(Adapter {
+            sink,
+            error: Mutex::new(None),
+            skipped: Mutex::new(0),
+        });
+        let mut orchestrator =
+            Orchestrator::new(Arc::clone(&adapter) as Arc<dyn ImportDestination>);
         if let Some(path) = password_csv_path {
             orchestrator.set_password_csv_path(path);
         }
-        Self { orchestrator, adapter }
+        Self {
+            orchestrator,
+            adapter,
+        }
     }
 
     pub fn cancel(&self) {
         self.orchestrator.cancel();
     }
 
-    pub fn run(&self, browser: &DetectedBrowser, types: &[ImportDataType], has_password_file: bool) -> ImportReport {
+    pub fn run(
+        &self,
+        browser: &DetectedBrowser,
+        types: &[ImportDataType],
+        has_password_file: bool,
+    ) -> ImportReport {
         let offered = source_types(browser);
         let results = ImportDataType::ALL
             .into_iter()
@@ -301,7 +323,11 @@ impl ImportRun {
                         notes: Vec::new(),
                         error: Some(ImportTypeError::new(
                             "unsupported",
-                            format!("{} has no {} to import", browser.display_name, data_type.as_str()),
+                            format!(
+                                "{} has no {} to import",
+                                browser.display_name,
+                                data_type.as_str()
+                            ),
                         )),
                     };
                 }
@@ -334,7 +360,9 @@ impl ImportRun {
         }
         self.adapter.start_type();
         let (progress, events) = std::sync::mpsc::channel();
-        let outcome = self.orchestrator.run_type(worker_type(data_type), browser, &progress);
+        let outcome = self
+            .orchestrator
+            .run_type(worker_type(data_type), browser, &progress);
         drop(progress);
         let mut notes: Vec<String> = events
             .try_iter()
@@ -351,7 +379,12 @@ impl ImportRun {
                 sink.discard(data_type);
                 return cancelled_result(data_type);
             }
-            Ok(_) => self.adapter.error.lock().take().map(|error| ImportTypeError::from_sink(&error)),
+            Ok(_) => self
+                .adapter
+                .error
+                .lock()
+                .take()
+                .map(|error| ImportTypeError::from_sink(&error)),
         };
         if let Some(error) = failure {
             sink.discard(data_type);
@@ -449,11 +482,16 @@ pub fn import_password_file(
         error: Some(error),
     };
     let io = |error: std::io::Error| {
-        ImportTypeError::from_import(&ferryx_browser_import::sqlite_snapshot::io_error(path, &error))
+        ImportTypeError::from_import(&ferryx_browser_import::sqlite_snapshot::io_error(
+            path, &error,
+        ))
     };
     match std::fs::metadata(path) {
         Ok(meta) if meta.len() > MAX_PASSWORD_FILE_BYTES => {
-            return fail(ImportTypeError::new("parse", "the file is too large for a password export"));
+            return fail(ImportTypeError::new(
+                "parse",
+                "the file is too large for a password export",
+            ));
         }
         Ok(_) => {}
         Err(error) => return fail(io(error)),
@@ -462,7 +500,10 @@ pub fn import_password_file(
         Ok(bytes) => ferryx_browser_import::Zeroizing::new(bytes),
         Err(error) => return fail(io(error)),
     };
-    let parsed = match ferryx_browser_import::parse_password_import_source_file(format.source_format(), &bytes) {
+    let parsed = match ferryx_browser_import::parse_password_import_source_file(
+        format.source_format(),
+        &bytes,
+    ) {
         Ok(parsed) => parsed,
         Err(error) => return fail(ImportTypeError::from_import(&error)),
     };
@@ -532,7 +573,10 @@ mod tests {
                 ImportDataType::History => self.history.lock().len(),
                 _ => 0,
             };
-            Ok(SinkOutcome { kept, ..Default::default() })
+            Ok(SinkOutcome {
+                kept,
+                ..Default::default()
+            })
         }
         fn discard(&self, data_type: ImportDataType) {
             self.discarded.lock().push(data_type);
@@ -566,7 +610,9 @@ mod tests {
             browser_type: BrowserType::Chrome,
             display_name: "Chrome".into(),
             profile_path: profile,
-            services_supported: ImportServices::BOOKMARKS | ImportServices::HISTORY | ImportServices::COOKIES,
+            services_supported: ImportServices::BOOKMARKS
+                | ImportServices::HISTORY
+                | ImportServices::COOKIES,
             requires_full_disk_access: false,
         };
         (root, browser)
@@ -577,7 +623,11 @@ mod tests {
         let (_root, browser) = chrome_profile();
         let sink = Arc::new(RecordingSink::default());
         let run = ImportRun::new(Arc::clone(&sink) as Arc<dyn ImportSink>, None);
-        let report = run.run(&browser, &[ImportDataType::History, ImportDataType::Bookmarks], false);
+        let report = run.run(
+            &browser,
+            &[ImportDataType::History, ImportDataType::Bookmarks],
+            false,
+        );
 
         let summary: Vec<_> = report
             .results
@@ -586,26 +636,42 @@ mod tests {
             .collect();
         assert_eq!(
             summary,
-            vec![(ImportDataType::Bookmarks, 2, None), (ImportDataType::History, 1, None)]
+            vec![
+                (ImportDataType::Bookmarks, 2, None),
+                (ImportDataType::History, 1, None)
+            ]
         );
-        assert_eq!(sink.bookmarks.lock()[1].folder_path, vec!["Work".to_string()]);
+        assert_eq!(
+            sink.bookmarks.lock()[1].folder_path,
+            vec!["Work".to_string()]
+        );
         let visit = &sink.history.lock()[0];
         assert_eq!(visit.url, "https://example.com/");
         assert_eq!(visit.visit_count, 4);
         // 13350000000000000 µs since 1601 = 1_705_526_400 s since 1970.
         assert!((visit.visited_at_unix - 1_705_526_400.0).abs() < 1.0);
-        assert_eq!(*sink.finished.lock(), vec![ImportDataType::Bookmarks, ImportDataType::History]);
+        assert_eq!(
+            *sink.finished.lock(),
+            vec![ImportDataType::Bookmarks, ImportDataType::History]
+        );
     }
 
     #[test]
     fn one_failing_type_does_not_stop_the_others() {
         let (root, browser) = chrome_profile();
         std::fs::remove_file(root.path().join("Default").join("Bookmarks")).unwrap();
-        let sink = Arc::new(RecordingSink { fail_history: true, ..Default::default() });
+        let sink = Arc::new(RecordingSink {
+            fail_history: true,
+            ..Default::default()
+        });
         let run = ImportRun::new(Arc::clone(&sink) as Arc<dyn ImportSink>, None);
         let report = run.run(
             &browser,
-            &[ImportDataType::Bookmarks, ImportDataType::History, ImportDataType::Passwords],
+            &[
+                ImportDataType::Bookmarks,
+                ImportDataType::History,
+                ImportDataType::Passwords,
+            ],
             false,
         );
         let codes: Vec<_> = report
@@ -621,7 +687,10 @@ mod tests {
                 (ImportDataType::Passwords, Some("unsupported".to_string())),
             ]
         );
-        assert_eq!(*sink.discarded.lock(), vec![ImportDataType::Bookmarks, ImportDataType::History]);
+        assert_eq!(
+            *sink.discarded.lock(),
+            vec![ImportDataType::Bookmarks, ImportDataType::History]
+        );
         assert!(sink.finished.lock().is_empty());
     }
 
@@ -632,7 +701,10 @@ mod tests {
         let run = ImportRun::new(Arc::clone(&sink) as Arc<dyn ImportSink>, None);
         run.cancel();
         let report = run.run(&browser, &[ImportDataType::Bookmarks], false);
-        assert_eq!(report.results[0].error.as_ref().map(|e| e.code.as_str()), Some("cancelled"));
+        assert_eq!(
+            report.results[0].error.as_ref().map(|e| e.code.as_str()),
+            Some("cancelled")
+        );
         assert!(sink.bookmarks.lock().is_empty());
     }
 
@@ -650,7 +722,10 @@ mod tests {
         assert!(source.passwords_need_file && source.requires_full_disk_access);
         let run = ImportRun::new(Arc::new(RecordingSink::default()), None);
         let report = run.run(&browser, &[ImportDataType::Passwords], false);
-        assert_eq!(report.results[0].error.as_ref().map(|e| e.code.as_str()), Some("no-file"));
+        assert_eq!(
+            report.results[0].error.as_ref().map(|e| e.code.as_str()),
+            Some("no-file")
+        );
     }
 
     #[test]
@@ -687,7 +762,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = super::super::staging::pending_dir(root.path(), "default");
         let sink = staging_sink(&dir);
-        let result = import_password_file(&sink, PasswordFileFormat::BitwardenJson, &fixture("bitwarden/valid_mixed.json"));
+        let result = import_password_file(
+            &sink,
+            PasswordFileFormat::BitwardenJson,
+            &fixture("bitwarden/valid_mixed.json"),
+        );
         assert_eq!(result.error, None);
         assert!(result.imported > 0);
         let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
@@ -704,7 +783,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = super::super::staging::pending_dir(root.path(), "default");
         let sink = staging_sink(&dir);
-        let result = import_password_file(&sink, PasswordFileFormat::BitwardenJson, &fixture("bitwarden/malformed_json.txt"));
+        let result = import_password_file(
+            &sink,
+            PasswordFileFormat::BitwardenJson,
+            &fixture("bitwarden/malformed_json.txt"),
+        );
         assert_eq!(result.error.map(|e| e.code), Some("parse".to_string()));
         assert!(!dir.exists());
     }

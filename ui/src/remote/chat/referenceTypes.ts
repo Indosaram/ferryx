@@ -44,7 +44,7 @@ export const REFERENCE_OUTCOME_UNKNOWN_CODE = "OPERATION_OUTCOME_UNKNOWN";
 /** Rev3 capability: the history route accepts `after` and may return a replacement delta. */
 export const REFERENCE_HISTORY_DELTA_V1 = "referenceHistoryDeltaV1";
 
-/** Rev3 capability: the owning host serves a bounded payload for an opaque output or diff ref. */
+/** Rev3 capability: the owning host serves a bounded payload for an opaque output ref. */
 export const REFERENCE_PAYLOAD_V1 = "referencePayloadV1";
 
 /** Rev3 capability: the host accepts `agentContinue` startup for a new pane. */
@@ -115,8 +115,7 @@ export type ReferencePartKind =
   | "image"
   | "compact"
   | "notice"
-  | "taskResult"
-  | "diff";
+  | "taskResult";
 
 export type ReferenceTextPhase = "commentary" | "finalAnswer";
 
@@ -211,17 +210,7 @@ export type ReferencePart =
   | { readonly kind: "image"; readonly mediaType: string; readonly ref: string; readonly id?: string | null }
   | { readonly kind: "compact"; readonly text: string; readonly id?: string | null }
   | { readonly kind: "notice"; readonly text: string; readonly source?: string | null; readonly id?: string | null }
-  | { readonly kind: "taskResult"; readonly tasks: readonly ReferenceTaskResult[]; readonly id?: string | null }
-  | {
-      readonly kind: "diff";
-      readonly patch: ReferencePayloadRef;
-      readonly id?: string | null;
-      /**
-       * Present only when a reader inlined a small patch. Current readers omit it and
-       * keep the payload ref. The UI never invents this text.
-       */
-      readonly body?: string | null;
-    };
+  | { readonly kind: "taskResult"; readonly tasks: readonly ReferenceTaskResult[]; readonly id?: string | null };
 
 /** Turns a `/tree` walked away from; disclosed rather than dropped in silence. */
 export interface ReferenceAbandonedBranch {

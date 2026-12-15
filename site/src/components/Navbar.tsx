@@ -20,7 +20,7 @@ export function Navbar({ basePath, locale }: { basePath: string; locale: Landing
           its own track, and paints underneath the control cluster on narrow phones. */}
       <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-2 sm:gap-3 rounded-full border border-line bg-nav-fill/85 px-3 sm:px-5 backdrop-blur-xl shadow-nav">
         <div className="flex min-w-0 items-center gap-2 sm:gap-3">
-          <a href={locale.basePath} className="flex min-w-0 items-center gap-2 sm:gap-2.5 group">
+          <a href={locale.basePath} className="flex h-11 min-w-0 items-center gap-2 sm:gap-2.5 group">
             <picture>
               <source srcSet={`${basePath}ferryx-icon-64.avif`} type="image/avif" />
               <source srcSet={`${basePath}ferryx-icon-64.webp`} type="image/webp" />

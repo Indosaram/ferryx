@@ -2,9 +2,9 @@
 // so every native release setting lives here). Each function maps the generated
 // file text to the patched text and throws when an anchor is missing, so a CLI
 // template drift fails loudly instead of shipping an unpatched project.
-// `installBiometricBridge` and `installNotificationTapBridge` copy committed Kotlin sources (plus
-// their R8 keep rules) into the generated project; `installNetworkSecurityConfig` copies the
-// loopback-only cleartext policy.
+// `installBiometricBridge`, `installNotificationTapBridge` and `installTranscriptExportBridge` copy
+// committed Kotlin sources (plus their R8 keep rules) into the generated project;
+// `installNetworkSecurityConfig` copies the loopback-only cleartext policy.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -33,6 +33,15 @@ export const NOTIFICATION_TAP_BRIDGE_TEMPLATE = "android-templates/NotificationT
 export const NOTIFICATION_TAP_BRIDGE_TARGET = "app/src/main/java/com/ferryx/mobile/NotificationTapBridge.kt";
 export const NOTIFICATION_TAP_BRIDGE_PROGUARD = "app/proguard-notification-tap-bridge.pro";
 export const NOTIFICATION_TAP_BRIDGE_KEEP_RULE = `-keep class com.ferryx.mobile.NotificationTapBridge {
+    public static *;
+}
+`;
+// Supervisor transcript export (android-templates/TranscriptExportBridge.kt): the system save dialog
+// MainActivity registers; src-tauri/src/share.rs calls its JNI-only `saveText`.
+export const TRANSCRIPT_EXPORT_BRIDGE_TEMPLATE = "android-templates/TranscriptExportBridge.kt";
+export const TRANSCRIPT_EXPORT_BRIDGE_TARGET = "app/src/main/java/com/ferryx/mobile/TranscriptExportBridge.kt";
+export const TRANSCRIPT_EXPORT_BRIDGE_PROGUARD = "app/proguard-transcript-export-bridge.pro";
+export const TRANSCRIPT_EXPORT_BRIDGE_KEEP_RULE = `-keep class com.ferryx.mobile.TranscriptExportBridge {
     public static *;
 }
 `;
@@ -145,6 +154,8 @@ class MainActivity : TauriActivity() {
     super.onCreate(savedInstanceState)
     // The biometric secret store shows its BiometricPrompt over this activity.
     BiometricSecretBridge.attach(this)
+    // The transcript export's save dialog must be registered before the activity starts.
+    TranscriptExportBridge.attach(this)
     // A notification tapped while the app was not running arrives as the launch intent.
     NotificationTapBridge.handleIntent(intent)
     val content = findViewById<android.view.View>(android.R.id.content)
@@ -185,15 +196,30 @@ export function patchBuildTask(source, cli) {
  * writes the R8 keep rule so release minification keeps the JNI-only static methods.
  */
 export function installBiometricBridge(mobileRoot, genRoot) {
-  const source = readFileSync(path.join(mobileRoot, BIOMETRIC_BRIDGE_TEMPLATE), "utf8");
-  if (!/^package com\.ferryx\.mobile$/m.test(source) || !/\bobject BiometricSecretBridge\b/.test(source)) {
-    throw new Error("android patch anchor missing: BiometricSecretBridge template");
+  return installKotlinBridge(mobileRoot, genRoot, {
+    name: "BiometricSecretBridge",
+    template: BIOMETRIC_BRIDGE_TEMPLATE,
+    target: BIOMETRIC_BRIDGE_TARGET,
+    proguard: BIOMETRIC_BRIDGE_PROGUARD,
+    keepRule: BIOMETRIC_BRIDGE_KEEP_RULE,
+    anchors: [/\bobject BiometricSecretBridge\b/],
+  });
+}
+
+/**
+ * Copies a committed Kotlin bridge beside MainActivity and writes its R8 keep rule. Throws when the
+ * template left the `com.ferryx.mobile` package or lost one of its `anchors`.
+ */
+function installKotlinBridge(mobileRoot, genRoot, { name, template, target, proguard, keepRule, anchors }) {
+  const source = readFileSync(path.join(mobileRoot, template), "utf8");
+  if (!/^package com\.ferryx\.mobile$/m.test(source) || anchors.some(anchor => !anchor.test(source))) {
+    throw new Error(`android patch anchor missing: ${name} template`);
   }
-  const target = path.join(genRoot, BIOMETRIC_BRIDGE_TARGET);
-  mkdirSync(path.dirname(target), { recursive: true });
-  writeFileSync(target, source);
-  writeFileSync(path.join(genRoot, BIOMETRIC_BRIDGE_PROGUARD), BIOMETRIC_BRIDGE_KEEP_RULE);
-  return target;
+  const installed = path.join(genRoot, target);
+  mkdirSync(path.dirname(installed), { recursive: true });
+  writeFileSync(installed, source);
+  writeFileSync(path.join(genRoot, proguard), keepRule);
+  return installed;
 }
 
 /**
@@ -202,19 +228,35 @@ export function installBiometricBridge(mobileRoot, genRoot) {
  * JNI entry point.
  */
 export function installNotificationTapBridge(mobileRoot, genRoot) {
-  const source = readFileSync(path.join(mobileRoot, NOTIFICATION_TAP_BRIDGE_TEMPLATE), "utf8");
-  if (
-    !/^package com\.ferryx\.mobile$/m.test(source)
-    || !/\bobject NotificationTapBridge\b/.test(source)
-    || !/\bexternal fun nativeOnTap\(url: String\)/.test(source)
-  ) {
-    throw new Error("android patch anchor missing: NotificationTapBridge template");
-  }
-  const target = path.join(genRoot, NOTIFICATION_TAP_BRIDGE_TARGET);
-  mkdirSync(path.dirname(target), { recursive: true });
-  writeFileSync(target, source);
-  writeFileSync(path.join(genRoot, NOTIFICATION_TAP_BRIDGE_PROGUARD), NOTIFICATION_TAP_BRIDGE_KEEP_RULE);
-  return target;
+  return installKotlinBridge(mobileRoot, genRoot, {
+    name: "NotificationTapBridge",
+    template: NOTIFICATION_TAP_BRIDGE_TEMPLATE,
+    target: NOTIFICATION_TAP_BRIDGE_TARGET,
+    proguard: NOTIFICATION_TAP_BRIDGE_PROGUARD,
+    keepRule: NOTIFICATION_TAP_BRIDGE_KEEP_RULE,
+    anchors: [/\bobject NotificationTapBridge\b/, /\bexternal fun nativeOnTap\(url: String\)/],
+  });
+}
+
+/**
+ * Copies the committed TranscriptExportBridge.kt beside MainActivity and writes its R8 keep rule.
+ * Throws when the template left the app package or no longer declares the bridge object, the
+ * `attach` MainActivity calls, or the `saveText` signature src-tauri/src/share.rs calls over JNI.
+ */
+export function installTranscriptExportBridge(mobileRoot, genRoot) {
+  return installKotlinBridge(mobileRoot, genRoot, {
+    name: "TranscriptExportBridge",
+    template: TRANSCRIPT_EXPORT_BRIDGE_TEMPLATE,
+    target: TRANSCRIPT_EXPORT_BRIDGE_TARGET,
+    proguard: TRANSCRIPT_EXPORT_BRIDGE_PROGUARD,
+    keepRule: TRANSCRIPT_EXPORT_BRIDGE_KEEP_RULE,
+    anchors: [
+      /\bobject TranscriptExportBridge\b/,
+      /\bfun attach\(activity: ComponentActivity\)/,
+      /@JvmStatic\s+fun saveText\(context: Context, fileName: String, text: String\): Boolean/,
+      /ActivityResultContracts\.CreateDocument\(/,
+    ],
+  });
 }
 
 /**

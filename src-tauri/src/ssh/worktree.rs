@@ -120,7 +120,6 @@ pub fn remote_ws_segment(ws_id: &str) -> Result<String, IpcError> {
     }
 }
 
-
 pub fn validate_base_ref(base_ref: Option<&str>) -> Result<(), IpcError> {
     if let Some(base) = base_ref {
         if base.starts_with('-') {
@@ -515,7 +514,12 @@ pub fn parse_delete_preview_output(
     output: &[u8],
     marker: &str,
 ) -> Result<BranchDeletionPreview, IpcError> {
-    let invalid = || IpcError::new(IpcErrorCode::ParseError, "Malformed worktree delete preview");
+    let invalid = || {
+        IpcError::new(
+            IpcErrorCode::ParseError,
+            "Malformed worktree delete preview",
+        )
+    };
     let fields = parse_fields(output, marker, 8)?;
     // An empty branch is a detached checkout; it can never be merged.
     if fields[0] != "ok" || fields[2].is_empty() || (fields[1].is_empty() && fields[4] != "false") {
@@ -560,8 +564,7 @@ pub fn parse_delete_preview_output(
             .map_err(|_| invalid())?
             .to_owned();
         let path = String::from_utf8_lossy(&record[3..]).into_owned();
-        if status_code.contains(['R', 'C'])
-            && records.next().is_none_or(|source| source.is_empty())
+        if status_code.contains(['R', 'C']) && records.next().is_none_or(|source| source.is_empty())
         {
             return Err(invalid());
         }
@@ -601,8 +604,8 @@ pub async fn preview_remote_delete(
     if let Some(lease) = master.as_ref() {
         direct::use_master(&mut plan, lease.socket());
     }
-    let output = direct::bounded_output_with_limit(&plan, Duration::from_secs(30), 8 * 1024 * 1024)
-        .await?;
+    let output =
+        direct::bounded_output_with_limit(&plan, Duration::from_secs(30), 8 * 1024 * 1024).await?;
     parse_delete_preview_output(&output, &marker)
 }
 
@@ -653,8 +656,7 @@ async fn list_output(
     let output = direct::bounded_output_with_limit(plan, Duration::from_secs(30), 8 * 1024 * 1024)
         .await
         .map_err(|err| tag_error(err, "worktree-list"))?;
-    let fields =
-        parse_fields(&output, marker, 1).map_err(|err| tag_error(err, "worktree-list"))?;
+    let fields = parse_fields(&output, marker, 1).map_err(|err| tag_error(err, "worktree-list"))?;
     Ok(parse_worktree_porcelain(fields[0]))
 }
 
@@ -733,7 +735,13 @@ mod tests {
     #[cfg(unix)]
     fn preview_fixture() -> (tempfile::TempDir, String, String) {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap().to_str().unwrap().to_owned();
+        let root = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
         preview_git(&root, &["init", "--initial-branch=main"]);
         preview_git(&root, &["config", "user.name", "Preview Test"]);
         preview_git(&root, &["config", "user.email", "preview@example.test"]);
@@ -747,16 +755,29 @@ mod tests {
 
     #[cfg(unix)]
     fn preview_git(root: &str, args: &[&str]) {
-        let output = std::process::Command::new("git").args(["-C", root]).args(args).output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let output = std::process::Command::new("git")
+            .args(["-C", root])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[cfg(unix)]
     async fn execute_preview(root: &str, path: &str) -> Result<BranchDeletionPreview, IpcError> {
         let marker = "FERRYX_PREVIEW_TEST";
         let script = worktree_delete_preview_script(RemotePlatform::Posix, root, path, marker);
-        let plan = crate::terminal::shell::ShellCommandPlan { program: "/bin/sh".into(), args: vec!["-c".into(), script] };
-        let output = direct::bounded_output_with_limit(&plan, Duration::from_secs(10), 8 * 1024 * 1024).await?;
+        let plan = crate::terminal::shell::ShellCommandPlan {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script],
+        };
+        let output =
+            direct::bounded_output_with_limit(&plan, Duration::from_secs(10), 8 * 1024 * 1024)
+                .await?;
         parse_delete_preview_output(&output, marker)
     }
 
@@ -772,7 +793,10 @@ mod tests {
         assert!(!preview.dirty_state.is_dirty);
         assert!(preview.merged);
         assert_eq!(preview.branch, "feature");
-        assert_eq!((preview.upstream, preview.ahead, preview.behind), (None, None, None));
+        assert_eq!(
+            (preview.upstream, preview.ahead, preview.behind),
+            (None, None, None)
+        );
     }
 
     #[cfg(unix)]
@@ -790,8 +814,16 @@ mod tests {
         // Then: paths survive NUL status framing, base64 and the outer marker unchanged.
         assert!(preview.dirty_state.is_dirty);
         assert_eq!(preview.dirty_state.files.len(), 2);
-        assert!(preview.dirty_state.files.iter().any(|file| file.path == renamed && file.status_code == "RM"));
-        assert!(preview.dirty_state.files.iter().any(|file| file.path == untracked && file.status_code == "??"));
+        assert!(preview
+            .dirty_state
+            .files
+            .iter()
+            .any(|file| file.path == renamed && file.status_code == "RM"));
+        assert!(preview
+            .dirty_state
+            .files
+            .iter()
+            .any(|file| file.path == untracked && file.status_code == "??"));
     }
 
     #[cfg(unix)]
@@ -817,7 +849,10 @@ mod tests {
         // Given: a feature commit merged into repository HEAD.
         let (_dir, root, path) = preview_fixture();
         preview_git(&path, &["commit", "--allow-empty", "-m", "feature"]);
-        preview_git(&root, &["merge", "--no-ff", "-m", "merge feature", "feature"]);
+        preview_git(
+            &root,
+            &["merge", "--no-ff", "-m", "merge feature", "feature"],
+        );
         // When: inspecting the feature checkout.
         let preview = execute_preview(&root, &path).await.unwrap();
         // Then: the branch is merged into the repository, not merely its own checkout HEAD.
@@ -830,7 +865,10 @@ mod tests {
         // Given: Git still knows a checkout whose directory has disappeared.
         let (_dir, root, path) = preview_fixture();
         preview_git(&path, &["commit", "--allow-empty", "-m", "feature"]);
-        let expected = std::process::Command::new("git").args(["-C", &root, "rev-parse", "refs/heads/feature"]).output().unwrap();
+        let expected = std::process::Command::new("git")
+            .args(["-C", &root, "rev-parse", "refs/heads/feature"])
+            .output()
+            .unwrap();
         assert!(expected.status.success());
         std::fs::remove_dir_all(&path).unwrap();
         // When: inspecting it through repository metadata.
@@ -840,7 +878,10 @@ mod tests {
         assert!(!preview.merged);
         assert!(!preview.dirty_state.is_dirty);
         assert_eq!(preview.branch, "feature");
-        assert_eq!(preview.head, String::from_utf8(expected.stdout).unwrap().trim());
+        assert_eq!(
+            preview.head,
+            String::from_utf8(expected.stdout).unwrap().trim()
+        );
     }
 
     #[cfg(unix)]
@@ -892,7 +933,11 @@ mod tests {
     async fn preview_fails_when_existing_checkout_cannot_run_git_status() {
         // Given: a registered directory whose .git pointer is corrupt.
         let (_dir, root, path) = preview_fixture();
-        std::fs::write(std::path::Path::new(&path).join(".git"), "gitdir: /does-not-exist").unwrap();
+        std::fs::write(
+            std::path::Path::new(&path).join(".git"),
+            "gitdir: /does-not-exist",
+        )
+        .unwrap();
         // When: status inspection fails.
         let result = execute_preview(&root, &path).await;
         // Then: the failure cannot be reported as a clean checkout.
@@ -920,7 +965,12 @@ mod tests {
     #[test]
     fn windows_preview_script_encodes_paths_and_uses_checked_git_calls() {
         // Given: Windows paths with PowerShell metacharacters.
-        let script = worktree_delete_preview_script(RemotePlatform::Windows, r"C:\repo '日本語'", r"C:\repo '日本語'\checkout", "M");
+        let script = worktree_delete_preview_script(
+            RemotePlatform::Windows,
+            r"C:\repo '日本語'",
+            r"C:\repo '日本語'\checkout",
+            "M",
+        );
         // When: preparing the PowerShell transport.
         // Then: data is encoded, status is NUL-safe, and Git errors are checked.
         assert!(script.contains("FromBase64String"));
@@ -947,10 +997,23 @@ mod tests {
     #[tokio::test]
     async fn preview_rejects_traversal_before_ssh() {
         // Given: an otherwise valid endpoint and a traversal path.
-        let host: SshHost = serde_json::from_value(serde_json::json!({"id":"preview-jail","hostname":"never-contact.invalid"})).unwrap();
-        let environment = RemoteEnvironment { os: None, platform: RemotePlatform::Posix, executor: super::super::runtime::RemoteExecutor::Sh, version: "test".into(), home: "/tmp".into(), temp: "/tmp".into(), git: true };
+        let host: SshHost = serde_json::from_value(
+            serde_json::json!({"id":"preview-jail","hostname":"never-contact.invalid"}),
+        )
+        .unwrap();
+        let environment = RemoteEnvironment {
+            os: None,
+            platform: RemotePlatform::Posix,
+            executor: super::super::runtime::RemoteExecutor::Sh,
+            version: "test".into(),
+            home: "/tmp".into(),
+            temp: "/tmp".into(),
+            git: true,
+        };
         // When: previewing outside the repository jail.
-        let error = preview_remote_delete(&host, &environment, "/repo", "/repo/../escape").await.unwrap_err();
+        let error = preview_remote_delete(&host, &environment, "/repo", "/repo/../escape")
+            .await
+            .unwrap_err();
         // Then: it fails validation without attempting any SSH connection.
         assert_eq!(error.code, IpcErrorCode::InvalidPath);
     }
@@ -1084,12 +1147,38 @@ mod tests {
         .expect_err("dirty worktree error must surface even on exit-0 servers");
         assert_eq!(dirty.code, IpcErrorCode::DirtyWorktree);
         assert!(dirty.message.contains("modified or untracked files"));
-        assert!(require_done(b"FERRYX_WT_EXCLUDE_FAILED\nFERRYX_WT_DONE\n", "worktree-create").is_ok());
+        assert!(require_done(
+            b"FERRYX_WT_EXCLUDE_FAILED\nFERRYX_WT_DONE\n",
+            "worktree-create"
+        )
+        .is_ok());
         for script in [
-            worktree_create_script(RemotePlatform::Posix, "/r", "ferryx/a/b", "/r/.ferryx-worktrees/a/b", None),
-            worktree_create_script(RemotePlatform::Windows, r"C:\r", "ferryx/a/b", r"C:\r\.ferryx-worktrees\a\b", None),
-            worktree_remove_script(RemotePlatform::Posix, "/r", "/r/.ferryx-worktrees/a/b", false),
-            worktree_remove_script(RemotePlatform::Windows, r"C:\r", r"C:\r\.ferryx-worktrees\a\b", true),
+            worktree_create_script(
+                RemotePlatform::Posix,
+                "/r",
+                "ferryx/a/b",
+                "/r/.ferryx-worktrees/a/b",
+                None,
+            ),
+            worktree_create_script(
+                RemotePlatform::Windows,
+                r"C:\r",
+                "ferryx/a/b",
+                r"C:\r\.ferryx-worktrees\a\b",
+                None,
+            ),
+            worktree_remove_script(
+                RemotePlatform::Posix,
+                "/r",
+                "/r/.ferryx-worktrees/a/b",
+                false,
+            ),
+            worktree_remove_script(
+                RemotePlatform::Windows,
+                r"C:\r",
+                r"C:\r\.ferryx-worktrees\a\b",
+                true,
+            ),
         ] {
             assert!(script.contains(WORKTREE_DONE_MARKER), "{script}");
         }
@@ -1098,8 +1187,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn failed_posix_remove_never_prints_the_done_marker() {
-        let script = worktree_remove_script(RemotePlatform::Posix, "/nonexistent-ferryx-repo", "/nonexistent-ferryx-repo/wt", false);
-        let output = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+        let script = worktree_remove_script(
+            RemotePlatform::Posix,
+            "/nonexistent-ferryx-repo",
+            "/nonexistent-ferryx-repo/wt",
+            false,
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
         assert!(!output.status.success());
         assert!(require_done(&output.stdout, "worktree-remove").is_err());
     }
@@ -1126,8 +1223,9 @@ mod tests {
         assert!(!posix.contains("ssh:0123456789ab"));
         assert!(posix.contains("ferryx/ssh-0123456789ab/my-feature"));
         assert!(posix.contains("'/home/user/repo with spaces'"));
-        assert!(posix
-            .contains("'/home/user/repo with spaces/.ferryx-worktrees/ssh-0123456789ab/my-feature'"));
+        assert!(posix.contains(
+            "'/home/user/repo with spaces/.ferryx-worktrees/ssh-0123456789ab/my-feature'"
+        ));
         assert!(posix.contains("'origin/main'"));
 
         // Windows create script without base_ref
@@ -1332,7 +1430,10 @@ mod tests {
             WorktreeManager::format_branch_name(&ws_segment, "feat-test").expect("valid branch");
         let wt_path =
             remote_worktree_path(RemotePlatform::Posix, repo_root, &ws_segment, "feat-test");
-        assert_eq!(wt_path, format!("{repo_root}/.ferryx-worktrees/ssh-0123456789ab/feat-test"));
+        assert_eq!(
+            wt_path,
+            format!("{repo_root}/.ferryx-worktrees/ssh-0123456789ab/feat-test")
+        );
 
         let create_script =
             worktree_create_script(RemotePlatform::Posix, repo_root, &branch, &wt_path, None);
@@ -1580,7 +1681,11 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
         let script = worktree_list_script(RemotePlatform::Posix, "/srv/repo", "M_EINTR");
 
         // 2 transient EINTR failures absorbed -> succeeds on 3rd attempt
@@ -1589,10 +1694,17 @@ mod tests {
             .args(["-c", &script])
             .env("PATH", &path_env)
             .env("FAIL_N", "2")
-            .env("FAIL_MSG", "fatal: Unable to read current working directory: Interrupted system call")
+            .env(
+                "FAIL_MSG",
+                "fatal: Unable to read current working directory: Interrupted system call",
+            )
             .output()
             .unwrap();
-        assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+        assert!(
+            ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
         assert_eq!(std::fs::read_to_string(&count_file).unwrap(), "3");
 
         // 4 EINTR failures -> budget exhausted, exit 128 propagated
@@ -1601,7 +1713,10 @@ mod tests {
             .args(["-c", &script])
             .env("PATH", &path_env)
             .env("FAIL_N", "4")
-            .env("FAIL_MSG", "fatal: Unable to read current working directory: Interrupted system call")
+            .env(
+                "FAIL_MSG",
+                "fatal: Unable to read current working directory: Interrupted system call",
+            )
             .output()
             .unwrap();
         assert_eq!(exhausted.status.code(), Some(128));

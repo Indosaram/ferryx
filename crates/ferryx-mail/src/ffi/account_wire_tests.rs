@@ -58,10 +58,12 @@ fn get_account_callback_is_object_after_one_json_parse() {
     let payload = String::from_utf8(payload).expect("GetAccount UTF-8");
     assert!(ok, "{payload}");
     let value: serde_json::Value = serde_json::from_str(&payload).expect("GetAccount JSON");
-    assert!(value.is_object(), "GetAccount must serialize exactly once: {value}");
+    assert!(
+        value.is_object(),
+        "GetAccount must serialize exactly once: {value}"
+    );
     assert_eq!(value["id"], "acc1");
     assert_eq!(value["auth_type"], "oauth2_outlook");
     assert!(value.get("password").is_none());
     assert!(!payload.contains("ACCOUNT_PRIVATE_SENTINEL"));
 }
-

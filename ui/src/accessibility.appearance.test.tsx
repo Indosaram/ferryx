@@ -15,6 +15,8 @@ import {
 import { parseThemeDocument, type ThemeDocumentV1 } from "./lib/themeDocument";
 import { RemoteAppearanceButton, RemoteAppearanceSheet } from "./remote/appearance/RemoteAppearanceSheet";
 
+beforeEach(() => { localStorage.setItem("ferryx.sidebar.showWorktrees", "true"); });
+
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 const savedTheme: ThemeDocumentV1 = { version: 1, id: "audit-theme", name: "Audit theme", base: "dark", tokens: {} };
 const interactive = 'button, input:not([type="hidden"]), select, textarea, a[href], summary, [role="button"], [role="combobox"], [contenteditable="true"], [tabindex]';

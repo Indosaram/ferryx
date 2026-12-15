@@ -47,6 +47,9 @@ pub async fn cmd_agent_prompt_resolve_ambiguous(
     prompt_id: String,
     screen_revision: String,
 ) -> Result<(), IpcError> {
-    daemon_client.inner().clone()
-        .agent_prompt_resolve_ambiguous(session_id, prompt_id, screen_revision).await
+    daemon_client
+        .inner()
+        .clone()
+        .agent_prompt_resolve_ambiguous(session_id, prompt_id, screen_revision)
+        .await
 }

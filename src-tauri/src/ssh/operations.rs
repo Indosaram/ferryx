@@ -405,9 +405,7 @@ fn windows_install_at(locate: &str, file: &str) -> String {
 }
 
 fn windows_senpi_agent_dir() -> String {
-    format!(
-        "$a=$env:{SENPI_AGENT_DIR_ENV}; if (!$a) {{ $a=Join-Path $homeRoot '.senpi/agent' }};"
-    )
+    format!("$a=$env:{SENPI_AGENT_DIR_ENV}; if (!$a) {{ $a=Join-Path $homeRoot '.senpi/agent' }};")
 }
 
 /// Windows counterpart of [`posix_senpi_install_script`]: the same existence gate and the same skip
@@ -588,11 +586,18 @@ pub const SENPI_TARGET: &str = "senpi";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemoteTarget {
     /// `$HOME/<dir>/agent/extensions` with that agent's own payload.
-    Extension { dir: &'static str, agent: &'static str },
+    Extension {
+        dir: &'static str,
+        agent: &'static str,
+    },
     /// senpi's extension directory with pi's payload (the measured `pi` command is senpi).
     Senpi,
     /// A plugin-style agent's plugin file under its config directory.
-    Plugin { agent: &'static str, dir: &'static str, plugins: &'static str },
+    Plugin {
+        agent: &'static str,
+        dir: &'static str,
+        plugins: &'static str,
+    },
 }
 
 /// Everything the remote integration covers, in order: the same set the local install covers
@@ -606,7 +611,11 @@ fn remote_targets() -> Vec<RemoteTarget> {
         .chain(
             PLUGIN_AGENTS
                 .iter()
-                .map(|&(agent, dir, plugins)| RemoteTarget::Plugin { agent, dir, plugins }),
+                .map(|&(agent, dir, plugins)| RemoteTarget::Plugin {
+                    agent,
+                    dir,
+                    plugins,
+                }),
         )
         .collect()
 }
@@ -659,12 +668,22 @@ impl RemoteTarget {
             }
             (Self::Senpi, RemotePlatform::Posix) => posix_senpi_removal_script(&lengths),
             (Self::Senpi, RemotePlatform::Windows) => windows_senpi_removal_script(&lengths),
-            (Self::Plugin { agent, dir, plugins }, RemotePlatform::Posix) => {
-                posix_plugin_removal_script(agent, dir, plugins, &lengths)
-            }
-            (Self::Plugin { agent, dir, plugins }, RemotePlatform::Windows) => {
-                windows_plugin_removal_script(agent, dir, plugins, &lengths)
-            }
+            (
+                Self::Plugin {
+                    agent,
+                    dir,
+                    plugins,
+                },
+                RemotePlatform::Posix,
+            ) => posix_plugin_removal_script(agent, dir, plugins, &lengths),
+            (
+                Self::Plugin {
+                    agent,
+                    dir,
+                    plugins,
+                },
+                RemotePlatform::Windows,
+            ) => windows_plugin_removal_script(agent, dir, plugins, &lengths),
         };
         Ok((script, bytes))
     }
@@ -906,9 +925,18 @@ mod drop_upload_tests {
     #[test]
     fn upload_deadline_scales_with_byte_count() {
         assert_eq!(upload_deadline_for_bytes(0), Duration::from_secs(60));
-        assert_eq!(upload_deadline_for_bytes(1024 * 1024), Duration::from_secs(65));
-        assert_eq!(upload_deadline_for_bytes(30 * 1024 * 1024), Duration::from_secs(213));
-        assert_eq!(upload_deadline_for_bytes(500 * 1024 * 1024), Duration::from_secs(600));
+        assert_eq!(
+            upload_deadline_for_bytes(1024 * 1024),
+            Duration::from_secs(65)
+        );
+        assert_eq!(
+            upload_deadline_for_bytes(30 * 1024 * 1024),
+            Duration::from_secs(213)
+        );
+        assert_eq!(
+            upload_deadline_for_bytes(500 * 1024 * 1024),
+            Duration::from_secs(600)
+        );
     }
 
     #[test]
@@ -926,8 +954,14 @@ mod drop_upload_tests {
         assert!(script.contains("'ferryx-paste'"));
         assert!(script.contains("[Convert]::FromBase64String('dS0xMjM=')"));
         assert!(script.contains("[Convert]::FromBase64String('cmVwb3J0IDIwMjYucGRm')"));
-        assert!(!script.contains("u-123"), "the upload id must never reach PowerShell unescaped");
-        assert!(!script.contains("report 2026.pdf"), "the file name must never reach PowerShell unescaped");
+        assert!(
+            !script.contains("u-123"),
+            "the upload id must never reach PowerShell unescaped"
+        );
+        assert!(
+            !script.contains("report 2026.pdf"),
+            "the file name must never reach PowerShell unescaped"
+        );
         assert!(script.contains("[Console]::Write(('FERRYX_DROP_V1_abc',$p,'' -join [char]0))"));
     }
 }
@@ -956,9 +990,10 @@ mod forwarding_tests {
     fn environment(platform: RemotePlatform) -> RemoteEnvironment {
         let (executor, home) = match platform {
             RemotePlatform::Posix => (super::super::runtime::RemoteExecutor::Sh, "/home/user"),
-            RemotePlatform::Windows => {
-                (super::super::runtime::RemoteExecutor::Powershell, r"C:\Users\user")
-            }
+            RemotePlatform::Windows => (
+                super::super::runtime::RemoteExecutor::Powershell,
+                r"C:\Users\user",
+            ),
         };
         RemoteEnvironment {
             os: None,
@@ -980,7 +1015,9 @@ mod forwarding_tests {
             .expect("an encoded PowerShell command");
         let bytes = STANDARD.decode(encoded).unwrap();
         let units: Vec<u16> = bytes
-            .as_chunks::<2>().0.iter()
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         String::from_utf16(&units).unwrap()
@@ -1000,18 +1037,29 @@ mod forwarding_tests {
         let posix = environment(RemotePlatform::Posix);
         let plan = shell_plan(&host(), &posix, "/srv/repo", "session-123", socket, state).unwrap();
         assert!(!plan.args.iter().any(|arg| arg == "-R"), "{:?}", plan.args);
-        assert!(!plan.args.iter().any(|arg| arg.contains("StreamLocalBindUnlink")));
+        assert!(!plan
+            .args
+            .iter()
+            .any(|arg| arg.contains("StreamLocalBindUnlink")));
         let remote = plan.args.last().unwrap();
         assert!(!remote.contains("FERRYX_AGENT_STATE_SOCKET"), "{remote}");
         assert!(remote.contains("FERRYX_SESSION_ID"), "{remote}");
 
         let windows = environment(RemotePlatform::Windows);
-        let plan =
-            shell_plan(&host(), &windows, r"C:\repo", "session-123", socket, state).unwrap();
+        let plan = shell_plan(&host(), &windows, r"C:\repo", "session-123", socket, state).unwrap();
         let script = decoded_powershell(plan.args.last().unwrap());
-        assert!(script.contains("$env:FERRYX_AGENT_STATE_PORT=$null"), "{script}");
-        assert!(script.contains("$env:FERRYX_AGENT_STATE_TOKEN=$null"), "{script}");
-        assert!(!script.contains("41234") && !script.contains("token-abc"), "{script}");
+        assert!(
+            script.contains("$env:FERRYX_AGENT_STATE_PORT=$null"),
+            "{script}"
+        );
+        assert!(
+            script.contains("$env:FERRYX_AGENT_STATE_TOKEN=$null"),
+            "{script}"
+        );
+        assert!(
+            !script.contains("41234") && !script.contains("token-abc"),
+            "{script}"
+        );
 
         let (socket, state) =
             integration_forwarding(true, Some("/tmp/local-agent.sock"), Some(&endpoint));
@@ -1038,7 +1086,10 @@ mod forwarding_tests {
     /// senpi's directory (pi's payload) and opencode's plugin. Dropping either fails here.
     #[test]
     fn remote_targets_cover_senpi_and_the_opencode_plugin() {
-        let labels: Vec<_> = remote_targets().into_iter().map(RemoteTarget::label).collect();
+        let labels: Vec<_> = remote_targets()
+            .into_iter()
+            .map(RemoteTarget::label)
+            .collect();
         assert_eq!(labels, ["omo", "pi", "omp", SENPI_TARGET, "opencode"]);
         assert_eq!(
             RemoteTarget::Senpi.payload().unwrap(),
@@ -1051,27 +1102,56 @@ mod forwarding_tests {
             .unwrap();
         assert_eq!(plugin.payload().unwrap(), PLUGIN_SOURCE.as_bytes());
         let (_, bytes) = plugin.removal(RemotePlatform::Posix).unwrap();
-        assert_eq!(bytes, PLUGIN_SOURCE.as_bytes(), "only the exact plugin bytes are removable");
+        assert_eq!(
+            bytes,
+            PLUGIN_SOURCE.as_bytes(),
+            "only the exact plugin bytes are removable"
+        );
     }
 
     #[test]
     fn windows_senpi_scripts_resolve_the_senpi_dir_and_skip_a_shared_one() {
         let install = RemoteTarget::Senpi.install_script(RemotePlatform::Windows);
-        assert!(install.contains("$a=$env:SENPI_CODING_AGENT_DIR"), "{install}");
-        assert!(install.contains("Join-Path $homeRoot '.senpi/agent'"), "{install}");
-        assert!(install.contains("$s=Join-Path $a 'extensions'"), "{install}");
-        assert!(install.contains("[IO.Directory]::Exists($s)"), "the senpi dir is never created");
+        assert!(
+            install.contains("$a=$env:SENPI_CODING_AGENT_DIR"),
+            "{install}"
+        );
+        assert!(
+            install.contains("Join-Path $homeRoot '.senpi/agent'"),
+            "{install}"
+        );
+        assert!(
+            install.contains("$s=Join-Path $a 'extensions'"),
+            "{install}"
+        );
+        assert!(
+            install.contains("[IO.Directory]::Exists($s)"),
+            "the senpi dir is never created"
+        );
         assert!(!install.contains("CreateDirectory"), "{install}");
         for (dir, _) in EXTENSION_AGENTS {
-            assert!(install.contains(&powershell_data(dir)), "{dir} must be checked for sharing");
+            assert!(
+                install.contains(&powershell_data(dir)),
+                "{dir} must be checked for sharing"
+            );
         }
-        assert!(install.contains(&format!("'{EXTENSION_FILE_NAME}'")), "{install}");
+        assert!(
+            install.contains(&format!("'{EXTENSION_FILE_NAME}'")),
+            "{install}"
+        );
 
-        let (removal, bytes) = RemoteTarget::Senpi.removal(RemotePlatform::Windows).unwrap();
-        assert!(removal.contains(&format!("$t=Join-Path $a 'extensions/{EXTENSION_FILE_NAME}'")));
+        let (removal, bytes) = RemoteTarget::Senpi
+            .removal(RemotePlatform::Windows)
+            .unwrap();
+        assert!(removal.contains(&format!(
+            "$t=Join-Path $a 'extensions/{EXTENSION_FILE_NAME}'"
+        )));
         assert!(removal.contains(&format!("$agent={}", powershell_data(SENPI_TARGET))));
         let (candidates, _) = removal_candidates("pi").unwrap();
-        assert_eq!(bytes, candidates, "every Ferryx payload is a removal candidate");
+        assert_eq!(
+            bytes, candidates,
+            "every Ferryx payload is a removal candidate"
+        );
     }
 
     #[test]
@@ -1082,11 +1162,20 @@ mod forwarding_tests {
             .unwrap();
         let install = plugin.install_script(RemotePlatform::Windows);
         assert!(install.contains("$c=$env:XDG_CONFIG_HOME"), "{install}");
-        assert!(install.contains("Join-Path $homeRoot '.config'"), "{install}");
+        assert!(
+            install.contains("Join-Path $homeRoot '.config'"),
+            "{install}"
+        );
         assert!(install.contains(&format!("$b=Join-Path $c {}", powershell_data("opencode"))));
-        assert!(install.contains("if ([IO.Directory]::Exists($b))"), "gated on opencode's dir");
+        assert!(
+            install.contains("if ([IO.Directory]::Exists($b))"),
+            "gated on opencode's dir"
+        );
         assert!(install.contains(&format!("$d=Join-Path $b {}", powershell_data("plugins"))));
-        assert!(install.contains(&format!("'{PLUGIN_FILE_NAME}'")), "{install}");
+        assert!(
+            install.contains(&format!("'{PLUGIN_FILE_NAME}'")),
+            "{install}"
+        );
 
         let (removal, _) = plugin.removal(RemotePlatform::Windows).unwrap();
         assert!(removal.contains(&format!(
@@ -1154,17 +1243,31 @@ mod installer_tests {
 
     fn remove(home: &Path, dir: &str, agent: &str) -> String {
         let (bytes, lengths) = removal_candidates(agent).unwrap();
-        let output = run(&posix_removal_script(dir, agent, &lengths), home, None, &bytes);
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let output = run(
+            &posix_removal_script(dir, agent, &lengths),
+            home,
+            None,
+            &bytes,
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         String::from_utf8(output.stdout).unwrap()
     }
 
     fn extension_file(home: &Path, dir: &str) -> std::path::PathBuf {
-        home.join(dir).join("agent/extensions").join(EXTENSION_FILE_NAME)
+        home.join(dir)
+            .join("agent/extensions")
+            .join(EXTENSION_FILE_NAME)
     }
 
     fn target(label: &str) -> RemoteTarget {
-        remote_targets().into_iter().find(|target| target.label() == label).unwrap()
+        remote_targets()
+            .into_iter()
+            .find(|target| target.label() == label)
+            .unwrap()
     }
 
     /// Installs every remote target in order, as `prepare_integration` does.
@@ -1172,14 +1275,22 @@ mod installer_tests {
         for target in remote_targets() {
             let script = target.install_script(RemotePlatform::Posix);
             let output = run_env(&script, home, None, &target.payload().unwrap(), vars);
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
     }
 
     fn remove_target(home: &Path, label: &str, vars: &[(&str, &Path)]) -> String {
         let (script, bytes) = target(label).removal(RemotePlatform::Posix).unwrap();
         let output = run_env(&script, home, None, &bytes, vars);
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         String::from_utf8(output.stdout).unwrap()
     }
 
@@ -1188,7 +1299,10 @@ mod installer_tests {
         let fixture = tempfile::tempdir().unwrap();
         let home = fixture.path();
         install_all(home, &[]);
-        assert!(!home.join(".senpi").exists(), "a missing senpi dir must stay missing");
+        assert!(
+            !home.join(".senpi").exists(),
+            "a missing senpi dir must stay missing"
+        );
 
         let senpi = home.join(".senpi/agent/extensions");
         std::fs::create_dir_all(&senpi).unwrap();
@@ -1197,7 +1311,11 @@ mod installer_tests {
             std::fs::read_to_string(senpi.join(EXTENSION_FILE_NAME)).unwrap(),
             extension_source_for("pi").unwrap()
         );
-        assert_eq!(std::fs::read_dir(&senpi).unwrap().count(), 1, "no staging file left");
+        assert_eq!(
+            std::fs::read_dir(&senpi).unwrap().count(),
+            1,
+            "no staging file left"
+        );
         assert_no_staging_left(home);
     }
 
@@ -1215,7 +1333,10 @@ mod installer_tests {
             extension_source_for("pi").unwrap()
         );
         assert!(
-            !home.join(".senpi/agent/extensions").join(EXTENSION_FILE_NAME).exists(),
+            !home
+                .join(".senpi/agent/extensions")
+                .join(EXTENSION_FILE_NAME)
+                .exists(),
             "the override replaces ~/.senpi/agent"
         );
         assert_eq!(remove_target(&home, SENPI_TARGET, &vars), "removed senpi\n");
@@ -1246,13 +1367,22 @@ mod installer_tests {
         std::fs::create_dir_all(&senpi).unwrap();
         assert_eq!(remove_target(home, SENPI_TARGET, &[]), "absent senpi\n");
         // An older build's omo-declared body there is still a Ferryx payload.
-        std::fs::write(senpi.join(EXTENSION_FILE_NAME), extension_source_for("omo").unwrap())
-            .unwrap();
+        std::fs::write(
+            senpi.join(EXTENSION_FILE_NAME),
+            extension_source_for("omo").unwrap(),
+        )
+        .unwrap();
         assert_eq!(remove_target(home, SENPI_TARGET, &[]), "removed senpi\n");
         let edited = format!("{}\n// user edit\n", extension_source_for("pi").unwrap());
         std::fs::write(senpi.join(EXTENSION_FILE_NAME), &edited).unwrap();
-        assert_eq!(remove_target(home, SENPI_TARGET, &[]), "kept_modified senpi\n");
-        assert_eq!(std::fs::read_to_string(senpi.join(EXTENSION_FILE_NAME)).unwrap(), edited);
+        assert_eq!(
+            remove_target(home, SENPI_TARGET, &[]),
+            "kept_modified senpi\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(senpi.join(EXTENSION_FILE_NAME)).unwrap(),
+            edited
+        );
         assert!(senpi.is_dir(), "directories stay");
         assert_no_staging_left(home);
     }
@@ -1262,13 +1392,19 @@ mod installer_tests {
         let fixture = tempfile::tempdir().unwrap();
         let home = fixture.path();
         install_all(home, &[]);
-        assert!(!home.join(".config").exists(), "a missing opencode config stays missing");
+        assert!(
+            !home.join(".config").exists(),
+            "a missing opencode config stays missing"
+        );
 
         std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
         install_all(home, &[]);
         let plugin = home.join(".config/opencode/plugins").join(PLUGIN_FILE_NAME);
         assert_eq!(std::fs::read_to_string(&plugin).unwrap(), PLUGIN_SOURCE);
-        assert_eq!(std::fs::read_dir(plugin.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(plugin.parent().unwrap()).unwrap().count(),
+            1
+        );
 
         let xdg = fixture.path().join("xdg");
         std::fs::create_dir_all(xdg.join("opencode")).unwrap();
@@ -1293,11 +1429,20 @@ mod installer_tests {
         std::fs::write(&neighbour, PLUGIN_SOURCE).unwrap();
         assert_eq!(remove_target(home, "opencode", &[]), "removed opencode\n");
         assert!(!plugins.join(PLUGIN_FILE_NAME).exists());
-        assert!(neighbour.is_file(), "only the Ferryx file name is ever deleted");
+        assert!(
+            neighbour.is_file(),
+            "only the Ferryx file name is ever deleted"
+        );
         let edited = format!("{PLUGIN_SOURCE}// mine\n");
         std::fs::write(plugins.join(PLUGIN_FILE_NAME), &edited).unwrap();
-        assert_eq!(remove_target(home, "opencode", &[]), "kept_modified opencode\n");
-        assert_eq!(std::fs::read_to_string(plugins.join(PLUGIN_FILE_NAME)).unwrap(), edited);
+        assert_eq!(
+            remove_target(home, "opencode", &[]),
+            "kept_modified opencode\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(plugins.join(PLUGIN_FILE_NAME)).unwrap(),
+            edited
+        );
         assert_no_staging_left(home);
     }
 
@@ -1347,11 +1492,20 @@ mod installer_tests {
         for target in remote_targets() {
             let script = target.install_script(RemotePlatform::Posix);
             let output = run(&script, fixture.path(), None, &target.payload().unwrap());
-            assert!(output.status.success() && done(&output), "{}", target.label());
+            assert!(
+                output.status.success() && done(&output),
+                "{}",
+                target.label()
+            );
         }
         // Installed: confirmed.
         std::fs::create_dir(fixture.path().join(".omo")).unwrap();
-        assert!(done(&run(&posix_install_script(".omo"), fixture.path(), None, b"x")));
+        assert!(done(&run(
+            &posix_install_script(".omo"),
+            fixture.path(),
+            None,
+            b"x"
+        )));
         // A failed copy must not print the marker, so an exit-0 server cannot fake success.
         let bin = fixture.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
@@ -1375,7 +1529,12 @@ mod installer_tests {
             std::fs::create_dir(fixture.path().join(name)).unwrap();
         }
         for name in [".omo", ".pi", ".omp"] {
-            let output = run(&posix_install_script(name), fixture.path(), None, b"extension");
+            let output = run(
+                &posix_install_script(name),
+                fixture.path(),
+                None,
+                b"extension",
+            );
             assert!(
                 output.status.success(),
                 "{}",
@@ -1400,7 +1559,11 @@ mod installer_tests {
         }
         for (dir, agent) in EXTENSION_AGENTS {
             let output = install(fixture.path(), dir, agent);
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
         for (dir, agent) in EXTENSION_AGENTS {
             let written = std::fs::read_to_string(extension_file(fixture.path(), dir)).unwrap();
@@ -1422,9 +1585,16 @@ mod installer_tests {
         std::fs::create_dir(fixture.path().join(".pi")).unwrap();
         for (dir, agent) in EXTENSION_AGENTS {
             let output = install(fixture.path(), dir, agent);
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
-        assert!(!fixture.path().join(".omo").exists(), "a missing .omo must stay missing");
+        assert!(
+            !fixture.path().join(".omo").exists(),
+            "a missing .omo must stay missing"
+        );
         assert!(!fixture.path().join(".omp").exists());
         assert_eq!(
             std::fs::read_to_string(extension_file(fixture.path(), ".pi")).unwrap(),
@@ -1439,19 +1609,37 @@ mod installer_tests {
         for (dir, _) in EXTENSION_AGENTS {
             std::fs::create_dir_all(home.join(dir).join("agent/extensions")).unwrap();
         }
-        std::fs::write(extension_file(home, ".omo"), extension_source_for("omo").unwrap()).unwrap();
+        std::fs::write(
+            extension_file(home, ".omo"),
+            extension_source_for("omo").unwrap(),
+        )
+        .unwrap();
         // A file written with another agent's identity is still a Ferryx payload.
-        std::fs::write(extension_file(home, ".pi"), extension_source_for("omo").unwrap()).unwrap();
-        std::fs::write(extension_file(home, ".omp"), extension_source_for("omp").unwrap()).unwrap();
+        std::fs::write(
+            extension_file(home, ".pi"),
+            extension_source_for("omo").unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            extension_file(home, ".omp"),
+            extension_source_for("omp").unwrap(),
+        )
+        .unwrap();
         let neighbour = home.join(".omp/agent/extensions/user-extension.ts");
         std::fs::write(&neighbour, extension_source_for("omp").unwrap()).unwrap();
 
         for (dir, agent) in EXTENSION_AGENTS {
             assert_eq!(remove(home, dir, agent), format!("removed {agent}\n"));
             assert!(!extension_file(home, dir).exists(), "{dir}");
-            assert!(home.join(dir).join("agent/extensions").is_dir(), "directories stay");
+            assert!(
+                home.join(dir).join("agent/extensions").is_dir(),
+                "directories stay"
+            );
         }
-        assert!(neighbour.is_file(), "only the Ferryx file name is ever deleted");
+        assert!(
+            neighbour.is_file(),
+            "only the Ferryx file name is ever deleted"
+        );
         assert_no_staging_left(home);
     }
 
@@ -1469,11 +1657,20 @@ mod installer_tests {
         std::fs::create_dir_all(extension_file(home, ".omp")).unwrap();
 
         assert_eq!(remove(home, ".omo", "omo"), "kept_modified omo\n");
-        assert_eq!(std::fs::read_to_string(extension_file(home, ".omo")).unwrap(), edited);
+        assert_eq!(
+            std::fs::read_to_string(extension_file(home, ".omo")).unwrap(),
+            edited
+        );
         assert_eq!(remove(home, ".pi", "pi"), "kept_modified pi\n");
-        assert_eq!(std::fs::read(extension_file(home, ".pi")).unwrap(), truncated);
+        assert_eq!(
+            std::fs::read(extension_file(home, ".pi")).unwrap(),
+            truncated
+        );
         assert_eq!(remove(home, ".omp", "omp"), "kept_modified omp\n");
-        assert!(extension_file(home, ".omp").is_dir(), "a directory is never deleted");
+        assert!(
+            extension_file(home, ".omp").is_dir(),
+            "a directory is never deleted"
+        );
         assert_no_staging_left(home);
     }
 
@@ -1484,7 +1681,10 @@ mod installer_tests {
         std::fs::create_dir_all(home.join(".pi/agent/extensions")).unwrap();
         assert_eq!(remove(home, ".omo", "omo"), "absent omo\n");
         assert_eq!(remove(home, ".pi", "pi"), "absent pi\n");
-        assert!(!home.join(".omo").exists(), "removal never creates directories");
+        assert!(
+            !home.join(".omo").exists(),
+            "removal never creates directories"
+        );
         assert_no_staging_left(home);
     }
 
@@ -1503,13 +1703,25 @@ mod installer_tests {
             .status
             .success());
         assert!(std::process::Command::new("git")
-            .args(["-C", real_repo.to_str().unwrap(), "config", "user.name", "Probe Test"])
+            .args([
+                "-C",
+                real_repo.to_str().unwrap(),
+                "config",
+                "user.name",
+                "Probe Test"
+            ])
             .output()
             .unwrap()
             .status
             .success());
         assert!(std::process::Command::new("git")
-            .args(["-C", real_repo.to_str().unwrap(), "config", "user.email", "probe@example.test"])
+            .args([
+                "-C",
+                real_repo.to_str().unwrap(),
+                "config",
+                "user.email",
+                "probe@example.test"
+            ])
             .output()
             .unwrap()
             .status
@@ -1528,7 +1740,14 @@ mod installer_tests {
             .status
             .success());
         assert!(std::process::Command::new("git")
-            .args(["-C", real_repo.to_str().unwrap(), "remote", "add", "origin", "https://github.com/example/probe.git"])
+            .args([
+                "-C",
+                real_repo.to_str().unwrap(),
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/example/probe.git"
+            ])
             .output()
             .unwrap()
             .status
@@ -1538,14 +1757,27 @@ mod installer_tests {
         std::os::unix::fs::symlink(&real_repo, &link_repo).unwrap();
 
         let marker = "FERRYX_DIR_V2_TEST";
-        let script = super::project_probe_script(super::RemotePlatform::Posix, link_repo.to_str().unwrap(), marker);
+        let script = super::project_probe_script(
+            super::RemotePlatform::Posix,
+            link_repo.to_str().unwrap(),
+            marker,
+        );
         let output = std::process::Command::new("/bin/sh")
             .args(["-c", &script])
             .output()
             .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let fields = super::parse_fields(&output.stdout, marker, 6).unwrap();
-        let expected_root = real_repo.canonicalize().unwrap().to_str().unwrap().to_string();
+        let expected_root = real_repo
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
         assert_eq!(fields[0], expected_root);
         assert_eq!(fields[1], expected_root);
         assert!(fields[2].contains("https://github.com/example/probe.git"));

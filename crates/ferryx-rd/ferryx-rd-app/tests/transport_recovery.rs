@@ -180,7 +180,8 @@ fn old_host_does_not_negotiate_parity_or_receive_any_feedback() {
     let mut peer = Peer::new(false);
     let now = Instant::now();
     peer.ingress(PacketType::FrameHeader, 1, &header().encode().unwrap(), now);
-    let parity = ferryx_rd_proto::build_parity(1, &[vec![1, 2, 3], vec![4, 5, 6], vec![7]], 1).remove(0);
+    let parity =
+        ferryx_rd_proto::build_parity(1, &[vec![1, 2, 3], vec![4, 5, 6], vec![7]], 1).remove(0);
     assert_eq!(
         peer.ingress(
             PacketType::FrameParity,

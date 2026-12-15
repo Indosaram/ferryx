@@ -16,16 +16,16 @@ pub async fn deliver_watch_reply(
     message_id: &str,
     text: &str,
 ) -> bool {
-    let binding = match crate::report_feedback::binding_for_thread(pool, platform, channel, message_id)
-        .await
-    {
-        Ok(Some(binding)) => binding,
-        Ok(None) => return false,
-        Err(error) => {
-            tracing::warn!(%error, "watch notice binding was not read");
-            return false;
-        }
-    };
+    let binding =
+        match crate::report_feedback::binding_for_thread(pool, platform, channel, message_id).await
+        {
+            Ok(Some(binding)) => binding,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(%error, "watch notice binding was not read");
+                return false;
+            }
+        };
     let text = text.trim();
     if text.is_empty() {
         return false;
@@ -56,7 +56,15 @@ pub async fn deliver_watch_reply(
         // The prompt the notice named is gone (answered, or the agent moved on): the owner's
         // text still belongs to that session, so it is sent as a message instead of dropped.
         Err(error) if error.to_string().contains("no pending question") => {
-            match crate::sessions::live::send_on(control, paired.as_deref(), &machine, &session_id, text).await {
+            match crate::sessions::live::send_on(
+                control,
+                paired.as_deref(),
+                &machine,
+                &session_id,
+                text,
+            )
+            .await
+            {
                 Ok(_) => format!(
                     "대기 중인 질문이 없어 {machine} · {session_id} 세션에 메시지로 전달했습니다."
                 ),
@@ -96,9 +104,7 @@ async fn post_reply(platform: &str, channel: &str, message_id: &str, text: &str)
         return;
     }
     if platform.eq_ignore_ascii_case("discord") {
-        if let Err(error) =
-            super::discord::reply(channel, message_id, text).await
-        {
+        if let Err(error) = super::discord::reply(channel, message_id, text).await {
             tracing::warn!(%error, "discord notice reply was not posted");
         }
         return;

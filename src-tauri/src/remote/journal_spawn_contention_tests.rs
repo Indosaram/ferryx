@@ -335,8 +335,14 @@ async fn local_pty_create_4_journal_commit_failure_tears_down_the_spawned_sessio
         Ok(response) => response.status(),
         Err(refusal) => axum::response::Response::from(refusal).status(),
     };
-    assert!(failed_write.load(Ordering::SeqCst), "the commit write failure was injected");
-    assert!(!status.is_success(), "a spawn whose journal commit failed reported {status}");
+    assert!(
+        failed_write.load(Ordering::SeqCst),
+        "the commit write failure was injected"
+    );
+    assert!(
+        !status.is_success(),
+        "a spawn whose journal commit failed reported {status}"
+    );
     assert!(
         terminals.list_sessions().is_empty(),
         "the spawned PTY must not outlive the failed spawn: {:?}",

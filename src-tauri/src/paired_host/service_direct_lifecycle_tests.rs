@@ -31,7 +31,12 @@ impl Fixture {
         let mut tasks = tokio::task::JoinSet::new();
         tasks.spawn(async move { axum::serve(listener, router).await });
         let service = PairedHostService::open_test_loopback(root.path().join("data"));
-        Self { root, service, origin, tasks }
+        Self {
+            root,
+            service,
+            origin,
+            tasks,
+        }
     }
 
     async fn pair(&self, pin: &str) -> HostView {
@@ -56,7 +61,12 @@ fn plant_route(host: &str) {
     let epoch = GLOBAL_DIRECT_ROUTES
         .begin_attempt(host, std::time::Instant::now())
         .expect("no route or attempt is live for this host");
-    assert!(GLOBAL_DIRECT_ROUTES.publish(host, epoch, "http://127.0.0.1:9".into(), DirectGuard::default()));
+    assert!(GLOBAL_DIRECT_ROUTES.publish(
+        host,
+        epoch,
+        "http://127.0.0.1:9".into(),
+        DirectGuard::default()
+    ));
     assert!(has_route(host));
 }
 
@@ -129,7 +139,11 @@ async fn stale_generation_failure_keeps_fresh_direct_route() {
             .service
             .revoke_confirmed_auth_failure(host.clone(), old.generation, "UNAUTHORIZED")
             .await;
-        assert!(fixture.service.forget(host.clone(), old.generation).await.is_err());
+        assert!(fixture
+            .service
+            .forget(host.clone(), old.generation)
+            .await
+            .is_err());
         assert!(has_route(&host));
         stop_direct(&GLOBAL_DIRECT_ROUTES, &host, fresh.generation.0);
         assert!(!has_route(&host));
@@ -179,7 +193,9 @@ async fn adopted_ssh_link_persists_and_publishes_one_update() {
         assert_eq!(update.r#type, "update");
         assert_eq!(update.host.unwrap().ssh_host_id.as_deref(), Some("ssh-box"));
         assert_eq!(
-            fixture.service.list().await.unwrap()[0].ssh_host_id.as_deref(),
+            fixture.service.list().await.unwrap()[0]
+                .ssh_host_id
+                .as_deref(),
             Some("ssh-box")
         );
 
@@ -188,7 +204,10 @@ async fn adopted_ssh_link_persists_and_publishes_one_update() {
             .adopt_verified_ssh_link(host.host_id.clone(), host.generation, "ssh-box".into())
             .await
             .unwrap();
-        assert!(rx.try_recv().is_err(), "an unchanged link publishes nothing");
+        assert!(
+            rx.try_recv().is_err(),
+            "an unchanged link publishes nothing"
+        );
 
         let stale = Epoch(host.generation.0 + 1);
         assert!(fixture

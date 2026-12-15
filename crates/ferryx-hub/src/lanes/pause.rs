@@ -28,7 +28,12 @@ pub async fn paused_keys(pool: &SqlitePool) -> Result<HashSet<String>> {
 
 /// Pauses a live lane; false when it was already paused. The status is left unchanged and
 /// the history row records the pause with from = to = current status, as omo.
-pub async fn pause(pool: &SqlitePool, rt: &crate::supervisor::SupervisorRuntime, key: &str, by: &str) -> Result<bool> {
+pub async fn pause(
+    pool: &SqlitePool,
+    rt: &crate::supervisor::SupervisorRuntime,
+    key: &str,
+    by: &str,
+) -> Result<bool> {
     let mut tx = pool.begin_write().await?;
     let changed = pause_in(&mut tx, rt, key, by).await?;
     tx.commit().await?;
@@ -76,7 +81,9 @@ pub(crate) async fn pause_in(
     .fetch_one(&mut *conn)
     .await?;
     if !confirmed {
-        return Err(HubError::message("HOLD_UNCONFIRMED: not held; pause readback failed"));
+        return Err(HubError::message(
+            "HOLD_UNCONFIRMED: not held; pause readback failed",
+        ));
     }
     sqlx::query("INSERT INTO lane_history(lane_key, at, from_status, to_status, reason) VALUES (?, ?, ?, ?, 'paused')")
         .bind(key)

@@ -140,8 +140,7 @@ impl ClientSession {
             .direct_path
             .lock()
             .map_err(|_| SessionError::Poisoned)?;
-        if direct.token != answer.token || direct.socket.is_none() || direct.switched_at.is_some()
-        {
+        if direct.token != answer.token || direct.socket.is_none() || direct.switched_at.is_some() {
             return Ok(());
         }
         if answer.candidates.is_empty() {
@@ -167,11 +166,7 @@ impl ClientSession {
             }
             probes
         };
-        let socket = direct
-            .socket
-            .as_ref()
-            .expect("checked above")
-            .try_clone()?;
+        let socket = direct.socket.as_ref().expect("checked above").try_clone()?;
         socket.set_read_timeout(Some(PROBE_INTERVAL))?;
         let stop = Arc::new(AtomicBool::new(false));
         direct.stop_prober();
@@ -202,7 +197,10 @@ impl ClientSession {
     }
 
     /// The host moved media to the direct socket: make it the session's datagram transport.
-    pub(super) fn on_direct_path_switch(&self, switch: DirectPathSwitch) -> Result<(), SessionError> {
+    pub(super) fn on_direct_path_switch(
+        &self,
+        switch: DirectPathSwitch,
+    ) -> Result<(), SessionError> {
         if !switch.direct {
             return Ok(());
         }
@@ -341,7 +339,10 @@ mod tests {
     fn silent_direct_path_returns_to_the_tunnel_after_the_window() {
         let dir = tempfile::tempdir().unwrap();
         let session = session(&dir);
-        let host = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let host = UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
         let tunnel = armed(&session, host);
         // A stale token never switches.
         let _ = session.on_direct_path_switch(switch(4));
@@ -352,22 +353,34 @@ mod tests {
         let direct = current(&session);
         assert!(!Arc::ptr_eq(&direct, &tunnel));
         assert_eq!(direct.socket.peer_addr().unwrap(), host);
-        assert_eq!(*direct.timeout.lock().unwrap(), Some(Duration::from_millis(4)));
+        assert_eq!(
+            *direct.timeout.lock().unwrap(),
+            Some(Duration::from_millis(4))
+        );
 
         let switched = std::time::Instant::now();
         let _ = session.check_direct_path(switched + Duration::from_secs(1));
         assert!(session.direct_path_active(), "inside the window");
         let _ = session.check_direct_path(switched + VERIFY_WINDOW + Duration::from_millis(10));
         assert!(!session.direct_path_active());
-        assert!(Arc::ptr_eq(&current(&session), &tunnel), "back on the tunnel");
-        assert!(*direct.cancel.borrow(), "the abandoned direct transport is cancelled");
+        assert!(
+            Arc::ptr_eq(&current(&session), &tunnel),
+            "back on the tunnel"
+        );
+        assert!(
+            *direct.cancel.borrow(),
+            "the abandoned direct transport is cancelled"
+        );
     }
 
     #[test]
     fn an_authenticated_datagram_verifies_the_direct_path() {
         let dir = tempfile::tempdir().unwrap();
         let session = session(&dir);
-        let host = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let host = UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
         armed(&session, host);
         let _ = session.on_direct_path_switch(switch(5));
         session.udp_authenticated.fetch_add(1, Ordering::Relaxed);

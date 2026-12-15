@@ -144,12 +144,18 @@ pub fn site_engine_at(path: &Path, url: &str) -> Option<BrowserEngine> {
     if store.as_ref().is_none_or(|(loaded, _)| loaded != path) {
         *store = Some((path.to_path_buf(), load(path)));
     }
-    store.as_ref().and_then(|(_, engines)| engines.sites.get(&key).copied())
+    store
+        .as_ref()
+        .and_then(|(_, engines)| engines.sites.get(&key).copied())
 }
 
 /// Keeps `engine` for `url`'s site in the store at `path` (`None` forgets the choice).
 /// Blocking: writes the file.
-pub fn set_site_engine_at(path: &Path, url: &str, engine: Option<BrowserEngine>) -> Result<(), String> {
+pub fn set_site_engine_at(
+    path: &Path,
+    url: &str,
+    engine: Option<BrowserEngine>,
+) -> Result<(), String> {
     let key = site_key(url).ok_or_else(|| format!("{url} is not an http(s) page"))?;
     let mut store = STORE.lock();
     let mut engines = match store.take() {
@@ -170,10 +176,16 @@ fn store_path<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<PathBuf, S
 }
 
 /// The engine the user chose for `url`'s site, if any.
-pub async fn site_engine<R: tauri::Runtime>(app: &tauri::AppHandle<R>, url: &str) -> Option<BrowserEngine> {
+pub async fn site_engine<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    url: &str,
+) -> Option<BrowserEngine> {
     let path = store_path(app).ok()?;
     let url = url.to_string();
-    crate::ipc::run_blocking(move || Ok(site_engine_at(&path, &url))).await.ok().flatten()
+    crate::ipc::run_blocking(move || Ok(site_engine_at(&path, &url)))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Keeps `engine` for `url`'s site (`None` forgets the choice).
@@ -183,10 +195,12 @@ pub async fn set_site_engine<R: tauri::Runtime>(
     engine: Option<BrowserEngine>,
 ) -> Result<(), crate::ipc::error::IpcError> {
     use crate::ipc::error::{IpcError, IpcErrorCode};
-    let path = store_path(app).map_err(|error| IpcError::new(IpcErrorCode::InternalError, error))?;
+    let path =
+        store_path(app).map_err(|error| IpcError::new(IpcErrorCode::InternalError, error))?;
     let url = url.to_string();
     crate::ipc::run_blocking(move || {
-        set_site_engine_at(&path, &url, engine).map_err(|error| IpcError::new(IpcErrorCode::InvalidArgument, error))
+        set_site_engine_at(&path, &url, engine)
+            .map_err(|error| IpcError::new(IpcErrorCode::InvalidArgument, error))
     })
     .await
 }
@@ -196,18 +210,35 @@ pub async fn set_site_engine<R: tauri::Runtime>(
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub async fn arm_engine_tab(browser_id: &str) {
     use serde_json::json;
-    if !super::cef_engine::tab_engine_supports(browser_id, ferryx_browser_engine_protocol::FEATURE_CDP_EVENTS) {
+    if !super::cef_engine::tab_engine_supports(
+        browser_id,
+        ferryx_browser_engine_protocol::FEATURE_CDP_EVENTS,
+    ) {
         return;
     }
     let calls = [
-        ("Runtime.addBinding", json!({ "name": MEDIA_FALLBACK_BINDING })),
-        ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": MEDIA_PROBE_SCRIPT })),
+        (
+            "Runtime.addBinding",
+            json!({ "name": MEDIA_FALLBACK_BINDING }),
+        ),
+        (
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": MEDIA_PROBE_SCRIPT }),
+        ),
         // The document already loading: no user gesture is claimed, unlike an agent script.
-        ("Runtime.evaluate", json!({ "expression": MEDIA_PROBE_SCRIPT })),
+        (
+            "Runtime.evaluate",
+            json!({ "expression": MEDIA_PROBE_SCRIPT }),
+        ),
     ];
     for (method, params) in calls {
-        if let Err(error) =
-            super::cef_engine::devtools(browser_id, method, params, std::time::Duration::from_secs(5)).await
+        if let Err(error) = super::cef_engine::devtools(
+            browser_id,
+            method,
+            params,
+            std::time::Duration::from_secs(5),
+        )
+        .await
         {
             tracing::debug!(%browser_id, method, %error, "the media probe was not installed");
             return;
@@ -223,17 +254,32 @@ mod tests {
     #[test]
     fn only_the_probe_binding_with_a_known_kind_is_read() {
         let call = |name: &str, payload: &str| json!({ "name": name, "payload": payload, "executionContextId": 3 });
-        assert_eq!(parse_binding_call(&call(MEDIA_FALLBACK_BINDING, "decode")), Some(MediaUnsupportedKind::Decode));
-        assert_eq!(parse_binding_call(&call(MEDIA_FALLBACK_BINDING, "drm")), Some(MediaUnsupportedKind::Drm));
-        assert_eq!(parse_binding_call(&call(MEDIA_FALLBACK_BINDING, "everything")), None);
+        assert_eq!(
+            parse_binding_call(&call(MEDIA_FALLBACK_BINDING, "decode")),
+            Some(MediaUnsupportedKind::Decode)
+        );
+        assert_eq!(
+            parse_binding_call(&call(MEDIA_FALLBACK_BINDING, "drm")),
+            Some(MediaUnsupportedKind::Drm)
+        );
+        assert_eq!(
+            parse_binding_call(&call(MEDIA_FALLBACK_BINDING, "everything")),
+            None
+        );
         assert_eq!(parse_binding_call(&call("__ferryxVault", "decode")), None);
         assert!(MEDIA_PROBE_SCRIPT.contains(&format!("globalThis.{MEDIA_FALLBACK_BINDING}")));
     }
 
     #[test]
     fn sites_are_keyed_by_http_host() {
-        assert_eq!(site_key("https://WWW.Example.com/watch?v=1").as_deref(), Some("www.example.com"));
-        assert_eq!(site_key("http://127.0.0.1:8080/").as_deref(), Some("127.0.0.1"));
+        assert_eq!(
+            site_key("https://WWW.Example.com/watch?v=1").as_deref(),
+            Some("www.example.com")
+        );
+        assert_eq!(
+            site_key("http://127.0.0.1:8080/").as_deref(),
+            Some("127.0.0.1")
+        );
         assert_eq!(site_key("file:///tmp/a.html"), None);
         assert_eq!(site_key("about:blank"), None);
     }
@@ -243,10 +289,17 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join(SITE_ENGINES_FILE);
         assert_eq!(site_engine_at(&path, "https://video.test/a"), None);
-        set_site_engine_at(&path, "https://video.test/a", Some(BrowserEngine::System)).expect("saved");
-        assert_eq!(site_engine_at(&path, "https://video.test/other"), Some(BrowserEngine::System));
+        set_site_engine_at(&path, "https://video.test/a", Some(BrowserEngine::System))
+            .expect("saved");
+        assert_eq!(
+            site_engine_at(&path, "https://video.test/other"),
+            Some(BrowserEngine::System)
+        );
         // A fresh read of the file sees the same choice.
-        assert_eq!(load(&path).sites.get("video.test"), Some(&BrowserEngine::System));
+        assert_eq!(
+            load(&path).sites.get("video.test"),
+            Some(&BrowserEngine::System)
+        );
         set_site_engine_at(&path, "https://video.test/", None).expect("forgotten");
         assert_eq!(site_engine_at(&path, "https://video.test/a"), None);
         assert!(set_site_engine_at(&path, "file:///x", Some(BrowserEngine::System)).is_err());

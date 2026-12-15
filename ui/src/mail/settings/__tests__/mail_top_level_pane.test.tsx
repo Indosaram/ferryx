@@ -155,6 +155,32 @@ describe('Mail pane contents', () => {
 
     await click(control);
     expect(harness.commitSettingValue).toHaveBeenCalledWith('mail.enabled', 'true');
+    expect(switchFor('Enable Mail').getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('restores the Mail switch and says so when the save fails', async () => {
+    const harness = createHarness();
+    harness.commitSettingValue.mockResolvedValueOnce(false);
+    renderPane(harness, settings({'mail.enabled': 'false'}));
+    await flush();
+
+    await click(switchFor('Enable Mail'));
+    await flush();
+
+    expect(switchFor('Enable Mail').getAttribute('aria-checked')).toBe('false');
+    expect(container.querySelector('[role="alert"]')?.textContent)
+        .toContain('Could not turn Mail');
+  });
+
+  it('shows a loading state, not "Mail is off", until the settings are read', async () => {
+    const harness = createHarness();
+    act(() => {
+      root.render(<MailPane pane={MAIL_PANE} settings={null} store={harness.store} />);
+    });
+
+    expect(container.querySelector('[role="switch"]')).toBeNull();
+    expect(container.textContent).not.toContain('Enable Mail to choose');
+    expect(container.querySelector('[role="status"]')).not.toBeNull();
   });
 
   it('commits the AI read permission to ai.mail_read_allowed', async () => {

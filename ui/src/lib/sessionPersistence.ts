@@ -25,7 +25,6 @@ import {
 } from "./sessionLifecycle";
 import {
   createBrowserPaneContent,
-  createChangesPaneContent,
   createDagPaneContent,
   createMailPaneContent,
   createRemoteDesktopPaneContent,
@@ -235,7 +234,7 @@ export function serializeWorkspaceState(
               runId: rawDag.runId ?? null,
             });
             sessionIdsByLeafId[leafId] = "";
-          } else if (content.kind === "file" || content.kind === "changes" || content.kind === "remoteDesktop" || content.kind === "mail") {
+          } else if (content.kind === "file" || content.kind === "remoteDesktop" || content.kind === "mail") {
             contentsByLeafId[leafId] = content;
             sessionIdsByLeafId[leafId] = "";
           } else {
@@ -330,18 +329,6 @@ export function serializeWorkspaceState(
           kind: "mail",
           label: tab.label,
           pinned: Boolean(tab.pinned),
-          ...serializeMixedPaneFields(tab),
-        });
-        continue;
-      }
-
-      if (tab.kind === "changes") {
-        persistedTabs.push({
-          id: tab.id,
-          kind: "changes",
-          label: tab.label,
-          pinned: Boolean(tab.pinned),
-          changes: { workspaceId: tab.workspaceId, worktreePath: tab.worktreePath, worktree: tab.worktree },
           ...serializeMixedPaneFields(tab),
         });
         continue;
@@ -967,6 +954,8 @@ export function deserializeWorkspaceState(
     if (!persistedLayout) return createLayoutState();
 
     const tabs: WorkspaceTab[] = [];
+    // Compat: where the retired Changes tab stood among the restored tabs when it was active.
+    let retiredActiveTabIndex: number | null = null;
     for (const persistedTab of persistedLayout.tabs || []) {
       if (persistedTab.kind === "browser" || persistedTab.browser) {
         if (!restoreBrowser) continue;
@@ -1040,18 +1029,9 @@ export function deserializeWorkspaceState(
       }
 
       if (persistedTab.kind === "changes" || persistedTab.changes) {
-        const changes = persistedTab.changes;
-        if (!changes?.worktreePath || changes.worktree === undefined) continue;
-        if (knownWorktreePaths.size > 0 && !knownWorktreePaths.has(changes.worktreePath)) continue;
-        tabs.push({
-          id: persistedTab.id,
-          kind: "changes",
-          label: persistedTab.label,
-          workspaceId: changes.workspaceId,
-          worktreePath: changes.worktreePath,
-          worktree: changes.worktree,
-          pinned: Boolean(persistedTab.pinned),
-        });
+        // Compat: the Changes tab is retired. A saved one is dropped; when it was active, the
+        // tab that now takes its place becomes active, as if it had been closed.
+        if (persistedTab.id === persistedLayout.activeTabId) retiredActiveTabIndex = tabs.length;
         continue;
       }
 
@@ -1115,6 +1095,17 @@ export function deserializeWorkspaceState(
 
       if (persistedContents) {
         for (const [leafId, content] of Object.entries(persistedContents)) {
+          // Compat: a leaf of the retired Changes pane is dropped and its split collapses to
+          // the sibling, so the terminals beside it keep their leaf and session.
+          if (content && content.kind === "changes") {
+            const nextRoot = removeLeaf(root, leafId);
+            if (!nextRoot) {
+              root = null;
+              break;
+            }
+            root = nextRoot;
+            continue;
+          }
           if (content && content.kind === "browser") {
             const rawBrowser = content.browser ?? content;
             const paneExplicitWt = rawBrowser.worktreePath;
@@ -1145,7 +1136,9 @@ export function deserializeWorkspaceState(
       const sessionIdsByLeafId: Record<string, string> = {};
 
       for (const leafId of leafIds) {
-        const rawContent = persistedContents?.[leafId];
+        const storedContent = persistedContents?.[leafId];
+        // Retired Changes leaves were pruned from `root` above.
+        const rawContent = storedContent?.kind === "changes" ? undefined : storedContent;
         if (rawContent) {
           if (rawContent.kind === "browser") {
             const rawBrowser = rawContent.browser ?? rawContent;
@@ -1192,7 +1185,7 @@ export function deserializeWorkspaceState(
               runId: rawDag.runId ?? null,
             });
             sessionIdsByLeafId[leafId] = "";
-          } else if (rawContent.kind === "file" || rawContent.kind === "changes" || rawContent.kind === "remoteDesktop" || rawContent.kind === "mail") {
+          } else if (rawContent.kind === "file" || rawContent.kind === "remoteDesktop" || rawContent.kind === "mail") {
             contentsByLeafId[leafId] = rawContent;
             sessionIdsByLeafId[leafId] = "";
           } else {
@@ -1296,18 +1289,7 @@ export function deserializeWorkspaceState(
       }
 
       if (persistedTab.kind === "changes" || persistedTab.changes) {
-        const changes = persistedTab.changes;
-        if (!changes?.worktreePath || changes.worktree === undefined) continue;
-        if (knownWorktreePaths.size > 0 && !knownWorktreePaths.has(changes.worktreePath)) continue;
-        const leafId = `leaf-changes:${persistedTab.id}`;
-        layoutsByTabId[persistedTab.id] =
-          (hasPersistedPaneTree(persistedTab) ? restorePaneTreeLayout(persistedTab, "") : null) ?? {
-            root: createLeafNode(leafId),
-            activeLeafId: leafId,
-            expandedLeafId: null,
-            sessionIdsByLeafId: { [leafId]: "" },
-            contentsByLeafId: { [leafId]: createChangesPaneContent(changes) },
-          };
+        // Compat: the retired Changes tab was dropped above, so it keeps no layout.
         continue;
       }
 
@@ -1353,11 +1335,13 @@ export function deserializeWorkspaceState(
         )
       : undefined;
 
+    const retiredActiveTabId =
+      retiredActiveTabIndex === null ? null : tabs[Math.min(retiredActiveTabIndex, tabs.length - 1)]?.id ?? null;
     return normalizeLayout({
       tabs,
       primaryTabId: persistedLayout.primaryTabId || (tabs[0]?.id ?? null),
       secondaryTabId: persistedLayout.secondaryTabId || null,
-      activeTabId: persistedLayout.activeTabId || (tabs[0]?.id ?? null),
+      activeTabId: retiredActiveTabId ?? (persistedLayout.activeTabId || (tabs[0]?.id ?? null)),
       split: (persistedLayout.splitMode as LayoutState["split"]) || "none",
       nestedSplit: null,
       layoutsByTabId,
@@ -1392,7 +1376,7 @@ export function deserializeWorkspaceState(
   for (const layout of allLayouts) {
     for (const tab of layout.tabs) {
       const tabLayout = layout.layoutsByTabId[tab.id];
-      // A terminal pane inside a browser/file/changes tab is a real restored PTY and must be
+      // A terminal pane inside a browser/file tab is a real restored PTY and must be
       // referenced, or restore would drop the session the mixed split just rebuilt.
       if (isTerminalTab(tab) && tab.sessionId) referencedSessionIds.add(tab.sessionId);
       for (const sessionId of Object.values(tabLayout?.sessionIdsByLeafId ?? {})) {

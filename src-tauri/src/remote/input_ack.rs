@@ -59,7 +59,10 @@ pub struct InputStreamKey {
 
 impl InputStreamKey {
     fn client_session(&self) -> (String, String) {
-        (self.client_instance_id.clone(), self.backend_session_id.clone())
+        (
+            self.client_instance_id.clone(),
+            self.backend_session_id.clone(),
+        )
     }
 
     fn snapshot_key(&self) -> String {
@@ -93,13 +96,19 @@ pub struct InputStreamState {
 
 impl InputStreamState {
     fn ack(&self) -> InputAck {
-        InputAck { accepted_seq: self.accepted_seq, committed_seq: self.committed_seq }
+        InputAck {
+            accepted_seq: self.accepted_seq,
+            committed_seq: self.committed_seq,
+        }
     }
 
     fn digest_of(&self, seq: u64) -> Option<&[u8; 32]> {
         let first = self.digest_ring.front()?.0;
         let index = usize::try_from(seq.checked_sub(first)?).ok()?;
-        self.digest_ring.get(index).filter(|(stored, _)| *stored == seq).map(|(_, digest)| digest)
+        self.digest_ring
+            .get(index)
+            .filter(|(stored, _)| *stored == seq)
+            .map(|(_, digest)| digest)
     }
 
     /// Forgets queued frames; their bytes never reach the PTY.
@@ -181,13 +190,24 @@ impl InputRejectReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputDecision {
     /// Queue the payload for the pane's writer, then send the ACK.
-    Admit { ack: InputAck },
+    Admit {
+        ack: InputAck,
+    },
     /// Already written: re-send the ACK, write nothing.
-    DuplicateAlreadyCommitted { accepted_seq: u64, committed_seq: u64 },
+    DuplicateAlreadyCommitted {
+        accepted_seq: u64,
+        committed_seq: u64,
+    },
     /// Already queued: re-send the ACK, queue nothing.
-    DuplicateInFlight { accepted_seq: u64, committed_seq: u64 },
+    DuplicateInFlight {
+        accepted_seq: u64,
+        committed_seq: u64,
+    },
     /// Nothing was admitted; the client retries the same sequence after a later ACK.
-    Backpressure { accepted_seq: u64, committed_seq: u64 },
+    Backpressure {
+        accepted_seq: u64,
+        committed_seq: u64,
+    },
     Reject(InputRejectReason),
     Reset(InputReset),
 }
@@ -288,9 +308,15 @@ impl InputAckAuthority {
                 return InputDecision::Reject(InputRejectReason::InputSeqDigestMismatch);
             }
             return if seq <= committed_seq {
-                InputDecision::DuplicateAlreadyCommitted { accepted_seq, committed_seq }
+                InputDecision::DuplicateAlreadyCommitted {
+                    accepted_seq,
+                    committed_seq,
+                }
             } else {
-                InputDecision::DuplicateInFlight { accepted_seq, committed_seq }
+                InputDecision::DuplicateInFlight {
+                    accepted_seq,
+                    committed_seq,
+                }
             };
         }
         if seq != accepted_seq + 1 {
@@ -306,7 +332,10 @@ impl InputAckAuthority {
         if state.pending_frames >= MAX_INFLIGHT_INPUT_FRAMES
             || state.pending_bytes + payload.len() > MAX_INFLIGHT_INPUT_BYTES
         {
-            return InputDecision::Backpressure { accepted_seq, committed_seq };
+            return InputDecision::Backpressure {
+                accepted_seq,
+                committed_seq,
+            };
         }
         state.accepted_seq = seq;
         state.digest_ring.push_back((seq, digest));
@@ -326,13 +355,19 @@ impl InputAckAuthority {
         key: &InputStreamKey,
         seq: u64,
     ) -> Result<(), InputLifecycleError> {
-        let state = self.streams.get_mut(key).ok_or(InputLifecycleError::UnknownStream)?;
+        let state = self
+            .streams
+            .get_mut(key)
+            .ok_or(InputLifecycleError::UnknownStream)?;
         if state.ambiguous {
             return Err(InputLifecycleError::Ambiguous);
         }
         let next = state.queued.front().map(|(queued, _)| *queued);
         if state.write_in_flight_seq.is_some() || next != Some(seq) {
-            return Err(InputLifecycleError::OutOfOrder { expected: next, got: seq });
+            return Err(InputLifecycleError::OutOfOrder {
+                expected: next,
+                got: seq,
+            });
         }
         state.write_in_flight_seq = Some(seq);
         Ok(())
@@ -346,16 +381,28 @@ impl InputAckAuthority {
         seq: u64,
         byte_len: usize,
     ) -> Result<WriteCompletion, InputLifecycleError> {
-        let state = self.streams.get_mut(key).ok_or(InputLifecycleError::UnknownStream)?;
+        let state = self
+            .streams
+            .get_mut(key)
+            .ok_or(InputLifecycleError::UnknownStream)?;
         if state.ambiguous {
             return Err(InputLifecycleError::Ambiguous);
         }
         if state.write_in_flight_seq != Some(seq) {
-            return Err(InputLifecycleError::OutOfOrder { expected: state.write_in_flight_seq, got: seq });
+            return Err(InputLifecycleError::OutOfOrder {
+                expected: state.write_in_flight_seq,
+                got: seq,
+            });
         }
-        let (_, expected_len) = state.queued.front().copied().expect("an in-flight write is queued");
+        let (_, expected_len) = state
+            .queued
+            .front()
+            .copied()
+            .expect("an in-flight write is queued");
         if byte_len != expected_len {
-            return self.mark_write_ambiguous(key, seq).map(WriteCompletion::Ambiguous);
+            return self
+                .mark_write_ambiguous(key, seq)
+                .map(WriteCompletion::Ambiguous);
         }
         state.queued.pop_front();
         state.write_in_flight_seq = None;
@@ -372,9 +419,15 @@ impl InputAckAuthority {
         key: &InputStreamKey,
         seq: u64,
     ) -> Result<InputReset, InputLifecycleError> {
-        let state = self.streams.get_mut(key).ok_or(InputLifecycleError::UnknownStream)?;
+        let state = self
+            .streams
+            .get_mut(key)
+            .ok_or(InputLifecycleError::UnknownStream)?;
         if !state.ambiguous && state.write_in_flight_seq != Some(seq) {
-            return Err(InputLifecycleError::OutOfOrder { expected: state.write_in_flight_seq, got: seq });
+            return Err(InputLifecycleError::OutOfOrder {
+                expected: state.write_in_flight_seq,
+                got: seq,
+            });
         }
         state.ambiguous = true;
         state.write_in_flight_seq = None;
@@ -388,8 +441,10 @@ impl InputAckAuthority {
 
     /// Forgets every stream of a PTY session that ended.
     pub fn retire_session(&mut self, backend_session_id: &str) {
-        self.streams.retain(|key, _| key.backend_session_id != backend_session_id);
-        self.epoch_floor.retain(|(_, session), _| session != backend_session_id);
+        self.streams
+            .retain(|key, _| key.backend_session_id != backend_session_id);
+        self.epoch_floor
+            .retain(|(_, session), _| session != backend_session_id);
     }
 
     /// Writes every stream into `CompanionStateStore.input_dedup`, replacing the rows this module
@@ -407,7 +462,9 @@ impl InputAckAuthority {
             .collect();
         let count = rows.len();
         store.update(now_ms, move |companion| {
-            companion.input_dedup.retain(|key, _| !key.starts_with(SNAPSHOT_KEY_PREFIX));
+            companion
+                .input_dedup
+                .retain(|key, _| !key.starts_with(SNAPSHOT_KEY_PREFIX));
             companion.input_dedup.extend(rows);
             Ok(())
         })?;
@@ -451,7 +508,10 @@ impl InputAckAuthority {
                 tracing::warn!("dropping unreadable input dedup snapshot row");
                 continue;
             };
-            let floor = self.epoch_floor.entry(key.client_session()).or_insert(key.input_epoch);
+            let floor = self
+                .epoch_floor
+                .entry(key.client_session())
+                .or_insert(key.input_epoch);
             *floor = (*floor).max(key.input_epoch);
             self.streams.insert(key, state);
             loaded += 1;
@@ -462,13 +522,19 @@ impl InputAckAuthority {
     fn open_stream(&mut self, key: &InputStreamKey) {
         let client_session = key.client_session();
         // A new epoch supersedes every other epoch of this client on this session.
-        self.streams.retain(|other, _| other.client_session() != client_session);
+        self.streams
+            .retain(|other, _| other.client_session() != client_session);
         self.epoch_floor.insert(client_session, key.input_epoch);
-        self.streams.insert(key.clone(), InputStreamState::default());
+        self.streams
+            .insert(key.clone(), InputStreamState::default());
     }
 
     fn next_epoch(&self, key: &InputStreamKey) -> u64 {
-        let floor = self.epoch_floor.get(&key.client_session()).copied().unwrap_or(0);
+        let floor = self
+            .epoch_floor
+            .get(&key.client_session())
+            .copied()
+            .unwrap_or(0);
         key.input_epoch.max(floor) + 1
     }
 
@@ -486,11 +552,23 @@ impl InputDecision {
     pub fn to_server_control(&self, key: &InputStreamKey) -> Option<ServerControlMessage> {
         match self {
             Self::Admit { ack } => Some(to_server_control_ack(key, *ack)),
-            Self::DuplicateAlreadyCommitted { accepted_seq, committed_seq }
-            | Self::DuplicateInFlight { accepted_seq, committed_seq }
-            | Self::Backpressure { accepted_seq, committed_seq } => Some(to_server_control_ack(
+            Self::DuplicateAlreadyCommitted {
+                accepted_seq,
+                committed_seq,
+            }
+            | Self::DuplicateInFlight {
+                accepted_seq,
+                committed_seq,
+            }
+            | Self::Backpressure {
+                accepted_seq,
+                committed_seq,
+            } => Some(to_server_control_ack(
                 key,
-                InputAck { accepted_seq: *accepted_seq, committed_seq: *committed_seq },
+                InputAck {
+                    accepted_seq: *accepted_seq,
+                    committed_seq: *committed_seq,
+                },
             )),
             Self::Reject(_) => None,
             Self::Reset(reset) => Some(to_server_control_reset(reset)),
@@ -551,9 +629,12 @@ pub fn route_remote_write<'a>(
     let Some(seq) = *input_seq else {
         return Some(Ok(RemoteWriteRoute::Legacy { generation, data }));
     };
-    let (Some(client_instance_id), Some(pty_incarnation), Some(input_epoch), Some(payload_sha256)) =
-        (client_instance_id, pty_incarnation, input_epoch, payload_sha256)
-    else {
+    let (Some(client_instance_id), Some(pty_incarnation), Some(input_epoch), Some(payload_sha256)) = (
+        client_instance_id,
+        pty_incarnation,
+        input_epoch,
+        payload_sha256,
+    ) else {
         return Some(Err(InputRejectReason::MissingInputIdentity));
     };
     Some(Ok(RemoteWriteRoute::Sequenced {
@@ -603,7 +684,10 @@ fn encode_snapshot(key: &InputStreamKey, state: &InputStreamState) -> InputDedup
         fields.insert(FIELD_WRITE_IN_FLIGHT.to_owned(), seq);
     }
     for (seq, digest) in &state.digest_ring {
-        fields.insert(format!("{DIGEST_FIELD_PREFIX}{seq}:{}", encode_hex(digest)), *seq);
+        fields.insert(
+            format!("{DIGEST_FIELD_PREFIX}{seq}:{}", encode_hex(digest)),
+            *seq,
+        );
     }
     InputDedupSnapshot {
         session_id: key.backend_session_id.clone(),
@@ -624,7 +708,9 @@ fn decode_snapshot(row: &InputDedupSnapshot) -> Option<InputStreamState> {
     }
     let mut ring = Vec::new();
     for (name, value) in fields.range(DIGEST_FIELD_PREFIX.to_owned()..) {
-        let Some(rest) = name.strip_prefix(DIGEST_FIELD_PREFIX) else { break };
+        let Some(rest) = name.strip_prefix(DIGEST_FIELD_PREFIX) else {
+            break;
+        };
         let (seq, hex) = rest.split_once(':')?;
         let seq: u64 = seq.parse().ok()?;
         if seq != *value {
@@ -699,8 +785,13 @@ mod tests {
                 authority.mark_write_started(key, seq).unwrap();
                 self.writes.push(payload.to_vec());
                 assert_eq!(
-                    authority.mark_write_committed(key, seq, payload.len()).unwrap(),
-                    WriteCompletion::Committed(InputAck { accepted_seq: seq, committed_seq: seq })
+                    authority
+                        .mark_write_committed(key, seq, payload.len())
+                        .unwrap(),
+                    WriteCompletion::Committed(InputAck {
+                        accepted_seq: seq,
+                        committed_seq: seq
+                    })
                 );
             }
             decision
@@ -709,7 +800,8 @@ mod tests {
 
     fn store() -> (tempfile::TempDir, CompanionStateStore) {
         let dir = tempfile::tempdir().unwrap();
-        let store = CompanionStateStore::open(dir.path().join("team-machine-state.v1.json")).unwrap();
+        let store =
+            CompanionStateStore::open(dir.path().join("team-machine-state.v1.json")).unwrap();
         (dir, store)
     }
 
@@ -724,22 +816,43 @@ mod tests {
         for seq in 1..=3u64 {
             let payload = format!("k{seq}");
             assert_eq!(
-                authority.admit(&key, seq, payload.as_bytes(), &hex(payload.as_bytes()), INCARNATION),
-                InputDecision::Admit { ack: InputAck { accepted_seq: seq, committed_seq: 0 } }
+                authority.admit(
+                    &key,
+                    seq,
+                    payload.as_bytes(),
+                    &hex(payload.as_bytes()),
+                    INCARNATION
+                ),
+                InputDecision::Admit {
+                    ack: InputAck {
+                        accepted_seq: seq,
+                        committed_seq: 0
+                    }
+                }
             );
         }
         let state = authority.stream(&key).unwrap();
         assert_eq!((state.pending_frames, state.pending_bytes), (3, 6));
 
         authority.mark_write_started(&key, 1).unwrap();
-        assert_eq!(authority.stream(&key).unwrap().committed_seq, 0, "a started write commits nothing");
+        assert_eq!(
+            authority.stream(&key).unwrap().committed_seq,
+            0,
+            "a started write commits nothing"
+        );
         assert_eq!(
             authority.mark_write_committed(&key, 1, 2).unwrap(),
-            WriteCompletion::Committed(InputAck { accepted_seq: 3, committed_seq: 1 })
+            WriteCompletion::Committed(InputAck {
+                accepted_seq: 3,
+                committed_seq: 1
+            })
         );
         assert_eq!(
             authority.mark_write_started(&key, 3),
-            Err(InputLifecycleError::OutOfOrder { expected: Some(2), got: 3 })
+            Err(InputLifecycleError::OutOfOrder {
+                expected: Some(2),
+                got: 3
+            })
         );
         let state = authority.stream(&key).unwrap();
         assert_eq!((state.pending_frames, state.pending_bytes), (2, 4));
@@ -762,8 +875,13 @@ mod tests {
         // The ACK of the first socket is lost; the client replays on a new socket generation.
         for generation in ["7", "8"] {
             let message = frame(generation);
-            let Some(Ok(RemoteWriteRoute::Sequenced { key, seq, data, payload_sha256, .. })) =
-                route_remote_write(&message, "pty-1")
+            let Some(Ok(RemoteWriteRoute::Sequenced {
+                key,
+                seq,
+                data,
+                payload_sha256,
+                ..
+            })) = route_remote_write(&message, "pty-1")
             else {
                 panic!("expected a sequenced write");
             };
@@ -773,7 +891,10 @@ mod tests {
         assert!(matches!(decisions[0], InputDecision::Admit { .. }));
         assert_eq!(
             decisions[1],
-            InputDecision::DuplicateAlreadyCommitted { accepted_seq: 1, committed_seq: 1 }
+            InputDecision::DuplicateAlreadyCommitted {
+                accepted_seq: 1,
+                committed_seq: 1
+            }
         );
         assert_eq!(pty.writes.len(), 1);
         assert_eq!(
@@ -793,10 +914,16 @@ mod tests {
     fn replay_of_a_queued_frame_is_not_queued_twice() {
         let mut authority = InputAckAuthority::new();
         let key = key(1);
-        assert!(matches!(authority.admit(&key, 1, b"a", &hex(b"a"), INCARNATION), InputDecision::Admit { .. }));
+        assert!(matches!(
+            authority.admit(&key, 1, b"a", &hex(b"a"), INCARNATION),
+            InputDecision::Admit { .. }
+        ));
         assert_eq!(
             authority.admit(&key, 1, b"a", &hex(b"a"), INCARNATION),
-            InputDecision::DuplicateInFlight { accepted_seq: 1, committed_seq: 0 }
+            InputDecision::DuplicateInFlight {
+                accepted_seq: 1,
+                committed_seq: 0
+            }
         );
         assert_eq!(
             authority.admit(&key, 1, b"b", &hex(b"b"), INCARNATION),
@@ -828,9 +955,15 @@ mod tests {
                 InputDecision::Reject(InputRejectReason::InvalidDigest)
             );
         }
-        assert!(authority.stream(&key).is_none(), "a rejected frame opens no stream");
+        assert!(
+            authority.stream(&key).is_none(),
+            "a rejected frame opens no stream"
+        );
         let upper = hex(b"a").to_uppercase();
-        assert!(matches!(authority.admit(&key, 1, b"a", &upper, INCARNATION), InputDecision::Admit { .. }));
+        assert!(matches!(
+            authority.admit(&key, 1, b"a", &upper, INCARNATION),
+            InputDecision::Admit { .. }
+        ));
     }
 
     #[test]
@@ -869,7 +1002,10 @@ mod tests {
         assert_eq!(state.committed_seq, 0, "a partial write never commits");
         assert!(state.ambiguous);
         assert_eq!((state.pending_frames, state.pending_bytes), (0, 0));
-        assert_eq!(authority.mark_write_started(&key, 2), Err(InputLifecycleError::Ambiguous));
+        assert_eq!(
+            authority.mark_write_started(&key, 2),
+            Err(InputLifecycleError::Ambiguous)
+        );
         // Every later frame of the epoch, a replay included, answers with the same reset.
         for (seq, payload) in [(1, b"abc"), (3, b"ghi")] {
             assert_eq!(
@@ -888,8 +1024,14 @@ mod tests {
         );
         // The client continues on the next epoch from sequence 1.
         let mut pty = FakePty::default();
-        assert!(matches!(pty.send(&mut authority, &self::key(5), 1, b"x"), InputDecision::Admit { .. }));
-        assert!(authority.stream(&key).is_none(), "the new epoch supersedes the ambiguous one");
+        assert!(matches!(
+            pty.send(&mut authority, &self::key(5), 1, b"x"),
+            InputDecision::Admit { .. }
+        ));
+        assert!(
+            authority.stream(&key).is_none(),
+            "the new epoch supersedes the ambiguous one"
+        );
     }
 
     #[test]
@@ -925,21 +1067,37 @@ mod tests {
         let payload = vec![b'x'; 1024];
         let digest = hex(&payload);
         for seq in 1..=256u64 {
-            assert!(matches!(authority.admit(&key, seq, &payload, &digest, INCARNATION), InputDecision::Admit { .. }));
+            assert!(matches!(
+                authority.admit(&key, seq, &payload, &digest, INCARNATION),
+                InputDecision::Admit { .. }
+            ));
         }
-        assert_eq!(authority.stream(&key).unwrap().pending_bytes, MAX_INFLIGHT_INPUT_BYTES);
+        assert_eq!(
+            authority.stream(&key).unwrap().pending_bytes,
+            MAX_INFLIGHT_INPUT_BYTES
+        );
         assert_eq!(
             authority.admit(&key, 257, b"y", &hex(b"y"), INCARNATION),
-            InputDecision::Backpressure { accepted_seq: 256, committed_seq: 0 }
+            InputDecision::Backpressure {
+                accepted_seq: 256,
+                committed_seq: 0
+            }
         );
         // Backpressure keeps the state; a completed write frees room for the same sequence.
         authority.mark_write_started(&key, 1).unwrap();
-        authority.mark_write_committed(&key, 1, payload.len()).unwrap();
-        assert!(matches!(authority.admit(&key, 257, b"y", &hex(b"y"), INCARNATION), InputDecision::Admit { .. }));
+        authority
+            .mark_write_committed(&key, 1, payload.len())
+            .unwrap();
+        assert!(matches!(
+            authority.admit(&key, 257, b"y", &hex(b"y"), INCARNATION),
+            InputDecision::Admit { .. }
+        ));
         let huge = vec![b'z'; MAX_INFLIGHT_INPUT_BYTES + 1];
         assert_eq!(
             authority.admit(&key, 258, &huge, &hex(&huge), INCARNATION),
-            InputDecision::Reject(InputRejectReason::PayloadTooLarge { max: MAX_INFLIGHT_INPUT_BYTES })
+            InputDecision::Reject(InputRejectReason::PayloadTooLarge {
+                max: MAX_INFLIGHT_INPUT_BYTES
+            })
         );
     }
 
@@ -949,11 +1107,17 @@ mod tests {
         let key = key(1);
         let digest = hex(b"k");
         for seq in 1..=MAX_INFLIGHT_INPUT_FRAMES as u64 {
-            assert!(matches!(authority.admit(&key, seq, b"k", &digest, INCARNATION), InputDecision::Admit { .. }));
+            assert!(matches!(
+                authority.admit(&key, seq, b"k", &digest, INCARNATION),
+                InputDecision::Admit { .. }
+            ));
         }
         assert_eq!(
             authority.admit(&key, 1025, b"k", &digest, INCARNATION),
-            InputDecision::Backpressure { accepted_seq: 1024, committed_seq: 0 }
+            InputDecision::Backpressure {
+                accepted_seq: 1024,
+                committed_seq: 0
+            }
         );
         assert_eq!(authority.stream(&key).unwrap().accepted_seq, 1024);
     }
@@ -967,7 +1131,10 @@ mod tests {
         for seq in 1..=total {
             pty.send(&mut authority, &key, seq, b"k");
         }
-        assert_eq!(authority.stream(&key).unwrap().digest_ring.len(), MAX_DEDUP_RING_LEN);
+        assert_eq!(
+            authority.stream(&key).unwrap().digest_ring.len(),
+            MAX_DEDUP_RING_LEN
+        );
         assert_eq!(
             pty.send(&mut authority, &key, 10, b"k"),
             InputDecision::Reset(InputReset {
@@ -978,7 +1145,10 @@ mod tests {
         );
         assert_eq!(
             pty.send(&mut authority, &key, 11, b"k"),
-            InputDecision::DuplicateAlreadyCommitted { accepted_seq: total, committed_seq: total }
+            InputDecision::DuplicateAlreadyCommitted {
+                accepted_seq: total,
+                committed_seq: total
+            }
         );
         assert_eq!(pty.writes.len() as u64, total);
     }
@@ -1004,7 +1174,13 @@ mod tests {
         let (_dir, store) = store();
         store
             .update(0, |state| {
-                state.input_dedup.insert("other".into(), InputDedupSnapshot { active: true, ..Default::default() });
+                state.input_dedup.insert(
+                    "other".into(),
+                    InputDedupSnapshot {
+                        active: true,
+                        ..Default::default()
+                    },
+                );
                 Ok(())
             })
             .unwrap();
@@ -1016,19 +1192,38 @@ mod tests {
         assert_eq!(old.export_handover_snapshots(&store, 0).unwrap(), 1);
 
         let mut adopted = InputAckAuthority::new();
-        assert_eq!(adopted.import_handover_snapshots(&store, 0, &live()).unwrap(), 1);
-        assert_eq!(adopted.stream(&key), old.stream(&key), "committed_seq and digest ring verbatim");
+        assert_eq!(
+            adopted
+                .import_handover_snapshots(&store, 0, &live())
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            adopted.stream(&key),
+            old.stream(&key),
+            "committed_seq and digest ring verbatim"
+        );
         // The client never saw the ACK for seq 2 and replays it to the adopting daemon.
         assert_eq!(
             pty.send(&mut adopted, &key, 2, b"echo 2\r"),
-            InputDecision::DuplicateAlreadyCommitted { accepted_seq: 2, committed_seq: 2 }
+            InputDecision::DuplicateAlreadyCommitted {
+                accepted_seq: 2,
+                committed_seq: 2
+            }
         );
         assert_eq!(
             pty.send(&mut adopted, &key, 2, b"echo X\r"),
             InputDecision::Reject(InputRejectReason::InputSeqDigestMismatch)
         );
-        assert!(matches!(pty.send(&mut adopted, &key, 3, b"echo 3\r"), InputDecision::Admit { .. }));
-        assert_eq!(pty.writes.len(), 3, "seq 2 reached the PTY exactly once across the handover");
+        assert!(matches!(
+            pty.send(&mut adopted, &key, 3, b"echo 3\r"),
+            InputDecision::Admit { .. }
+        ));
+        assert_eq!(
+            pty.writes.len(),
+            3,
+            "seq 2 reached the PTY exactly once across the handover"
+        );
 
         // Import consumed this module's rows and left every other row alone.
         let state = store.snapshot().unwrap();
@@ -1046,10 +1241,18 @@ mod tests {
         old.export_handover_snapshots(&store, 0).unwrap();
 
         let mut adopted = InputAckAuthority::new();
-        adopted.import_handover_snapshots(&store, 0, &live()).unwrap();
+        adopted
+            .import_handover_snapshots(&store, 0, &live())
+            .unwrap();
         let state = adopted.stream(&key).unwrap();
-        assert_eq!((state.accepted_seq, state.committed_seq, state.ambiguous), (1, 1, false));
-        assert!(matches!(pty.send(&mut adopted, &key, 2, b"b"), InputDecision::Admit { .. }));
+        assert_eq!(
+            (state.accepted_seq, state.committed_seq, state.ambiguous),
+            (1, 1, false)
+        );
+        assert!(matches!(
+            pty.send(&mut adopted, &key, 2, b"b"),
+            InputDecision::Admit { .. }
+        ));
         assert_eq!(pty.writes, [b"a".to_vec(), b"b".to_vec()]);
     }
 
@@ -1066,14 +1269,20 @@ mod tests {
         old.export_handover_snapshots(&store, 0).unwrap();
 
         let mut adopted = InputAckAuthority::new();
-        adopted.import_handover_snapshots(&store, 0, &live()).unwrap();
+        adopted
+            .import_handover_snapshots(&store, 0, &live())
+            .unwrap();
         let reset = InputDecision::Reset(InputReset {
             pty_incarnation: INCARNATION.into(),
             next_epoch: 7,
             reason: InputResetReason::WriteOutcomeUnknown,
         });
         assert_eq!(pty.send(&mut adopted, &key, 2, b"b"), reset);
-        assert_eq!(pty.send(&mut adopted, &key, 1, b"a"), reset, "no proof of write is fabricated");
+        assert_eq!(
+            pty.send(&mut adopted, &key, 1, b"a"),
+            reset,
+            "no proof of write is fabricated"
+        );
         assert_eq!(pty.writes.len(), 1);
     }
 
@@ -1088,13 +1297,22 @@ mod tests {
 
         let mut adopted = InputAckAuthority::new();
         let respawned = HashMap::from([("pty-1".to_owned(), "inc-2".to_owned())]);
-        assert_eq!(adopted.import_handover_snapshots(&store, 0, &respawned).unwrap(), 0);
+        assert_eq!(
+            adopted
+                .import_handover_snapshots(&store, 0, &respawned)
+                .unwrap(),
+            0
+        );
         assert!(adopted.stream(&key).is_none());
         // With no record, a mid-stream sequence cannot be proven written or unwritten.
         let decision = pty.send(&mut adopted, &key, 2, b"b");
         assert!(matches!(
             decision,
-            InputDecision::Reset(InputReset { reason: InputResetReason::WriteOutcomeUnknown, next_epoch: 2, .. })
+            InputDecision::Reset(InputReset {
+                reason: InputResetReason::WriteOutcomeUnknown,
+                next_epoch: 2,
+                ..
+            })
         ));
         assert_eq!(pty.writes.len(), 1);
     }
@@ -1110,11 +1328,23 @@ mod tests {
         let state = authority.stream(&key).unwrap();
         let row = encode_snapshot(&key, state);
         assert_eq!(row.session_id, "pty-1");
-        assert_eq!(decode_snapshot(&row).as_ref(), Some(state), "numeric ring order survives string sort");
-        assert_eq!(InputStreamKey::from_snapshot_key(&key.snapshot_key()), Some(key.clone()));
+        assert_eq!(
+            decode_snapshot(&row).as_ref(),
+            Some(state),
+            "numeric ring order survives string sort"
+        );
+        assert_eq!(
+            InputStreamKey::from_snapshot_key(&key.snapshot_key()),
+            Some(key.clone())
+        );
 
         let mut gap = row.clone();
-        let first = gap.request_ids.keys().find(|name| name.starts_with("digest:5:")).unwrap().clone();
+        let first = gap
+            .request_ids
+            .keys()
+            .find(|name| name.starts_with("digest:5:"))
+            .unwrap()
+            .clone();
         gap.request_ids.remove(&first);
         assert_eq!(decode_snapshot(&gap), None);
         let mut inverted = row;
@@ -1135,7 +1365,10 @@ mod tests {
         };
         assert_eq!(
             route_remote_write(&legacy, "pty-1"),
-            Some(Ok(RemoteWriteRoute::Legacy { generation: "7", data: "ls\r" }))
+            Some(Ok(RemoteWriteRoute::Legacy {
+                generation: "7",
+                data: "ls\r"
+            }))
         );
         let partial = ClientControlMessage::RemoteWrite {
             generation: "7".into(),
@@ -1146,7 +1379,13 @@ mod tests {
             input_seq: Some(1),
             payload_sha256: Some(hex(b"ls\r")),
         };
-        assert_eq!(route_remote_write(&partial, "pty-1"), Some(Err(InputRejectReason::MissingInputIdentity)));
-        assert_eq!(route_remote_write(&ClientControlMessage::Ping, "pty-1"), None);
+        assert_eq!(
+            route_remote_write(&partial, "pty-1"),
+            Some(Err(InputRejectReason::MissingInputIdentity))
+        );
+        assert_eq!(
+            route_remote_write(&ClientControlMessage::Ping, "pty-1"),
+            None
+        );
     }
 }

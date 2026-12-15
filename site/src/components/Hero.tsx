@@ -40,14 +40,14 @@ export function Hero({ basePath, locale }: { readonly basePath: string; readonly
             href={`${GITHUB_REPO_URL}/blob/main/LICENSE`}
             target="_blank"
             rel="noreferrer"
-            className="underline underline-offset-4 hover:text-ink transition-colors"
+            className="inline-block py-2.5 underline underline-offset-4 hover:text-ink transition-colors"
           >
             Ferryx License
           </a>{" "}
           &middot;{" "}
           <a
             href={`${basePath}docs/facts/`}
-            className="underline underline-offset-4 hover:text-ink transition-colors"
+            className="inline-block py-2.5 underline underline-offset-4 hover:text-ink transition-colors"
           >
             {locale.hero.facts}
           </a>

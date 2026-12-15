@@ -320,7 +320,10 @@ pub mod implementation {
             // A CLI `tab switch` or `focus` presents the window, which runs show_all on it.
             window_show_all(&[&tab_a, &tab_b]);
 
-            assert!(!tab_a.visible.get(), "a hidden tab must stay hidden after the window is shown");
+            assert!(
+                !tab_a.visible.get(),
+                "a hidden tab must stay hidden after the window is shown"
+            );
             assert!(tab_b.visible.get());
         }
 

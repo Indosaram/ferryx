@@ -253,4 +253,39 @@ describe("CommandPalette", () => {
     
     expect(screen.getByText("⌘N")).toBeInTheDocument();
   });
+
+  it("lists a searched-for disabled command greyed with its reason, and does not run it", async () => {
+    const user = userEvent.setup();
+    const handler = vi.fn();
+    const commands = [
+      { ...makeCommand({ id: "archive", label: "Archive", category: "mail" as const, handler, enabled: () => false }), disabledReason: "Open a message first" },
+    ];
+
+    render(<CommandPalette open={true} onClose={onClose} commands={commands} />);
+    await user.type(screen.getByLabelText("Search commands"), "archive");
+
+    const option = await screen.findByRole("option", { name: /Archive/ });
+    expect(option).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByText("Open a message first")).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Enter" });
+    expect(handler).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("keeps focus in the input as a combobox pointing at the active option", () => {
+    const commands = [
+      makeCommand({ id: "cmd-1", label: "First Command" }),
+      makeCommand({ id: "cmd-2", label: "Second Command" }),
+    ];
+
+    render(<CommandPalette open={true} onClose={onClose} commands={commands} />);
+    const input = screen.getByRole("combobox", { name: "Search commands" });
+    const options = screen.getAllByRole("option");
+    expect(options[0]).toHaveAttribute("tabindex", "-1");
+    expect(input).toHaveAttribute("aria-activedescendant", options[0].id);
+
+    fireEvent.mouseMove(options[1]);
+    expect(input).toHaveAttribute("aria-activedescendant", options[1].id);
+    expect(options[0]).toHaveAttribute("aria-selected", "false");
+  });
 });

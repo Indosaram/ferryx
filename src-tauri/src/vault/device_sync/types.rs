@@ -228,7 +228,8 @@ impl VaultSyncV1 {
         let verifying =
             VerifyingKey::from_bytes(ed25519_pub).map_err(|_| DeviceSyncError::SignatureInvalid)?;
         let raw = decode_b64(&self.signature_b64)?;
-        let signature = Signature::from_slice(&raw).map_err(|_| DeviceSyncError::SignatureInvalid)?;
+        let signature =
+            Signature::from_slice(&raw).map_err(|_| DeviceSyncError::SignatureInvalid)?;
         verifying
             .verify(&self.signed_bytes()?, &signature)
             .map_err(|_| DeviceSyncError::SignatureInvalid)

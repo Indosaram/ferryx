@@ -43,7 +43,13 @@ pub async fn move_here_installed(
     by: &str,
 ) -> Result<bool, MoveError> {
     let hosts = HOSTS.read().unwrap_or_else(|e| e.into_inner()).clone();
-    let hosts = hosts.ok_or_else(|| MoveError::new(503, "SUPERVISOR_UNAVAILABLE", "the supervisor hub is not open in this daemon"))?;
+    let hosts = hosts.ok_or_else(|| {
+        MoveError::new(
+            503,
+            "SUPERVISOR_UNAVAILABLE",
+            "the supervisor hub is not open in this daemon",
+        )
+    })?;
     move_supervisor_here(state, &hosts, force, replace_local, by).await
 }
 
@@ -71,7 +77,10 @@ impl SecureChannel for PairedHostService {
         body: Option<&[u8]>,
         limit: usize,
     ) -> Result<HttpResponse, ClientError> {
-        crate::paired_host::client::supervisor_secure_request(self, machine_id, method, path, body, limit).await
+        crate::paired_host::client::supervisor_secure_request(
+            self, machine_id, method, path, body, limit,
+        )
+        .await
     }
 }
 
@@ -93,8 +102,14 @@ impl PairedMovePeer<'_> {
         if holder.is_empty() {
             return Err(unpaired());
         }
-        let holder = Holder { machine_id: Some(holder.to_owned()), label: None };
-        self.link.holder_host(&holder, self.hosts, self.account).await.ok_or_else(unpaired)
+        let holder = Holder {
+            machine_id: Some(holder.to_owned()),
+            label: None,
+        };
+        self.link
+            .holder_host(&holder, self.hosts, self.account)
+            .await
+            .ok_or_else(unpaired)
     }
 
     /// One request to the holder once this machine is paired to it; HOLDER_UNREACHABLE when it
@@ -112,13 +127,28 @@ impl PairedMovePeer<'_> {
         limit: usize,
     ) -> Result<HttpResponse, MoveError> {
         let host = self.ensure_paired(holder).await?;
-        let response = self.channel.request(holder, method, path, body, limit).await.map_err(peer_error)?;
+        let response = self
+            .channel
+            .request(holder, method, path, body, limit)
+            .await
+            .map_err(peer_error)?;
         if !agent_control_refusal(&response) {
             return Ok(response);
         }
-        let link_holder = Holder { machine_id: Some(holder.to_owned()), label: None };
-        match self.link.repair_refused(&link_holder, self.hosts, self.account, &host).await {
-            Some(_) => self.channel.request(holder, method, path, body, limit).await.map_err(peer_error),
+        let link_holder = Holder {
+            machine_id: Some(holder.to_owned()),
+            label: None,
+        };
+        match self
+            .link
+            .repair_refused(&link_holder, self.hosts, self.account, &host)
+            .await
+        {
+            Some(_) => self
+                .channel
+                .request(holder, method, path, body, limit)
+                .await
+                .map_err(peer_error),
             None => Ok(response),
         }
     }
@@ -140,14 +170,20 @@ fn agent_control_refusal(response: &HttpResponse) -> bool {
 fn peer_error(error: crate::paired_host::client::ClientError) -> MoveError {
     match error.machine_error {
         Some(machine) => MoveError::new(502, &machine.code, machine.message.clone()),
-        None => MoveError::new(503, cp::HOLDER_UNREACHABLE, format!("the holder cannot be reached ({})", error.code)),
+        None => MoveError::new(
+            503,
+            cp::HOLDER_UNREACHABLE,
+            format!("the holder cannot be reached ({})", error.code),
+        ),
     }
 }
 
 fn peer_refusal(status: u16, body: &[u8]) -> MoveError {
     let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let code = value["error"]["code"].as_str().unwrap_or("HOLDER_REFUSED");
-    let message = value["error"]["message"].as_str().unwrap_or("the holder refused the move");
+    let message = value["error"]["message"]
+        .as_str()
+        .unwrap_or("the holder refused the move");
     MoveError::new(status, code, message)
 }
 
@@ -156,7 +192,13 @@ impl cp::MovePeer for PairedMovePeer<'_> {
     async fn release_to(&self, holder: &str, target: &str) -> Result<Option<String>, MoveError> {
         let body = serde_json::to_vec(&json!({ "targetMachineId": target })).unwrap_or_default();
         let response = self
-            .request(holder, "POST", "/api/v1/supervisor/release-to", Some(body.as_slice()), 64 * 1024)
+            .request(
+                holder,
+                "POST",
+                "/api/v1/supervisor/release-to",
+                Some(body.as_slice()),
+                64 * 1024,
+            )
             .await?;
         if response.status != 200 {
             return Err(peer_refusal(response.status, &response.body));
@@ -166,12 +208,18 @@ impl cp::MovePeer for PairedMovePeer<'_> {
     }
 
     async fn fetch(&self, holder: &str) -> Result<(String, Vec<u8>), MoveError> {
-        let limit = usize::try_from(ferryx_hub::checkpoint::CHECKPOINT_MAX_COMPRESSED_BYTES).unwrap_or(usize::MAX);
-        let response = self.request(holder, "GET", "/api/v1/supervisor/checkpoint", None, limit).await?;
+        let limit = usize::try_from(ferryx_hub::checkpoint::CHECKPOINT_MAX_COMPRESSED_BYTES)
+            .unwrap_or(usize::MAX);
+        let response = self
+            .request(holder, "GET", "/api/v1/supervisor/checkpoint", None, limit)
+            .await?;
         if response.status != 200 {
             return Err(peer_refusal(response.status, &response.body));
         }
-        let id = response.header(cp::CHECKPOINT_ID_HEADER).map(str::to_owned).unwrap_or_default();
+        let id = response
+            .header(cp::CHECKPOINT_ID_HEADER)
+            .map(str::to_owned)
+            .unwrap_or_default();
         Ok((id, response.body))
     }
 }
@@ -194,17 +242,27 @@ impl HubMoveImport {
         machine_id: String,
         paired: Vec<ferryx_hub::checkpoint::PairedHostMapping>,
     ) -> Self {
-        Self { hub_dir, machine_id, paired, replace_local: false }
+        Self {
+            hub_dir,
+            machine_id,
+            paired,
+            replace_local: false,
+        }
     }
 }
 
 #[async_trait]
 impl cp::MoveImport for HubMoveImport {
     async fn preflight(&self, archive: &std::path::Path) -> Result<(), MoveError> {
-        match ferryx_hub::checkpoint_import::preflight(archive, &self.hub_dir, ImportKind::Handoff).await {
+        match ferryx_hub::checkpoint_import::preflight(archive, &self.hub_dir, ImportKind::Handoff)
+            .await
+        {
             Ok(()) => Ok(()),
             // The owner's `--replace-local` archives the local supervisor before the import.
-            Err(error) if self.replace_local && error.code() == ferryx_hub::checkpoint::SUPERVISOR_IDENTITY_MISMATCH => {
+            Err(error)
+                if self.replace_local
+                    && error.code() == ferryx_hub::checkpoint::SUPERVISOR_IDENTITY_MISMATCH =>
+            {
                 Ok(())
             }
             Err(error) => Err(MoveError::new(409, error.code(), error.to_string())),
@@ -212,22 +270,38 @@ impl cp::MoveImport for HubMoveImport {
     }
 
     async fn import(&self, archive: &std::path::Path, kind: ImportKind) -> Result<(), MoveError> {
-        let home = ferryx_hub::hub_env::home_dir()
-            .ok_or_else(|| MoveError::new(500, "HOME_UNRESOLVED", "neither HOME nor USERPROFILE names a home directory"))?;
+        let home = ferryx_hub::hub_env::home_dir().ok_or_else(|| {
+            MoveError::new(
+                500,
+                "HOME_UNRESOLVED",
+                "neither HOME nor USERPROFILE names a home directory",
+            )
+        })?;
         let options = || ferryx_hub::checkpoint_import::ImportOptions {
             memory_root: home.join(".omo").join("memory").join("agents"),
-            env_file: ferryx_hub::hub_env::env_file_path().unwrap_or_else(|| home.join(".ferryx/hub/env")),
+            env_file: ferryx_hub::hub_env::env_file_path()
+                .unwrap_or_else(|| home.join(".ferryx/hub/env")),
             profile_omo_jsonc: None,
             now_ts: crate::hub_runtime::unix_now() as i64,
             write_private: ferryx_hub::checkpoint_import::default_private_writer(),
         };
-        stage_import(archive, &self.hub_dir, &self.machine_id, &self.paired, self.replace_local, kind, options)
-            .await
-            .map_err(|error| MoveError::new(409, &error.code, error.message))
+        stage_import(
+            archive,
+            &self.hub_dir,
+            &self.machine_id,
+            &self.paired,
+            self.replace_local,
+            kind,
+            options,
+        )
+        .await
+        .map_err(|error| MoveError::new(409, &error.code, error.message))
     }
 
     async fn discard(&self) {
-        let incoming = self.hub_dir.join(ferryx_hub::checkpoint_import::INCOMING_DB);
+        let incoming = self
+            .hub_dir
+            .join(ferryx_hub::checkpoint_import::INCOMING_DB);
         if let Err(error) = tokio::fs::remove_file(&incoming).await {
             tracing::warn!(%error, "the staged checkpoint import was not discarded");
         }
@@ -254,17 +328,25 @@ struct ReplaceError {
 ///
 /// An archive naming no provider (every checkpoint written before the field existed) is not
 /// refused here: there is no provider to judge, and `format_version` guards the shape instead.
-async fn refuse_unless_live_provider_rollback(archive: &std::path::Path) -> Result<(), ReplaceError> {
+async fn refuse_unless_live_provider_rollback(
+    archive: &std::path::Path,
+) -> Result<(), ReplaceError> {
     let archive = archive.to_owned();
-    let manifest = tokio::task::spawn_blocking(move || ferryx_hub::checkpoint::peek_manifest(&archive))
-        .await
-        .map_err(|error| ReplaceError { code: "INTERNAL_ERROR".into(), message: error.to_string() })?
-        .map_err(|error| ReplaceError {
-            code: error.code().to_owned(),
-            message: error.to_string(),
-        })?;
+    let manifest =
+        tokio::task::spawn_blocking(move || ferryx_hub::checkpoint::peek_manifest(&archive))
+            .await
+            .map_err(|error| ReplaceError {
+                code: "INTERNAL_ERROR".into(),
+                message: error.to_string(),
+            })?
+            .map_err(|error| ReplaceError {
+                code: error.code().to_owned(),
+                message: error.to_string(),
+            })?;
     let provider = manifest.and_then(|manifest| manifest.provider);
-    let Some(provider) = provider else { return Ok(()) };
+    let Some(provider) = provider else {
+        return Ok(());
+    };
     crate::agent_control::policy::authorize_provider_rollback_by_id(&provider.id).map_err(|error| {
         ReplaceError {
             code: ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED.to_owned(),
@@ -298,21 +380,39 @@ async fn stage_import(
     }
     let refused = match import(archive, hub_dir, machine_id, paired, options(), kind).await {
         Ok(_) => return Ok(()),
-        Err(error) if replace_local && error.code() == ferryx_hub::checkpoint::SUPERVISOR_IDENTITY_MISMATCH => error,
+        Err(error)
+            if replace_local
+                && error.code() == ferryx_hub::checkpoint::SUPERVISOR_IDENTITY_MISMATCH =>
+        {
+            error
+        }
         Err(error) => return Err(failed(error)),
     };
     let dir = hub_dir.to_owned();
     let now = options().now_ts;
-    let archived = tokio::task::spawn_blocking(move || ferryx_hub::adoption::archive_before_replace(&dir, now))
-        .await
-        .map_err(|error| ReplaceError { code: "INTERNAL_ERROR".into(), message: error.to_string() })?
-        .map_err(|error| ReplaceError { code: "STORAGE".into(), message: error.to_string() })?;
+    let archived = tokio::task::spawn_blocking(move || {
+        ferryx_hub::adoption::archive_before_replace(&dir, now)
+    })
+    .await
+    .map_err(|error| ReplaceError {
+        code: "INTERNAL_ERROR".into(),
+        message: error.to_string(),
+    })?
+    .map_err(|error| ReplaceError {
+        code: "STORAGE".into(),
+        message: error.to_string(),
+    })?;
     match archived {
-        Some(path) => tracing::info!(archive = %path.display(), "the local supervisor was archived before its replacement"),
+        Some(path) => {
+            tracing::info!(archive = %path.display(), "the local supervisor was archived before its replacement")
+        }
         // Already archived (or no database): the import still refuses only for another reason.
         None => tracing::debug!(error = %refused, "the local supervisor was archived before"),
     }
-    import(archive, hub_dir, machine_id, paired, options(), kind).await.map(|_| ()).map_err(failed)
+    import(archive, hub_dir, machine_id, paired, options(), kind)
+        .await
+        .map(|_| ())
+        .map_err(failed)
 }
 
 /// The lease client as a move drives it.
@@ -352,11 +452,22 @@ pub async fn move_supervisor_here(
     replace_local: bool,
     by: &str,
 ) -> Result<bool, MoveError> {
-    let unavailable = || MoveError::new(503, "SUPERVISOR_UNAVAILABLE", "the supervisor hub is not open in this daemon");
+    let unavailable = || {
+        MoveError::new(
+            503,
+            "SUPERVISOR_UNAVAILABLE",
+            "the supervisor hub is not open in this daemon",
+        )
+    };
     let handle = crate::hub_runtime::lease_handle().ok_or_else(unavailable)?;
     let hub_dir = crate::hub_runtime::open_hub_dir().ok_or_else(unavailable)?;
-    let dir = cp::checkpoint_dir()
-        .ok_or_else(|| MoveError::new(503, "SUPERVISOR_UNAVAILABLE", "the Ferryx data directory cannot be resolved"))?;
+    let dir = cp::checkpoint_dir().ok_or_else(|| {
+        MoveError::new(
+            503,
+            "SUPERVISOR_UNAVAILABLE",
+            "the Ferryx data directory cannot be resolved",
+        )
+    })?;
     let machine_id = crate::hub_runtime::lease_machine_id().await;
     let paired = hosts
         .list()
@@ -364,12 +475,23 @@ pub async fn move_supervisor_here(
         .map(|hosts| {
             hosts
                 .into_iter()
-                .map(|host| ferryx_hub::checkpoint::PairedHostMapping { host_id: host.host_id, machine_id: host.machine_id })
+                .map(|host| ferryx_hub::checkpoint::PairedHostMapping {
+                    host_id: host.host_id,
+                    machine_id: host.machine_id,
+                })
                 .collect()
         })
         .unwrap_or_default();
-    let lease = HandleMoveLease { handle, machine_id: machine_id.clone() };
-    let importer = HubMoveImport { hub_dir, machine_id, paired, replace_local };
+    let lease = HandleMoveLease {
+        handle,
+        machine_id: machine_id.clone(),
+    };
+    let importer = HubMoveImport {
+        hub_dir,
+        machine_id,
+        paired,
+        replace_local,
+    };
     let paired_hosts = holder_link::ServicePairedHosts(hosts.clone());
     let peer = PairedMovePeer {
         link: &holder_link::LINK,
@@ -378,9 +500,21 @@ pub async fn move_supervisor_here(
         channel: hosts,
     };
     let store = cp::CheckpointStore::new(dir);
-    let moved = cp::move_here(&lease, &peer, &importer, &store, &cp::shared(), force, crate::hub_runtime::unix_now()).await?;
+    let moved = cp::move_here(
+        &lease,
+        &peer,
+        &importer,
+        &store,
+        &cp::shared(),
+        force,
+        crate::hub_runtime::unix_now(),
+    )
+    .await?;
     tracing::info!(by, moved, force, replace_local, "supervisor move requested");
-    crate::remote::server::agent_control_service::publish_supervisor_changed(state, json!({ "hub": "moved" }));
+    crate::remote::server::agent_control_service::publish_supervisor_changed(
+        state,
+        json!({ "hub": "moved" }),
+    );
     Ok(moved)
 }
 
@@ -390,8 +524,12 @@ pub async fn move_supervisor_here(
 /// local supervisor with another identity (only an owner's `--replace-local` move does).
 pub async fn import_pending(hub_dir: &std::path::Path) {
     let state = cp::shared();
-    let Some(id) = state.take_pending_import() else { return };
-    let Some(dir) = cp::checkpoint_dir() else { return };
+    let Some(id) = state.take_pending_import() else {
+        return;
+    };
+    let Some(dir) = cp::checkpoint_dir() else {
+        return;
+    };
     let hosts = HOSTS.read().unwrap_or_else(|e| e.into_inner()).clone();
     let paired = match hosts {
         Some(hosts) => hosts
@@ -400,15 +538,23 @@ pub async fn import_pending(hub_dir: &std::path::Path) {
             .map(|hosts| {
                 hosts
                     .into_iter()
-                    .map(|host| ferryx_hub::checkpoint::PairedHostMapping { host_id: host.host_id, machine_id: host.machine_id })
+                    .map(|host| ferryx_hub::checkpoint::PairedHostMapping {
+                        host_id: host.host_id,
+                        machine_id: host.machine_id,
+                    })
                     .collect()
             })
             .unwrap_or_default(),
         None => Vec::new(),
     };
-    let importer =
-        HubMoveImport::for_promotion(hub_dir.to_owned(), crate::hub_runtime::lease_machine_id().await, paired);
-    if let Err(error) = import_checkpoint(&state, &cp::CheckpointStore::new(dir), &importer, &id).await {
+    let importer = HubMoveImport::for_promotion(
+        hub_dir.to_owned(),
+        crate::hub_runtime::lease_machine_id().await,
+        paired,
+    );
+    if let Err(error) =
+        import_checkpoint(&state, &cp::CheckpointStore::new(dir), &importer, &id).await
+    {
         tracing::warn!(code = %error.code, "promotion did not import the synced checkpoint: {}", error.message);
     }
 }
@@ -432,7 +578,9 @@ pub(crate) async fn pair_to_holder(holder: Holder) {
     let hosts = HOSTS.read().unwrap_or_else(|e| e.into_inner()).clone();
     let Some(hosts) = hosts else { return };
     let paired_hosts = holder_link::ServicePairedHosts(hosts);
-    let _ = holder_link::LINK.holder_host(&holder, &paired_hosts, &holder_link::AccountService).await;
+    let _ = holder_link::LINK
+        .holder_host(&holder, &paired_hosts, &holder_link::AccountService)
+        .await;
 }
 
 /// A standby's replication step: pairs to the holder its lease names (an account grant when
@@ -454,10 +602,16 @@ async fn one_pull_at_a_time<F: std::future::Future>(pull: F) -> F::Output {
 }
 
 async fn pull_from_holder_now() -> bool {
-    let Some(handle) = crate::hub_runtime::lease_handle() else { return false };
+    let Some(handle) = crate::hub_runtime::lease_handle() else {
+        return false;
+    };
     let hosts = HOSTS.read().unwrap_or_else(|e| e.into_inner()).clone();
-    let (Some(hosts), Some(dir)) = (hosts, cp::checkpoint_dir()) else { return false };
-    let Some(ack) = handle.query().await else { return false };
+    let (Some(hosts), Some(dir)) = (hosts, cp::checkpoint_dir()) else {
+        return false;
+    };
+    let Some(ack) = handle.query().await else {
+        return false;
+    };
     let store = cp::CheckpointStore::new(dir);
     let paired_hosts = holder_link::ServicePairedHosts(hosts.clone());
     let peer = PairedMovePeer {
@@ -466,7 +620,15 @@ async fn pull_from_holder_now() -> bool {
         account: &holder_link::AccountService,
         channel: &hosts,
     };
-    let Some(stored) = pull(&ack, &store, &peer, &cp::shared(), crate::hub_runtime::unix_now()).await else {
+    let Some(stored) = pull(
+        &ack,
+        &store,
+        &peer,
+        &cp::shared(),
+        crate::hub_runtime::unix_now(),
+    )
+    .await
+    else {
         return false;
     };
     learn_holder_identity(&store, &stored).await;
@@ -495,7 +657,10 @@ async fn pull(
     }
     let recorded = ack.checkpoint_id.clone()?;
     let (lookup, id) = (store.clone(), recorded.clone());
-    if tokio::task::spawn_blocking(move || lookup.find(&id).is_some()).await.unwrap_or(false) {
+    if tokio::task::spawn_blocking(move || lookup.find(&id).is_some())
+        .await
+        .unwrap_or(false)
+    {
         return Some(recorded);
     }
     match cp::MovePeer::fetch(peer, holder).await {
@@ -524,14 +689,20 @@ static HOLDER_SUPERVISOR_ID: std::sync::RwLock<Option<String>> = std::sync::RwLo
 /// before any pull since this daemon started, the one the newest pulled checkpoint stored here
 /// names. `None` when no holder checkpoint was read.
 pub(crate) async fn known_holder_supervisor_id() -> Option<String> {
-    if let Some(known) = HOLDER_SUPERVISOR_ID.read().unwrap_or_else(|e| e.into_inner()).clone() {
+    if let Some(known) = HOLDER_SUPERVISOR_ID
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
         return Some(known);
     }
     let dir = cp::checkpoint_dir()?;
     tokio::task::spawn_blocking(move || {
         let store = cp::CheckpointStore::new(dir);
         let newest = store.newest().filter(|entry| entry.pulled)?;
-        ferryx_hub::adoption::checkpoint_supervisor_id(&store.path_of(&newest.id)).ok().flatten()
+        ferryx_hub::adoption::checkpoint_supervisor_id(&store.path_of(&newest.id))
+            .ok()
+            .flatten()
     })
     .await
     .ok()
@@ -544,7 +715,9 @@ pub(crate) async fn known_holder_supervisor_id() -> Option<String> {
 /// archived.
 async fn learn_holder_identity(store: &cp::CheckpointStore, id: &str) {
     let path = store.path_of(id);
-    let read = tokio::task::spawn_blocking(move || ferryx_hub::adoption::checkpoint_supervisor_id(&path)).await;
+    let read =
+        tokio::task::spawn_blocking(move || ferryx_hub::adoption::checkpoint_supervisor_id(&path))
+            .await;
     let supervisor_id = match read {
         Ok(Ok(Some(supervisor_id))) => supervisor_id,
         Ok(Ok(None)) => return,
@@ -557,7 +730,9 @@ async fn learn_holder_identity(store: &cp::CheckpointStore, id: &str) {
             return;
         }
     };
-    *HOLDER_SUPERVISOR_ID.write().unwrap_or_else(|e| e.into_inner()) = Some(supervisor_id.clone());
+    *HOLDER_SUPERVISOR_ID
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(supervisor_id.clone());
     crate::hub_runtime::archive_for_holder(&supervisor_id).await;
 }
 
@@ -573,10 +748,19 @@ mod tests {
     /// A hub database in `dir` whose supervisor belongs to `owner` (a fresh supervisor id).
     async fn hub_with_owner(dir: &Path, owner: &str) -> ferryx_hub::goals::SqlitePool {
         std::fs::create_dir_all(dir).unwrap();
-        let pool = ferryx_hub::storage::connect(&dir.join("hub.sqlite")).await.unwrap();
-        ferryx_hub::supervisor::provision_owner(&pool, owner, "ferryx", "github.com/example/ferryx", "host-a", "/repo/.git")
+        let pool = ferryx_hub::storage::connect(&dir.join("hub.sqlite"))
             .await
             .unwrap();
+        ferryx_hub::supervisor::provision_owner(
+            &pool,
+            owner,
+            "ferryx",
+            "github.com/example/ferryx",
+            "host-a",
+            "/repo/.git",
+        )
+        .await
+        .unwrap();
         pool
     }
 
@@ -599,7 +783,10 @@ mod tests {
         exported.path
     }
 
-    fn import_options(root: &Path, target: &Path) -> impl Fn() -> ferryx_hub::checkpoint_import::ImportOptions {
+    fn import_options(
+        root: &Path,
+        target: &Path,
+    ) -> impl Fn() -> ferryx_hub::checkpoint_import::ImportOptions {
         let (memory_root, env_file) = (root.join("memory-agents"), target.join("env"));
         move || ferryx_hub::checkpoint_import::ImportOptions {
             memory_root: memory_root.clone(),
@@ -615,7 +802,9 @@ mod tests {
         std::fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(ferryx_hub::adoption::ARCHIVE_PREFIX) && !name.ends_with("-wal"))
+            .filter(|name| {
+                name.starts_with(ferryx_hub::adoption::ARCHIVE_PREFIX) && !name.ends_with("-wal")
+            })
             .count()
     }
 
@@ -628,10 +817,30 @@ mod tests {
         let target = root.path().join("target");
         hub_with_owner(&target, "owner:u1").await.close().await;
 
-        stage_import(&exported, &target, "machine-b", &[], true, ImportKind::Handoff, import_options(root.path(), &target)).await.unwrap();
+        stage_import(
+            &exported,
+            &target,
+            "machine-b",
+            &[],
+            true,
+            ImportKind::Handoff,
+            import_options(root.path(), &target),
+        )
+        .await
+        .unwrap();
 
-        assert!(target.join(format!("{}{NOW}", ferryx_hub::adoption::ARCHIVE_PREFIX)).is_file(), "archived first");
-        assert!(target.join(ferryx_hub::checkpoint_import::INCOMING_DB).exists(), "the checkpoint is staged");
+        assert!(
+            target
+                .join(format!("{}{NOW}", ferryx_hub::adoption::ARCHIVE_PREFIX))
+                .is_file(),
+            "archived first"
+        );
+        assert!(
+            target
+                .join(ferryx_hub::checkpoint_import::INCOMING_DB)
+                .exists(),
+            "the checkpoint is staged"
+        );
         assert_eq!(archives(&target), 1);
     }
 
@@ -643,13 +852,29 @@ mod tests {
         let target = root.path().join("target");
         hub_with_owner(&target, "owner:u1").await.close().await;
 
-        let error = stage_import(&exported, &target, "machine-b", &[], false, ImportKind::Handoff, import_options(root.path(), &target))
-            .await
-            .unwrap_err();
+        let error = stage_import(
+            &exported,
+            &target,
+            "machine-b",
+            &[],
+            false,
+            ImportKind::Handoff,
+            import_options(root.path(), &target),
+        )
+        .await
+        .unwrap_err();
 
-        assert_eq!(error.code, ferryx_hub::checkpoint::SUPERVISOR_IDENTITY_MISMATCH);
+        assert_eq!(
+            error.code,
+            ferryx_hub::checkpoint::SUPERVISOR_IDENTITY_MISMATCH
+        );
         assert_eq!(archives(&target), 0, "nothing archived");
-        assert!(!target.join(ferryx_hub::checkpoint_import::INCOMING_DB).exists(), "nothing staged");
+        assert!(
+            !target
+                .join(ferryx_hub::checkpoint_import::INCOMING_DB)
+                .exists(),
+            "nothing staged"
+        );
     }
 
     /// Machine A's hub exported and stored as a pulled checkpoint; returns its id.
@@ -662,14 +887,24 @@ mod tests {
             root.join("export.tar.zst"),
             ferryx_hub::checkpoint_import::default_private_writer(),
         );
-        let exported = ferryx_hub::checkpoint::export(&pool, &request).await.unwrap();
+        let exported = ferryx_hub::checkpoint::export(&pool, &request)
+            .await
+            .unwrap();
         pool.close().await;
         let bytes = std::fs::read(&exported.path).unwrap();
-        store.save(&exported.checkpoint_id, &bytes, 1_000, true).unwrap().id
+        store
+            .save(&exported.checkpoint_id, &bytes, 1_000, true)
+            .unwrap()
+            .id
     }
 
     fn importer(hub_dir: PathBuf) -> HubMoveImport {
-        HubMoveImport { hub_dir, machine_id: "mach-b".to_owned(), paired: Vec::new(), replace_local: false }
+        HubMoveImport {
+            hub_dir,
+            machine_id: "mach-b".to_owned(),
+            paired: Vec::new(),
+            replace_local: false,
+        }
     }
 
     #[tokio::test]
@@ -681,13 +916,22 @@ mod tests {
         std::fs::create_dir_all(&hub_dir).unwrap();
         let (state, importer) = (CheckpointState::default(), importer(hub_dir.clone()));
 
-        assert_eq!(import_checkpoint(&state, &store, &importer, &id).await, Ok(()));
+        assert_eq!(
+            import_checkpoint(&state, &store, &importer, &id).await,
+            Ok(())
+        );
 
         let incoming = hub_dir.join(ferryx_hub::checkpoint_import::INCOMING_DB);
-        assert!(incoming.exists(), "the checkpoint is staged for the next hub open");
+        assert!(
+            incoming.exists(),
+            "the checkpoint is staged for the next hub open"
+        );
         assert!(state.reflects(&id));
         importer.discard().await;
-        assert!(!incoming.exists(), "a discarded import leaves nothing staged");
+        assert!(
+            !incoming.exists(),
+            "a discarded import leaves nothing staged"
+        );
     }
 
     #[tokio::test]
@@ -696,13 +940,26 @@ mod tests {
         let store = CheckpointStore::new(root.path().join(cp::CHECKPOINT_DIR));
         let id = stored_checkpoint(root.path(), &store).await;
         let hub_dir = root.path().join("hub");
-        hub_with_owner(&hub_dir, "slack:T2:U-other").await.close().await;
+        hub_with_owner(&hub_dir, "slack:T2:U-other")
+            .await
+            .close()
+            .await;
         let (state, importer) = (CheckpointState::default(), importer(hub_dir.clone()));
 
-        let error = import_checkpoint(&state, &store, &importer, &id).await.unwrap_err();
+        let error = import_checkpoint(&state, &store, &importer, &id)
+            .await
+            .unwrap_err();
 
-        assert_eq!((error.status, error.code.as_str()), (409, ferryx_hub::checkpoint::SUPERVISOR_IDENTITY_MISMATCH));
-        assert!(!hub_dir.join(ferryx_hub::checkpoint_import::INCOMING_DB).exists(), "nothing staged");
+        assert_eq!(
+            (error.status, error.code.as_str()),
+            (409, ferryx_hub::checkpoint::SUPERVISOR_IDENTITY_MISMATCH)
+        );
+        assert!(
+            !hub_dir
+                .join(ferryx_hub::checkpoint_import::INCOMING_DB)
+                .exists(),
+            "nothing staged"
+        );
         assert!(!state.reflects(&id));
     }
 
@@ -714,20 +971,43 @@ mod tests {
         let store = CheckpointStore::new(root.path().join(cp::CHECKPOINT_DIR));
         let id = stored_checkpoint(root.path(), &store).await;
         let hub_dir = root.path().join("hub");
-        hub_with_owner(&hub_dir, "slack:T2:U-other").await.close().await;
-        let importer = HubMoveImport::for_promotion(hub_dir.clone(), "mach-b".to_owned(), Vec::new());
+        hub_with_owner(&hub_dir, "slack:T2:U-other")
+            .await
+            .close()
+            .await;
+        let importer =
+            HubMoveImport::for_promotion(hub_dir.clone(), "mach-b".to_owned(), Vec::new());
         assert!(!importer.replace_local);
 
-        let error = import_checkpoint(&CheckpointState::default(), &store, &importer, &id).await.unwrap_err();
+        let error = import_checkpoint(&CheckpointState::default(), &store, &importer, &id)
+            .await
+            .unwrap_err();
 
-        assert_eq!(error.code, ferryx_hub::checkpoint::SUPERVISOR_IDENTITY_MISMATCH);
-        assert_eq!(archives(&hub_dir), 0, "the local supervisor was not archived");
-        assert!(!hub_dir.join(ferryx_hub::checkpoint_import::INCOMING_DB).exists(), "nothing staged");
+        assert_eq!(
+            error.code,
+            ferryx_hub::checkpoint::SUPERVISOR_IDENTITY_MISMATCH
+        );
+        assert_eq!(
+            archives(&hub_dir),
+            0,
+            "the local supervisor was not archived"
+        );
+        assert!(
+            !hub_dir
+                .join(ferryx_hub::checkpoint_import::INCOMING_DB)
+                .exists(),
+            "nothing staged"
+        );
     }
 
     #[test]
     fn the_paired_channel_maps_an_unreachable_holder_and_keeps_refusal_codes() {
-        let unreachable = ClientError { code: "HOST_UNAVAILABLE".into(), machine_error: None, request_id: None, ambiguous: false };
+        let unreachable = ClientError {
+            code: "HOST_UNAVAILABLE".into(),
+            machine_error: None,
+            request_id: None,
+            ambiguous: false,
+        };
         assert_eq!(peer_error(unreachable).code, cp::HOLDER_UNREACHABLE);
         let refused = ClientError {
             code: "SUPERVISOR_STANDBY".into(),
@@ -742,11 +1022,17 @@ mod tests {
             ambiguous: false,
         };
         let error = peer_error(refused);
-        assert_eq!((error.status, error.code.as_str()), (502, cp::SUPERVISOR_STANDBY));
+        assert_eq!(
+            (error.status, error.code.as_str()),
+            (502, cp::SUPERVISOR_STANDBY)
+        );
 
         let body = br#"{"error":{"code":"SUPERVISOR_STANDBY","message":"held"}}"#;
         let error = peer_refusal(409, body);
-        assert_eq!((error.status, error.code.as_str(), error.message.as_str()), (409, cp::SUPERVISOR_STANDBY, "held"));
+        assert_eq!(
+            (error.status, error.code.as_str(), error.message.as_str()),
+            (409, cp::SUPERVISOR_STANDBY, "held")
+        );
         assert_eq!(peer_refusal(500, b"not json").code, "HOLDER_REFUSED");
     }
 
@@ -783,7 +1069,8 @@ mod tests {
             }
             self.requests.lock().push(format!("{method} {path}"));
             if self.forbid.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-                self.forbid.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                self.forbid
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 return Ok(HttpResponse {
                     status: 403,
                     headers: Vec::new(),
@@ -792,7 +1079,10 @@ mod tests {
             }
             Ok(HttpResponse {
                 status: 200,
-                headers: vec![(cp::CHECKPOINT_ID_HEADER.to_owned(), cp::checkpoint_id_of(&self.archive))],
+                headers: vec![(
+                    cp::CHECKPOINT_ID_HEADER.to_owned(),
+                    cp::checkpoint_id_of(&self.archive),
+                )],
                 body: self.archive.clone(),
             })
         }
@@ -812,6 +1102,7 @@ mod tests {
             account_machine_count: Some(2),
             reason_code: Some("LEASE_HELD".into()),
             lease_capable_machines: None,
+            released: None,
         }
     }
 
@@ -821,19 +1112,46 @@ mod tests {
     async fn a_standby_unpaired_to_the_holder_redeems_a_grant_and_then_pulls_its_checkpoint() {
         let root = tempfile::tempdir().unwrap();
         let store = CheckpointStore::new(root.path().join(cp::CHECKPOINT_DIR));
-        let (link, hosts, state) = (HolderLink::new(), FakeHosts::default(), CheckpointState::default());
-        let account = FakeAccount { session: true, grants: parking_lot::Mutex::new(Vec::new()) };
-        let channel = FakeChannel { hosts: &hosts, archive: b"holder checkpoint".to_vec(), requests: Default::default(), forbid: Default::default() };
+        let (link, hosts, state) = (
+            HolderLink::new(),
+            FakeHosts::default(),
+            CheckpointState::default(),
+        );
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+        let channel = FakeChannel {
+            hosts: &hosts,
+            archive: b"holder checkpoint".to_vec(),
+            requests: Default::default(),
+            forbid: Default::default(),
+        };
         let id = cp::checkpoint_id_of(&channel.archive);
-        let peer = PairedMovePeer { link: &link, hosts: &hosts, account: &account, channel: &channel };
+        let peer = PairedMovePeer {
+            link: &link,
+            hosts: &hosts,
+            account: &account,
+            channel: &channel,
+        };
 
         let pulled = pull(&held_by_b(&id), &store, &peer, &state, 1_000).await;
 
         assert_eq!(pulled.as_deref(), Some(id.as_str()));
-        assert_eq!(*account.grants.lock(), vec!["mach-b".to_owned()], "one account grant on the holder");
+        assert_eq!(
+            *account.grants.lock(),
+            vec!["mach-b".to_owned()],
+            "one account grant on the holder"
+        );
         assert_eq!(*hosts.redeemed.lock(), vec!["mach-b".to_owned()]);
-        assert_eq!(*channel.requests.lock(), vec!["GET /api/v1/supervisor/checkpoint".to_owned()]);
-        assert!(store.find(&id).is_some_and(|stored| stored.pulled), "the holder's checkpoint is stored here");
+        assert_eq!(
+            *channel.requests.lock(),
+            vec!["GET /api/v1/supervisor/checkpoint".to_owned()]
+        );
+        assert!(
+            store.find(&id).is_some_and(|stored| stored.pulled),
+            "the holder's checkpoint is stored here"
+        );
         assert_eq!(state.local().map(|local| local.id), Some(id));
         assert_eq!(link.pairing_state(), "paired");
     }
@@ -845,11 +1163,27 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = CheckpointStore::new(root.path().join(cp::CHECKPOINT_DIR));
         let (link, state) = (HolderLink::new(), CheckpointState::default());
-        let hosts = FakeHosts { refuse_redeem: true, ..FakeHosts::default() };
-        let account = FakeAccount { session: true, grants: parking_lot::Mutex::new(Vec::new()) };
-        let channel = FakeChannel { hosts: &hosts, archive: b"holder checkpoint".to_vec(), requests: Default::default(), forbid: Default::default() };
+        let hosts = FakeHosts {
+            refuse_redeem: true,
+            ..FakeHosts::default()
+        };
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+        let channel = FakeChannel {
+            hosts: &hosts,
+            archive: b"holder checkpoint".to_vec(),
+            requests: Default::default(),
+            forbid: Default::default(),
+        };
         let ack = held_by_b(&cp::checkpoint_id_of(&channel.archive));
-        let peer = PairedMovePeer { link: &link, hosts: &hosts, account: &account, channel: &channel };
+        let peer = PairedMovePeer {
+            link: &link,
+            hosts: &hosts,
+            account: &account,
+            channel: &channel,
+        };
 
         assert_eq!(pull(&ack, &store, &peer, &state, 1_000).await, None);
         assert_eq!(hosts.redeemed.lock().len(), 1);
@@ -857,14 +1191,29 @@ mod tests {
 
         tokio::time::advance(holder_link::PAIRING_RETRY - std::time::Duration::from_secs(1)).await;
         assert_eq!(pull(&ack, &store, &peer, &state, 1_001).await, None);
-        assert_eq!(account.grants.lock().len(), 1, "no second grant inside the backoff");
-        assert_eq!(hosts.redeemed.lock().len(), 1, "no second redeem inside the backoff");
+        assert_eq!(
+            account.grants.lock().len(),
+            1,
+            "no second grant inside the backoff"
+        );
+        assert_eq!(
+            hosts.redeemed.lock().len(),
+            1,
+            "no second redeem inside the backoff"
+        );
         assert_eq!(link.pairing_state(), "not paired to holder");
 
         tokio::time::advance(std::time::Duration::from_secs(1)).await;
         assert_eq!(pull(&ack, &store, &peer, &state, 1_002).await, None);
-        assert_eq!(hosts.redeemed.lock().len(), 2, "tried again once the backoff passed");
-        assert!(channel.requests.lock().is_empty(), "nothing was requested from an unpaired holder");
+        assert_eq!(
+            hosts.redeemed.lock().len(),
+            2,
+            "tried again once the backoff passed"
+        );
+        assert!(
+            channel.requests.lock().is_empty(),
+            "nothing was requested from an unpaired holder"
+        );
         assert!(state.local().is_none());
     }
 
@@ -874,18 +1223,49 @@ mod tests {
     async fn a_lease_held_without_a_checkpoint_still_pairs_the_standby_to_the_holder() {
         let root = tempfile::tempdir().unwrap();
         let store = CheckpointStore::new(root.path().join(cp::CHECKPOINT_DIR));
-        let (link, hosts, state) = (HolderLink::new(), FakeHosts::default(), CheckpointState::default());
-        let account = FakeAccount { session: true, grants: parking_lot::Mutex::new(Vec::new()) };
-        let channel = FakeChannel { hosts: &hosts, archive: b"holder checkpoint".to_vec(), requests: Default::default(), forbid: Default::default() };
-        let peer = PairedMovePeer { link: &link, hosts: &hosts, account: &account, channel: &channel };
-        let ack = SupervisorLeaseAck { checkpoint_id: None, ..held_by_b("unused") };
+        let (link, hosts, state) = (
+            HolderLink::new(),
+            FakeHosts::default(),
+            CheckpointState::default(),
+        );
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+        let channel = FakeChannel {
+            hosts: &hosts,
+            archive: b"holder checkpoint".to_vec(),
+            requests: Default::default(),
+            forbid: Default::default(),
+        };
+        let peer = PairedMovePeer {
+            link: &link,
+            hosts: &hosts,
+            account: &account,
+            channel: &channel,
+        };
+        let ack = SupervisorLeaseAck {
+            checkpoint_id: None,
+            ..held_by_b("unused")
+        };
 
-        assert_eq!(pull(&ack, &store, &peer, &state, 1_000).await, None, "nothing to pull yet");
+        assert_eq!(
+            pull(&ack, &store, &peer, &state, 1_000).await,
+            None,
+            "nothing to pull yet"
+        );
 
-        assert_eq!(*account.grants.lock(), vec!["mach-b".to_owned()], "one account grant on the holder");
+        assert_eq!(
+            *account.grants.lock(),
+            vec!["mach-b".to_owned()],
+            "one account grant on the holder"
+        );
         assert_eq!(*hosts.redeemed.lock(), vec!["mach-b".to_owned()]);
         assert_eq!(link.pairing_state(), "paired");
-        assert!(channel.requests.lock().is_empty(), "no checkpoint was requested");
+        assert!(
+            channel.requests.lock().is_empty(),
+            "no checkpoint was requested"
+        );
         assert!(state.local().is_none());
     }
 
@@ -896,9 +1276,22 @@ mod tests {
     async fn a_forbidden_checkpoint_pull_redeems_one_fresh_grant_and_succeeds_on_the_retry() {
         let root = tempfile::tempdir().unwrap();
         let store = CheckpointStore::new(root.path().join(cp::CHECKPOINT_DIR));
-        let (link, hosts, state) = (HolderLink::new(), FakeHosts::default(), CheckpointState::default());
-        hosts.hosts.lock().push(crate::hub_runtime::holder_link::tests::host("mach-b", crate::paired_host::inventory::AuthStatus::Paired));
-        let account = FakeAccount { session: true, grants: parking_lot::Mutex::new(Vec::new()) };
+        let (link, hosts, state) = (
+            HolderLink::new(),
+            FakeHosts::default(),
+            CheckpointState::default(),
+        );
+        hosts
+            .hosts
+            .lock()
+            .push(crate::hub_runtime::holder_link::tests::host(
+                "mach-b",
+                crate::paired_host::inventory::AuthStatus::Paired,
+            ));
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
         let channel = FakeChannel {
             hosts: &hosts,
             archive: b"holder checkpoint".to_vec(),
@@ -906,16 +1299,32 @@ mod tests {
             forbid: std::sync::atomic::AtomicUsize::new(1),
         };
         let id = cp::checkpoint_id_of(&channel.archive);
-        let peer = PairedMovePeer { link: &link, hosts: &hosts, account: &account, channel: &channel };
+        let peer = PairedMovePeer {
+            link: &link,
+            hosts: &hosts,
+            account: &account,
+            channel: &channel,
+        };
 
         let pulled = pull(&held_by_b(&id), &store, &peer, &state, 1_000).await;
 
         assert_eq!(pulled.as_deref(), Some(id.as_str()));
-        assert_eq!(*account.grants.lock(), vec!["mach-b".to_owned()], "exactly one account grant");
-        assert_eq!(*hosts.redeemed.lock(), vec!["mach-b".to_owned()], "exactly one redeem");
+        assert_eq!(
+            *account.grants.lock(),
+            vec!["mach-b".to_owned()],
+            "exactly one account grant"
+        );
+        assert_eq!(
+            *hosts.redeemed.lock(),
+            vec!["mach-b".to_owned()],
+            "exactly one redeem"
+        );
         assert_eq!(
             *channel.requests.lock(),
-            vec!["GET /api/v1/supervisor/checkpoint".to_owned(), "GET /api/v1/supervisor/checkpoint".to_owned()],
+            vec![
+                "GET /api/v1/supervisor/checkpoint".to_owned(),
+                "GET /api/v1/supervisor/checkpoint".to_owned()
+            ],
             "the refused pull and its one retry"
         );
         assert_eq!(link.pairing_state(), "paired");
@@ -925,10 +1334,18 @@ mod tests {
     /// excluded device) is the holder's answer: reported, never repaired.
     #[test]
     fn only_the_marked_agent_control_refusal_counts_as_one() {
-        let response = |status: u16, body: &[u8]| HttpResponse { status, headers: Vec::new(), body: body.to_vec() };
-        let marked = br#"{"error":{"code":"FORBIDDEN","message":"m","details":{"refusal":"agentControl"}}}"#;
+        let response = |status: u16, body: &[u8]| HttpResponse {
+            status,
+            headers: Vec::new(),
+            body: body.to_vec(),
+        };
+        let marked =
+            br#"{"error":{"code":"FORBIDDEN","message":"m","details":{"refusal":"agentControl"}}}"#;
         assert!(agent_control_refusal(&response(403, marked)));
-        assert!(!agent_control_refusal(&response(403, br#"{"error":{"code":"FORBIDDEN","message":"m"}}"#)));
+        assert!(!agent_control_refusal(&response(
+            403,
+            br#"{"error":{"code":"FORBIDDEN","message":"m"}}"#
+        )));
         assert!(!agent_control_refusal(&response(
             403,
             br#"{"error":{"code":"FORBIDDEN","message":"m","details":{"refusal":"other"}}}"#
@@ -941,31 +1358,75 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_release_to_that_stays_forbidden_redeems_once_and_does_not_loop() {
         let (link, hosts) = (HolderLink::new(), FakeHosts::default());
-        hosts.hosts.lock().push(crate::hub_runtime::holder_link::tests::host("mach-b", crate::paired_host::inventory::AuthStatus::Paired));
-        let account = FakeAccount { session: true, grants: parking_lot::Mutex::new(Vec::new()) };
+        hosts
+            .hosts
+            .lock()
+            .push(crate::hub_runtime::holder_link::tests::host(
+                "mach-b",
+                crate::paired_host::inventory::AuthStatus::Paired,
+            ));
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
         let channel = FakeChannel {
             hosts: &hosts,
             archive: Vec::new(),
             requests: Default::default(),
             forbid: std::sync::atomic::AtomicUsize::new(usize::MAX),
         };
-        let peer = PairedMovePeer { link: &link, hosts: &hosts, account: &account, channel: &channel };
+        let peer = PairedMovePeer {
+            link: &link,
+            hosts: &hosts,
+            account: &account,
+            channel: &channel,
+        };
 
-        let error = cp::MovePeer::release_to(&peer, "mach-b", "mach-a").await.unwrap_err();
+        let error = cp::MovePeer::release_to(&peer, "mach-b", "mach-a")
+            .await
+            .unwrap_err();
         assert_eq!((error.status, error.code.as_str()), (403, "FORBIDDEN"));
         assert_eq!(hosts.redeemed.lock().len(), 1);
-        assert_eq!(channel.requests.lock().len(), 2, "the refused call and one retry");
+        assert_eq!(
+            channel.requests.lock().len(),
+            2,
+            "the refused call and one retry"
+        );
 
-        let error = cp::MovePeer::release_to(&peer, "mach-b", "mach-a").await.unwrap_err();
+        let error = cp::MovePeer::release_to(&peer, "mach-b", "mach-a")
+            .await
+            .unwrap_err();
         assert_eq!(error.code, "FORBIDDEN");
-        assert_eq!(account.grants.lock().len(), 1, "no second grant inside the backoff");
-        assert_eq!(hosts.redeemed.lock().len(), 1, "no second redeem inside the backoff");
-        assert_eq!(channel.requests.lock().len(), 3, "one more call on the fresh grant, no retry");
+        assert_eq!(
+            account.grants.lock().len(),
+            1,
+            "no second grant inside the backoff"
+        );
+        assert_eq!(
+            hosts.redeemed.lock().len(),
+            1,
+            "no second redeem inside the backoff"
+        );
+        assert_eq!(
+            channel.requests.lock().len(),
+            3,
+            "one more call on the fresh grant, no retry"
+        );
 
-        let error = cp::MovePeer::release_to(&peer, "mach-b", "mach-a").await.unwrap_err();
-        assert_eq!(error.code, cp::HOLDER_UNREACHABLE, "the refused grant is set aside inside the backoff");
+        let error = cp::MovePeer::release_to(&peer, "mach-b", "mach-a")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            cp::HOLDER_UNREACHABLE,
+            "the refused grant is set aside inside the backoff"
+        );
         assert_eq!(hosts.redeemed.lock().len(), 1);
-        assert_eq!(channel.requests.lock().len(), 3, "nothing is sent on a refused grant");
+        assert_eq!(
+            channel.requests.lock().len(),
+            3,
+            "nothing is sent on a refused grant"
+        );
     }
 
     /// F3: two standby pulls of this process never overlap.
@@ -974,7 +1435,8 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let running = std::sync::Arc::new(AtomicUsize::new(0));
         let overlapped = std::sync::Arc::new(AtomicBool::new(false));
-        let pull = |running: std::sync::Arc<AtomicUsize>, overlapped: std::sync::Arc<AtomicBool>| async move {
+        let pull = |running: std::sync::Arc<AtomicUsize>,
+                    overlapped: std::sync::Arc<AtomicBool>| async move {
             if running.fetch_add(1, Ordering::SeqCst) > 0 {
                 overlapped.store(true, Ordering::SeqCst);
             }
@@ -986,9 +1448,11 @@ mod tests {
         };
         let first = one_pull_at_a_time(pull(running.clone(), overlapped.clone()));
         let second = one_pull_at_a_time(pull(running.clone(), overlapped.clone()));
-        tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(first, second) })
-            .await
-            .expect("bounded");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(first, second)
+        })
+        .await
+        .expect("bounded");
         assert!(!overlapped.load(Ordering::SeqCst), "the pulls overlapped");
     }
 
@@ -1053,7 +1517,9 @@ mod tests {
         );
         // Exactly what `publish_checkpoint_naming` does.
         request.provider = crate::supervisor_checkpoint::supervisor_conversation_provider();
-        let exported = ferryx_hub::checkpoint::export(&pool, &request).await.unwrap();
+        let exported = ferryx_hub::checkpoint::export(&pool, &request)
+            .await
+            .unwrap();
         pool.close().await;
 
         let written = exported
@@ -1065,16 +1531,24 @@ mod tests {
             .unwrap()
             .and_then(|manifest| manifest.provider)
             .expect("the reader the gate uses sees the same provider");
-        assert_eq!(read, written, "writer and reader agree on the archive's provider");
+        assert_eq!(
+            read, written,
+            "writer and reader agree on the archive's provider"
+        );
 
         // The live half refuses, naming the provider: it calls
         // `authorize_provider_rollback_by_id` on the id a real archive now carries.
         let error = refuse_unless_live_provider_rollback(&archive)
             .await
             .expect_err("a provider that declared no rollback is refused");
-        assert_eq!(error.code, ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED);
+        assert_eq!(
+            error.code,
+            ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED
+        );
         assert!(
-            error.message.contains(&format!("provider '{}'", written.id)),
+            error
+                .message
+                .contains(&format!("provider '{}'", written.id)),
             "the refusal names the provider: {}",
             error.message
         );
@@ -1119,22 +1593,52 @@ mod tests {
             ferryx_hub::checkpoint_import::default_private_writer(),
         );
         request.provider = crate::supervisor_checkpoint::supervisor_conversation_provider();
-        ferryx_hub::checkpoint::export(&pool, &request).await.unwrap();
+        ferryx_hub::checkpoint::export(&pool, &request)
+            .await
+            .unwrap();
         pool.close().await;
         let target = root.path().join("target");
 
-        let error = stage_import(&archive, &target, "machine-b", &[], false, ImportKind::Restore, import_options(root.path(), &target))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED);
+        let error = stage_import(
+            &archive,
+            &target,
+            "machine-b",
+            &[],
+            false,
+            ImportKind::Restore,
+            import_options(root.path(), &target),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.code,
+            ferryx_hub::checkpoint::CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED
+        );
         assert!(!target.exists(), "the refused restore wrote nothing");
 
-        let importer = HubMoveImport { hub_dir: target.clone(), machine_id: "machine-b".into(), paired: Vec::new(), replace_local: false };
-        cp::MoveImport::preflight(&importer, &archive).await.expect("the hand-off passes the move preflight");
-        stage_import(&archive, &target, "machine-b", &[], false, ImportKind::Handoff, import_options(root.path(), &target))
+        let importer = HubMoveImport {
+            hub_dir: target.clone(),
+            machine_id: "machine-b".into(),
+            paired: Vec::new(),
+            replace_local: false,
+        };
+        cp::MoveImport::preflight(&importer, &archive)
             .await
-            .expect("the hand-off is staged");
-        assert!(target.join(ferryx_hub::checkpoint_import::INCOMING_DB).exists());
+            .expect("the hand-off passes the move preflight");
+        stage_import(
+            &archive,
+            &target,
+            "machine-b",
+            &[],
+            false,
+            ImportKind::Handoff,
+            import_options(root.path(), &target),
+        )
+        .await
+        .expect("the hand-off is staged");
+        assert!(target
+            .join(ferryx_hub::checkpoint_import::INCOMING_DB)
+            .exists());
     }
 
     /// The move preflight refuses a hub holding another supervisor before the holder releases,
@@ -1152,11 +1656,23 @@ mod tests {
             replace_local,
         };
 
-        let error = cp::MoveImport::preflight(&move_into(false), &exported).await.unwrap_err();
-        assert_eq!((error.status, error.code.as_str()), (409, ferryx_hub::checkpoint::SUPERVISOR_IDENTITY_MISMATCH));
-        cp::MoveImport::preflight(&move_into(true), &exported).await.expect("--replace-local archives it first");
+        let error = cp::MoveImport::preflight(&move_into(false), &exported)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (error.status, error.code.as_str()),
+            (409, ferryx_hub::checkpoint::SUPERVISOR_IDENTITY_MISMATCH)
+        );
+        cp::MoveImport::preflight(&move_into(true), &exported)
+            .await
+            .expect("--replace-local archives it first");
         assert_eq!(archives(&target), 0, "the preflight archived nothing");
-        assert!(!target.join(ferryx_hub::checkpoint_import::INCOMING_DB).exists(), "nothing staged");
+        assert!(
+            !target
+                .join(ferryx_hub::checkpoint_import::INCOMING_DB)
+                .exists(),
+            "nothing staged"
+        );
     }
 
     /// A `provider: null` archive - what every checkpoint written before this field had a writer
@@ -1206,7 +1722,9 @@ mod tests {
         .await
         .expect("a legacy archive still imports");
         assert!(
-            target.join(ferryx_hub::checkpoint_import::INCOMING_DB).exists(),
+            target
+                .join(ferryx_hub::checkpoint_import::INCOMING_DB)
+                .exists(),
             "the legacy archive is staged"
         );
     }

@@ -20,7 +20,10 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::probe_codex::epoch_ms;
-use super::{AccountError, AccountProvider, AgentAccountProfile, AgentAccountStore, ProbeGate, QuotaSnapshot, QuotaStatus};
+use super::{
+    AccountError, AccountProvider, AgentAccountProfile, AgentAccountStore, ProbeGate,
+    QuotaSnapshot, QuotaStatus,
+};
 
 pub const CLAUDE_PROBE_CADENCE_MS: u64 = 900_000;
 pub const CLAUDE_PROBE_TIMEOUT: Duration = Duration::from_secs(25);
@@ -63,9 +66,12 @@ const INTERACTIVE_PROMPTS: &[&str] = &[
 ];
 
 static GATE: LazyLock<ProbeGate> = LazyLock::new(ProbeGate::new);
-static ANSI: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?<=>]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]").expect("valid ANSI regex"));
-static USED_PCT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d{1,3}(?:\.\d+)?)\s*%\s*used").expect("valid usage regex"));
+static ANSI: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\x1b\[[0-9;?<=>]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
+        .expect("valid ANSI regex")
+});
+static USED_PCT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(\d{1,3}(?:\.\d+)?)\s*%\s*used").expect("valid usage regex"));
 
 /// One read from the hidden PTY.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,7 +104,14 @@ pub type PtySpawner<'a> = &'a dyn Fn(&ClaudeProbeLaunch) -> std::io::Result<Box<
 
 /// Probes `profile` (opted-in Claude profiles only) with its managed `home`.
 pub fn probe(profile: &AgentAccountProfile, home: &Path, now_ms: u64) -> QuotaSnapshot {
-    probe_with(profile, home, now_ms, &GATE, CLAUDE_PROBE_TIMEOUT, &spawn_hidden_pty)
+    probe_with(
+        profile,
+        home,
+        now_ms,
+        &GATE,
+        CLAUDE_PROBE_TIMEOUT,
+        &spawn_hidden_pty,
+    )
 }
 
 pub fn probe_with(
@@ -114,58 +127,92 @@ pub fn probe_with(
         return QuotaSnapshot::carrying(previous, QuotaStatus::ProbeDisabled, now_ms);
     }
     if profile.provider != AccountProvider::Claude {
-        return QuotaSnapshot::carrying(previous, QuotaStatus::ProbeError { code: "PROVIDER_MISMATCH".into() }, now_ms);
+        return QuotaSnapshot::carrying(
+            previous,
+            QuotaStatus::ProbeError {
+                code: "PROVIDER_MISMATCH".into(),
+            },
+            now_ms,
+        );
     }
     let Ok(_ticket) = gate.try_begin(&profile.id, now_ms, CLAUDE_PROBE_CADENCE_MS) else {
-        return previous.map_or_else(|| QuotaSnapshot::unknown(now_ms), |snapshot| snapshot.effective(now_ms, CLAUDE_PROBE_CADENCE_MS));
+        return previous.map_or_else(
+            || QuotaSnapshot::unknown(now_ms),
+            |snapshot| snapshot.effective(now_ms, CLAUDE_PROBE_CADENCE_MS),
+        );
     };
     let capture = StatusCapture::prepare(home);
     let launch = ClaudeProbeLaunch {
         program: DEFAULT_PROGRAM.into(),
-        args: capture.as_ref().map(StatusCapture::args).unwrap_or_default(),
+        args: capture
+            .as_ref()
+            .map(StatusCapture::args)
+            .unwrap_or_default(),
         home: home.to_path_buf(),
     };
     let outcome = match spawn(&launch) {
         Ok(mut pty) => {
-            let outcome = drive_usage_probe(pty.as_mut(), Instant::now() + timeout, IDLE_WAIT, now_ms);
+            let outcome =
+                drive_usage_probe(pty.as_mut(), Instant::now() + timeout, IDLE_WAIT, now_ms);
             pty.kill();
             outcome
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(QuotaStatus::ProbeError { code: "CLAUDE_NOT_FOUND".into() }),
-        Err(_) => Err(QuotaStatus::ProbeError { code: "CLAUDE_SPAWN_FAILED".into() }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(QuotaStatus::ProbeError {
+                code: "CLAUDE_NOT_FOUND".into(),
+            })
+        }
+        Err(_) => Err(QuotaStatus::ProbeError {
+            code: "CLAUDE_SPAWN_FAILED".into(),
+        }),
     };
     let captured = capture.and_then(|capture| capture.finish(now_ms));
     match outcome {
         Ok(snapshot) => snapshot,
-        Err(blocked @ QuotaStatus::ProbeBlocked { .. }) => QuotaSnapshot::carrying(previous, blocked, now_ms),
-        Err(status) => captured.unwrap_or_else(|| QuotaSnapshot::carrying(previous, status, now_ms)),
+        Err(blocked @ QuotaStatus::ProbeBlocked { .. }) => {
+            QuotaSnapshot::carrying(previous, blocked, now_ms)
+        }
+        Err(status) => {
+            captured.unwrap_or_else(|| QuotaSnapshot::carrying(previous, status, now_ms))
+        }
     }
 }
 
 /// Drives one hidden session: waits for the started session to go quiet, types `/usage`, and
 /// reads until the usage screen parses or `deadline` passes. An interactive prompt at any point
 /// kills the PTY and returns `ProbeBlocked`; nothing is ever typed into a prompt.
-pub fn drive_usage_probe(pty: &mut dyn ProbePty, deadline: Instant, idle_wait: Duration, now_ms: u64) -> Result<QuotaSnapshot, QuotaStatus> {
+pub fn drive_usage_probe(
+    pty: &mut dyn ProbePty,
+    deadline: Instant,
+    idle_wait: Duration,
+    now_ms: u64,
+) -> Result<QuotaSnapshot, QuotaStatus> {
     let mut screen = String::new();
     let mut usage_from: Option<usize> = None;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             pty.kill();
-            return Err(QuotaStatus::ProbeError { code: "PROBE_TIMEOUT".into() });
+            return Err(QuotaStatus::ProbeError {
+                code: "PROBE_TIMEOUT".into(),
+            });
         }
         match pty.recv(remaining.min(idle_wait)) {
             PtyRecv::Output(bytes) => {
                 screen.push_str(&visible_text(&String::from_utf8_lossy(&bytes)));
                 if screen.len() > MAX_SCREEN_BYTES {
                     let cut = screen.len() - MAX_SCREEN_BYTES;
-                    let cut = (cut..screen.len()).find(|index| screen.is_char_boundary(*index)).unwrap_or(screen.len());
+                    let cut = (cut..screen.len())
+                        .find(|index| screen.is_char_boundary(*index))
+                        .unwrap_or(screen.len());
                     screen.drain(..cut);
                     usage_from = usage_from.map(|from| from.saturating_sub(cut));
                 }
                 if detect_interactive_prompt(&screen).is_some() {
                     pty.kill();
-                    return Err(QuotaStatus::ProbeBlocked { reason: INTERACTIVE_PROMPT_REQUIRED.into() });
+                    return Err(QuotaStatus::ProbeBlocked {
+                        reason: INTERACTIVE_PROMPT_REQUIRED.into(),
+                    });
                 }
                 if let Some(from) = usage_from {
                     if let Some(snapshot) = parse_usage_screen(&screen[from..], now_ms) {
@@ -177,12 +224,18 @@ pub fn drive_usage_probe(pty: &mut dyn ProbePty, deadline: Instant, idle_wait: D
                 if usage_from.is_none() && !screen.trim().is_empty() {
                     if pty.send(USAGE_COMMAND).is_err() {
                         pty.kill();
-                        return Err(QuotaStatus::ProbeError { code: "CLAUDE_EXITED".into() });
+                        return Err(QuotaStatus::ProbeError {
+                            code: "CLAUDE_EXITED".into(),
+                        });
                     }
                     usage_from = Some(screen.len());
                 }
             }
-            PtyRecv::Closed => return Err(QuotaStatus::ProbeError { code: "CLAUDE_EXITED".into() }),
+            PtyRecv::Closed => {
+                return Err(QuotaStatus::ProbeError {
+                    code: "CLAUDE_EXITED".into(),
+                })
+            }
         }
     }
 }
@@ -195,7 +248,10 @@ fn visible_text(raw: &str) -> String {
 /// The prompt phrase found in `screen` (already visible text), if any.
 pub fn detect_interactive_prompt(screen: &str) -> Option<&'static str> {
     let normalized = screen.split_whitespace().collect::<Vec<_>>().join(" ");
-    INTERACTIVE_PROMPTS.iter().copied().find(|phrase| normalized.contains(phrase))
+    INTERACTIVE_PROMPTS
+        .iter()
+        .copied()
+        .find(|phrase| normalized.contains(phrase))
 }
 
 fn used_after(text: &str, header: &str) -> Option<f64> {
@@ -213,7 +269,8 @@ fn used_after(text: &str, header: &str) -> Option<f64> {
 pub fn parse_usage_screen(text: &str, now_ms: u64) -> Option<QuotaSnapshot> {
     let text = visible_text(text);
     let five_hour = used_after(&text, "current session")?;
-    let weekly = used_after(&text, "current week (all models)").or_else(|| used_after(&text, "current week"));
+    let weekly = used_after(&text, "current week (all models)")
+        .or_else(|| used_after(&text, "current week"));
     Some(QuotaSnapshot {
         five_hour_remaining_pct: Some(five_hour),
         weekly_remaining_pct: weekly,
@@ -229,24 +286,36 @@ fn window_remaining(window: &Value) -> Option<f64> {
         .iter()
         .find_map(|name| window.get(*name).and_then(Value::as_f64))
         .or_else(|| {
-            ["used_percentage", "usedPercentage", "utilization", "used_percent"]
-                .iter()
-                .find_map(|name| window.get(*name).and_then(Value::as_f64))
-                .map(|used| 100.0 - used)
+            [
+                "used_percentage",
+                "usedPercentage",
+                "utilization",
+                "used_percent",
+            ]
+            .iter()
+            .find_map(|name| window.get(*name).and_then(Value::as_f64))
+            .map(|used| 100.0 - used)
         })?;
     remaining.is_finite().then(|| remaining.clamp(0.0, 100.0))
 }
 
 fn window_reset(window: &Value) -> Option<u64> {
-    ["resets_at", "resetsAt"].iter().find_map(|name| window.get(*name)).and_then(epoch_ms)
+    ["resets_at", "resetsAt"]
+        .iter()
+        .find_map(|name| window.get(*name))
+        .and_then(epoch_ms)
 }
 
 /// The rate limits in one statusLine input (the JSON Claude writes to a statusLine command's
 /// stdin): `rate_limits.five_hour` and `rate_limits.seven_day`. `None` when it carries neither.
 pub fn parse_status_line(input: &Value, now_ms: u64) -> Option<QuotaSnapshot> {
-    let limits = input.get("rate_limits").or_else(|| input.get("rateLimits"))?;
+    let limits = input
+        .get("rate_limits")
+        .or_else(|| input.get("rateLimits"))?;
     let five_hour = limits.get("five_hour").or_else(|| limits.get("fiveHour"));
-    let weekly = ["seven_day", "sevenDay", "weekly"].iter().find_map(|name| limits.get(*name));
+    let weekly = ["seven_day", "sevenDay", "weekly"]
+        .iter()
+        .find_map(|name| limits.get(*name));
     let snapshot = QuotaSnapshot {
         five_hour_remaining_pct: five_hour.and_then(window_remaining),
         weekly_remaining_pct: weekly.and_then(window_remaining),
@@ -294,7 +363,10 @@ impl StatusCapture {
         let body = serde_json::json!({ "statusLine": { "type": "command", "command": format!("cat > {quoted}") } });
         let _ = std::fs::remove_file(&output);
         let mut options = std::fs::OpenOptions::new();
-        std::os::unix::fs::OpenOptionsExt::mode(options.write(true).create(true).truncate(true), 0o600);
+        std::os::unix::fs::OpenOptionsExt::mode(
+            options.write(true).create(true).truncate(true),
+            0o600,
+        );
         let mut file = options.open(&settings).ok()?;
         file.write_all(body.to_string().as_bytes()).ok()?;
         Some(Self { settings, output })
@@ -328,14 +400,21 @@ struct HiddenPty {
 }
 
 fn io_error(error: anyhow::Error) -> std::io::Error {
-    let kind = error.downcast_ref::<std::io::Error>().map_or(std::io::ErrorKind::Other, std::io::Error::kind);
+    let kind = error
+        .downcast_ref::<std::io::Error>()
+        .map_or(std::io::ErrorKind::Other, std::io::Error::kind);
     std::io::Error::new(kind, error.to_string())
 }
 
 fn spawn_hidden_pty(launch: &ClaudeProbeLaunch) -> std::io::Result<Box<dyn ProbePty>> {
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
     let pair = native_pty_system()
-        .openpty(PtySize { rows: 40, cols: 120, pixel_width: 0, pixel_height: 0 })
+        .openpty(PtySize {
+            rows: 40,
+            cols: 120,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
         .map_err(io_error)?;
     let mut command = CommandBuilder::new(&launch.program);
     command.args(&launch.args);
@@ -359,7 +438,12 @@ fn spawn_hidden_pty(launch: &ClaudeProbeLaunch) -> std::io::Result<Box<dyn Probe
             }
         }
     });
-    Ok(Box::new(HiddenPty { child: Some(child), writer, output, _master: pair.master }))
+    Ok(Box::new(HiddenPty {
+        child: Some(child),
+        writer,
+        output,
+        _master: pair.master,
+    }))
 }
 
 impl ProbePty for HiddenPty {
@@ -409,7 +493,10 @@ mod tests {
 
     impl FakePty {
         fn with(script: Vec<PtyRecv>) -> Self {
-            Self { script: script.into(), ..Self::default() }
+            Self {
+                script: script.into(),
+                ..Self::default()
+            }
         }
     }
 
@@ -456,11 +543,21 @@ mod tests {
             Ok(Box::new(FakePty::default()))
         };
         let home = tempfile::tempdir().unwrap();
-        let snapshot = probe_with(&claude_profile(false), home.path(), 1, &ProbeGate::new(), CLAUDE_PROBE_TIMEOUT, &spawn);
+        let snapshot = probe_with(
+            &claude_profile(false),
+            home.path(),
+            1,
+            &ProbeGate::new(),
+            CLAUDE_PROBE_TIMEOUT,
+            &spawn,
+        );
         assert_eq!(snapshot.status, QuotaStatus::ProbeDisabled);
         assert_eq!(snapshot.five_hour_remaining_pct, None, "disabled is not 0%");
         assert_eq!(spawned.get(), 0);
-        assert!(!home.path().join(SETTINGS_FILE).exists(), "nothing is written either");
+        assert!(
+            !home.path().join(SETTINGS_FILE).exists(),
+            "nothing is written either"
+        );
     }
 
     #[test]
@@ -470,12 +567,34 @@ mod tests {
             "Select login method:\r\n 1. Claude account with subscription",
             "Invalid API key \u{00b7} Please run /login",
         ] {
-            let mut pty = FakePty::with(vec![output("Welcome to Claude Code\r\n"), output(prompt), output(USAGE_SCREEN)]);
-            let outcome = drive_usage_probe(&mut pty, Instant::now() + CLAUDE_PROBE_TIMEOUT, IDLE_WAIT, 1);
-            assert_eq!(outcome, Err(QuotaStatus::ProbeBlocked { reason: INTERACTIVE_PROMPT_REQUIRED.into() }), "{prompt:?}");
+            let mut pty = FakePty::with(vec![
+                output("Welcome to Claude Code\r\n"),
+                output(prompt),
+                output(USAGE_SCREEN),
+            ]);
+            let outcome = drive_usage_probe(
+                &mut pty,
+                Instant::now() + CLAUDE_PROBE_TIMEOUT,
+                IDLE_WAIT,
+                1,
+            );
+            assert_eq!(
+                outcome,
+                Err(QuotaStatus::ProbeBlocked {
+                    reason: INTERACTIVE_PROMPT_REQUIRED.into()
+                }),
+                "{prompt:?}"
+            );
             assert!(pty.killed, "{prompt:?}");
-            assert!(pty.sent.is_empty(), "nothing is typed into a prompt: {prompt:?}");
-            assert_eq!(pty.script.len(), 1, "the probe stops reading at the prompt: {prompt:?}");
+            assert!(
+                pty.sent.is_empty(),
+                "nothing is typed into a prompt: {prompt:?}"
+            );
+            assert_eq!(
+                pty.script.len(),
+                1,
+                "the probe stops reading at the prompt: {prompt:?}"
+            );
         }
     }
 
@@ -497,19 +616,47 @@ mod tests {
         let flag = std::rc::Rc::clone(&killed);
         let spawn = move |launch: &ClaudeProbeLaunch| -> std::io::Result<Box<dyn ProbePty>> {
             assert!(launch.home.file_name().is_some());
-            Ok(Box::new(Watched(FakePty::with(vec![output("Do you trust the files in this folder?")]), std::rc::Rc::clone(&flag))))
+            Ok(Box::new(Watched(
+                FakePty::with(vec![output("Do you trust the files in this folder?")]),
+                std::rc::Rc::clone(&flag),
+            )))
         };
         let home = tempfile::tempdir().unwrap();
-        let snapshot = probe_with(&claude_profile(true), home.path(), 1, &ProbeGate::new(), CLAUDE_PROBE_TIMEOUT, &spawn);
-        assert_eq!(snapshot.status, QuotaStatus::ProbeBlocked { reason: INTERACTIVE_PROMPT_REQUIRED.into() });
+        let snapshot = probe_with(
+            &claude_profile(true),
+            home.path(),
+            1,
+            &ProbeGate::new(),
+            CLAUDE_PROBE_TIMEOUT,
+            &spawn,
+        );
+        assert_eq!(
+            snapshot.status,
+            QuotaStatus::ProbeBlocked {
+                reason: INTERACTIVE_PROMPT_REQUIRED.into()
+            }
+        );
         assert!(killed.get());
-        assert!(!home.path().join(SETTINGS_FILE).exists(), "the temporary settings are removed");
+        assert!(
+            !home.path().join(SETTINGS_FILE).exists(),
+            "the temporary settings are removed"
+        );
     }
 
     #[test]
     fn usage_is_typed_once_the_session_is_quiet_and_its_screen_parses() {
-        let mut pty = FakePty::with(vec![output("\x1b[?25l> Try \"fix lint errors\"\r\n"), PtyRecv::Idle, output(USAGE_SCREEN)]);
-        let snapshot = drive_usage_probe(&mut pty, Instant::now() + CLAUDE_PROBE_TIMEOUT, IDLE_WAIT, 9).unwrap();
+        let mut pty = FakePty::with(vec![
+            output("\x1b[?25l> Try \"fix lint errors\"\r\n"),
+            PtyRecv::Idle,
+            output(USAGE_SCREEN),
+        ]);
+        let snapshot = drive_usage_probe(
+            &mut pty,
+            Instant::now() + CLAUDE_PROBE_TIMEOUT,
+            IDLE_WAIT,
+            9,
+        )
+        .unwrap();
         assert_eq!(pty.sent, vec![USAGE_COMMAND.to_vec()]);
         assert_eq!(snapshot.five_hour_remaining_pct, Some(86.0));
         assert_eq!(snapshot.weekly_remaining_pct, Some(60.0));
@@ -521,22 +668,45 @@ mod tests {
         let mut pty = FakePty::with(vec![output("starting")]);
         assert_eq!(
             drive_usage_probe(&mut pty, Instant::now(), IDLE_WAIT, 1),
-            Err(QuotaStatus::ProbeError { code: "PROBE_TIMEOUT".into() })
+            Err(QuotaStatus::ProbeError {
+                code: "PROBE_TIMEOUT".into()
+            })
         );
         assert!(pty.killed);
         let mut closed = FakePty::with(vec![]);
         assert_eq!(
-            drive_usage_probe(&mut closed, Instant::now() + CLAUDE_PROBE_TIMEOUT, IDLE_WAIT, 1),
-            Err(QuotaStatus::ProbeError { code: "CLAUDE_EXITED".into() })
+            drive_usage_probe(
+                &mut closed,
+                Instant::now() + CLAUDE_PROBE_TIMEOUT,
+                IDLE_WAIT,
+                1
+            ),
+            Err(QuotaStatus::ProbeError {
+                code: "CLAUDE_EXITED".into()
+            })
         );
     }
 
     #[test]
     fn a_missing_claude_binary_is_typed() {
-        let spawn = |_: &ClaudeProbeLaunch| -> std::io::Result<Box<dyn ProbePty>> { Err(std::io::ErrorKind::NotFound.into()) };
+        let spawn = |_: &ClaudeProbeLaunch| -> std::io::Result<Box<dyn ProbePty>> {
+            Err(std::io::ErrorKind::NotFound.into())
+        };
         let home = tempfile::tempdir().unwrap();
-        let snapshot = probe_with(&claude_profile(true), home.path(), 1, &ProbeGate::new(), CLAUDE_PROBE_TIMEOUT, &spawn);
-        assert_eq!(snapshot.status, QuotaStatus::ProbeError { code: "CLAUDE_NOT_FOUND".into() });
+        let snapshot = probe_with(
+            &claude_profile(true),
+            home.path(),
+            1,
+            &ProbeGate::new(),
+            CLAUDE_PROBE_TIMEOUT,
+            &spawn,
+        );
+        assert_eq!(
+            snapshot.status,
+            QuotaStatus::ProbeError {
+                code: "CLAUDE_NOT_FOUND".into()
+            }
+        );
     }
 
     #[test]
@@ -544,7 +714,10 @@ mod tests {
         assert!(parse_usage_screen("Current week (all models)\n 3% used", 1).is_none());
         let snapshot = parse_usage_screen("Current session\n 100% used\n", 1).unwrap();
         assert_eq!(snapshot.five_hour_remaining_pct, Some(0.0));
-        assert_eq!(snapshot.weekly_remaining_pct, None, "an absent week line is unknown, not 0%");
+        assert_eq!(
+            snapshot.weekly_remaining_pct, None,
+            "an absent week line is unknown, not 0%"
+        );
     }
 
     #[test]
@@ -569,10 +742,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = AgentAccountStore::new(dir.path());
         store
-            .upsert(super::super::UpsertAccountRequest { id: "c1".into(), provider: AccountProvider::Claude, label: None, enabled: None, claude_usage_probe_opt_in: None }, 1)
+            .upsert(
+                super::super::UpsertAccountRequest {
+                    id: "c1".into(),
+                    provider: AccountProvider::Claude,
+                    label: None,
+                    enabled: None,
+                    claude_usage_probe_opt_in: None,
+                },
+                1,
+            )
             .unwrap();
-        let input = serde_json::json!({ "rate_limits": { "five_hour": { "used_percentage": 10 } } });
-        let stored = ingest_status_line(&store, "c1", &input, 5).unwrap().unwrap();
+        let input =
+            serde_json::json!({ "rate_limits": { "five_hour": { "used_percentage": 10 } } });
+        let stored = ingest_status_line(&store, "c1", &input, 5)
+            .unwrap()
+            .unwrap();
         assert_eq!(store.profile("c1").unwrap().last_quota, Some(stored));
         // The opt-out probe reports disabled but keeps the passive reading.
         let probed = super::super::probe_profile_blocking(&store, "c1", 6).unwrap();

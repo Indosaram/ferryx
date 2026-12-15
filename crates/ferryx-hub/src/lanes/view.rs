@@ -182,7 +182,14 @@ async fn load_lane(pool: &SqlitePool, key: &str) -> Result<Option<LaneView>> {
             .fetch_optional(pool)
             .await?;
             let request = match request {
-                Some((id, source_adapter, source_message_id, body, admitted_revision, created_at)) => {
+                Some((
+                    id,
+                    source_adapter,
+                    source_message_id,
+                    body,
+                    admitted_revision,
+                    created_at,
+                )) => {
                     let source_adapter = source_adapter
                         .parse::<ChannelProvider>()
                         .map_err(|error| hub(format!("request {id}: {error}")))?;
@@ -224,9 +231,9 @@ async fn load_lane(pool: &SqlitePool, key: &str) -> Result<Option<LaneView>> {
                         .parse::<DispatchState>()
                         .map_err(|error| hub(format!("dispatch {request_id}: {error}")))?;
                     let in_flight = match state {
-                        DispatchState::Claimed | DispatchState::Accepted | DispatchState::Started => {
-                            true
-                        }
+                        DispatchState::Claimed
+                        | DispatchState::Accepted
+                        | DispatchState::Started => true,
                         DispatchState::Uncertain => owner_resolved_at.is_none(),
                         DispatchState::Ready
                         | DispatchState::Settled
@@ -329,14 +336,25 @@ mod tests {
 
     async fn admitted_lane(pool: &SqlitePool) -> (String, String, String) {
         let identity = ensure_identity(pool, OWNER).await.unwrap();
-        let project = create_project(pool, &identity.supervisor_id, "ferryx", "github.com/x/ferryx")
-            .await
-            .unwrap();
-        bind_project_host(pool, &project.project_id, HOST, "/home/owner/code/ferryx/.git")
-            .await
-            .unwrap();
+        let project = create_project(
+            pool,
+            &identity.supervisor_id,
+            "ferryx",
+            "github.com/x/ferryx",
+        )
+        .await
+        .unwrap();
+        bind_project_host(
+            pool,
+            &project.project_id,
+            HOST,
+            "/home/owner/code/ferryx/.git",
+        )
+        .await
+        .unwrap();
         let receipt = admit_request(
-            pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
             &AdmitRequest {
                 supervisor_id: identity.supervisor_id.clone(),
                 owner_principal: OWNER.into(),
@@ -365,7 +383,11 @@ mod tests {
         .await
         .unwrap()
         .receipt;
-        (receipt.lane_key, receipt.goal_id, receipt.dispatch_request_id)
+        (
+            receipt.lane_key,
+            receipt.goal_id,
+            receipt.dispatch_request_id,
+        )
     }
 
     #[tokio::test]

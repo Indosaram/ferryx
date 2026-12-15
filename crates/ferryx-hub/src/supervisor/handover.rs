@@ -136,9 +136,14 @@ mod tests {
         bind_project_host(&pool, &project.project_id, HOST, &format!("{REPO}/.git"))
             .await
             .unwrap();
-        bind_project_host(&pool, &project.project_id, HOST_B, &format!("{REPO_B}/.git"))
-            .await
-            .unwrap();
+        bind_project_host(
+            &pool,
+            &project.project_id,
+            HOST_B,
+            &format!("{REPO_B}/.git"),
+        )
+        .await
+        .unwrap();
         Fixture {
             pool,
             supervisor_id: identity.supervisor_id,
@@ -190,7 +195,8 @@ mod tests {
     async fn handover_creates_one_running_goal_and_no_ready_dispatch() {
         let fx = fixture().await;
         let admission = handover(
-            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &fx.pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
             fx.request(HOST, PANE),
             session(HOST, PANE),
             false,
@@ -209,7 +215,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            (binding.host_id.as_str(), binding.provider_session_id.as_deref(), binding.generation),
+            (
+                binding.host_id.as_str(),
+                binding.provider_session_id.as_deref(),
+                binding.generation
+            ),
             (HOST, Some(PANE), 1)
         );
         let states: Vec<String> =
@@ -228,14 +238,18 @@ mod tests {
             0,
             "nothing is ever typed into the handed-over pane"
         );
-        assert_eq!(count(&fx.pool, "SELECT COUNT(*) FROM supervisor_goals").await, 1);
+        assert_eq!(
+            count(&fx.pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+            1
+        );
     }
 
     #[tokio::test]
     async fn a_second_handover_is_a_replay() {
         let fx = fixture().await;
         let first = handover(
-            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &fx.pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
             fx.request(HOST, PANE),
             session(HOST, PANE),
             false,
@@ -244,7 +258,8 @@ mod tests {
         .await
         .unwrap();
         let again = handover(
-            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &fx.pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
             fx.request(HOST, PANE),
             session(HOST, PANE),
             false,
@@ -254,14 +269,18 @@ mod tests {
         .unwrap();
         assert!(again.duplicate);
         assert_eq!(again.receipt.goal_id, first.receipt.goal_id);
-        assert_eq!(count(&fx.pool, "SELECT COUNT(*) FROM supervisor_goals").await, 1);
+        assert_eq!(
+            count(&fx.pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+            1
+        );
     }
 
     #[tokio::test]
     async fn a_shell_is_refused() {
         let fx = fixture().await;
         let message = handover(
-            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &fx.pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
             fx.request(HOST, PANE),
             session(HOST, PANE),
             true,
@@ -271,14 +290,18 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(message.contains("shell"), "{message}");
-        assert_eq!(count(&fx.pool, "SELECT COUNT(*) FROM supervisor_goals").await, 0);
+        assert_eq!(
+            count(&fx.pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+            0
+        );
     }
 
     #[tokio::test]
     async fn a_hub_dispatched_session_is_refused() {
         let fx = fixture().await;
         let message = handover(
-            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &fx.pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
             fx.request(HOST, PANE),
             session(HOST, PANE),
             false,
@@ -288,14 +311,18 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(message.contains("already owns"), "{message}");
-        assert_eq!(count(&fx.pool, "SELECT COUNT(*) FROM supervisor_goals").await, 0);
+        assert_eq!(
+            count(&fx.pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+            0
+        );
     }
 
     #[tokio::test]
     async fn a_cancelled_handover_is_not_recreated() {
         let fx = fixture().await;
         let admission = handover(
-            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &fx.pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
             fx.request(HOST, PANE),
             session(HOST, PANE),
             false,
@@ -308,7 +335,8 @@ mod tests {
             .unwrap()
             .unwrap();
         transition_goal(
-            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &fx.pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
             &goal.goal_id,
             goal.revision,
             RunState::Running,
@@ -318,7 +346,8 @@ mod tests {
         .await
         .unwrap();
         let message = handover(
-            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &fx.pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
             fx.request(HOST, PANE),
             session(HOST, PANE),
             false,
@@ -328,14 +357,18 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(message.contains("cancelled"), "{message}");
-        assert_eq!(count(&fx.pool, "SELECT COUNT(*) FROM supervisor_goals").await, 1);
+        assert_eq!(
+            count(&fx.pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+            1
+        );
     }
 
     #[tokio::test]
     async fn the_same_session_id_on_two_hosts_is_two_goals() {
         let fx = fixture().await;
         let first = handover(
-            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &fx.pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
             fx.request(HOST, PANE),
             session(HOST, PANE),
             false,
@@ -344,7 +377,8 @@ mod tests {
         .await
         .unwrap();
         let second = handover(
-            &fx.pool, &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &fx.pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
             fx.request(HOST_B, PANE),
             session(HOST_B, PANE),
             false,
@@ -354,7 +388,10 @@ mod tests {
         .unwrap();
         assert!(!second.duplicate);
         assert_ne!(second.receipt.goal_id, first.receipt.goal_id);
-        assert_eq!(count(&fx.pool, "SELECT COUNT(*) FROM supervisor_goals").await, 2);
+        assert_eq!(
+            count(&fx.pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+            2
+        );
         let other = execution_binding_of(&fx.pool, &second.receipt.goal_id)
             .await
             .unwrap()

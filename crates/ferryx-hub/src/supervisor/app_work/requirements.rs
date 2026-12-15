@@ -19,7 +19,10 @@ pub fn requirement_spec(index: usize, text: &str, check: &DoneSignal) -> Require
 /// done. Never a prose verifier the hub pretends to check.
 pub fn owner_confirmation(text: &str) -> DoneSignal {
     DoneSignal::OwnerConfirms {
-        question: format!("Is this done: {}?", text.trim().trim_end_matches(['.', '?'])),
+        question: format!(
+            "Is this done: {}?",
+            text.trim().trim_end_matches(['.', '?'])
+        ),
     }
 }
 
@@ -46,7 +49,10 @@ pub fn requirements_from_call(
 ) -> Result<Vec<RequirementSpec>, WorkToolRejection> {
     use crate::lanes::checks::{admitted_check, quoted_requirement, split_inline, CHECK_SYNTAX};
     let refuse = |message: String| {
-        WorkToolRejection::new(SUPERVISOR_CHECK_INVALID, &format!("{message}. {CHECK_SYNTAX}"))
+        WorkToolRejection::new(
+            SUPERVISOR_CHECK_INVALID,
+            &format!("{message}. {CHECK_SYNTAX}"),
+        )
     };
     let mut assigned: Vec<Option<DoneSignal>> = vec![None; requirements.len()];
     let positional = checks
@@ -59,13 +65,18 @@ pub fn requirements_from_call(
                 .and_then(|number| usize::try_from(number).ok())
                 .filter(|number| *number >= 1)
                 .map(|number| number - 1)
-                .ok_or_else(|| refuse(format!("check {} names requirement {named}, which is not a 1-based number", position + 1)))?,
+                .ok_or_else(|| {
+                    refuse(format!(
+                        "check {} names requirement {named}, which is not a 1-based number",
+                        position + 1
+                    ))
+                })?,
             None if positional => position,
             None => {
                 return Err(refuse(format!(
-                    "check {} names no requirement while others do; give every check a `requirement`",
-                    position + 1
-                )))
+                "check {} names no requirement while others do; give every check a `requirement`",
+                position + 1
+            )))
             }
         };
         if index >= requirements.len() {
@@ -83,7 +94,12 @@ pub fn requirements_from_call(
                 fields.remove("requirement");
                 Value::Object(fields).to_string()
             }
-            other => return Err(refuse(format!("check {} is not an object or a spec string: {other}", position + 1))),
+            other => {
+                return Err(refuse(format!(
+                    "check {} is not an object or a spec string: {other}",
+                    position + 1
+                )))
+            }
         };
         let signal = admitted_check(&spec)
             .map_err(|reason| refuse(format!("requirement r{}: {reason}", index + 1)))?;
@@ -155,7 +171,10 @@ pub fn submit_from_call(
     let source = actor.source_body.trim();
     let instruction = match actor.original_body.as_deref().map(str::trim) {
         Some(original) if original != source => {
-            format!("{}\n\n{original}\n\nOwner follow-up:\n{source}", title.trim())
+            format!(
+                "{}\n\n{original}\n\nOwner follow-up:\n{source}",
+                title.trim()
+            )
         }
         _ => format!("{}\n\n{source}", title.trim()),
     };

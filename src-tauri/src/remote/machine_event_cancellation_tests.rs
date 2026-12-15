@@ -167,3 +167,96 @@ async fn contention(expire: bool) {
         std::panic::resume_unwind(panic);
     }
 }
+
+/// A hand-over commit retires the events stream: a socket already past its inventory boundary
+/// ends with a Close frame, so a paired holder reconnects to the successor instead of staying
+/// attached to the draining daemon.
+#[tokio::test]
+async fn machine_event_retire_closes_an_open_events_socket() {
+    use tokio_tungstenite::tungstenite::Message;
+    let (root, owner, token) = crate::ipc::run_blocking(|| {
+        let root = tempfile::tempdir().unwrap();
+        let owner = DaemonServer::new_with_paths(
+            Some(root.path().join("config")),
+            Some(root.path().join("auth")),
+        );
+        let auth = &owner.remote_state().auth_manager;
+        let pin = auth
+            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .unwrap();
+        let (token, _) = auth.exchange_pairing_code(&pin, "watch-retire").unwrap();
+        Ok((root, owner, token))
+    })
+    .await
+    .unwrap();
+    let state = owner.remote_state().clone();
+    let events = Arc::clone(
+        &state
+            .machine_services
+            .as_ref()
+            .unwrap()
+            .workspaces
+            .machine_events,
+    );
+    let mut subscriptions = events.subscription_count();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let router = create_remote_router(state.clone());
+    let gateway = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let mut socket = connect(address, &token).await;
+        // A clean boundary puts the socket in its event loop; a failed snapshot would close it
+        // on its own and prove nothing.
+        let first = tokio::time::timeout(Duration::from_secs(11), socket.next())
+            .await
+            .expect("no inventory boundary")
+            .unwrap()
+            .unwrap();
+        let boundary: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+        assert_eq!(boundary["type"], "inventoryInvalidated");
+        assert!(boundary["payload"]["error"].is_null(), "{boundary}");
+        events.retire();
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = socket.next().await {
+                match frame {
+                    Ok(Message::Close(_)) => return true,
+                    Ok(_) => {}
+                    Err(_) => return false,
+                }
+            }
+            false
+        })
+        .await
+        .expect("the events socket stayed open after retire");
+        assert!(closed, "the events socket ended without a Close frame");
+        tokio::time::timeout(Duration::from_secs(5), subscriptions.wait_for(|n| *n == 0))
+            .await
+            .expect("the retired socket kept its subscription")
+            .unwrap();
+    })
+    .catch_unwind()
+    .await;
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), gateway)
+        .await
+        .unwrap()
+        .unwrap();
+    drop((events, state, owner));
+    crate::ipc::run_blocking(move || {
+        root.close().unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}

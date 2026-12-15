@@ -4,6 +4,7 @@ import { MailHostContext, MailPaneVisibleContext, MailPortalContainerContext, ty
 import { resolveMailLanguage } from "../mail/app/i18n/language";
 import { useNativeSurfaceOwnerVisible } from "../lib/nativeTerminalVisibility";
 import { MAC_TRAFFIC_LIGHT_CLEARANCE } from "./activity/DesktopActivityBar";
+import { MailPaneSkeleton } from "./MailPaneSkeleton";
 
 /** Shown before the mail bundle (and its i18n) has loaded, so it is localized here. */
 const LOADING_MAIL_LABEL = { en: "Loading mail…", ko: "메일을 불러오는 중…" } as const;
@@ -94,10 +95,15 @@ export function MailPane({ visible, trafficLightClearancePx = 0, host = "desktop
       <MailPaneVisibleContext.Provider value={effectiveVisible}>
       <MailPortalContainerContext.Provider value={portalContainer}>
       <MailPaneWidthContext.Provider value={width}>
-        <Suspense fallback={<div className="p-6 text-sm text-muted-foreground">{LOADING_MAIL_LABEL[resolveMailLanguage()]}</div>}>
+        <Suspense fallback={<MailPaneSkeleton label={LOADING_MAIL_LABEL[resolveMailLanguage()]} />}>
           <MailRoot />
-          {settingsPane ? <MailSettings initialPane={settingsPane} onClose={() => setSettingsPane(null)} /> : null}
         </Suspense>
+        {/* Settings load on first open; their own boundary keeps the mail behind them on screen. */}
+        {settingsPane ? (
+          <Suspense fallback={null}>
+            <MailSettings initialPane={settingsPane} onClose={() => setSettingsPane(null)} />
+          </Suspense>
+        ) : null}
       </MailPaneWidthContext.Provider>
       </MailPortalContainerContext.Provider>
       </MailPaneVisibleContext.Provider>

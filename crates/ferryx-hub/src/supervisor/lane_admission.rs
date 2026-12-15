@@ -186,7 +186,10 @@ mod tests {
 
     #[test]
     fn a_host_above_every_bound_admits() {
-        assert_eq!(admit(&AdmissionLimits::default(), &plenty(), "/repo"), Ok(()));
+        assert_eq!(
+            admit(&AdmissionLimits::default(), &plenty(), "/repo"),
+            Ok(())
+        );
     }
 
     #[test]
@@ -198,9 +201,19 @@ mod tests {
         };
         let detail = admit(&limits, &disk, "/repo").unwrap_err();
         assert!(detail.starts_with(LANE_RESOURCES_LOW), "{detail}");
-        assert!(detail.contains("free disk") && detail.contains("/repo"), "{detail}");
+        assert!(
+            detail.contains("free disk") && detail.contains("/repo"),
+            "{detail}"
+        );
         assert_eq!(
-            admit(&limits, &HostReadings { disk_free_bytes: Some(50 * GB), ..plenty() }, "/repo"),
+            admit(
+                &limits,
+                &HostReadings {
+                    disk_free_bytes: Some(50 * GB),
+                    ..plenty()
+                },
+                "/repo"
+            ),
             Ok(())
         );
 
@@ -211,7 +224,10 @@ mod tests {
             ..plenty()
         };
         let detail = admit(&limits, &memory(2 * GB - 1), "/repo").unwrap_err();
-        assert!(detail.contains("free memory") && detail.contains("19%"), "{detail}");
+        assert!(
+            detail.contains("free memory") && detail.contains("19%"),
+            "{detail}"
+        );
         assert_eq!(admit(&limits, &memory(2 * GB), "/repo"), Ok(()));
 
         let panes = |live| HostReadings {
@@ -227,11 +243,41 @@ mod tests {
     fn an_unknown_reading_holds_and_is_named() {
         let limits = AdmissionLimits::default();
         for (readings, named) in [
-            (HostReadings { disk_free_bytes: None, ..plenty() }, "free disk"),
-            (HostReadings { memory_total_bytes: None, ..plenty() }, "free memory"),
-            (HostReadings { memory_total_bytes: Some(0), ..plenty() }, "free memory"),
-            (HostReadings { memory_available_bytes: None, ..plenty() }, "free memory"),
-            (HostReadings { live_agent_panes: None, ..plenty() }, "live agent pane count"),
+            (
+                HostReadings {
+                    disk_free_bytes: None,
+                    ..plenty()
+                },
+                "free disk",
+            ),
+            (
+                HostReadings {
+                    memory_total_bytes: None,
+                    ..plenty()
+                },
+                "free memory",
+            ),
+            (
+                HostReadings {
+                    memory_total_bytes: Some(0),
+                    ..plenty()
+                },
+                "free memory",
+            ),
+            (
+                HostReadings {
+                    memory_available_bytes: None,
+                    ..plenty()
+                },
+                "free memory",
+            ),
+            (
+                HostReadings {
+                    live_agent_panes: None,
+                    ..plenty()
+                },
+                "live agent pane count",
+            ),
         ] {
             let detail = admit(&limits, &readings, "/repo").unwrap_err();
             assert!(detail.starts_with(LANE_RESOURCES_UNKNOWN), "{detail}");
@@ -248,7 +294,10 @@ mod tests {
         };
         let detail = admit(&limits, &both, "/repo").unwrap_err();
         assert!(detail.starts_with(LANE_RESOURCES_LOW), "{detail}");
-        assert!(detail.contains("also unread: the live agent pane count"), "{detail}");
+        assert!(
+            detail.contains("also unread: the live agent pane count"),
+            "{detail}"
+        );
     }
 
     #[test]
@@ -277,6 +326,9 @@ mod tests {
                 max_live_agent_panes: DEFAULT_MAX_LIVE_AGENT_PANES,
             }
         );
-        assert_eq!(AdmissionLimits::from_lookup(|_| None), AdmissionLimits::default());
+        assert_eq!(
+            AdmissionLimits::from_lookup(|_| None),
+            AdmissionLimits::default()
+        );
     }
 }

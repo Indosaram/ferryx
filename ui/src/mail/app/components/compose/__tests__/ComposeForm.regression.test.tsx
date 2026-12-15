@@ -132,7 +132,7 @@ it("C14 latches scheduling before transport resolves", async () => {
  expect(api.scheduleSend).toHaveBeenCalledTimes(1);
  await act(async () => resolve());
 });
-it.each([['S/MIME Sign', 'SIGNED'], ['S/MIME', 'SMIME']])("C01 schedule applies selected %s transform", async (mode, body) => {
+it.each([['S/MIME Sign', 'SIGNED'], ['S/MIME Encrypt', 'SMIME']])("C01 schedule applies selected %s transform", async (mode, body) => {
  await setup();
  fireEvent.click(screen.getByRole("button", { name: mode }));
  fireEvent.click(screen.getByRole("button", { name: "Schedule" }));

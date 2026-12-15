@@ -1,6 +1,8 @@
 use super::cert::{EphemeralCert, PinnedClientCertVerifier, PinnedServerCertVerifier};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{ClientConfig, Endpoint, EndpointConfig, ServerConfig, TokioRuntime, TransportConfig, VarInt};
+use quinn::{
+    ClientConfig, Endpoint, EndpointConfig, ServerConfig, TokioRuntime, TransportConfig, VarInt,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::version::TLS13;
 use std::sync::Arc;
@@ -41,7 +43,9 @@ pub fn make_client_config(
     local_cert: &EphemeralCert,
     expected_peer_cert_der: &[u8],
 ) -> Result<ClientConfig, DirectTransportError> {
-    let verifier = Arc::new(PinnedServerCertVerifier::new(expected_peer_cert_der.to_vec()));
+    let verifier = Arc::new(PinnedServerCertVerifier::new(
+        expected_peer_cert_der.to_vec(),
+    ));
     let cert_chain = vec![CertificateDer::from(local_cert.cert_der.clone())];
     let key = PrivateKeyDer::Pkcs8(local_cert.key_der.clone().into());
 

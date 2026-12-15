@@ -10,9 +10,7 @@ use sqlx::SqlitePool;
 
 use crate::error::{HubError, Result};
 use crate::inbox::classify_pending;
-use crate::inbox_sources::{
-    commit_source_items, parse_imessage, parse_kakao_messages, SourceItem,
-};
+use crate::inbox_sources::{commit_source_items, parse_imessage, parse_kakao_messages, SourceItem};
 use crate::judge::Judge;
 use crate::storage::now_rfc3339;
 
@@ -382,7 +380,10 @@ impl Drop for GatewayRegistration {
         let mut slot = GATEWAY_EVENTS
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.as_ref().is_some_and(|current| current.same_channel(&self.0)) {
+        if slot
+            .as_ref()
+            .is_some_and(|current| current.same_channel(&self.0))
+        {
             *slot = None;
         }
     }
@@ -630,7 +631,10 @@ pub async fn fetch_mail_from(
     cursor: Option<&str>,
 ) -> Result<(Vec<SourceItem>, String)> {
     let messages = source
-        .inbox_since(crate::inbox_mail::mail_cursor(cursor), crate::inbox_mail::BATCH)
+        .inbox_since(
+            crate::inbox_mail::mail_cursor(cursor),
+            crate::inbox_mail::BATCH,
+        )
         .await?;
     Ok(crate::inbox_mail::items_from(&messages, cursor))
 }
@@ -642,7 +646,10 @@ async fn purge_excluded_mail(pool: &SqlitePool, source: &dyn crate::inbox_mail::
         Ok(excluded) if !excluded.is_empty() => {
             match crate::inbox_mail::purge_accounts(pool, &excluded).await {
                 Ok(0) => {}
-                Ok(removed) => tracing::info!(removed, "purged inbox mail of accounts kept from the assistant"),
+                Ok(removed) => tracing::info!(
+                    removed,
+                    "purged inbox mail of accounts kept from the assistant"
+                ),
                 Err(error) => tracing::warn!(%error, "could not purge excluded mail accounts"),
             }
         }
@@ -766,7 +773,8 @@ pub async fn fetch_kakao(
     pool: &SqlitePool,
     cursor: Option<&str>,
 ) -> Result<Option<(Vec<SourceItem>, String)>> {
-    let Some(base) = piratetalk_url_from(crate::hub_env::var("OMON_PIRATETALK_URL").ok().as_deref())
+    let Some(base) =
+        piratetalk_url_from(crate::hub_env::var("OMON_PIRATETALK_URL").ok().as_deref())
     else {
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
@@ -775,7 +783,9 @@ pub async fn fetch_kakao(
         return Ok(None);
     };
     let rooms = crate::hub_env::var("OMON_INBOX_KAKAO_ROOMS").ok();
-    fetch_kakao_at(pool, &base, rooms.as_deref(), cursor).await.map(Some)
+    fetch_kakao_at(pool, &base, rooms.as_deref(), cursor)
+        .await
+        .map(Some)
 }
 
 /// Records each room's read state as PirateTalk reports it, so an owner alert can tell at send
@@ -846,7 +856,8 @@ pub async fn fetch_kakao_at(
             .iter()
             .filter_map(|room| {
                 let id = room.get("chatId").and_then(Value::as_str).unwrap_or("");
-                let wanted = !id.is_empty() && configured.as_ref().is_none_or(|set| set.contains(id));
+                let wanted =
+                    !id.is_empty() && configured.as_ref().is_none_or(|set| set.contains(id));
                 wanted.then_some((id, room))
             })
             .collect();
@@ -999,13 +1010,18 @@ async fn run_collectors<F, Fut, I, IFut, M, MFut>(
     let imsg_events = events.clone();
     let imsg_shutdown = shutdown_rx.clone();
     children.spawn(async move {
-        supervise_command("imessage", &imsg_pool, imsg_shutdown, move || imsg_once(imsg_events.clone()))
-            .await;
+        supervise_command("imessage", &imsg_pool, imsg_shutdown, move || {
+            imsg_once(imsg_events.clone())
+        })
+        .await;
     });
     let mail_pool = pool;
     let mail_events = events;
     children.spawn(async move {
-        supervise_command("mail", &mail_pool, shutdown_rx, move || mail_once(mail_events.clone())).await;
+        supervise_command("mail", &mail_pool, shutdown_rx, move || {
+            mail_once(mail_events.clone())
+        })
+        .await;
     });
     // Held until every child ended or this future is dropped.
     let _shutdown = shutdown_tx;
@@ -1255,9 +1271,13 @@ mod tests {
     fn generation(
         pool: SqlitePool,
         fetched: tokio::sync::mpsc::UnboundedSender<SourceKind>,
-        started: tokio::sync::mpsc::UnboundedSender<(&'static str, tokio::sync::oneshot::Receiver<()>)>,
+        started: tokio::sync::mpsc::UnboundedSender<(
+            &'static str,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
     ) -> tokio::task::JoinHandle<()> {
-        type Started = tokio::sync::mpsc::UnboundedSender<(&'static str, tokio::sync::oneshot::Receiver<()>)>;
+        type Started =
+            tokio::sync::mpsc::UnboundedSender<(&'static str, tokio::sync::oneshot::Receiver<()>)>;
         let watcher = |name: &'static str, started: Started| {
             move |_events: tokio::sync::mpsc::Sender<InboxWatcherEvent>| {
                 let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
@@ -1281,7 +1301,10 @@ mod tests {
     }
 
     /// Waits (bounded) until `fetched` reports `kind`.
-    async fn fetch_of(fetched: &mut tokio::sync::mpsc::UnboundedReceiver<SourceKind>, kind: SourceKind) {
+    async fn fetch_of(
+        fetched: &mut tokio::sync::mpsc::UnboundedReceiver<SourceKind>,
+        kind: SourceKind,
+    ) {
         tokio::time::timeout(Duration::from_secs(5), async {
             while fetched.recv().await.expect("the collectors run") != kind {}
         })
@@ -1301,7 +1324,10 @@ mod tests {
         let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel();
         let first = generation(pool.clone(), fetched_tx, started_tx);
         for _ in 0..2 {
-            let (_, drop_rx) = tokio::time::timeout(limit, started.recv()).await.expect("bounded").unwrap();
+            let (_, drop_rx) = tokio::time::timeout(limit, started.recv())
+                .await
+                .expect("bounded")
+                .unwrap();
             dropped.push(drop_rx);
         }
         fetch_of(&mut fetched, SourceKind::Slack).await;
@@ -1311,7 +1337,10 @@ mod tests {
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
         for drop_rx in dropped {
-            tokio::time::timeout(limit, drop_rx).await.expect("bounded").expect("the watcher was aborted");
+            tokio::time::timeout(limit, drop_rx)
+                .await
+                .expect("bounded")
+                .expect("the watcher was aborted");
         }
         tokio::time::timeout(limit, async { while fetched.recv().await.is_some() {} })
             .await
@@ -1326,8 +1355,14 @@ mod tests {
         fetch_of(&mut fetched, SourceKind::Slack).await;
         second.abort();
         let _ = second.await;
-        let slot = GATEWAY_EVENTS.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        assert!(slot.is_none(), "an ended generation leaves no gateway sender behind");
+        let slot = GATEWAY_EVENTS
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            slot.is_none(),
+            "an ended generation leaves no gateway sender behind"
+        );
     }
 
     struct FixedMail {
@@ -1337,7 +1372,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::inbox_mail::MailSource for FixedMail {
-        async fn inbox_since(&self, after: crate::inbox_mail::MailCursor, _limit: usize) -> Result<Vec<crate::inbox_mail::MailMessage>> {
+        async fn inbox_since(
+            &self,
+            after: crate::inbox_mail::MailCursor,
+            _limit: usize,
+        ) -> Result<Vec<crate::inbox_mail::MailMessage>> {
             use crate::inbox_mail::MailCursor;
             self.seen_after.lock().unwrap().push(after);
             Ok(self
@@ -1365,18 +1404,19 @@ mod tests {
     #[tokio::test]
     async fn mail_is_collected_from_the_mail_source_past_the_cursor() {
         let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
-        let message = |account: &str, id: &str, when: &str, seq: i64| crate::inbox_mail::MailMessage {
-            account_id: account.into(),
-            account_email: format!("{account}@example.com"),
-            email_id: id.into(),
-            message_id: format!("<{id}@x>"),
-            sender: "s@example.com".into(),
-            subject: "hi".into(),
-            snippet: "hello".into(),
-            received_at: at(when),
-            category: None,
-            seq,
-        };
+        let message =
+            |account: &str, id: &str, when: &str, seq: i64| crate::inbox_mail::MailMessage {
+                account_id: account.into(),
+                account_email: format!("{account}@example.com"),
+                email_id: id.into(),
+                message_id: format!("<{id}@x>"),
+                sender: "s@example.com".into(),
+                subject: "hi".into(),
+                snippet: "hello".into(),
+                received_at: at(when),
+                category: None,
+                seq,
+            };
         let source = FixedMail {
             messages: vec![
                 message("a", "old", "2026-10-21T00:00:00Z", 1),
@@ -1387,15 +1427,29 @@ mod tests {
             seen_after: Default::default(),
         };
         let legacy_cursor = at("2026-10-21T12:00:00Z").timestamp().to_string();
-        let (items, cursor) = fetch_mail_from(&source, Some(&legacy_cursor)).await.unwrap();
-        assert_eq!(items.iter().map(|i| i.source_ref.as_str()).collect::<Vec<_>>(), ["b:new"]);
+        let (items, cursor) = fetch_mail_from(&source, Some(&legacy_cursor))
+            .await
+            .unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|i| i.source_ref.as_str())
+                .collect::<Vec<_>>(),
+            ["b:new"]
+        );
         assert_eq!(cursor, "seq:2");
         assert_eq!(
             source.seen_after.lock().unwrap()[0],
             crate::inbox_mail::MailCursor::LegacyDate(at("2026-10-21T12:00:00Z"))
         );
         let (items, cursor) = fetch_mail_from(&source, Some(&cursor)).await.unwrap();
-        assert_eq!(items.iter().map(|i| i.source_ref.as_str()).collect::<Vec<_>>(), ["a:late"]);
+        assert_eq!(
+            items
+                .iter()
+                .map(|i| i.source_ref.as_str())
+                .collect::<Vec<_>>(),
+            ["a:late"]
+        );
         assert_eq!(cursor, "seq:3");
     }
 
@@ -1651,7 +1705,11 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ferryx-inbox-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let script = root.join(if cfg!(windows) { "source.cmd" } else { "source" });
+        let script = root.join(if cfg!(windows) {
+            "source.cmd"
+        } else {
+            "source"
+        });
         std::fs::write(
             &script,
             "#!/bin/sh\nif [ \"$1\" = chats ]; then printf '%s\\n' '[{\"id\":7,\"last_message_at\":\"2026-10-22T02:00:00Z\",\"name\":\"Ada\"}]'; elif [ \"$1\" = history ]; then printf '%s\\n' '[{\"id\":\"4\",\"text\":\"ping the owner\",\"created_at\":\"2026-10-22T02:00:00Z\",\"is_from_me\":false}]'; elif [ \"$2\" = graphql ]; then printf '%s\\n' '{\"data\":{\"search\":{\"nodes\":[]}}}'; else printf '%s\\n' '[]'; fi\n",
@@ -1666,7 +1724,9 @@ mod tests {
         }
         let program = script.to_string_lossy().into_owned();
         #[cfg(windows)]
-        std::fs::write(&script, r#"@echo off
+        std::fs::write(
+            &script,
+            r#"@echo off
 if "%~1"=="chats" goto chats
 if "%~1"=="history" goto history
 if "%~2"=="graphql" goto graphql
@@ -1681,7 +1741,10 @@ exit /b 0
 :graphql
 echo {"data":{"search":{"nodes":[]}}}
 exit /b 0
-"#.replace('\n', "\r\n")).unwrap();
+"#
+            .replace('\n', "\r\n"),
+        )
+        .unwrap();
         let (items, _) = fetch_imessage_with(&program, None).await.unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].snippet, "ping the owner");
@@ -1779,9 +1842,14 @@ exit /b 0
             axum::serve(listener, app).await.unwrap();
         });
         let pool = crate::storage::memory().await.unwrap();
-        let (items, cursor) = fetch_kakao_at(&pool, &format!("http://{addr}"), Some("room-1,room-2"), None)
-            .await
-            .unwrap();
+        let (items, cursor) = fetch_kakao_at(
+            &pool,
+            &format!("http://{addr}"),
+            Some("room-1,room-2"),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].snippet, "kakao ping");
         assert_eq!(items[0].room_type.as_deref(), Some("DirectChat"));
@@ -1796,22 +1864,41 @@ exit /b 0
         assert_eq!(
             reads,
             [
-                ("room-1".to_owned(), Some("3991252053365784577".to_owned()), Some(1)),
+                (
+                    "room-1".to_owned(),
+                    Some("3991252053365784577".to_owned()),
+                    Some(1)
+                ),
                 ("room-2".to_owned(), None, Some(0)),
             ]
         );
         // An unchanged room is not rewritten.
-        let stamp: String = sqlx::query_scalar("SELECT updated_at FROM kakao_room_reads WHERE room_id = 'room-1'")
-            .fetch_one(&pool).await.unwrap();
+        let stamp: String =
+            sqlx::query_scalar("SELECT updated_at FROM kakao_room_reads WHERE room_id = 'room-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         sqlx::query("UPDATE kakao_room_reads SET updated_at = 'kept' WHERE room_id = 'room-1'")
-            .execute(&pool).await.unwrap();
-        fetch_kakao_at(&pool, &format!("http://{addr}"), None, Some(&cursor)).await.unwrap();
-        let again: String = sqlx::query_scalar("SELECT updated_at FROM kakao_room_reads WHERE room_id = 'room-1'")
-            .fetch_one(&pool).await.unwrap();
+            .execute(&pool)
+            .await
+            .unwrap();
+        fetch_kakao_at(&pool, &format!("http://{addr}"), None, Some(&cursor))
+            .await
+            .unwrap();
+        let again: String =
+            sqlx::query_scalar("SELECT updated_at FROM kakao_room_reads WHERE room_id = 'room-1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(again, "kept", "was {stamp}");
         // A read state that cannot be stored does not stop the collection pass.
-        sqlx::query("DROP TABLE kakao_room_reads").execute(&pool).await.unwrap();
-        let (items, _) = fetch_kakao_at(&pool, &format!("http://{addr}"), None, None).await.unwrap();
+        sqlx::query("DROP TABLE kakao_room_reads")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (items, _) = fetch_kakao_at(&pool, &format!("http://{addr}"), None, None)
+            .await
+            .unwrap();
         assert_eq!(items.len(), 2);
     }
 
@@ -1829,19 +1916,21 @@ exit /b 0
         let big_cursor = format!(r#"{{"room":"{}"}}"#, "9".repeat(8192));
 
         store_cursor(&pool, "kakao", &big_cursor).await.unwrap();
-        let cursor_ts: String = sqlx::query_scalar("SELECT updated_at FROM inbox_cursors WHERE source = 'kakao'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let cursor_ts: String =
+            sqlx::query_scalar("SELECT updated_at FROM inbox_cursors WHERE source = 'kakao'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         let wal_after_init = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
 
         for _ in 0..50 {
             store_cursor(&pool, "kakao", &big_cursor).await.unwrap();
         }
-        let cursor_ts_after: String = sqlx::query_scalar("SELECT updated_at FROM inbox_cursors WHERE source = 'kakao'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let cursor_ts_after: String =
+            sqlx::query_scalar("SELECT updated_at FROM inbox_cursors WHERE source = 'kakao'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         let wal_after_repeats = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
 
         assert_eq!(cursor_ts_after, cursor_ts);
@@ -1865,18 +1954,20 @@ exit /b 0
         assert_ne!(refreshed_health_ts, old_health_ts);
 
         // Real cursor and health changes must persist.
-        store_cursor(&pool, "kakao", r#"{"room":"next"}"#).await.unwrap();
-        write_watcher_health(&pool, "mail", "failed", Some("auth error")).await;
-        let new_cursor: String = sqlx::query_scalar("SELECT cursor FROM inbox_cursors WHERE source = 'kakao'")
-            .fetch_one(&pool)
+        store_cursor(&pool, "kakao", r#"{"room":"next"}"#)
             .await
             .unwrap();
-        let (new_status, new_detail): (String, Option<String>) = sqlx::query_as(
-            "SELECT status, detail FROM inbox_watcher_health WHERE source = 'mail'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        write_watcher_health(&pool, "mail", "failed", Some("auth error")).await;
+        let new_cursor: String =
+            sqlx::query_scalar("SELECT cursor FROM inbox_cursors WHERE source = 'kakao'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let (new_status, new_detail): (String, Option<String>) =
+            sqlx::query_as("SELECT status, detail FROM inbox_watcher_health WHERE source = 'mail'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(new_cursor, r#"{"room":"next"}"#);
         assert_eq!(new_status, "failed");
         assert_eq!(new_detail.as_deref(), Some("auth error"));

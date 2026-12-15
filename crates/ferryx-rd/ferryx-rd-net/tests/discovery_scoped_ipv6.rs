@@ -227,7 +227,8 @@ fn test_resolver_resolves_interface_name_scope() {
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 fn test_resolver_rejects_invalid_interface_name_scope() {
-    let result = ferryx_rd_net::discovery::resolve_socket_addrs("fe80::1%nonexistent_iface99", 19730);
+    let result =
+        ferryx_rd_net::discovery::resolve_socket_addrs("fe80::1%nonexistent_iface99", 19730);
     assert!(
         result.is_err(),
         "interface name resolver must return Err for nonexistent interface"

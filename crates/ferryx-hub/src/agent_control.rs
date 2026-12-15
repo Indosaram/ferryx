@@ -339,11 +339,12 @@ impl Delivery {
                 accepted: false,
                 code: OPERATION_OUTCOME_UNKNOWN.to_owned(),
             },
-            Some(code @ (PAIRED_HOST_CAPABILITY_UNAVAILABLE | crate::goals::loop_driver::OBSERVER_UNAVAILABLE)) => {
-                Delivery::Unsupported {
-                    code: code.to_owned(),
-                }
-            }
+            Some(
+                code @ (PAIRED_HOST_CAPABILITY_UNAVAILABLE
+                | crate::goals::loop_driver::OBSERVER_UNAVAILABLE),
+            ) => Delivery::Unsupported {
+                code: code.to_owned(),
+            },
             Some(code) if PRE_WRITE_REFUSALS.contains(&code) => Delivery::Refused {
                 code: RefusalCode::new(code).with_message(message),
             },
@@ -812,7 +813,10 @@ mod tests {
             receipt("sv-goal-r1-d1", "pane-1").send_outcome(&send),
             SendOutcome::Started
         );
-        for wrong in [receipt("sv-goal-r1-d2", "pane-1"), receipt("sv-goal-r1-d1", "pane-2")] {
+        for wrong in [
+            receipt("sv-goal-r1-d2", "pane-1"),
+            receipt("sv-goal-r1-d1", "pane-2"),
+        ] {
             assert_eq!(
                 wrong.send_outcome(&send),
                 SendOutcome::Uncertain {
@@ -866,7 +870,12 @@ mod tests {
                 code: crate::goals::loop_driver::OBSERVER_UNAVAILABLE.into()
             }
         );
-        for code in ["INVALID_REQUEST", "NOT_FOUND", "UNSUPPORTED", PANE_NOT_READY] {
+        for code in [
+            "INVALID_REQUEST",
+            "NOT_FOUND",
+            "UNSUPPORTED",
+            PANE_NOT_READY,
+        ] {
             assert_eq!(
                 Delivery::from_error_code(Some(code)),
                 Delivery::Refused { code: code.into() },
@@ -874,7 +883,12 @@ mod tests {
             );
         }
         // A code that can follow a write is never a refusal: the row is not released.
-        for code in ["INTERNAL", "TIMEOUT", "REQUEST_CONFLICT", "HOST_UNAVAILABLE"] {
+        for code in [
+            "INTERNAL",
+            "TIMEOUT",
+            "REQUEST_CONFLICT",
+            "HOST_UNAVAILABLE",
+        ] {
             assert_eq!(
                 Delivery::from_error_code(Some(code)),
                 Delivery::Uncertain {

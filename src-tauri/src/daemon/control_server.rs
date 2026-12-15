@@ -79,9 +79,8 @@ impl DaemonServer {
                 .handover_manager
                 .take_inherited_listener(AuthorityListenerRole::Control)
             {
-                Some(inherited) => UnixListener::from_std(inherited).map_err(|e| {
-                    format!("Failed to serve the inherited control listener: {e}")
-                })?,
+                Some(inherited) => UnixListener::from_std(inherited)
+                    .map_err(|e| format!("Failed to serve the inherited control listener: {e}"))?,
                 None => {
                     remove_stale_socket_after_lock(&path)?;
                     let listener = UnixListener::bind(&path).map_err(|e| {
@@ -96,8 +95,10 @@ impl DaemonServer {
             self.note_published_endpoint(&path);
             {
                 use std::os::fd::AsRawFd;
-                self.handover_manager
-                    .register_authority_listener(AuthorityListenerRole::Control, listener.as_raw_fd())?;
+                self.handover_manager.register_authority_listener(
+                    AuthorityListenerRole::Control,
+                    listener.as_raw_fd(),
+                )?;
             }
             let server = Arc::clone(self);
             tokio::spawn(async move {
@@ -287,8 +288,10 @@ impl DaemonServer {
     fn dispatch_control(&self, request: ControlRequest) -> (ControlReply, AfterFlush) {
         match request {
             ControlRequest::Hello => {
-                let mut ops: Vec<String> =
-                    control::FROZEN_OPS.iter().map(|op| op.to_string()).collect();
+                let mut ops: Vec<String> = control::FROZEN_OPS
+                    .iter()
+                    .map(|op| op.to_string())
+                    .collect();
                 // The handover wire is frozen as handover-v1 (tests/fixtures/handover-v1.json);
                 // only unix daemons hand over.
                 if cfg!(unix) {
@@ -381,7 +384,9 @@ impl DaemonServer {
         staged_executable: String,
         generation_key: Option<String>,
     ) -> ControlReply {
-        use crate::daemon::handover_request::{self as request_file, CandidateStart, HandoverRequest};
+        use crate::daemon::handover_request::{
+            self as request_file, CandidateStart, HandoverRequest,
+        };
         let failed = |code: &str| ControlReply::Failed(ControlFailure::code(code));
         let Some(key) = generation_key else {
             tracing::warn!("RequestUpgrade refused: no generation_key");
@@ -439,6 +444,7 @@ impl DaemonServer {
             executable,
             crate::daemon::owner_admission::unix_now_ms(),
         );
+        let snapshot = self.handover_session_snapshot(&request);
         let runtime_dir = get_runtime_dir();
         let outcome = {
             let (runtime_dir, request) = (runtime_dir.clone(), request.clone());
@@ -446,6 +452,13 @@ impl DaemonServer {
             let test_starter = self.handover_manager.candidate_starter();
             crate::ipc::run_blocking(move || {
                 let start = || -> Result<CandidateStart, String> {
+                    // The before-list lands first, so a handover that dies anywhere after this
+                    // point still leaves the predecessor's session ids on disk. It is evidence,
+                    // not authority: a failed write costs only the record's session kinds (the
+                    // successor then records snapshotFound=false), never the upgrade.
+                    if let Err(error) = request_file::write_session_snapshot(&runtime_dir, &snapshot) {
+                        tracing::warn!(%error, "Could not write the pre-handover session snapshot; continuing the upgrade");
+                    }
                     request_file::write_request(&runtime_dir, &request)?;
                     #[cfg(test)]
                     if let Some(starter) = test_starter {
@@ -470,18 +483,111 @@ impl DaemonServer {
                     generation_key = %request.generation_key,
                     "RequestUpgrade accepted: successor generation job started as handover candidate"
                 );
-                static HANDOVER_ATTEMPT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let attempt_seq = HANDOVER_ATTEMPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                static HANDOVER_ATTEMPT_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let attempt_seq =
+                    HANDOVER_ATTEMPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 Arc::clone(self).serve_legacy_handover_socket(legacy_listener);
-                Arc::clone(self).abandon_handover_if_never_claimed(runtime_dir, &HANDOVER_ATTEMPT_SEQ, attempt_seq);
+                Arc::clone(self).abandon_handover_if_never_claimed(
+                    runtime_dir,
+                    &HANDOVER_ATTEMPT_SEQ,
+                    attempt_seq,
+                );
                 ControlReply::UpgradeAccepted
             }
             refused => {
-                tracing::warn!(?refused, "RequestUpgrade refused: successor job not started; predecessor keeps serving");
+                tracing::warn!(
+                    ?refused,
+                    "RequestUpgrade refused: successor job not started; predecessor keeps serving"
+                );
                 drop(legacy_listener);
+                // The request may never have been written, so its snapshot is removed by key here;
+                // abandon_prepared_handover removes it again from the request when there is one.
+                let (dir, key) = (runtime_dir.clone(), request.generation_key.clone());
+                let _ = crate::ipc::run_blocking(move || {
+                    request_file::remove_session_snapshot(&dir, &key);
+                    Ok(())
+                })
+                .await;
                 self.abandon_prepared_handover(runtime_dir).await;
                 failed(control::CODE_UPGRADE_REFUSED)
             }
+        }
+    }
+
+    /// The predecessor's backend session ids for `request`'s generation, each tagged with the
+    /// component that holds it. Taken after prepare (no new spawn is admitted) and before the
+    /// successor's job starts, from in-memory state only: older predecessors' sessions come from
+    /// the router's cached peer lists, not a live ListSessions round trip.
+    #[cfg(unix)]
+    fn handover_session_snapshot(
+        &self,
+        request: &crate::daemon::handover_request::HandoverRequest,
+    ) -> crate::daemon::handover_request::HandoverSessionSnapshot {
+        use crate::daemon::handover_request::{HandoverSessionSnapshot, SnapshotSessionKind};
+        let terminals = &self.terminal_service;
+        let mut listed = terminals.list_sessions();
+        for peer in self.session_router.legacy_peers() {
+            listed.extend(peer.session_ids());
+        }
+        let components = [
+            (
+                SnapshotSessionKind::Local,
+                terminals.pty_manager().list_sessions(),
+            ),
+            (
+                SnapshotSessionKind::Keeper,
+                terminals
+                    .keeper()
+                    .map(|keeper| keeper.owned_sessions())
+                    .unwrap_or_default(),
+            ),
+            (SnapshotSessionKind::Remote, terminals.remote().list()),
+            (SnapshotSessionKind::Paired, terminals.paired().list()),
+        ];
+        HandoverSessionSnapshot::new(
+            request.generation_key.clone(),
+            request.predecessor_pid,
+            request.predecessor_epoch,
+            crate::daemon::owner_admission::unix_now_ms(),
+            &listed,
+            &components,
+        )
+    }
+
+    /// A committed successor's accounting inputs, observed after its routes were adopted and its
+    /// durable remote sessions restored. The keeper's part is added once the keeper pass ran.
+    #[cfg(unix)]
+    pub(crate) fn pending_handover_accounting(
+        &self,
+        legacy_path: &Path,
+        offered: Vec<String>,
+        offered_complete: bool,
+        adopted: Vec<String>,
+        durable_remote: std::collections::HashSet<String>,
+        restore: crate::daemon::handover_request::PostCommitRestore,
+    ) -> crate::daemon::handover_request::PendingAccounting {
+        use crate::daemon::handover_request::{PendingAccounting, SuccessorObservation};
+        let mut observed = SuccessorObservation {
+            remote_restored: self.terminal_service.remote().list().into_iter().collect(),
+            durable_remote,
+            restore,
+            ..SuccessorObservation::default()
+        };
+        for peer in self.session_router.legacy_peers() {
+            let routed = if peer.socket_path() == legacy_path {
+                &mut observed.routed_here
+            } else {
+                &mut observed.routed_older
+            };
+            routed.extend(peer.session_ids());
+        }
+        PendingAccounting {
+            legacy_socket_path: legacy_path.to_path_buf(),
+            offered,
+            offered_complete,
+            adopted,
+            observed,
         }
     }
 
@@ -492,8 +598,21 @@ impl DaemonServer {
     pub(crate) async fn abandon_prepared_handover(&self, runtime_dir: PathBuf) {
         let manager = Arc::clone(&self.handover_manager);
         let result = crate::ipc::run_blocking(move || {
+            // The snapshot of a handover that will not happen is removed with its request.
+            if let Ok(Some(request)) =
+                crate::daemon::owner_admission::read_record::<
+                    crate::daemon::handover_request::HandoverRequest,
+                >(&crate::daemon::handover_request::request_path(&runtime_dir))
+            {
+                crate::daemon::handover_request::remove_session_snapshot(
+                    &runtime_dir,
+                    &request.generation_key,
+                );
+            }
             crate::daemon::handover_request::remove_request(&runtime_dir);
-            manager.abort_handover().map_err(crate::ipc::IpcError::internal)
+            manager
+                .abort_handover()
+                .map_err(crate::ipc::IpcError::internal)
         })
         .await;
         if let Err(error) = result {
@@ -530,7 +649,9 @@ impl DaemonServer {
         if self.handover_manager.status() == crate::daemon::handover::HandoverStatus::Prepared
             && attempt_counter.load(std::sync::atomic::Ordering::SeqCst) == attempt_seq
         {
-            tracing::warn!("Handover request expired without a commit; predecessor stays the owner");
+            tracing::warn!(
+                "Handover request expired without a commit; predecessor stays the owner"
+            );
             self.abandon_prepared_handover(runtime_dir).await;
             return true;
         }
@@ -552,11 +673,14 @@ impl DaemonServer {
             ))
             .await;
             if prepared.is_some()
-                && self.handover_manager.status() == crate::daemon::handover::HandoverStatus::Prepared
+                && self.handover_manager.status()
+                    == crate::daemon::handover::HandoverStatus::Prepared
                 && self.handover_manager.prepared_legacy_path() == prepared
                 && crate::daemon::handover_request::transfers_started() == transfers
             {
-                tracing::warn!("Prepared handover received no transfer; predecessor stays the owner");
+                tracing::warn!(
+                    "Prepared handover received no transfer; predecessor stays the owner"
+                );
                 self.abandon_prepared_handover(get_runtime_dir()).await;
             }
         });

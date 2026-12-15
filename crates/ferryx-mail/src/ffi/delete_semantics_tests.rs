@@ -38,14 +38,19 @@ fn folder_of(ctx: &crate::state::AppCtx, email_id: &str) -> Option<String> {
     ctx.pool
         .get()
         .unwrap()
-        .query_row("SELECT folder_id FROM emails WHERE id = ?1", [email_id], |r| r.get(0))
+        .query_row(
+            "SELECT folder_id FROM emails WHERE id = ?1",
+            [email_id],
+            |r| r.get(0),
+        )
         .optional()
         .expect("folder lookup")
 }
 
 fn move_into_trash(ctx: &crate::state::AppCtx, email_id: &str) {
     let conn = ctx.pool.get().unwrap();
-    ferryx_mail_core::services::email::move_email(&conn, email_id, TRASH_ID).expect("move into trash");
+    ferryx_mail_core::services::email::move_email(&conn, email_id, TRASH_ID)
+        .expect("move into trash");
 }
 
 #[test]
@@ -101,7 +106,10 @@ fn delete_without_a_trash_folder_is_refused_with_no_trash_code() {
         "acc1",
     )
     .unwrap();
-    assert!(queued.is_empty(), "a refused delete must queue no server intent");
+    assert!(
+        queued.is_empty(),
+        "a refused delete must queue no server intent"
+    );
 }
 
 #[test]
@@ -119,7 +127,10 @@ fn delete_without_trash_refuses_with_a_remote_identity_and_queues_nothing() {
         "acc1",
     )
     .unwrap();
-    assert!(queued.is_empty(), "no UID EXPUNGE intent may exist before confirmation");
+    assert!(
+        queued.is_empty(),
+        "no UID EXPUNGE intent may exist before confirmation"
+    );
 }
 
 #[test]
@@ -127,9 +138,14 @@ fn confirmed_permanent_delete_removes_the_message_without_trash() {
     let ctx = crate::test_support::ctx(crate::test_support::pool_with_seeded_data());
     clear_remote_identity(&ctx, "em1");
 
-    mutate_location(&ctx, "em1", Relocation::PermanentDelete).expect("permanent delete should succeed");
+    mutate_location(&ctx, "em1", Relocation::PermanentDelete)
+        .expect("permanent delete should succeed");
 
-    assert_eq!(folder_of(&ctx, "em1"), None, "a confirmed permanent delete removes the message");
+    assert_eq!(
+        folder_of(&ctx, "em1"),
+        None,
+        "a confirmed permanent delete removes the message"
+    );
 }
 
 #[test]
@@ -138,7 +154,8 @@ fn confirmed_permanent_delete_skips_trash_even_when_one_exists() {
     seed_trash_folder(&ctx);
     clear_remote_identity(&ctx, "em1");
 
-    mutate_location(&ctx, "em1", Relocation::PermanentDelete).expect("permanent delete should succeed");
+    mutate_location(&ctx, "em1", Relocation::PermanentDelete)
+        .expect("permanent delete should succeed");
 
     assert_eq!(folder_of(&ctx, "em1"), None);
 }
@@ -190,7 +207,10 @@ fn trash_folder_for_skips_the_message_own_folder() {
         resolved, None,
         "A message already in Trash must not be re-targeted at Trash"
     );
-    assert_eq!(delete_target(&conn, "em1").unwrap(), DeleteTarget::AlreadyInTrash);
+    assert_eq!(
+        delete_target(&conn, "em1").unwrap(),
+        DeleteTarget::AlreadyInTrash
+    );
 }
 
 #[test]
@@ -223,8 +243,13 @@ fn placeholder_uid_still_leaves_a_message_id_addressed_delete() {
     move_into_trash(&ctx, "em1");
     {
         let conn = ctx.pool.get().unwrap();
-        conn.execute("UPDATE accounts SET password=NULL WHERE id='acc1'", []).unwrap();
-        conn.execute("UPDATE folders SET uid_validity=1234 WHERE id=?1", [TRASH_ID]).unwrap();
+        conn.execute("UPDATE accounts SET password=NULL WHERE id='acc1'", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE folders SET uid_validity=1234 WHERE id=?1",
+            [TRASH_ID],
+        )
+        .unwrap();
     }
 
     mutate_location(&ctx, "em1", Relocation::Delete).expect("delete should succeed");
@@ -246,7 +271,10 @@ fn placeholder_uid_still_leaves_a_message_id_addressed_delete() {
     );
     assert_eq!(queued[0].mutation_type, "delete");
     assert_eq!(queued[0].folder_path.as_deref(), Some("[Gmail]/Trash"));
-    assert!(!queued[0].is_dead_letter(), "an unreachable server must not count as a failed attempt");
+    assert!(
+        !queued[0].is_dead_letter(),
+        "an unreachable server must not count as a failed attempt"
+    );
     assert_eq!(queued[0].attempts(), 0);
     let payload: serde_json::Value =
         serde_json::from_str(queued[0].payload_json.as_deref().unwrap()).unwrap();
@@ -262,9 +290,12 @@ fn delivery_dead_letters_a_mutation_that_cannot_name_its_message() {
     let ctx = crate::test_support::ctx(crate::test_support::pool_with_seeded_data());
     let queued = {
         let conn = ctx.pool.get().unwrap();
-        conn.execute("UPDATE folders SET uid_validity=1234 WHERE id='fold1'", []).unwrap();
-        ferryx_mail_core::services::offline_queue::queue_mutation(&conn, "acc1", 0, "INBOX", "delete", None)
+        conn.execute("UPDATE folders SET uid_validity=1234 WHERE id='fold1'", [])
             .unwrap();
+        ferryx_mail_core::services::offline_queue::queue_mutation(
+            &conn, "acc1", 0, "INBOX", "delete", None,
+        )
+        .unwrap();
         ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1").unwrap()
     };
 
@@ -275,7 +306,8 @@ fn delivery_dead_letters_a_mutation_that_cannot_name_its_message() {
         "a mutation with neither a UID nor a Message-ID can never be delivered: {outcome:?}"
     );
     let conn = ctx.pool.get().unwrap();
-    let rows = ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1").unwrap();
+    let rows =
+        ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1").unwrap();
     assert_eq!(rows.len(), 1, "a dead letter is kept for inspection");
     assert!(rows[0].is_dead_letter());
     assert!(
@@ -291,17 +323,24 @@ fn delivery_drops_an_intent_whose_mailbox_epoch_changed() {
     let ctx = crate::test_support::ctx(crate::test_support::pool_with_seeded_data());
     let queued = {
         let conn = ctx.pool.get().unwrap();
-        conn.execute("UPDATE folders SET uid_validity=999 WHERE id='fold1'", []).unwrap();
-        ferryx_mail_core::services::offline_queue::queue_mutation(&conn, "acc1", 1, "INBOX", "star", None)
+        conn.execute("UPDATE folders SET uid_validity=999 WHERE id='fold1'", [])
             .unwrap();
+        ferryx_mail_core::services::offline_queue::queue_mutation(
+            &conn, "acc1", 1, "INBOX", "star", None,
+        )
+        .unwrap();
         // Sync then adopted a new epoch: UID 1 now names another message.
-        conn.execute("UPDATE folders SET uid_validity=1234 WHERE id='fold1'", []).unwrap();
+        conn.execute("UPDATE folders SET uid_validity=1234 WHERE id='fold1'", [])
+            .unwrap();
         ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1").unwrap()
     };
 
     let outcome = mail_replay::deliver(&ctx.pool, &ctx.credential_key, &queued[0]).unwrap();
 
-    assert!(matches!(outcome, mail_replay::Outcome::Discarded(_)), "{outcome:?}");
+    assert!(
+        matches!(outcome, mail_replay::Outcome::Discarded(_)),
+        "{outcome:?}"
+    );
     let conn = ctx.pool.get().unwrap();
     assert!(
         ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1")
@@ -310,7 +349,10 @@ fn delivery_drops_an_intent_whose_mailbox_epoch_changed() {
         "an intent from an old epoch is dropped, not retried"
     );
     assert!(
-        !ferryx_mail_core::services::offline_queue::has_pending_mail_mutation(&conn, "acc1", "INBOX", 1).unwrap(),
+        !ferryx_mail_core::services::offline_queue::has_pending_mail_mutation(
+            &conn, "acc1", "INBOX", 1
+        )
+        .unwrap(),
         "the dropped intent must stop hiding the UID from sync"
     );
 }
@@ -320,19 +362,35 @@ fn delivery_to_an_unreachable_server_is_not_counted() {
     let ctx = crate::test_support::ctx(crate::test_support::pool_with_seeded_data());
     let queued = {
         let conn = ctx.pool.get().unwrap();
-        conn.execute("UPDATE folders SET uid_validity=1234 WHERE id='fold1'", []).unwrap();
-        // Unroutable host on a closed port: connect fails without the server.
-        conn.execute("UPDATE accounts SET imap_host='127.0.0.1', imap_port=1 WHERE id='acc1'", []).unwrap();
-        ferryx_mail_core::services::offline_queue::queue_mutation(&conn, "acc1", 1, "INBOX", "star", None)
+        conn.execute("UPDATE folders SET uid_validity=1234 WHERE id='fold1'", [])
             .unwrap();
+        // Unroutable host on a closed port: connect fails without the server.
+        conn.execute(
+            "UPDATE accounts SET imap_host='127.0.0.1', imap_port=1 WHERE id='acc1'",
+            [],
+        )
+        .unwrap();
+        ferryx_mail_core::services::offline_queue::queue_mutation(
+            &conn, "acc1", 1, "INBOX", "star", None,
+        )
+        .unwrap();
         ferryx_mail_core::services::offline_queue::list_pending_mutations(&conn, "acc1").unwrap()
     };
 
     let outcome = mail_replay::deliver(&ctx.pool, &ctx.credential_key, &queued[0]).unwrap();
 
-    assert!(matches!(outcome, mail_replay::Outcome::Unreachable(_)), "{outcome:?}");
+    assert!(
+        matches!(outcome, mail_replay::Outcome::Unreachable(_)),
+        "{outcome:?}"
+    );
     let conn = ctx.pool.get().unwrap();
-    let rows = ferryx_mail_core::services::offline_queue::list_deliverable_mail_mutations(&conn, "acc1").unwrap();
+    let rows =
+        ferryx_mail_core::services::offline_queue::list_deliverable_mail_mutations(&conn, "acc1")
+            .unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].attempts(), 0, "being offline must not use up delivery attempts");
+    assert_eq!(
+        rows[0].attempts(),
+        0,
+        "being offline must not use up delivery attempts"
+    );
 }

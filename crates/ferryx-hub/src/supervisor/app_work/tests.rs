@@ -3,9 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::*;
 use crate::error::Result as HubResult;
 use crate::meta::mhc_supervisor::FleetSource;
-use crate::supervisor::panel_contract::{
-    FleetSession, PendingPrompt, SessionControl, SessionRef,
-};
+use crate::supervisor::panel_contract::{FleetSession, PendingPrompt, SessionControl, SessionRef};
 use crate::supervisor::{bind_project_host, create_project, ensure_identity};
 
 const OWNER: &str = "desktop:owner";
@@ -170,7 +168,11 @@ fn with_sessions(pool: &SqlitePool) -> (Arc<FakeControl>, AppWorkTools, Vec<Flee
         .with_gate(Arc::new(AllowFirstOption));
     (
         control,
-        AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread()).with_sessions(Arc::new(sessions)),
+        AppWorkTools::new(
+            pool.clone(),
+            crate::supervisor::SupervisorRuntime::of_test_thread(),
+        )
+        .with_sessions(Arc::new(sessions)),
         fleet,
     )
 }
@@ -192,7 +194,9 @@ fn app(turn: Option<u64>, call: WorkToolCall) -> WorkToolRequest {
 fn submit() -> WorkToolCall {
     WorkToolCall::Submit {
         title: "Write result.txt".into(),
-        requirements: vec!["result.txt contains READY | check: command [\"cargo\",\"test\"]".into()],
+        requirements: vec![
+            "result.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
+        ],
         worker: WorkerPreference::Any,
         project: None,
         cwd: None,
@@ -244,7 +248,12 @@ fn session_calls() -> Vec<WorkToolCall> {
 }
 
 fn handover_turn_seeded(owner_text: &str, mentions: Vec<SessionRef>) -> AppTurnGuard {
-    AppTurnGuard::begin_with_mentions(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "req-handover", owner_text, mentions)
+    AppTurnGuard::begin_with_mentions(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-handover",
+        owner_text,
+        mentions,
+    )
 }
 
 /// The ownership loop's pause key of one goal, as the pass reads it.
@@ -317,9 +326,12 @@ fn fleet_with(session_ref: SessionRef, host_id: &str, cwd: &str) -> Vec<FleetSes
 }
 
 fn tools_with_fleet(pool: &SqlitePool, fleet: Vec<FleetSession>) -> AppWorkTools {
-    let sessions =
-        SessionTools::new(Arc::new(FakeControl::default()), Arc::new(FakeFleet(fleet)));
-    AppWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread()).with_sessions(Arc::new(sessions))
+    let sessions = SessionTools::new(Arc::new(FakeControl::default()), Arc::new(FakeFleet(fleet)));
+    AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    )
+    .with_sessions(Arc::new(sessions))
 }
 
 /// The project question the owner currently owes, if any.

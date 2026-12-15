@@ -5,6 +5,7 @@ import {
   Pencil,
   Check,
   GripVertical,
+  Plus,
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -27,7 +28,9 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import { Popover, PopoverContent, PopoverTrigger } from "../ui/popover";
 import { useToolbarConfig } from "../../hooks/useToolbarConfig";
-import { ACTION_BY_ID, type ActionId, type ActionSpec } from "../../types/toolbar";
+import { UNDO_WINDOW_MS } from "../../hooks/useDeferredCommits";
+import { ACTION_BY_ID, ALL_ACTION_IDS, type ActionId, type ActionSpec } from "../../types/toolbar";
+import { useToast } from "../ui/Toast";
 import { useIsMobile } from "../../utils/platform";
 import { cn } from "../../lib/utils";
 
@@ -152,7 +155,8 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
   const { t } = useTranslation();
   // A phone has room for the actions' icons only; each keeps its accessible name and a 44px target.
   const isMobile = useIsMobile();
-  const { config, hideAction, moveToPrimary, moveToOverflow, setPrimary } = useToolbarConfig();
+  const { config, hideAction, moveToPrimary, moveToOverflow, setPrimary, replaceConfig } = useToolbarConfig();
+  const { toastAction } = useToast();
   const [overflowOpen, setOverflowOpen] = useState(false);
   const [editMode, setEditMode] = useState(false);
   // The phone toolbar has no Done control, so customizing ends when the width becomes a phone's.
@@ -224,6 +228,16 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
       if (activeLabel !== activeKey) return activeLabel;
     }
     return t(spec.labelKey);
+  }
+
+  /** Hiding is one click away from losing an action, so it can be undone from the toast. */
+  function hideWithUndo(id: ActionId) {
+    const previous = config;
+    hideAction(id);
+    toastAction("success", t("email.actions.hiddenToast", { action: resolveLabel(ACTION_BY_ID[id]) }), {
+      label: t("common.undo"),
+      onClick: () => replaceConfig(previous),
+    }, UNDO_WINDOW_MS);
   }
 
   function handleHorizontalDragEnd(event: DragEndEvent) {
@@ -307,12 +321,15 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
     ...config.overflow.filter((id) => handlerMap[id] !== undefined),
   ];
 
-  const a11yLabel = t("a11y.emailActions") !== "a11y.emailActions" ? t("a11y.emailActions") : "Email actions";
-  const moreLabel = t("email.actions.more") !== "email.actions.more" ? t("email.actions.more") : "More actions";
-  const editLabel = editMode
-    ? (t("email.actions.done") !== "email.actions.done" ? t("email.actions.done") : "Done")
-    : (t("email.actions.edit") !== "email.actions.edit" ? t("email.actions.edit") : "Edit");
-  const customizeLabel = t("email.actions.customize") !== "email.actions.customize" ? t("email.actions.customize") : "Customize toolbar…";
+  // Actions this message supports that are in neither zone: restorable while customizing.
+  const hiddenActions = ALL_ACTION_IDS.filter(
+    (id) => handlerMap[id] !== undefined && !config.primary.includes(id) && !config.overflow.includes(id),
+  );
+
+  const a11yLabel = t("a11y.emailActions");
+  const moreLabel = t("email.actions.more");
+  const editLabel = editMode ? t("email.actions.done") : t("email.actions.edit");
+  const customizeLabel = t("email.actions.customize");
 
   return (
     <>
@@ -345,9 +362,11 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
                     </SortablePrimary>
                     <button
                       type="button"
-                      onClick={() => hideAction(id)}
+                      onClick={() => hideWithUndo(id)}
                       aria-label={t("email.actions.hideNamed", { action: resolveLabel(ACTION_BY_ID[id]) })}
-                      className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full border border-destructive/60 bg-background text-destructive transition-colors hover:bg-destructive hover:text-destructive-foreground"
+                      title={t("email.actions.hideNamed", { action: resolveLabel(ACTION_BY_ID[id]) })}
+                      // The 20px badge gets a 44px touch area without growing visually.
+                      className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full border border-destructive/60 bg-background text-destructive transition-colors hover:bg-destructive hover:text-destructive-foreground pointer-coarse:after:absolute pointer-coarse:after:-inset-3 pointer-coarse:after:content-['']"
                     >
                       <X size={10} />
                     </button>
@@ -355,6 +374,28 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
                 ))}
               </div>
             </SortableContext>
+            {hiddenActions.length > 0 && (
+              // Hidden actions stay one click away while customizing, not only via Settings > Reset.
+              <div role="group" aria-label={t("email.actions.hiddenTitle")} className="flex flex-wrap items-center gap-1.5 border-l border-border/70 pl-3">
+                <span className="text-xs text-muted-foreground">{t("email.actions.hiddenTitle")}</span>
+                {hiddenActions.map((id) => {
+                  const label = resolveLabel(ACTION_BY_ID[id]);
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => moveToPrimary(id)}
+                      aria-label={t("email.actions.showNamed", { action: label })}
+                      title={t("email.actions.showNamed", { action: label })}
+                      className="mail-pressable flex items-center gap-1 rounded-lg border border-border/70 px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground pointer-coarse:min-h-11"
+                    >
+                      <Plus size={12} aria-hidden="true" />
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </DndContext>
         ) : (
           <>
@@ -418,7 +459,7 @@ export function EmailActionsToolbar(props: EmailActionsToolbarProps) {
             type="button"
             role="menuitem"
             onClick={() => {
-              hideAction(contextMenu.actionId);
+              hideWithUndo(contextMenu.actionId);
               setContextMenu(null);
             }}
             className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sm text-foreground hover:bg-surface-hover"

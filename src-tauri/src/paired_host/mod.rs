@@ -1,22 +1,23 @@
 //! Local daemon credential authority. Run filesystem methods on a blocking worker.
+pub mod account_reconcile;
 pub mod attach;
 pub mod client;
 pub mod direct;
 pub mod direct_autotrust;
 pub mod direct_client;
 pub mod direct_connect;
+pub mod direct_metrics;
 pub mod direct_route;
 pub mod direct_trust;
 pub mod direct_wire;
 pub mod file_read;
-pub mod file_write;
 pub mod file_tree;
+pub mod file_write;
 pub mod fleet_watcher;
-pub mod path_select;
-pub mod account_reconcile;
 pub mod inventory;
-pub mod projects;
+pub mod path_select;
 pub mod platform_view;
+pub mod projects;
 pub mod reachability;
 pub mod relay_mux;
 pub mod route_view;

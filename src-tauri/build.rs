@@ -34,13 +34,34 @@ fn validate_bundled_helpers_gate(repo_root: &std::path::Path) -> Result<(), Stri
 
     let script_path = repo_root.join("scripts/build-remote-helpers.mjs");
     if !script_path.is_file() {
-        return Err(format!("missing validation script at {}", script_path.display()));
+        return Err(format!(
+            "missing validation script at {}",
+            script_path.display()
+        ));
     }
 
-    let (binary, args) = if std::process::Command::new("bun").arg("--version").output().is_ok() {
-        ("bun", vec![script_path.to_string_lossy().to_string(), "--check-bundled".to_string(), repo_root.to_string_lossy().to_string()])
+    let (binary, args) = if std::process::Command::new("bun")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
+        (
+            "bun",
+            vec![
+                script_path.to_string_lossy().to_string(),
+                "--check-bundled".to_string(),
+                repo_root.to_string_lossy().to_string(),
+            ],
+        )
     } else {
-        ("node", vec![script_path.to_string_lossy().to_string(), "--check-bundled".to_string(), repo_root.to_string_lossy().to_string()])
+        (
+            "node",
+            vec![
+                script_path.to_string_lossy().to_string(),
+                "--check-bundled".to_string(),
+                repo_root.to_string_lossy().to_string(),
+            ],
+        )
     };
 
     let output = std::process::Command::new(binary)
@@ -51,7 +72,11 @@ fn validate_bundled_helpers_gate(repo_root: &std::path::Path) -> Result<(), Stri
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let msg = if !stderr.trim().is_empty() { stderr } else { stdout };
+        let msg = if !stderr.trim().is_empty() {
+            stderr
+        } else {
+            stdout
+        };
         return Err(format!("{msg}"));
     }
 
@@ -74,7 +99,12 @@ fn main() {
         .unwrap_or_else(|| manifest_dir.clone());
 
     let profile = std::env::var("PROFILE").unwrap_or_default();
-    let is_release = profile == "release"
+    // The helper gate guards what the desktop bundle ships. The relay/account server build
+    // (`--no-default-features --features server`) bundles no helpers, so it must not be
+    // refused a release profile over them.
+    let server_only = std::env::var_os("CARGO_FEATURE_SERVER").is_some()
+        && std::env::var_os("CARGO_FEATURE_DESKTOP").is_none();
+    let is_release = (profile == "release" && !server_only)
         || std::env::var("FERRYX_ENFORCE_HELPER_GATE").as_deref() == Ok("1");
 
     if is_release {
@@ -198,7 +228,10 @@ fn dev_ffmpeg_runtime(ffmpeg_dir: &std::path::Path) {
             let dlls: Vec<std::path::PathBuf> = entries
                 .filter_map(Result::ok)
                 .map(|entry| entry.path())
-                .filter(|path| path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dll")))
+                .filter(|path| {
+                    path.extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+                })
                 .collect();
             // OUT_DIR is <target>/[<triple>/]<profile>/build/<pkg>-<hash>/out: binaries run from
             // <profile>, test binaries from <profile>/deps, and Windows loads DLLs from the exe dir.

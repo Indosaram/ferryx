@@ -14,7 +14,10 @@
 //!   Enter submits (footer `enter submit  esc back to options …`, `hook-selector.ts:716`).
 //! * No ordinary tool approval appeared in default config (`remote-gjc.md:57,107`).
 
-use super::prompts::{bare_screen_lines, raw_screen_lines, screen_row_moves, strip_box_bars, ReferencePromptFamily, ScreenPromptCard};
+use super::prompts::{
+    bare_screen_lines, raw_screen_lines, screen_row_moves, strip_box_bars, ReferencePromptFamily,
+    ScreenPromptCard,
+};
 use super::types::{ReferenceKeyStep, ReferencePrompt, ReferencePromptKind};
 
 /// The registry id this family reads.
@@ -25,7 +28,10 @@ const CUSTOM_ROW: &str = "Other (type your own)";
 
 /// The frozen detector shape.
 pub fn detect_reference_gjc_prompt(agent: &str, screen: &str) -> Option<ReferencePrompt> {
-    (agent == REFERENCE_GJC_AGENT).then(|| parse_gjc_prompt(screen)).flatten().map(|card| card.prompt)
+    (agent == REFERENCE_GJC_AGENT)
+        .then(|| parse_gjc_prompt(screen))
+        .flatten()
+        .map(|card| card.prompt)
 }
 
 /// The ask selector, while its hint is the last line of the screen.
@@ -34,7 +40,9 @@ pub fn parse_gjc_prompt(screen: &str) -> Option<ScreenPromptCard> {
         return None;
     }
     let raw = raw_screen_lines(screen);
-    let hint = raw.iter().rposition(|line| line.trim_start().starts_with(HINT_PREFIX))?;
+    let hint = raw
+        .iter()
+        .rposition(|line| line.trim_start().starts_with(HINT_PREFIX))?;
     // Walk up over blanks and the rule under the menu, then over the barred rows.
     let mut index = hint;
     while index > 0 && !raw[index - 1].starts_with('│') {
@@ -47,11 +55,24 @@ pub fn parse_gjc_prompt(screen: &str) -> Option<ScreenPromptCard> {
     while index > 0 && raw[index - 1].starts_with('│') {
         index -= 1;
     }
-    let rows: Vec<String> = raw[index..rows_end].iter().map(|line| strip_box_bars(line)).collect();
-    let selected: Vec<usize> =
-        rows.iter().enumerate().filter(|(_, row)| row.starts_with('❯')).map(|(at, _)| at).collect();
-    let labels: Vec<String> = rows.iter().map(|row| row.trim_start_matches('❯').trim().to_string()).collect();
-    if labels.len() < 2 || labels.last().map(String::as_str) != Some(CUSTOM_ROW) || selected.len() != 1 {
+    let rows: Vec<String> = raw[index..rows_end]
+        .iter()
+        .map(|line| strip_box_bars(line))
+        .collect();
+    let selected: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.starts_with('❯'))
+        .map(|(at, _)| at)
+        .collect();
+    let labels: Vec<String> = rows
+        .iter()
+        .map(|row| row.trim_start_matches('❯').trim().to_string())
+        .collect();
+    if labels.len() < 2
+        || labels.last().map(String::as_str) != Some(CUSTOM_ROW)
+        || selected.len() != 1
+    {
         return None;
     }
     let question = raw[..index]
@@ -91,7 +112,10 @@ mod tests {
     const WORKING: &str = include_str!("fixtures/gjc/prompt/working.screen");
 
     fn pick(index: u32) -> ReferencePromptAnswer {
-        ReferencePromptAnswer { option_index: Some(index), ..Default::default() }
+        ReferencePromptAnswer {
+            option_index: Some(index),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -100,18 +124,33 @@ mod tests {
         assert_eq!(card.prompt.agent, "gjc");
         assert_eq!(card.prompt.kind, ReferencePromptKind::Question);
         assert_eq!(card.prompt.question, "Which color should I use?");
-        let labels: Vec<&str> = card.prompt.options.iter().map(|o| o.label.as_str()).collect();
+        let labels: Vec<&str> = card
+            .prompt
+            .options
+            .iter()
+            .map(|o| o.label.as_str())
+            .collect();
         assert_eq!(labels, vec!["Red", "Blue"]);
         assert_eq!(card.prompt.custom_option_index, Some(2));
-        assert_eq!(card.selected_index, Some(0), "the `❯` row is the highlighted one");
+        assert_eq!(
+            card.selected_index,
+            Some(0),
+            "the `❯` row is the highlighted one"
+        );
         // Measured: Down then Enter selected Blue.
         assert_eq!(
             card.answer_steps(&pick(1)).unwrap(),
-            vec![ReferenceKeyStep::keys(["down"]), ReferenceKeyStep::keys(["enter"])]
+            vec![
+                ReferenceKeyStep::keys(["down"]),
+                ReferenceKeyStep::keys(["enter"])
+            ]
         );
         assert_eq!(
-            card.answer_steps(&ReferencePromptAnswer { custom_text: Some("green".into()), ..Default::default() })
-                .unwrap(),
+            card.answer_steps(&ReferencePromptAnswer {
+                custom_text: Some("green".into()),
+                ..Default::default()
+            })
+            .unwrap(),
             vec![
                 ReferenceKeyStep::keys(["down"]),
                 ReferenceKeyStep::keys(["down"]),

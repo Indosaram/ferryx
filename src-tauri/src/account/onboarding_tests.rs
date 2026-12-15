@@ -30,7 +30,9 @@ impl Drop for Fixture {
 
 async fn spawn(mode: DeploymentMode) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
-    let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(tmp.path().join("mail")));
+    let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+        tmp.path().join("mail"),
+    ));
     let state = Arc::new(AccountState::new(tmp.path(), ORIGIN, mailer).with_deployment_mode(mode));
     let app = router(Arc::clone(&state));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -74,8 +76,11 @@ fn seed_user(fx: &Fixture, user_id: &str, email: &str) -> String {
 }
 
 fn seed_machine(fx: &Fixture, owner: &str, machine_id: &str, public_key: &str) {
-    let (owner, machine_id, public_key) =
-        (owner.to_string(), machine_id.to_string(), public_key.to_string());
+    let (owner, machine_id, public_key) = (
+        owner.to_string(),
+        machine_id.to_string(),
+        public_key.to_string(),
+    );
     fx.state
         .mutate(|store| {
             store.machines.insert(
@@ -130,7 +135,13 @@ async fn get(fx: &Fixture, path: &str, token: &str) -> (u16, Value) {
 }
 
 async fn issue_key(fx: &Fixture, token: &str) -> (u16, Value) {
-    post(fx, "/api/account/v1/install-keys", Some(token), json!({ "label": "ci box" })).await
+    post(
+        fx,
+        "/api/account/v1/install-keys",
+        Some(token),
+        json!({ "label": "ci box" }),
+    )
+    .await
 }
 
 /// Full enroll over the wire: challenge, signed request, enroll.
@@ -216,7 +227,13 @@ async fn lookup(fx: &Fixture, token: &str, user_code: &str) -> (u16, Value) {
     .await
 }
 
-async fn decide(fx: &Fixture, token: &str, request_id: &str, user_code: &str, verb: &str) -> (u16, Value) {
+async fn decide(
+    fx: &Fixture,
+    token: &str,
+    request_id: &str,
+    user_code: &str,
+    verb: &str,
+) -> (u16, Value) {
     post(
         fx,
         &format!("/api/account/v1/machine-requests/{request_id}/{verb}"),
@@ -261,7 +278,10 @@ async fn install_key_issue_then_enroll_succeeds_and_records_consumption() {
         issued["installCommand"]["sh"],
         format!("curl -fsSL {ORIGIN}/install.sh | sh -s -- --key {key}")
     );
-    assert!(issued["installCommand"]["ps1"].as_str().unwrap().contains(&key));
+    assert!(issued["installCommand"]["ps1"]
+        .as_str()
+        .unwrap()
+        .contains(&key));
     let expires_at = issued["expiresAt"].as_u64().unwrap();
     assert!(expires_at > now_secs() + 3500 && expires_at <= now_secs() + 3600);
 
@@ -317,7 +337,10 @@ async fn expired_install_key_is_401_and_deleted() {
     let (status, body) = enroll(&fx, &identity("mach-exp", 44), &key).await;
     assert_eq!(status, 401, "{body}");
     assert_eq!(body["code"], "INSTALL_KEY_EXPIRED");
-    assert!(install_key_row(&fx, &key).is_none(), "expired key row is deleted");
+    assert!(
+        install_key_row(&fx, &key).is_none(),
+        "expired key row is deleted"
+    );
 
     let (status, body) = enroll(&fx, &identity("mach-unknown", 45), "fxk_unknown").await;
     assert_eq!(status, 401, "{body}");
@@ -330,7 +353,12 @@ async fn install_key_enrolls_into_issuer_and_refuses_machine_owned_by_another_ac
     let token_a = seed_user(&fx, "user-a", "a@test.local");
     seed_user(&fx, "user-b", "b@test.local");
     let owned_by_b = identity("mach-of-b", 46);
-    seed_machine(&fx, "user-b", &owned_by_b.machine_id, &owned_by_b.public_key);
+    seed_machine(
+        &fx,
+        "user-b",
+        &owned_by_b.machine_id,
+        &owned_by_b.public_key,
+    );
 
     let (_, issued) = issue_key(&fx, &token_a).await;
     let key = issued["key"].as_str().unwrap().to_string();
@@ -395,7 +423,10 @@ async fn install_key_list_never_returns_the_key_and_requires_auth() {
     assert_eq!(status, 200, "{list}");
     let raw = list.to_string();
     assert!(!raw.contains(&key), "list must not leak the key: {raw}");
-    assert!(!raw.contains(&hash), "list must not leak the key hash: {raw}");
+    assert!(
+        !raw.contains(&hash),
+        "list must not leak the key hash: {raw}"
+    );
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(list[0]["keyId"], issued["keyId"]);
     assert_eq!(list[0]["label"], "ci box");
@@ -404,8 +435,14 @@ async fn install_key_list_never_returns_the_key_and_requires_auth() {
     let (_, foreign) = get(&fx, "/api/account/v1/install-keys", &other).await;
     assert_eq!(foreign.as_array().unwrap().len(), 0, "keys are per user");
 
-    let (status, body) =
-        send(&fx, reqwest::Method::GET, "/api/account/v1/install-keys", None, None).await;
+    let (status, body) = send(
+        &fx,
+        reqwest::Method::GET,
+        "/api/account/v1/install-keys",
+        None,
+        None,
+    )
+    .await;
     assert_eq!(status, 401, "{body}");
     let (status, body) = post(&fx, "/api/account/v1/install-keys", None, json!({})).await;
     assert_eq!(status, 401, "{body}");
@@ -433,7 +470,10 @@ async fn billing_plan_limit_refuses_issue_early_and_does_not_consume_on_enroll()
     assert_eq!(status, 402, "{body}");
     assert_eq!(body["code"], "PLAN_LIMIT_REACHED");
     let row = install_key_row(&fx, &key).expect("refused key is kept");
-    assert!(row.consumed_at.is_none(), "plan-limit refusal does not consume the key");
+    assert!(
+        row.consumed_at.is_none(),
+        "plan-limit refusal does not consume the key"
+    );
 }
 
 #[tokio::test]
@@ -451,12 +491,18 @@ async fn machine_request_lookup_approve_poll_once_then_enroll() {
     );
     assert_eq!(created["expiresIn"], 900);
     assert_eq!(created["interval"], 3);
-    assert!(crate::account::machine_requests::normalize_user_code(&user_code).as_deref()
-        == Some(user_code.as_str()));
+    assert!(
+        crate::account::machine_requests::normalize_user_code(&user_code).as_deref()
+            == Some(user_code.as_str())
+    );
 
     let (status, pending) = get(&fx, "/api/account/v1/machine-requests", &token).await;
     assert_eq!(status, 200, "{pending}");
-    assert_eq!(pending.as_array().unwrap().len(), 1, "email hint routes the request");
+    assert_eq!(
+        pending.as_array().unwrap().len(),
+        1,
+        "email hint routes the request"
+    );
 
     let (status, view) = lookup(&fx, &token, &user_code.to_lowercase()).await;
     assert_eq!(status, 200, "{view}");
@@ -478,18 +524,33 @@ async fn machine_request_lookup_approve_poll_once_then_enroll() {
     let code = polled["enrollmentCode"].as_str().unwrap().to_string();
     // `ferryx-cli up` saves the approver's session with the code, so the daemon can pair to
     // the supervisor holder without a user-exported session.
-    let session = polled["sessionToken"].as_str().expect("the approver's session comes with the code").to_string();
+    let session = polled["sessionToken"]
+        .as_str()
+        .expect("the approver's session comes with the code")
+        .to_string();
     let (status, machines) = get(&fx, "/api/account/v1/machines", &session).await;
-    assert_eq!(status, 200, "the delivered session authenticates as the approver: {machines}");
+    assert_eq!(
+        status, 200,
+        "the delivered session authenticates as the approver: {machines}"
+    );
 
     reset_poll_pacing(&fx);
     let (status, again) = poll(&fx, &device_code).await;
     assert_eq!(status, 400, "{again}");
-    assert!(again.get("enrollmentCode").is_none(), "the code is delivered once");
-    assert!(again.get("sessionToken").is_none(), "the session is delivered once");
+    assert!(
+        again.get("enrollmentCode").is_none(),
+        "the code is delivered once"
+    );
+    assert!(
+        again.get("sessionToken").is_none(),
+        "the session is delivered once"
+    );
     let store = fx.state.load().unwrap();
     assert!(
-        store.machine_requests.values().all(|r| r.enrollment_code.is_none()),
+        store
+            .machine_requests
+            .values()
+            .all(|r| r.enrollment_code.is_none()),
         "the plaintext code is cleared after delivery"
     );
     assert!(
@@ -514,7 +575,15 @@ async fn foreign_approver_with_email_hint_is_403() {
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["code"], "MACHINE_REQUEST_FOREIGN_ACCOUNT");
 
-    let request_id = fx.state.load().unwrap().machine_requests.keys().next().unwrap().clone();
+    let request_id = fx
+        .state
+        .load()
+        .unwrap()
+        .machine_requests
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
     let (status, body) = decide(&fx, &intruder, &request_id, &user_code, "approve").await;
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["code"], "MACHINE_REQUEST_FOREIGN_ACCOUNT");
@@ -601,7 +670,10 @@ async fn denied_machine_request_polls_denied() {
     assert_eq!(status, 200, "{polled}");
     assert_eq!(polled["status"], "denied");
     assert!(polled.get("enrollmentCode").is_none());
-    assert!(polled.get("sessionToken").is_none(), "a denied machine gets no session");
+    assert!(
+        polled.get("sessionToken").is_none(),
+        "a denied machine gets no session"
+    );
 }
 
 #[tokio::test]
@@ -651,7 +723,12 @@ async fn machine_request_create_validates_and_rate_limits_per_ip() {
     assert_eq!(status, 400, "{body}");
 
     for index in 0..10u8 {
-        create_request(&fx, &identity(&format!("mach-rate-{index}"), 60 + index), None).await;
+        create_request(
+            &fx,
+            &identity(&format!("mach-rate-{index}"), 60 + index),
+            None,
+        )
+        .await;
     }
     let machine = identity("mach-rate-x", 90);
     let response = http()
@@ -738,15 +815,24 @@ fn onboarding_records_round_trip_through_sqlite() {
         enrollment_code: Some("plain".into()),
         last_polled_at: Some(9),
     };
-    store.enrollment_codes.insert("key-hash".into(), key.clone());
-    store.enrollment_codes.insert("bound-hash".into(), bound.clone());
-    store.machine_requests.insert("mreq_1".into(), request.clone());
+    store
+        .enrollment_codes
+        .insert("key-hash".into(), key.clone());
+    store
+        .enrollment_codes
+        .insert("bound-hash".into(), bound.clone());
+    store
+        .machine_requests
+        .insert("mreq_1".into(), request.clone());
     store.save(dir.path()).unwrap();
 
     let loaded = AccountStore::load(dir.path()).unwrap();
     assert_eq!(loaded.enrollment_codes.get("key-hash"), Some(&key));
     assert_eq!(loaded.enrollment_codes.get("bound-hash"), Some(&bound));
-    assert_eq!(loaded.enrollment_codes.get("bound-hash").unwrap().kind, "code");
+    assert_eq!(
+        loaded.enrollment_codes.get("bound-hash").unwrap().kind,
+        "code"
+    );
     assert_eq!(loaded.machine_requests.get("mreq_1"), Some(&request));
 }
 
@@ -757,7 +843,8 @@ fn onboarding_records_round_trip_through_sqlite() {
 #[tokio::test]
 async fn login_keeps_an_enrollment_of_the_same_owner_and_enrolls_otherwise() {
     use crate::account::enroll_client::{
-        finish_login_at, AccountEnrollmentRecord, DeviceAuthApproval, ACCOUNT_ENROLLMENT_FILE, ACCOUNT_SESSION_FILE,
+        finish_login_at, AccountEnrollmentRecord, DeviceAuthApproval, ACCOUNT_ENROLLMENT_FILE,
+        ACCOUNT_SESSION_FILE,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     let fx = spawn(DeploymentMode::SelfHost).await;
@@ -772,7 +859,10 @@ async fn login_keeps_an_enrollment_of_the_same_owner_and_enrolls_otherwise() {
         enrollment_epoch: "1".into(),
         enrolled_at: 1,
     };
-    let fresh = AccountEnrollmentRecord { enrollment_epoch: "2".into(), ..enrolled.clone() };
+    let fresh = AccountEnrollmentRecord {
+        enrollment_epoch: "2".into(),
+        ..enrolled.clone()
+    };
     let approval = |session: &str| DeviceAuthApproval {
         enrollment_code: "unused-code".into(),
         session_token: Some(session.to_owned()),
@@ -789,37 +879,66 @@ async fn login_keeps_an_enrollment_of_the_same_owner_and_enrolls_otherwise() {
     let record_path = dir.path().join(ACCOUNT_ENROLLMENT_FILE);
     crate::remote::auth::write_private_json(&record_path, &enrolled).unwrap();
     let before = std::fs::read(&record_path).unwrap();
-    let login = finish_login_at(dir.path(), &format!("{}/", fx.url), &approval(&owner), enroll).await.unwrap();
+    let login = finish_login_at(
+        dir.path(),
+        &format!("{}/", fx.url),
+        &approval(&owner),
+        enroll,
+    )
+    .await
+    .unwrap();
     assert!(login.kept_enrollment);
     assert_eq!(enrolls.load(Ordering::SeqCst), 0, "no re-enrollment");
-    assert_eq!(std::fs::read(&record_path).unwrap(), before, "the enrollment record is unchanged");
+    assert_eq!(
+        std::fs::read(&record_path).unwrap(),
+        before,
+        "the enrollment record is unchanged"
+    );
     assert_eq!(login.record.enrollment_epoch, "1", "the epoch is unchanged");
     assert!(matches!(login.session_saved, Some(Ok(()))));
-    let saved = crate::account::enroll_client::load_account_session_at(&dir.path().join(ACCOUNT_SESSION_FILE)).unwrap();
+    let saved = crate::account::enroll_client::load_account_session_at(
+        &dir.path().join(ACCOUNT_SESSION_FILE),
+    )
+    .unwrap();
     assert_eq!(saved.session_token, owner);
 
     // Enrolled, but the login was approved by another owner: enrolled again.
-    let login = finish_login_at(dir.path(), &fx.url, &approval(&stranger), enroll).await.unwrap();
+    let login = finish_login_at(dir.path(), &fx.url, &approval(&stranger), enroll)
+        .await
+        .unwrap();
     assert!(!login.kept_enrollment);
     assert_eq!(enrolls.load(Ordering::SeqCst), 1);
 
     // An older account service sends no session: ownership cannot be checked, so it enrolls.
-    let no_session = DeviceAuthApproval { enrollment_code: "unused-code".into(), session_token: None };
-    let login = finish_login_at(dir.path(), &fx.url, &no_session, enroll).await.unwrap();
+    let no_session = DeviceAuthApproval {
+        enrollment_code: "unused-code".into(),
+        session_token: None,
+    };
+    let login = finish_login_at(dir.path(), &fx.url, &no_session, enroll)
+        .await
+        .unwrap();
     assert!(!login.kept_enrollment);
     assert!(login.session_saved.is_none());
     assert_eq!(enrolls.load(Ordering::SeqCst), 2);
 
     // The ownership check fails (the account refuses the session): the login fails closed,
     // without re-enrolling and with the record untouched.
-    let error = finish_login_at(dir.path(), &fx.url, &approval("unknown-session"), enroll).await.unwrap_err();
+    let error = finish_login_at(dir.path(), &fx.url, &approval("unknown-session"), enroll)
+        .await
+        .unwrap_err();
     assert_eq!(error.status, 401, "{error}");
-    assert_eq!(enrolls.load(Ordering::SeqCst), 2, "no re-enrollment on a failed check");
+    assert_eq!(
+        enrolls.load(Ordering::SeqCst),
+        2,
+        "no re-enrollment on a failed check"
+    );
     assert_eq!(std::fs::read(&record_path).unwrap(), before);
 
     // Not enrolled: enrolled, and the session saved.
     let empty = tempfile::tempdir().unwrap();
-    let login = finish_login_at(empty.path(), &fx.url, &approval(&owner), enroll).await.unwrap();
+    let login = finish_login_at(empty.path(), &fx.url, &approval(&owner), enroll)
+        .await
+        .unwrap();
     assert!(!login.kept_enrollment);
     assert_eq!(enrolls.load(Ordering::SeqCst), 3);
     assert_eq!(login.record.enrollment_epoch, "2");
@@ -827,9 +946,18 @@ async fn login_keeps_an_enrollment_of_the_same_owner_and_enrolls_otherwise() {
 
     // Enrolled at another origin: enrolled at this one.
     let elsewhere = tempfile::tempdir().unwrap();
-    let other_origin = AccountEnrollmentRecord { account_origin: "https://other.test".into(), ..enrolled.clone() };
-    crate::remote::auth::write_private_json(&elsewhere.path().join(ACCOUNT_ENROLLMENT_FILE), &other_origin).unwrap();
-    let login = finish_login_at(elsewhere.path(), &fx.url, &approval(&owner), enroll).await.unwrap();
+    let other_origin = AccountEnrollmentRecord {
+        account_origin: "https://other.test".into(),
+        ..enrolled.clone()
+    };
+    crate::remote::auth::write_private_json(
+        &elsewhere.path().join(ACCOUNT_ENROLLMENT_FILE),
+        &other_origin,
+    )
+    .unwrap();
+    let login = finish_login_at(elsewhere.path(), &fx.url, &approval(&owner), enroll)
+        .await
+        .unwrap();
     assert!(!login.kept_enrollment);
     assert_eq!(enrolls.load(Ordering::SeqCst), 4);
 }

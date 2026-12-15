@@ -15,7 +15,10 @@ pub enum PtyError {
     IoError(String),
 
     #[error("PTY input failed after {bytes_written} bytes: {message}")]
-    InputError { bytes_written: usize, message: String },
+    InputError {
+        bytes_written: usize,
+        message: String,
+    },
 
     #[error(transparent)]
     RemoteInput(#[from] remote::RemoteFailure),
@@ -58,9 +61,7 @@ impl PtyError {
     ///
     /// The second arm is not retryable and is not "unknown": the daemon cannot know its own
     /// reservation count, so the create is refused rather than admitted against a guess.
-    pub fn from_admission_refusal(
-        refusal: admission_store::AdmissionRefusal,
-    ) -> Self {
+    pub fn from_admission_refusal(refusal: admission_store::AdmissionRefusal) -> Self {
         match refusal {
             admission_store::AdmissionRefusal::Capacity(error) => error,
             admission_store::AdmissionRefusal::StoreUnusable(error) => {
@@ -70,8 +71,8 @@ impl PtyError {
     }
 }
 
-pub(crate) mod foreground;
 pub mod admission_store;
+pub(crate) mod foreground;
 pub mod manual_ssh;
 pub(crate) mod metrics;
 pub mod output_hub;
@@ -86,11 +87,11 @@ pub mod pty;
 pub(crate) mod qa_liveness;
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
 pub use qa_liveness::run_exact_pid_probe;
+pub(crate) mod continue_startup;
 pub mod remote;
 #[cfg(test)]
 mod remote_runtime_tests;
 pub mod remote_status_key;
-pub(crate) mod continue_startup;
 pub(crate) mod resume_cwd;
 pub mod screen_mirror;
 pub mod scrollback_budget;
@@ -110,8 +111,10 @@ pub use scrollback_budget::*;
 pub use service::*;
 pub use session::*;
 pub use shell::*;
-pub use suspension::{ActuationReceipt, StopGuarantee, SuspensionError, SuspensionSource, SuspensionTarget,
-    classify_stop_source, resume_owned, stop_for_owned_suspension};
+pub use suspension::{
+    classify_stop_source, resume_owned, stop_for_owned_suspension, ActuationReceipt, StopGuarantee,
+    SuspensionError, SuspensionSource, SuspensionTarget,
+};
 
 /// The retained-scrollback ceiling a freshly created native terminal starts with, before the
 /// output hub narrows it to its session's share. `create_native_terminal` sets the byte option to

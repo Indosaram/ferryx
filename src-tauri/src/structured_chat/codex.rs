@@ -46,9 +46,19 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// One inbound app-server frame, already classified.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum InboundFrame {
-    Notification { method: String, params: Value },
-    ServerRequest { id: Value, method: String, params: Value },
-    Response { id: Value, result: Result<Value, WireError> },
+    Notification {
+        method: String,
+        params: Value,
+    },
+    ServerRequest {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Response {
+        id: Value,
+        result: Result<Value, WireError>,
+    },
     Malformed,
 }
 
@@ -79,8 +89,15 @@ pub(crate) fn classify_frame(line: &str) -> InboundFrame {
         .map(str::to_owned);
     let id = object.get("id").cloned().filter(|id| !id.is_null());
     match (method, id, object.get("result"), object.get("error")) {
-        (Some(method), Some(id), _, _) => InboundFrame::ServerRequest { id, method, params: object.get("params").cloned().unwrap_or(Value::Null) },
-        (Some(method), None, _, _) => InboundFrame::Notification { method, params: object.get("params").cloned().unwrap_or(Value::Null) },
+        (Some(method), Some(id), _, _) => InboundFrame::ServerRequest {
+            id,
+            method,
+            params: object.get("params").cloned().unwrap_or(Value::Null),
+        },
+        (Some(method), None, _, _) => InboundFrame::Notification {
+            method,
+            params: object.get("params").cloned().unwrap_or(Value::Null),
+        },
         (None, Some(id), result, error) => {
             let result = match (result, error) {
                 (Some(result), _) => Ok(result.clone()),
@@ -342,7 +359,9 @@ pub async fn discover_models_with_commands(
                 }
             }
             Ok(Err(error)) => {
-                return Err(StructuredChatError::Provider(format!("model probe: {error}")));
+                return Err(StructuredChatError::Provider(format!(
+                    "model probe: {error}"
+                )));
             }
             Err(_) => return Err(StructuredChatError::Provider("model probe failed".into())),
         }
@@ -372,15 +391,9 @@ pub async fn discover_models_with_commands(
 
 /// Codex's exact permission-mode → approval/sandbox defaults, read from t3code
 /// `apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts::codexRuntimeModeTurnDefaults`.
-pub fn runtime_mode_turn_defaults(
-    mode: PermissionMode,
-) -> (Value, &'static str, Value) {
+pub fn runtime_mode_turn_defaults(mode: PermissionMode) -> (Value, &'static str, Value) {
     match mode {
-        PermissionMode::Supervised => (
-            json!("untrusted"),
-            "user",
-            json!({"type": "readOnly"}),
-        ),
+        PermissionMode::Supervised => (json!("untrusted"), "user", json!({"type": "readOnly"})),
         PermissionMode::AutoAcceptEdits => (
             json!("on-request"),
             "user",
@@ -499,7 +512,9 @@ fn turn_start_params(
     text: &str,
     attachments: &[String],
 ) -> Value {
-    let mode = settings.permission_mode.unwrap_or(PermissionMode::FullAccess);
+    let mode = settings
+        .permission_mode
+        .unwrap_or(PermissionMode::FullAccess);
     let (approval_policy, approvals_reviewer, sandbox_policy) = runtime_mode_turn_defaults(mode);
     let mut params = json!({
         "threadId": thread_id,
@@ -537,9 +552,16 @@ pub(crate) fn notification_events(
     params: &Value,
     buffers: &mut DeltaBuffers,
 ) -> Vec<ProviderEvent> {
-    let turn_id = params.get("turnId").and_then(Value::as_str).map(str::to_owned);
+    let turn_id = params
+        .get("turnId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let item = params.get("item");
-    let item_id = || item.and_then(|item| item.get("id")).and_then(Value::as_str).map(str::to_owned);
+    let item_id = || {
+        item.and_then(|item| item.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
     match method {
         "item/started" => {
             // The store stamps the user part itself when the turn starts (and on steer), so the
@@ -656,7 +678,10 @@ pub(crate) fn notification_events(
                                 .and_then(Value::as_str)
                                 .map(str::to_owned)
                                 .or(Some(buffer)),
-                            exit_code: item.get("exitCode").and_then(Value::as_i64).map(|v| v as i32),
+                            exit_code: item
+                                .get("exitCode")
+                                .and_then(Value::as_i64)
+                                .map(|v| v as i32),
                             duration_ms: item.get("durationMs").and_then(Value::as_i64),
                         },
                     })]
@@ -670,15 +695,15 @@ pub(crate) fn notification_events(
                             id: id.unwrap_or_default(),
                             name: format!("{server}/{tool}"),
                             status: named_status(
-                                item.get("status").and_then(Value::as_str).unwrap_or("completed"),
+                                item.get("status")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("completed"),
                             ),
                             output: item
                                 .pointer("/result/content/0/text")
                                 .and_then(Value::as_str)
                                 .map(str::to_owned)
-                                .or_else(|| {
-                                    item.get("error").map(|error| error.to_string())
-                                }),
+                                .or_else(|| item.get("error").map(|error| error.to_string())),
                             exit_code: None,
                             duration_ms: item.get("durationMs").and_then(Value::as_i64),
                         },
@@ -697,11 +722,6 @@ pub(crate) fn notification_events(
                                         .unwrap_or_default()
                                         .to_owned(),
                                     kind: patch_kind(row.get("kind")),
-                                    diff: row
-                                        .get("diff")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or_default()
-                                        .to_owned(),
                                 })
                                 .collect()
                         })
@@ -711,7 +731,9 @@ pub(crate) fn notification_events(
                         payload: PartKind::FileChange {
                             id: id.unwrap_or_default(),
                             status: named_status(
-                                item.get("status").and_then(Value::as_str).unwrap_or("completed"),
+                                item.get("status")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("completed"),
                             ),
                             changes,
                         },
@@ -737,13 +759,22 @@ pub(crate) fn notification_events(
             vec![ProviderEvent::Part(PartDraft {
                 turn_id: turn_id.clone(),
                 payload: PartKind::Usage {
-                    total_tokens: usage.get("totalTokens").and_then(Value::as_u64).unwrap_or(0),
-                    input_tokens: usage.get("inputTokens").and_then(Value::as_u64).unwrap_or(0),
+                    total_tokens: usage
+                        .get("totalTokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    input_tokens: usage
+                        .get("inputTokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
                     cached_input_tokens: usage
                         .get("cachedInputTokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0),
-                    output_tokens: usage.get("outputTokens").and_then(Value::as_u64).unwrap_or(0),
+                    output_tokens: usage
+                        .get("outputTokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
                     context_window: params
                         .get("tokenUsage")
                         .and_then(|usage| usage.get("modelContextWindow"))
@@ -800,7 +831,11 @@ fn named_status(raw: &str) -> super::types::ToolCallStatus {
 }
 
 fn command_status(item: &Value) -> super::types::ToolCallStatus {
-    named_status(item.get("status").and_then(Value::as_str).unwrap_or("completed"))
+    named_status(
+        item.get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("completed"),
+    )
 }
 
 fn patch_kind(kind: Option<&Value>) -> String {
@@ -864,11 +899,7 @@ impl ConnectionIo {
     }
 
     /// One request/response round trip with the shared timeout, keeping the wire error's code.
-    async fn request_wire(
-        &self,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, WireError> {
+    async fn request_wire(&self, method: &str, params: Value) -> Result<Value, WireError> {
         let id = self.next_request_id().await;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
@@ -950,7 +981,10 @@ struct ClosedWriter;
 #[async_trait::async_trait]
 impl AppServerWriter for ClosedWriter {
     async fn send_line(&mut self, _line: String) -> io::Result<()> {
-        Err(io::Error::new(io::ErrorKind::BrokenPipe, "app-server closed"))
+        Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "app-server closed",
+        ))
     }
 }
 
@@ -1041,12 +1075,18 @@ async fn run_reader(
                     },
                 );
                 let event = ProviderEvent::Part(PartDraft {
-                    turn_id: params.get("turnId").and_then(Value::as_str).map(str::to_owned),
+                    turn_id: params
+                        .get("turnId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                     payload: PartKind::ApprovalRequest {
                         request_id: key,
                         kind: kind.to_owned(),
                         summary: approval_summary(&method, &params),
-                        reason: params.get("reason").and_then(Value::as_str).map(str::to_owned),
+                        reason: params
+                            .get("reason")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
                         answered: false,
                     },
                 });
@@ -1086,10 +1126,7 @@ async fn run_reader(
                         // has no server request to resolve.
                         io.purge_turn_approvals(&turn_id).await;
                         let error = turn_error_message(turn);
-                        let _ = events.send(ProviderEvent::TurnCompleted {
-                            turn_id,
-                            error,
-                        });
+                        let _ = events.send(ProviderEvent::TurnCompleted { turn_id, error });
                     }
                     "process/exited" => {
                         let _ = events.send(ProviderEvent::Ended {
@@ -1099,15 +1136,16 @@ async fn run_reader(
                     _ => {}
                 }
                 let completed_agent_id = (method == "item/completed"
-                    && params.pointer("/item/type").and_then(Value::as_str) == Some("agentMessage"))
-                    .then(|| {
-                        params
-                            .pointer("/item/id")
-                            .and_then(Value::as_str)
-                            .filter(|id| !id.is_empty())
-                            .map(str::to_owned)
-                    })
-                    .flatten();
+                    && params.pointer("/item/type").and_then(Value::as_str)
+                        == Some("agentMessage"))
+                .then(|| {
+                    params
+                        .pointer("/item/id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                })
+                .flatten();
                 for event in notification_events(&method, &params, &mut buffers) {
                     if !dedupe_agent_event(
                         &event,
@@ -1218,8 +1256,9 @@ impl CodexProvider {
         events: mpsc::UnboundedSender<ProviderEvent>,
     ) -> Result<Self, StructuredChatError> {
         let argv = app_server_argv();
-        let transport = ChildAppServer::spawn(&argv, &cwd)
-            .map_err(|error| StructuredChatError::Provider(format!("codex spawn failed: {error}")))?;
+        let transport = ChildAppServer::spawn(&argv, &cwd).map_err(|error| {
+            StructuredChatError::Provider(format!("codex spawn failed: {error}"))
+        })?;
         Ok(Self::new(Box::new(transport), cwd, events))
     }
 
@@ -1263,7 +1302,6 @@ impl CodexProvider {
         self.io.request("initialize", initialize_params()).await?;
         self.io.notify("initialized", json!({})).await
     }
-
 }
 
 #[async_trait::async_trait]
@@ -1297,7 +1335,10 @@ impl StructuredProvider for CodexProvider {
             None => {
                 let result = self
                     .io
-                    .request("thread/start", thread_start_params(&self.cwd, model, "startup"))
+                    .request(
+                        "thread/start",
+                        thread_start_params(&self.cwd, model, "startup"),
+                    )
                     .await?;
                 result
                     .pointer("/thread/id")
@@ -1391,7 +1432,10 @@ impl StructuredProvider for CodexProvider {
     async fn clear(&self) -> Result<String, StructuredChatError> {
         let result = self
             .io
-            .request("thread/start", thread_start_params(&self.cwd, None, "clear"))
+            .request(
+                "thread/start",
+                thread_start_params(&self.cwd, None, "clear"),
+            )
             .await?;
         let thread_id = result
             .pointer("/thread/id")
@@ -1516,14 +1560,18 @@ mod tests {
 
     impl ExitHandle {
         fn exit(&self) {
-            let _ = self.0.0.lock().expect("sink lock").take();
+            let _ = self.0 .0.lock().expect("sink lock").take();
         }
     }
 
     /// Builds the transport, the receiver of everything the provider writes, and an exit handle.
     fn fake_transport(
         script: Vec<Step>,
-    ) -> (Box<dyn AppServerTransport>, UnboundedReceiver<String>, ExitHandle) {
+    ) -> (
+        Box<dyn AppServerTransport>,
+        UnboundedReceiver<String>,
+        ExitHandle,
+    ) {
         let (written, written_rx) = mpsc::unbounded_channel();
         let (inbound, inbound_rx) = mpsc::unbounded_channel();
         let sink = InboundSink(std::sync::Arc::new(std::sync::Mutex::new(Some(inbound))));
@@ -1569,9 +1617,11 @@ mod tests {
     #[async_trait::async_trait]
     impl AppServerReader for FakeReader {
         async fn read_line(&mut self) -> io::Result<Option<String>> {
-            self.0.recv().await.map(Some).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::UnexpectedEof, "script exhausted")
-            })
+            self.0
+                .recv()
+                .await
+                .map(Some)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "script exhausted"))
         }
     }
 
@@ -1667,7 +1717,6 @@ mod tests {
         }
     }
 
-
     #[tokio::test]
     async fn start_handshakes_and_starts_a_thread() {
         let mut harness = Harness::new(vec![
@@ -1715,7 +1764,11 @@ mod tests {
             inbound_response(1, "initialize", json!({})),
             inbound_response(2, "thread/resume", json!({"thread": {"id": "th-resume"}})),
         ]);
-        let thread = harness.provider.start(Some("th-resume".into())).await.unwrap();
+        let thread = harness
+            .provider
+            .start(Some("th-resume".into()))
+            .await
+            .unwrap();
         assert_eq!(thread, "th-resume");
         let frames = harness.outbound().await;
         assert_eq!(frames[2]["method"], "thread/resume");
@@ -1736,7 +1789,13 @@ mod tests {
         let frames = harness.outbound().await;
         // A live connection is already initialized: codex answers a second `initialize` with
         // `Already initialized`, so `/clear` must go straight to `thread/start`.
-        assert_eq!(frames.iter().filter(|f| f["method"] == "initialize").count(), 1);
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| f["method"] == "initialize")
+                .count(),
+            1
+        );
         assert_eq!(frames[3]["method"], "thread/start");
         assert_eq!(frames[3]["params"]["sessionStartSource"], "clear");
     }
@@ -1766,7 +1825,11 @@ mod tests {
         started(&harness).await;
         let turn = harness
             .provider
-            .turn("hello".into(), Vec::new(), &settings(PermissionMode::FullAccess))
+            .turn(
+                "hello".into(),
+                Vec::new(),
+                &settings(PermissionMode::FullAccess),
+            )
             .await
             .unwrap();
         assert_eq!(turn.turn_id, "turn-1");
@@ -1777,7 +1840,10 @@ mod tests {
         assert_eq!(params["model"], "gpt-5.1-codex");
         assert_eq!(params["effort"], "medium");
         assert_eq!(params["approvalsReviewer"], "user");
-        assert_eq!(params["approvalPolicy"]["granular"]["sandbox_approval"], false);
+        assert_eq!(
+            params["approvalPolicy"]["granular"]["sandbox_approval"],
+            false
+        );
         assert_eq!(params["sandboxPolicy"]["type"], "dangerFullAccess");
         assert_eq!(params["input"][0]["type"], "text");
         assert_eq!(params["input"][0]["text"], "hello");
@@ -1785,8 +1851,7 @@ mod tests {
 
     #[test]
     fn runtime_mode_mapping_matches_t3code_byte_for_byte() {
-        let (policy, reviewer, sandbox) =
-            runtime_mode_turn_defaults(PermissionMode::Supervised);
+        let (policy, reviewer, sandbox) = runtime_mode_turn_defaults(PermissionMode::Supervised);
         assert_eq!(policy, json!("untrusted"));
         assert_eq!(reviewer, "user");
         assert_eq!(sandbox, json!({"type": "readOnly"}));
@@ -1939,7 +2004,11 @@ mod tests {
             inbound_response(5, "thread/revert", json!({"thread": {"id": "th-1"}})),
         ]);
         started(&harness).await;
-        harness.provider.steer("turn-1", "go left".into()).await.unwrap();
+        harness
+            .provider
+            .steer("turn-1", "go left".into())
+            .await
+            .unwrap();
         harness.provider.interrupt("turn-1").await.unwrap();
         harness.provider.rollback("turn-1").await.unwrap();
         let frames = harness.outbound().await;
@@ -1967,7 +2036,18 @@ mod tests {
         started(&harness).await;
         let mut request_id = String::new();
         while let Some(event) = harness.events.recv().await {
-            if let ProviderEvent::Part(PartDraft { payload: PartKind::ApprovalRequest { request_id: id, kind, summary, reason, .. }, .. }) = event {
+            if let ProviderEvent::Part(PartDraft {
+                payload:
+                    PartKind::ApprovalRequest {
+                        request_id: id,
+                        kind,
+                        summary,
+                        reason,
+                        ..
+                    },
+                ..
+            }) = event
+            {
                 assert_eq!(kind, "command");
                 assert_eq!(summary, "rm -rf /");
                 assert_eq!(reason.as_deref(), Some("sandbox escape"));
@@ -2048,7 +2128,9 @@ mod tests {
             InboundFrame::Notification { .. }
         ));
         assert!(matches!(
-            classify_frame("{\"id\":900,\"method\":\"item/commandExecution/requestApproval\",\"params\":{}}"),
+            classify_frame(
+                "{\"id\":900,\"method\":\"item/commandExecution/requestApproval\",\"params\":{}}"
+            ),
             InboundFrame::ServerRequest { .. }
         ));
         assert!(matches!(
@@ -2059,7 +2141,10 @@ mod tests {
             classify_frame("{\"id\":4,\"error\":{\"message\":\"nope\"}}"),
             InboundFrame::Response { result: Err(_), .. }
         ));
-        assert!(matches!(classify_frame("{not json"), InboundFrame::Malformed));
+        assert!(matches!(
+            classify_frame("{not json"),
+            InboundFrame::Malformed
+        ));
         assert!(matches!(classify_frame("[1,2]"), InboundFrame::Malformed));
     }
 
@@ -2085,7 +2170,7 @@ mod tests {
     }
 
     #[test]
-    fn file_change_part_keeps_paths_kinds_and_diffs() {
+    fn file_change_part_keeps_paths_and_kinds_but_drops_diffs() {
         let mut buffers = DeltaBuffers::new();
         let events = notification_events(
             "item/completed",
@@ -2097,19 +2182,21 @@ mod tests {
             &events[0],
             ProviderEvent::Part(PartDraft { payload: PartKind::FileChange { changes, status, .. }, .. })
                 if changes.len() == 1 && changes[0].path == "a.rs"
-                    && changes[0].kind == "add" && changes[0].diff == "+fn a(){}"
+                    && changes[0].kind == "add"
                     && *status == ToolCallStatus::Completed
         ));
+        let ProviderEvent::Part(PartDraft { payload, .. }) = &events[0] else {
+            unreachable!()
+        };
+        assert!(!serde_json::to_string(payload)
+            .unwrap()
+            .contains("+fn a(){}"));
     }
 
     #[test]
     fn error_notification_becomes_an_error_part() {
         let mut buffers = DeltaBuffers::new();
-        let events = notification_events(
-            "error",
-            &json!({"message": "boom"}),
-            &mut buffers,
-        );
+        let events = notification_events("error", &json!({"message": "boom"}), &mut buffers);
         assert!(matches!(
             &events[0],
             ProviderEvent::Part(PartDraft { payload: PartKind::Error { message }, .. }) if message == "boom"

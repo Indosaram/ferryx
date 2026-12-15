@@ -93,7 +93,9 @@ const ROOTS_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 fn system_roots() -> Vec<X509> {
     static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<X509>)>> =
         std::sync::Mutex::new(None);
-    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((loaded, roots)) = cache.as_ref() {
         if loaded.elapsed() < ROOTS_TTL && !roots.is_empty() {
             return roots.clone();

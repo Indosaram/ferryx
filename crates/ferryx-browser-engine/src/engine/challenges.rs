@@ -26,7 +26,10 @@ impl Held for AuthCallback {
     fn settle(&self, answer: Option<ChallengeAnswer>) {
         match answer {
             Some(ChallengeAnswer::Credentials { user, password }) => {
-                self.cont(Some(&CefString::from(user.as_str())), Some(&CefString::from(password.as_str())));
+                self.cont(
+                    Some(&CefString::from(user.as_str())),
+                    Some(&CefString::from(password.as_str())),
+                );
             }
             _ => self.cancel(),
         }
@@ -58,8 +61,13 @@ thread_local! {
 static LOAD_GENERATION: LazyLock<Mutex<HashMap<i32, u64>>> = LazyLock::new(Default::default);
 
 fn load_generation(browser: &Browser) -> u64 {
-    let generations = LOAD_GENERATION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    generations.get(&browser.identifier()).copied().unwrap_or_default()
+    let generations = LOAD_GENERATION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    generations
+        .get(&browser.identifier())
+        .copied()
+        .unwrap_or_default()
 }
 
 /// A login asked for during load `started` belongs to the page now showing only while no other
@@ -102,7 +110,10 @@ fn host_label(host: &str, port: i32, proxy: bool, origin: &str) -> String {
 fn url_host(url: &str) -> String {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    authority.rsplit_once('@').map_or(authority, |(_, host)| host).to_string()
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
+        .to_string()
 }
 
 fn tab_of(browser: &mut Browser) -> Option<String> {
@@ -129,7 +140,14 @@ fn hold(
     detail: Option<String>,
 ) {
     let request = register(tab.clone(), held);
-    super::emit(Event::Challenge { tab, request, kind, host, realm, detail });
+    super::emit(Event::Challenge {
+        tab,
+        request,
+        kind,
+        host,
+        realm,
+        detail,
+    });
 }
 
 /// Applies Ferryx's answer; an unknown request (already closed) is ignored. An answer that does
@@ -144,8 +162,14 @@ pub fn answer(request: u64, answer: ChallengeAnswer) {
 /// Cancels the tab's challenges and returns their request ids.
 fn cancel_tab(tab: &str) -> Vec<u64> {
     let dropped: Vec<(u64, Pending)> = PENDING.with_borrow_mut(|pending| {
-        let ids: Vec<u64> = pending.iter().filter(|(_, held)| held.tab == tab).map(|(id, _)| *id).collect();
-        ids.into_iter().filter_map(|id| pending.remove(&id).map(|held| (id, held))).collect()
+        let ids: Vec<u64> = pending
+            .iter()
+            .filter(|(_, held)| held.tab == tab)
+            .map(|(id, _)| *id)
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| pending.remove(&id).map(|held| (id, held)))
+            .collect()
     });
     dropped
         .into_iter()
@@ -160,7 +184,10 @@ fn cancel_tab(tab: &str) -> Vec<u64> {
 /// prompts go.
 pub fn forget_tab(tab: &str) {
     for request in cancel_tab(tab) {
-        super::emit(Event::ChallengeClosed { tab: tab.to_string(), request });
+        super::emit(Event::ChallengeClosed {
+            tab: tab.to_string(),
+            request,
+        });
     }
 }
 
@@ -298,7 +325,10 @@ mod tests {
 
     fn fake_hold(tab: &str) -> (u64, Rc<RefCell<Vec<Option<ChallengeAnswer>>>>) {
         let settled = Rc::new(RefCell::new(Vec::new()));
-        (register(tab.to_string(), Box::new(FakeHeld(Rc::clone(&settled)))), settled)
+        (
+            register(tab.to_string(), Box::new(FakeHeld(Rc::clone(&settled)))),
+            settled,
+        )
     }
 
     #[test]
@@ -333,16 +363,28 @@ mod tests {
         assert_eq!(*second_settled.borrow(), vec![None]);
         // Another tab's challenge is still held.
         assert!(other_settled.borrow().is_empty());
-        let creds = ChallengeAnswer::Credentials { user: "u".into(), password: "p".into() };
+        let creds = ChallengeAnswer::Credentials {
+            user: "u".into(),
+            password: "p".into(),
+        };
         answer(other, creds.clone());
         assert_eq!(*other_settled.borrow(), vec![Some(creds)]);
     }
 
     #[test]
     fn certificate_errors_carry_chromium_names() {
-        assert_eq!(error_name(Errorcode::CERT_AUTHORITY_INVALID), "ERR_CERT_AUTHORITY_INVALID");
-        assert_eq!(error_name(Errorcode::CERT_DATE_INVALID), "ERR_CERT_DATE_INVALID");
-        assert_eq!(error_name(Errorcode::CERT_COMMON_NAME_INVALID), "ERR_CERT_COMMON_NAME_INVALID");
+        assert_eq!(
+            error_name(Errorcode::CERT_AUTHORITY_INVALID),
+            "ERR_CERT_AUTHORITY_INVALID"
+        );
+        assert_eq!(
+            error_name(Errorcode::CERT_DATE_INVALID),
+            "ERR_CERT_DATE_INVALID"
+        );
+        assert_eq!(
+            error_name(Errorcode::CERT_COMMON_NAME_INVALID),
+            "ERR_CERT_COMMON_NAME_INVALID"
+        );
         assert_eq!(error_name(Errorcode::CERT_REVOKED), "ERR_CERT_REVOKED");
     }
 
@@ -350,15 +392,27 @@ mod tests {
     fn a_proxy_login_is_its_own_kind_and_shows_its_port() {
         assert_eq!(login_kind(1), ChallengeKind::Proxy);
         assert_eq!(login_kind(0), ChallengeKind::Credentials);
-        assert_eq!(host_label("proxy.corp", 443, true, "https://a.test/"), "proxy.corp:443");
-        assert_eq!(host_label("a.test", 443, false, "https://a.test/"), "a.test");
-        assert_eq!(host_label("a.test", 8080, false, "http://a.test:8080/"), "a.test:8080");
+        assert_eq!(
+            host_label("proxy.corp", 443, true, "https://a.test/"),
+            "proxy.corp:443"
+        );
+        assert_eq!(
+            host_label("a.test", 443, false, "https://a.test/"),
+            "a.test"
+        );
+        assert_eq!(
+            host_label("a.test", 8080, false, "http://a.test:8080/"),
+            "a.test:8080"
+        );
         assert_eq!(host_label("a.test", 0, false, ""), "a.test");
     }
 
     #[test]
     fn a_certificate_host_comes_from_the_url_without_user_info() {
-        assert_eq!(url_host("https://me:pw@self-signed.badssl.com:8443/x?y#z"), "self-signed.badssl.com:8443");
+        assert_eq!(
+            url_host("https://me:pw@self-signed.badssl.com:8443/x?y#z"),
+            "self-signed.badssl.com:8443"
+        );
         assert_eq!(url_host("https://a.test"), "a.test");
     }
 }

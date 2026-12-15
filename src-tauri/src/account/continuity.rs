@@ -42,13 +42,24 @@ pub struct PutContinuity {
 
 impl PutContinuity {
     fn validate(&self) -> Result<(), ApiError> {
-        let fields = [&self.machine_id, &self.workspace_id, &self.worktree_slug, &self.session_id];
+        let fields = [
+            &self.machine_id,
+            &self.workspace_id,
+            &self.worktree_slug,
+            &self.session_id,
+        ];
         let cleared = fields.iter().all(|field| field.is_none());
-        let selected = [&self.machine_id, &self.workspace_id, &self.session_id].iter().all(|field| {
-            field.as_ref().is_some_and(|value| !value.trim().is_empty() && value.len() <= 4096)
-        }) && self.worktree_slug.as_ref().is_none_or(|value| {
-            !value.trim().is_empty() && value.len() <= 4096
-        });
+        let selected = [&self.machine_id, &self.workspace_id, &self.session_id]
+            .iter()
+            .all(|field| {
+                field
+                    .as_ref()
+                    .is_some_and(|value| !value.trim().is_empty() && value.len() <= 4096)
+            })
+            && self
+                .worktree_slug
+                .as_ref()
+                .is_none_or(|value| !value.trim().is_empty() && value.len() <= 4096);
         if self.expected_revision < 0 || (!cleared && !selected) {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -69,14 +80,16 @@ fn current(conn: &Connection, user_id: &str) -> Result<Option<ContinuityPointer>
         "SELECT machine_id, workspace_id, worktree_slug, session_id, revision, updated_at
          FROM continuity_pointers WHERE user_id = ?1",
         [user_id],
-        |row| Ok(ContinuityPointer {
-            machine_id: row.get(0)?,
-            workspace_id: row.get(1)?,
-            worktree_slug: row.get(2)?,
-            session_id: row.get(3)?,
-            revision: row.get(4)?,
-            updated_at: row.get(5)?,
-        }),
+        |row| {
+            Ok(ContinuityPointer {
+                machine_id: row.get(0)?,
+                workspace_id: row.get(1)?,
+                worktree_slug: row.get(2)?,
+                session_id: row.get(3)?,
+                revision: row.get(4)?,
+                updated_at: row.get(5)?,
+            })
+        },
     )
     .optional()
     .map_err(|error| ApiError::internal(format!("Failed to read continuity pointer: {error}")))
@@ -95,11 +108,12 @@ fn compare_and_set(
             StatusCode::CONFLICT,
             "CONTINUITY_CONFLICT",
             "another device published newer selection intent",
-        ).with_details(serde_json::json!({ "current": previous })));
+        )
+        .with_details(serde_json::json!({ "current": previous })));
     }
-    let revision = revision.checked_add(1).ok_or_else(|| {
-        ApiError::internal("continuity revision exhausted")
-    })?;
+    let revision = revision
+        .checked_add(1)
+        .ok_or_else(|| ApiError::internal("continuity revision exhausted"))?;
     let pointer = ContinuityPointer {
         machine_id: request.machine_id,
         workspace_id: request.workspace_id,
@@ -128,7 +142,9 @@ pub async fn get(
     run_account_blocking(move || {
         let user = authenticate_user(&state, &headers)?;
         store_sqlite::lease_read(&state.data_dir, |conn| current(conn, &user.user_id))
-    }).await.map(Json)
+    })
+    .await
+    .map(Json)
 }
 
 pub async fn put(
@@ -145,7 +161,9 @@ pub async fn put(
         store_sqlite::lease_transaction(&state.data_dir, |tx| {
             compare_and_set(tx, &user.user_id, request)
         })
-    }).await.map(Json)
+    })
+    .await
+    .map(Json)
 }
 
 #[cfg(test)]

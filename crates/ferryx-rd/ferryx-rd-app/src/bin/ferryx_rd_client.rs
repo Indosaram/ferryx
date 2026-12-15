@@ -271,13 +271,14 @@ fn resolve_clipboard_send(
 fn start_clipboard_watch(
     session: &ClientSession,
 ) -> Option<ferryx_rd_app::ClipboardMonitor<ferryx_rd_app::platform::SystemClipboard>> {
-    let mut monitor = match ferryx_rd_app::ClipboardMonitor::new(ferryx_rd_app::platform::SystemClipboard) {
-        Ok(monitor) => monitor,
-        Err(error) => {
-            println!("clipboard watch unavailable: {error}");
-            return None;
-        }
-    };
+    let mut monitor =
+        match ferryx_rd_app::ClipboardMonitor::new(ferryx_rd_app::platform::SystemClipboard) {
+            Ok(monitor) => monitor,
+            Err(error) => {
+                println!("clipboard watch unavailable: {error}");
+                return None;
+            }
+        };
     let session = session.clone();
     let started = monitor.start(move |text| {
         let bytes = text.len();
@@ -327,7 +328,10 @@ struct ClientBackend {
 }
 
 impl AgentServerBackend for ClientBackend {
-    fn send_input_event(&self, event: ferryx_rd_proto::InputEvent) -> std::result::Result<(), String> {
+    fn send_input_event(
+        &self,
+        event: ferryx_rd_proto::InputEvent,
+    ) -> std::result::Result<(), String> {
         match self.session.send_input(event) {
             Ok(()) => Ok(()),
             Err(error) if ferryx_rd_app::should_reconnect(&error) => {
@@ -777,12 +781,11 @@ fn run_client(mut cli: Cli) -> Result<()> {
     let mut last_logged_size: Option<(u32, u32)> = None;
     let mut decoded_frames: u64 = 0;
 
-    let has_options_requested =
-        cli.fps.is_some()
-            || cli.codec.is_some()
-            || cli.scale.is_some()
-            || cli.display.is_some()
-            || cli.bitrate_mbps.is_some();
+    let has_options_requested = cli.fps.is_some()
+        || cli.codec.is_some()
+        || cli.scale.is_some()
+        || cli.display.is_some()
+        || cli.bitrate_mbps.is_some();
     let mut stream_options_sent = false;
     let mut stream_options_active = false;
 
@@ -1278,8 +1281,8 @@ fn run_client(mut cli: Cli) -> Result<()> {
                                     // Headless has no display: decode completion is its
                                     // presentation point, so capture_to_present measures
                                     // host capture through client decode.
-                                    let _ = session
-                                        .frame_presented(assembled_frame.header.frame_id);
+                                    let _ =
+                                        session.frame_presented(assembled_frame.header.frame_id);
                                     store_latest_frame(
                                         &latest_frame,
                                         &frame_metadata,
@@ -1460,7 +1463,10 @@ async fn join_agent_server_worker(
     outcome.map_err(|err| std::io::Error::other(err.to_string()))?
 }
 
-fn teardown(session: &ClientSession, tcp_runtime: &mut ferryx_rd_app::SessionRuntime) -> Result<()> {
+fn teardown(
+    session: &ClientSession,
+    tcp_runtime: &mut ferryx_rd_app::SessionRuntime,
+) -> Result<()> {
     // Send Disconnect / BYE control message
     let _ = session.send_control(ControlMessage::Disconnect);
     let runtime_result = tcp_runtime.stop();
@@ -1548,12 +1554,18 @@ mod pipeline_tests {
 
     #[test]
     fn pin_must_be_exactly_eight_digits() {
-        assert!(
-            Cli::try_parse_from(["ferryx-rd-client", "--host", "fixture", "--pin", "12345678"]).is_ok()
-        );
+        assert!(Cli::try_parse_from([
+            "ferryx-rd-client",
+            "--host",
+            "fixture",
+            "--pin",
+            "12345678"
+        ])
+        .is_ok());
         for bad in ["1234567", "123456789", "1234567a", "1234 678", "12345678\n"] {
             assert!(
-                Cli::try_parse_from(["ferryx-rd-client", "--host", "fixture", "--pin", bad]).is_err(),
+                Cli::try_parse_from(["ferryx-rd-client", "--host", "fixture", "--pin", bad])
+                    .is_err(),
                 "--pin {bad:?} must be rejected by the value parser"
             );
         }
@@ -1561,7 +1573,8 @@ mod pipeline_tests {
 
     #[test]
     fn cli_debug_redacts_secret_arguments() {
-        let pin_cli = Cli::parse_from(["ferryx-rd-client", "--host", "fixture", "--pin", "12345678"]);
+        let pin_cli =
+            Cli::parse_from(["ferryx-rd-client", "--host", "fixture", "--pin", "12345678"]);
         let pin_debug = format!("{pin_cli:?}");
         assert!(pin_debug.contains("[REDACTED]"), "got {pin_debug}");
         assert!(!pin_debug.contains("12345678"), "got {pin_debug}");
@@ -1618,7 +1631,15 @@ mod pipeline_tests {
             uv_plane: vec![128, 128],
             ..nv12()
         };
-        store_latest_frame(&holder, &meta_holder, &snap_holder, &Notify::new(), frame, 1, true);
+        store_latest_frame(
+            &holder,
+            &meta_holder,
+            &snap_holder,
+            &Notify::new(),
+            frame,
+            1,
+            true,
+        );
         let current = holder.lock().unwrap();
         let stored_ptr = current.as_ref().unwrap().2.as_ptr();
         let snapshot = current.clone().unwrap();

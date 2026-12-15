@@ -77,7 +77,10 @@ pub async fn after_takeover<F: std::future::Future>(
     future: F,
 ) -> F::Output {
     if !wait.is_zero() {
-        tracing::info!(wait_secs = wait.as_secs(), "waiting out the previous supervisor's lease before opening Slack");
+        tracing::info!(
+            wait_secs = wait.as_secs(),
+            "waiting out the previous supervisor's lease before opening Slack"
+        );
         tokio::time::sleep(wait).await;
     }
     future.await
@@ -89,12 +92,17 @@ pub fn standby_failure(
     holder_machine_id: Option<&str>,
     holder_label: Option<&str>,
 ) -> crate::supervisor::request::RequestFailure {
-    let holder = holder_label.or(holder_machine_id).unwrap_or("another machine");
+    let holder = holder_label
+        .or(holder_machine_id)
+        .unwrap_or("another machine");
     let mut failure = crate::supervisor::request::RequestFailure::new(
         SUPERVISOR_STANDBY,
         format!("{holder} runs the supervisor; this machine is on standby"),
     );
-    failure.holder = Some((holder_machine_id.map(str::to_owned), holder_label.map(str::to_owned)));
+    failure.holder = Some((
+        holder_machine_id.map(str::to_owned),
+        holder_label.map(str::to_owned),
+    ));
     failure
 }
 
@@ -114,7 +122,10 @@ mod tests {
         let refused = standby_failure(Some("mach-b"), Some("Laptop B"));
         assert_eq!(refused.code, SUPERVISOR_STANDBY);
         assert_eq!(refused.status, 409);
-        assert_eq!(refused.holder, Some((Some("mach-b".into()), Some("Laptop B".into()))));
+        assert_eq!(
+            refused.holder,
+            Some((Some("mach-b".into()), Some("Laptop B".into())))
+        );
         assert!(refused.message.contains("Laptop B"), "{}", refused.message);
     }
 
@@ -129,8 +140,15 @@ mod tests {
             tokio::time::Instant::now()
         }));
         tokio::time::sleep_until(started + wait - std::time::Duration::from_secs(1)).await;
-        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "opened before the old deadline");
+        assert!(
+            !ran.load(std::sync::atomic::Ordering::SeqCst),
+            "opened before the old deadline"
+        );
         let opened_at = task.await.unwrap();
-        assert!(opened_at - started >= wait, "opened after {:?}", opened_at - started);
+        assert!(
+            opened_at - started >= wait,
+            "opened after {:?}",
+            opened_at - started
+        );
     }
 }

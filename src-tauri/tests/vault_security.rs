@@ -162,7 +162,11 @@ fn result(reply: &Value) -> &Value {
 /// Yields until the broker registers an approval, then returns its id.
 async fn wait_pending(broker: &Arc<Broker>) -> uuid::Uuid {
     for _ in 0..500 {
-        if let Some(info) = broker.owner_approvals_list().expect("list approvals").first() {
+        if let Some(info) = broker
+            .owner_approvals_list()
+            .expect("list approvals")
+            .first()
+        {
             return info.id;
         }
         tokio::task::yield_now().await;
@@ -500,7 +504,9 @@ async fn forged_capability_is_anonymous_and_denied() {
     assert_eq!(result(&bound[0])["principal"], "agent:security-suite");
     let lease = result(&bound[1]);
     assert!(
-        lease["token"].as_str().is_some_and(|token| !token.is_empty()),
+        lease["token"]
+            .as_str()
+            .is_some_and(|token| !token.is_empty()),
         "a minted capability must obtain a lease: {lease}"
     );
 
@@ -792,7 +798,10 @@ async fn exec_delivers_the_secret_only_to_the_pinned_program() {
         }),
     )
     .await;
-    let token = result(&granted)["token"].as_str().expect("token").to_owned();
+    let token = result(&granted)["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
     let printed = agent_reply(&socket, "exec", json!({ "lease_token": token })).await;
     let stdout = result(&printed)["stdout"]
         .as_str()
@@ -813,7 +822,10 @@ async fn exec_delivers_the_secret_only_to_the_pinned_program() {
         json!({ "item": item, "purpose": exec_purpose(&program, false, json!([])) }),
     )
     .await;
-    let token = result(&granted)["token"].as_str().expect("token").to_owned();
+    let token = result(&granted)["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
     let dumped = agent_reply(&socket, "exec", json!({ "lease_token": token })).await;
     let stdout = result(&dumped)["stdout"]
         .as_str()
@@ -923,7 +935,10 @@ async fn exec_refuses_pinned_program_rewritten_after_lease() {
         json!({ "item": item, "purpose": exec_purpose(&program, false, json!([])) }),
     )
     .await;
-    let token = result(&granted)["token"].as_str().expect("token").to_owned();
+    let token = result(&granted)["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
     let ran = agent_reply(&socket, "exec", json!({ "lease_token": token })).await;
     result(&ran);
 
@@ -965,7 +980,10 @@ async fn http_lease_refuses_foreign_host_and_header_override_without_network() {
         }),
     )
     .await;
-    let token = result(&granted)["token"].as_str().expect("token").to_owned();
+    let token = result(&granted)["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
 
     let foreign = agent_reply(
         &socket,
@@ -1033,12 +1051,17 @@ async fn capture_one_request(listener: tokio::net::TcpListener) -> String {
                 .lines()
                 .filter_map(|line| line.split_once(':'))
                 .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
-                .map_or(0, |(_, value)| value.trim().parse::<usize>().expect("length"));
+                .map_or(0, |(_, value)| {
+                    value.trim().parse::<usize>().expect("length")
+                });
             if raw.len() >= end + 4 + length {
                 break;
             }
         }
-        assert!(read > 0, "connection closed before the request was complete");
+        assert!(
+            read > 0,
+            "connection closed before the request was complete"
+        );
     }
     stream
         .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
@@ -1078,7 +1101,10 @@ async fn http_body_placeholder_is_sent_literally() {
         }),
     )
     .await;
-    let token = result(&granted)["token"].as_str().expect("token").to_owned();
+    let token = result(&granted)["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
     let reply = agent_reply(
         &socket,
         "http_request",
@@ -1156,7 +1182,10 @@ async fn no_canary_reaches_disk_or_transcript_roots() {
         }),
     )
     .await;
-    let token = result(&granted)["token"].as_str().expect("token").to_owned();
+    let token = result(&granted)["token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
     let executed = agent_reply(&socket, "exec", json!({ "lease_token": token })).await;
     assert_eq!(result(&executed)["exit_code"], 0, "{executed}");
 
@@ -1213,9 +1242,7 @@ async fn daemon_owner_route_has_no_local_fallback() {
     )
     .await;
     match reply {
-        DaemonResponse::Error {
-            code, details, ..
-        } => {
+        DaemonResponse::Error { code, details, .. } => {
             assert_eq!(
                 code.as_deref(),
                 Some("BROKER_UNAVAILABLE"),

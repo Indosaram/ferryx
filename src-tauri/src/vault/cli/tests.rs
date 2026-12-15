@@ -20,7 +20,9 @@ use tokio::io::{duplex, AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use super::mcp_cmd::{
     run_mcp_subcommand, McpCmdContext, EXIT_DENIED, EXIT_FAILED, EXIT_OK, EXIT_USAGE,
 };
-use super::{mcp_help_text, vault_help_text, FerryxAgentClient, FerryxVaultTransport, VaultEndpoints};
+use super::{
+    mcp_help_text, vault_help_text, FerryxAgentClient, FerryxVaultTransport, VaultEndpoints,
+};
 use crate::vault::mcp_register::NoCliRunner;
 use crate::vault::owner_ipc;
 
@@ -56,7 +58,10 @@ fn assert_no_canary(haystack: &str) {
     let b64_url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(CANARY.as_bytes());
     let hex_lower: String = CANARY.bytes().map(|b| format!("{b:02x}")).collect();
     for needle in [CANARY, &b64_std, &b64_url, &hex_lower] {
-        assert!(!haystack.contains(needle), "canary `{needle}` leaked: {haystack}");
+        assert!(
+            !haystack.contains(needle),
+            "canary `{needle}` leaked: {haystack}"
+        );
     }
 }
 
@@ -86,10 +91,16 @@ impl LiveBrokerFixture {
         let endpoint =
             keyferryx_core::service::transport::UnixEndpoint::bind(agent_socket.clone(), true)
                 .expect("bind agent socket");
-        let tasks = keyferryx_core::service::start_all(Arc::clone(&broker), vec![Box::new(endpoint)])
-            .await
-            .expect("start agent listener");
-        Self { _root: root, broker, agent_socket, tasks }
+        let tasks =
+            keyferryx_core::service::start_all(Arc::clone(&broker), vec![Box::new(endpoint)])
+                .await
+                .expect("start agent listener");
+        Self {
+            _root: root,
+            broker,
+            agent_socket,
+            tasks,
+        }
     }
 
     fn seed_canary_item(&self, title: &str) -> ItemId {
@@ -127,14 +138,35 @@ fn vault_help_lists_required_subcommands() {
     let mcp_help = mcp_help_text();
     // The pinned keyferryx model defines Init, Approvals, Approve and Reject; keep them listed.
     for verb in [
-        "mcp", "list", "add", "edit", "rm", "reveal", "request", "exec", "http", "leases",
-        "revoke", "policy", "audit", "import", "devices", "status", "whoami", "init",
-        "approvals", "approve", "reject",
+        "mcp",
+        "list",
+        "add",
+        "edit",
+        "rm",
+        "reveal",
+        "request",
+        "exec",
+        "http",
+        "leases",
+        "revoke",
+        "policy",
+        "audit",
+        "import",
+        "devices",
+        "status",
+        "whoami",
+        "init",
+        "approvals",
+        "approve",
+        "reject",
     ] {
         assert!(help.contains(verb), "vault help missing `{verb}`:\n{help}");
     }
     for verb in ["list", "install", "uninstall", "--all"] {
-        assert!(mcp_help.contains(verb), "vault mcp help missing `{verb}`:\n{mcp_help}");
+        assert!(
+            mcp_help.contains(verb),
+            "vault mcp help missing `{verb}`:\n{mcp_help}"
+        );
     }
 }
 
@@ -151,28 +183,46 @@ fn vault_mcp_list_install_and_uninstall_all_operate_inside_tempdir() {
     let supported = rows.iter().filter(|row| row["supported"] == true).count();
     let unsupported = rows.iter().filter(|row| row["supported"] == false).count();
     assert_eq!(supported, 4, "the four agents with a registration path");
-    assert!(unsupported >= 1, "every other known agent is listed as unsupported");
+    assert!(
+        unsupported >= 1,
+        "every other known agent is listed as unsupported"
+    );
     assert_eq!(rows.len(), supported + unsupported);
     assert!(rows.iter().all(|r| r["enabled"] == false));
 
     let (code, out, err) = run(&["install", "mhc", "--json"]);
     assert_eq!(code, EXIT_OK, "stderr: {err}");
-    assert_eq!(serde_json::from_str::<Value>(&out).expect("install json")["agent"], "mhc");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).expect("install json")["agent"],
+        "mhc"
+    );
 
     let (code, out, err) = run(&["list", "--json"]);
     assert_eq!(code, EXIT_OK, "stderr: {err}");
     let rows: Value = serde_json::from_str(&out).expect("list json");
-    assert!(rows.as_array().expect("array").iter().any(|r| r["agent"] == "mhc" && r["enabled"] == true));
+    assert!(rows
+        .as_array()
+        .expect("array")
+        .iter()
+        .any(|r| r["agent"] == "mhc" && r["enabled"] == true));
 
     let (code, out, err) = run(&["uninstall", "--all", "--json"]);
     assert_eq!(code, EXIT_OK, "stderr: {err}");
     let outcomes: Value = serde_json::from_str(&out).expect("uninstall json");
-    assert!(outcomes.as_array().expect("array").iter().any(|r| r["agent"] == "mhc" && r["removed"] == true));
+    assert!(outcomes
+        .as_array()
+        .expect("array")
+        .iter()
+        .any(|r| r["agent"] == "mhc" && r["removed"] == true));
 
     let (code, out, err) = run(&["list", "--json"]);
     assert_eq!(code, EXIT_OK, "stderr: {err}");
     let rows: Value = serde_json::from_str(&out).expect("list after uninstall");
-    assert!(rows.as_array().expect("array").iter().all(|r| r["enabled"] == false));
+    assert!(rows
+        .as_array()
+        .expect("array")
+        .iter()
+        .all(|r| r["enabled"] == false));
 
     let (code, _out, err) = run(&["install", "cursor"]);
     assert_eq!(code, EXIT_USAGE);
@@ -222,7 +272,10 @@ fn vault_mcp_install_on_user_entry_exits_denied_without_writing() {
     assert_eq!(code, EXIT_DENIED, "stdout: {out}");
     assert!(err.contains("NAME_TAKEN"), "stderr: {err}");
     assert!(out.is_empty(), "a refusal prints nothing on stdout: {out}");
-    assert_eq!(std::fs::read_to_string(&cfg).expect("read config"), user_entry);
+    assert_eq!(
+        std::fs::read_to_string(&cfg).expect("read config"),
+        user_entry
+    );
     assert!(backups_of(home.path(), ".claude.json").is_empty());
 
     let (code, out, err) = run_mcp(home.path(), &["uninstall", "claude", "--json"]);
@@ -230,7 +283,10 @@ fn vault_mcp_install_on_user_entry_exits_denied_without_writing() {
     let outcome: Value = serde_json::from_str(&out).expect("uninstall json");
     assert_eq!(outcome["removed"], false);
     assert_eq!(outcome["preservedUserEntry"], true);
-    assert_eq!(std::fs::read_to_string(&cfg).expect("read config"), user_entry);
+    assert_eq!(
+        std::fs::read_to_string(&cfg).expect("read config"),
+        user_entry
+    );
     assert!(backups_of(home.path(), ".claude.json").is_empty());
 }
 
@@ -243,15 +299,22 @@ fn vault_mcp_unparsable_config_exits_failed_without_backup() {
     for argv in [vec!["install", "claude"], vec!["uninstall", "claude"]] {
         let (code, out, err) = run_mcp(home.path(), &argv);
         assert_eq!(code, EXIT_FAILED, "argv {argv:?}, stdout: {out}");
-        assert!(err.contains("CONFIG_UNPARSABLE"), "argv {argv:?}, stderr: {err}");
-        assert_eq!(std::fs::read_to_string(&cfg).expect("read config"), "{ not valid json");
+        assert!(
+            err.contains("CONFIG_UNPARSABLE"),
+            "argv {argv:?}, stderr: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg).expect("read config"),
+            "{ not valid json"
+        );
         assert!(backups_of(home.path(), ".claude.json").is_empty());
     }
 
     let (code, out, err) = run_mcp(home.path(), &["list"]);
     assert_eq!(code, EXIT_OK, "stderr: {err}");
     assert!(
-        out.lines().any(|line| line.starts_with("claude\t") && line.contains("CONFIG_UNPARSABLE")),
+        out.lines()
+            .any(|line| line.starts_with("claude\t") && line.contains("CONFIG_UNPARSABLE")),
         "list reports the unparsable config: {out}"
     );
 }
@@ -266,7 +329,10 @@ fn vault_mcp_uninstall_all_prints_cleanups_and_still_fails_on_one_broken_config(
 
     let (code, out, err) = run_mcp(home.path(), &["install", "mhc"]);
     assert_eq!(code, EXIT_OK, "stderr: {err}");
-    assert!(out.contains("config-file"), "human install names the method: {out}");
+    assert!(
+        out.contains("config-file"),
+        "human install names the method: {out}"
+    );
 
     let (code, out, err) = run_mcp(home.path(), &["uninstall", "--all"]);
     assert_eq!(code, EXIT_FAILED, "the broken config is still an error");
@@ -289,7 +355,8 @@ fn vault_mcp_human_list_and_uninstall_labels_are_stable() {
     let (code, out, err) = run_mcp(home.path(), &["list"]);
     assert_eq!(code, EXIT_OK, "stderr: {err}");
     assert!(
-        out.lines().any(|line| line.starts_with("claude\tdisabled\t")),
+        out.lines()
+            .any(|line| line.starts_with("claude\tdisabled\t")),
         "list prints agent, state, path: {out}"
     );
 
@@ -300,11 +367,17 @@ fn vault_mcp_human_list_and_uninstall_labels_are_stable() {
 
     let (code, out, err) = run_mcp(home.path(), &["install", "claude"]);
     assert_eq!(code, EXIT_OK, "stderr: {err}");
-    assert!(out.starts_with("claude: installed (config-file) at "), "{out}");
+    assert!(
+        out.starts_with("claude: installed (config-file) at "),
+        "{out}"
+    );
 
     let (code, out, err) = run_mcp(home.path(), &["install", "claude"]);
     assert_eq!(code, EXIT_OK, "stderr: {err}");
-    assert!(out.starts_with("claude: installed (already-installed) at "), "{out}");
+    assert!(
+        out.starts_with("claude: installed (already-installed) at "),
+        "{out}"
+    );
 
     let (code, out, err) = run_mcp(home.path(), &["uninstall", "claude"]);
     assert_eq!(code, EXIT_OK, "stderr: {err}");
@@ -331,7 +404,10 @@ fn vault_mcp_rejects_bad_usage_before_touching_any_config() {
     ] {
         let (code, out, err) = run_mcp(home.path(), &argv);
         assert_eq!(code, EXIT_USAGE, "argv {argv:?}, stdout: {out}");
-        assert!(err.starts_with("ferryx-cli vault mcp: "), "argv {argv:?}, stderr: {err}");
+        assert!(
+            err.starts_with("ferryx-cli vault mcp: "),
+            "argv {argv:?}, stderr: {err}"
+        );
     }
     assert_eq!(std::fs::read_to_string(&cfg).expect("read config"), "{}");
     assert!(backups_of(home.path(), ".claude.json").is_empty());
@@ -339,9 +415,8 @@ fn vault_mcp_rejects_bad_usage_before_touching_any_config() {
 
 #[test]
 fn vault_mcp_extraction_skips_global_flags_before_the_verb() {
-    let words = |items: &[&str]| -> Vec<String> {
-        items.iter().map(|word| (*word).to_owned()).collect()
-    };
+    let words =
+        |items: &[&str]| -> Vec<String> { items.iter().map(|word| (*word).to_owned()).collect() };
     assert_eq!(
         super::extract_mcp_args(&words(&["--json", "mcp", "list"])),
         Some((words(&["list", "--json"]), None))
@@ -367,7 +442,15 @@ fn vault_mcp_refuses_home_flag_for_registration_instead_of_using_the_wrong_home(
     let home_arg = other_arg.as_str();
     for argv in [
         vec!["ferryx-cli", "vault", "--home", home_arg, "mcp", "list"],
-        vec!["ferryx-cli", "vault", "--home", home_arg, "mcp", "uninstall", "--all"],
+        vec![
+            "ferryx-cli",
+            "vault",
+            "--home",
+            home_arg,
+            "mcp",
+            "uninstall",
+            "--all",
+        ],
     ] {
         let args: Vec<String> = argv.into_iter().map(str::to_owned).collect();
         let code = run_cli(&args);
@@ -388,8 +471,7 @@ fn vault_mcp_install_runs_the_agent_cli_with_the_stable_alias_and_exact_argv() {
     let alias = home.path().join(".local").join("bin").join("ferryx-cli");
     std::fs::create_dir_all(alias.parent().expect("alias parent")).expect("create alias dir");
     std::fs::write(&alias, "#!/bin/sh\n").expect("seed stable alias");
-    std::fs::set_permissions(&alias, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod alias");
+    std::fs::set_permissions(&alias, std::fs::Permissions::from_mode(0o755)).expect("chmod alias");
     // No `.claude.json` yet: the vendor CLI is only trusted to create a first config. Once the
     // user has one, Ferryx splices its entry in place so the user's bytes are preserved.
 
@@ -399,14 +481,19 @@ fn vault_mcp_install_runs_the_agent_cli_with_the_stable_alias_and_exact_argv() {
     let stub = bin_dir.join("claude");
     std::fs::write(
         &stub,
-        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n", argv_log.display()),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+            argv_log.display()
+        ),
     )
     .expect("write stub");
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod stub");
 
-    let runner =
-        crate::vault::mcp_register::SystemCliRunner::with_search_dirs(vec![bin_dir]);
-    let args: Vec<String> = ["install", "claude"].iter().map(|word| (*word).to_owned()).collect();
+    let runner = crate::vault::mcp_register::SystemCliRunner::with_search_dirs(vec![bin_dir]);
+    let args: Vec<String> = ["install", "claude"]
+        .iter()
+        .map(|word| (*word).to_owned())
+        .collect();
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let mut ctx = McpCmdContext {
         home_override: Some(home.path()),
@@ -415,12 +502,7 @@ fn vault_mcp_install_runs_the_agent_cli_with_the_stable_alias_and_exact_argv() {
         stderr: &mut err,
     };
     let code = run_mcp_subcommand(&args, &mut ctx);
-    assert_eq!(
-        code,
-        EXIT_OK,
-        "stderr: {}",
-        String::from_utf8_lossy(&err)
-    );
+    assert_eq!(code, EXIT_OK, "stderr: {}", String::from_utf8_lossy(&err));
     assert!(
         String::from_utf8_lossy(&out).starts_with("claude: installed (cli) at "),
         "the vendor-CLI path is reported as `cli`"
@@ -437,7 +519,11 @@ fn vault_mcp_install_runs_the_agent_cli_with_the_stable_alias_and_exact_argv() {
         vec!["mcp", "add", "--scope", "user", "ferryx-vault", "--"],
         "argv: {recorded:?}"
     );
-    assert_eq!(recorded[7..].to_vec(), vec!["vault", "mcp"], "argv: {recorded:?}");
+    assert_eq!(
+        recorded[7..].to_vec(),
+        vec!["vault", "mcp"],
+        "argv: {recorded:?}"
+    );
     let executable = &recorded[6];
     assert!(
         executable.ends_with("ferryx-cli") || executable.ends_with("ferryx-cli.exe"),
@@ -458,7 +544,13 @@ fn vault_daemon_is_refused_regardless_of_global_flag_placement() {
     for argv in [
         vec!["ferryx-cli", "vault", "daemon"],
         vec!["ferryx-cli", "vault", "--json", "daemon"],
-        vec!["ferryx-cli", "vault", "--home", "/tmp/keyferryx-home", "daemon"],
+        vec![
+            "ferryx-cli",
+            "vault",
+            "--home",
+            "/tmp/keyferryx-home",
+            "daemon",
+        ],
     ] {
         let args: Vec<String> = argv.iter().map(|word| (*word).to_owned()).collect();
         let code = run_cli(&args);
@@ -523,7 +615,10 @@ async fn vault_status_falls_back_to_daemon_when_broker_is_unavailable() {
             .await
             .expect("write handshake");
         line.clear();
-        reader.read_line(&mut line).await.expect("read status request");
+        reader
+            .read_line(&mut line)
+            .await
+            .expect("read status request");
         assert!(matches!(
             serde_json::from_str::<DaemonRequest>(&line).expect("parse status request"),
             DaemonRequest::VaultStatusV1
@@ -538,7 +633,10 @@ async fn vault_status_falls_back_to_daemon_when_broker_is_unavailable() {
         };
         let mut bytes = serde_json::to_vec(&response).expect("serialize status response");
         bytes.push(b'\n');
-        writer.write_all(&bytes).await.expect("write status response");
+        writer
+            .write_all(&bytes)
+            .await
+            .expect("write status response");
     };
     let socket_copy = socket.clone();
     let args: Vec<String> = ["ferryx-cli", "vault", "status", "--json"]
@@ -552,12 +650,9 @@ async fn vault_status_falls_back_to_daemon_when_broker_is_unavailable() {
         .await
         .expect("blocking vault CLI call")
     };
-    let (_, code) = tokio::time::timeout(
-        STEP_TIMEOUT,
-        async move { tokio::join!(peer, call) },
-    )
-    .await
-    .expect("bounded status exchange");
+    let (_, code) = tokio::time::timeout(STEP_TIMEOUT, async move { tokio::join!(peer, call) })
+        .await
+        .expect("bounded status exchange");
     assert_eq!(
         format!("{code:?}"),
         format!("{:?}", std::process::ExitCode::SUCCESS)
@@ -569,24 +664,48 @@ async fn vault_status_falls_back_to_daemon_when_broker_is_unavailable() {
 async fn vault_list_against_live_broker_returns_metadata_without_canary() {
     let fixture = LiveBrokerFixture::start(vec![Ok(PresenceMethod::Scripted); 4]).await;
     let item_id = fixture.seed_canary_item("prod-api-key");
-    let cap = fixture.broker.owner_mint_session_capability("ferryx:ws:cli-test").expect("mint");
+    let cap = fixture
+        .broker
+        .owner_mint_session_capability("ferryx:ws:cli-test")
+        .expect("mint");
     let transport = FerryxVaultTransport::new(fixture.endpoints(Some(cap)));
 
-    let probe_err = transport.call(Surface::Owner, "owner_items_list", json!({})).await.expect_err("probe");
-    assert!(probe_err.to_string().contains("METHOD_NOT_AVAILABLE"), "{probe_err}");
+    let probe_err = transport
+        .call(Surface::Owner, "owner_items_list", json!({}))
+        .await
+        .expect_err("probe");
+    assert!(
+        probe_err.to_string().contains("METHOD_NOT_AVAILABLE"),
+        "{probe_err}"
+    );
 
-    let items = transport.call(Surface::Agent, "list_items", json!({})).await.expect("list_items");
+    let items = transport
+        .call(Surface::Agent, "list_items", json!({}))
+        .await
+        .expect("list_items");
     let serialized = serde_json::to_string(&items).expect("serialize items");
     let item_id_str = String::from(item_id);
-    assert!(serialized.contains("prod-api-key") && serialized.contains(&item_id_str), "{serialized}");
+    assert!(
+        serialized.contains("prod-api-key") && serialized.contains(&item_id_str),
+        "{serialized}"
+    );
     assert_no_canary(&serialized);
 
-    let whoami = transport.call(Surface::Agent, "hello", json!({})).await.expect("hello");
+    let whoami = transport
+        .call(Surface::Agent, "hello", json!({}))
+        .await
+        .expect("hello");
     assert_eq!(whoami["principal"], "ferryx:ws:cli-test");
 
-    let args = vec![std::ffi::OsString::from("list"), std::ffi::OsString::from("--json")];
+    let args = vec![
+        std::ffi::OsString::from("list"),
+        std::ffi::OsString::from("--json"),
+    ];
     let exit = keyferryx::cli::run(&args, &transport).await;
-    assert_eq!(format!("{exit:?}"), format!("{:?}", std::process::ExitCode::SUCCESS));
+    assert_eq!(
+        format!("{exit:?}"),
+        format!("{:?}", std::process::ExitCode::SUCCESS)
+    );
 
     fixture.shutdown().await;
 }
@@ -596,12 +715,17 @@ async fn vault_list_against_live_broker_returns_metadata_without_canary() {
 async fn vault_mcp_over_duplex_answers_initialize_and_tools_list_with_pure_json() {
     let fixture = LiveBrokerFixture::start(vec![Ok(PresenceMethod::Scripted); 4]).await;
     let _item_id = fixture.seed_canary_item("mcp-visible-title");
-    let cap = fixture.broker.owner_mint_session_capability("ferryx:ws:mcp-test").expect("mint");
+    let cap = fixture
+        .broker
+        .owner_mint_session_capability("ferryx:ws:mcp-test")
+        .expect("mint");
     let client = Arc::new(FerryxAgentClient::new(fixture.endpoints(Some(cap))));
 
     let (server_io, client_io) = duplex(64 * 1024);
     let server_task = tokio::spawn(async move {
-        let svc = keyferryx::mcp::serve_agent_client(client, server_io).await.expect("start MCP");
+        let svc = keyferryx::mcp::serve_agent_client(client, server_io)
+            .await
+            .expect("start MCP");
         svc.waiting().await.expect("MCP end")
     });
 
@@ -628,7 +752,10 @@ async fn vault_mcp_over_duplex_answers_initialize_and_tools_list_with_pure_json(
         }
         Ok::<(), std::io::Error>(())
     };
-    tokio::time::timeout(STEP_TIMEOUT, exchange).await.expect("timeout").expect("duplex I/O");
+    tokio::time::timeout(STEP_TIMEOUT, exchange)
+        .await
+        .expect("timeout")
+        .expect("duplex I/O");
     drop((write_half, reader));
     let _ = tokio::time::timeout(STEP_TIMEOUT, server_task).await;
 
@@ -658,9 +785,11 @@ async fn vault_mcp_over_duplex_answers_initialize_and_tools_list_with_pure_json(
 #[cfg(unix)]
 #[tokio::test]
 async fn owner_presence_denied_maps_to_cli_denied_exit_3() {
-    let fixture =
-        LiveBrokerFixture::start(vec![Ok(PresenceMethod::Scripted), Err(PresenceError::Denied)])
-            .await;
+    let fixture = LiveBrokerFixture::start(vec![
+        Ok(PresenceMethod::Scripted),
+        Err(PresenceError::Denied),
+    ])
+    .await;
     let item_id = String::from(fixture.seed_canary_item("secret-title"));
 
     let err = owner_ipc::dispatch(
@@ -675,7 +804,10 @@ async fn owner_presence_denied_maps_to_cli_denied_exit_3() {
 
     let cli_err = CliError::from_code(code.as_deref().unwrap_or_default(), &message);
     assert!(matches!(cli_err, CliError::Denied(_)), "got {cli_err:?}");
-    assert_eq!(format!("{:?}", cli_err.exit_code()), format!("{:?}", std::process::ExitCode::from(3)));
+    assert_eq!(
+        format!("{:?}", cli_err.exit_code()),
+        format!("{:?}", std::process::ExitCode::from(3))
+    );
     fixture.shutdown().await;
 }
 
@@ -708,8 +840,7 @@ async fn vault_devices_reaches_device_list_handler() {
             .expect("write handshake");
         line.clear();
         reader.read_line(&mut line).await.expect("read request");
-        let request: DaemonRequest =
-            serde_json::from_str(&line).expect("parse daemon request");
+        let request: DaemonRequest = serde_json::from_str(&line).expect("parse daemon request");
         let DaemonRequest::VaultOwnerV1 { op } = request else {
             panic!("expected VaultOwnerV1 request");
         };

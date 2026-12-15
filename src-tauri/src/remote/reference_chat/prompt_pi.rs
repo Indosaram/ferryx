@@ -133,7 +133,9 @@ pub struct PiParsedPrompt {
 
 fn ansi_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("pinned ANSI pattern compiles"))
+    CELL.get_or_init(|| {
+        Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("pinned ANSI pattern compiles")
+    })
 }
 
 /// `DIVIDER_RE`.
@@ -275,8 +277,10 @@ fn input_hint_at_end_re() -> &'static Regex {
 fn model_hint_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
     CELL.get_or_init(|| {
-        Regex::new(r"(?i)enter to select\s*·\s*ctrl\+s to set as default\s*·\s*escape/ctrl\+c to cancel")
-            .expect("pinned pi model hint compiles")
+        Regex::new(
+            r"(?i)enter to select\s*·\s*ctrl\+s to set as default\s*·\s*escape/ctrl\+c to cancel",
+        )
+        .expect("pinned pi model hint compiles")
     })
 }
 
@@ -316,9 +320,7 @@ fn row_cursor_re() -> &'static Regex {
 /// the very character it consumes, so the exact equivalent is a single class.
 fn wrapped_rest_re() -> &'static Regex {
     static CELL: OnceLock<Regex> = OnceLock::new();
-    CELL.get_or_init(|| {
-        Regex::new(r"^ [^\s→❯➜]").expect("pinned pi wrapped rest compiles")
-    })
+    CELL.get_or_init(|| Regex::new(r"^ [^\s→❯➜]").expect("pinned pi wrapped rest compiles"))
 }
 
 /// `PI_MODEL_FILTER_RE`: the line `/model` types a filter into.
@@ -470,7 +472,12 @@ fn pi_content_hash(hash_input: &str) -> String {
 
 /// A pi prompt id: the upstream content hash, then the cursor row this lane must navigate from.
 fn pi_prompt_id(hash_input: &str, cursor: usize) -> String {
-    format!("{}{}{}", pi_content_hash(hash_input), PI_PROMPT_CURSOR_SEPARATOR, cursor)
+    format!(
+        "{}{}{}",
+        pi_content_hash(hash_input),
+        PI_PROMPT_CURSOR_SEPARATOR,
+        cursor
+    )
 }
 
 /// The cursor row a pi prompt id carries, when the id is one of this family's.
@@ -527,7 +534,10 @@ fn finish_pi_prompt(draft: PiDraft<'_>) -> PiParsedPrompt {
         options: draft
             .options
             .iter()
-            .map(|label| ReferencePromptOption { label: label.clone(), description: None })
+            .map(|label| ReferencePromptOption {
+                label: label.clone(),
+                description: None,
+            })
             .collect(),
         multi_select: draft.multi_select,
         custom_option_index: draft.custom_option_index.map(|index| index as u32),
@@ -598,9 +608,9 @@ fn pi_model_rows(lines: &[String], start_index: usize) -> Option<Vec<PiPromptRow
             .and_then(|captures| captures.get(2))
             .map(|label| label.as_str().trim().to_string())
             .filter(|label| !label.is_empty());
-        let usable = label
-            .as_deref()
-            .is_some_and(|label| model_provider_re().is_match(label) && !label_gap_re().is_match(label));
+        let usable = label.as_deref().is_some_and(|label| {
+            model_provider_re().is_match(label) && !label_gap_re().is_match(label)
+        });
         if !usable {
             if cut_mid_bracket(&line) {
                 return None;
@@ -608,10 +618,17 @@ fn pi_model_rows(lines: &[String], start_index: usize) -> Option<Vec<PiPromptRow
             break;
         }
         let label = label.expect("a usable label is present");
-        rows.push(PiPromptRow { label, cursor, current: model_current_re().is_match(raw) });
+        rows.push(PiPromptRow {
+            label,
+            cursor,
+            current: model_current_re().is_match(raw),
+        });
     }
 
-    if !rows.iter().all(|row| model_provider_re().is_match(&row.label)) {
+    if !rows
+        .iter()
+        .all(|row| model_provider_re().is_match(&row.label))
+    {
         return None;
     }
     if rows.len() >= 2 && rows.iter().any(|row| row.cursor) {
@@ -682,7 +699,9 @@ fn pi_dialog_rows(lines: &[String], hint_index: usize) -> PiDialogBlock {
     // read upwards, so the wrapped rest of a row is met before the row it belongs to
     let mut rest: Vec<String> = Vec::new();
     while index >= 0 {
-        let raw = ansi_re().replace_all(&lines[index as usize], "").to_string();
+        let raw = ansi_re()
+            .replace_all(&lines[index as usize], "")
+            .to_string();
         let line = clean_line(&raw);
         if line.is_empty() || is_divider(&line) {
             break;
@@ -694,7 +713,13 @@ fn pi_dialog_rows(lines: &[String], hint_index: usize) -> PiDialogBlock {
         }
         let mut joined = vec![line.clone()];
         joined.extend(rest.iter().cloned());
-        rows.insert(0, PiDialogRow { line: joined.join(" "), cursor: row_cursor_re().is_match(&line) });
+        rows.insert(
+            0,
+            PiDialogRow {
+                line: joined.join(" "),
+                cursor: row_cursor_re().is_match(&line),
+            },
+        );
         rest.clear();
         index -= 1;
     }
@@ -702,8 +727,13 @@ fn pi_dialog_rows(lines: &[String], hint_index: usize) -> PiDialogBlock {
     // lines one column in with no row over them are not a wrapped option: they stand as they are,
     // for the caller to refuse (the slash palette's own first line, for one)
     if !rest.is_empty() {
-        let mut combined: Vec<PiDialogRow> =
-            rest.drain(..).map(|line| PiDialogRow { line, cursor: false }).collect();
+        let mut combined: Vec<PiDialogRow> = rest
+            .drain(..)
+            .map(|line| PiDialogRow {
+                line,
+                cursor: false,
+            })
+            .collect();
         combined.extend(rows);
         rows = combined;
     }
@@ -747,11 +777,19 @@ pub fn parse_pi_dialog(screen: &str, moved: bool) -> Option<PiParsedPrompt> {
     // the first line is the dialog's own; what follows is a confirm's message, or more of a
     // wrapped line
     let title = block.title.first().cloned();
-    let body = if block.title.len() > 1 { Some(block.title[1..].join(" ")) } else { None };
+    let body = if block.title.len() > 1 {
+        Some(block.title[1..].join(" "))
+    } else {
+        None
+    };
 
     // pi wants text on a `>` line: there is nothing to pick, and the answer is typed into it
     if input_hint_re().is_match(&wrapped(&lines, hint_index, 3)) {
-        if !block.rows.iter().all(|row| input_line_re().is_match(&row.line)) {
+        if !block
+            .rows
+            .iter()
+            .all(|row| input_line_re().is_match(&row.line))
+        {
             return None;
         }
         let options = vec!["Type your answer".to_string()];
@@ -802,13 +840,25 @@ pub fn parse_pi_dialog(screen: &str, moved: bool) -> Option<PiParsedPrompt> {
         block.title.join(" ")
     };
     Some(finish_pi_prompt(PiDraft {
-        kind: if confirming { ReferencePromptKind::Approval } else { ReferencePromptKind::Question },
-        title: if confirming { title.as_deref().unwrap_or_default() } else { "" },
+        kind: if confirming {
+            ReferencePromptKind::Approval
+        } else {
+            ReferencePromptKind::Question
+        },
+        title: if confirming {
+            title.as_deref().unwrap_or_default()
+        } else {
+            ""
+        },
         question: &question,
         options: &labels,
         multi_select: false,
         custom_option_index: None,
-        responder: if confirming { PiResponder::Confirm } else { PiResponder::Question },
+        responder: if confirming {
+            PiResponder::Confirm
+        } else {
+            PiResponder::Question
+        },
         menu_labels,
         selected_index: cursor,
         custom_menu_index: None,
@@ -887,7 +937,9 @@ fn navigation_keys(delta: isize) -> Vec<&'static str> {
 
 /// `keySteps`: one step per key, never an empty step.
 fn key_steps(keys: &[&str]) -> Vec<ReferenceKeyStep> {
-    keys.iter().map(|key| ReferenceKeyStep::keys([*key])).collect()
+    keys.iter()
+        .map(|key| ReferenceKeyStep::keys([*key]))
+        .collect()
 }
 
 /// Does this prompt come from pi's text dialog?
@@ -945,7 +997,10 @@ pub fn plan_pi_answer(
         if !prompt.multi_select || indices.is_empty() {
             return Err(PI_INVALID_SELECTIONS.to_string());
         }
-        if indices.iter().any(|index| *index as usize >= prompt.options.len()) {
+        if indices
+            .iter()
+            .any(|index| *index as usize >= prompt.options.len())
+        {
             return Err(PI_INVALID_RANGE.to_string());
         }
         // a pi dialog takes one row: nothing of this family toggles, and upstream refuses the rest
@@ -1002,7 +1057,8 @@ mod tests {
     /// A confirm, whose message sits under its own title.
     const DIALOG_CONFIRM: &str = include_str!("fixtures/prompt-pi/dialog-confirm.txt");
     /// A confirm whose message a narrow pane wrapped over two lines.
-    const DIALOG_CONFIRM_WRAPPED: &str = include_str!("fixtures/prompt-pi/dialog-confirm-wrapped.txt");
+    const DIALOG_CONFIRM_WRAPPED: &str =
+        include_str!("fixtures/prompt-pi/dialog-confirm-wrapped.txt");
     /// A dialog that wants text on its `>` line.
     const DIALOG_INPUT: &str = include_str!("fixtures/prompt-pi/dialog-input.txt");
     /// `/login` in a 46-column pane: its wrapped hint sits over pi's footer.
@@ -1011,7 +1067,8 @@ mod tests {
     const DIALOG_LOGIN_NARROW_BURIED: &str =
         include_str!("fixtures/prompt-pi/dialog-login-narrow-buried.txt");
     /// An answered dialog whose hint is still on screen, far above the bottom.
-    const DIALOG_ANSWERED_BURIED: &str = include_str!("fixtures/prompt-pi/dialog-answered-buried.txt");
+    const DIALOG_ANSWERED_BURIED: &str =
+        include_str!("fixtures/prompt-pi/dialog-answered-buried.txt");
     /// pi's own main prompt, with no dialog at all.
     const DIALOG_EMPTY: &str = include_str!("fixtures/prompt-pi/dialog-empty.txt");
     /// The `/model` catalogue on a wide pane, with pi's own notes among the rows.
@@ -1051,15 +1108,25 @@ mod tests {
     }
 
     fn labels(prompt: &ReferencePrompt) -> Vec<String> {
-        prompt.options.iter().map(|option| option.label.clone()).collect()
+        prompt
+            .options
+            .iter()
+            .map(|option| option.label.clone())
+            .collect()
     }
 
     fn option(index: u32) -> ReferencePromptAnswer {
-        ReferencePromptAnswer { option_index: Some(index), ..Default::default() }
+        ReferencePromptAnswer {
+            option_index: Some(index),
+            ..Default::default()
+        }
     }
 
     fn custom(text: &str) -> ReferencePromptAnswer {
-        ReferencePromptAnswer { custom_text: Some(text.to_string()), ..Default::default() }
+        ReferencePromptAnswer {
+            custom_text: Some(text.to_string()),
+            ..Default::default()
+        }
     }
 
     // -- the /model catalogue (happy path) ------------------------------------------------------
@@ -1069,7 +1136,10 @@ mod tests {
         let prompt = parse_pi_prompt("pi", MODEL_WIDE).expect("the catalogue is offered");
         assert_eq!(prompt.kind, ReferencePromptKind::Question);
         assert_eq!(prompt.agent, "pi");
-        assert_eq!(prompt.question, "Select model (currently vllm/Qwen/Qwen3.8-27B [lwsa-platform])");
+        assert_eq!(
+            prompt.question,
+            "Select model (currently vllm/Qwen/Qwen3.8-27B [lwsa-platform])"
+        );
         assert_eq!(
             labels(&prompt),
             vec![
@@ -1078,7 +1148,9 @@ mod tests {
             ]
         );
         // pi's own notes sit among the rows and are not models pi can be switched to
-        assert!(!labels(&prompt).iter().any(|label| label.contains("Could not refresh")));
+        assert!(!labels(&prompt)
+            .iter()
+            .any(|label| label.contains("Could not refresh")));
         assert_eq!(prompt.custom_option_index, None);
         assert!(!prompt.multi_select);
         // the cursor sits on the first row, so one option is one key step per row above it
@@ -1090,13 +1162,20 @@ mod tests {
 
     #[test]
     fn model_cursor_moved_navigates_from_where_pi_drew_the_cursor() {
-        let prompt = parse_pi_prompt("pi", MODEL_WIDE_CURSOR_MOVED).expect("the catalogue is offered");
+        let prompt =
+            parse_pi_prompt("pi", MODEL_WIDE_CURSOR_MOVED).expect("the catalogue is offered");
         // the card still names the model answering now, which is the one pi ticked
-        assert_eq!(prompt.question, "Select model (currently vllm/Qwen/Qwen3.8-27B [lwsa-platform])");
+        assert_eq!(
+            prompt.question,
+            "Select model (currently vllm/Qwen/Qwen3.8-27B [lwsa-platform])"
+        );
         assert_eq!(pi_prompt_cursor(&prompt.id), Some(1));
         // the same content, a different cursor: the hash prefix is the one the wide read produced
         let wide = parse_pi_prompt("pi", MODEL_WIDE).expect("offered");
-        assert_eq!(pi_prompt_content_id(&prompt.id), pi_prompt_content_id(&wide.id));
+        assert_eq!(
+            pi_prompt_content_id(&prompt.id),
+            pi_prompt_content_id(&wide.id)
+        );
         assert_ne!(prompt.id, wide.id);
         // and the answer walks up from where pi drew the cursor, not down from row zero
         assert_eq!(key_plan(&prompt, option(0)), vec!["up", "enter"]);
@@ -1112,7 +1191,10 @@ mod tests {
                 "vllm/Qwen/Qwen3.8-27B [lwsa-platform]",
             ]
         );
-        assert_eq!(prompt.question, "Select model (currently vllm-flash/Qwen3.8-Flash-Next [lwsa-platform])");
+        assert_eq!(
+            prompt.question,
+            "Select model (currently vllm-flash/Qwen3.8-Flash-Next [lwsa-platform])"
+        );
         assert_eq!(key_plan(&prompt, option(1)), vec!["down", "enter"]);
     }
 
@@ -1278,17 +1360,25 @@ mod tests {
         // a dialog moved through by hand sits wherever its last key left the cursor, and the chat
         // would then navigate from a position it cannot see
         assert!(parse_pi_prompt("pi", DIALOG_SELECT_CURSOR_MOVED).is_none());
-        let moved = parse_pi_dialog(DIALOG_SELECT_CURSOR_MOVED, true).expect("the moved read sees it");
+        let moved =
+            parse_pi_dialog(DIALOG_SELECT_CURSOR_MOVED, true).expect("the moved read sees it");
         assert_eq!(moved.selected_index, 1);
-        assert_eq!(labels(&moved.prompt), vec!["Allow once", "Always allow", "Block"]);
+        assert_eq!(
+            labels(&moved.prompt),
+            vec!["Allow once", "Always allow", "Block"]
+        );
         assert_eq!(pi_prompt_cursor(&moved.prompt.id), Some(1));
         // the answer walks up to the row the tap named, from where the cursor stands
         assert_eq!(key_plan(&moved.prompt, option(0)), vec!["up", "enter"]);
         // the answer route's own read after its moves sees the moved cursor on the same card
         let offered = parse_pi_prompt("pi", DIALOG_SELECT).expect("offered");
-        let after = parse_pi_prompt_after_moves(DIALOG_SELECT_CURSOR_MOVED).expect("still the dialog");
+        let after =
+            parse_pi_prompt_after_moves(DIALOG_SELECT_CURSOR_MOVED).expect("still the dialog");
         assert_eq!(after.selected_index, 1);
-        assert_eq!(pi_prompt_content_id(&after.prompt.id), pi_prompt_content_id(&offered.id));
+        assert_eq!(
+            pi_prompt_content_id(&after.prompt.id),
+            pi_prompt_content_id(&offered.id)
+        );
     }
 
     #[test]
@@ -1305,23 +1395,41 @@ mod tests {
             custom_text: Some("yes".to_string()),
             ..Default::default()
         };
-        assert_eq!(plan_pi_answer(&prompt, &both), Err(PI_INVALID_ONE_ANSWER.to_string()));
+        assert_eq!(
+            plan_pi_answer(&prompt, &both),
+            Err(PI_INVALID_ONE_ANSWER.to_string())
+        );
         // outside the displayed range
-        assert_eq!(plan_pi_answer(&prompt, &option(3)), Err(PI_INVALID_OPTION.to_string()));
+        assert_eq!(
+            plan_pi_answer(&prompt, &option(3)),
+            Err(PI_INVALID_OPTION.to_string())
+        );
         // a pi dialog takes one row: nothing of this family toggles
         let indices = ReferencePromptAnswer {
             option_indices: Some(vec![0, 1]),
             ..Default::default()
         };
-        assert_eq!(plan_pi_answer(&prompt, &indices), Err(PI_INVALID_SELECTIONS.to_string()));
+        assert_eq!(
+            plan_pi_answer(&prompt, &indices),
+            Err(PI_INVALID_SELECTIONS.to_string())
+        );
         // and a menu does not accept typed text
-        assert_eq!(plan_pi_answer(&prompt, &custom("Block")), Err(PI_INVALID_CUSTOM_ANSWER.to_string()));
+        assert_eq!(
+            plan_pi_answer(&prompt, &custom("Block")),
+            Err(PI_INVALID_CUSTOM_ANSWER.to_string())
+        );
         // an empty custom answer is not one either
-        assert_eq!(plan_pi_answer(&prompt, &custom("   ")), Err(PI_INVALID_CUSTOM_ANSWER.to_string()));
+        assert_eq!(
+            plan_pi_answer(&prompt, &custom("   ")),
+            Err(PI_INVALID_CUSTOM_ANSWER.to_string())
+        );
         // a prompt this family did not produce cannot be planned: the id carries the cursor
         let mut foreign = prompt.clone();
         foreign.id = "b91f20ed7e62".to_string();
-        assert_eq!(plan_pi_answer(&foreign, &option(0)), Err(PI_UNKNOWN_PROMPT.to_string()));
+        assert_eq!(
+            plan_pi_answer(&foreign, &option(0)),
+            Err(PI_UNKNOWN_PROMPT.to_string())
+        );
     }
 
     // -- stale and void screens ----------------------------------------------------------------
@@ -1348,9 +1456,17 @@ mod tests {
 
     #[test]
     fn detector_claims_only_pi_and_the_aliases_are_the_same_functions() {
-        for agent in ["claude", "codex", "omp", "omo", "gjc", "opencode", "aider", ""] {
-            assert!(parse_pi_prompt(agent, DIALOG_SELECT).is_none(), "{agent} must not be claimed");
-            assert!(parse_pi_prompt(agent, MODEL_WIDE).is_none(), "{agent} must not be claimed");
+        for agent in [
+            "claude", "codex", "omp", "omo", "gjc", "opencode", "aider", "",
+        ] {
+            assert!(
+                parse_pi_prompt(agent, DIALOG_SELECT).is_none(),
+                "{agent} must not be claimed"
+            );
+            assert!(
+                parse_pi_prompt(agent, MODEL_WIDE).is_none(),
+                "{agent} must not be claimed"
+            );
         }
         let detector = pi_prompt_detector();
         assert_eq!(

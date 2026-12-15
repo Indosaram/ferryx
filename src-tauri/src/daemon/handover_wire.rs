@@ -1,4 +1,3 @@
-
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
@@ -38,7 +37,10 @@ impl std::fmt::Display for HandoverWireError {
             Self::TooManyFds(n) => write!(f, "handover wire too many fds: {n}"),
             Self::TruncatedControl => write!(f, "handover wire control data truncated"),
             Self::FdCountMismatch { declared, actual } => {
-                write!(f, "handover wire fd count mismatch: declared {declared}, received {actual}")
+                write!(
+                    f,
+                    "handover wire fd count mismatch: declared {declared}, received {actual}"
+                )
             }
             Self::InvalidPayload(e) => write!(f, "handover wire invalid payload: {e}"),
         }
@@ -66,7 +68,14 @@ pub struct HandoverFrame {
 
 impl HandoverFrame {
     pub fn new(kind: u16, transfer_id: String, frame_sequence: u64, payload: Value) -> Self {
-        Self { kind, transfer_id, frame_sequence, flags: 0, payload, fds: Vec::new() }
+        Self {
+            kind,
+            transfer_id,
+            frame_sequence,
+            flags: 0,
+            payload,
+            fds: Vec::new(),
+        }
     }
 
     pub fn with_fds(mut self, fds: Vec<OwnedFd>) -> Self {
@@ -100,7 +109,9 @@ fn encode_header(
 }
 
 #[allow(clippy::type_complexity)]
-fn decode_header(header: &[u8; HANDOVER_HEADER_BYTES]) -> Result<(u16, String, u64, u16, u16, u32), HandoverWireError> {
+fn decode_header(
+    header: &[u8; HANDOVER_HEADER_BYTES],
+) -> Result<(u16, String, u64, u16, u16, u32), HandoverWireError> {
     if header[0..4] != HANDOVER_MAGIC {
         return Err(HandoverWireError::BadMagic);
     }
@@ -111,7 +122,10 @@ fn decode_header(header: &[u8; HANDOVER_HEADER_BYTES]) -> Result<(u16, String, u
     let kind = u16::from_be_bytes([header[6], header[7]]);
     let payload_len = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
     let transfer_id_bytes = &header[12..48];
-    if !transfer_id_bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+    if !transfer_id_bytes
+        .iter()
+        .all(|b| b.is_ascii_graphic() || *b == b' ')
+    {
         return Err(HandoverWireError::BadTransferId(
             String::from_utf8_lossy(transfer_id_bytes).into_owned(),
         ));
@@ -126,12 +140,20 @@ fn decode_header(header: &[u8; HANDOVER_HEADER_BYTES]) -> Result<(u16, String, u
     if flags != 0 {
         return Err(HandoverWireError::ReservedFlags(flags));
     }
-    Ok((kind, transfer_id, frame_sequence, fd_count, flags, payload_len))
+    Ok((
+        kind,
+        transfer_id,
+        frame_sequence,
+        fd_count,
+        flags,
+        payload_len,
+    ))
 }
 
 pub fn send_frame(fd: RawFd, frame: &HandoverFrame) -> Result<(), HandoverWireError> {
     let payload = serde_json::to_vec(&frame.payload).map_err(HandoverWireError::InvalidPayload)?;
-    let payload_len = u32::try_from(payload.len()).map_err(|_| HandoverWireError::PayloadTooLarge(u32::MAX))?;
+    let payload_len =
+        u32::try_from(payload.len()).map_err(|_| HandoverWireError::PayloadTooLarge(u32::MAX))?;
     if payload.len() as u64 > HANDOVER_MAX_PAYLOAD_BYTES as u64 {
         return Err(HandoverWireError::PayloadTooLarge(payload_len));
     }
@@ -218,7 +240,10 @@ pub(crate) unsafe fn send_raw_with_fds(
         offset += n;
         iov_offset += n;
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "handover wire short write"));
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "handover wire short write",
+            ));
         }
     }
     Ok(())
@@ -301,8 +326,7 @@ unsafe fn recv_header_with_control_capacity(
     // buffer would wrap already-closed numbers, whose drop aborts the process; so collect
     // raw numbers here, bounded by the space the caller really provided, and wrap them only
     // once the truncation flag has been checked.
-    let capacity = control_len
-        .saturating_sub(unsafe { libc::CMSG_LEN(0) } as usize)
+    let capacity = control_len.saturating_sub(unsafe { libc::CMSG_LEN(0) } as usize)
         / std::mem::size_of::<RawFd>();
     let mut raw_fds: Vec<RawFd> = Vec::new();
     while !cmsg.is_null() {
@@ -354,7 +378,8 @@ fn recv_frame_with_control_capacity(
 ) -> Result<HandoverFrame, HandoverWireError> {
     let mut header = [0u8; HANDOVER_HEADER_BYTES];
     let control_bytes =
-        unsafe { libc::CMSG_SPACE((control_capacity_fds * std::mem::size_of::<RawFd>()) as _) } as usize;
+        unsafe { libc::CMSG_SPACE((control_capacity_fds * std::mem::size_of::<RawFd>()) as _) }
+            as usize;
     let usize_len = control_bytes.max(1).div_ceil(std::mem::size_of::<usize>());
     let mut control = vec![0usize; usize_len];
     let mut received: Vec<OwnedFd> = Vec::new();
@@ -371,13 +396,14 @@ fn recv_frame_with_control_capacity(
         drop(received);
         return Err(error);
     }
-    let (kind, transfer_id, frame_sequence, fd_count, flags, payload_len) = match decode_header(&header) {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            drop(received);
-            return Err(error);
-        }
-    };
+    let (kind, transfer_id, frame_sequence, fd_count, flags, payload_len) =
+        match decode_header(&header) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                drop(received);
+                return Err(error);
+            }
+        };
     if fd_count as usize > HANDOVER_MAX_FDS {
         drop(received);
         return Err(HandoverWireError::TooManyFds(fd_count));
@@ -385,7 +411,10 @@ fn recv_frame_with_control_capacity(
     if received.len() != fd_count as usize {
         let actual = received.len();
         drop(received);
-        return Err(HandoverWireError::FdCountMismatch { declared: fd_count, actual });
+        return Err(HandoverWireError::FdCountMismatch {
+            declared: fd_count,
+            actual,
+        });
     }
     if payload_len > HANDOVER_MAX_PAYLOAD_BYTES {
         drop(received);
@@ -415,7 +444,14 @@ fn recv_frame_with_control_capacity(
             return Err(error);
         }
     }
-    Ok(HandoverFrame { kind, transfer_id, frame_sequence, flags, payload: value, fds: received })
+    Ok(HandoverFrame {
+        kind,
+        transfer_id,
+        frame_sequence,
+        flags,
+        payload: value,
+        fds: received,
+    })
 }
 
 pub fn peer_credentials(fd: RawFd) -> Result<PeerCredentials, HandoverWireError> {
@@ -426,19 +462,37 @@ pub fn peer_credentials(fd: RawFd) -> Result<PeerCredentials, HandoverWireError>
         if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
             return Err(HandoverWireError::Io(io::Error::last_os_error()));
         }
-        Ok(PeerCredentials { uid, gid, pid: None })
+        Ok(PeerCredentials {
+            uid,
+            gid,
+            pid: None,
+        })
     }
     #[cfg(target_os = "linux")]
     {
-        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
         let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
         if unsafe {
-            libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut libc::c_void, &mut len)
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                &mut cred as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
         } != 0
         {
             return Err(HandoverWireError::Io(io::Error::last_os_error()));
         }
-        Ok(PeerCredentials { uid: cred.uid, gid: cred.gid, pid: Some(cred.pid) })
+        Ok(PeerCredentials {
+            uid: cred.uid,
+            gid: cred.gid,
+            pid: Some(cred.pid),
+        })
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -540,26 +594,46 @@ mod tests {
         let (sender, receiver) = socketpair();
         let frame = sample_frame(dev_null_fds(1));
         let payload = serde_json::to_vec(&frame.payload).expect("payload");
-        let header =
-            encode_header(frame.kind, &frame.transfer_id, frame.frame_sequence, 2, 0, payload.len() as u32)
-                .expect("header");
+        let header = encode_header(
+            frame.kind,
+            &frame.transfer_id,
+            frame.frame_sequence,
+            2,
+            0,
+            payload.len() as u32,
+        )
+        .expect("header");
         let fd_values: Vec<RawFd> = frame.fds.iter().map(AsRawFd::as_raw_fd).collect();
-        unsafe { send_raw_with_fds(sender.as_raw_fd(), &header, &payload, &fd_values) }.expect("send");
+        unsafe { send_raw_with_fds(sender.as_raw_fd(), &header, &payload, &fd_values) }
+            .expect("send");
         let error = recv_frame(receiver.as_raw_fd()).expect_err("mismatch");
         assert!(matches!(
             error,
-            HandoverWireError::FdCountMismatch { declared: 2, actual: 1 }
+            HandoverWireError::FdCountMismatch {
+                declared: 2,
+                actual: 1
+            }
         ));
     }
 
     #[test]
     fn oversize_payload_is_rejected() {
         let (sender, receiver) = socketpair();
-        let header =
-            encode_header(1, &uuid::Uuid::new_v4().to_string(), 1, 0, 0, HANDOVER_MAX_PAYLOAD_BYTES + 1)
-                .expect("header");
+        let header = encode_header(
+            1,
+            &uuid::Uuid::new_v4().to_string(),
+            1,
+            0,
+            0,
+            HANDOVER_MAX_PAYLOAD_BYTES + 1,
+        )
+        .expect("header");
         let raw = unsafe {
-            libc::write(sender.as_raw_fd(), header.as_ptr() as *const libc::c_void, header.len())
+            libc::write(
+                sender.as_raw_fd(),
+                header.as_ptr() as *const libc::c_void,
+                header.len(),
+            )
         };
         assert_eq!(raw as usize, header.len());
         let error = recv_frame(receiver.as_raw_fd()).expect_err("oversize");
@@ -571,8 +645,15 @@ mod tests {
         let (sender, receiver) = socketpair();
         let frame = sample_frame(Vec::new());
         let payload = serde_json::to_vec(&frame.payload).expect("payload");
-        let header = encode_header(frame.kind, &frame.transfer_id, frame.frame_sequence, 0, 0x1, payload.len() as u32)
-            .expect("header");
+        let header = encode_header(
+            frame.kind,
+            &frame.transfer_id,
+            frame.frame_sequence,
+            0,
+            0x1,
+            payload.len() as u32,
+        )
+        .expect("header");
         unsafe { send_raw_with_fds(sender.as_raw_fd(), &header, &payload, &[]) }.expect("send");
         let error = recv_frame(receiver.as_raw_fd()).expect_err("reserved flags");
         assert!(matches!(error, HandoverWireError::ReservedFlags(0x1)));
@@ -587,10 +668,24 @@ mod tests {
         let _ = header;
         let mut doctored = [b'a'; 36];
         doctored[0] = 0x01;
-        let header = encode_header(1, std::str::from_utf8(&doctored).unwrap(), 0, 0, 0, payload.len() as u32);
+        let header = encode_header(
+            1,
+            std::str::from_utf8(&doctored).unwrap(),
+            0,
+            0,
+            0,
+            payload.len() as u32,
+        );
         assert!(matches!(header, Err(HandoverWireError::BadTransferId(_))));
-        let ok = encode_header(1, &uuid::Uuid::new_v4().to_string(), 0, 0, 0, payload.len() as u32)
-            .expect("valid id");
+        let ok = encode_header(
+            1,
+            &uuid::Uuid::new_v4().to_string(),
+            0,
+            0,
+            0,
+            payload.len() as u32,
+        )
+        .expect("valid id");
         let _ = ok;
         drop(receiver);
     }
@@ -634,15 +729,37 @@ mod tests {
             let sequence = frame["frame_sequence"].as_u64().expect("sequence");
             let fd_count = frame["fd_roles"].as_array().expect("fd roles").len() as u16;
             let payload = serde_json::to_vec(&frame["payload"]).expect("payload");
-            assert_eq!(payload.len() as u64, frame["payload_len"].as_u64().unwrap(), "{frame}");
-            let header =
-                encode_header(kind, transfer_id, sequence, fd_count, 0, payload.len() as u32)
-                    .expect("encode header");
+            assert_eq!(
+                payload.len() as u64,
+                frame["payload_len"].as_u64().unwrap(),
+                "{frame}"
+            );
+            let header = encode_header(
+                kind,
+                transfer_id,
+                sequence,
+                fd_count,
+                0,
+                payload.len() as u32,
+            )
+            .expect("encode header");
             let pinned = hex_bytes(frame["header_hex"].as_str().expect("header hex"));
-            assert_eq!(header.as_slice(), pinned.as_slice(), "header of {}", frame["name"]);
+            assert_eq!(
+                header.as_slice(),
+                pinned.as_slice(),
+                "header of {}",
+                frame["name"]
+            );
             assert_eq!(
                 decode_header(&header).expect("decode header"),
-                (kind, transfer_id.to_string(), sequence, fd_count, 0, payload.len() as u32)
+                (
+                    kind,
+                    transfer_id.to_string(),
+                    sequence,
+                    fd_count,
+                    0,
+                    payload.len() as u32
+                )
             );
             match kind {
                 KIND_SESSION => {
@@ -651,13 +768,23 @@ mod tests {
                     assert_eq!(serde_json::to_value(&meta).unwrap(), frame["payload"]);
                 }
                 KIND_AUTHORITY => {
-                    let meta: AuthorityMetadata =
-                        serde_json::from_value(frame["payload"].clone()).expect("authority payload");
+                    let meta: AuthorityMetadata = serde_json::from_value(frame["payload"].clone())
+                        .expect("authority payload");
                     assert_eq!(serde_json::to_value(&meta).unwrap(), frame["payload"]);
                     // Base fd order; todo 8 may only append roles after these.
-                    assert_eq!(meta.fd_roles, ["canonical_listener", "legacy_lock", "persistent_lock"]);
-                    assert_eq!(meta.fd_roles, frame["fd_roles"].as_array().unwrap().iter()
-                        .map(|role| role.as_str().unwrap().to_string()).collect::<Vec<_>>());
+                    assert_eq!(
+                        meta.fd_roles,
+                        ["canonical_listener", "legacy_lock", "persistent_lock"]
+                    );
+                    assert_eq!(
+                        meta.fd_roles,
+                        frame["fd_roles"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|role| role.as_str().unwrap().to_string())
+                            .collect::<Vec<_>>()
+                    );
                 }
                 KIND_SESSION_ACK | KIND_TRANSFER_DONE | KIND_AUTHORITY_ACK => {
                     assert_eq!(frame["payload"], Value::Null);
@@ -666,7 +793,13 @@ mod tests {
             }
             kinds.push(kind);
         }
-        for kind in [KIND_SESSION, KIND_SESSION_ACK, KIND_TRANSFER_DONE, KIND_AUTHORITY, KIND_AUTHORITY_ACK] {
+        for kind in [
+            KIND_SESSION,
+            KIND_SESSION_ACK,
+            KIND_TRANSFER_DONE,
+            KIND_AUTHORITY,
+            KIND_AUTHORITY_ACK,
+        ] {
             assert!(kinds.contains(&kind), "fixture covers kind {kind:#x}");
         }
     }
@@ -678,18 +811,24 @@ mod tests {
         let fixture = handover_v1_fixture();
         for frame in fixture["frames"].as_array().expect("frames") {
             let (sender, receiver) = socketpair();
-            let header: [u8; HANDOVER_HEADER_BYTES] = hex_bytes(frame["header_hex"].as_str().unwrap())
-                .try_into()
-                .expect("60-byte pinned header");
+            let header: [u8; HANDOVER_HEADER_BYTES] =
+                hex_bytes(frame["header_hex"].as_str().unwrap())
+                    .try_into()
+                    .expect("60-byte pinned header");
             let payload = serde_json::to_vec(&frame["payload"]).expect("payload");
             let fd_count = frame["fd_roles"].as_array().unwrap().len();
             let fds = dev_null_fds(fd_count);
             let raw: Vec<RawFd> = fds.iter().map(AsRawFd::as_raw_fd).collect();
-            unsafe { send_raw_with_fds(sender.as_raw_fd(), &header, &payload, &raw) }.expect("send pinned");
-            let got = recv_frame(receiver.as_raw_fd()).expect("current decoder accepts pinned frame");
+            unsafe { send_raw_with_fds(sender.as_raw_fd(), &header, &payload, &raw) }
+                .expect("send pinned");
+            let got =
+                recv_frame(receiver.as_raw_fd()).expect("current decoder accepts pinned frame");
             assert_eq!(u64::from(got.kind), frame["kind"].as_u64().unwrap());
             assert_eq!(got.transfer_id, fixture["transfer_id"].as_str().unwrap());
-            assert_eq!(got.frame_sequence, frame["frame_sequence"].as_u64().unwrap());
+            assert_eq!(
+                got.frame_sequence,
+                frame["frame_sequence"].as_u64().unwrap()
+            );
             assert_eq!(got.payload, frame["payload"]);
             assert_eq!(got.fds.len(), fd_count);
         }
@@ -703,11 +842,7 @@ mod tests {
         assert_eq!(creds.gid, unsafe { libc::getgid() });
     }
 
-    unsafe fn send_fragment_with_fds(
-        fd: RawFd,
-        fragment: &[u8],
-        fds: &[RawFd],
-    ) {
+    unsafe fn send_fragment_with_fds(fd: RawFd, fragment: &[u8], fds: &[RawFd]) {
         let mut iov: [libc::iovec; 1] = unsafe { std::mem::zeroed() };
         iov[0].iov_base = fragment.as_ptr() as *mut libc::c_void;
         iov[0].iov_len = fragment.len();
@@ -799,8 +934,8 @@ mod tests {
             assert_eq!(written_payload, payload_len as isize);
         });
 
-        let got = recv_frame(receiver.as_raw_fd())
-            .expect("recv_frame must reassemble fragmented header");
+        let got =
+            recv_frame(receiver.as_raw_fd()).expect("recv_frame must reassemble fragmented header");
         set_first_fragment_tx(None);
         sender_thread.join().expect("sender thread join");
 

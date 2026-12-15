@@ -54,9 +54,7 @@ pub fn public_http_url(raw: &str) -> Result<String> {
 
 fn is_internal_domain(domain: &str) -> bool {
     let domain = domain.trim_end_matches('.');
-    domain == "localhost"
-        || domain.ends_with(".localhost")
-        || domain == "metadata.google.internal"
+    domain == "localhost" || domain.ends_with(".localhost") || domain == "metadata.google.internal"
 }
 
 fn is_internal_ipv4(addr: std::net::Ipv4Addr) -> bool {

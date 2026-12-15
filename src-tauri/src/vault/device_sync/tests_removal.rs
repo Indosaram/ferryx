@@ -19,28 +19,48 @@ fn removed_device_cannot_decrypt_new_items_and_rotation_list_is_returned() {
     let home_a = device_a.root.path().join("home");
     let home_b = device_b.root.path().join("home");
     let (audit, guard) = audit_and_guard(&home_a, &device_a.identity);
-    let mut store_a = Store::open(&home_a, &device_a.identity, &[device_a.identity.recipient()]).unwrap();
+    let mut store_a = Store::open(
+        &home_a,
+        &device_a.identity,
+        &[device_a.identity.recipient()],
+    )
+    .unwrap();
     let old_item = new_item("old", "old-secret");
     let old_id = old_item.id.clone();
     store_a.add(&old_item).unwrap();
     let join = join_for(&device_b, &[17_u8; 32]);
-    let sas = request_device_join(&home_a, &mut store_a, join.clone(), &device_a.pubkeys()).unwrap();
+    let sas =
+        request_device_join(&home_a, &mut store_a, join.clone(), &device_a.pubkeys()).unwrap();
     let context = SyncContext {
         home: &home_a,
         identity: &device_a.identity,
         presence: &approved_script(),
         presence_timeout: TIMEOUT,
     };
-    let enrolled =
-        approve_device_join(&mut store_a, &audit, &guard, &context, &join.device_id, &sas)
-            .unwrap();
-    let mut store_b = Store::open(&home_b, &device_b.identity, &[device_b.identity.recipient()]).unwrap();
+    let enrolled = approve_device_join(
+        &mut store_a,
+        &audit,
+        &guard,
+        &context,
+        &join.device_id,
+        &sas,
+    )
+    .unwrap();
+    let mut store_b = Store::open(
+        &home_b,
+        &device_b.identity,
+        &[device_b.identity.recipient()],
+    )
+    .unwrap();
     enroll_peer(&mut store_b, &device_a, "a");
     enroll_peer(&mut store_b, &device_b, "b");
     for batch in &enrolled.batches {
         apply_sync_batch(&home_b, &mut store_b, &device_b.device_id(), batch).unwrap();
     }
-    assert_eq!(store_b.get(&old_id).unwrap().item.secret.expose_secret(), "old-secret");
+    assert_eq!(
+        store_b.get(&old_id).unwrap().item.secret.expose_secret(),
+        "old-secret"
+    );
 
     let removal_context = SyncContext {
         home: &home_a,
@@ -48,8 +68,18 @@ fn removed_device_cannot_decrypt_new_items_and_rotation_list_is_returned() {
         presence: &approved_script(),
         presence_timeout: TIMEOUT,
     };
-    let removed = remove_device(&mut store_a, &audit, &guard, &removal_context, &join.device_id).unwrap();
-    assert_eq!(removed.rotated_items, vec![(old_id.to_string(), "old".to_owned())]);
+    let removed = remove_device(
+        &mut store_a,
+        &audit,
+        &guard,
+        &removal_context,
+        &join.device_id,
+    )
+    .unwrap();
+    assert_eq!(
+        removed.rotated_items,
+        vec![(old_id.to_string(), "old".to_owned())]
+    );
     assert!(store_a
         .get_device(parse_device_id(&join.device_id).unwrap())
         .unwrap()
@@ -107,7 +137,15 @@ fn removal_revokes_a_recorded_non_canonical_principal_not_only_the_phantom_name(
         presence: &approved_script(),
         presence_timeout: TIMEOUT,
     };
-    approve_device_join(&mut store, &audit, &guard, &approve_ctx, &join.device_id, &sas).unwrap();
+    approve_device_join(
+        &mut store,
+        &audit,
+        &guard,
+        &approve_ctx,
+        &join.device_id,
+        &sas,
+    )
+    .unwrap();
 
     // A capability mint may bind a device to a principal other than `device:<id>`; the lease is
     // then issued to that name. Without the binding index, removal would revoke only the
@@ -149,8 +187,7 @@ fn removal_revokes_a_recorded_non_canonical_principal_not_only_the_phantom_name(
         presence: &approved_script(),
         presence_timeout: TIMEOUT,
     };
-    let removed =
-        remove_device(&mut store, &audit, &guard, &remove_ctx, &join.device_id).unwrap();
+    let removed = remove_device(&mut store, &audit, &guard, &remove_ctx, &join.device_id).unwrap();
     assert_eq!(
         removed.revoked_principals,
         vec![minted.clone(), device_principal(&join.device_id)]
@@ -183,7 +220,15 @@ fn enrollment_binds_the_device_principal_so_removal_has_something_real_to_revoke
         presence: &approved_script(),
         presence_timeout: TIMEOUT,
     };
-    approve_device_join(&mut store, &audit, &guard, &approve_ctx, &join.device_id, &sas).unwrap();
+    approve_device_join(
+        &mut store,
+        &audit,
+        &guard,
+        &approve_ctx,
+        &join.device_id,
+        &sas,
+    )
+    .unwrap();
     assert_eq!(
         device_principals(&store, &join.device_id).unwrap(),
         vec![device_principal(&join.device_id)]
@@ -194,8 +239,7 @@ fn enrollment_binds_the_device_principal_so_removal_has_something_real_to_revoke
         presence: &approved_script(),
         presence_timeout: TIMEOUT,
     };
-    let removed =
-        remove_device(&mut store, &audit, &guard, &remove_ctx, &join.device_id).unwrap();
+    let removed = remove_device(&mut store, &audit, &guard, &remove_ctx, &join.device_id).unwrap();
     assert_eq!(
         removed.revoked_principals,
         vec![device_principal(&join.device_id)]
@@ -300,7 +344,15 @@ fn remove_device_revokes_leases_audits_and_fails_closed_on_presence_denied() {
         presence: &approved_script(),
         presence_timeout: TIMEOUT,
     };
-    approve_device_join(&mut store, &audit, &guard, &approve_ctx, &join.device_id, &sas).unwrap();
+    approve_device_join(
+        &mut store,
+        &audit,
+        &guard,
+        &approve_ctx,
+        &join.device_id,
+        &sas,
+    )
+    .unwrap();
 
     // Issue a live lease bound to the enrolled device principal.
     let principal = format!("device:{}", join.device_id);

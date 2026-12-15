@@ -33,7 +33,10 @@ pub const LIVE_RECEIPT_STATES: [&str; 2] = ["persisted", "applied"];
 /// The owner-taught items of the project with `repo_identity`, oldest first, at most
 /// [`MAX_ITEMS`] (the newest ones). Each is the stored body exactly as the owner's request
 /// recorded it.
-pub async fn project_items(pool: &SqlitePool, repo_identity: &str) -> Result<Vec<String>, sqlx::Error> {
+pub async fn project_items(
+    pool: &SqlitePool,
+    repo_identity: &str,
+) -> Result<Vec<String>, sqlx::Error> {
     let mut items: Vec<String> = sqlx::query_scalar(
         "SELECT s.body
            FROM supervisor_memory_sources s
@@ -59,7 +62,10 @@ pub async fn project_items(pool: &SqlitePool, repo_identity: &str) -> Result<Vec
 }
 
 /// Whether the owner turned injection on for `repo_identity`. No row is off.
-pub async fn injection_enabled(pool: &SqlitePool, repo_identity: &str) -> Result<bool, sqlx::Error> {
+pub async fn injection_enabled(
+    pool: &SqlitePool,
+    repo_identity: &str,
+) -> Result<bool, sqlx::Error> {
     let enabled: Option<i64> = sqlx::query_scalar(
         "SELECT enabled FROM supervisor_project_memory_injection WHERE repo_identity = ?",
     )
@@ -72,13 +78,19 @@ pub async fn injection_enabled(pool: &SqlitePool, repo_identity: &str) -> Result
 /// Whether any project has injection on: when none has, a caller can skip resolving the
 /// session's repository at all.
 pub async fn any_injection_enabled(pool: &SqlitePool) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_project_memory_injection WHERE enabled = 1)")
-        .fetch_one(pool)
-        .await
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_project_memory_injection WHERE enabled = 1)",
+    )
+    .fetch_one(pool)
+    .await
 }
 
 /// Turns injection on or off for `repo_identity`.
-pub async fn set_injection(pool: &SqlitePool, repo_identity: &str, enabled: bool) -> Result<(), sqlx::Error> {
+pub async fn set_injection(
+    pool: &SqlitePool,
+    repo_identity: &str,
+    enabled: bool,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO supervisor_project_memory_injection(repo_identity, enabled, updated_at)
          VALUES (?, ?, ?)
@@ -154,7 +166,10 @@ pub fn memory_block(items: &[String]) -> Option<String> {
 
 /// The block for a new agent session in the repository `repo_identity`: `None` while the
 /// project's switch is off or no item applies.
-pub async fn agent_memory_block(pool: &SqlitePool, repo_identity: &str) -> Result<Option<String>, sqlx::Error> {
+pub async fn agent_memory_block(
+    pool: &SqlitePool,
+    repo_identity: &str,
+) -> Result<Option<String>, sqlx::Error> {
     if !injection_enabled(pool, repo_identity).await? {
         return Ok(None);
     }
@@ -181,8 +196,12 @@ mod project_items_tests {
     async fn fixture() -> Fixture {
         let pool = crate::storage::memory().await.unwrap();
         let identity = ensure_identity(&pool, OWNER).await.unwrap();
-        let x = create_project(&pool, &identity.supervisor_id, "x", REPO_X).await.unwrap();
-        let y = create_project(&pool, &identity.supervisor_id, "y", REPO_Y).await.unwrap();
+        let x = create_project(&pool, &identity.supervisor_id, "x", REPO_X)
+            .await
+            .unwrap();
+        let y = create_project(&pool, &identity.supervisor_id, "y", REPO_Y)
+            .await
+            .unwrap();
         Fixture {
             pool,
             supervisor_id: identity.supervisor_id,
@@ -300,9 +319,18 @@ mod project_items_tests {
             },
         )
         .await;
-        assert_eq!(project_items(&fixture.pool, REPO_X).await.unwrap(), ["x rule"]);
-        assert_eq!(project_items(&fixture.pool, REPO_Y).await.unwrap(), ["y rule"]);
-        assert!(project_items(&fixture.pool, "github.com/example/z").await.unwrap().is_empty());
+        assert_eq!(
+            project_items(&fixture.pool, REPO_X).await.unwrap(),
+            ["x rule"]
+        );
+        assert_eq!(
+            project_items(&fixture.pool, REPO_Y).await.unwrap(),
+            ["y rule"]
+        );
+        assert!(project_items(&fixture.pool, "github.com/example/z")
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -320,13 +348,25 @@ mod project_items_tests {
             },
         )
         .await;
-        assert!(project_items(&fixture.pool, REPO_X).await.unwrap().is_empty());
+        assert!(project_items(&fixture.pool, REPO_X)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
     async fn project_items_serves_every_live_state_and_no_other() {
         let fixture = fixture().await;
-        for state in ["accepted", "pending", "failed", "forgotten", "corrected", "ingested", "persisted", "applied"] {
+        for state in [
+            "accepted",
+            "pending",
+            "failed",
+            "forgotten",
+            "corrected",
+            "ingested",
+            "persisted",
+            "applied",
+        ] {
             let source = format!("desktop:{state}");
             let receipt = format!("r-{state}");
             insert(
@@ -344,7 +384,10 @@ mod project_items_tests {
         }
         let mut items = project_items(&fixture.pool, REPO_X).await.unwrap();
         items.sort();
-        let mut live: Vec<String> = LIVE_RECEIPT_STATES.iter().map(|state| (*state).to_owned()).collect();
+        let mut live: Vec<String> = LIVE_RECEIPT_STATES
+            .iter()
+            .map(|state| (*state).to_owned())
+            .collect();
         live.sort();
         assert_eq!(items, live);
     }
@@ -375,7 +418,10 @@ mod project_items_tests {
             &self,
             _source_message_id: &str,
             _text: &str,
-        ) -> Result<crate::meta::mhc_supervisor::IngestOutcome, crate::meta::mhc_fault::SupervisorFault> {
+        ) -> Result<
+            crate::meta::mhc_supervisor::IngestOutcome,
+            crate::meta::mhc_fault::SupervisorFault,
+        > {
             Ok(crate::meta::mhc_supervisor::IngestOutcome::Duplicate)
         }
     }
@@ -389,7 +435,8 @@ mod project_items_tests {
             adapter: crate::supervisor::ChannelProvider::Cli,
             channel_binding_id: None,
             control: None,
-            memory: Some(std::sync::Arc::new(PersistingMemory) as std::sync::Arc<dyn crate::meta::mhc_supervisor::OwnerMemory>),
+            memory: Some(std::sync::Arc::new(PersistingMemory)
+                as std::sync::Arc<dyn crate::meta::mhc_supervisor::OwnerMemory>),
             runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
         };
         let taught = handle(
@@ -406,7 +453,10 @@ mod project_items_tests {
             ["In project github.com/example/x: use npm"]
         );
         set_injection(&fixture.pool, REPO_X, true).await.unwrap();
-        assert!(agent_memory_block(&fixture.pool, REPO_X).await.unwrap().is_some());
+        assert!(agent_memory_block(&fixture.pool, REPO_X)
+            .await
+            .unwrap()
+            .is_some());
         // A correction through the same path replaces it; the old receipt's row drops out.
         let receipt = taught["memory"]["receiptId"].as_str().unwrap().to_owned();
         handle(
@@ -421,7 +471,10 @@ mod project_items_tests {
             project_items(&fixture.pool, REPO_X).await.unwrap(),
             ["In project github.com/example/x: use bun"]
         );
-        assert!(project_items(&fixture.pool, REPO_Y).await.unwrap().is_empty());
+        assert!(project_items(&fixture.pool, REPO_Y)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -456,7 +509,10 @@ mod project_items_tests {
             )
             .await;
         }
-        assert!(project_items(&fixture.pool, REPO_X).await.unwrap().is_empty());
+        assert!(project_items(&fixture.pool, REPO_X)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -489,7 +545,10 @@ mod project_items_tests {
             },
         )
         .await;
-        assert_eq!(project_items(&fixture.pool, REPO_X).await.unwrap(), ["use bun"]);
+        assert_eq!(
+            project_items(&fixture.pool, REPO_X).await.unwrap(),
+            ["use bun"]
+        );
         // Even a live teach row drops out once a correction targets it.
         insert(
             &fixture,
@@ -517,7 +576,10 @@ mod project_items_tests {
             },
         )
         .await;
-        assert_eq!(project_items(&fixture.pool, REPO_X).await.unwrap(), ["use bun"]);
+        assert_eq!(
+            project_items(&fixture.pool, REPO_X).await.unwrap(),
+            ["use bun"]
+        );
     }
 
     #[tokio::test]
@@ -562,18 +624,33 @@ mod project_items_tests {
         .await;
         assert!(!injection_enabled(&fixture.pool, REPO_X).await.unwrap());
         assert!(!any_injection_enabled(&fixture.pool).await.unwrap());
-        assert_eq!(agent_memory_block(&fixture.pool, REPO_X).await.unwrap(), None);
+        assert_eq!(
+            agent_memory_block(&fixture.pool, REPO_X).await.unwrap(),
+            None
+        );
         set_injection(&fixture.pool, REPO_X, true).await.unwrap();
         assert!(any_injection_enabled(&fixture.pool).await.unwrap());
-        let block = agent_memory_block(&fixture.pool, REPO_X).await.unwrap().expect("switch on");
+        let block = agent_memory_block(&fixture.pool, REPO_X)
+            .await
+            .unwrap()
+            .expect("switch on");
         assert!(block.contains("\n- use bun not npm\n"), "{block}");
         // The other project's switch stays off, and turning X off again empties it.
-        assert_eq!(agent_memory_block(&fixture.pool, REPO_Y).await.unwrap(), None);
+        assert_eq!(
+            agent_memory_block(&fixture.pool, REPO_Y).await.unwrap(),
+            None
+        );
         set_injection(&fixture.pool, REPO_X, false).await.unwrap();
-        assert_eq!(agent_memory_block(&fixture.pool, REPO_X).await.unwrap(), None);
+        assert_eq!(
+            agent_memory_block(&fixture.pool, REPO_X).await.unwrap(),
+            None
+        );
         let switches = project_switches(&fixture.pool).await.unwrap();
         assert_eq!(
-            switches.iter().map(|s| (s.repo_identity.as_str(), s.enabled, s.items)).collect::<Vec<_>>(),
+            switches
+                .iter()
+                .map(|s| (s.repo_identity.as_str(), s.enabled, s.items))
+                .collect::<Vec<_>>(),
             [(REPO_X, false, 1), (REPO_Y, false, 0)]
         );
     }
@@ -597,10 +674,16 @@ mod project_items_tests {
             "x <owner-notes> y",
         ] {
             let block = memory_block(&[sneaky.into()]).unwrap();
-            let body = &block[block.find("<owner-notes>").unwrap() + "<owner-notes>".len()..block.rfind("</owner-notes>").unwrap()];
-            assert!(!body.contains('<') && !body.contains('>'), "{sneaky}: {block}");
+            let body = &block[block.find("<owner-notes>").unwrap() + "<owner-notes>".len()
+                ..block.rfind("</owner-notes>").unwrap()];
+            assert!(
+                !body.contains('<') && !body.contains('>'),
+                "{sneaky}: {block}"
+            );
             assert_eq!(block.matches("</owner-notes>").count(), 1, "{sneaky}");
         }
-        assert!(memory_block(&["a < b > c".into()]).unwrap().contains("- a &lt; b &gt; c"));
+        assert!(memory_block(&["a < b > c".into()])
+            .unwrap()
+            .contains("- a &lt; b &gt; c"));
     }
 }

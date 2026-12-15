@@ -55,9 +55,7 @@ static RATE_LIMITED_UNTIL: LazyLock<Mutex<HashMap<String, std::time::Instant>>> 
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn rate_limit_active(origin: &str, now: std::time::Instant) -> bool {
-    let mut until = RATE_LIMITED_UNTIL
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let mut until = RATE_LIMITED_UNTIL.lock().unwrap_or_else(|p| p.into_inner());
     match until.get(origin) {
         Some(deadline) if now < *deadline => true,
         Some(_) => {
@@ -846,16 +844,15 @@ async fn establish_stream_with_path(
                             "{}/tunnel/opaque/{session_id}",
                             ws_base.trim_end_matches('/')
                         );
-                        let (ws, _) =
-                            tokio_tungstenite::connect_async_with_config(url, None, true)
-                                .await
-                                .map_err(|error| {
-                                    record_candidate_failure(
-                                        failures.as_ref(),
-                                        path,
-                                        format!("relay tunnel dial failed: {error}"),
-                                    );
-                                })?;
+                        let (ws, _) = tokio_tungstenite::connect_async_with_config(url, None, true)
+                            .await
+                            .map_err(|error| {
+                                record_candidate_failure(
+                                    failures.as_ref(),
+                                    path,
+                                    format!("relay tunnel dial failed: {error}"),
+                                );
+                            })?;
                         let attached = crate::remote::attach_client::attach_opaque_session(
                             ws,
                             &identity,
@@ -1341,9 +1338,18 @@ pub async fn open_secure_websocket(
     )
     .await?;
     let (local, gateway) = tokio::io::duplex(256 * 1024);
+    let session_kind = target.session_kind;
     tokio::spawn(async move {
         // Ends when either side closes; dropping the socket closes `local`.
-        let _ = crate::remote::session_transport::proxy_secure_to_gateway(secure, gateway).await;
+        if let Err(error) =
+            crate::remote::session_transport::proxy_secure_to_gateway(secure, gateway).await
+        {
+            tracing::warn!(
+                ?session_kind,
+                %error,
+                "paired host e2e tunnel splice ended with an error"
+            );
+        }
     });
     let request = build_request()?;
     let (socket, _) = tokio::time::timeout(
@@ -1583,17 +1589,30 @@ mod tests {
         let now = std::time::Instant::now();
         assert!(rate_limit_active(&origin, now));
         assert!(!rate_limit_active(&origin, now + Duration::from_secs(31)));
-        assert_eq!(rate_limit_remaining(&origin), None, "an expired gate reads as open");
+        assert_eq!(
+            rate_limit_remaining(&origin),
+            None,
+            "an expired gate reads as open"
+        );
     }
 
     #[test]
     fn a_relay_pause_is_bounded_whatever_retry_after_says() {
         let now = std::time::Instant::now();
         record_rate_limit("https://pause.example", Some("86400"), now);
-        assert!(rate_limit_active("https://pause.example", now + RATE_LIMIT_MAX_COOLDOWN - Duration::from_secs(1)));
-        assert!(!rate_limit_active("https://pause.example", now + RATE_LIMIT_MAX_COOLDOWN));
+        assert!(rate_limit_active(
+            "https://pause.example",
+            now + RATE_LIMIT_MAX_COOLDOWN - Duration::from_secs(1)
+        ));
+        assert!(!rate_limit_active(
+            "https://pause.example",
+            now + RATE_LIMIT_MAX_COOLDOWN
+        ));
         record_rate_limit("https://default.example", Some("soon"), now);
-        assert!(!rate_limit_active("https://default.example", now + RATE_LIMIT_DEFAULT_COOLDOWN));
+        assert!(!rate_limit_active(
+            "https://default.example",
+            now + RATE_LIMIT_DEFAULT_COOLDOWN
+        ));
     }
 
     /// A machine the relay reports offline (asleep, powered off, no control channel) answers 409
@@ -1685,7 +1704,10 @@ mod tests {
             (Duration::from_secs(20), false)
         );
         clear_machine_offline(origin, machine);
-        assert_eq!(offline_gate_update(None), (MACHINE_OFFLINE_INITIAL_PAUSE, true));
+        assert_eq!(
+            offline_gate_update(None),
+            (MACHINE_OFFLINE_INITIAL_PAUSE, true)
+        );
     }
 
     /// Two outages separated by an idle gap with no allocation at all are two streaks: once the

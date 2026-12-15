@@ -74,14 +74,18 @@ impl Receipt {
             if (7..=40).contains(&sha.len()) && sha.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Ok(Self::Commit(sha));
             }
-            return Err(ReportError::Unattestable(format!("commit {sha} is not a 7-40 hex sha")));
+            return Err(ReportError::Unattestable(format!(
+                "commit {sha} is not a 7-40 hex sha"
+            )));
         }
         if let Some(url) = value.get("pr").and_then(Value::as_str) {
             let url = url.trim();
             if url.starts_with("https://github.com/") && url.contains("/pull/") {
                 return Ok(Self::PullRequest(url.to_owned()));
             }
-            return Err(ReportError::Unattestable(format!("{url} is not a GitHub pull request URL")));
+            return Err(ReportError::Unattestable(format!(
+                "{url} is not a GitHub pull request URL"
+            )));
         }
         Err(ReportError::Unattestable(format!(
             "{value} is not a commit or pull request receipt; tool-call ids are not evidence"
@@ -129,7 +133,9 @@ impl RemoteVerifier for GitRemote {
         }
         match receipt {
             Receipt::Commit(sha) => String::from_utf8_lossy(&output.stdout).lines().any(|line| {
-                line.split_whitespace().next().is_some_and(|hash| hash.starts_with(sha.as_str()))
+                line.split_whitespace()
+                    .next()
+                    .is_some_and(|hash| hash.starts_with(sha.as_str()))
             }),
             Receipt::PullRequest(_) => true,
         }
@@ -141,7 +147,11 @@ pub enum ReportError {
     #[error("INVALID_REQUEST: {0}")]
     Invalid(String),
     #[error("NOT_LANE_WORKER: session {session} on host {host} is not the worker of lane {lane}")]
-    NotLaneWorker { lane: String, host: String, session: String },
+    NotLaneWorker {
+        lane: String,
+        host: String,
+        session: String,
+    },
     #[error("UNATTESTABLE: {0}")]
     Unattestable(String),
     #[error("FILE_CHANGED: {0} changed while it was read")]
@@ -189,7 +199,9 @@ pub async fn report(
 ) -> Result<ReportOutcome, ReportError> {
     let chars = input.text.trim().chars().count();
     if chars == 0 || chars > MAX_TEXT_CHARS {
-        return Err(ReportError::Invalid(format!("text must be 1-{MAX_TEXT_CHARS} characters")));
+        return Err(ReportError::Invalid(format!(
+            "text must be 1-{MAX_TEXT_CHARS} characters"
+        )));
     }
     if input.files.len() > MAX_FILES || input.receipts.len() > MAX_RECEIPTS {
         return Err(ReportError::Invalid(format!(
@@ -221,7 +233,11 @@ pub async fn report(
         .bind(input.lane_key).bind(run).bind(&identity).bind(&label).bind(now_ms)
         .execute(&mut *tx)
         .await?;
-        if inserted.rows_affected() == 1 { new_items.push(label) } else { repeated.push(label) }
+        if inserted.rows_affected() == 1 {
+            new_items.push(label)
+        } else {
+            repeated.push(label)
+        }
     }
     sqlx::query(
         "INSERT INTO lane_reports(lane_key, run, kind, text, new_items, reporter, created_at_ms) VALUES(?,?,?,?,?,?,?)",
@@ -233,10 +249,17 @@ pub async fn report(
     .await?;
     let progress = !new_items.is_empty();
     let last_progress_at_ms =
-        super::oversight::note_report_in(&mut tx, input.lane_key, input.kind, progress, now_ms).await?;
+        super::oversight::note_report_in(&mut tx, input.lane_key, input.kind, progress, now_ms)
+            .await?;
     tx.commit().await?;
     super::oversight::poke();
-    Ok(ReportOutcome { run, new_items, repeated, unverified, last_progress_at_ms })
+    Ok(ReportOutcome {
+        run,
+        new_items,
+        repeated,
+        unverified,
+        last_progress_at_ms,
+    })
 }
 
 /// The text of the newest `finished` report the lane's worker filed at or after `since_ms`: its
@@ -260,9 +283,15 @@ pub async fn finished_report(
 
 /// The lane's working directory, when `reporter` is the lane's own pane (or the session bound
 /// to the lane's open supervisor goal) on the lane's own host.
-async fn worker_lane_cwd(pool: &SqlitePool, reporter: &Reporter, lane_key: &str) -> Result<String, ReportError> {
+async fn worker_lane_cwd(
+    pool: &SqlitePool,
+    reporter: &Reporter,
+    lane_key: &str,
+) -> Result<String, ReportError> {
     if reporter.session_id.trim().is_empty() || reporter.host_id.trim().is_empty() {
-        return Err(ReportError::Invalid("the reporting session is unknown".into()));
+        return Err(ReportError::Invalid(
+            "the reporting session is unknown".into(),
+        ));
     }
     let row: Option<(String, Option<String>, Option<String>)> =
         sqlx::query_as("SELECT cwd, omo_thread_id, host_id FROM lanes WHERE key = ?")
@@ -281,7 +310,9 @@ async fn worker_lane_cwd(pool: &SqlitePool, reporter: &Reporter, lane_key: &str)
           WHERE g.lane_key = ? AND b.host_id = ? AND b.provider_session_id = ?
             AND l.status NOT IN ('verified_done','closed','failed'))",
     )
-    .bind(lane_key).bind(&reporter.host_id).bind(&reporter.session_id)
+    .bind(lane_key)
+    .bind(&reporter.host_id)
+    .bind(&reporter.session_id)
     .fetch_one(pool)
     .await?;
     if own_pane || bound {
@@ -296,11 +327,18 @@ async fn worker_lane_cwd(pool: &SqlitePool, reporter: &Reporter, lane_key: &str)
 
 /// Resolves `file` under `cwd`, refusing any path that escapes the lane worktree.
 async fn inside_cwd(cwd: &str, file: &str) -> Result<PathBuf, ReportError> {
-    let unreadable = |error: std::io::Error| ReportError::FileUnreadable { path: file.to_owned(), why: error.to_string() };
+    let unreadable = |error: std::io::Error| ReportError::FileUnreadable {
+        path: file.to_owned(),
+        why: error.to_string(),
+    };
     let root = tokio::fs::canonicalize(cwd).await.map_err(unreadable)?;
-    let resolved = tokio::fs::canonicalize(Path::new(cwd).join(file)).await.map_err(unreadable)?;
+    let resolved = tokio::fs::canonicalize(Path::new(cwd).join(file))
+        .await
+        .map_err(unreadable)?;
     if !resolved.starts_with(&root) {
-        return Err(ReportError::Invalid(format!("{file} is outside the lane worktree")));
+        return Err(ReportError::Invalid(format!(
+            "{file} is outside the lane worktree"
+        )));
     }
     Ok(resolved)
 }
@@ -308,10 +346,15 @@ async fn inside_cwd(cwd: &str, file: &str) -> Result<PathBuf, ReportError> {
 /// `sha256:<hex>` of the file's bytes; refused when its size or mtime moved during the read.
 async fn hash_file(path: &Path) -> Result<String, ReportError> {
     let shown = path.display().to_string();
-    let unreadable = |error: std::io::Error| ReportError::FileUnreadable { path: shown.clone(), why: error.to_string() };
+    let unreadable = |error: std::io::Error| ReportError::FileUnreadable {
+        path: shown.clone(),
+        why: error.to_string(),
+    };
     let before = tokio::fs::metadata(path).await.map_err(unreadable)?;
     if !before.is_file() || before.len() > MAX_FILE_BYTES {
-        return Err(ReportError::Invalid(format!("{shown} is not a file of at most {MAX_FILE_BYTES} bytes")));
+        return Err(ReportError::Invalid(format!(
+            "{shown} is not a file of at most {MAX_FILE_BYTES} bytes"
+        )));
     }
     let bytes = tokio::fs::read(path).await.map_err(unreadable)?;
     let after = tokio::fs::metadata(path).await.map_err(unreadable)?;

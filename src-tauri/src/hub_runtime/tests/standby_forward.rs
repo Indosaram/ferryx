@@ -5,10 +5,12 @@ use crate::daemon::protocol::{
     SupervisorDispatchAction, SupervisorEngineAction, SupervisorGoalAction, SupervisorReadAction,
     SupervisorSetupAction,
 };
-use crate::paired_host::client::ClientError;
-use crate::hub_runtime::holder_forward::{holder_response_via, holder_snapshot, respond, HolderRoute};
+use crate::hub_runtime::holder_forward::{
+    holder_response_via, holder_snapshot, respond, HolderRoute,
+};
 use crate::hub_runtime::holder_link::tests::{holder, FakeAccount, FakeHosts};
 use crate::hub_runtime::holder_link::{Holder, HolderLink};
+use crate::paired_host::client::ClientError;
 
 const AIR_ON_PRO: &str = "https://relay.pro.test/host/mach-air";
 const WIN_ON_PRO: &str = "https://relay.pro.test/host/mach-win";
@@ -47,11 +49,17 @@ struct Standby {
 impl Standby {
     fn paired() -> Self {
         let hosts = FakeHosts::default();
-        hosts.hosts.lock().extend([paired_host("mach-b"), paired_host("mach-win")]);
+        hosts
+            .hosts
+            .lock()
+            .extend([paired_host("mach-b"), paired_host("mach-win")]);
         Self {
             link: HolderLink::new(),
             hosts,
-            account: FakeAccount { session: true, grants: parking_lot::Mutex::new(Vec::new()) },
+            account: FakeAccount {
+                session: true,
+                grants: parking_lot::Mutex::new(Vec::new()),
+            },
             holder: holder(),
         }
     }
@@ -59,15 +67,31 @@ impl Standby {
     /// Paired, with the holder's names already read (the desktop's first snapshot).
     async fn seeded() -> Self {
         let standby = Self::paired();
-        standby.hosts.replies.lock().push_back(Ok(holder_snapshot_reply()));
-        let answer = standby.respond(&DaemonRequest::SupervisorReadV1 { request: SupervisorReadAction::Snapshot }).await;
-        assert!(matches!(answer, Some(DaemonResponse::SupervisorReadV1Ok { .. })), "{answer:?}");
+        standby
+            .hosts
+            .replies
+            .lock()
+            .push_back(Ok(holder_snapshot_reply()));
+        let answer = standby
+            .respond(&DaemonRequest::SupervisorReadV1 {
+                request: SupervisorReadAction::Snapshot,
+            })
+            .await;
+        assert!(
+            matches!(answer, Some(DaemonResponse::SupervisorReadV1Ok { .. })),
+            "{answer:?}"
+        );
         standby.hosts.sent.lock().clear();
         standby
     }
 
     fn route(&self) -> HolderRoute<'_> {
-        HolderRoute { link: &self.link, holder: &self.holder, hosts: &self.hosts, account: &self.account }
+        HolderRoute {
+            link: &self.link,
+            holder: &self.holder,
+            hosts: &self.hosts,
+            account: &self.account,
+        }
     }
 
     async fn respond(&self, request: &DaemonRequest) -> Option<DaemonResponse> {
@@ -75,12 +99,22 @@ impl Standby {
     }
 
     fn sent(&self) -> Vec<Value> {
-        self.hosts.sent.lock().iter().map(|(_, body)| body.clone()).collect()
+        self.hosts
+            .sent
+            .lock()
+            .iter()
+            .map(|(_, body)| body.clone())
+            .collect()
     }
 }
 
 fn agent_control(host_id: Option<&str>, request: AgentControlOp) -> DaemonRequest {
-    DaemonRequest::AgentControl { request, host_id: host_id.map(str::to_owned), supervisor_fence: None, supervisor_account: None }
+    DaemonRequest::AgentControl {
+        request,
+        host_id: host_id.map(str::to_owned),
+        supervisor_fence: None,
+        supervisor_account: None,
+    }
 }
 
 fn answer_op(session_id: &str) -> AgentControlOp {
@@ -88,7 +122,10 @@ fn answer_op(session_id: &str) -> AgentControlOp {
         session_id: session_id.into(),
         prompt_id: "p1".into(),
         screen_revision: "rev-1".into(),
-        answer: ReferencePromptAnswer { option_index: Some(1), ..Default::default() },
+        answer: ReferencePromptAnswer {
+            option_index: Some(1),
+            ..Default::default()
+        },
         request_id: Some("req-1".into()),
     }
 }
@@ -103,48 +140,169 @@ async fn every_forwarding_table_row_is_sent_to_the_holder_exactly_once() {
     let rows: Vec<(&str, DaemonRequest, &str, &str)> = vec![
         ("panel", read(SupervisorReadAction::Panel), "read", "panel"),
         ("prs", read(SupervisorReadAction::Prs), "read", "prs"),
-        ("conversation", read(SupervisorReadAction::Conversation { project_id: "p".into(), after: None }), "read", "conversation"),
-        ("memory", read(SupervisorReadAction::Memory), "read", "memory"),
-        ("transcript", read(SupervisorReadAction::Transcript { cursor: Some(4) }), "read", "transcript"),
+        (
+            "conversation",
+            read(SupervisorReadAction::Conversation {
+                project_id: "p".into(),
+                after: None,
+            }),
+            "read",
+            "conversation",
+        ),
+        (
+            "memory",
+            read(SupervisorReadAction::Memory),
+            "read",
+            "memory",
+        ),
+        (
+            "transcript",
+            read(SupervisorReadAction::Transcript { cursor: Some(4) }),
+            "read",
+            "transcript",
+        ),
         (
             "converse",
-            DaemonRequest::SupervisorConverseV1 { text: "hi".into(), mentions: Vec::new(), request_id: "r1".into(), question_id: None },
+            DaemonRequest::SupervisorConverseV1 {
+                text: "hi".into(),
+                mentions: Vec::new(),
+                request_id: "r1".into(),
+                question_id: None,
+            },
             "converse",
             "",
         ),
-        ("set paused", DaemonRequest::SupervisorSetPaused { lane_key: "l1".into(), paused: true }, "control", "setPaused"),
-        ("global pause", DaemonRequest::SupervisorGlobalPause { paused: true }, "control", "globalPause"),
-        ("goal", DaemonRequest::SupervisorGoal { request: SupervisorGoalAction::Show { lane_key: "l1".into() } }, "control", "goal"),
+        (
+            "set paused",
+            DaemonRequest::SupervisorSetPaused {
+                lane_key: "l1".into(),
+                paused: true,
+            },
+            "control",
+            "setPaused",
+        ),
+        (
+            "global pause",
+            DaemonRequest::SupervisorGlobalPause { paused: true },
+            "control",
+            "globalPause",
+        ),
+        (
+            "goal",
+            DaemonRequest::SupervisorGoal {
+                request: SupervisorGoalAction::Show {
+                    lane_key: "l1".into(),
+                },
+            },
+            "control",
+            "goal",
+        ),
         (
             "hand over",
-            DaemonRequest::SupervisorHandOver { host_id: pro(), session_id: "s1".into(), instruction: "finish it".into() },
+            DaemonRequest::SupervisorHandOver {
+                host_id: pro(),
+                session_id: "s1".into(),
+                instruction: "finish it".into(),
+            },
             "control",
             "handOver",
         ),
-        ("answer", agent_control(Some(&pro()), answer_op("s9")), "control", "team"),
-        ("stop", agent_control(Some(&pro()), AgentControlOp::Stop { session_id: "s9".into(), request_id: None }), "control", "team"),
         (
-            "team",
-            agent_control(Some(&pro()), AgentControlOp::Send { session_id: "s9".into(), text: "go".into(), request_id: None }),
+            "answer",
+            agent_control(Some(&pro()), answer_op("s9")),
             "control",
             "team",
         ),
-        ("undo", DaemonRequest::SupervisorActionUndo { id: 3 }, "control", "undo"),
-        ("setup status", setup(SupervisorSetupAction::Status), "control", "setup"),
-        ("setup run", setup(SupervisorSetupAction::Run { import_memory: false, projects: Vec::new() }), "control", "setup"),
-        ("project memory", setup(SupervisorSetupAction::ProjectMemory), "control", "setup"),
         (
-            "set project memory",
-            setup(SupervisorSetupAction::SetProjectMemory { repo_identity: "repo".into(), enabled: true }),
+            "stop",
+            agent_control(
+                Some(&pro()),
+                AgentControlOp::Stop {
+                    session_id: "s9".into(),
+                    request_id: None,
+                },
+            ),
+            "control",
+            "team",
+        ),
+        (
+            "team",
+            agent_control(
+                Some(&pro()),
+                AgentControlOp::Send {
+                    session_id: "s9".into(),
+                    text: "go".into(),
+                    request_id: None,
+                },
+            ),
+            "control",
+            "team",
+        ),
+        (
+            "undo",
+            DaemonRequest::SupervisorActionUndo { id: 3 },
+            "control",
+            "undo",
+        ),
+        (
+            "setup status",
+            setup(SupervisorSetupAction::Status),
             "control",
             "setup",
         ),
-        ("adopt all", setup(SupervisorSetupAction::AdoptAll), "control", "setup"),
-        ("settings", DaemonRequest::SupervisorSettings { enabled: Some(true) }, "control", "settings"),
-        ("engine", DaemonRequest::SupervisorEngine { request: SupervisorEngineAction::Status }, "control", "engine"),
+        (
+            "setup run",
+            setup(SupervisorSetupAction::Run {
+                import_memory: false,
+                projects: Vec::new(),
+            }),
+            "control",
+            "setup",
+        ),
+        (
+            "project memory",
+            setup(SupervisorSetupAction::ProjectMemory),
+            "control",
+            "setup",
+        ),
+        (
+            "set project memory",
+            setup(SupervisorSetupAction::SetProjectMemory {
+                repo_identity: "repo".into(),
+                enabled: true,
+            }),
+            "control",
+            "setup",
+        ),
+        (
+            "adopt all",
+            setup(SupervisorSetupAction::AdoptAll),
+            "control",
+            "setup",
+        ),
+        (
+            "settings",
+            DaemonRequest::SupervisorSettings {
+                enabled: Some(true),
+            },
+            "control",
+            "settings",
+        ),
+        (
+            "engine",
+            DaemonRequest::SupervisorEngine {
+                request: SupervisorEngineAction::Status,
+            },
+            "control",
+            "engine",
+        ),
         (
             "dispatch",
-            DaemonRequest::SupervisorDispatch { request: SupervisorDispatchAction::Status { goal_id: "g1".into() } },
+            DaemonRequest::SupervisorDispatch {
+                request: SupervisorDispatchAction::Status {
+                    goal_id: "g1".into(),
+                },
+            },
             "control",
             "dispatch",
         ),
@@ -153,14 +311,32 @@ async fn every_forwarding_table_row_is_sent_to_the_holder_exactly_once() {
         standby.hosts.sent.lock().clear();
         // The rows whose desktop reply carries a field of the holder's answer get it.
         match row {
-            "set paused" => standby.hosts.replies.lock().push_back(Ok(json!({ "paused": true }))),
-            "hand over" => standby.hosts.replies.lock().push_back(Ok(json!({ "goalId": "g-1" }))),
+            "set paused" => standby
+                .hosts
+                .replies
+                .lock()
+                .push_back(Ok(json!({ "paused": true }))),
+            "hand over" => standby
+                .hosts
+                .replies
+                .lock()
+                .push_back(Ok(json!({ "goalId": "g-1" }))),
             _ => {}
         }
-        let answer = standby.respond(&request).await.unwrap_or_else(|| panic!("{row}: not forwarded"));
-        assert!(!matches!(answer, DaemonResponse::Error { .. }), "{row}: {answer:?}");
+        let answer = standby
+            .respond(&request)
+            .await
+            .unwrap_or_else(|| panic!("{row}: not forwarded"));
+        assert!(
+            !matches!(answer, DaemonResponse::Error { .. }),
+            "{row}: {answer:?}"
+        );
         let sent = standby.sent();
-        assert_eq!(sent.len(), 1, "{row}: exactly one paired call, got {sent:?}");
+        assert_eq!(
+            sent.len(),
+            1,
+            "{row}: exactly one paired call, got {sent:?}"
+        );
         let body = &sent[0][kind];
         assert!(!body.is_null(), "{row}: a {kind} call, got {sent:?}");
         match kind {
@@ -172,12 +348,28 @@ async fn every_forwarding_table_row_is_sent_to_the_holder_exactly_once() {
 
     // The snapshot row: one read, whose answer becomes the names for the calls after it.
     standby.hosts.sent.lock().clear();
-    standby.hosts.replies.lock().push_back(Ok(holder_snapshot_reply()));
+    standby
+        .hosts
+        .replies
+        .lock()
+        .push_back(Ok(holder_snapshot_reply()));
     let answer = standby.respond(&read(SupervisorReadAction::Snapshot)).await;
-    let Some(DaemonResponse::SupervisorReadV1Ok { value }) = answer else { panic!("snapshot: {answer:?}") };
-    assert_eq!(standby.sent(), vec![json!({ "read": { "view": "snapshot" } })]);
-    assert_eq!(value["watched"][0]["sessionRef"], format!("{}:w1", pro()), "the holder's pane in this machine's names");
-    assert_eq!(value["watched"][1]["sessionRef"], "local:a1", "this machine's pane is local");
+    let Some(DaemonResponse::SupervisorReadV1Ok { value }) = answer else {
+        panic!("snapshot: {answer:?}")
+    };
+    assert_eq!(
+        standby.sent(),
+        vec![json!({ "read": { "view": "snapshot" } })]
+    );
+    assert_eq!(
+        value["watched"][0]["sessionRef"],
+        format!("{}:w1", pro()),
+        "the holder's pane in this machine's names"
+    );
+    assert_eq!(
+        value["watched"][1]["sessionRef"], "local:a1",
+        "this machine's pane is local"
+    );
 }
 
 /// Fleet and Role, agent control of this machine's panes or of a machine it paired itself, a
@@ -186,19 +378,39 @@ async fn every_forwarding_table_row_is_sent_to_the_holder_exactly_once() {
 async fn local_rows_stay_local_on_a_standby() {
     let standby = Standby::seeded().await;
     let fenced = DaemonRequest::AgentControl {
-        request: AgentControlOp::Stop { session_id: "s1".into(), request_id: None },
+        request: AgentControlOp::Stop {
+            session_id: "s1".into(),
+            request_id: None,
+        },
         host_id: Some(pro()),
         supervisor_fence: Some(7),
         supervisor_account: Some("acct".into()),
     };
     let local = [
-        DaemonRequest::SupervisorReadV1 { request: SupervisorReadAction::Fleet },
-        DaemonRequest::SupervisorReadV1 { request: SupervisorReadAction::Role },
+        DaemonRequest::SupervisorReadV1 {
+            request: SupervisorReadAction::Fleet,
+        },
+        DaemonRequest::SupervisorReadV1 {
+            request: SupervisorReadAction::Role,
+        },
         agent_control(None, answer_op("air-pane")),
-        agent_control(Some(&win_on_air()), AgentControlOp::Stop { session_id: "w1".into(), request_id: None }),
+        agent_control(
+            Some(&win_on_air()),
+            AgentControlOp::Stop {
+                session_id: "w1".into(),
+                request_id: None,
+            },
+        ),
         fenced,
-        DaemonRequest::LaneLifecycle { operation: "read".into(), body: json!({}) },
-        DaemonRequest::SupervisorRequestV1 { envelope: json!({}), cli: true, mcp: false },
+        DaemonRequest::LaneLifecycle {
+            operation: "read".into(),
+            body: json!({}),
+        },
+        DaemonRequest::SupervisorRequestV1 {
+            envelope: json!({}),
+            cli: true,
+            mcp: false,
+        },
     ];
     for request in local {
         assert!(standby.respond(&request).await.is_none(), "{request:?}");
@@ -212,13 +424,35 @@ async fn a_holder_or_unleased_daemon_answers_every_request_itself() {
     let server = DaemonServer::new();
     let request = DaemonRequest::SupervisorGlobalPause { paused: true };
     set_lease_gate(None);
-    assert!(holder_response(server.remote_state(), &request, false).await.is_none(), "unleased");
-    set_lease_gate(Some(Arc::new(FakeLease::new(true, false)) as Arc<dyn LeaseGate>));
-    assert!(holder_response(server.remote_state(), &request, false).await.is_none(), "holder");
+    assert!(
+        holder_response(server.remote_state(), &request, false)
+            .await
+            .is_none(),
+        "unleased"
+    );
+    set_lease_gate(Some(
+        Arc::new(FakeLease::new(true, false)) as Arc<dyn LeaseGate>
+    ));
+    assert!(
+        holder_response(server.remote_state(), &request, false)
+            .await
+            .is_none(),
+        "holder"
+    );
     // A pane process on a standby pauses no lane through the holder: the local refusal stands.
-    set_lease_gate(Some(Arc::new(FakeLease::new(false, false)) as Arc<dyn LeaseGate>));
-    let pause = DaemonRequest::SupervisorSetPaused { lane_key: "l1".into(), paused: true };
-    assert!(holder_response(server.remote_state(), &pause, true).await.is_none(), "pane peer");
+    set_lease_gate(Some(
+        Arc::new(FakeLease::new(false, false)) as Arc<dyn LeaseGate>
+    ));
+    let pause = DaemonRequest::SupervisorSetPaused {
+        lane_key: "l1".into(),
+        paused: true,
+    };
+    assert!(
+        holder_response(server.remote_state(), &pause, true)
+            .await
+            .is_none(),
+        "pane peer"
+    );
     set_lease_gate(None);
 }
 
@@ -229,13 +463,25 @@ async fn a_holder_or_unleased_daemon_answers_every_request_itself() {
 async fn pane_origin_agent_control_never_rides_the_peer_route() {
     let standby = Standby::seeded().await;
     let server = DaemonServer::new();
-    let stop = agent_control(Some(&pro()), AgentControlOp::Stop { session_id: "s9".into(), request_id: None });
+    let stop = agent_control(
+        Some(&pro()),
+        AgentControlOp::Stop {
+            session_id: "s9".into(),
+            request_id: None,
+        },
+    );
     let pane = holder_response_via(&standby.route(), server.remote_state(), &stop, true).await;
     assert!(pane.is_none(), "pane peer: {pane:?}");
-    assert!(standby.sent().is_empty(), "a pane process sends nothing to the holder");
+    assert!(
+        standby.sent().is_empty(),
+        "a pane process sends nothing to the holder"
+    );
 
     let owner = holder_response_via(&standby.route(), server.remote_state(), &stop, false).await;
-    assert!(matches!(owner, Some(DaemonResponse::AgentControlOk { .. })), "owner: {owner:?}");
+    assert!(
+        matches!(owner, Some(DaemonResponse::AgentControlOk { .. })),
+        "owner: {owner:?}"
+    );
     let sent = standby.sent();
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["control"]["action"], "team");
@@ -247,9 +493,16 @@ async fn pane_origin_agent_control_never_rides_the_peer_route() {
 #[tokio::test]
 async fn triage_of_a_holder_pane_is_forwarded_with_the_bare_session_id() {
     let standby = Standby::seeded().await;
-    let op = AgentControlOp::Send { session_id: "s9".into(), text: "carry on".into(), request_id: Some("t1".into()) };
+    let op = AgentControlOp::Send {
+        session_id: "s9".into(),
+        text: "carry on".into(),
+        request_id: Some("t1".into()),
+    };
     let answer = standby.respond(&agent_control(Some(&pro()), op)).await;
-    assert!(matches!(answer, Some(DaemonResponse::AgentControlOk { .. })), "{answer:?}");
+    assert!(
+        matches!(answer, Some(DaemonResponse::AgentControlOk { .. })),
+        "{answer:?}"
+    );
     let sent = standby.sent();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0]["control"]["hostId"], "local");
@@ -271,11 +524,16 @@ fn triage_op() -> AgentControlOp {
 #[tokio::test]
 async fn team_triage_and_draft_clear_of_a_holder_pane_reach_the_holder_once() {
     let standby = Standby::seeded().await;
-    let clear = team_op(json!({ "op": "clearUnknownDraft", "requestId": "c1", "sessionId": "s9", "draftRequestId": "d1" }));
+    let clear = team_op(
+        json!({ "op": "clearUnknownDraft", "requestId": "c1", "sessionId": "s9", "draftRequestId": "d1" }),
+    );
     for (op, name) in [(triage_op(), "triage"), (clear, "clearUnknownDraft")] {
         standby.hosts.sent.lock().clear();
         let answer = standby.respond(&agent_control(Some(&pro()), op)).await;
-        assert!(matches!(answer, Some(DaemonResponse::AgentControlOk { .. })), "{name}: {answer:?}");
+        assert!(
+            matches!(answer, Some(DaemonResponse::AgentControlOk { .. })),
+            "{name}: {answer:?}"
+        );
         let sent = standby.sent();
         assert_eq!(sent.len(), 1, "{name}: {sent:?}");
         assert_eq!(sent[0]["control"]["action"], "team");
@@ -290,8 +548,14 @@ async fn team_triage_and_draft_clear_of_a_holder_pane_reach_the_holder_once() {
 #[tokio::test]
 async fn team_triage_of_a_local_row_stays_local_on_a_standby() {
     let standby = Standby::seeded().await;
-    assert!(standby.respond(&agent_control(None, triage_op())).await.is_none());
-    assert!(standby.respond(&agent_control(Some(&win_on_air()), triage_op())).await.is_none());
+    assert!(standby
+        .respond(&agent_control(None, triage_op()))
+        .await
+        .is_none());
+    assert!(standby
+        .respond(&agent_control(Some(&win_on_air()), triage_op()))
+        .await
+        .is_none());
     assert!(standby.sent().is_empty(), "nothing went to the holder");
 }
 
@@ -309,20 +573,47 @@ async fn an_inbox_answer_this_machine_does_not_hold_goes_to_the_holder() {
     let answer = |ask_id: &str| {
         agent_control(
             None,
-            team_op(json!({ "op": "inboxAnswer", "requestId": "a1", "askId": ask_id, "answer": "yes" })),
+            team_op(
+                json!({ "op": "inboxAnswer", "requestId": "a1", "askId": ask_id, "answer": "yes" }),
+            ),
         )
     };
-    let held = crate::remote::server::agent_control_service::open_ask_for_test(server.remote_state(), "air-pane").await;
-    let here = holder_response_via(&standby.route(), server.remote_state(), &answer(&held), false).await;
-    assert!(here.is_none(), "an ask held here is answered here: {here:?}");
+    let held = crate::remote::server::agent_control_service::open_ask_for_test(
+        server.remote_state(),
+        "air-pane",
+    )
+    .await;
+    let here = holder_response_via(
+        &standby.route(),
+        server.remote_state(),
+        &answer(&held),
+        false,
+    )
+    .await;
+    assert!(
+        here.is_none(),
+        "an ask held here is answered here: {here:?}"
+    );
     assert!(standby.sent().is_empty(), "nothing went to the holder");
 
-    let forwarded = holder_response_via(&standby.route(), server.remote_state(), &answer("ask-on-pro"), false).await;
-    assert!(matches!(forwarded, Some(DaemonResponse::AgentControlOk { .. })), "{forwarded:?}");
+    let forwarded = holder_response_via(
+        &standby.route(),
+        server.remote_state(),
+        &answer("ask-on-pro"),
+        false,
+    )
+    .await;
+    assert!(
+        matches!(forwarded, Some(DaemonResponse::AgentControlOk { .. })),
+        "{forwarded:?}"
+    );
     let sent = standby.sent();
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["control"]["action"], "team");
-    assert!(sent[0]["control"]["hostId"].is_null(), "the holder's own inbox: {sent:?}");
+    assert!(
+        sent[0]["control"]["hostId"].is_null(),
+        "the holder's own inbox: {sent:?}"
+    );
     assert_eq!(sent[0]["control"]["operation"]["op"], "inboxAnswer");
     assert_eq!(sent[0]["control"]["operation"]["askId"], "ask-on-pro");
 }
@@ -332,8 +623,18 @@ async fn an_inbox_answer_this_machine_does_not_hold_goes_to_the_holder() {
 #[tokio::test]
 async fn a_third_host_pane_only_the_holder_paired_is_controlled_through_it() {
     let standby = Standby::seeded().await;
-    standby.respond(&agent_control(Some(LINUX_ON_PRO), AgentControlOp::Stop { session_id: "x:1".into(), request_id: None })).await;
-    standby.respond(&agent_control(Some(LINUX_ON_PRO), answer_op("x:1"))).await;
+    standby
+        .respond(&agent_control(
+            Some(LINUX_ON_PRO),
+            AgentControlOp::Stop {
+                session_id: "x:1".into(),
+                request_id: None,
+            },
+        ))
+        .await;
+    standby
+        .respond(&agent_control(Some(LINUX_ON_PRO), answer_op("x:1")))
+        .await;
     let sent = standby.sent();
     assert_eq!(sent.len(), 2);
     for body in sent {
@@ -347,14 +648,32 @@ async fn a_third_host_pane_only_the_holder_paired_is_controlled_through_it() {
 #[tokio::test]
 async fn hand_over_names_the_pane_host_the_way_the_holder_does() {
     let standby = Standby::seeded().await;
-    let hand = |host_id: String| DaemonRequest::SupervisorHandOver { host_id, session_id: "s1".into(), instruction: "go".into() };
+    let hand = |host_id: String| DaemonRequest::SupervisorHandOver {
+        host_id,
+        session_id: "s1".into(),
+        instruction: "go".into(),
+    };
     for host in [pro(), "local".to_owned(), win_on_air()] {
-        standby.hosts.replies.lock().push_back(Ok(json!({ "goalId": "g-1" })));
+        standby
+            .hosts
+            .replies
+            .lock()
+            .push_back(Ok(json!({ "goalId": "g-1" })));
         let answer = standby.respond(&hand(host)).await;
-        assert!(matches!(answer, Some(DaemonResponse::SupervisorHandOverOk { ref goal_id }) if goal_id == "g-1"), "{answer:?}");
+        assert!(
+            matches!(answer, Some(DaemonResponse::SupervisorHandOverOk { ref goal_id }) if goal_id == "g-1"),
+            "{answer:?}"
+        );
     }
-    let hosts: Vec<Value> = standby.sent().iter().map(|body| body["control"]["hostId"].clone()).collect();
-    assert_eq!(hosts, vec![json!("local"), json!(AIR_ON_PRO), json!(WIN_ON_PRO)]);
+    let hosts: Vec<Value> = standby
+        .sent()
+        .iter()
+        .map(|body| body["control"]["hostId"].clone())
+        .collect();
+    assert_eq!(
+        hosts,
+        vec![json!("local"), json!(AIR_ON_PRO), json!(WIN_ON_PRO)]
+    );
 }
 
 /// A holder that has not paired this machine has no name for its panes: the hand-over is
@@ -365,12 +684,22 @@ async fn hand_over_of_a_local_pane_the_holder_cannot_name_is_refused_unsent() {
     let mut reply = holder_snapshot_reply();
     reply["selfHostIdOnHolder"] = Value::Null;
     standby.hosts.replies.lock().push_back(Ok(reply));
-    let hand = DaemonRequest::SupervisorHandOver { host_id: "local".into(), session_id: "s1".into(), instruction: "go".into() };
+    let hand = DaemonRequest::SupervisorHandOver {
+        host_id: "local".into(),
+        session_id: "s1".into(),
+        instruction: "go".into(),
+    };
     let answer = standby.respond(&hand).await;
-    let Some(DaemonResponse::Error { code, details, .. }) = answer else { panic!("{answer:?}") };
+    let Some(DaemonResponse::Error { code, details, .. }) = answer else {
+        panic!("{answer:?}")
+    };
     assert_eq!(code.as_deref(), Some("REMOTE_HOST_UNMAPPED"));
     assert_eq!(details.expect("details")["status"], 409);
-    assert_eq!(standby.sent(), vec![json!({ "read": { "view": "snapshot" } })], "only the snapshot read went out");
+    assert_eq!(
+        standby.sent(),
+        vec![json!({ "read": { "view": "snapshot" } })],
+        "only the snapshot read went out"
+    );
 }
 
 /// The holder refuses an Air-local pane whose working directory no project of its supervisor
@@ -386,9 +715,15 @@ async fn a_holder_hand_over_refusal_keeps_its_code_on_the_standby() {
         br#"{"error":{"code":"SUPERVISOR_PROJECT_UNKNOWN","message":"no project of this supervisor checks out the working directory","retryable":false,"requestId":"3941b9de-b16d-4d9a-ae0a-118f90fd91f4","details":{}}}"#,
     );
     standby.hosts.replies.lock().push_back(Err(refused));
-    let hand = DaemonRequest::SupervisorHandOver { host_id: "local".into(), session_id: "s1".into(), instruction: "go".into() };
+    let hand = DaemonRequest::SupervisorHandOver {
+        host_id: "local".into(),
+        session_id: "s1".into(),
+        instruction: "go".into(),
+    };
     let answer = standby.respond(&hand).await;
-    let Some(DaemonResponse::Error { code, details, .. }) = answer else { panic!("{answer:?}") };
+    let Some(DaemonResponse::Error { code, details, .. }) = answer else {
+        panic!("{answer:?}")
+    };
     assert_eq!(code.as_deref(), Some("SUPERVISOR_PROJECT_UNKNOWN"));
     assert_eq!(details.expect("details")["status"], 409);
     assert_eq!(standby.sent().len(), 1, "sent once, never retried");
@@ -399,7 +734,9 @@ async fn a_holder_hand_over_refusal_keeps_its_code_on_the_standby() {
 #[tokio::test]
 async fn converse_mentions_and_holder_answers_are_translated() {
     let standby = Standby::seeded().await;
-    standby.hosts.replies.lock().push_back(Ok(json!({ "reply": { "mentions": ["local:p1", format!("{AIR_ON_PRO}:a1")] } })));
+    standby.hosts.replies.lock().push_back(Ok(
+        json!({ "reply": { "mentions": ["local:p1", format!("{AIR_ON_PRO}:a1")] } }),
+    ));
     let converse = DaemonRequest::SupervisorConverseV1 {
         text: "look".into(),
         mentions: vec![format!("{}:p1", pro()), "local:a1".into()],
@@ -407,10 +744,18 @@ async fn converse_mentions_and_holder_answers_are_translated() {
         question_id: Some("q1".into()),
     };
     let answer = standby.respond(&converse).await;
-    let Some(DaemonResponse::SupervisorConverseV1Ok { value }) = answer else { panic!("{answer:?}") };
-    assert_eq!(standby.sent()[0]["converse"]["mentions"], json!(["local:p1", format!("{AIR_ON_PRO}:a1")]));
+    let Some(DaemonResponse::SupervisorConverseV1Ok { value }) = answer else {
+        panic!("{answer:?}")
+    };
+    assert_eq!(
+        standby.sent()[0]["converse"]["mentions"],
+        json!(["local:p1", format!("{AIR_ON_PRO}:a1")])
+    );
     assert_eq!(standby.sent()[0]["converse"]["questionId"], "q1");
-    assert_eq!(value["reply"]["mentions"], json!([format!("{}:p1", pro()), "local:a1"]));
+    assert_eq!(
+        value["reply"]["mentions"],
+        json!([format!("{}:p1", pro()), "local:a1"])
+    );
 }
 
 /// The desktop snapshot on a standby: lease fields stay local, the supervisor state is the
@@ -419,20 +764,39 @@ async fn converse_mentions_and_holder_answers_are_translated() {
 async fn the_standby_snapshot_shows_the_holder_view_and_keeps_it_when_the_holder_goes_away() {
     let standby = Standby::paired();
     let local = json!({ "hub": { "role": "standby", "holderPairing": "paired" }, "lanes": [], "watched": [], "actions": [], "supervisor": null });
-    standby.hosts.replies.lock().push_back(Ok(holder_snapshot_reply()));
+    standby
+        .hosts
+        .replies
+        .lock()
+        .push_back(Ok(holder_snapshot_reply()));
     let shown = holder_snapshot(&standby.route(), local.clone()).await;
-    assert_eq!(shown["hub"]["role"], "standby", "this daemon's lease fields stay");
+    assert_eq!(
+        shown["hub"]["role"], "standby",
+        "this daemon's lease fields stay"
+    );
     assert_eq!(shown["lanes"], json!([{ "laneKey": "l1" }]));
     assert_eq!(shown["supervisor"], json!({ "goals": 1 }));
     assert_eq!(shown["watched"][1]["sessionRef"], "local:a1");
     assert_eq!(shown["hub"]["selfHostIdOnHolder"], AIR_ON_PRO);
     assert!(shown["hub"]["holderView"]["error"].is_null());
-    let reached = shown["hub"]["holderView"]["reachedAtMs"].as_i64().expect("reached");
+    let reached = shown["hub"]["holderView"]["reachedAtMs"]
+        .as_i64()
+        .expect("reached");
 
-    standby.hosts.replies.lock().push_back(Err(ClientError::local("TIMEOUT")));
+    standby
+        .hosts
+        .replies
+        .lock()
+        .push_back(Err(ClientError::local("TIMEOUT")));
     let stale = holder_snapshot(&standby.route(), local).await;
-    assert_eq!(stale["hub"]["holderView"]["error"]["code"], "SUPERVISOR_UNAVAILABLE");
-    assert_eq!(stale["hub"]["holderView"]["reachedAtMs"], reached, "the last view, not a blank panel");
+    assert_eq!(
+        stale["hub"]["holderView"]["error"]["code"],
+        "SUPERVISOR_UNAVAILABLE"
+    );
+    assert_eq!(
+        stale["hub"]["holderView"]["reachedAtMs"], reached,
+        "the last view, not a blank panel"
+    );
     assert_eq!(stale["lanes"], json!([{ "laneKey": "l1" }]));
 }
 
@@ -441,16 +805,29 @@ async fn the_standby_snapshot_shows_the_holder_view_and_keeps_it_when_the_holder
 #[tokio::test]
 async fn an_unpaired_standby_still_answers_supervisor_standby() {
     let standby = Standby {
-        account: FakeAccount { session: false, grants: parking_lot::Mutex::new(Vec::new()) },
+        account: FakeAccount {
+            session: false,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        },
         ..Standby::paired()
     };
     standby.hosts.hosts.lock().clear();
-    let answer = standby.respond(&DaemonRequest::SupervisorGlobalPause { paused: true }).await;
-    let Some(DaemonResponse::Error { code, details, .. }) = answer else { panic!("{answer:?}") };
-    assert_eq!(code.as_deref(), Some(ferryx_hub::holder::SUPERVISOR_STANDBY));
+    let answer = standby
+        .respond(&DaemonRequest::SupervisorGlobalPause { paused: true })
+        .await;
+    let Some(DaemonResponse::Error { code, details, .. }) = answer else {
+        panic!("{answer:?}")
+    };
+    assert_eq!(
+        code.as_deref(),
+        Some(ferryx_hub::holder::SUPERVISOR_STANDBY)
+    );
     assert_eq!(details.expect("details")["holderMachineId"], "mach-b");
     let shown = holder_snapshot(&standby.route(), json!({ "hub": {} })).await;
-    assert_eq!(shown["hub"]["holderView"]["error"]["code"], ferryx_hub::holder::SUPERVISOR_STANDBY);
+    assert_eq!(
+        shown["hub"]["holderView"]["error"]["code"],
+        ferryx_hub::holder::SUPERVISOR_STANDBY
+    );
     assert!(shown["hub"]["holderView"]["reachedAtMs"].is_null());
     assert!(standby.sent().is_empty());
 }
@@ -460,18 +837,47 @@ async fn an_unpaired_standby_still_answers_supervisor_standby() {
 #[tokio::test]
 async fn an_outdated_holder_is_reported_as_such() {
     let standby = Standby::paired();
-    standby.hosts.replies.lock().push_back(Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE")));
-    let answer = standby.respond(&DaemonRequest::SupervisorGlobalPause { paused: true }).await;
-    let Some(DaemonResponse::Error { code, .. }) = answer else { panic!("{answer:?}") };
-    assert_eq!(code.as_deref(), Some(ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED));
-    assert_eq!(standby.sent().len(), 1, "the names read only; the pause never went out");
+    standby
+        .hosts
+        .replies
+        .lock()
+        .push_back(Err(ClientError::local(
+            "PAIRED_HOST_CAPABILITY_UNAVAILABLE",
+        )));
+    let answer = standby
+        .respond(&DaemonRequest::SupervisorGlobalPause { paused: true })
+        .await;
+    let Some(DaemonResponse::Error { code, .. }) = answer else {
+        panic!("{answer:?}")
+    };
+    assert_eq!(
+        code.as_deref(),
+        Some(ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED)
+    );
+    assert_eq!(
+        standby.sent().len(),
+        1,
+        "the names read only; the pause never went out"
+    );
 
     let seeded = Standby::seeded().await;
-    let untyped = crate::paired_host::client::map_operation_http_error(reqwest::StatusCode::NOT_FOUND, None, None, b"");
+    let untyped = crate::paired_host::client::map_operation_http_error(
+        reqwest::StatusCode::NOT_FOUND,
+        None,
+        None,
+        b"",
+    );
     seeded.hosts.replies.lock().push_back(Err(untyped));
-    let answer = seeded.respond(&DaemonRequest::SupervisorSettings { enabled: None }).await;
-    let Some(DaemonResponse::Error { code, .. }) = answer else { panic!("{answer:?}") };
-    assert_eq!(code.as_deref(), Some(ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED));
+    let answer = seeded
+        .respond(&DaemonRequest::SupervisorSettings { enabled: None })
+        .await;
+    let Some(DaemonResponse::Error { code, .. }) = answer else {
+        panic!("{answer:?}")
+    };
+    assert_eq!(
+        code.as_deref(),
+        Some(ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED)
+    );
     assert_eq!(seeded.sent().len(), 1);
 }
 
@@ -482,7 +888,9 @@ async fn pane_reads_to_an_outdated_holder_take_the_agent_control_path() {
     let standby = Standby::seeded().await;
     let reads = [
         AgentControlOp::List,
-        AgentControlOp::Read { session_id: "s9".into() },
+        AgentControlOp::Read {
+            session_id: "s9".into(),
+        },
         AgentControlOp::Wait {
             session_id: "s9".into(),
             until: "idle".into(),
@@ -491,21 +899,47 @@ async fn pane_reads_to_an_outdated_holder_take_the_agent_control_path() {
             after: 0,
             timeout_ms: 10,
         },
-        AgentControlOp::Events { instance: None, after: 0 },
+        AgentControlOp::Events {
+            instance: None,
+            after: 0,
+        },
     ];
     for op in reads {
         standby.hosts.sent.lock().clear();
-        standby.hosts.replies.lock().push_back(Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE")));
-        let answer = standby.respond(&agent_control(Some(&pro()), op.clone())).await;
+        standby
+            .hosts
+            .replies
+            .lock()
+            .push_back(Err(ClientError::local(
+                "PAIRED_HOST_CAPABILITY_UNAVAILABLE",
+            )));
+        let answer = standby
+            .respond(&agent_control(Some(&pro()), op.clone()))
+            .await;
         assert!(answer.is_none(), "{op:?}: {answer:?}");
         assert_eq!(standby.sent().len(), 1, "{op:?}: one attempt");
     }
     standby.hosts.sent.lock().clear();
-    standby.hosts.replies.lock().push_back(Err(ClientError::local("PAIRED_HOST_CAPABILITY_UNAVAILABLE")));
-    let send = AgentControlOp::Send { session_id: "s9".into(), text: "go".into(), request_id: Some("t1".into()) };
+    standby
+        .hosts
+        .replies
+        .lock()
+        .push_back(Err(ClientError::local(
+            "PAIRED_HOST_CAPABILITY_UNAVAILABLE",
+        )));
+    let send = AgentControlOp::Send {
+        session_id: "s9".into(),
+        text: "go".into(),
+        request_id: Some("t1".into()),
+    };
     let answer = standby.respond(&agent_control(Some(&pro()), send)).await;
-    let Some(DaemonResponse::Error { code, .. }) = answer else { panic!("{answer:?}") };
-    assert_eq!(code.as_deref(), Some(ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED));
+    let Some(DaemonResponse::Error { code, .. }) = answer else {
+        panic!("{answer:?}")
+    };
+    assert_eq!(
+        code.as_deref(),
+        Some(ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED)
+    );
     assert_eq!(standby.sent().len(), 1);
 }
 
@@ -522,17 +956,37 @@ async fn a_holder_change_mid_flight_applies_nothing_twice() {
         br#"{"error":{"code":"SUPERVISOR_STANDBY","message":"standby","retryable":false,"requestId":"3941b9de-b16d-4d9a-ae0a-118f90fd91f4","details":{"holderMachineId":"mach-c","holderLabel":"Laptop C"}}}"#,
     );
     standby.hosts.replies.lock().push_back(Err(moved));
-    let answer = standby.respond(&DaemonRequest::SupervisorGlobalPause { paused: true }).await;
-    let Some(DaemonResponse::Error { code, details, .. }) = answer else { panic!("{answer:?}") };
-    assert_eq!(code.as_deref(), Some(ferryx_hub::holder::SUPERVISOR_STANDBY));
-    assert_eq!(details.expect("details")["holderMachineId"], "mach-c", "the new holder is named");
+    let answer = standby
+        .respond(&DaemonRequest::SupervisorGlobalPause { paused: true })
+        .await;
+    let Some(DaemonResponse::Error { code, details, .. }) = answer else {
+        panic!("{answer:?}")
+    };
+    assert_eq!(
+        code.as_deref(),
+        Some(ferryx_hub::holder::SUPERVISOR_STANDBY)
+    );
+    assert_eq!(
+        details.expect("details")["holderMachineId"],
+        "mach-c",
+        "the new holder is named"
+    );
     assert_eq!(standby.sent().len(), 1, "sent once, never retried");
 
-    let new_holder = Holder { machine_id: Some("mach-c".into()), label: Some("Laptop C".into()) };
+    let new_holder = Holder {
+        machine_id: Some("mach-c".into()),
+        label: Some("Laptop C".into()),
+    };
     assert!(standby.link.seen_from(&standby.holder).is_some());
     standby.link.note_holder(Some(&new_holder));
-    assert!(standby.link.seen_from(&new_holder).is_none(), "the old holder's names are not the new one's");
-    assert!(standby.link.seen_from(&standby.holder).is_none(), "and are dropped");
+    assert!(
+        standby.link.seen_from(&new_holder).is_none(),
+        "the old holder's names are not the new one's"
+    );
+    assert!(
+        standby.link.seen_from(&standby.holder).is_none(),
+        "and are dropped"
+    );
 }
 
 /// The holder's names need this machine's inventory: unreadable, the snapshot read fails
@@ -541,11 +995,24 @@ async fn a_holder_change_mid_flight_applies_nothing_twice() {
 async fn an_unreadable_inventory_fails_the_holder_view_instead_of_caching_broken_names() {
     let standby = Standby::paired();
     *standby.hosts.list_after_send.lock() = Some(Err("relay unreachable".into()));
-    standby.hosts.replies.lock().push_back(Ok(holder_snapshot_reply()));
-    let answer = standby.respond(&DaemonRequest::SupervisorReadV1 { request: SupervisorReadAction::Snapshot }).await;
-    let Some(DaemonResponse::Error { code, .. }) = answer else { panic!("{answer:?}") };
+    standby
+        .hosts
+        .replies
+        .lock()
+        .push_back(Ok(holder_snapshot_reply()));
+    let answer = standby
+        .respond(&DaemonRequest::SupervisorReadV1 {
+            request: SupervisorReadAction::Snapshot,
+        })
+        .await;
+    let Some(DaemonResponse::Error { code, .. }) = answer else {
+        panic!("{answer:?}")
+    };
     assert_eq!(code.as_deref(), Some("INVENTORY_INCOMPLETE"));
-    assert!(standby.link.seen_from(&standby.holder).is_none(), "no names cached");
+    assert!(
+        standby.link.seen_from(&standby.holder).is_none(),
+        "no names cached"
+    );
 }
 
 /// A holder gone from the inventory between its answer and the names is refused like an
@@ -554,23 +1021,62 @@ async fn an_unreadable_inventory_fails_the_holder_view_instead_of_caching_broken
 async fn a_holder_missing_from_the_inventory_is_refused_not_named_empty() {
     let standby = Standby::paired();
     *standby.hosts.list_after_send.lock() = Some(Ok(vec![paired_host("mach-win")]));
-    standby.hosts.replies.lock().push_back(Ok(holder_snapshot_reply()));
-    let answer = standby.respond(&DaemonRequest::SupervisorReadV1 { request: SupervisorReadAction::Snapshot }).await;
-    let Some(DaemonResponse::Error { code, details, .. }) = answer else { panic!("{answer:?}") };
-    assert_eq!(code.as_deref(), Some(ferryx_hub::holder::SUPERVISOR_STANDBY));
+    standby
+        .hosts
+        .replies
+        .lock()
+        .push_back(Ok(holder_snapshot_reply()));
+    let answer = standby
+        .respond(&DaemonRequest::SupervisorReadV1 {
+            request: SupervisorReadAction::Snapshot,
+        })
+        .await;
+    let Some(DaemonResponse::Error { code, details, .. }) = answer else {
+        panic!("{answer:?}")
+    };
+    assert_eq!(
+        code.as_deref(),
+        Some(ferryx_hub::holder::SUPERVISOR_STANDBY)
+    );
     assert_eq!(details.expect("details")["holderMachineId"], "mach-b");
-    assert!(standby.link.seen_from(&standby.holder).is_none(), "no names cached");
+    assert!(
+        standby.link.seen_from(&standby.holder).is_none(),
+        "no names cached"
+    );
 }
 
 /// A holder answer without the field the desktop reply carries is INTERNAL, never a default.
 #[tokio::test]
 async fn an_undecodable_holder_answer_is_internal_not_a_default() {
     let standby = Standby::seeded().await;
-    standby.hosts.replies.lock().push_back(Ok(json!({ "ok": true })));
-    let pause = standby.respond(&DaemonRequest::SupervisorSetPaused { lane_key: "l1".into(), paused: true }).await;
-    assert!(matches!(pause, Some(DaemonResponse::Error { ref code, .. }) if code.as_deref() == Some("INTERNAL")), "{pause:?}");
-    standby.hosts.replies.lock().push_back(Ok(json!({ "ok": true })));
-    let hand = DaemonRequest::SupervisorHandOver { host_id: pro(), session_id: "s1".into(), instruction: "go".into() };
+    standby
+        .hosts
+        .replies
+        .lock()
+        .push_back(Ok(json!({ "ok": true })));
+    let pause = standby
+        .respond(&DaemonRequest::SupervisorSetPaused {
+            lane_key: "l1".into(),
+            paused: true,
+        })
+        .await;
+    assert!(
+        matches!(pause, Some(DaemonResponse::Error { ref code, .. }) if code.as_deref() == Some("INTERNAL")),
+        "{pause:?}"
+    );
+    standby
+        .hosts
+        .replies
+        .lock()
+        .push_back(Ok(json!({ "ok": true })));
+    let hand = DaemonRequest::SupervisorHandOver {
+        host_id: pro(),
+        session_id: "s1".into(),
+        instruction: "go".into(),
+    };
     let answer = standby.respond(&hand).await;
-    assert!(matches!(answer, Some(DaemonResponse::Error { ref code, .. }) if code.as_deref() == Some("INTERNAL")), "{answer:?}");
+    assert!(
+        matches!(answer, Some(DaemonResponse::Error { ref code, .. }) if code.as_deref() == Some("INTERNAL")),
+        "{answer:?}"
+    );
 }

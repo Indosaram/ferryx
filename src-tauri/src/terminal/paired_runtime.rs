@@ -163,7 +163,11 @@ enum Command {
     AcknowledgeOutcome(Reply),
     Interrupt(u64, Option<String>, Reply),
     Rearm(Reply),
-    RetryOwned { daemon_epoch: String, incarnation: String, reply: Reply },
+    RetryOwned {
+        daemon_epoch: String,
+        incarnation: String,
+        reply: Reply,
+    },
     #[cfg(test)]
     Status(oneshot::Sender<RecoveryStatus>),
     #[cfg(feature = "local-split-qa")]
@@ -179,7 +183,11 @@ enum Command {
     #[cfg(test)]
     HoldRecovery(oneshot::Sender<()>, oneshot::Receiver<()>),
     #[cfg(test)]
-    HoldNextRecovery(oneshot::Sender<()>, oneshot::Receiver<()>, oneshot::Sender<()>),
+    HoldNextRecovery(
+        oneshot::Sender<()>,
+        oneshot::Receiver<()>,
+        oneshot::Sender<()>,
+    ),
     #[cfg(test)]
     RecoveryScheduled(oneshot::Sender<bool>),
     #[cfg(test)]
@@ -189,9 +197,14 @@ enum Command {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecoveryTestEvent {
     Scheduled,
-    Completed { failed: bool },
+    Completed {
+        failed: bool,
+    },
     /// One relay->direct upgrade attempt finished.
-    Upgraded { epoch: u64, direct: bool },
+    Upgraded {
+        epoch: u64,
+        direct: bool,
+    },
 }
 struct Owner {
     sender: mpsc::Sender<Command>,
@@ -420,17 +433,25 @@ fn persist_snapshot(
     descriptors: &Mutex<HashMap<String, super::paired_daemon::Descriptor>>,
     store_path: &Mutex<Option<PathBuf>>,
 ) {
-    let Ok(_guard) = PERSIST_MUTEX.lock() else { return };
-    let Some(path) = store_path.lock().clone() else { return };
+    let Ok(_guard) = PERSIST_MUTEX.lock() else {
+        return;
+    };
+    let Some(path) = store_path.lock().clone() else {
+        return;
+    };
     let snapshot = descriptors.lock().clone();
     if let Err(error) = save_descriptors_locked(&path, &snapshot) {
         tracing::error!(%error, "paired descriptor persistence failed; memory retained");
     }
 }
 
-async fn authority_changed(authority: &mut Option<tokio::sync::watch::Receiver<(u64, String)>>) -> String {
+async fn authority_changed(
+    authority: &mut Option<tokio::sync::watch::Receiver<(u64, String)>>,
+) -> String {
     if let Some(events) = authority.as_mut() {
-        if events.changed().await.is_ok() { return events.borrow_and_update().1.clone(); }
+        if events.changed().await.is_ok() {
+            return events.borrow_and_update().1.clone();
+        }
         *authority = None;
     }
     std::future::pending::<String>().await
@@ -457,11 +478,10 @@ impl Drop for ReapOwner {
             // transition, and a skipped removal is inert because every live-task
             // check filters finished entries.
             if let Some(mut owners) = owners.try_lock() {
-                if owners
-                    .get(&self.id)
-                    .is_some_and(|owner| Arc::ptr_eq(&owner.identity, &self.identity)
-                        && owner.outcome.borrow().state != "affirmative_exit")
-                {
+                if owners.get(&self.id).is_some_and(|owner| {
+                    Arc::ptr_eq(&owner.identity, &self.identity)
+                        && owner.outcome.borrow().state != "affirmative_exit"
+                }) {
                     owners.remove(&self.id);
                 }
             }
@@ -564,15 +584,69 @@ pub struct PairedRecoveryAttemptReceipt {
     pub failure_code: Option<String>,
 }
 impl RetryOwnedResult {
-    fn admitted() -> Self { Self { admitted: true, owner_unavailable: false, stale_tuple: false, blocked: false, affirmative_exit: false, blocked_code: None } }
-    fn owner_unavailable() -> Self { Self { admitted: false, owner_unavailable: true, stale_tuple: false, blocked: false, affirmative_exit: false, blocked_code: None } }
-    fn stale_tuple() -> Self { Self { admitted: false, owner_unavailable: false, stale_tuple: true, blocked: false, affirmative_exit: false, blocked_code: None } }
-    fn blocked(code: &str) -> Self { Self { admitted: false, owner_unavailable: false, stale_tuple: false, blocked: true, affirmative_exit: false, blocked_code: Some(code.to_owned()) } }
-    fn affirmative_exit() -> Self { Self { admitted: false, owner_unavailable: false, stale_tuple: false, blocked: false, affirmative_exit: true, blocked_code: None } }
+    fn admitted() -> Self {
+        Self {
+            admitted: true,
+            owner_unavailable: false,
+            stale_tuple: false,
+            blocked: false,
+            affirmative_exit: false,
+            blocked_code: None,
+        }
+    }
+    fn owner_unavailable() -> Self {
+        Self {
+            admitted: false,
+            owner_unavailable: true,
+            stale_tuple: false,
+            blocked: false,
+            affirmative_exit: false,
+            blocked_code: None,
+        }
+    }
+    fn stale_tuple() -> Self {
+        Self {
+            admitted: false,
+            owner_unavailable: false,
+            stale_tuple: true,
+            blocked: false,
+            affirmative_exit: false,
+            blocked_code: None,
+        }
+    }
+    fn blocked(code: &str) -> Self {
+        Self {
+            admitted: false,
+            owner_unavailable: false,
+            stale_tuple: false,
+            blocked: true,
+            affirmative_exit: false,
+            blocked_code: Some(code.to_owned()),
+        }
+    }
+    fn affirmative_exit() -> Self {
+        Self {
+            admitted: false,
+            owner_unavailable: false,
+            stale_tuple: false,
+            blocked: false,
+            affirmative_exit: true,
+            blocked_code: None,
+        }
+    }
     #[cfg(test)]
     fn protocol_flags_valid(&self) -> bool {
-        [self.admitted, self.owner_unavailable, self.stale_tuple, self.blocked, self.affirmative_exit]
-            .into_iter().filter(|flag| *flag).count() == 1
+        [
+            self.admitted,
+            self.owner_unavailable,
+            self.stale_tuple,
+            self.blocked,
+            self.affirmative_exit,
+        ]
+        .into_iter()
+        .filter(|flag| *flag)
+        .count()
+            == 1
     }
 }
 
@@ -622,10 +696,16 @@ impl Runtime {
         {
             let owners = self.owners.lock();
             let owner = owners.get(id).ok_or("OWNER_UNAVAILABLE")?;
-            owner.sender.try_send(Command::QaDropLoopback(reply)).map_err(|_| "OWNER_UNAVAILABLE")?;
+            owner
+                .sender
+                .try_send(Command::QaDropLoopback(reply))
+                .map_err(|_| "OWNER_UNAVAILABLE")?;
         }
-        tokio::time::timeout(RETRY_ADMISSION_TIMEOUT, result).await.map_err(|_| "OWNER_UNAVAILABLE")?
-            .map_err(|_| "OWNER_UNAVAILABLE")?.map_err(|_| "QA_LOOPBACK_REQUIRED")
+        tokio::time::timeout(RETRY_ADMISSION_TIMEOUT, result)
+            .await
+            .map_err(|_| "OWNER_UNAVAILABLE")?
+            .map_err(|_| "OWNER_UNAVAILABLE")?
+            .map_err(|_| "QA_LOOPBACK_REQUIRED")
     }
     #[cfg(feature = "local-split-qa")]
     pub async fn qa_cancel_pending_dial(&self, id: &str) -> Result<(), &'static str> {
@@ -633,21 +713,36 @@ impl Runtime {
         {
             let owners = self.owners.lock();
             let owner = owners.get(id).ok_or("OWNER_UNAVAILABLE")?;
-            owner.sender.try_send(Command::QaCancelDial(reply)).map_err(|_| "OWNER_UNAVAILABLE")?;
+            owner
+                .sender
+                .try_send(Command::QaCancelDial(reply))
+                .map_err(|_| "OWNER_UNAVAILABLE")?;
         }
-        tokio::time::timeout(RETRY_ADMISSION_TIMEOUT, result).await.map_err(|_| "OWNER_UNAVAILABLE")?
-            .map_err(|_| "OWNER_UNAVAILABLE")?.map_err(|_| "OWNER_UNAVAILABLE")
+        tokio::time::timeout(RETRY_ADMISSION_TIMEOUT, result)
+            .await
+            .map_err(|_| "OWNER_UNAVAILABLE")?
+            .map_err(|_| "OWNER_UNAVAILABLE")?
+            .map_err(|_| "OWNER_UNAVAILABLE")
     }
     #[cfg(feature = "local-split-qa")]
-    pub async fn qa_route_receipt(&self, id: &str) -> Result<super::paired_daemon::PairedRouteReceipt, &'static str> {
+    pub async fn qa_route_receipt(
+        &self,
+        id: &str,
+    ) -> Result<super::paired_daemon::PairedRouteReceipt, &'static str> {
         let (reply, result) = oneshot::channel();
         {
             let owners = self.owners.lock();
             let owner = owners.get(id).ok_or("OWNER_UNAVAILABLE")?;
-            owner.sender.try_send(Command::QaRouteReceipt(reply)).map_err(|_| "OWNER_UNAVAILABLE")?;
+            owner
+                .sender
+                .try_send(Command::QaRouteReceipt(reply))
+                .map_err(|_| "OWNER_UNAVAILABLE")?;
         }
-        tokio::time::timeout(RETRY_ADMISSION_TIMEOUT, result).await.map_err(|_| "OWNER_UNAVAILABLE")?
-            .map_err(|_| "OWNER_UNAVAILABLE")?.map_err(|_| "OWNER_UNAVAILABLE")
+        tokio::time::timeout(RETRY_ADMISSION_TIMEOUT, result)
+            .await
+            .map_err(|_| "OWNER_UNAVAILABLE")?
+            .map_err(|_| "OWNER_UNAVAILABLE")?
+            .map_err(|_| "OWNER_UNAVAILABLE")
     }
     #[cfg(feature = "local-split-qa")]
     pub async fn qa_dial_audit(&self, id: &str) -> Result<PairedDialAudit, &'static str> {
@@ -655,19 +750,35 @@ impl Runtime {
         {
             let owners = self.owners.lock();
             let owner = owners.get(id).ok_or("OWNER_UNAVAILABLE")?;
-            owner.sender.try_send(Command::QaDialAudit(reply)).map_err(|_| "OWNER_UNAVAILABLE")?;
+            owner
+                .sender
+                .try_send(Command::QaDialAudit(reply))
+                .map_err(|_| "OWNER_UNAVAILABLE")?;
         }
-        tokio::time::timeout(RETRY_ADMISSION_TIMEOUT, result).await.map_err(|_| "OWNER_UNAVAILABLE")?
+        tokio::time::timeout(RETRY_ADMISSION_TIMEOUT, result)
+            .await
+            .map_err(|_| "OWNER_UNAVAILABLE")?
             .map_err(|_| "OWNER_UNAVAILABLE")
     }
     #[cfg(feature = "local-split-qa")]
-    pub async fn qa_cold_descriptor(&self, id: &str) -> Result<super::paired_daemon::Descriptor, String> {
-        let path = self.store_path.lock().clone().ok_or_else(|| "QA_DESCRIPTOR_STORE_REQUIRED".to_owned())?;
+    pub async fn qa_cold_descriptor(
+        &self,
+        id: &str,
+    ) -> Result<super::paired_daemon::Descriptor, String> {
+        let path = self
+            .store_path
+            .lock()
+            .clone()
+            .ok_or_else(|| "QA_DESCRIPTOR_STORE_REQUIRED".to_owned())?;
         let id = id.to_owned();
         crate::ipc::run_blocking(move || {
             let restored = Runtime::new(Some(path));
-            Ok(restored.descriptor(&id).ok_or_else(|| "OWNER_UNAVAILABLE".to_owned()))
-        }).await.map_err(|error| error.to_string())?
+            Ok(restored
+                .descriptor(&id)
+                .ok_or_else(|| "OWNER_UNAVAILABLE".to_owned()))
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
 
     pub fn set_store_path(&self, path: PathBuf) {
@@ -712,7 +823,10 @@ impl Runtime {
             .is_some_and(|o| !o.task.is_finished())
     }
     pub fn recovery_status(&self, id: &str) -> Option<RecoveryStatus> {
-        self.owners.lock().get(id).filter(|owner| !owner.task.is_finished())
+        self.owners
+            .lock()
+            .get(id)
+            .filter(|owner| !owner.task.is_finished())
             .map(|owner| owner.status.lock().clone())
     }
     pub fn recovery_outcome(&self, id: &str) -> Option<PairedRecoveryOutcome> {
@@ -721,22 +835,38 @@ impl Runtime {
         let outcome = owner.outcome.borrow().clone();
         Some(outcome)
     }
-    pub fn subscribe_recovery_outcome(&self, id: &str) -> Option<tokio::sync::watch::Receiver<PairedRecoveryOutcome>> {
-        self.owners.lock().get(id).map(|owner| owner.outcome.clone())
+    pub fn subscribe_recovery_outcome(
+        &self,
+        id: &str,
+    ) -> Option<tokio::sync::watch::Receiver<PairedRecoveryOutcome>> {
+        self.owners
+            .lock()
+            .get(id)
+            .map(|owner| owner.outcome.clone())
     }
     #[cfg(test)]
-    async fn subscribe_recovery_events(&self, id: &str) -> tokio::sync::broadcast::Receiver<RecoveryTestEvent> {
+    async fn subscribe_recovery_events(
+        &self,
+        id: &str,
+    ) -> tokio::sync::broadcast::Receiver<RecoveryTestEvent> {
         let sender = self.sender(id).expect("actor sender exists");
         let (reply, received) = oneshot::channel();
-        sender.send(Command::SubscribeRecoveryEvents(reply)).await.expect("actor accepts event subscription");
-        received.await.expect("actor returns recovery event subscription")
+        sender
+            .send(Command::SubscribeRecoveryEvents(reply))
+            .await
+            .expect("actor accepts event subscription");
+        received
+            .await
+            .expect("actor returns recovery event subscription")
     }
     #[cfg(feature = "local-split-qa")]
     pub fn owner_snapshot(&self, id: &str) -> Option<PairedOwnerSnapshot> {
         let owners = self.owners.lock();
         let owner = owners.get(id).filter(|owner| !owner.task.is_finished())?;
         let descriptor = self.descriptors.lock().get(id)?.clone();
-        if descriptor.target != owner.target { return None; }
+        if descriptor.target != owner.target {
+            return None;
+        }
         let (state, generation, exit_code, blocked_reason) = owner.status.lock().clone();
         Some(PairedOwnerSnapshot {
             backend_session_id: id.to_owned(),
@@ -749,23 +879,47 @@ impl Runtime {
         })
     }
     #[cfg(feature = "local-split-qa")]
-    pub fn qa_owner_audit(&self, id: &str) -> Option<(String, String, Option<Epoch>, super::paired_daemon::Descriptor)> {
+    pub fn qa_owner_audit(
+        &self,
+        id: &str,
+    ) -> Option<(
+        String,
+        String,
+        Option<Epoch>,
+        super::paired_daemon::Descriptor,
+    )> {
         let owners = self.owners.lock();
         let owner = owners.get(id)?;
         let descriptor = self.descriptors.lock().get(id)?.clone();
         let outcome = owner.outcome.borrow().clone();
-        Some((outcome.state, outcome.incarnation, outcome.generation.map(Epoch), descriptor))
+        Some((
+            outcome.state,
+            outcome.incarnation,
+            outcome.generation.map(Epoch),
+            descriptor,
+        ))
     }
     #[cfg(feature = "local-split-qa")]
-    pub async fn qa_wait_owner_state(&self, id: &str, state: &str, timeout: Duration) -> Result<(String, Option<Epoch>), &'static str> {
-        let mut events = self.subscribe_recovery_outcome(id).ok_or("OWNER_UNAVAILABLE")?;
+    pub async fn qa_wait_owner_state(
+        &self,
+        id: &str,
+        state: &str,
+        timeout: Duration,
+    ) -> Result<(String, Option<Epoch>), &'static str> {
+        let mut events = self
+            .subscribe_recovery_outcome(id)
+            .ok_or("OWNER_UNAVAILABLE")?;
         tokio::time::timeout(timeout, async {
             loop {
                 let outcome = events.borrow_and_update().clone();
-                if outcome.state == state { return Ok((outcome.state, outcome.generation.map(Epoch))); }
+                if outcome.state == state {
+                    return Ok((outcome.state, outcome.generation.map(Epoch)));
+                }
                 events.changed().await.map_err(|_| "OWNER_UNAVAILABLE")?;
             }
-        }).await.map_err(|_| "OWNER_UNAVAILABLE")?
+        })
+        .await
+        .map_err(|_| "OWNER_UNAVAILABLE")?
     }
     pub fn get_or_rearm(
         &self,
@@ -774,12 +928,19 @@ impl Runtime {
         service: crate::paired_host::service::PairedHostService,
     ) -> Result<(String, Epoch), crate::paired_host::client::ClientError> {
         let _installation = self.installation.lock();
-        let id = crate::remote::machine_protocol::proxy_backend_id(&descriptor.host_id, &descriptor.target)
-            .map_err(|_| crate::paired_host::client::ClientError::local("INVALID_REQUEST"))?;
+        let id = crate::remote::machine_protocol::proxy_backend_id(
+            &descriptor.host_id,
+            &descriptor.target,
+        )
+        .map_err(|_| crate::paired_host::client::ClientError::local("INVALID_REQUEST"))?;
         if let Some(retained) = self.descriptor(&id) {
-            if retained.host_id != descriptor.host_id || retained.generation != descriptor.generation
-                || retained.target != descriptor.target {
-                return Err(crate::paired_host::client::ClientError::local("PAIRED_HOST_STALE_GENERATION"));
+            if retained.host_id != descriptor.host_id
+                || retained.generation != descriptor.generation
+                || retained.target != descriptor.target
+            {
+                return Err(crate::paired_host::client::ClientError::local(
+                    "PAIRED_HOST_STALE_GENERATION",
+                ));
             }
         }
         {
@@ -787,15 +948,17 @@ impl Runtime {
             if let Some(owner) = owners.get(&id).filter(|owner| !owner.task.is_finished()) {
                 let generation = owner.status.lock().1.unwrap_or(Epoch(0));
                 let (reply, _) = oneshot::channel();
-                owner.sender.try_send(Command::Rearm(reply))
-                    .map_err(|_| crate::paired_host::client::ClientError::local("PAIRED_PROXY_BUSY"))?;
+                owner.sender.try_send(Command::Rearm(reply)).map_err(|_| {
+                    crate::paired_host::client::ClientError::local("PAIRED_PROXY_BUSY")
+                })?;
                 return Ok((id, generation));
             }
         }
         let retained = self.descriptor(&id).unwrap_or(descriptor);
         let mut proxy = Proxy::new(retained, hub)?;
         proxy.set_recovery(service);
-        self.install(proxy).map_err(|code| crate::paired_host::client::ClientError::local(&code))?;
+        self.install(proxy)
+            .map_err(|code| crate::paired_host::client::ClientError::local(&code))?;
         Ok((id, Epoch(0)))
     }
     /// Lifetime incarnation of the proxy actor that currently owns `id`.
@@ -809,7 +972,12 @@ impl Runtime {
             .filter(|owner| !owner.task.is_finished())
             .map(|owner| owner.incarnation.clone())
     }
-    pub async fn retry_owned(&self, backend_session_id: &str, daemon_epoch: &str, incarnation: &str) -> Result<RetryOwnedResult, &'static str> {
+    pub async fn retry_owned(
+        &self,
+        backend_session_id: &str,
+        daemon_epoch: &str,
+        incarnation: &str,
+    ) -> Result<RetryOwnedResult, &'static str> {
         let result = {
             let owners = self.owners.lock();
             let Some(owner) = owners.get(backend_session_id) else {
@@ -817,32 +985,56 @@ impl Runtime {
             };
             let status = owner.status.lock().clone();
             let descriptor = self.descriptors.lock().get(backend_session_id).cloned();
-            let Some(descriptor) = descriptor else { return Ok(RetryOwnedResult::owner_unavailable()) };
-            if descriptor.target != owner.target { return Ok(RetryOwnedResult::stale_tuple()); }
-            if descriptor.target.daemon_epoch.0.to_string() != daemon_epoch || owner.incarnation != incarnation {
+            let Some(descriptor) = descriptor else {
+                return Ok(RetryOwnedResult::owner_unavailable());
+            };
+            if descriptor.target != owner.target {
                 return Ok(RetryOwnedResult::stale_tuple());
             }
-            if status.0 == "affirmative_exit" { return Ok(RetryOwnedResult::affirmative_exit()); }
+            if descriptor.target.daemon_epoch.0.to_string() != daemon_epoch
+                || owner.incarnation != incarnation
+            {
+                return Ok(RetryOwnedResult::stale_tuple());
+            }
+            if status.0 == "affirmative_exit" {
+                return Ok(RetryOwnedResult::affirmative_exit());
+            }
             if status.0 == "blocked" {
                 // Carry the owner's own reason so the pane can name it instead of collapsing every
                 // block into a generic identity conflict.
-                return Ok(RetryOwnedResult::blocked(status.3.as_deref().unwrap_or("PAIRED_PROXY_BLOCKED")));
+                return Ok(RetryOwnedResult::blocked(
+                    status.3.as_deref().unwrap_or("PAIRED_PROXY_BLOCKED"),
+                ));
             }
-            if owner.task.is_finished() { return Ok(RetryOwnedResult::owner_unavailable()); }
+            if owner.task.is_finished() {
+                return Ok(RetryOwnedResult::owner_unavailable());
+            }
             let (reply, result) = oneshot::channel();
-            if owner.sender.try_send(Command::RetryOwned {
-                daemon_epoch: daemon_epoch.to_owned(),
-                incarnation: incarnation.to_owned(),
-                reply,
-            }).is_err() { return Ok(RetryOwnedResult::owner_unavailable()); }
+            if owner
+                .sender
+                .try_send(Command::RetryOwned {
+                    daemon_epoch: daemon_epoch.to_owned(),
+                    incarnation: incarnation.to_owned(),
+                    reply,
+                })
+                .is_err()
+            {
+                return Ok(RetryOwnedResult::owner_unavailable());
+            }
             result
         };
         match tokio::time::timeout(RETRY_ADMISSION_TIMEOUT, result).await {
             Err(_) => Ok(RetryOwnedResult::owner_unavailable()),
             Ok(Ok(Ok(()))) => Ok(RetryOwnedResult::admitted()),
-            Ok(Ok(Err(ref code))) if code == "PAIRED_PROXY_EXITED" => Ok(RetryOwnedResult::affirmative_exit()),
-            Ok(Ok(Err(ref code))) if code == "PAIRED_PROXY_BLOCKED" => Ok(RetryOwnedResult::blocked("PAIRED_PROXY_BLOCKED")),
-            Ok(Ok(Err(ref code))) if code == "PAIRED_PROXY_STALE_TUPLE" => Ok(RetryOwnedResult::stale_tuple()),
+            Ok(Ok(Err(ref code))) if code == "PAIRED_PROXY_EXITED" => {
+                Ok(RetryOwnedResult::affirmative_exit())
+            }
+            Ok(Ok(Err(ref code))) if code == "PAIRED_PROXY_BLOCKED" => {
+                Ok(RetryOwnedResult::blocked("PAIRED_PROXY_BLOCKED"))
+            }
+            Ok(Ok(Err(ref code))) if code == "PAIRED_PROXY_STALE_TUPLE" => {
+                Ok(RetryOwnedResult::stale_tuple())
+            }
             _ => Ok(RetryOwnedResult::owner_unavailable()),
         }
     }
@@ -874,9 +1066,13 @@ impl Runtime {
         let path = self.store_path.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = PERSIST_MUTEX.lock().map_err(|error| error.to_string())?;
-            let Some(path) = path.lock().clone() else { return Ok(()) };
+            let Some(path) = path.lock().clone() else {
+                return Ok(());
+            };
             save_descriptors_locked(&path, &descriptors.lock().clone())
-        }).await.map_err(|error| error.to_string())?
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
     pub fn install(&self, mut proxy: Proxy) -> Result<String, String> {
         if let Some(sink) = self.agent_sink.read().clone() {
@@ -897,7 +1093,12 @@ impl Runtime {
         let (sender, receiver) = mpsc::channel(32);
         let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
         let (outcome, exit_code) = proxy.outcome();
-        let status = Arc::new(Mutex::new((outcome.into(), proxy.controller(), exit_code, proxy.blocked_reason().map(str::to_owned))));
+        let status = Arc::new(Mutex::new((
+            outcome.into(),
+            proxy.controller(),
+            exit_code,
+            proxy.blocked_reason().map(str::to_owned),
+        )));
         let actor_status = status.clone();
         #[cfg(any(test, feature = "local-split-qa"))]
         let status_events = self.status_events.clone();
@@ -945,7 +1146,8 @@ impl Runtime {
             // published from here on is seen; a route already live is picked up
             // by the initial re-check. One attempt per direct route epoch.
             let route_host = proxy.descriptor().host_id.clone();
-            let mut route_events = Some(crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES.subscribe());
+            let mut route_events =
+                Some(crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES.subscribe());
             let mut route_recheck = true;
             let mut upgrade_due: Option<u64> = None;
             let mut upgrade_tried: Option<u64> = None;
@@ -1468,7 +1670,9 @@ impl Runtime {
         generation: u64,
         intent_id: Option<String>,
     ) -> Result<super::remote::RemoteOperation, super::PtyError> {
-        self.operation(id, move |reply| Command::Interrupt(generation, intent_id, reply))
+        self.operation(id, move |reply| {
+            Command::Interrupt(generation, intent_id, reply)
+        })
     }
     fn operation(
         &self,
@@ -1480,25 +1684,40 @@ impl Runtime {
     }
     #[cfg(feature = "local-split-qa")]
     pub fn qa_mutation_owned(
-        &self, id: &str, daemon_epoch: &str, incarnation: &str,
-        generation: u64, operation: &str, intent_id: String, data: Vec<u8>,
+        &self,
+        id: &str,
+        daemon_epoch: &str,
+        incarnation: &str,
+        generation: u64,
+        operation: &str,
+        intent_id: String,
+        data: Vec<u8>,
     ) -> Result<super::remote::RemoteOperation, super::PtyError> {
-        if intent_id.is_empty() { return Err(super::PtyError::Other("INTENT_ID_REQUIRED".into())); }
+        if intent_id.is_empty() {
+            return Err(super::PtyError::Other("INTENT_ID_REQUIRED".into()));
+        }
         if operation != "write" && operation != "signal" {
             return Err(super::PtyError::Other("INVALID_OPERATION".into()));
         }
         let sender = {
             let owners = self.owners.lock();
-            let owner = owners.get(id).ok_or_else(|| super::PtyError::Other("OWNER_UNAVAILABLE".into()))?;
-            if owner.target.daemon_epoch.0.to_string() != daemon_epoch || owner.incarnation != incarnation {
+            let owner = owners
+                .get(id)
+                .ok_or_else(|| super::PtyError::Other("OWNER_UNAVAILABLE".into()))?;
+            if owner.target.daemon_epoch.0.to_string() != daemon_epoch
+                || owner.incarnation != incarnation
+            {
                 return Err(super::PtyError::Other("PAIRED_PROXY_STALE_TUPLE".into()));
             }
             owner.sender.clone()
         };
         let signal = operation == "signal";
         Ok(Self::operation_on_sender(sender, move |reply| {
-            if signal { Command::Interrupt(generation, Some(intent_id), reply) }
-            else { Command::Write(generation, data, reply) }
+            if signal {
+                Command::Interrupt(generation, Some(intent_id), reply)
+            } else {
+                Command::Write(generation, data, reply)
+            }
         }))
     }
     fn operation_on_sender(
@@ -1506,9 +1725,13 @@ impl Runtime {
         command: impl FnOnce(Reply) -> Command + Send + 'static,
     ) -> super::remote::RemoteOperation {
         #[cfg(test)]
-        { Self::operation_on_sender_with_receipt(sender, command, None) }
+        {
+            Self::operation_on_sender_with_receipt(sender, command, None)
+        }
         #[cfg(not(test))]
-        { Self::operation_on_sender_with_receipt(sender, command) }
+        {
+            Self::operation_on_sender_with_receipt(sender, command)
+        }
     }
 
     #[cfg(test)]
@@ -1550,7 +1773,14 @@ impl Runtime {
                     .map_err(|_| "PAIRED_PROXY_UNAVAILABLE".to_string())?
             })
             .await
-            .unwrap_or_else(|_| Err(if submitted.load(Ordering::Acquire) { "PAIRED_UNCERTAIN_SEND" } else { "PAIRED_NOT_SENT" }.into()));
+            .unwrap_or_else(|_| {
+                Err(if submitted.load(Ordering::Acquire) {
+                    "PAIRED_UNCERTAIN_SEND"
+                } else {
+                    "PAIRED_NOT_SENT"
+                }
+                .into())
+            });
             result.map_err(|message| super::remote::RemoteFailure {
                 kind: super::remote::RemoteFailureKind::Disconnected,
                 message,
@@ -1571,8 +1801,10 @@ impl Runtime {
             return Ok(());
         }
         owner.cancel.send_replace(true);
-        tokio::time::timeout(Duration::from_secs(30), &mut owner.task).await
-            .map_err(|_| "TIMEOUT")?.map_err(|_| "PAIRED_PROXY_UNAVAILABLE")?;
+        tokio::time::timeout(Duration::from_secs(30), &mut owner.task)
+            .await
+            .map_err(|_| "TIMEOUT")?
+            .map_err(|_| "PAIRED_PROXY_UNAVAILABLE")?;
         if let Err(error) = self.flush_descriptors().await {
             tracing::error!(%error, "paired detach retained descriptor after persistence failure");
         }
@@ -1580,12 +1812,18 @@ impl Runtime {
     }
 
     #[cfg(test)]
-    pub(crate) async fn hold_next_recovery(&self, id: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    pub(crate) async fn hold_next_recovery(
+        &self,
+        id: &str,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, entry) = oneshot::channel();
         let (release, resume) = oneshot::channel();
         let (armed, ready) = oneshot::channel();
-        self.sender(id).expect("paired actor exists")
-            .send(Command::HoldNextRecovery(entered, resume, armed)).await.expect("actor accepts recovery hold");
+        self.sender(id)
+            .expect("paired actor exists")
+            .send(Command::HoldNextRecovery(entered, resume, armed))
+            .await
+            .expect("actor accepts recovery hold");
         ready.await.expect("recovery hold armed");
         (entry, release)
     }
@@ -1596,11 +1834,17 @@ impl Runtime {
         let (release_tx, release_rx) = oneshot::channel();
         {
             let owners = self.owners.lock();
-            let owner = owners.get(id).ok_or_else(|| "OWNER_UNAVAILABLE".to_string())?;
-            owner.sender.try_send(Command::HoldRecovery(entered_tx, release_rx))
+            let owner = owners
+                .get(id)
+                .ok_or_else(|| "OWNER_UNAVAILABLE".to_string())?;
+            owner
+                .sender
+                .try_send(Command::HoldRecovery(entered_tx, release_rx))
                 .map_err(|_| "PAIRED_PROXY_BUSY".to_string())?;
         }
-        entered_rx.await.map_err(|_| "OWNER_UNAVAILABLE".to_string())?;
+        entered_rx
+            .await
+            .map_err(|_| "OWNER_UNAVAILABLE".to_string())?;
         Ok(release_tx)
     }
 
@@ -1673,7 +1917,10 @@ mod tests {
         // made a revoked pairing and a control conflict both read as "identity conflict".
         let blocked = RetryOwnedResult::blocked("PAIRED_HOST_UNAUTHORIZED");
         assert!(blocked.blocked && blocked.protocol_flags_valid());
-        assert_eq!(blocked.blocked_code.as_deref(), Some("PAIRED_HOST_UNAUTHORIZED"));
+        assert_eq!(
+            blocked.blocked_code.as_deref(),
+            Some("PAIRED_HOST_UNAUTHORIZED")
+        );
 
         // The other outcomes carry no block code, so nothing invents a reason that did not happen.
         for quiet in [
@@ -2094,58 +2341,121 @@ mod tests {
         commands: mpsc::Sender<FixtureCommand>,
         received: mpsc::Receiver<Message>,
     }
-    async fn published_status(events: &mut tokio::sync::broadcast::Receiver<StatusEvent>, id: &str, expected: &str) -> RecoveryStatus {
+    async fn published_status(
+        events: &mut tokio::sync::broadcast::Receiver<StatusEvent>,
+        id: &str,
+        expected: &str,
+    ) -> RecoveryStatus {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let (owner, status) = events.recv().await.unwrap();
-                if owner == id && status.0 == expected { return status; }
+                if owner == id && status.0 == expected {
+                    return status;
+                }
             }
-        }).await.unwrap()
+        })
+        .await
+        .unwrap()
     }
     async fn actor_barrier(runtime: &Runtime, id: &str) -> RecoveryStatus {
         let (reply, received) = oneshot::channel();
-        runtime.sender(id).unwrap().send(Command::Status(reply)).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), received).await.unwrap().unwrap()
+        runtime
+            .sender(id)
+            .unwrap()
+            .send(Command::Status(reply))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), received)
+            .await
+            .unwrap()
+            .unwrap()
     }
 
     #[tokio::test]
     async fn recovery_consistency_paired_relay_drop_retains_actor_hub_and_no_input_replay() {
         let root = tempfile::tempdir().unwrap();
         let (arrived, mut arrivals) = mpsc::channel(32);
-        let (_, service, descriptor, shutdown, server) = start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
         let runtime = Arc::new(Runtime::new(Some(root.path().join("descriptors.json"))));
         let hub = Arc::new(TerminalOutputHub::new(32));
-        let (id, _) = runtime.get_or_rearm(descriptor.clone(), hub.clone(), service.clone()).unwrap();
+        let (id, _) = runtime
+            .get_or_rearm(descriptor.clone(), hub.clone(), service.clone())
+            .unwrap();
         let incarnation = runtime.session_incarnation(&id).unwrap();
         let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;
         let first = arrivals.recv().await.unwrap();
         first.commands.send(FixtureCommand::Attach).await.unwrap();
-        first.commands.send(FixtureCommand::Output(11)).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), output.recv()).await.unwrap().unwrap();
+        first
+            .commands
+            .send(FixtureCommand::Output(11))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
         first.commands.send(FixtureCommand::Drop).await.unwrap();
-        let mut second = tokio::time::timeout(Duration::from_secs(5), arrivals.recv()).await.unwrap().unwrap();
+        let mut second = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(runtime.session_incarnation(&id).unwrap(), incarnation);
-        assert_eq!(runtime.descriptor(&id).unwrap().after_sequence, Some(Epoch(11)));
-        assert_eq!(runtime.write(&id, 0, b"never-replay".to_vec()).unwrap().await.unwrap_err().message, "PAIRED_NOT_SENT");
-        assert_eq!(runtime.resize(&id, 0, 132, 43).unwrap().await.unwrap_err().message, "PAIRED_NOT_SENT");
+        assert_eq!(
+            runtime.descriptor(&id).unwrap().after_sequence,
+            Some(Epoch(11))
+        );
+        assert_eq!(
+            runtime
+                .write(&id, 0, b"never-replay".to_vec())
+                .unwrap()
+                .await
+                .unwrap_err()
+                .message,
+            "PAIRED_NOT_SENT"
+        );
+        assert_eq!(
+            runtime
+                .resize(&id, 0, 132, 43)
+                .unwrap()
+                .await
+                .unwrap_err()
+                .message,
+            "PAIRED_NOT_SENT"
+        );
         runtime.get_or_rearm(descriptor, hub, service).unwrap();
         second.commands.send(FixtureCommand::Attach).await.unwrap();
-        let resize = tokio::time::timeout(Duration::from_secs(5), second.received.recv()).await.unwrap().unwrap();
-        let Message::Text(text) = resize else { panic!("expected geometry convergence") };
+        let resize = tokio::time::timeout(Duration::from_secs(5), second.received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let Message::Text(text) = resize else {
+            panic!("expected geometry convergence")
+        };
         let geometry: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(geometry["type"], "resize");
         assert_eq!(geometry["generation"], "7");
         assert_eq!(geometry["cols"], 132);
         assert_eq!(geometry["rows"], 43);
-        second.commands.send(FixtureCommand::Output(12)).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), output.recv()).await.unwrap().unwrap();
+        second
+            .commands
+            .send(FixtureCommand::Output(12))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(actor_barrier(&runtime, &id).await.0, "proxy_attached");
         assert_eq!(runtime.list(), vec![id.clone()]);
         assert!(arrivals.try_recv().is_err());
         assert!(second.received.try_recv().is_err());
         runtime.detach(&id).await.unwrap();
         assert!(!runtime.contains(&id));
-        assert_eq!(runtime.descriptor(&id).unwrap().after_sequence, Some(Epoch(12)));
+        assert_eq!(
+            runtime.descriptor(&id).unwrap().after_sequence,
+            Some(Epoch(12))
+        );
         shutdown.send(()).unwrap();
         server.await.unwrap();
     }
@@ -2154,10 +2464,13 @@ mod tests {
     async fn recovery_consistency_paired_close_preempts_held_handshake() {
         let root = tempfile::tempdir().unwrap();
         let (arrived, mut arrivals) = mpsc::channel(1);
-        let (_, service, descriptor, shutdown, server) = start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
         let runtime = Runtime::new(Some(root.path().join("descriptors.json")));
         let hub = Arc::new(TerminalOutputHub::new(32));
-        let (id, _) = runtime.get_or_rearm(descriptor.clone(), hub, service).unwrap();
+        let (id, _) = runtime
+            .get_or_rearm(descriptor.clone(), hub, service)
+            .unwrap();
         let held = arrivals.recv().await.unwrap();
         runtime.detach(&id).await.unwrap();
         assert!(!runtime.contains(&id));
@@ -2172,12 +2485,22 @@ mod tests {
     async fn recovery_consistency_paired_revoke_preempts_held_handshake() {
         let root = tempfile::tempdir().unwrap();
         let (arrived, mut arrivals) = mpsc::channel(1);
-        let (_, service, descriptor, shutdown, server) = start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
         let runtime = Runtime::new(Some(root.path().join("descriptors.json")));
-        let (id, _) = runtime.get_or_rearm(descriptor.clone(), Arc::new(TerminalOutputHub::new(32)), service.clone()).unwrap();
+        let (id, _) = runtime
+            .get_or_rearm(
+                descriptor.clone(),
+                Arc::new(TerminalOutputHub::new(32)),
+                service.clone(),
+            )
+            .unwrap();
         let held = arrivals.recv().await.unwrap();
         let mut events = runtime.status_events.subscribe();
-        service.forget(descriptor.host_id.clone(), descriptor.generation).await.unwrap();
+        service
+            .forget(descriptor.host_id.clone(), descriptor.generation)
+            .await
+            .unwrap();
         let status = published_status(&mut events, &id, "blocked").await;
         assert_eq!(status.1, None);
         assert_eq!(status.3.as_deref(), Some("PAIRED_HOST_STALE_GENERATION"));
@@ -2192,12 +2515,25 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn recovery_consistency_paired_backoff_is_bounded_without_lifetime_limit() {
         let root = tempfile::tempdir().unwrap();
-        let descriptor = Descriptor { host_id: "https://fixture.invalid/host/a".into(), generation: Epoch(1), target: RemoteTerminalTarget { machine_id: "a".into(), daemon_epoch: Epoch(1), session_id: "s".into() }, after_sequence: Some(Epoch(31)) };
+        let descriptor = Descriptor {
+            host_id: "https://fixture.invalid/host/a".into(),
+            generation: Epoch(1),
+            target: RemoteTerminalTarget {
+                machine_id: "a".into(),
+                daemon_epoch: Epoch(1),
+                session_id: "s".into(),
+            },
+            after_sequence: Some(Epoch(31)),
+        };
         let hub = Arc::new(TerminalOutputHub::new(32));
         let mut proxy = Proxy::new(descriptor.clone(), hub).unwrap();
-        proxy.set_recovery(PairedHostService::open_test_loopback(root.path().join("authority")));
+        proxy.set_recovery(PairedHostService::open_test_loopback(
+            root.path().join("authority"),
+        ));
         for _ in 0..25 {
-            proxy.recovery_failed(&crate::paired_host::client::ClientError::local("HOST_UNAVAILABLE"));
+            proxy.recovery_failed(&crate::paired_host::client::ClientError::local(
+                "HOST_UNAVAILABLE",
+            ));
             assert!(proxy.can_recover());
             tokio::time::advance(proxy.recovery_delay()).await;
             proxy.backoff_recovery();
@@ -2205,7 +2541,9 @@ mod tests {
         }
         assert_eq!(proxy.descriptor().target, descriptor.target);
         assert_eq!(proxy.descriptor().after_sequence, Some(Epoch(31)));
-        proxy.recovery_failed(&crate::paired_host::client::ClientError::local("CONTROL_CONFLICT"));
+        proxy.recovery_failed(&crate::paired_host::client::ClientError::local(
+            "CONTROL_CONFLICT",
+        ));
         assert!(!proxy.can_recover());
         assert_eq!(proxy.outcome().0, "blocked");
     }
@@ -2213,9 +2551,16 @@ mod tests {
     async fn recovery_consistency_paired_exit_publication_retains_code_and_target() {
         let root = tempfile::tempdir().unwrap();
         let (arrived, mut arrivals) = mpsc::channel(8);
-        let (_, service, descriptor, shutdown, server) = start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
         let runtime = Runtime::new(Some(root.path().join("descriptors.json")));
-        let (id, _) = runtime.get_or_rearm(descriptor.clone(), Arc::new(TerminalOutputHub::new(32)), service).unwrap();
+        let (id, _) = runtime
+            .get_or_rearm(
+                descriptor.clone(),
+                Arc::new(TerminalOutputHub::new(32)),
+                service,
+            )
+            .unwrap();
         let socket = arrivals.recv().await.unwrap();
         let mut events = runtime.status_events.subscribe();
         socket.commands.send(FixtureCommand::Attach).await.unwrap();
@@ -2228,7 +2573,10 @@ mod tests {
         let outcome = runtime.recovery_outcome(&id).unwrap();
         assert_eq!(outcome.state, "affirmative_exit");
         assert_eq!(outcome.exit_code, Some(0));
-        assert_eq!(outcome.daemon_epoch, descriptor.target.daemon_epoch.0.to_string());
+        assert_eq!(
+            outcome.daemon_epoch,
+            descriptor.target.daemon_epoch.0.to_string()
+        );
         runtime.detach(&id).await.unwrap();
         shutdown.send(()).unwrap();
         server.await.unwrap();
@@ -2239,15 +2587,30 @@ mod tests {
             ("status", "running", "s", "proxy_attached", None),
             ("status", "exited", "s", "affirmative_exit", None),
             ("status", "expired", "s", "blocked", Some("SESSION_EXPIRED")),
-            ("status", "exited", "stale", "blocked", Some("PAIRED_HOST_WRONG_MACHINE")),
-            ("exit", "exited", "stale", "blocked", Some("PAIRED_HOST_WRONG_MACHINE")),
+            (
+                "status",
+                "exited",
+                "stale",
+                "blocked",
+                Some("PAIRED_HOST_WRONG_MACHINE"),
+            ),
+            (
+                "exit",
+                "exited",
+                "stale",
+                "blocked",
+                Some("PAIRED_HOST_WRONG_MACHINE"),
+            ),
         ] {
             let root = tempfile::tempdir().unwrap();
             let (arrived, mut arrivals) = mpsc::channel(8);
-            let (_, service, descriptor, shutdown, server) = start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+            let (_, service, descriptor, shutdown, server) =
+                start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
             let runtime = Runtime::new(Some(root.path().join("descriptors.json")));
             let hub = Arc::new(TerminalOutputHub::new(32));
-            let (id, _) = runtime.get_or_rearm(descriptor, hub.clone(), service).unwrap();
+            let (id, _) = runtime
+                .get_or_rearm(descriptor, hub.clone(), service)
+                .unwrap();
             let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;
             let socket = arrivals.recv().await.unwrap();
             let mut events = runtime.status_events.subscribe();
@@ -2259,9 +2622,18 @@ mod tests {
             assert_eq!(status.2, None);
             if wire_status == "running" {
                 assert_eq!(status.1, Some(Epoch(7)));
-                socket.commands.send(FixtureCommand::Output(11)).await.unwrap();
-                tokio::time::timeout(Duration::from_secs(5), output.recv()).await.unwrap().unwrap();
-            } else { assert_eq!(status.1, None); }
+                socket
+                    .commands
+                    .send(FixtureCommand::Output(11))
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(5), output.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            } else {
+                assert_eq!(status.1, None);
+            }
             runtime.detach(&id).await.unwrap();
             shutdown.send(()).unwrap();
             server.await.unwrap();
@@ -2270,19 +2642,30 @@ mod tests {
     #[tokio::test]
     async fn recovery_consistency_paired_authority_rearm_requires_current_generation() {
         let root = tempfile::tempdir().unwrap();
-        let (_, service, descriptor, shutdown, server) = start_mock_relay(&root, false, false).await;
-        let mut proxy = Proxy::new(descriptor.clone(), Arc::new(TerminalOutputHub::new(32))).unwrap();
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay(&root, false, false).await;
+        let mut proxy =
+            Proxy::new(descriptor.clone(), Arc::new(TerminalOutputHub::new(32))).unwrap();
         proxy.set_recovery(service.clone());
-        proxy.recovery_failed(&crate::paired_host::client::ClientError::local("PAIRED_HOST_UNAUTHORIZED"));
+        proxy.recovery_failed(&crate::paired_host::client::ClientError::local(
+            "PAIRED_HOST_UNAUTHORIZED",
+        ));
         assert!(!proxy.rearm_authority("unrelated-host").await);
         assert_eq!(proxy.blocked_reason(), Some("PAIRED_HOST_UNAUTHORIZED"));
         assert!(proxy.rearm_authority(&descriptor.host_id).await);
         assert_eq!(proxy.blocked_reason(), None);
-        proxy.recovery_failed(&crate::paired_host::client::ClientError::local("CONTROL_CONFLICT"));
+        proxy.recovery_failed(&crate::paired_host::client::ClientError::local(
+            "CONTROL_CONFLICT",
+        ));
         assert!(!proxy.rearm_authority(&descriptor.host_id).await);
         assert_eq!(proxy.blocked_reason(), Some("CONTROL_CONFLICT"));
-        service.forget(descriptor.host_id.clone(), descriptor.generation).await.unwrap();
-        proxy.recovery_failed(&crate::paired_host::client::ClientError::local("PAIRED_HOST_STALE_GENERATION"));
+        service
+            .forget(descriptor.host_id.clone(), descriptor.generation)
+            .await
+            .unwrap();
+        proxy.recovery_failed(&crate::paired_host::client::ClientError::local(
+            "PAIRED_HOST_STALE_GENERATION",
+        ));
         assert!(!proxy.rearm_authority(&descriptor.host_id).await);
         assert_eq!(proxy.blocked_reason(), Some("PAIRED_HOST_STALE_GENERATION"));
         shutdown.send(()).unwrap();
@@ -2291,14 +2674,24 @@ mod tests {
     #[tokio::test]
     async fn recovery_consistency_paired_stale_geometry_does_not_replace_desired_size() {
         let root = tempfile::tempdir().unwrap();
-        let (_, service, descriptor, shutdown, server) = start_mock_relay(&root, false, false).await;
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay(&root, false, false).await;
         let hub = Arc::new(TerminalOutputHub::new(32));
         let mut proxy = Proxy::new(descriptor, hub).unwrap();
-        proxy.reattach(&MachineClient::new(), &service).await.unwrap();
+        proxy
+            .reattach(&MachineClient::new(), &service)
+            .await
+            .unwrap();
         proxy.resize(Epoch(7), 110, 32).await.unwrap();
-        assert_eq!(proxy.resize(Epoch(6), 200, 60).await.unwrap_err().code, "STALE_GENERATION");
+        assert_eq!(
+            proxy.resize(Epoch(6), 200, 60).await.unwrap_err().code,
+            "STALE_GENERATION"
+        );
         proxy.mark_disconnected();
-        assert_eq!(proxy.resize(Epoch(7), 200, 60).await.unwrap_err().code, "STALE_GENERATION");
+        assert_eq!(
+            proxy.resize(Epoch(7), 200, 60).await.unwrap_err().code,
+            "STALE_GENERATION"
+        );
         proxy.detach().await.unwrap();
         shutdown.send(()).unwrap();
         server.await.unwrap();
@@ -2307,26 +2700,51 @@ mod tests {
     async fn paired_outcome_acknowledgement_reaches_the_owner_with_current_generation() {
         let root = tempfile::tempdir().unwrap();
         let (arrived, mut arrivals) = mpsc::channel(4);
-        let (_, service, descriptor, shutdown, server) = start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
         let runtime = Arc::new(Runtime::new(Some(root.path().join("descriptors.json"))));
         let hub = Arc::new(TerminalOutputHub::new(32));
-        let (id, _) = runtime.get_or_rearm(descriptor, hub.clone(), service).unwrap();
+        let (id, _) = runtime
+            .get_or_rearm(descriptor, hub.clone(), service)
+            .unwrap();
         let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;
-        let mut socket = tokio::time::timeout(Duration::from_secs(5), arrivals.recv()).await.unwrap().unwrap();
+        let mut socket = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
         socket.commands.send(FixtureCommand::Attach).await.unwrap();
-        socket.commands.send(FixtureCommand::Output(11)).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), output.recv()).await.unwrap().unwrap();
-        runtime.acknowledge_agent_outcome(&id).unwrap().await.unwrap();
+        socket
+            .commands
+            .send(FixtureCommand::Output(11))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        runtime
+            .acknowledge_agent_outcome(&id)
+            .unwrap()
+            .await
+            .unwrap();
         let frame = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let message = socket.received.recv().await.expect("owner socket remains open");
-                let Message::Text(text) = message else { continue };
+                let message = socket
+                    .received
+                    .recv()
+                    .await
+                    .expect("owner socket remains open");
+                let Message::Text(text) = message else {
+                    continue;
+                };
                 let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
                 if frame["type"] == "acknowledgeAgentOutcome" {
                     break frame;
                 }
             }
-        }).await.expect("owner receives acknowledgement");
+        })
+        .await
+        .expect("owner receives acknowledgement");
         assert_eq!(frame["generation"], "7");
         runtime.detach(&id).await.unwrap();
         shutdown.send(()).unwrap();
@@ -2336,27 +2754,63 @@ mod tests {
     async fn paired_outcome_acknowledgement_rejection_keeps_the_stream_alive() {
         let root = tempfile::tempdir().unwrap();
         let (arrived, mut arrivals) = mpsc::channel(4);
-        let (_, service, descriptor, shutdown, server) = start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
         let runtime = Arc::new(Runtime::new(Some(root.path().join("descriptors.json"))));
         let hub = Arc::new(TerminalOutputHub::new(32));
-        let (id, _) = runtime.get_or_rearm(descriptor, hub.clone(), service).unwrap();
+        let (id, _) = runtime
+            .get_or_rearm(descriptor, hub.clone(), service)
+            .unwrap();
         let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;
-        let socket = tokio::time::timeout(Duration::from_secs(5), arrivals.recv()).await.unwrap().unwrap();
+        let socket = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
         socket.commands.send(FixtureCommand::Attach).await.unwrap();
-        socket.commands.send(FixtureCommand::Output(11)).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), output.recv()).await.unwrap().unwrap();
+        socket
+            .commands
+            .send(FixtureCommand::Output(11))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
         // Flat shape from the current owner and from pre-change owners alike.
-        for code in ["INVALID_CONTROL_OR_GENERATION", "Session has no program status mirror"] {
-            runtime.acknowledge_agent_outcome(&id).unwrap().await.unwrap();
-            socket.commands.send(FixtureCommand::Frame(serde_json::json!({"type":"error","code":code}))).await.unwrap();
+        for code in [
+            "INVALID_CONTROL_OR_GENERATION",
+            "Session has no program status mirror",
+        ] {
+            runtime
+                .acknowledge_agent_outcome(&id)
+                .unwrap()
+                .await
+                .unwrap();
+            socket
+                .commands
+                .send(FixtureCommand::Frame(
+                    serde_json::json!({"type":"error","code":code}),
+                ))
+                .await
+                .unwrap();
         }
         // Output after the rejections proves the receive loop consumed them in order.
-        socket.commands.send(FixtureCommand::Output(12)).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), output.recv()).await.unwrap().unwrap();
+        socket
+            .commands
+            .send(FixtureCommand::Output(12))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
         let status = actor_barrier(&runtime, &id).await;
         assert_eq!(status.0, "proxy_attached");
         assert_eq!(status.3, None);
-        assert!(arrivals.try_recv().is_err(), "a rejected acknowledgement must not force a reattach");
+        assert!(
+            arrivals.try_recv().is_err(),
+            "a rejected acknowledgement must not force a reattach"
+        );
         runtime.detach(&id).await.unwrap();
         shutdown.send(()).unwrap();
         server.await.unwrap();
@@ -2365,19 +2819,42 @@ mod tests {
     async fn paired_unrelated_owner_error_after_acknowledgement_still_fails_the_stream() {
         let root = tempfile::tempdir().unwrap();
         let (arrived, mut arrivals) = mpsc::channel(4);
-        let (_, service, descriptor, shutdown, server) = start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
         let runtime = Arc::new(Runtime::new(Some(root.path().join("descriptors.json"))));
         let hub = Arc::new(TerminalOutputHub::new(32));
-        let (id, _) = runtime.get_or_rearm(descriptor, hub.clone(), service).unwrap();
+        let (id, _) = runtime
+            .get_or_rearm(descriptor, hub.clone(), service)
+            .unwrap();
         let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;
-        let socket = tokio::time::timeout(Duration::from_secs(5), arrivals.recv()).await.unwrap().unwrap();
+        let socket = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
         socket.commands.send(FixtureCommand::Attach).await.unwrap();
-        socket.commands.send(FixtureCommand::Output(11)).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), output.recv()).await.unwrap().unwrap();
-        runtime.acknowledge_agent_outcome(&id).unwrap().await.unwrap();
+        socket
+            .commands
+            .send(FixtureCommand::Output(11))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        runtime
+            .acknowledge_agent_outcome(&id)
+            .unwrap()
+            .await
+            .unwrap();
         let mut events = runtime.status_events.subscribe();
         // A write failure inside the acknowledgement's reply window is not its rejection.
-        socket.commands.send(FixtureCommand::Frame(serde_json::json!({"type":"error","code":"CONTROL_OVERFLOW"}))).await.unwrap();
+        socket
+            .commands
+            .send(FixtureCommand::Frame(
+                serde_json::json!({"type":"error","code":"CONTROL_OVERFLOW"}),
+            ))
+            .await
+            .unwrap();
         let status = published_status(&mut events, &id, "blocked").await;
         assert_eq!(status.1, None);
         assert_eq!(status.3.as_deref(), Some("PAIRED_HOST_INVALID_RESPONSE"));
@@ -2388,14 +2865,24 @@ mod tests {
     #[tokio::test]
     async fn paired_acknowledgement_consumes_only_its_own_rejection() {
         let root = tempfile::tempdir().unwrap();
-        let (_, service, descriptor, shutdown, server) = start_mock_relay(&root, false, false).await;
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay(&root, false, false).await;
         let mut proxy = Proxy::new(descriptor, Arc::new(TerminalOutputHub::new(32))).unwrap();
-        proxy.reattach(&MachineClient::new(), &service).await.unwrap();
+        proxy
+            .reattach(&MachineClient::new(), &service)
+            .await
+            .unwrap();
         proxy.acknowledge_agent_outcome(Epoch(7)).await.unwrap();
         let tagged_other = serde_json::json!({"type":"error","code":"INVALID_CONTROL_OR_GENERATION","op":"resize"});
-        assert!(!proxy.consumes_ack_rejection(&tagged_other), "a tagged error answering another control");
+        assert!(
+            !proxy.consumes_ack_rejection(&tagged_other),
+            "a tagged error answering another control"
+        );
         let untagged_other = serde_json::json!({"type":"error","code":"STALE_GENERATION"});
-        assert!(!proxy.consumes_ack_rejection(&untagged_other), "an untagged error outside the legacy rejection codes");
+        assert!(
+            !proxy.consumes_ack_rejection(&untagged_other),
+            "an untagged error outside the legacy rejection codes"
+        );
         // Shapes an older owner never answers an acknowledgement with on its machine socket,
         // which serves only local PTYs: they come from write, resize or signal, or from
         // routes (paired chain, SSH workspace, legacy peer) that socket never takes.
@@ -2413,12 +2900,21 @@ mod tests {
         let tagged_ack = serde_json::json!({"type":"error","code":"Session unavailable","op":"acknowledgeAgentOutcome"});
         assert!(proxy.consumes_ack_rejection(&tagged_ack));
         let legacy = serde_json::json!({"type":"error","code":"INVALID_CONTROL_OR_GENERATION"});
-        assert!(!proxy.consumes_ack_rejection(&legacy), "the tagged rejection already answered the only acknowledgement");
-        for code in ["INVALID_CONTROL_OR_GENERATION", "Session has no program status mirror"] {
+        assert!(
+            !proxy.consumes_ack_rejection(&legacy),
+            "the tagged rejection already answered the only acknowledgement"
+        );
+        for code in [
+            "INVALID_CONTROL_OR_GENERATION",
+            "Session has no program status mirror",
+        ] {
             proxy.acknowledge_agent_outcome(Epoch(7)).await.unwrap();
             let legacy = serde_json::json!({"type":"error","code":code});
             assert!(proxy.consumes_ack_rejection(&legacy), "{code}");
-            assert!(!proxy.consumes_ack_rejection(&legacy), "{code} answers only an outstanding acknowledgement");
+            assert!(
+                !proxy.consumes_ack_rejection(&legacy),
+                "{code} answers only an outstanding acknowledgement"
+            );
         }
         proxy.detach().await.unwrap();
         shutdown.send(()).unwrap();
@@ -2427,12 +2923,19 @@ mod tests {
     #[tokio::test]
     async fn paired_acknowledgement_reserves_exactly_one_rejection() {
         let root = tempfile::tempdir().unwrap();
-        let (_, service, descriptor, shutdown, server) = start_mock_relay(&root, false, false).await;
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay(&root, false, false).await;
         let mut proxy = Proxy::new(descriptor, Arc::new(TerminalOutputHub::new(32))).unwrap();
-        proxy.reattach(&MachineClient::new(), &service).await.unwrap();
+        proxy
+            .reattach(&MachineClient::new(), &service)
+            .await
+            .unwrap();
         proxy.acknowledge_agent_outcome(Epoch(7)).await.unwrap();
         assert!(proxy.take_pending_ack());
-        assert!(!proxy.take_pending_ack(), "an unsolicited owner error must still fail the stream");
+        assert!(
+            !proxy.take_pending_ack(),
+            "an unsolicited owner error must still fail the stream"
+        );
         proxy.detach().await.unwrap();
         shutdown.send(()).unwrap();
         server.await.unwrap();
@@ -2452,26 +2955,39 @@ mod tests {
     async fn recovery_consistency_paired_repeated_handshake_failures_keep_one_actor() {
         let root = tempfile::tempdir().unwrap();
         let (arrived, mut arrivals) = mpsc::channel(32);
-        let (_, service, descriptor, shutdown, server) = start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let (_, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
         let runtime = Runtime::new(Some(root.path().join("descriptors.json")));
         let hub = Arc::new(TerminalOutputHub::new(32));
-        let (id, _) = runtime.get_or_rearm(descriptor.clone(), hub.clone(), service.clone()).unwrap();
+        let (id, _) = runtime
+            .get_or_rearm(descriptor.clone(), hub.clone(), service.clone())
+            .unwrap();
         let incarnation = runtime.session_incarnation(&id).unwrap();
         let mut output = hub.subscribe_with_sequence(&id, None).unwrap().receiver;
         for _ in 0..21 {
-            let failed = tokio::time::timeout(Duration::from_secs(35), arrivals.recv()).await.unwrap().unwrap();
+            let failed = tokio::time::timeout(Duration::from_secs(35), arrivals.recv())
+                .await
+                .unwrap()
+                .unwrap();
             let mut recovery_events = runtime.subscribe_recovery_events(&id).await;
             failed.commands.send(FixtureCommand::Drop).await.unwrap();
             assert_eq!(runtime.session_incarnation(&id).unwrap(), incarnation);
             assert_eq!(runtime.list(), vec![id.clone()]);
             let failed_result = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    if let RecoveryTestEvent::Completed { failed } = recovery_events.recv().await.unwrap() {
+                    if let RecoveryTestEvent::Completed { failed } =
+                        recovery_events.recv().await.unwrap()
+                    {
                         break failed;
                     }
                 }
-            }).await.unwrap();
-            assert!(failed_result, "drop must complete as a failed recovery result");
+            })
+            .await
+            .unwrap();
+            assert!(
+                failed_result,
+                "drop must complete as a failed recovery result"
+            );
             #[cfg(feature = "local-split-qa")]
             {
                 let audit = runtime.qa_dial_audit(&id).await.unwrap();
@@ -2484,7 +3000,10 @@ mod tests {
                 assert!(receipt.failure_code.is_some());
                 assert_eq!(audit.recovery_event_start_sequence, 1);
                 assert_eq!(receipt.sequence as usize, audit.recovery_events.len());
-                assert!(audit.recovery_events.windows(2).all(|events| events[1].sequence == events[0].sequence + 1));
+                assert!(audit
+                    .recovery_events
+                    .windows(2)
+                    .all(|events| events[1].sequence == events[0].sequence + 1));
             }
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -2492,15 +3011,31 @@ mod tests {
                         break;
                     }
                 }
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
             tokio::time::pause();
             tokio::time::advance(Duration::from_secs(30)).await;
             tokio::time::resume();
         }
-        let restored = tokio::time::timeout(Duration::from_secs(35), arrivals.recv()).await.unwrap().unwrap();
-        restored.commands.send(FixtureCommand::Attach).await.unwrap();
-        restored.commands.send(FixtureCommand::Output(42)).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), output.recv()).await.unwrap().unwrap();
+        let restored = tokio::time::timeout(Duration::from_secs(35), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        restored
+            .commands
+            .send(FixtureCommand::Attach)
+            .await
+            .unwrap();
+        restored
+            .commands
+            .send(FixtureCommand::Output(42))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(actor_barrier(&runtime, &id).await.0, "proxy_attached");
         assert_eq!(runtime.session_incarnation(&id).unwrap(), incarnation);
         assert_eq!(runtime.descriptor(&id).unwrap().target, descriptor.target);
@@ -2509,14 +3044,27 @@ mod tests {
         server.await.unwrap();
     }
     #[tokio::test(start_paused = true)]
-    async fn recovery_consistency_paired_authority_deadline_preserves_block_and_services_commands() {
+    async fn recovery_consistency_paired_authority_deadline_preserves_block_and_services_commands()
+    {
         let root = tempfile::tempdir().unwrap();
         let service = PairedHostService::open_test_loopback(root.path().join("authority"));
-        let descriptor = Descriptor { host_id: "https://fixture.invalid/host/a".into(), generation: Epoch(1), target: RemoteTerminalTarget { machine_id: "a".into(), daemon_epoch: Epoch(1), session_id: "s".into() }, after_sequence: Some(Epoch(31)) };
+        let descriptor = Descriptor {
+            host_id: "https://fixture.invalid/host/a".into(),
+            generation: Epoch(1),
+            target: RemoteTerminalTarget {
+                machine_id: "a".into(),
+                daemon_epoch: Epoch(1),
+                session_id: "s".into(),
+            },
+            after_sequence: Some(Epoch(31)),
+        };
         let runtime = Runtime::new(Some(root.path().join("descriptors.json")));
-        let mut proxy = Proxy::new(descriptor.clone(), Arc::new(TerminalOutputHub::new(32))).unwrap();
+        let mut proxy =
+            Proxy::new(descriptor.clone(), Arc::new(TerminalOutputHub::new(32))).unwrap();
         proxy.set_recovery(service.clone());
-        proxy.recovery_failed(&crate::paired_host::client::ClientError::local("PAIRED_HOST_UNAUTHORIZED"));
+        proxy.recovery_failed(&crate::paired_host::client::ClientError::local(
+            "PAIRED_HOST_UNAUTHORIZED",
+        ));
         let mut events = runtime.status_events.subscribe();
         let id = runtime.install(proxy).unwrap();
         published_status(&mut events, &id, "blocked").await;
@@ -2524,10 +3072,20 @@ mod tests {
         service.test_authority_event(&descriptor.host_id);
         entered.await.unwrap();
         let (reply, mut result) = oneshot::channel();
-        runtime.sender(&id).unwrap().try_send(Command::Status(reply)).unwrap();
-        assert!(matches!(result.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+        runtime
+            .sender(&id)
+            .unwrap()
+            .try_send(Command::Status(reply))
+            .unwrap();
+        assert!(matches!(
+            result.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
         tokio::time::advance(Duration::from_secs(30)).await;
-        let status = tokio::time::timeout(Duration::from_secs(5), result).await.unwrap().unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(5), result)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(status.0, "blocked");
         assert_eq!(status.3.as_deref(), Some("PAIRED_HOST_UNAUTHORIZED"));
         assert_eq!(status.1, None);
@@ -2553,7 +3111,13 @@ mod tests {
         send_output_frames: bool,
         malformed_agent_state: bool,
         arrivals: Option<mpsc::Sender<FixtureSocket>>,
-    ) -> (String, PairedHostService, Descriptor, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    ) -> (
+        String,
+        PairedHostService,
+        Descriptor,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
 
@@ -2819,10 +3383,7 @@ mod tests {
             .receive()
             .await
             .expect_err("malformed agent_state frame must fail the boundary");
-        assert_eq!(
-            failure.code, "PAIRED_HOST_INVALID_RESPONSE",
-            "{failure:?}"
-        );
+        assert_eq!(failure.code, "PAIRED_HOST_INVALID_RESPONSE", "{failure:?}");
 
         let _ = shutdown.send(());
         let _ = server.await;
@@ -2974,7 +3535,10 @@ mod tests {
         let incarnation = runtime
             .session_incarnation(&first)
             .expect("a live actor must report an incarnation");
-        assert!(!incarnation.is_empty(), "an incarnation must be a real value");
+        assert!(
+            !incarnation.is_empty(),
+            "an incarnation must be a real value"
+        );
         assert_eq!(
             runtime.session_incarnation(&first).as_deref(),
             Some(incarnation.as_str()),
@@ -3018,7 +3582,9 @@ mod tests {
             },
             after_sequence: None,
         };
-        let id = runtime.install(Proxy::new(descriptor, Arc::new(TerminalOutputHub::new(32))).unwrap()).unwrap();
+        let id = runtime
+            .install(Proxy::new(descriptor, Arc::new(TerminalOutputHub::new(32))).unwrap())
+            .unwrap();
         let incarnation = runtime.session_incarnation(&id).unwrap();
         let stale_epoch = runtime.retry_owned(&id, "11", &incarnation).await.unwrap();
         assert_eq!(stale_epoch, RetryOwnedResult::stale_tuple());
@@ -3029,7 +3595,10 @@ mod tests {
         let admitted = runtime.retry_owned(&id, "10", &incarnation).await.unwrap();
         assert_eq!(admitted, RetryOwnedResult::admitted());
         assert!(admitted.protocol_flags_valid());
-        assert_eq!(runtime.session_incarnation(&id).as_deref(), Some(incarnation.as_str()));
+        assert_eq!(
+            runtime.session_incarnation(&id).as_deref(),
+            Some(incarnation.as_str())
+        );
     }
 
     #[tokio::test]
@@ -3045,17 +3614,30 @@ mod tests {
             },
             after_sequence: None,
         };
-        let id = runtime.install(Proxy::new(descriptor, Arc::new(TerminalOutputHub::new(32))).unwrap()).unwrap();
+        let id = runtime
+            .install(Proxy::new(descriptor, Arc::new(TerminalOutputHub::new(32))).unwrap())
+            .unwrap();
         let incarnation = runtime.session_incarnation(&id).unwrap();
         let release = runtime.hold_actor_mailbox(&id).await.unwrap();
         let sender = runtime.sender(&id).unwrap();
         let (reply, result) = oneshot::channel();
-        assert!(sender.try_send(Command::RetryOwned { daemon_epoch: "10".into(), incarnation, reply }).is_ok());
+        assert!(sender
+            .try_send(Command::RetryOwned {
+                daemon_epoch: "10".into(),
+                incarnation,
+                reply
+            })
+            .is_ok());
         drop(result);
         let (snapshot, observed) = oneshot::channel();
-        assert!(sender.try_send(Command::RecoveryScheduled(snapshot)).is_ok());
+        assert!(sender
+            .try_send(Command::RecoveryScheduled(snapshot))
+            .is_ok());
         release.send(()).unwrap();
-        assert!(!tokio::time::timeout(Duration::from_secs(5), observed).await.unwrap().unwrap());
+        assert!(!tokio::time::timeout(Duration::from_secs(5), observed)
+            .await
+            .unwrap()
+            .unwrap());
         runtime.detach(&id).await.unwrap();
     }
 
@@ -3072,12 +3654,17 @@ mod tests {
             },
             after_sequence: None,
         };
-        let id = runtime.install(Proxy::new(descriptor, Arc::new(TerminalOutputHub::new(32))).unwrap()).unwrap();
+        let id = runtime
+            .install(Proxy::new(descriptor, Arc::new(TerminalOutputHub::new(32))).unwrap())
+            .unwrap();
         let mut events = runtime.subscribe_recovery_outcome(&id).unwrap();
         let snapshot = events.borrow_and_update().clone();
         assert_eq!(snapshot.backend_session_id, id);
         assert_eq!(snapshot.daemon_epoch, "10");
-        assert_eq!(snapshot.incarnation, runtime.session_incarnation(&id).unwrap());
+        assert_eq!(
+            snapshot.incarnation,
+            runtime.session_incarnation(&id).unwrap()
+        );
         assert_eq!(snapshot.state, "owner_unavailable");
         assert_eq!(snapshot.generation, None);
         assert_eq!(snapshot.exit_code, None);
@@ -3097,7 +3684,10 @@ mod tests {
         };
         let (sender, mut receiver) = tokio::sync::watch::channel(outcome.clone());
         publish_outcome(&sender, outcome.clone());
-        assert!(!receiver.has_changed().unwrap(), "an identical outcome must not notify");
+        assert!(
+            !receiver.has_changed().unwrap(),
+            "an identical outcome must not notify"
+        );
         publish_outcome(
             &sender,
             PairedRecoveryOutcome {
@@ -3106,7 +3696,10 @@ mod tests {
                 ..outcome
             },
         );
-        assert!(receiver.has_changed().unwrap(), "a changed outcome must notify");
+        assert!(
+            receiver.has_changed().unwrap(),
+            "a changed outcome must notify"
+        );
         assert_eq!(receiver.borrow_and_update().state, "owner_unavailable");
     }
 
@@ -3116,11 +3709,18 @@ mod tests {
         for operation in ["write", "signal"] {
             let runtime = Runtime::default();
             let descriptor = Descriptor {
-                host_id: "https://relay.example.com".into(), generation: Epoch(7),
-                target: RemoteTerminalTarget { machine_id: "machine".into(), daemon_epoch: Epoch(10), session_id: "session".into() },
+                host_id: "https://relay.example.com".into(),
+                generation: Epoch(7),
+                target: RemoteTerminalTarget {
+                    machine_id: "machine".into(),
+                    daemon_epoch: Epoch(10),
+                    session_id: "session".into(),
+                },
                 after_sequence: Some(Epoch(11)),
             };
-            let id = runtime.install(Proxy::new(descriptor, Arc::new(TerminalOutputHub::new(32))).unwrap()).unwrap();
+            let id = runtime
+                .install(Proxy::new(descriptor, Arc::new(TerminalOutputHub::new(32))).unwrap())
+                .unwrap();
             let (a, mut received_a) = mpsc::channel(2);
             let (b, mut received_b) = mpsc::channel(2);
             {
@@ -3129,7 +3729,17 @@ mod tests {
                 owner.sender = a;
                 owner.incarnation = "actor-a".into();
             }
-            let pending = runtime.qa_mutation_owned(&id, "10", "actor-a", 7, operation, "intent-a".into(), b"payload".to_vec()).unwrap();
+            let pending = runtime
+                .qa_mutation_owned(
+                    &id,
+                    "10",
+                    "actor-a",
+                    7,
+                    operation,
+                    "intent-a".into(),
+                    b"payload".to_vec(),
+                )
+                .unwrap();
             // Replace the map entry's dispatch identity before the future is polled.
             // Both endpoints accept generation 7, so a generation mismatch cannot hide retargeting.
             {
@@ -3139,29 +3749,66 @@ mod tests {
                 owner.incarnation = "actor-b".into();
             }
             for (epoch, incarnation) in [("10", "actor-a"), ("11", "actor-b")] {
-                let error = runtime.qa_mutation_owned(&id, epoch, incarnation, 7, operation, "stale".into(), vec![]).err().unwrap();
-                assert!(matches!(error, super::super::PtyError::Other(message) if message == "PAIRED_PROXY_STALE_TUPLE"));
+                let error = runtime
+                    .qa_mutation_owned(
+                        &id,
+                        epoch,
+                        incarnation,
+                        7,
+                        operation,
+                        "stale".into(),
+                        vec![],
+                    )
+                    .err()
+                    .unwrap();
+                assert!(
+                    matches!(error, super::super::PtyError::Other(message) if message == "PAIRED_PROXY_STALE_TUPLE")
+                );
             }
             let task = tokio::spawn(pending);
-            let command = tokio::time::timeout(Duration::from_secs(5), received_a.recv()).await.unwrap().unwrap();
+            let command = tokio::time::timeout(Duration::from_secs(5), received_a.recv())
+                .await
+                .unwrap()
+                .unwrap();
             match command {
                 Command::Write(7, data, reply) if operation == "write" => {
-                    assert_eq!(data, b"payload"); reply.send(Ok(())).unwrap();
+                    assert_eq!(data, b"payload");
+                    reply.send(Ok(())).unwrap();
                 }
                 Command::Interrupt(7, intent, reply) if operation == "signal" => {
-                    assert_eq!(intent.as_deref(), Some("intent-a")); reply.send(Ok(())).unwrap();
+                    assert_eq!(intent.as_deref(), Some("intent-a"));
+                    reply.send(Ok(())).unwrap();
                 }
                 _ => panic!("wrong mutation command"),
             }
             task.await.unwrap().unwrap();
-            assert!(matches!(received_b.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-            let current = runtime.qa_mutation_owned(&id, "10", "actor-b", 7, operation, "intent-b".into(), vec![]).unwrap();
+            assert!(matches!(
+                received_b.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            let current = runtime
+                .qa_mutation_owned(
+                    &id,
+                    "10",
+                    "actor-b",
+                    7,
+                    operation,
+                    "intent-b".into(),
+                    vec![],
+                )
+                .unwrap();
             let task = tokio::spawn(current);
-            let command = tokio::time::timeout(Duration::from_secs(5), received_b.recv()).await.unwrap().unwrap();
+            let command = tokio::time::timeout(Duration::from_secs(5), received_b.recv())
+                .await
+                .unwrap()
+                .unwrap();
             match command {
-                Command::Write(7, _, reply) if operation == "write" => { reply.send(Ok(())).unwrap(); }
+                Command::Write(7, _, reply) if operation == "write" => {
+                    reply.send(Ok(())).unwrap();
+                }
                 Command::Interrupt(7, intent, reply) if operation == "signal" => {
-                    assert_eq!(intent.as_deref(), Some("intent-b")); reply.send(Ok(())).unwrap();
+                    assert_eq!(intent.as_deref(), Some("intent-b"));
+                    reply.send(Ok(())).unwrap();
                 }
                 _ => panic!("wrong replacement command"),
             }
@@ -3173,7 +3820,9 @@ mod tests {
     #[tokio::test]
     async fn descriptor_persister_coalesces_debounced_updates_and_handles_rerun() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let store_path = temp_dir.path().join("paired_descriptors_state_machine.json");
+        let store_path = temp_dir
+            .path()
+            .join("paired_descriptors_state_machine.json");
         let runtime = Runtime::new(Some(store_path.clone()));
         let base_count = test_persist_count_path(&store_path);
 
@@ -3194,7 +3843,10 @@ mod tests {
             );
             runtime.persister.schedule_debounced();
         }
-        assert_eq!(runtime.persister.state.lock().phase, PersistPhase::Scheduled);
+        assert_eq!(
+            runtime.persister.state.lock().phase,
+            PersistPhase::Scheduled
+        );
 
         // Waking with immediate flushes without waiting for the 100ms debounce window.
         let idle = runtime.persister.idle_notify.notified();
@@ -3208,10 +3860,15 @@ mod tests {
         }
 
         let persists = test_persist_count_path(&store_path) - base_count;
-        assert_eq!(persists, 1, "burst of 20 updates must coalesce into 1 write, got {persists}");
+        assert_eq!(
+            persists, 1,
+            "burst of 20 updates must coalesce into 1 write, got {persists}"
+        );
         let loaded = load_descriptors(&store_path).unwrap();
         assert_eq!(
-            loaded.get("daemon-session:coalesce").and_then(|d| d.after_sequence),
+            loaded
+                .get("daemon-session:coalesce")
+                .and_then(|d| d.after_sequence),
             Some(Epoch(20))
         );
     }

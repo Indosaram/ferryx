@@ -175,7 +175,10 @@ impl ReferenceHistoryIdentity {
 
     /// The provider/native session identity, where the reader identified one.
     pub fn provider_session_id(&self) -> Option<&str> {
-        self.target.provider_session_id.as_deref().filter(|id| !id.trim().is_empty())
+        self.target
+            .provider_session_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
     }
 
     /// The reader this pane's registry entry maps to.
@@ -196,7 +199,11 @@ impl ReferenceHistoryIdentity {
         if let Some(id) = self.provider_session_id() {
             ids.push(id);
         }
-        if let Some(id) = self.agent_session_id.as_deref().filter(|id| !id.trim().is_empty()) {
+        if let Some(id) = self
+            .agent_session_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+        {
             if !ids.contains(&id) {
                 ids.push(id);
             }
@@ -221,7 +228,10 @@ pub struct ReferenceHistorySibling {
 impl ReferenceHistorySibling {
     /// A live session that may or may not share a cwd with the pane being resolved.
     pub fn new(session_id: impl Into<String>, cwd: Option<String>) -> Self {
-        Self { session_id: session_id.into(), cwd }
+        Self {
+            session_id: session_id.into(),
+            cwd,
+        }
     }
 }
 
@@ -276,7 +286,9 @@ impl ReferenceHistoryStream {
 }
 
 /// The source a reader family labels its pages with.
-pub fn reference_history_source_for_kind(kind: ReferenceNativeHistoryKind) -> ReferenceHistorySource {
+pub fn reference_history_source_for_kind(
+    kind: ReferenceNativeHistoryKind,
+) -> ReferenceHistorySource {
     match kind {
         ReferenceNativeHistoryKind::Claude => ReferenceHistorySource::ClaudeTranscript,
         ReferenceNativeHistoryKind::Codex => ReferenceHistorySource::CodexTranscript,
@@ -347,7 +359,9 @@ pub(crate) fn account_scoped_env<'a>(
             Some(AccountHomeEnv::Codex(path)) if key == "CODEX_HOME" => Some(path),
             _ => None,
         };
-        overridden.map(|path| path.as_os_str().to_owned()).or_else(|| get_env(key))
+        overridden
+            .map(|path| path.as_os_str().to_owned())
+            .or_else(|| get_env(key))
     }
 }
 
@@ -432,7 +446,9 @@ pub fn resolve_reference_history_stream(
     // process's home; an explicitly different home (a test home, an alternate history home) is
     // read as given rather than redirected by the caller's environment.
     if crate::ipc::file_link::home_dir().as_deref() == Some(home) {
-        resolve_reference_history_stream_with_env(home, identity, siblings, &|key| std::env::var_os(key))
+        resolve_reference_history_stream_with_env(home, identity, siblings, &|key| {
+            std::env::var_os(key)
+        })
     } else {
         resolve_reference_history_stream_with_env(home, identity, siblings, &|_| None)
     }
@@ -473,10 +489,12 @@ pub fn resolve_reference_history_stream_with_env(
     //    and no other file may be substituted for it.
     //    A shared database (OpenCode's, Crush's) holds every session, so a path to it identifies
     //    none.
-    let named = identity
-        .provider_transcript_path
-        .as_deref()
-        .filter(|_| !matches!(kind, ReferenceNativeHistoryKind::Opencode | ReferenceNativeHistoryKind::Crush));
+    let named = identity.provider_transcript_path.as_deref().filter(|_| {
+        !matches!(
+            kind,
+            ReferenceNativeHistoryKind::Opencode | ReferenceNativeHistoryKind::Crush
+        )
+    });
     if let Some(path) = named {
         if path.is_file() {
             verify_named_transcript_identity(identity, path)?;
@@ -671,7 +689,11 @@ fn native_stream(
     kind: ReferenceNativeHistoryKind,
     path: &Path,
 ) -> ReferenceHistoryStream {
-    located_stream(identity, kind, ReferenceHistoryLocation::File(path.to_path_buf()))
+    located_stream(
+        identity,
+        kind,
+        ReferenceHistoryLocation::File(path.to_path_buf()),
+    )
 }
 
 /// The stream of a store that lives on a paired SSH host, named by its path THERE.
@@ -803,9 +825,7 @@ fn reference_history_exact_store(
             under_each_dir(&root, |dir| dir.join(format!("{session_id}.jsonl")))
         }
         ReferenceNativeHistoryKind::Codex => codex_rollouts(&root, session_id),
-        ReferenceNativeHistoryKind::Copilot => existing(
-            root.join(format!("{session_id}.jsonl")),
-        ),
+        ReferenceNativeHistoryKind::Copilot => existing(root.join(format!("{session_id}.jsonl"))),
         ReferenceNativeHistoryKind::Antigravity => existing(
             root.join("brain")
                 .join(session_id)
@@ -820,7 +840,8 @@ fn reference_history_exact_store(
             under_each_dir(&root, |dir| dir.join(session_id).join("updates.jsonl"))
         }
         ReferenceNativeHistoryKind::Cline => existing(
-            root.join(session_id).join(format!("{session_id}.messages.json")),
+            root.join(session_id)
+                .join(format!("{session_id}.messages.json")),
         ),
         ReferenceNativeHistoryKind::Cursor => {
             under_each_dir(&root, |dir| dir.join(session_id).join("store.db"))
@@ -856,7 +877,10 @@ fn reference_history_exact_store(
                 })),
                 many => Err(history_error(
                     ScopeErrorCode::ControlConflict,
-                    format!("{} crush stores name session `{session_id}`; the owner is ambiguous", many.len()),
+                    format!(
+                        "{} crush stores name session `{session_id}`; the owner is ambiguous",
+                        many.len()
+                    ),
                 )),
             };
         }
@@ -919,7 +943,9 @@ fn codex_rollouts(root: &Path, session_id: &str) -> Vec<PathBuf> {
                         && path
                             .file_name()
                             .and_then(|name| name.to_str())
-                            .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(&suffix))
+                            .is_some_and(|name| {
+                                name.starts_with("rollout-") && name.ends_with(&suffix)
+                            })
                 }));
             }
         }
@@ -930,7 +956,13 @@ fn codex_rollouts(root: &Path, session_id: &str) -> Vec<PathBuf> {
 
 fn child_dirs(root: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(root)
-        .map(|entries| entries.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect())
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -1068,12 +1100,14 @@ pub fn read_reference_history_window(
         )
     })?;
     let mut bytes: Vec<u8> = Vec::with_capacity(cap as usize + 1);
-    file.take(cap + 1).read_to_end(&mut bytes).map_err(|error| {
-        history_error(
-            ScopeErrorCode::NotFound,
-            format!("{}: {error}", path.display()),
-        )
-    })?;
+    file.take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            history_error(
+                ScopeErrorCode::NotFound,
+                format!("{}: {error}", path.display()),
+            )
+        })?;
 
     // Drop everything through the first line break: when the byte before the window is one, that
     // is only that byte; otherwise it is the torn head of a record, which the parser must never
@@ -1116,10 +1150,7 @@ pub fn read_reference_history_tail_file(path: &Path, max: usize) -> std::io::Res
 /// Each family's own `opensTurn` predicate decides, so a page never starts mid-turn. omp, gjc and
 /// pi are read through the pinned reader that reads omo's record shape
 /// (`transcript-records.ts` `parseOmpTranscript`), so they share omo's boundary predicate.
-pub fn reference_history_line_opens_turn(
-    kind: ReferenceNativeHistoryKind,
-    line: &str,
-) -> bool {
+pub fn reference_history_line_opens_turn(kind: ReferenceNativeHistoryKind, line: &str) -> bool {
     match kind {
         ReferenceNativeHistoryKind::Claude => super::history_claude::opens_claude_turn(line),
         ReferenceNativeHistoryKind::Codex => super::history_parse::codex_line_opens_turn(line),
@@ -1127,14 +1158,18 @@ pub fn reference_history_line_opens_turn(
         ReferenceNativeHistoryKind::Omp
         | ReferenceNativeHistoryKind::Gjc
         | ReferenceNativeHistoryKind::Pi => super::history_omo::omo_line_opens_turn(line),
-        ReferenceNativeHistoryKind::Copilot => super::history_copilot::copilot_line_opens_turn(line),
+        ReferenceNativeHistoryKind::Copilot => {
+            super::history_copilot::copilot_line_opens_turn(line)
+        }
         ReferenceNativeHistoryKind::Antigravity => {
             super::history_antigravity::antigravity_line_opens_turn(line)
         }
         ReferenceNativeHistoryKind::Kimi => super::history_kimi::kimi_line_opens_turn(line),
         ReferenceNativeHistoryKind::Grok => super::history_grok::grok_line_opens_turn(line),
         ReferenceNativeHistoryKind::Cline => super::history_cline::cline_line_opens_turn(line),
-        ReferenceNativeHistoryKind::Opencode => super::history_opencode::opencode_line_opens_turn(line),
+        ReferenceNativeHistoryKind::Opencode => {
+            super::history_opencode::opencode_line_opens_turn(line)
+        }
         ReferenceNativeHistoryKind::Cursor => super::history_cursor::cursor_line_opens_turn(line),
         ReferenceNativeHistoryKind::Crush => super::history_crush::crush_line_opens_turn(line),
         ReferenceNativeHistoryKind::Unavailable => false,
@@ -1170,7 +1205,10 @@ pub fn reference_history_turn_starts(kind: ReferenceNativeHistoryKind, bytes: &[
 }
 
 /// A position in pi's branch view as its offset in the file.
-fn pi_view_to_file(segments: &[super::history_pi::PiTranscriptSegment], view_offset: usize) -> usize {
+fn pi_view_to_file(
+    segments: &[super::history_pi::PiTranscriptSegment],
+    view_offset: usize,
+) -> usize {
     let mut base = 0usize;
     for segment in segments {
         let len = segment.end - segment.start;
@@ -1184,7 +1222,10 @@ fn pi_view_to_file(segments: &[super::history_pi::PiTranscriptSegment], view_off
 
 /// A file offset as its position in pi's branch view, or `None` when the active branch no longer
 /// holds it (the entry it named was left behind by `/tree`).
-fn pi_file_to_view(segments: &[super::history_pi::PiTranscriptSegment], file_offset: usize) -> Option<usize> {
+fn pi_file_to_view(
+    segments: &[super::history_pi::PiTranscriptSegment],
+    file_offset: usize,
+) -> Option<usize> {
     let mut base = 0usize;
     for segment in segments {
         if (segment.start..segment.end).contains(&file_offset) {
@@ -1338,8 +1379,7 @@ impl ReferenceHistoryGenerationTracker {
         window_start: u64,
         turns: &[ReferenceTurn],
     ) -> String {
-        let fingerprints: Vec<String> =
-            turns.iter().map(reference_turn_fingerprint).collect();
+        let fingerprints: Vec<String> = turns.iter().map(reference_turn_fingerprint).collect();
         let mut inner = self
             .inner
             .lock()
@@ -1434,9 +1474,11 @@ pub fn reference_history_generation(
     turns: &[ReferenceTurn],
 ) -> String {
     match provider_session_id {
-        Some(_) => {
-            global_reference_history_generation_tracker().observe(stream_id, provider_session_id, turns)
-        }
+        Some(_) => global_reference_history_generation_tracker().observe(
+            stream_id,
+            provider_session_id,
+            turns,
+        ),
         None => reference_history_genesis_generation(stream_id, turns.first()),
     }
 }
@@ -1615,7 +1657,10 @@ fn clear_reference_anchor_ids(turns: &mut [ReferenceTurn]) {
 
 fn line_at(bytes: &[u8], offset: usize) -> Option<&str> {
     let line = bytes.get(offset..)?;
-    let end = line.iter().position(|byte| *byte == b'\n').unwrap_or(line.len());
+    let end = line
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .unwrap_or(line.len());
     let mut line = &line[..end];
     if line.last() == Some(&b'\r') {
         line = &line[..line.len() - 1];
@@ -1802,7 +1847,10 @@ pub fn reference_history_page_from_window(
         ReferenceNativeHistoryKind::Pi => match super::history_pi::pi_transcript_segments(bytes) {
             Some(segments) => Some(segments),
             None => {
-                return Ok(unreadable_page(stream, super::history_pi::PI_BRANCH_UNREADABLE));
+                return Ok(unreadable_page(
+                    stream,
+                    super::history_pi::PI_BRANCH_UNREADABLE,
+                ));
             }
         },
         _ => None,
@@ -1968,7 +2016,7 @@ pub fn reference_history_page_from_window(
         has_more: start_index > 0,
         generation,
         unavailable_reason,
-    
+
         composer: None,
     })
 }
@@ -1995,12 +2043,13 @@ pub fn reference_history_page_from_remote_bytes(
     limit: usize,
     cursor: Option<&ReferenceHistoryCursor>,
 ) -> Result<ReferenceHistoryPage, ScopeError> {
-    let (total, body) = crate::agent_transcript::split_remote_size_line(bytes).ok_or_else(|| {
-        history_error(
-            ScopeErrorCode::InvalidRequest,
-            "the paired reader's answer carries no size line",
-        )
-    })?;
+    let (total, body) =
+        crate::agent_transcript::split_remote_size_line(bytes).ok_or_else(|| {
+            history_error(
+                ScopeErrorCode::InvalidRequest,
+                "the paired reader's answer carries no size line",
+            )
+        })?;
     let window_start = (total as u64).saturating_sub(body.len() as u64);
     reference_history_page_from_window(stream, identity, window_start, body, limit, cursor)
 }
@@ -2096,9 +2145,13 @@ impl ReferenceHistoryPageCache {
                 inner.entries.remove(&lru_key);
             }
         }
-        inner
-            .entries
-            .insert(key, CachedHistoryPage { page, last_used: now });
+        inner.entries.insert(
+            key,
+            CachedHistoryPage {
+                page,
+                last_used: now,
+            },
+        );
     }
 }
 
@@ -2161,9 +2214,7 @@ pub async fn read_reference_history_page(
                 provider_session_id: identity.provider_session_id().map(str::to_string),
                 agent_running: identity.agent_running,
                 limit: normalized_limit,
-                cursor: cursor
-                    .as_ref()
-                    .map(|c| (c.stream_id.clone(), c.offset)),
+                cursor: cursor.as_ref().map(|c| (c.stream_id.clone(), c.offset)),
             });
             if let Some(key) = cache_key.as_ref() {
                 if let Some(cached) = global_reference_history_page_cache().get(key) {
@@ -2212,12 +2263,19 @@ pub async fn read_reference_history_page(
 
 /// The projection of a whole-document or SQLite store, one JSON message per line.
 /// Synchronous: every caller runs it through [`crate::ipc::run_blocking`].
-fn reference_history_file_projection(kind: ReferenceNativeHistoryKind, path: &Path) -> Result<String, String> {
+fn reference_history_file_projection(
+    kind: ReferenceNativeHistoryKind,
+    path: &Path,
+) -> Result<String, String> {
     match kind {
         ReferenceNativeHistoryKind::Cline => {
-            let length = std::fs::metadata(path).map_err(|error| error.to_string())?.len();
+            let length = std::fs::metadata(path)
+                .map_err(|error| error.to_string())?
+                .len();
             if length > REFERENCE_HISTORY_MAX_PI_BYTES as u64 {
-                return Err(format!("the document is {length} bytes, past the whole-store read cap"));
+                return Err(format!(
+                    "the document is {length} bytes, past the whole-store read cap"
+                ));
             }
             let document = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
             super::history_cline::cline_messages_projection(&document)
@@ -2253,10 +2311,8 @@ where
                 limit,
                 cursor.as_ref(),
             ),
-            Err(reason) => {
-                ensure_history_cursor_stream(&stream, cursor.as_ref())
-                    .map(|()| unreadable_page(&stream, &reason))
-            }
+            Err(reason) => ensure_history_cursor_stream(&stream, cursor.as_ref())
+                .map(|()| unreadable_page(&stream, &reason)),
         };
         Ok::<_, crate::ipc::error::IpcError>(page)
     })
@@ -2284,7 +2340,7 @@ fn scrollback_page(stream: &ReferenceHistoryStream) -> ReferenceHistoryPage {
                 .clone()
                 .unwrap_or_else(|| REFERENCE_SCROLLBACK_DISCLOSURE.to_string()),
         ),
-    
+
         composer: None,
     }
 }
@@ -2303,7 +2359,7 @@ fn not_started_page(stream: &ReferenceHistoryStream) -> ReferenceHistoryPage {
                 .clone()
                 .unwrap_or_else(|| REFERENCE_SCROLLBACK_DISCLOSURE.to_string()),
         ),
-    
+
         composer: None,
     }
 }
@@ -2319,7 +2375,7 @@ fn unreadable_page(stream: &ReferenceHistoryStream, reason: &str) -> ReferenceHi
         unavailable_reason: Some(format!(
             "{REFERENCE_HISTORY_UNREADABLE_REASON} ({reason}); showing this pane's own output"
         )),
-    
+
         composer: None,
     }
 }
@@ -2357,8 +2413,8 @@ mod tests {
 
     impl TempHome {
         fn new() -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("ferryx-ref-history-{}", uuid::Uuid::new_v4()));
+            let dir =
+                std::env::temp_dir().join(format!("ferryx-ref-history-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).expect("a temp home is creatable");
             Self(dir)
         }
@@ -2369,7 +2425,12 @@ mod tests {
 
         /// Write a store under the `.omo` session root, in the folder a cwd slugs to.
         fn write_session(&self, folder: &str, file: &str, body: &str) -> PathBuf {
-            let dir = self.0.join(".omo").join("agent").join("sessions").join(folder);
+            let dir = self
+                .0
+                .join(".omo")
+                .join("agent")
+                .join("sessions")
+                .join(folder);
             std::fs::create_dir_all(&dir).expect("a session folder is creatable");
             let path = dir.join(file);
             std::fs::write(&path, body).expect("a session file is writable");
@@ -2453,17 +2514,21 @@ mod tests {
             ("cursor-agent", ReferenceNativeHistoryKind::Cursor),
             ("crush", ReferenceNativeHistoryKind::Crush),
         ] {
-            assert_eq!(identity(registry, "sess-1").native_kind(), kind, "{registry}");
+            assert_eq!(
+                identity(registry, "sess-1").native_kind(),
+                kind,
+                "{registry}"
+            );
         }
         for registry in ["aider", "droid", "mimo-code", ""] {
-            let scrollback = resolve_reference_history_stream(
-                home.path(),
-                &identity(registry, "sess-1"),
-                &[],
-            )
-            .expect("a pane with no reader is still a legitimate result");
+            let scrollback =
+                resolve_reference_history_stream(home.path(), &identity(registry, "sess-1"), &[])
+                    .expect("a pane with no reader is still a legitimate result");
             assert_eq!(scrollback.kind, ReferenceNativeHistoryKind::Unavailable);
-            assert_eq!(scrollback.availability, ReferenceHistoryAvailability::Scrollback);
+            assert_eq!(
+                scrollback.availability,
+                ReferenceHistoryAvailability::Scrollback
+            );
             assert!(!scrollback.is_native());
             assert_eq!(scrollback.location, ReferenceHistoryLocation::Scrollback);
             assert!(scrollback.file_path().is_none());
@@ -2541,23 +2606,52 @@ mod tests {
             let decoy = write_store(&home, &foreign_store, "{}\n");
             make_newest(&decoy);
 
-            let stream = resolve_reference_history_stream(home.path(), &bound_identity(registry, "sess-1", own), &[])
-                .unwrap_or_else(|error| panic!("{registry} resolves its own store: {error:?}"));
-            assert_eq!(stream.availability, ReferenceHistoryAvailability::Native, "{registry}");
+            let stream = resolve_reference_history_stream(
+                home.path(),
+                &bound_identity(registry, "sess-1", own),
+                &[],
+            )
+            .unwrap_or_else(|error| panic!("{registry} resolves its own store: {error:?}"));
+            assert_eq!(
+                stream.availability,
+                ReferenceHistoryAvailability::Native,
+                "{registry}"
+            );
             assert_eq!(stream.file_path(), Some(mine.as_path()), "{registry}");
-            assert_eq!(stream.source, reference_history_source_for_kind(stream.kind), "{registry}");
+            assert_eq!(
+                stream.source,
+                reference_history_source_for_kind(stream.kind),
+                "{registry}"
+            );
 
             // The agent's own session id (no provider id) reaches the same store.
             let agent = identity(registry, "sess-1").with_agent_session_id(own);
-            let stream = resolve_reference_history_stream(home.path(), &agent, &[]).expect("agent id resolves");
-            assert_eq!(stream.file_path(), Some(mine.as_path()), "{registry} by agent id");
+            let stream = resolve_reference_history_stream(home.path(), &agent, &[])
+                .expect("agent id resolves");
+            assert_eq!(
+                stream.file_path(),
+                Some(mine.as_path()),
+                "{registry} by agent id"
+            );
 
             // A known session with nothing written is notStarted, never the newer foreign store.
             std::fs::remove_file(&mine).expect("the own store is removable");
-            let stream = resolve_reference_history_stream(home.path(), &bound_identity(registry, "sess-1", own), &[])
-                .expect("an unwritten session resolves");
-            assert_eq!(stream.availability, ReferenceHistoryAvailability::NotStarted, "{registry}");
-            assert!(stream.file_path().is_none(), "{registry} bound {:?}", stream.file_path());
+            let stream = resolve_reference_history_stream(
+                home.path(),
+                &bound_identity(registry, "sess-1", own),
+                &[],
+            )
+            .expect("an unwritten session resolves");
+            assert_eq!(
+                stream.availability,
+                ReferenceHistoryAvailability::NotStarted,
+                "{registry}"
+            );
+            assert!(
+                stream.file_path().is_none(),
+                "{registry} bound {:?}",
+                stream.file_path()
+            );
         }
     }
 
@@ -2568,7 +2662,11 @@ mod tests {
     fn a_store_root_env_override_moves_the_remote_readers_root() {
         let id = "11111111-2222-4333-8444-555555555555";
         let cases: [(&str, &str, String); 2] = [
-            ("grok", "GROK_HOME", format!("sessions/%2Fw/{id}/updates.jsonl")),
+            (
+                "grok",
+                "GROK_HOME",
+                format!("sessions/%2Fw/{id}/updates.jsonl"),
+            ),
             (
                 "codex",
                 "CODEX_HOME",
@@ -2587,17 +2685,30 @@ mod tests {
             let env = |asked: &str| (asked == key).then(|| value.clone());
 
             let identity = bound_identity(registry, "sess-1", id);
-            let stream = resolve_reference_history_stream_with_env(home.path(), &identity, &[], &env)
-                .unwrap_or_else(|error| panic!("{key} moves {registry}'s root: {error:?}"));
-            assert_eq!(stream.availability, ReferenceHistoryAvailability::Native, "{key}");
+            let stream =
+                resolve_reference_history_stream_with_env(home.path(), &identity, &[], &env)
+                    .unwrap_or_else(|error| panic!("{key} moves {registry}'s root: {error:?}"));
+            assert_eq!(
+                stream.availability,
+                ReferenceHistoryAvailability::Native,
+                "{key}"
+            );
             assert_eq!(stream.file_path(), Some(mine.as_path()), "{key}");
 
             // With no override the same home answers notStarted: the default root is unchanged.
             let stream =
                 resolve_reference_history_stream_with_env(home.path(), &identity, &[], &|_| None)
                     .expect("an unwritten session resolves");
-            assert_eq!(stream.availability, ReferenceHistoryAvailability::NotStarted, "{key}");
-            assert!(stream.file_path().is_none(), "{key} bound {:?}", stream.file_path());
+            assert_eq!(
+                stream.availability,
+                ReferenceHistoryAvailability::NotStarted,
+                "{key}"
+            );
+            assert!(
+                stream.file_path().is_none(),
+                "{key} bound {:?}",
+                stream.file_path()
+            );
         }
     }
 
@@ -2606,23 +2717,40 @@ mod tests {
         let id = "11111111-2222-4333-8444-555555555555";
         let home = TempHome::new();
         let account = home.path().join("account-homes").join("work");
-        let mine = account.join(format!("sessions/2026/10/22/rollout-2026-10-22T16-07-46-{id}.jsonl"));
+        let mine = account.join(format!(
+            "sessions/2026/10/22/rollout-2026-10-22T16-07-46-{id}.jsonl"
+        ));
         std::fs::create_dir_all(mine.parent().expect("a parent")).expect("an account root");
         std::fs::write(&mine, "{}\n").expect("a store file");
         let identity = bound_identity("codex", "sess-1", id);
 
         let codex_home = AccountHomeEnv::Codex(account.clone());
-        let stream = resolve_reference_history_stream_for_account(home.path(), &identity, &[], Some(&codex_home), &|_| None)
-            .expect("the account root resolves");
+        let stream = resolve_reference_history_stream_for_account(
+            home.path(),
+            &identity,
+            &[],
+            Some(&codex_home),
+            &|_| None,
+        )
+        .expect("the account root resolves");
         assert_eq!(stream.availability, ReferenceHistoryAvailability::Native);
         assert_eq!(stream.file_path(), Some(mine.as_path()));
 
         // A Claude account never moves Codex's root, and no account keeps the default root.
         let claude_home = AccountHomeEnv::Claude(account.clone());
         for account_home in [Some(&claude_home), None] {
-            let stream = resolve_reference_history_stream_for_account(home.path(), &identity, &[], account_home, &|_| None)
-                .expect("an unwritten session resolves");
-            assert_eq!(stream.availability, ReferenceHistoryAvailability::NotStarted);
+            let stream = resolve_reference_history_stream_for_account(
+                home.path(),
+                &identity,
+                &[],
+                account_home,
+                &|_| None,
+            )
+            .expect("an unwritten session resolves");
+            assert_eq!(
+                stream.availability,
+                ReferenceHistoryAvailability::NotStarted
+            );
         }
 
         let fallback = OsString::from("/fallback");
@@ -2641,8 +2769,12 @@ mod tests {
         let id = "11111111-2222-4333-8444-555555555555";
         write_store(&home, &format!(".claude/projects/-a/{id}.jsonl"), "{}\n");
         write_store(&home, &format!(".claude/projects/-b/{id}.jsonl"), "{}\n");
-        let refusal = resolve_reference_history_stream(home.path(), &bound_identity("claude", "sess-1", id), &[])
-            .expect_err("two stores for one id is no owner");
+        let refusal = resolve_reference_history_stream(
+            home.path(),
+            &bound_identity("claude", "sess-1", id),
+            &[],
+        )
+        .expect_err("two stores for one id is no owner");
         assert_eq!(refusal.code, ScopeErrorCode::ControlConflict);
     }
 
@@ -2660,22 +2792,46 @@ mod tests {
                 )
                 .expect("sessions");
         }
-        let stream = resolve_reference_history_stream(home.path(), &bound_identity("opencode", "sess-1", "ses_own"), &[])
-            .expect("the session resolves");
+        let stream = resolve_reference_history_stream(
+            home.path(),
+            &bound_identity("opencode", "sess-1", "ses_own"),
+            &[],
+        )
+        .expect("the session resolves");
         assert_eq!(
             stream.location,
-            ReferenceHistoryLocation::Rows { store: store.clone(), session_id: "ses_own".into() }
+            ReferenceHistoryLocation::Rows {
+                store: store.clone(),
+                session_id: "ses_own".into()
+            }
         );
-        let other = resolve_reference_history_stream(home.path(), &bound_identity("opencode", "sess-1", "ses_other"), &[])
-            .expect("the other session resolves");
-        assert_ne!(stream.stream_id, other.stream_id, "two sessions of one store are two streams");
-        let missing = resolve_reference_history_stream(home.path(), &bound_identity("opencode", "sess-1", "ses_gone"), &[])
-            .expect("an unwritten session resolves");
-        assert_eq!(missing.availability, ReferenceHistoryAvailability::NotStarted);
-        // A provider path naming the shared database identifies no session by itself.
-        let named = bound_identity("opencode", "sess-1", "ses_own").with_provider_transcript_path(&store);
+        let other = resolve_reference_history_stream(
+            home.path(),
+            &bound_identity("opencode", "sess-1", "ses_other"),
+            &[],
+        )
+        .expect("the other session resolves");
+        assert_ne!(
+            stream.stream_id, other.stream_id,
+            "two sessions of one store are two streams"
+        );
+        let missing = resolve_reference_history_stream(
+            home.path(),
+            &bound_identity("opencode", "sess-1", "ses_gone"),
+            &[],
+        )
+        .expect("an unwritten session resolves");
         assert_eq!(
-            resolve_reference_history_stream(home.path(), &named, &[]).expect("resolves").location,
+            missing.availability,
+            ReferenceHistoryAvailability::NotStarted
+        );
+        // A provider path naming the shared database identifies no session by itself.
+        let named =
+            bound_identity("opencode", "sess-1", "ses_own").with_provider_transcript_path(&store);
+        assert_eq!(
+            resolve_reference_history_stream(home.path(), &named, &[])
+                .expect("resolves")
+                .location,
             stream.location
         );
     }
@@ -2699,7 +2855,10 @@ mod tests {
             stores.push((data_dir, store, connection));
         }
         // Project a holds this session; project b holds a newer, different one.
-        stores[0].2.execute("INSERT INTO sessions VALUES (?1)", [own]).expect("own session");
+        stores[0]
+            .2
+            .execute("INSERT INTO sessions VALUES (?1)", [own])
+            .expect("own session");
         stores[0]
             .2
             .execute(
@@ -2707,29 +2866,53 @@ mod tests {
                 [own],
             )
             .expect("own message");
-        stores[1].2.execute("INSERT INTO sessions VALUES ('other')", []).expect("other session");
+        stores[1]
+            .2
+            .execute("INSERT INTO sessions VALUES ('other')", [])
+            .expect("other session");
         let index = serde_json::json!({"projects": stores
             .iter()
             .map(|(data_dir, _, _)| serde_json::json!({"path": data_dir.parent(), "data_dir": data_dir}))
             .collect::<Vec<_>>()});
-        write_store(&home, ".local/share/crush/projects.json", &index.to_string());
+        write_store(
+            &home,
+            ".local/share/crush/projects.json",
+            &index.to_string(),
+        );
 
         let identity = bound_identity("crush", "sess-1", own);
-        let stream = resolve_reference_history_stream(home.path(), &identity, &[]).expect("the session resolves");
+        let stream = resolve_reference_history_stream(home.path(), &identity, &[])
+            .expect("the session resolves");
         assert_eq!(
             stream.location,
-            ReferenceHistoryLocation::Rows { store: stores[0].1.clone(), session_id: own.into() }
+            ReferenceHistoryLocation::Rows {
+                store: stores[0].1.clone(),
+                session_id: own.into()
+            }
         );
         assert_eq!(stream.source, ReferenceHistorySource::CrushTranscript);
-        let page = read_reference_history_page(&stream, &identity, 10, None).await.expect("a page");
+        let page = read_reference_history_page(&stream, &identity, 10, None)
+            .await
+            .expect("a page");
         assert_eq!(page.availability, ReferenceHistoryAvailability::Native);
         assert_eq!(
             page.turns.first().map(|turn| turn.parts.clone()),
-            Some(vec![ReferencePart::Text { text: "SLOW please answer".into(), phase: None , id: None}])
+            Some(vec![ReferencePart::Text {
+                text: "SLOW please answer".into(),
+                phase: None,
+                id: None
+            }])
         );
-        let missing = resolve_reference_history_stream(home.path(), &bound_identity("crush", "sess-1", "gone"), &[])
-            .expect("an unwritten session resolves");
-        assert_eq!(missing.availability, ReferenceHistoryAvailability::NotStarted);
+        let missing = resolve_reference_history_stream(
+            home.path(),
+            &bound_identity("crush", "sess-1", "gone"),
+            &[],
+        )
+        .expect("an unwritten session resolves");
+        assert_eq!(
+            missing.availability,
+            ReferenceHistoryAvailability::NotStarted
+        );
     }
 
     #[tokio::test]
@@ -2742,16 +2925,26 @@ mod tests {
             include_str!("fixtures/cline/history/1792653340197_ys4yu.messages.json"),
         );
         let identity = bound_identity("cline", "sess-1", id);
-        let stream = resolve_reference_history_stream(home.path(), &identity, &[]).expect("resolves");
+        let stream =
+            resolve_reference_history_stream(home.path(), &identity, &[]).expect("resolves");
         assert_eq!(stream.file_path(), Some(path.as_path()));
-        let page = read_reference_history_page(&stream, &identity, 2, None).await.expect("a page");
+        let page = read_reference_history_page(&stream, &identity, 2, None)
+            .await
+            .expect("a page");
         assert_eq!(page.availability, ReferenceHistoryAvailability::Native);
         assert_eq!(page.source, ReferenceHistorySource::ClineTranscript);
         assert!(page.has_more, "six prompts do not fit a two-boundary page");
-        assert_eq!(page.turns.first().map(|turn| turn.role), Some(ReferenceTurnRole::User));
+        assert_eq!(
+            page.turns.first().map(|turn| turn.role),
+            Some(ReferenceTurnRole::User)
+        );
         assert_eq!(
             page.turns.last().and_then(|turn| turn.parts.last()),
-            Some(&ReferencePart::Text { text: "OK".into(), phase: None , id: None})
+            Some(&ReferencePart::Text {
+                text: "OK".into(),
+                phase: None,
+                id: None
+            })
         );
         let older = read_reference_history_page(&stream, &identity, 10, page.cursor.as_ref())
             .await
@@ -2760,7 +2953,9 @@ mod tests {
         assert_eq!(older.turns.len() + page.turns.len(), 12);
 
         std::fs::write(&path, "{\"messages\": [").expect("a torn rewrite");
-        let torn = read_reference_history_page(&stream, &identity, 2, None).await.expect("disclosed");
+        let torn = read_reference_history_page(&stream, &identity, 2, None)
+            .await
+            .expect("disclosed");
         assert_eq!(torn.availability, ReferenceHistoryAvailability::Scrollback);
         assert!(torn.turns.is_empty());
     }
@@ -2775,7 +2970,8 @@ mod tests {
             "{\"messages\": [",
         );
         let identity = bound_identity("cline", "sess-1", id);
-        let stream = resolve_reference_history_stream(home.path(), &identity, &[]).expect("resolves");
+        let stream =
+            resolve_reference_history_stream(home.path(), &identity, &[]).expect("resolves");
         let bare = read_reference_history_page(&stream, &identity, 2, None)
             .await
             .expect("a cursor-less unreadable projection is disclosed");
@@ -2822,11 +3018,7 @@ mod tests {
     #[test]
     fn resolve_binds_a_windows_cwd_to_the_folder_omo_names_for_it() {
         let home = TempHome::new();
-        let transcript = THREE_TURNS.replacen(
-            r#""cwd":"/w""#,
-            r#""cwd":"C:\\Users\\me\\app""#,
-            1,
-        );
+        let transcript = THREE_TURNS.replacen(r#""cwd":"/w""#, r#""cwd":"C:\\Users\\me\\app""#, 1);
         let only = home.write_session("--C--Users-me-app--", "2026-10-06_aaa.jsonl", &transcript);
         let identity = identity("omo", "sess-z").with_cwd(r"C:\Users\me\app");
         let stream = resolve_reference_history_stream(home.path(), &identity, &[])
@@ -2843,28 +3035,52 @@ mod tests {
         let stream = omo_stream(&home, &identity);
 
         // A whole-store read reaches the conversation's real beginning and says nothing.
-        let starts = reference_history_turn_starts(ReferenceNativeHistoryKind::Omo, THREE_TURNS.as_bytes());
-        let whole_oldest = reference_history_page_from_bytes(&stream, &identity, THREE_TURNS.as_bytes(), 3, None)
-            .expect("the whole store is one page");
+        let starts =
+            reference_history_turn_starts(ReferenceNativeHistoryKind::Omo, THREE_TURNS.as_bytes());
+        let whole_oldest =
+            reference_history_page_from_bytes(&stream, &identity, THREE_TURNS.as_bytes(), 3, None)
+                .expect("the whole store is one page");
         assert!(whole_oldest.cursor.is_none());
         assert_eq!(whole_oldest.unavailable_reason, None);
 
         // A tail window that begins inside the first turn holds only turns two and three.
         let window_start = starts[1] - 10;
         let window = &THREE_TURNS.as_bytes()[window_start..];
-        let newest = reference_history_page_from_window(&stream, &identity, window_start as u64, window, 1, None)
-            .expect("the newest page of the window is served");
-        assert_eq!(newest.unavailable_reason, None, "a page with an older page in the window says nothing");
+        let newest = reference_history_page_from_window(
+            &stream,
+            &identity,
+            window_start as u64,
+            window,
+            1,
+            None,
+        )
+        .expect("the newest page of the window is served");
+        assert_eq!(
+            newest.unavailable_reason, None,
+            "a page with an older page in the window says nothing"
+        );
         let cursor = newest.cursor.expect("the window holds an older turn");
-        let oldest =
-            reference_history_page_from_window(&stream, &identity, window_start as u64, window, 1, Some(&cursor))
-                .expect("the window's oldest page is served");
+        let oldest = reference_history_page_from_window(
+            &stream,
+            &identity,
+            window_start as u64,
+            window,
+            1,
+            Some(&cursor),
+        )
+        .expect("the window's oldest page is served");
         assert_eq!(first_text(&oldest.turns[0]), "second");
-        assert!(oldest.cursor.is_none(), "no byte below the window is reachable");
+        assert!(
+            oldest.cursor.is_none(),
+            "no byte below the window is reachable"
+        );
         assert!(!oldest.has_more);
         assert_eq!(oldest.availability, ReferenceHistoryAvailability::Native);
         assert!(
-            oldest.unavailable_reason.as_deref().is_some_and(|reason| reason.contains("read cap")),
+            oldest
+                .unavailable_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("read cap")),
             "the window's oldest page must disclose the older history it cannot reach: {:?}",
             oldest.unavailable_reason
         );
@@ -2880,17 +3096,33 @@ mod tests {
 
         // The window opens on the last line, an assistant record: one long turn that no prompt in
         // the window opened (the torn head line was already dropped by the window reader).
-        let window_start = THREE_TURNS.rfind(r#"{"type":"message","id":"m6""#).expect("m6 is in the fixture");
+        let window_start = THREE_TURNS
+            .rfind(r#"{"type":"message","id":"m6""#)
+            .expect("m6 is in the fixture");
         let window = &THREE_TURNS.as_bytes()[window_start..];
         assert!(
             reference_history_turn_starts(ReferenceNativeHistoryKind::Omo, window).is_empty(),
             "the fixture window must hold no turn boundary"
         );
-        let newest = reference_history_page_from_window(&stream, &identity, window_start as u64, window, 1, None)
-            .expect("the newest page of the window is served");
-        assert!(!newest.turns.is_empty(), "the live turn the window read must be shown: {:?}", newest.turns);
+        let newest = reference_history_page_from_window(
+            &stream,
+            &identity,
+            window_start as u64,
+            window,
+            1,
+            None,
+        )
+        .expect("the newest page of the window is served");
+        assert!(
+            !newest.turns.is_empty(),
+            "the live turn the window read must be shown: {:?}",
+            newest.turns
+        );
         assert!(newest.cursor.is_none());
-        assert!(newest.unavailable_reason.as_deref().is_some_and(|reason| reason.contains("read cap")));
+        assert!(newest
+            .unavailable_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("read cap")));
     }
 
     #[test]
@@ -2938,13 +3170,21 @@ mod tests {
         let stale = format!(
             "{open}{{\"type\":\"message\",\"id\":\"m3\",\"timestamp\":\"2026-10-06T09:00:03.000Z\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"later\"}}]}}}}\n"
         );
-        let later = stale.find(r#"{"type":"message","id":"m3""#).expect("later turn");
+        let later = stale
+            .find(r#"{"type":"message","id":"m3""#)
+            .expect("later turn");
         let cursor = ReferenceHistoryCursor {
             stream_id: stream.stream_id.clone(),
             offset: later as u64,
         };
-        let older = reference_history_page_from_bytes(&stream, &identity, stale.as_bytes(), 10, Some(&cursor))
-            .expect("the page that ends before the tail");
+        let older = reference_history_page_from_bytes(
+            &stream,
+            &identity,
+            stale.as_bytes(),
+            10,
+            Some(&cursor),
+        )
+        .expect("the page that ends before the tail");
         let stale_status = older.turns.iter().find_map(|turn| {
             turn.parts.iter().find_map(|part| match part {
                 ReferencePart::Tool { status, .. } => *status,
@@ -2959,7 +3199,10 @@ mod tests {
         let home = TempHome::new();
         home.write_session("--w--", "2026-10-06_aaa.jsonl", THREE_TURNS);
         let identity = bound_identity("omo", "sess-1", "aaa");
-        assert!(!identity.agent_running, "an unknown or exited agent is not live");
+        assert!(
+            !identity.agent_running,
+            "an unknown or exited agent is not live"
+        );
         let stream = omo_stream(&home, &identity);
         let open = concat!(
             r#"{"type":"session","id":"sess-a","cwd":"/w","timestamp":"2026-10-06T09:00:00.000Z"}"#,
@@ -2985,13 +3228,19 @@ mod tests {
         let home = TempHome::new();
         home.write_session("--w--", "2026-10-06_aaa.jsonl", THREE_TURNS);
         let identity = identity("omo", "sess-z").with_cwd("/w");
-        let siblings = [ReferenceHistorySibling::new("sess-other", Some("/w".into()))];
+        let siblings = [ReferenceHistorySibling::new(
+            "sess-other",
+            Some("/w".into()),
+        )];
         let refusal = resolve_reference_history_stream(home.path(), &identity, &siblings)
             .expect_err("a shared cwd has no single owner");
         assert_eq!(refusal.code, ScopeErrorCode::ControlConflict);
         assert!(refusal.message.contains("sess-other"));
 
-        let elsewhere = [ReferenceHistorySibling::new("sess-other", Some("/other".into()))];
+        let elsewhere = [ReferenceHistorySibling::new(
+            "sess-other",
+            Some("/other".into()),
+        )];
         assert!(resolve_reference_history_stream(home.path(), &identity, &elsewhere).is_ok());
     }
 
@@ -3013,7 +3262,10 @@ mod tests {
         let cwd = "/work/a/b";
         let other_cwd = "/work/a-b";
         let folder = super::super::history_omo::omo_session_folder(cwd);
-        assert_eq!(folder, super::super::history_omo::omo_session_folder(other_cwd));
+        assert_eq!(
+            folder,
+            super::super::history_omo::omo_session_folder(other_cwd)
+        );
         let body = serde_json::json!({"type": "session", "id": "old", "cwd": other_cwd});
         home.write_session(&folder, "old.jsonl", &format!("{body}\n"));
         let identity = identity("omo", "sess-live").with_cwd(cwd);
@@ -3043,7 +3295,11 @@ mod tests {
 
     #[test]
     fn cwd_fallback_refuses_missing_malformed_and_non_session_headers() {
-        for body in ["", "not json\n", r#"{"type":"message","id":"old","cwd":"/w"}"#] {
+        for body in [
+            "",
+            "not json\n",
+            r#"{"type":"message","id":"old","cwd":"/w"}"#,
+        ] {
             let home = TempHome::new();
             home.write_session("--w--", "old.jsonl", body);
             let identity = identity("omo", "sess-live").with_cwd("/w");
@@ -3060,7 +3316,10 @@ mod tests {
         let home = TempHome::new();
         let identity = bound_identity("omo", "sess-1", "sess-never-written");
         let stream = omo_stream(&home, &identity);
-        assert_eq!(stream.availability, ReferenceHistoryAvailability::NotStarted);
+        assert_eq!(
+            stream.availability,
+            ReferenceHistoryAvailability::NotStarted
+        );
         assert_eq!(stream.location, ReferenceHistoryLocation::NotStarted);
         assert!(stream.file_path().is_none());
         assert!(!stream.is_native());
@@ -3069,8 +3328,9 @@ mod tests {
     #[test]
     fn resolve_refuses_a_pane_nothing_identifies() {
         let home = TempHome::new();
-        let refusal = resolve_reference_history_stream(home.path(), &identity("omo", "sess-1"), &[])
-            .expect_err("no identity and no cwd is not a store");
+        let refusal =
+            resolve_reference_history_stream(home.path(), &identity("omo", "sess-1"), &[])
+                .expect_err("no identity and no cwd is not a store");
         assert_eq!(refusal.code, ScopeErrorCode::NotFound);
     }
 
@@ -3084,25 +3344,34 @@ mod tests {
 
         let rotated = ReferenceHistoryIdentity::new(
             ReferenceTargetRef::with_provider_session(
-                TargetRef { epoch: Epoch(12), ..identity.target.target.clone() },
+                TargetRef {
+                    epoch: Epoch(12),
+                    ..identity.target.target.clone()
+                },
                 "aaa",
             ),
             "omo",
         );
         assert_eq!(
-            ensure_reference_history_owner(&stream, &rotated).unwrap_err().code,
+            ensure_reference_history_owner(&stream, &rotated)
+                .unwrap_err()
+                .code,
             ScopeErrorCode::TargetExpired
         );
 
         let foreign = bound_identity("omo", "sess-1", "bbb");
         assert_eq!(
-            ensure_reference_history_owner(&stream, &foreign).unwrap_err().code,
+            ensure_reference_history_owner(&stream, &foreign)
+                .unwrap_err()
+                .code,
             ScopeErrorCode::Forbidden
         );
 
         let other_reader = bound_identity("codex", "sess-1", "aaa");
         assert_eq!(
-            ensure_reference_history_owner(&stream, &other_reader).unwrap_err().code,
+            ensure_reference_history_owner(&stream, &other_reader)
+                .unwrap_err()
+                .code,
             ScopeErrorCode::Forbidden
         );
     }
@@ -3110,10 +3379,10 @@ mod tests {
     #[test]
     fn turn_starts_land_on_the_families_own_turn_predicates() {
         let user = r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#;
-        let assistant =
-            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}"#;
+        let assistant = r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}"#;
         let claude_user = r#"{"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}"#;
-        let claude_assistant = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#;
+        let claude_assistant =
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}"#;
         let codex_start = r#"{"type":"event_msg","payload":{"type":"task_started"}}"#;
         let codex_other = r#"{"type":"event_msg","payload":{"type":"agent_message"}}"#;
 
@@ -3123,16 +3392,33 @@ mod tests {
             ReferenceNativeHistoryKind::Gjc,
             ReferenceNativeHistoryKind::Pi,
         ] {
-            assert!(reference_history_line_opens_turn(kind, user), "{}", kind.as_str());
-            assert!(!reference_history_line_opens_turn(kind, assistant), "{}", kind.as_str());
+            assert!(
+                reference_history_line_opens_turn(kind, user),
+                "{}",
+                kind.as_str()
+            );
+            assert!(
+                !reference_history_line_opens_turn(kind, assistant),
+                "{}",
+                kind.as_str()
+            );
         }
-        assert!(reference_history_line_opens_turn(ReferenceNativeHistoryKind::Claude, claude_user));
+        assert!(reference_history_line_opens_turn(
+            ReferenceNativeHistoryKind::Claude,
+            claude_user
+        ));
         assert!(!reference_history_line_opens_turn(
             ReferenceNativeHistoryKind::Claude,
             claude_assistant
         ));
-        assert!(reference_history_line_opens_turn(ReferenceNativeHistoryKind::Codex, codex_start));
-        assert!(!reference_history_line_opens_turn(ReferenceNativeHistoryKind::Codex, codex_other));
+        assert!(reference_history_line_opens_turn(
+            ReferenceNativeHistoryKind::Codex,
+            codex_start
+        ));
+        assert!(!reference_history_line_opens_turn(
+            ReferenceNativeHistoryKind::Codex,
+            codex_other
+        ));
         for (kind, opens, continues) in [
             (
                 ReferenceNativeHistoryKind::Copilot,
@@ -3170,8 +3456,16 @@ mod tests {
                 r#"{"role":"user","content":"<user_info>\nctx\n</user_info>"}"#,
             ),
         ] {
-            assert!(reference_history_line_opens_turn(kind, opens), "{}", kind.as_str());
-            assert!(!reference_history_line_opens_turn(kind, continues), "{}", kind.as_str());
+            assert!(
+                reference_history_line_opens_turn(kind, opens),
+                "{}",
+                kind.as_str()
+            );
+            assert!(
+                !reference_history_line_opens_turn(kind, continues),
+                "{}",
+                kind.as_str()
+            );
         }
         assert!(!reference_history_line_opens_turn(
             ReferenceNativeHistoryKind::Unavailable,
@@ -3179,11 +3473,15 @@ mod tests {
         ));
 
         // The offsets are real positions in the bytes, and they are the three user records.
-        let starts = reference_history_turn_starts(ReferenceNativeHistoryKind::Omo, THREE_TURNS.as_bytes());
+        let starts =
+            reference_history_turn_starts(ReferenceNativeHistoryKind::Omo, THREE_TURNS.as_bytes());
         assert_eq!(starts.len(), 3);
         let lines: Vec<&str> = THREE_TURNS.lines().collect();
         for (index, start) in starts.iter().enumerate() {
-            let expected: usize = lines[..index * 2 + 1].iter().map(|line| line.len() + 1).sum();
+            let expected: usize = lines[..index * 2 + 1]
+                .iter()
+                .map(|line| line.len() + 1)
+                .sum();
             assert_eq!(*start, expected, "boundary {index}");
             assert!(lines[index * 2 + 1].contains(r#""role":"user""#));
         }
@@ -3206,7 +3504,8 @@ mod tests {
         assert_eq!(page.unavailable_reason, None);
         assert!(page.has_more);
 
-        let starts = reference_history_turn_starts(ReferenceNativeHistoryKind::Omo, THREE_TURNS.as_bytes());
+        let starts =
+            reference_history_turn_starts(ReferenceNativeHistoryKind::Omo, THREE_TURNS.as_bytes());
         let cursor = page.cursor.expect("an older page exists");
         assert_eq!(cursor.stream_id, stream.stream_id);
         assert_eq!(cursor.offset, starts[1] as u64);
@@ -3214,7 +3513,11 @@ mod tests {
         // The page never splits a turn: it starts on the boundary it names.
         assert_eq!(page.turns[0].role, ReferenceTurnRole::User);
         assert_eq!(first_text(&page.turns[0]), "second");
-        assert_eq!(page.turns.len(), 4, "the boundary's turn and what followed it");
+        assert_eq!(
+            page.turns.len(),
+            4,
+            "the boundary's turn and what followed it"
+        );
     }
 
     #[test]
@@ -3251,7 +3554,10 @@ mod tests {
         clear_reference_anchor_ids(&mut collected);
         let mut expected = full_turns();
         clear_reference_anchor_ids(&mut expected);
-        assert_eq!(collected, expected, "no turn is duplicated and none is dropped");
+        assert_eq!(
+            collected, expected,
+            "no turn is duplicated and none is dropped"
+        );
     }
 
     #[test]
@@ -3261,7 +3567,10 @@ mod tests {
         let identity = bound_identity("omo", "sess-1", "aaa");
         let stream = omo_stream(&home, &identity);
 
-        let foreign = ReferenceHistoryCursor { stream_id: "omo:0123456789abcdef".into(), offset: 10 };
+        let foreign = ReferenceHistoryCursor {
+            stream_id: "omo:0123456789abcdef".into(),
+            offset: 10,
+        };
         let refusal = reference_history_page_from_bytes(
             &stream,
             &identity,
@@ -3279,7 +3588,10 @@ mod tests {
         let home = TempHome::new();
         let unwritten = bound_identity("omo", "sess-1", "sess-never-written");
         let stream = omo_stream(&home, &unwritten);
-        assert_eq!(stream.availability, ReferenceHistoryAvailability::NotStarted);
+        assert_eq!(
+            stream.availability,
+            ReferenceHistoryAvailability::NotStarted
+        );
 
         let bare = reference_history_page_from_bytes(&stream, &unwritten, b"", 20, None)
             .expect("a cursor-less not-started read is the not-started page");
@@ -3290,8 +3602,9 @@ mod tests {
             stream_id: "foreign-stream-not-this-session".into(),
             offset: 0,
         };
-        let refusal = reference_history_page_from_bytes(&stream, &unwritten, b"", 20, Some(&foreign))
-            .expect_err("a cursor from another stream is never answered as not-started");
+        let refusal =
+            reference_history_page_from_bytes(&stream, &unwritten, b"", 20, Some(&foreign))
+                .expect_err("a cursor from another stream is never answered as not-started");
         assert_eq!(refusal.code, ScopeErrorCode::TargetExpired);
         assert!(refusal.message.contains("foreign-stream-not-this-session"));
     }
@@ -3308,13 +3621,22 @@ mod tests {
             offset: THREE_TURNS.len() as u64 + 1,
         };
         assert_eq!(
-            reference_history_page_from_bytes(&stream, &identity, THREE_TURNS.as_bytes(), 2, Some(&rotated))
-                .unwrap_err()
-                .code,
+            reference_history_page_from_bytes(
+                &stream,
+                &identity,
+                THREE_TURNS.as_bytes(),
+                2,
+                Some(&rotated)
+            )
+            .unwrap_err()
+            .code,
             ScopeErrorCode::TargetExpired
         );
 
-        let below = ReferenceHistoryCursor { stream_id: stream.stream_id.clone(), offset: 4 };
+        let below = ReferenceHistoryCursor {
+            stream_id: stream.stream_id.clone(),
+            offset: 4,
+        };
         assert_eq!(
             reference_history_page_from_window(
                 &stream,
@@ -3332,9 +3654,15 @@ mod tests {
 
     #[test]
     fn the_limit_is_bounded_and_zero_is_refused() {
-        assert_eq!(normalize_reference_history_limit(0).unwrap_err().code, ScopeErrorCode::InvalidRequest);
+        assert_eq!(
+            normalize_reference_history_limit(0).unwrap_err().code,
+            ScopeErrorCode::InvalidRequest
+        );
         assert_eq!(normalize_reference_history_limit(1).unwrap(), 1);
-        assert_eq!(normalize_reference_history_limit(REFERENCE_HISTORY_MAX_LIMIT).unwrap(), REFERENCE_HISTORY_MAX_LIMIT);
+        assert_eq!(
+            normalize_reference_history_limit(REFERENCE_HISTORY_MAX_LIMIT).unwrap(),
+            REFERENCE_HISTORY_MAX_LIMIT
+        );
         assert_eq!(
             normalize_reference_history_limit(REFERENCE_HISTORY_MAX_LIMIT * 4).unwrap(),
             REFERENCE_HISTORY_MAX_LIMIT
@@ -3344,10 +3672,12 @@ mod tests {
     #[test]
     fn scrollback_and_not_started_pages_carry_no_older_cursor() {
         let home = TempHome::new();
-        let scrollback = resolve_reference_history_stream(home.path(), &identity("droid", "s1"), &[])
-            .expect("a pane with no reader resolves to its own output");
-        let page = reference_history_page_from_bytes(&scrollback, &identity("droid", "s1"), b"", 50, None)
-            .expect("a scrollback page is served");
+        let scrollback =
+            resolve_reference_history_stream(home.path(), &identity("droid", "s1"), &[])
+                .expect("a pane with no reader resolves to its own output");
+        let page =
+            reference_history_page_from_bytes(&scrollback, &identity("droid", "s1"), b"", 50, None)
+                .expect("a scrollback page is served");
         assert_eq!(page.availability, ReferenceHistoryAvailability::Scrollback);
         assert_eq!(page.source, ReferenceHistorySource::Scrollback);
         assert!(page.turns.is_empty());
@@ -3403,19 +3733,32 @@ mod tests {
         let stream = omo_stream(&home, &identity);
         assert_eq!(stream.kind, ReferenceNativeHistoryKind::Pi);
 
-        let newest = reference_history_page_from_bytes(&stream, &identity, store.as_bytes(), 1, None)
-            .expect("the newest page is served");
+        let newest =
+            reference_history_page_from_bytes(&stream, &identity, store.as_bytes(), 1, None)
+                .expect("the newest page is served");
         let cursor = newest.cursor.expect("an older page exists");
         // The cursor still works while the branch it was minted on is the live one.
-        let older = reference_history_page_from_bytes(&stream, &identity, store.as_bytes(), 1, Some(&cursor))
-            .expect("an unchanged branch keeps its cursor");
+        let older = reference_history_page_from_bytes(
+            &stream,
+            &identity,
+            store.as_bytes(),
+            1,
+            Some(&cursor),
+        )
+        .expect("an unchanged branch keeps its cursor");
         assert_eq!(first_text(&older.turns[0]), "two");
 
         // `/tree` back to a1, then a new exchange long enough that the new branch view reaches
         // past the old cursor's offset.
         store += &pi_entry("u4", "a1", "user", &"four ".repeat(80));
         store += &pi_entry("a4", "u4", "assistant", &"answer four ".repeat(80));
-        let after = reference_history_page_from_bytes(&stream, &identity, store.as_bytes(), 1, Some(&cursor));
+        let after = reference_history_page_from_bytes(
+            &stream,
+            &identity,
+            store.as_bytes(),
+            1,
+            Some(&cursor),
+        );
         match after {
             Err(refusal) => assert_eq!(refusal.code, ScopeErrorCode::TargetExpired),
             Ok(page) => panic!(
@@ -3425,12 +3768,19 @@ mod tests {
         }
 
         // A cursor minted on the new branch pages it exactly.
-        let newest = reference_history_page_from_bytes(&stream, &identity, store.as_bytes(), 1, None)
-            .expect("the new branch is served");
+        let newest =
+            reference_history_page_from_bytes(&stream, &identity, store.as_bytes(), 1, None)
+                .expect("the new branch is served");
         assert_eq!(first_text(&newest.turns[0]), "four ".repeat(80));
         let cursor = newest.cursor.expect("the new branch has older turns");
-        let older = reference_history_page_from_bytes(&stream, &identity, store.as_bytes(), 1, Some(&cursor))
-            .expect("the live branch's own cursor is honoured");
+        let older = reference_history_page_from_bytes(
+            &stream,
+            &identity,
+            store.as_bytes(),
+            1,
+            Some(&cursor),
+        )
+        .expect("the live branch's own cursor is honoured");
         assert_eq!(first_text(&older.turns[0]), "one");
         assert!(!older.has_more);
     }
@@ -3438,18 +3788,31 @@ mod tests {
     #[test]
     fn a_pi_tree_that_cannot_be_projected_is_disclosed_rather_than_invented() {
         let home = TempHome::new();
-        home.write_session("--w--", "2026-10-06_aaa.jsonl", "not an entry tree at all\n");
+        home.write_session(
+            "--w--",
+            "2026-10-06_aaa.jsonl",
+            "not an entry tree at all\n",
+        );
         let identity = bound_identity("pi", "sess-1", "aaa");
         let stream = omo_stream(&home, &identity);
-        let page = reference_history_page_from_bytes(&stream, &identity, b"not an entry tree at all\n", 10, None)
-            .expect("an unprojectable tree is disclosed, not an error");
+        let page = reference_history_page_from_bytes(
+            &stream,
+            &identity,
+            b"not an entry tree at all\n",
+            10,
+            None,
+        )
+        .expect("an unprojectable tree is disclosed, not an error");
         assert_eq!(page.availability, ReferenceHistoryAvailability::Scrollback);
         assert_eq!(page.source, ReferenceHistorySource::Scrollback);
-        assert!(page.turns.is_empty(), "a branch nobody could walk is never approximated");
         assert!(
-            page.unavailable_reason
-                .as_deref()
-                .is_some_and(|reason| reason.contains(super::super::history_pi::PI_BRANCH_UNREADABLE)),
+            page.turns.is_empty(),
+            "a branch nobody could walk is never approximated"
+        );
+        assert!(
+            page.unavailable_reason.as_deref().is_some_and(
+                |reason| reason.contains(super::super::history_pi::PI_BRANCH_UNREADABLE)
+            ),
             "{:?}",
             page.unavailable_reason
         );
@@ -3473,14 +3836,27 @@ mod tests {
 
         let tail_start = THREE_TURNS.len() - 120;
         let tail = format!("{}\n{}", THREE_TURNS.len(), &THREE_TURNS[tail_start..]);
-        let page = reference_history_page_from_remote_bytes(&stream, &identity, tail.as_bytes(), 2, None)
-            .expect("a tail answer is served");
-        assert!(!page.has_more, "the reader holds no older bytes to page from");
-        let below = ReferenceHistoryCursor { stream_id: stream.stream_id.clone(), offset: 4 };
+        let page =
+            reference_history_page_from_remote_bytes(&stream, &identity, tail.as_bytes(), 2, None)
+                .expect("a tail answer is served");
+        assert!(
+            !page.has_more,
+            "the reader holds no older bytes to page from"
+        );
+        let below = ReferenceHistoryCursor {
+            stream_id: stream.stream_id.clone(),
+            offset: 4,
+        };
         assert_eq!(
-            reference_history_page_from_remote_bytes(&stream, &identity, tail.as_bytes(), 2, Some(&below))
-                .unwrap_err()
-                .code,
+            reference_history_page_from_remote_bytes(
+                &stream,
+                &identity,
+                tail.as_bytes(),
+                2,
+                Some(&below)
+            )
+            .unwrap_err()
+            .code,
             ScopeErrorCode::TargetExpired
         );
 
@@ -3498,8 +3874,11 @@ mod tests {
         assert_eq!(window.start, 0);
         assert_eq!(window.bytes, THREE_TURNS.as_bytes());
 
-        let missing = read_reference_history_window(&path.with_extension("gone"), ReferenceNativeHistoryKind::Omo)
-            .expect_err("a store that is not there is not readable");
+        let missing = read_reference_history_window(
+            &path.with_extension("gone"),
+            ReferenceNativeHistoryKind::Omo,
+        )
+        .expect_err("a store that is not there is not readable");
         assert_eq!(missing.code, ScopeErrorCode::NotFound);
     }
 
@@ -3541,10 +3920,17 @@ mod tests {
             ReferenceHistoryGenerationTracker::new().observe(stream_id, Some("provider-1"), &turns);
 
         let mut rewritten = turns.clone();
-        rewritten[1].parts = vec![ReferencePart::Text { text: "rewritten".into(), phase: None , id: None}];
+        rewritten[1].parts = vec![ReferencePart::Text {
+            text: "rewritten".into(),
+            phase: None,
+            id: None,
+        }];
         let rewrite = ReferenceHistoryGenerationTracker::new();
         let rewrite_base = rewrite.observe(stream_id, Some("provider-1"), &turns);
-        assert_ne!(rewrite_base, base, "a new tracker takes the next incarnation and does not reuse one");
+        assert_ne!(
+            rewrite_base, base,
+            "a new tracker takes the next incarnation and does not reuse one"
+        );
         assert_eq!(
             rewrite.observe(stream_id, Some("provider-1"), &turns),
             rewrite_base,
@@ -3560,7 +3946,10 @@ mod tests {
         truncated.pop();
         let truncation = ReferenceHistoryGenerationTracker::new();
         let truncation_base = truncation.observe(stream_id, Some("provider-1"), &turns);
-        assert_ne!(truncation_base, rewrite_base, "a new tracker does not reuse an incarnation");
+        assert_ne!(
+            truncation_base, rewrite_base,
+            "a new tracker does not reuse an incarnation"
+        );
         assert_eq!(
             truncation.observe(stream_id, Some("provider-1"), &turns),
             truncation_base,
@@ -3575,7 +3964,10 @@ mod tests {
         let without_head = turns[1..].to_vec();
         let head_removal = ReferenceHistoryGenerationTracker::new();
         let head_base = head_removal.observe(stream_id, Some("provider-1"), &turns);
-        assert_ne!(head_base, truncation_base, "a new tracker does not reuse an incarnation");
+        assert_ne!(
+            head_base, truncation_base,
+            "a new tracker does not reuse an incarnation"
+        );
         assert_eq!(
             head_removal.observe(stream_id, Some("provider-1"), &turns),
             head_base,
@@ -3589,7 +3981,10 @@ mod tests {
 
         let provider_change = ReferenceHistoryGenerationTracker::new();
         let provider_base = provider_change.observe(stream_id, Some("provider-1"), &turns);
-        assert_ne!(provider_base, head_base, "a new tracker does not reuse an incarnation");
+        assert_ne!(
+            provider_base, head_base,
+            "a new tracker does not reuse an incarnation"
+        );
         assert_eq!(
             provider_change.observe(stream_id, Some("provider-1"), &turns),
             provider_base,
@@ -3607,13 +4002,23 @@ mod tests {
         let turns = full_turns();
         let stream_id = "omo:0123456789abcdef";
         let genesis = reference_history_genesis_generation(stream_id, turns.first());
-        assert_eq!(genesis, reference_history_genesis_generation(stream_id, turns.first()));
+        assert_eq!(
+            genesis,
+            reference_history_genesis_generation(stream_id, turns.first())
+        );
         assert!(genesis.starts_with(stream_id));
 
-        let rewritten = ReferencePart::Text { text: "different".into(), phase: None , id: None};
+        let rewritten = ReferencePart::Text {
+            text: "different".into(),
+            phase: None,
+            id: None,
+        };
         let mut other = turns[0].clone();
         other.parts = vec![rewritten];
-        assert_ne!(genesis, reference_history_genesis_generation(stream_id, Some(&other)));
+        assert_ne!(
+            genesis,
+            reference_history_genesis_generation(stream_id, Some(&other))
+        );
         assert!(reference_history_genesis_generation(stream_id, None).starts_with(stream_id));
     }
 
@@ -3623,8 +4028,9 @@ mod tests {
         home.write_session("--w--", "2026-10-06_aaa.jsonl", THREE_TURNS);
         let bound = bound_identity("omo", "sess-1", "aaa");
         let stream = omo_stream(&home, &bound);
-        let page = reference_history_page_from_bytes(&stream, &bound, THREE_TURNS.as_bytes(), 5, None)
-            .expect("the page is served");
+        let page =
+            reference_history_page_from_bytes(&stream, &bound, THREE_TURNS.as_bytes(), 5, None)
+                .expect("the page is served");
         assert!(page.can_reach_provider_read(&stream.owner));
 
         // The same store, with no provider identity: `transcript_path_for_session` matches a
@@ -3634,10 +4040,14 @@ mod tests {
         let unbound = identity("omo", "aaa");
         let stream = resolve_reference_history_stream(home.path(), &unbound, &[])
             .expect("the backend session id resolves the same store");
-        let page = reference_history_page_from_bytes(&stream, &unbound, THREE_TURNS.as_bytes(), 5, None)
-            .expect("the page is served");
+        let page =
+            reference_history_page_from_bytes(&stream, &unbound, THREE_TURNS.as_bytes(), 5, None)
+                .expect("the page is served");
         assert!(page.is_native());
-        assert!(!page.can_reach_provider_read(&stream.owner), "an unbound target stops at accepted");
+        assert!(
+            !page.can_reach_provider_read(&stream.owner),
+            "an unbound target stops at accepted"
+        );
     }
 
     fn omo_line(role: &str, text: &str) -> String {
@@ -3683,9 +4093,14 @@ mod tests {
             .expect("the named claude store resolves");
         assert_eq!(stream.kind, ReferenceNativeHistoryKind::Claude);
 
-        let page = reference_history_page_from_bytes(&stream, &identity, body.as_bytes(), 200, None)
-            .expect("the page is served");
-        assert_eq!(page.turns.len(), 300, "every turn the page's boundaries hold is served");
+        let page =
+            reference_history_page_from_bytes(&stream, &identity, body.as_bytes(), 200, None)
+                .expect("the page is served");
+        assert_eq!(
+            page.turns.len(),
+            300,
+            "every turn the page's boundaries hold is served"
+        );
         assert_eq!(first_text(&page.turns[0]), "prompt 1");
         assert!(!page.has_more);
     }
@@ -3710,7 +4125,10 @@ mod tests {
         let agent = identity("omo", "sess-b").with_agent_session_id("sess-x");
         let stream = resolve_reference_history_stream(home.path(), &agent, &[])
             .expect("a known, unwritten agent session resolves");
-        assert_eq!(stream.availability, ReferenceHistoryAvailability::NotStarted);
+        assert_eq!(
+            stream.availability,
+            ReferenceHistoryAvailability::NotStarted
+        );
 
         // Another reader's pane whose backend id matches an `.omo` file never reads it.
         let codex = identity("codex", "sess-b");
@@ -3725,7 +4143,10 @@ mod tests {
 
         // The common case still binds: nothing but the backend id identifies the omo pane.
         let backend_only = identity("omo", "sess-b");
-        assert_eq!(omo_stream(&home, &backend_only).file_path(), Some(old.as_path()));
+        assert_eq!(
+            omo_stream(&home, &backend_only).file_path(),
+            Some(old.as_path())
+        );
     }
 
     // rs-history-core-2
@@ -3734,7 +4155,9 @@ mod tests {
         let home = TempHome::new();
         let old = home.write_session("--w--", "2026-10-06_old.jsonl", THREE_TURNS);
 
-        let known = identity("omo", "sess-z").with_cwd("/w").with_agent_session_id("new-sess");
+        let known = identity("omo", "sess-z")
+            .with_cwd("/w")
+            .with_agent_session_id("new-sess");
         let stream = resolve_reference_history_stream(home.path(), &known, &[])
             .expect("a known, unwritten session resolves");
         assert_eq!(
@@ -3749,7 +4172,10 @@ mod tests {
             .with_provider_transcript_path(home.path().join("not-written-yet.jsonl"));
         let stream = resolve_reference_history_stream(home.path(), &named, &[])
             .expect("a named, unwritten store resolves");
-        assert_eq!(stream.availability, ReferenceHistoryAvailability::NotStarted);
+        assert_eq!(
+            stream.availability,
+            ReferenceHistoryAvailability::NotStarted
+        );
 
         let claude = identity("claude", "sess-z").with_cwd("/w");
         match resolve_reference_history_stream(home.path(), &claude, &[]) {
@@ -3767,7 +4193,12 @@ mod tests {
     fn a_window_whose_head_moves_with_an_append_keeps_the_generation() {
         let home = TempHome::new();
         let lines: Vec<String> = (0..11)
-            .map(|index| omo_line(if index % 2 == 0 { "user" } else { "assistant" }, &format!("line {index}")))
+            .map(|index| {
+                omo_line(
+                    if index % 2 == 0 { "user" } else { "assistant" },
+                    &format!("line {index}"),
+                )
+            })
             .collect();
         let first = joined(&lines[..10]);
         let second = joined(&lines[1..11]);
@@ -3777,21 +4208,45 @@ mod tests {
         let rewritten = joined(&rewritten_lines);
         home.write_session("--w--", "2026-10-06_aaa.jsonl", &first);
 
-        for identity in [bound_identity("omo", "sess-1", "aaa"), identity("omo", "aaa")] {
+        for identity in [
+            bound_identity("omo", "sess-1", "aaa"),
+            identity("omo", "aaa"),
+        ] {
             let stream = omo_stream(&home, &identity);
-            let before =
-                reference_history_page_from_window(&stream, &identity, 1000, first.as_bytes(), 50, None)
-                    .expect("the first window is served")
-                    .generation;
-            let after =
-                reference_history_page_from_window(&stream, &identity, shifted, second.as_bytes(), 50, None)
-                    .expect("the shifted window is served")
-                    .generation;
-            assert_eq!(after, before, "an append that moves the window head is not a change");
-            let rotated =
-                reference_history_page_from_window(&stream, &identity, shifted, rewritten.as_bytes(), 50, None)
-                    .expect("the rewritten window is served")
-                    .generation;
+            let before = reference_history_page_from_window(
+                &stream,
+                &identity,
+                1000,
+                first.as_bytes(),
+                50,
+                None,
+            )
+            .expect("the first window is served")
+            .generation;
+            let after = reference_history_page_from_window(
+                &stream,
+                &identity,
+                shifted,
+                second.as_bytes(),
+                50,
+                None,
+            )
+            .expect("the shifted window is served")
+            .generation;
+            assert_eq!(
+                after, before,
+                "an append that moves the window head is not a change"
+            );
+            let rotated = reference_history_page_from_window(
+                &stream,
+                &identity,
+                shifted,
+                rewritten.as_bytes(),
+                50,
+                None,
+            )
+            .expect("the rewritten window is served")
+            .generation;
             assert_ne!(rotated, before, "a rewrite inside the window still rotates");
         }
     }
@@ -3868,7 +4323,10 @@ mod tests {
                 SeekFrom::Current(delta) => self.position as i128 + delta as i128,
             };
             if next < 0 {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "before the start"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "before the start",
+                ));
             }
             self.position = next as u64;
             Ok(self.position)
@@ -3880,15 +4338,28 @@ mod tests {
     fn the_prompt_session_tail_reads_only_the_bytes_it_keeps() {
         let max = 4 * 1024 * 1024;
         let length = 50 * 1024 * 1024u64;
-        let mut store = SyntheticStore { length, position: 0, delivered: 0 };
+        let mut store = SyntheticStore {
+            length,
+            position: 0,
+            delivered: 0,
+        };
         let tail = read_reference_history_tail(&mut store, max).expect("the tail is readable");
         assert_eq!(tail.len(), max);
         assert_eq!(tail[0], SyntheticStore::byte_at(length - max as u64));
         assert_eq!(tail[max - 1], SyntheticStore::byte_at(length - 1));
-        assert!(store.delivered <= max as u64, "read {} bytes to keep {max}", store.delivered);
+        assert!(
+            store.delivered <= max as u64,
+            "read {} bytes to keep {max}",
+            store.delivered
+        );
 
-        let mut small = SyntheticStore { length: 10, position: 0, delivered: 0 };
-        let whole = read_reference_history_tail(&mut small, max).expect("a small store is read whole");
+        let mut small = SyntheticStore {
+            length: 10,
+            position: 0,
+            delivered: 0,
+        };
+        let whole =
+            read_reference_history_tail(&mut small, max).expect("a small store is read whole");
         assert_eq!(whole.len(), 10);
     }
 
@@ -3909,8 +4380,9 @@ mod tests {
         for registry in ["omo", "omp", "gjc"] {
             let identity = bound_identity(registry, "sess-1", "aaa");
             let stream = omo_stream(&home, &identity);
-            let page = reference_history_page_from_bytes(&stream, &identity, body.as_bytes(), 1, None)
-                .expect("the newest page is served");
+            let page =
+                reference_history_page_from_bytes(&stream, &identity, body.as_bytes(), 1, None)
+                    .expect("the newest page is served");
             assert_eq!(first_text(&page.turns[0]), "B", "{registry}");
             let mut served: Vec<String> = page.turns.iter().map(first_text).collect();
             let mut cursor = page.cursor.clone();
@@ -3918,9 +4390,14 @@ mod tests {
             while let Some(older) = cursor.take() {
                 pages += 1;
                 assert!(pages < 5, "{registry}: paging must terminate");
-                let older =
-                    reference_history_page_from_bytes(&stream, &identity, body.as_bytes(), 1, Some(&older))
-                        .expect("the older page is served");
+                let older = reference_history_page_from_bytes(
+                    &stream,
+                    &identity,
+                    body.as_bytes(),
+                    1,
+                    Some(&older),
+                )
+                .expect("the older page is served");
                 served.extend(older.turns.iter().map(first_text));
                 cursor = older.cursor;
             }
@@ -3929,7 +4406,10 @@ mod tests {
                 vec!["B".to_string(), "answer B".to_string()],
                 "{registry}: the cleared conversation came back"
             );
-            assert!(!page.has_more, "{registry}: nothing before the reset is reachable");
+            assert!(
+                !page.has_more,
+                "{registry}: nothing before the reset is reachable"
+            );
         }
     }
 
@@ -3949,7 +4429,11 @@ mod tests {
         let page = reference_history_page_from_bytes(&stream, &identity, body.as_bytes(), 10, None)
             .expect("the page is served");
         let texts: Vec<String> = page.turns.iter().map(first_text).collect();
-        assert_eq!(texts, vec!["done".to_string()], "the answer after the reset is served");
+        assert_eq!(
+            texts,
+            vec!["done".to_string()],
+            "the answer after the reset is served"
+        );
         assert!(!page.has_more, "nothing before the reset is reachable");
 
         // A whole store whose first record precedes any turn opener keeps that record too.
@@ -3975,14 +4459,15 @@ mod tests {
         for registry in ["omo", "omp"] {
             let identity = bound_identity(registry, "sess-1", "aaa");
             let stream = omo_stream(&home, &identity);
-            let page = reference_history_page_from_bytes(&stream, &identity, body.as_bytes(), 1, None)
-                .expect("the newest page is served");
+            let page =
+                reference_history_page_from_bytes(&stream, &identity, body.as_bytes(), 1, None)
+                    .expect("the newest page is served");
             let title = page
                 .turns
                 .iter()
                 .flat_map(|turn| turn.parts.iter())
                 .find_map(|part| match part {
-                    ReferencePart::TaskResult { tasks , ..} => Some(tasks[0].title.clone()),
+                    ReferencePart::TaskResult { tasks, .. } => Some(tasks[0].title.clone()),
                     _ => None,
                 })
                 .expect("the wake is on the newest page");
@@ -4026,12 +4511,17 @@ mod tests {
         let path = dir.join("aaa.jsonl");
         std::fs::write(&path, &body).expect("a claude store is writable");
 
-        let identity = bound_identity("claude", "sess-1", "aaa").with_provider_transcript_path(&path);
+        let identity =
+            bound_identity("claude", "sess-1", "aaa").with_provider_transcript_path(&path);
         let stream = omo_stream(&home, &identity);
         assert_eq!(stream.kind, ReferenceNativeHistoryKind::Claude);
         let page = reference_history_page_from_bytes(&stream, &identity, body.as_bytes(), 4, None)
             .expect("the newest page is served");
-        assert_eq!(page.turns.len(), 4, "the two kept prompts and their answers");
+        assert_eq!(
+            page.turns.len(),
+            4,
+            "the two kept prompts and their answers"
+        );
         assert!(!page.has_more, "nothing before the clear may be paged in");
         assert!(page.cursor.is_none());
     }
@@ -4065,18 +4555,31 @@ mod tests {
         grown_lines.extend(open_turn_lines("U", true));
         let open = joined(&open_lines);
         let grown = joined(&grown_lines);
-        let before = reference_history_page_from_bytes(&stream, &identity, open.as_bytes(), 10, None)
-            .expect("the open turn is served");
-        let after = reference_history_page_from_bytes(&stream, &identity, grown.as_bytes(), 10, None)
-            .expect("the grown turn is served");
-        assert_eq!(after.turns.len(), before.turns.len(), "the fixture grows a turn, it does not add one");
-        assert_eq!(after.generation, before.generation, "growth of the open tail turn is an append");
+        let before =
+            reference_history_page_from_bytes(&stream, &identity, open.as_bytes(), 10, None)
+                .expect("the open turn is served");
+        let after =
+            reference_history_page_from_bytes(&stream, &identity, grown.as_bytes(), 10, None)
+                .expect("the grown turn is served");
+        assert_eq!(
+            after.turns.len(),
+            before.turns.len(),
+            "the fixture grows a turn, it does not add one"
+        );
+        assert_eq!(
+            after.generation, before.generation,
+            "growth of the open tail turn is an append"
+        );
         let mut rewritten_lines = grown_lines.clone();
         rewritten_lines[0] = omo_line("user", "rewritten");
         let rewritten = joined(&rewritten_lines);
-        let rotated = reference_history_page_from_bytes(&stream, &identity, rewritten.as_bytes(), 10, None)
-            .expect("the rewritten store is served");
-        assert_ne!(rotated.generation, before.generation, "a rewritten closed turn still rotates");
+        let rotated =
+            reference_history_page_from_bytes(&stream, &identity, rewritten.as_bytes(), 10, None)
+                .expect("the rewritten store is served");
+        assert_ne!(
+            rotated.generation, before.generation,
+            "a rewritten closed turn still rotates"
+        );
 
         // A tail window whose head moves forward while its newest turn grows.
         let home = TempHome::new();
@@ -4090,13 +4593,30 @@ mod tests {
         let first = joined(&first_lines);
         let second = joined(&second_lines);
         let shifted = 1000 + head[0].len() as u64 + 1;
-        let before = reference_history_page_from_window(&stream, &identity, 1000, first.as_bytes(), 10, None)
-            .expect("the first window is served")
-            .generation;
-        let after = reference_history_page_from_window(&stream, &identity, shifted, second.as_bytes(), 10, None)
-            .expect("the shifted window is served")
-            .generation;
-        assert_eq!(after, before, "a moved head with a growing tail turn is an append");
+        let before = reference_history_page_from_window(
+            &stream,
+            &identity,
+            1000,
+            first.as_bytes(),
+            10,
+            None,
+        )
+        .expect("the first window is served")
+        .generation;
+        let after = reference_history_page_from_window(
+            &stream,
+            &identity,
+            shifted,
+            second.as_bytes(),
+            10,
+            None,
+        )
+        .expect("the shifted window is served")
+        .generation;
+        assert_eq!(
+            after, before,
+            "a moved head with a growing tail turn is an append"
+        );
     }
 
     // rs-history-r14-2
@@ -4106,7 +4626,10 @@ mod tests {
         home.write_session("--w--", "2026-10-06_aaa.jsonl", THREE_TURNS);
         let identity = identity("omo", "aaa");
         let stream = omo_stream(&home, &identity);
-        assert!(identity.provider_session_id().is_none(), "the stream has no provider session id");
+        assert!(
+            identity.provider_session_id().is_none(),
+            "the stream has no provider session id"
+        );
         let mut lines = vec![
             omo_line("user", "U0"),
             omo_line("assistant", "A0"),
@@ -4114,9 +4637,10 @@ mod tests {
             omo_line("assistant", "A1"),
         ];
         let whole = joined(&lines);
-        let before = reference_history_page_from_window(&stream, &identity, 0, whole.as_bytes(), 10, None)
-            .expect("the whole store is served")
-            .generation;
+        let before =
+            reference_history_page_from_window(&stream, &identity, 0, whole.as_bytes(), 10, None)
+                .expect("the whole store is served")
+                .generation;
         lines.push(omo_line("user", "U2"));
         lines.push(omo_line("assistant", "A2"));
         let appended = joined(&lines);
@@ -4132,7 +4656,10 @@ mod tests {
         )
         .expect("the tail window is served")
         .generation;
-        assert_eq!(after, before, "an append that pushes the store past the read cap is not a change");
+        assert_eq!(
+            after, before,
+            "an append that pushes the store past the read cap is not a change"
+        );
     }
 
     // rs-history-r15-2
@@ -4140,15 +4667,29 @@ mod tests {
     fn a_bounded_window_starting_on_a_line_boundary_keeps_its_first_record() {
         let home = TempHome::new();
         let cap = REFERENCE_HISTORY_MAX_BYTES;
-        let base = joined(&[omo_line("user", "boundary prompt"), omo_line("assistant", "")]).len();
-        let rest = joined(&[omo_line("user", "boundary prompt"), omo_line("assistant", &"p".repeat(cap - base))]);
+        let base = joined(&[
+            omo_line("user", "boundary prompt"),
+            omo_line("assistant", ""),
+        ])
+        .len();
+        let rest = joined(&[
+            omo_line("user", "boundary prompt"),
+            omo_line("assistant", &"p".repeat(cap - base)),
+        ]);
         assert_eq!(rest.len(), cap, "the fixture tail is exactly the read cap");
         let head = format!("{}\n", "x".repeat(16));
         let path = home.write_session("--w--", "2026-10-06_aaa.jsonl", &format!("{head}{rest}"));
         let window = read_reference_history_window(&path, ReferenceNativeHistoryKind::Omo)
             .expect("the bounded window is read");
-        assert_eq!(window.start, head.len() as u64, "the window starts on the record boundary");
-        assert!(window.bytes == rest.as_bytes(), "the record the window starts on is kept whole");
+        assert_eq!(
+            window.start,
+            head.len() as u64,
+            "the window starts on the record boundary"
+        );
+        assert!(
+            window.bytes == rest.as_bytes(),
+            "the record the window starts on is kept whole"
+        );
 
         // A window that starts mid-record still drops the torn head.
         let torn = format!("{head}y{rest}");
@@ -4157,7 +4698,10 @@ mod tests {
             .expect("the bounded window is read");
         let first_line = rest.find('\n').expect("the tail has a line") + 1;
         assert_eq!(window.start, (head.len() + 1 + first_line) as u64);
-        assert!(window.bytes == rest.as_bytes()[first_line..], "the torn head line is dropped");
+        assert!(
+            window.bytes == rest.as_bytes()[first_line..],
+            "the torn head line is dropped"
+        );
     }
 
     // rs-history-r13-3
@@ -4173,8 +4717,15 @@ mod tests {
             omo_line("user", "B"),
             omo_line("assistant", "answer B"),
         ]);
-        let page = reference_history_page_from_window(&stream, &identity, 1000, window.as_bytes(), 10, None)
-            .expect("the oldest page of the window is served");
+        let page = reference_history_page_from_window(
+            &stream,
+            &identity,
+            1000,
+            window.as_bytes(),
+            10,
+            None,
+        )
+        .expect("the oldest page of the window is served");
         assert_eq!(first_text(&page.turns[0]), "B");
         assert!(!page.has_more);
         assert_eq!(
@@ -4202,9 +4753,9 @@ mod tests {
         assert_eq!(page.availability, ReferenceHistoryAvailability::Scrollback);
         assert!(page.turns.is_empty());
         assert!(
-            page.unavailable_reason
-                .as_deref()
-                .is_some_and(|reason| reason.contains(super::super::history_pi::PI_BRANCH_UNREADABLE)),
+            page.unavailable_reason.as_deref().is_some_and(
+                |reason| reason.contains(super::super::history_pi::PI_BRANCH_UNREADABLE)
+            ),
             "{:?}",
             page.unavailable_reason
         );
@@ -4227,9 +4778,9 @@ mod tests {
             .expect("a cursor-less oversized pi store is disclosed");
         assert_eq!(bare.availability, ReferenceHistoryAvailability::Scrollback);
         assert!(
-            bare.unavailable_reason
-                .as_deref()
-                .is_some_and(|reason| reason.contains(super::super::history_pi::PI_BRANCH_UNREADABLE)),
+            bare.unavailable_reason.as_deref().is_some_and(
+                |reason| reason.contains(super::super::history_pi::PI_BRANCH_UNREADABLE)
+            ),
             "{:?}",
             bare.unavailable_reason
         );
@@ -4303,9 +4854,17 @@ mod tests {
         ));
         let ids: Vec<_> = turns.iter().map(|turn| turn.id.clone().unwrap()).collect();
         assert_eq!(ids.len(), 4);
-        assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 4);
+        assert_eq!(
+            ids.iter().collect::<std::collections::HashSet<_>>().len(),
+            4
+        );
         let second = bytes.iter().position(|byte| *byte == b'\n').unwrap() + 1;
-        let third = bytes[second..].iter().position(|byte| *byte == b'\n').unwrap() + second + 1;
+        let third = bytes[second..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap()
+            + second
+            + 1;
         let mut slid = super::super::history_omo::parse_omo_transcript(
             &String::from_utf8_lossy(&bytes[third..]),
             usize::MAX,
@@ -4368,8 +4927,14 @@ mod tests {
             },
         ];
         let open = reference_history_open_turn_indexes(&turns);
-        assert!(open.contains(&0), "the earlier unanswered call is open: {open:?}");
-        assert!(!open.contains(&1), "a closed user turn is not open: {open:?}");
+        assert!(
+            open.contains(&0),
+            "the earlier unanswered call is open: {open:?}"
+        );
+        assert!(
+            !open.contains(&1),
+            "a closed user turn is not open: {open:?}"
+        );
     }
 
     #[test]
@@ -4396,7 +4961,10 @@ mod tests {
             &mut turns,
         ));
         assert!(turns[0].id.is_none());
-        assert!(matches!(turns[0].parts[0], ReferencePart::Text { id: None, .. }));
+        assert!(matches!(
+            turns[0].parts[0],
+            ReferencePart::Text { id: None, .. }
+        ));
         assert!(!attach_reference_history_identity(
             ReferenceNativeHistoryKind::Cursor,
             "gen",
@@ -4404,9 +4972,15 @@ mod tests {
             b"{}",
             &mut turns,
         ));
-        assert!(!reference_history_reader_may_align(ReferenceNativeHistoryKind::Opencode));
-        assert!(!reference_history_reader_may_align(ReferenceNativeHistoryKind::Crush));
-        assert!(!reference_history_reader_may_align(ReferenceNativeHistoryKind::Cline));
+        assert!(!reference_history_reader_may_align(
+            ReferenceNativeHistoryKind::Opencode
+        ));
+        assert!(!reference_history_reader_may_align(
+            ReferenceNativeHistoryKind::Crush
+        ));
+        assert!(!reference_history_reader_may_align(
+            ReferenceNativeHistoryKind::Cline
+        ));
     }
 
     /// Page assembly must not replace reader meta with a provider-only stamp, and must not
@@ -4438,22 +5012,38 @@ mod tests {
             None,
         )
         .expect("claude page");
-        assert!(claude_page.turns[0].meta.is_none(), "a prompt with no recorded model or usage stays without meta");
-        let claude_user = serde_json::to_string(&claude_page.turns[0]).expect("user turn serializes");
-        assert!(!claude_user.contains("\"meta\""), "rev2 bytes must not gain meta: {claude_user}");
+        assert!(
+            claude_page.turns[0].meta.is_none(),
+            "a prompt with no recorded model or usage stays without meta"
+        );
+        let claude_user =
+            serde_json::to_string(&claude_page.turns[0]).expect("user turn serializes");
+        assert!(
+            !claude_user.contains("\"meta\""),
+            "rev2 bytes must not gain meta: {claude_user}"
+        );
         let mut stripped = claude_page.turns[0].clone();
         stripped.id = None;
         for part in &mut stripped.parts {
             clear_part_id(part);
         }
-        assert_eq!(stripped, claude_parsed[0], "identity attachment must not add meta or other reader fields");
+        assert_eq!(
+            stripped, claude_parsed[0],
+            "identity attachment must not add meta or other reader fields"
+        );
         assert_eq!(
             serde_json::to_string(&stripped).expect("stripped user"),
             serde_json::to_string(&claude_parsed[0]).expect("parsed user"),
             "rev2 bytes of a turn without meta are unchanged once assembler-owned ids are removed"
         );
-        let kept = claude_page.turns[1].meta.as_ref().expect("assistant meta survives assembly");
-        let reader = claude_parsed[1].meta.as_ref().expect("reader attached meta");
+        let kept = claude_page.turns[1]
+            .meta
+            .as_ref()
+            .expect("assistant meta survives assembly");
+        let reader = claude_parsed[1]
+            .meta
+            .as_ref()
+            .expect("reader attached meta");
         assert_eq!(kept.model.as_deref(), Some("claude-opus"));
         assert_eq!(kept.usage, reader.usage);
         assert_eq!(kept, reader);
@@ -4489,10 +5079,15 @@ mod tests {
             serde_json::to_string(&cline_parsed[0]).expect("parsed user"),
             "an unaligned turn without meta keeps rev2 bytes"
         );
-        assert!(!serde_json::to_string(&cline_page.turns[0]).expect("wire").contains("\"meta\""));
+        assert!(!serde_json::to_string(&cline_page.turns[0])
+            .expect("wire")
+            .contains("\"meta\""));
         assert_eq!(cline_page.turns[1].meta, cline_parsed[1].meta);
         assert_eq!(
-            cline_page.turns[1].meta.as_ref().and_then(|meta| meta.model.as_deref()),
+            cline_page.turns[1]
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.model.as_deref()),
             Some("cline-model")
         );
         assert_eq!(
@@ -4547,7 +5142,10 @@ mod tests {
         let updated = read_reference_history_page(&stream, &identity, 2, None)
             .await
             .expect("updated page read");
-        assert_ne!(updated.turns, first.turns, "file mutation must bypass stale cache entry");
+        assert_ne!(
+            updated.turns, first.turns,
+            "file mutation must bypass stale cache entry"
+        );
 
         // Standalone LRU eviction check: capacity is strictly bounded at 16 and evicts LRU.
         let cache = ReferenceHistoryPageCache::default();
@@ -4573,17 +5171,24 @@ mod tests {
         }
         // Touch entry 0 so entry 1 becomes least recently used.
         assert!(cache.get(&make_key(0)).is_some());
-        cache.insert(make_key(REFERENCE_HISTORY_PAGE_CACHE_CAPACITY as u64), first.clone());
+        cache.insert(
+            make_key(REFERENCE_HISTORY_PAGE_CACHE_CAPACITY as u64),
+            first.clone(),
+        );
         assert_eq!(
             cache.inner.lock().unwrap().entries.len(),
             REFERENCE_HISTORY_PAGE_CACHE_CAPACITY
         );
-        assert!(cache.get(&make_key(0)).is_some(), "recently used entry 0 must stay cached");
-        assert!(cache.get(&make_key(1)).is_none(), "least recently used entry 1 must be evicted");
         assert!(
-            cache
-                .get(&make_key(REFERENCE_HISTORY_PAGE_CACHE_CAPACITY as u64))
-                .is_some()
+            cache.get(&make_key(0)).is_some(),
+            "recently used entry 0 must stay cached"
         );
+        assert!(
+            cache.get(&make_key(1)).is_none(),
+            "least recently used entry 1 must be evicted"
+        );
+        assert!(cache
+            .get(&make_key(REFERENCE_HISTORY_PAGE_CACHE_CAPACITY as u64))
+            .is_some());
     }
 }

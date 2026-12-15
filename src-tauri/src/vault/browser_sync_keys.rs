@@ -76,7 +76,9 @@ impl SealedKeyError {
 }
 
 fn plaintext(account_id: &str, key_id: &str, key: &[u8; SYNC_KEY_LEN]) -> Zeroizing<Vec<u8>> {
-    let mut out = Zeroizing::new(Vec::with_capacity(DOMAIN.len() + account_id.len() + key_id.len() + 34));
+    let mut out = Zeroizing::new(Vec::with_capacity(
+        DOMAIN.len() + account_id.len() + key_id.len() + 34,
+    ));
     out.extend_from_slice(DOMAIN);
     out.extend_from_slice(account_id.as_bytes());
     out.push(0);
@@ -123,9 +125,14 @@ pub fn seal_for_devices(
         .filter(|device| device.device_id.to_string() != signer)
         .map(|device| {
             let recipient = device.device_id.to_string();
-            let sealed = keyferryx_core::crypto::encrypt(&body, std::slice::from_ref(&device.x25519_recipient))
-                .map_err(|_| SealedKeyError::Encrypt)?;
-            let signature = identity.sign(&signed_message(&signer, &recipient, account_id, key_id, &sealed));
+            let sealed = keyferryx_core::crypto::encrypt(
+                &body,
+                std::slice::from_ref(&device.x25519_recipient),
+            )
+            .map_err(|_| SealedKeyError::Encrypt)?;
+            let signature = identity.sign(&signed_message(
+                &signer, &recipient, account_id, key_id, &sealed,
+            ));
             Ok(SealedSyncKey {
                 version: SEALED_KEY_VERSION,
                 signer_device_id: signer.clone(),
@@ -158,22 +165,34 @@ pub fn unseal(
     }
     let signer = devices
         .iter()
-        .find(|device| device.device_id.to_string() == sealed.signer_device_id && device.revoked_at.is_none())
+        .find(|device| {
+            device.device_id.to_string() == sealed.signer_device_id && device.revoked_at.is_none()
+        })
         .ok_or(SealedKeyError::UntrustedSigner)?;
-    let bytes = BASE64.decode(sealed.sealed_b64.as_bytes()).map_err(|_| SealedKeyError::Malformed)?;
+    let bytes = BASE64
+        .decode(sealed.sealed_b64.as_bytes())
+        .map_err(|_| SealedKeyError::Malformed)?;
     let signature = BASE64
         .decode(sealed.signature_b64.as_bytes())
         .ok()
         .and_then(|raw| Signature::from_slice(&raw).ok())
         .ok_or(SealedKeyError::Malformed)?;
-    let verifying = VerifyingKey::from_bytes(&signer.ed25519_pub).map_err(|_| SealedKeyError::UntrustedSigner)?;
+    let verifying = VerifyingKey::from_bytes(&signer.ed25519_pub)
+        .map_err(|_| SealedKeyError::UntrustedSigner)?;
     verifying
         .verify(
-            &signed_message(&sealed.signer_device_id, &me, account_id, &sealed.key_id, &bytes),
+            &signed_message(
+                &sealed.signer_device_id,
+                &me,
+                account_id,
+                &sealed.key_id,
+                &bytes,
+            ),
             &signature,
         )
         .map_err(|_| SealedKeyError::BadSignature)?;
-    let opened = keyferryx_core::crypto::decrypt(&bytes, identity).map_err(|_| SealedKeyError::Decrypt)?;
+    let opened =
+        keyferryx_core::crypto::decrypt(&bytes, identity).map_err(|_| SealedKeyError::Decrypt)?;
     let expected_prefix_len = DOMAIN.len() + account_id.len() + 1 + sealed.key_id.len() + 1;
     if opened.len() != expected_prefix_len + SYNC_KEY_LEN || !opened.starts_with(DOMAIN) {
         return Err(SealedKeyError::Mismatch);
@@ -212,7 +231,8 @@ mod tests {
     fn a_key_sealed_by_an_approved_device_opens_on_the_recipient_only() {
         let (alice, bob, carol) = (identity(), identity(), identity());
         let key = [7u8; SYNC_KEY_LEN];
-        let sealed = seal_for_devices(&alice, &[device(&alice), device(&bob)], "acct", "kid", &key).unwrap();
+        let sealed =
+            seal_for_devices(&alice, &[device(&alice), device(&bob)], "acct", "kid", &key).unwrap();
         assert_eq!(sealed.len(), 1, "never sealed to itself");
         let opened = unseal(&bob, &[device(&alice), device(&bob)], "acct", &sealed[0]).unwrap();
         assert_eq!(*opened, key);
@@ -225,31 +245,54 @@ mod tests {
     #[test]
     fn an_unknown_or_revoked_signer_is_refused() {
         let (alice, bob) = (identity(), identity());
-        let sealed = seal_for_devices(&alice, &[device(&bob)], "acct", "kid", &[1; SYNC_KEY_LEN]).unwrap();
-        assert_eq!(unseal(&bob, &[], "acct", &sealed[0]).unwrap_err(), SealedKeyError::UntrustedSigner);
+        let sealed =
+            seal_for_devices(&alice, &[device(&bob)], "acct", "kid", &[1; SYNC_KEY_LEN]).unwrap();
+        assert_eq!(
+            unseal(&bob, &[], "acct", &sealed[0]).unwrap_err(),
+            SealedKeyError::UntrustedSigner
+        );
         let mut revoked = device(&alice);
         revoked.revoked_at = Some(UnixSeconds::new(2));
-        assert_eq!(unseal(&bob, &[revoked], "acct", &sealed[0]).unwrap_err(), SealedKeyError::UntrustedSigner);
+        assert_eq!(
+            unseal(&bob, &[revoked], "acct", &sealed[0]).unwrap_err(),
+            SealedKeyError::UntrustedSigner
+        );
     }
 
     #[test]
     fn a_server_cannot_substitute_its_own_key_or_rebind_one() {
         let (alice, bob, mallory) = (identity(), identity(), identity());
         let trusted = [device(&alice), device(&bob)];
-        let honest = seal_for_devices(&alice, &trusted, "acct", "kid", &[1; SYNC_KEY_LEN]).unwrap().remove(0);
+        let honest = seal_for_devices(&alice, &trusted, "acct", "kid", &[1; SYNC_KEY_LEN])
+            .unwrap()
+            .remove(0);
 
         // A blob anyone can make for bob's public recipient, but signed by an unapproved key.
-        let forged = seal_for_devices(&mallory, &[device(&bob)], "acct", "kid", &[9; SYNC_KEY_LEN]).unwrap().remove(0);
-        assert_eq!(unseal(&bob, &trusted, "acct", &forged).unwrap_err(), SealedKeyError::UntrustedSigner);
+        let forged = seal_for_devices(&mallory, &[device(&bob)], "acct", "kid", &[9; SYNC_KEY_LEN])
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            unseal(&bob, &trusted, "acct", &forged).unwrap_err(),
+            SealedKeyError::UntrustedSigner
+        );
         let mut relabelled = forged.clone();
         relabelled.signer_device_id = honest.signer_device_id.clone();
-        assert_eq!(unseal(&bob, &trusted, "acct", &relabelled).unwrap_err(), SealedKeyError::BadSignature);
+        assert_eq!(
+            unseal(&bob, &trusted, "acct", &relabelled).unwrap_err(),
+            SealedKeyError::BadSignature
+        );
 
         // The honest blob replayed into another account or under another key id.
-        assert_eq!(unseal(&bob, &trusted, "other", &honest).unwrap_err(), SealedKeyError::BadSignature);
+        assert_eq!(
+            unseal(&bob, &trusted, "other", &honest).unwrap_err(),
+            SealedKeyError::BadSignature
+        );
         let mut rekeyed = honest.clone();
         rekeyed.key_id = "other".into();
-        assert_eq!(unseal(&bob, &trusted, "acct", &rekeyed).unwrap_err(), SealedKeyError::BadSignature);
+        assert_eq!(
+            unseal(&bob, &trusted, "acct", &rekeyed).unwrap_err(),
+            SealedKeyError::BadSignature
+        );
     }
 
     #[test]
@@ -257,7 +300,8 @@ mod tests {
         // A vault item is age-encrypted to the same identity. Signed by an approved device but
         // without the prefix, it must not come back out of unseal.
         let (alice, bob) = (identity(), identity());
-        let blob = keyferryx_core::crypto::encrypt(b"vault item secret", &[bob.recipient()]).unwrap();
+        let blob =
+            keyferryx_core::crypto::encrypt(b"vault item secret", &[bob.recipient()]).unwrap();
         let signature = alice.sign(&signed_message(
             &alice.device_id().to_string(),
             &bob.device_id().to_string(),
@@ -273,6 +317,9 @@ mod tests {
             sealed_b64: BASE64.encode(&blob),
             signature_b64: BASE64.encode(signature.to_bytes()),
         };
-        assert_eq!(unseal(&bob, &[device(&alice)], "acct", &sealed).unwrap_err(), SealedKeyError::Mismatch);
+        assert_eq!(
+            unseal(&bob, &[device(&alice)], "acct", &sealed).unwrap_err(),
+            SealedKeyError::Mismatch
+        );
     }
 }

@@ -214,7 +214,9 @@ impl RunEvidence {
 pub enum Verification {
     /// Every requirement is proven by attested evidence of the current run: a done claim is
     /// open on the lane until `close_at`, when the settlement re-checks and completes it.
-    Claimed { close_at: chrono::DateTime<chrono::Utc> },
+    Claimed {
+        close_at: chrono::DateTime<chrono::Utc>,
+    },
     /// The run failed verification; one corrective run is ready at the same revision.
     Corrective {
         request_id: String,
@@ -328,7 +330,8 @@ impl CompletionDriver {
             _ => JUDGE_UNAVAILABLE,
         };
         let now = super::transcript::now_ms();
-        self.alert_if_due(goal, failures, first_failed_at_ms, now, code).await;
+        self.alert_if_due(goal, failures, first_failed_at_ms, now, code)
+            .await;
         Ok(())
     }
 
@@ -476,7 +479,12 @@ impl CompletionDriver {
             let gaps = report_gaps(report.as_deref().unwrap_or(""));
             if !gaps.is_empty() {
                 return self
-                    .correct_with(&goal, &report_instruction(&gaps), Vec::new(), REPORT_INCOMPLETE)
+                    .correct_with(
+                        &goal,
+                        &report_instruction(&gaps),
+                        Vec::new(),
+                        REPORT_INCOMPLETE,
+                    )
                     .await;
             }
         }
@@ -572,8 +580,10 @@ impl CompletionDriver {
             Judged::Converge(ConvergenceOutcome::Converged { verdicts }) => {
                 let unchecked = unproven_by_ferryx(&contract, &verdicts, &bundle);
                 if unchecked.is_empty() {
-                    self.claim(&goal, &binding, &run, &contract, &verdicts, &confirms, report)
-                        .await
+                    self.claim(
+                        &goal, &binding, &run, &contract, &verdicts, &confirms, report,
+                    )
+                    .await
                 } else {
                     self.correct(&goal, &verification_instruction(&unchecked), unchecked)
                         .await
@@ -786,7 +796,8 @@ impl CompletionDriver {
             return Ok(skipped(REVISION_CONFLICT));
         };
         if alerted.is_none() {
-            self.alert_if_due(goal, failures, first_failed_at_ms, now, code).await;
+            self.alert_if_due(goal, failures, first_failed_at_ms, now, code)
+                .await;
         }
         Ok(skipped(code))
     }
@@ -931,7 +942,16 @@ impl CompletionDriver {
         unmet: Vec<String>,
         code: &str,
     ) -> Result<Verification, SupervisorError> {
-        correct_goal(&self.pool, &self.runtime, Some(&self.judge), goal, instruction, unmet, code).await
+        correct_goal(
+            &self.pool,
+            &self.runtime,
+            Some(&self.judge),
+            goal,
+            instruction,
+            unmet,
+            code,
+        )
+        .await
     }
 
     /// The goal converged: a cron publish or an `owner_confirms` requirement holds it for the
@@ -1064,7 +1084,13 @@ fn report_instruction(gaps: &[&str]) -> String {
 /// The five labels of a worker's final report, in order: what the run achieved, what it changed,
 /// the checks it actually ran with their results, the checks it did not run and why, and what
 /// the next person needs to know.
-pub const REPORT_LABELS: [&str; 5] = ["Result", "Changes", "Checks run", "Checks not run", "Handoff"];
+pub const REPORT_LABELS: [&str; 5] = [
+    "Result",
+    "Changes",
+    "Checks run",
+    "Checks not run",
+    "Handoff",
+];
 
 /// The labels missing from a worker's typed final report: each must start a line (list marks,
 /// headings and markdown emphasis before it are ignored), followed by a colon.
@@ -1260,8 +1286,7 @@ pub(super) async fn correct_goal(
         rt.poke_wakes();
         // The turn budget ran out with requirements unproven: the goal ends unconverged.
         if detail.starts_with(TURN_LIMIT) {
-            let summary =
-                format!("{asked} (the turn budget ran out with {unproven} unproven)");
+            let summary = format!("{asked} (the turn budget ran out with {unproven} unproven)");
             let turn_ref: Option<String> = sqlx::query_scalar(
                 "SELECT request_id FROM supervisor_dispatches
                  WHERE goal_id = ? AND state = 'settled' ORDER BY id DESC LIMIT 1",
@@ -1273,8 +1298,7 @@ pub(super) async fn correct_goal(
                 tracing::warn!(%error, "the lesson turn reference was not found");
                 None
             });
-            lessons_hurt(pool, judge, &goal.goal_id, &summary, turn_ref.as_deref())
-                .await;
+            lessons_hurt(pool, judge, &goal.goal_id, &summary, turn_ref.as_deref()).await;
         }
         return Ok(Verification::Held {
             state: RunState::AwaitingOwner,
@@ -1300,8 +1324,7 @@ pub(super) async fn correct_goal(
     )
     .await?;
     if let Err(error) =
-        super::lessons::count_turn_injected(&mut tx, &dispatch.request_id, &injected_lessons)
-            .await
+        super::lessons::count_turn_injected(&mut tx, &dispatch.request_id, &injected_lessons).await
     {
         tracing::warn!(%error, request_id = %dispatch.request_id, "turn lessons were not recorded");
     }

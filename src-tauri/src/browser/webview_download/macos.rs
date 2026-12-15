@@ -69,7 +69,9 @@ impl DownloadControl for Control {
 }
 
 fn cancel(id: &str) {
-    let Some(entry) = DOWNLOADS.with_borrow_mut(|downloads| downloads.remove(id)) else { return };
+    let Some(entry) = DOWNLOADS.with_borrow_mut(|downloads| downloads.remove(id)) else {
+        return;
+    };
     if entry.resume_data.is_none() {
         // SAFETY: a live WKDownload, on the main thread; no completion block is needed.
         unsafe { entry.download.cancel(None) };
@@ -77,7 +79,9 @@ fn cancel(id: &str) {
 }
 
 fn pause(id: &str) {
-    let Some(download) = DOWNLOADS.with_borrow(|downloads| downloads.get(id).map(|entry| entry.download.clone())) else {
+    let Some(download) =
+        DOWNLOADS.with_borrow(|downloads| downloads.get(id).map(|entry| entry.download.clone()))
+    else {
         return;
     };
     // Paused first: WebKit reports the cancel to wry as a failure before the block runs.
@@ -85,7 +89,9 @@ fn pause(id: &str) {
     let paused_id = id.to_string();
     let keep: RcBlock<dyn Fn(*mut NSData)> = RcBlock::new(move |data: *mut NSData| {
         if MainThreadMarker::new().is_none() {
-            tracing::warn!("WebKit returned resume data off the main thread; the download cannot resume");
+            tracing::warn!(
+                "WebKit returned resume data off the main thread; the download cannot resume"
+            );
             return;
         }
         // SAFETY: WebKit passes resume data, or null, that is valid for the call.
@@ -97,7 +103,10 @@ fn pause(id: &str) {
             }),
             None => {
                 DOWNLOADS.with_borrow_mut(|downloads| downloads.remove(&paused_id));
-                registry().set_failed(&paused_id, "the server does not allow resuming this download".into());
+                registry().set_failed(
+                    &paused_id,
+                    "the server does not allow resuming this download".into(),
+                );
             }
         }
     });
@@ -108,27 +117,36 @@ fn pause(id: &str) {
 fn resume(id: &str) {
     let found = DOWNLOADS.with_borrow_mut(|downloads| {
         let entry = downloads.get_mut(id)?;
-        Some((entry.resume_data.take()?, entry.download.clone(), entry.delegate.clone()))
+        Some((
+            entry.resume_data.take()?,
+            entry.download.clone(),
+            entry.delegate.clone(),
+        ))
     });
-    let Some((data, old, delegate)) = found else { return };
+    let Some((data, old, delegate)) = found else {
+        return;
+    };
     // SAFETY: a WKDownload, read on the main thread.
     let Some(webview) = (unsafe { old.webView() }) else {
         tracing::warn!("the paused download's tab is gone; it cannot resume");
         return;
     };
     let resumed_id = id.to_string();
-    let adopt_resumed: RcBlock<dyn Fn(NonNull<WKDownload>)> = RcBlock::new(move |download: NonNull<WKDownload>| {
-        // SAFETY: WebKit passes a live WKDownload for the call.
-        let Some(download) = (unsafe { Retained::retain(download.as_ptr()) }) else { return };
-        // SAFETY: wry's delegate, set on the main thread before WebKit reports anything else.
-        unsafe { download.setDelegate(delegate.as_deref()) };
-        DOWNLOADS.with_borrow_mut(|downloads| {
-            if let Some(entry) = downloads.get_mut(&resumed_id) {
-                entry.download = download;
-            }
+    let adopt_resumed: RcBlock<dyn Fn(NonNull<WKDownload>)> =
+        RcBlock::new(move |download: NonNull<WKDownload>| {
+            // SAFETY: WebKit passes a live WKDownload for the call.
+            let Some(download) = (unsafe { Retained::retain(download.as_ptr()) }) else {
+                return;
+            };
+            // SAFETY: wry's delegate, set on the main thread before WebKit reports anything else.
+            unsafe { download.setDelegate(delegate.as_deref()) };
+            DOWNLOADS.with_borrow_mut(|downloads| {
+                if let Some(entry) = downloads.get_mut(&resumed_id) {
+                    entry.download = download;
+                }
+            });
+            registry().set_paused(&resumed_id, false);
         });
-        registry().set_paused(&resumed_id, false);
-    });
     // SAFETY: WebKit's own resume data, on the main thread, with a block of the declared
     // signature. `WKDownload` exists, so this macOS 11.3 method does too.
     unsafe { webview.resumeDownloadFromResumeData_completionHandler(&data, &adopt_resumed) };
@@ -138,12 +156,24 @@ fn resume(id: &str) {
 fn adopt(download: &WKDownload) {
     // SAFETY: a live WKDownload, read on the main thread.
     let request = unsafe { download.originalRequest() };
-    let Some(url) = request.and_then(|request| request.URL()).and_then(|url| url.absoluteString()) else { return };
-    let control = |id: &str| -> Arc<dyn DownloadControl> { Arc::new(Control { id: id.to_string() }) };
-    let Some(id) = super::attach(&url.to_string(), true, control) else { return };
+    let Some(url) = request
+        .and_then(|request| request.URL())
+        .and_then(|url| url.absoluteString())
+    else {
+        return;
+    };
+    let control =
+        |id: &str| -> Arc<dyn DownloadControl> { Arc::new(Control { id: id.to_string() }) };
+    let Some(id) = super::attach(&url.to_string(), true, control) else {
+        return;
+    };
     // SAFETY: a live WKDownload, read on the main thread.
     let delegate = unsafe { download.delegate() };
-    let entry = Entry { download: download.retain(), delegate, resume_data: None };
+    let entry = Entry {
+        download: download.retain(),
+        delegate,
+        resume_data: None,
+    };
     DOWNLOADS.with_borrow_mut(|downloads| downloads.insert(id, entry));
 }
 
@@ -177,7 +207,10 @@ unsafe extern "C-unwind" fn decide_destination(
 pub fn wry_download_delegate() -> Option<&'static AnyClass> {
     AnyClass::get(c"WryDownloadDelegate").or_else(|| {
         AnyClass::classes().iter().copied().find(|class| {
-            class.name().to_str().is_ok_and(|name| name.contains("::WryDownloadDelegate"))
+            class
+                .name()
+                .to_str()
+                .is_ok_and(|name| name.contains("::WryDownloadDelegate"))
         })
     })
 }
@@ -188,23 +221,30 @@ fn swizzle() {
     if SWIZZLED.get() {
         return;
     }
-    let selector = sel!(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:);
-    let Some(method) = wry_download_delegate().and_then(|class| class.instance_method(selector)) else {
-        tracing::warn!("wry's download delegate is missing: browser downloads have no Cancel or Pause");
+    let selector =
+        sel!(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:);
+    let Some(method) = wry_download_delegate().and_then(|class| class.instance_method(selector))
+    else {
+        tracing::warn!(
+            "wry's download delegate is missing: browser downloads have no Cancel or Pause"
+        );
         return;
     };
     SWIZZLED.set(true);
     // SAFETY: the method's current implementation has exactly the DecideDestinationImp
     // signature (self, _cmd, WKDownload*, NSURLResponse*, NSString*, block), which
     // objc2-web-kit declares for this WKDownloadDelegate selector.
-    let original = unsafe { std::mem::transmute::<Imp, DecideDestinationImp>(method.implementation()) };
+    let original =
+        unsafe { std::mem::transmute::<Imp, DecideDestinationImp>(method.implementation()) };
     if ORIGINAL.set(original).is_err() {
         return;
     }
     let replacement: DecideDestinationImp = decide_destination;
     // SAFETY: the replacement has the same signature as the method it replaces (see above).
     unsafe {
-        method.set_implementation(std::mem::transmute::<DecideDestinationImp, Imp>(replacement));
+        method.set_implementation(std::mem::transmute::<DecideDestinationImp, Imp>(
+            replacement,
+        ));
     }
 }
 

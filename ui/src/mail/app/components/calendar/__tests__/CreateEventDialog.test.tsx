@@ -161,4 +161,42 @@ describe("CreateEventDialog", () => {
     expect(travelSelect).toHaveValue("30");
     expect(typeSelect).toHaveValue("outOfOffice");
   });
+
+  it("blocks saving an event that ends before it starts", () => {
+    render(
+      <CreateEventDialog
+        isOpen
+        onClose={vi.fn()}
+        accountId="acc-1"
+        onEventSaved={vi.fn()}
+      />,
+      { wrapper: TestProviders },
+    );
+
+    fireEvent.change(screen.getByLabelText("calendar.fields.summary"), { target: { value: "Planning" } });
+    fireEvent.change(screen.getByLabelText("calendar.fields.startDate"), { target: { value: "2026-01-15T11:00" } });
+    fireEvent.change(screen.getByLabelText("calendar.fields.endDate"), { target: { value: "2026-01-15T10:00" } });
+
+    expect(screen.getByText("calendar.dialog.endBeforeStart")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "calendar.createEvent" })).toBeDisabled();
+  });
+
+  it("asks before discarding a half-filled event", async () => {
+    const onClose = vi.fn();
+    render(
+      <CreateEventDialog
+        isOpen
+        onClose={onClose}
+        accountId="acc-1"
+        onEventSaved={vi.fn()}
+      />,
+      { wrapper: TestProviders },
+    );
+
+    fireEvent.change(screen.getByLabelText("calendar.fields.summary"), { target: { value: "Planning" } });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    expect(await screen.findByText("calendar.dialog.discardTitle")).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+  });
 });

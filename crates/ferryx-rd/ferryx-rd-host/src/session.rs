@@ -18,20 +18,20 @@ use ferryx_rd_net::{
 };
 use ferryx_rd_proto::CursorShape;
 use ferryx_rd_proto::{
-    AudioFragmentHeader, BitrateAdjust, Capabilities, ControlMessage, CursorUpdate, FrameHeader,
-    Handshake, HostDisplay, HostDisplayList, HostPolicy, InputAckMessage, InputEvent, PacketHeader,
-    PacketType, PairingGrant, PairingReject, PairingRejectReason, PairingRequest,
-    StreamCodecPreference, StreamConfiguration, StreamConfigurationErrorCode,
-    StreamConfigurationReject, StreamConfigurationResponse, StreamOptionsActive, WireCodec,
-    DisplayModeList, DisplayModeResult, DisplayModeStatus, MAX_DISPLAY_MODES,
-    MAX_DISPLAY_MODE_MESSAGE_BYTES,
-    MAX_AUDIO_FRAGMENT_BYTES, MAX_HOST_DISPLAY_NAME_BYTES, MAX_VIDEO_CHUNK_BYTES, PROTOCOL_VERSION,
+    AudioFragmentHeader, BitrateAdjust, Capabilities, ControlMessage, CursorUpdate,
+    DisplayModeList, DisplayModeResult, DisplayModeStatus, FrameHeader, Handshake, HostDisplay,
+    HostDisplayList, HostPolicy, InputAckMessage, InputEvent, PacketHeader, PacketType,
+    PairingGrant, PairingReject, PairingRejectReason, PairingRequest, StreamCodecPreference,
+    StreamConfiguration, StreamConfigurationErrorCode, StreamConfigurationReject,
+    StreamConfigurationResponse, StreamOptionsActive, WireCodec, MAX_AUDIO_FRAGMENT_BYTES,
+    MAX_DISPLAY_MODES, MAX_DISPLAY_MODE_MESSAGE_BYTES, MAX_HOST_DISPLAY_NAME_BYTES,
+    MAX_VIDEO_CHUNK_BYTES, PROTOCOL_VERSION,
 };
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use ferryx_rd_proto::{ClipboardSyncDirection, ClipboardSyncOrigin, ClipboardSyncUpdate};
 use ferryx_rd_proto::{
-    DirectPathSwitch, GuestPermissions, PairingTrust, PairingTrustGrant, SecureAttentionResponse, SessionEndReason,
-    SessionEnded,
+    DirectPathSwitch, GuestPermissions, PairingTrust, PairingTrustGrant, SecureAttentionResponse,
+    SessionEndReason, SessionEnded,
 };
 use openssl::base64;
 use rand::RngCore;
@@ -684,8 +684,7 @@ impl HostConfig {
 
     #[cfg(target_os = "linux")]
     pub fn linux_probe_capable() -> bool {
-        let probe_output =
-            reprobe_output_if_missing(None, probe_hyprland_monitors().as_ref());
+        let probe_output = reprobe_output_if_missing(None, probe_hyprland_monitors().as_ref());
         let config = LinuxCaptureConfig {
             output_name: probe_output,
             ..LinuxCaptureConfig::default()
@@ -710,23 +709,22 @@ impl HostConfig {
             output_name: probe_output,
             ..LinuxCaptureConfig::default()
         };
-        let (pixel_width, pixel_height, scale_factor_milli) = match LinuxCapture::probe_output(
-            config,
-        ) {
-            Ok(output) => (
-                output.pixel_width,
-                output.pixel_height,
-                (output.scale.max(1) as u32) * 1_000,
-            ),
-            Err(wayland_err) => match crate::capture_linux_x11::probe_display() {
-                Ok((w, h)) => (w, h, 1_000),
-                Err(x11_err) => {
-                    return Err(SessionError::Io(io::Error::other(format!(
-                        "{wayland_err}; X11/Xvfb fallback unavailable: {x11_err}"
-                    ))));
-                }
-            },
-        };
+        let (pixel_width, pixel_height, scale_factor_milli) =
+            match LinuxCapture::probe_output(config) {
+                Ok(output) => (
+                    output.pixel_width,
+                    output.pixel_height,
+                    (output.scale.max(1) as u32) * 1_000,
+                ),
+                Err(wayland_err) => match crate::capture_linux_x11::probe_display() {
+                    Ok((w, h)) => (w, h, 1_000),
+                    Err(x11_err) => {
+                        return Err(SessionError::Io(io::Error::other(format!(
+                            "{wayland_err}; X11/Xvfb fallback unavailable: {x11_err}"
+                        ))));
+                    }
+                },
+            };
         let display = DisplayInfo {
             desktop_x: 0,
             desktop_y: 0,
@@ -1009,16 +1007,9 @@ impl SyntheticHostObserver {
         )
     }
 
-    fn wait_until(
-        &self,
-        ready: impl Fn(&SyntheticObserved) -> bool,
-        timeout: Duration,
-    ) -> bool {
+    fn wait_until(&self, ready: impl Fn(&SyntheticObserved) -> bool, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let mut observed = self
-            .observed
-            .lock()
-            .expect("synthetic observer poisoned");
+        let mut observed = self.observed.lock().expect("synthetic observer poisoned");
         loop {
             if ready(&observed) {
                 return true;
@@ -3760,6 +3751,8 @@ struct StreamRestart {
     bitrate: u32,
 }
 
+#[path = "direct_path.rs"]
+mod direct_path;
 #[path = "transport_recovery.rs"]
 mod transport_recovery;
 #[cfg(test)]
@@ -3769,8 +3762,6 @@ mod transport_recovery_tests;
 mod udp_input;
 #[path = "udp_recovery.rs"]
 mod udp_recovery;
-#[path = "direct_path.rs"]
-mod direct_path;
 
 type RestartFactory = Arc<dyn Fn(&StreamRestart) -> Arc<dyn MediaSource> + Send + Sync>;
 
@@ -5111,11 +5102,15 @@ impl HostServer {
                 if let Some(error) = audio_error {
                     send_tcp_control(
                         &mut stream,
-                        ControlMessage::StreamConfigError(ferryx_rd_proto::StreamConfigurationError {
-                            request_id: 0,
-                            error_code: StreamConfigurationErrorCode::RejectedByPeer,
-                            message: format!("audio-unavailable: {error}; retrying audio capture"),
-                        }),
+                        ControlMessage::StreamConfigError(
+                            ferryx_rd_proto::StreamConfigurationError {
+                                request_id: 0,
+                                error_code: StreamConfigurationErrorCode::RejectedByPeer,
+                                message: format!(
+                                    "audio-unavailable: {error}; retrying audio capture"
+                                ),
+                            },
+                        ),
                     )?;
                 }
                 // Probe results are applied here, on the control thread, in the
@@ -6678,7 +6673,8 @@ impl HostServer {
                                         let swap_guard = tx.clone();
                                         #[cfg(target_os = "windows")]
                                         {
-                                            let rx = rx.take().expect("receiver not yet handed over");
+                                            let rx =
+                                                rx.take().expect("receiver not yet handed over");
                                             if let Some(ref stx) = swap_tx {
                                                 let _ = stx.send((rx, w, h));
                                             } else {
@@ -6716,10 +6712,14 @@ impl HostServer {
                                                 {
                                                     let display = displays
                                                         .iter()
-                                                        .find(|d| Some(&d.name) == selected_output.as_ref())
+                                                        .find(|d| {
+                                                            Some(&d.name)
+                                                                == selected_output.as_ref()
+                                                        })
                                                         .unwrap_or(selected);
                                                     let scaled = |side: u32| {
-                                                        ((u64::from(side) * u64::from(active_scale) / 1000)
+                                                        ((u64::from(side) * u64::from(active_scale)
+                                                            / 1000)
                                                             as u32
                                                             & !1)
                                                             .max(2)
@@ -6733,20 +6733,28 @@ impl HostServer {
                                                         output_name: Some(display.name.clone()),
                                                         bitrate: active_bitrate,
                                                     };
-                                                    let (ptx, prx) =
-                                                        mpsc::sync_channel(SESSION_MEDIA_QUEUE_DEPTH);
+                                                    let (ptx, prx) = mpsc::sync_channel(
+                                                        SESSION_MEDIA_QUEUE_DEPTH,
+                                                    );
                                                     if let Some(ref stx) = swap_tx {
-                                                        let _ = stx.send((prx, previous.width, previous.height));
+                                                        let _ = stx.send((
+                                                            prx,
+                                                            previous.width,
+                                                            previous.height,
+                                                        ));
                                                     } else {
                                                         media_receiver = Some(prx);
-                                                        stream_dims = (previous.width, previous.height);
+                                                        stream_dims =
+                                                            (previous.width, previous.height);
                                                     }
                                                     let restored = factory(&previous)
                                                         .start_with_capabilities(ptx, peer_caps)?;
                                                     if let Err(error) = restored.force_key_frame() {
                                                         warn!(%error, "failed to force key frame on restored media pipeline");
                                                     }
-                                                    *pipeline.lock().expect("pipeline slot poisoned") =
+                                                    *pipeline
+                                                        .lock()
+                                                        .expect("pipeline slot poisoned") =
                                                         Some(restored);
                                                     drop(swap_guard);
                                                 }
@@ -6762,7 +6770,9 @@ impl HostServer {
                                             }
                                             pending_mac = Some(PendingMacPipeline {
                                                 handle: new_handle,
-                                                receiver: rx.take().expect("receiver not yet handed over"),
+                                                receiver: rx
+                                                    .take()
+                                                    .expect("receiver not yet handed over"),
                                                 restart,
                                                 response: Some(StreamOptionsActive {
                                                     request_id: request.request_id,
@@ -7125,8 +7135,7 @@ impl SenderBudget {
     /// and derives every media payload size from it. All results are nonzero:
     /// the floor still clears the envelope plus the widest media header.
     pub fn for_udp_payload_bytes(budget: usize) -> Self {
-        let clamped_udp_budget =
-            budget.clamp(MIN_MAX_UDP_PAYLOAD_BYTES, MAX_MAX_UDP_PAYLOAD_BYTES);
+        let clamped_udp_budget = budget.clamp(MIN_MAX_UDP_PAYLOAD_BYTES, MAX_MAX_UDP_PAYLOAD_BYTES);
         let max_plaintext = clamped_udp_budget - ENCRYPTED_DATAGRAM_OVERHEAD;
         Self {
             max_udp_payload_bytes: clamped_udp_budget,
@@ -7149,12 +7158,14 @@ impl Default for SenderBudget {
 
 // The accepted range must stay inside the wire protocol's own limits.
 const _: () = assert!(
-    MAX_MAX_UDP_PAYLOAD_BYTES - ENCRYPTED_DATAGRAM_OVERHEAD
+    MAX_MAX_UDP_PAYLOAD_BYTES
+        - ENCRYPTED_DATAGRAM_OVERHEAD
         - ferryx_rd_proto::FrameParity::HEADER_SIZE
         <= MAX_VIDEO_CHUNK_BYTES
 );
 const _: () = assert!(
-    MAX_MAX_UDP_PAYLOAD_BYTES - ENCRYPTED_DATAGRAM_OVERHEAD
+    MAX_MAX_UDP_PAYLOAD_BYTES
+        - ENCRYPTED_DATAGRAM_OVERHEAD
         - ferryx_rd_proto::FrameChunk::HEADER_SIZE
         <= MAX_VIDEO_CHUNK_BYTES
 );
@@ -7165,7 +7176,8 @@ const _: () = assert!(
 // The floor must still leave a nonempty payload behind the widest header,
 // so no derived chunk size can be zero and no division can be by zero.
 const _: () = assert!(
-    MIN_MAX_UDP_PAYLOAD_BYTES - ENCRYPTED_DATAGRAM_OVERHEAD
+    MIN_MAX_UDP_PAYLOAD_BYTES
+        - ENCRYPTED_DATAGRAM_OVERHEAD
         - ferryx_rd_proto::FrameParity::HEADER_SIZE
         > 0
 );
@@ -7629,8 +7641,7 @@ impl UdpSender {
     /// cost an IDR and read as loss, which lowered the target and slowed pacing again.
     fn burst_interval(&self, bytes: usize, frame_bytes: usize) -> Duration {
         let target_rate = f64::from(self.bitrate.max(1_000_000)) * 4.0;
-        let frame_rate =
-            frame_bytes as f64 * 8.0 / (VIDEO_SEND_DEADLINE.as_secs_f64() / 2.0);
+        let frame_rate = frame_bytes as f64 * 8.0 / (VIDEO_SEND_DEADLINE.as_secs_f64() / 2.0);
         let capacity_rate =
             self.send_capacity.max(self.budget.max_udp_payload_bytes) as f64 * 8.0 / 0.002;
         let rate = target_rate.max(frame_rate).min(capacity_rate);
@@ -8211,11 +8222,13 @@ fn inject_input<E: std::fmt::Display>(
 
 fn split_packet(packet: &[u8]) -> Result<(PacketHeader, &[u8]), SessionError> {
     if packet.len() < PacketHeader::SIZE {
-        return Err(SessionError::Codec(ferryx_rd_proto::CodecError::Truncated {
-            field: "packet header",
-            needed: PacketHeader::SIZE,
-            remaining: packet.len(),
-        }));
+        return Err(SessionError::Codec(
+            ferryx_rd_proto::CodecError::Truncated {
+                field: "packet header",
+                needed: PacketHeader::SIZE,
+                remaining: packet.len(),
+            },
+        ));
     }
     let header = PacketHeader::decode(&packet[..PacketHeader::SIZE])?;
     Ok((header, &packet[PacketHeader::SIZE..]))
@@ -9542,9 +9555,11 @@ mod tests {
         let size = rx.recv(&mut datagram).unwrap();
         let (_, payload) = decipher.open_datagram(&datagram[..size]).unwrap();
         let fragment = AudioFragment::decode(&payload).unwrap();
-        let (time, pcm) =
-            ferryx_rd_proto::split_audio_source_time(&fragment.data, Capabilities::AUDIO_SOURCE_TIME)
-                .unwrap();
+        let (time, pcm) = ferryx_rd_proto::split_audio_source_time(
+            &fragment.data,
+            Capabilities::AUDIO_SOURCE_TIME,
+        )
+        .unwrap();
         assert_eq!(time, Some(123456));
         assert_eq!(pcm, &[0; 8]);
     }
@@ -9642,7 +9657,10 @@ mod tests {
         let burst = sender.burst_packets() * sender.budget.max_udp_payload_bytes;
         let bursts = frame_bytes.div_ceil(burst);
         let total = sender.burst_interval(burst, frame_bytes) * bursts as u32;
-        assert!(total <= VIDEO_SEND_DEADLINE, "paced {total:?} for a {frame_bytes} byte frame");
+        assert!(
+            total <= VIDEO_SEND_DEADLINE,
+            "paced {total:?} for a {frame_bytes} byte frame"
+        );
         // Small frames keep the gentler encoder-target pacing.
         assert_eq!(
             sender.burst_interval(burst, 1200),
@@ -9763,7 +9781,10 @@ mod tests {
         let achieved_bps = sent as f64 * 8.0 / 0.1;
         let paced_bps = burst_bytes as f64 * 8.0 / interval.as_secs_f64();
         let one_burst_per_tick_bps = burst_bytes as f64 * 8.0 / tick.as_secs_f64();
-        assert!(paced_bps > one_burst_per_tick_bps * 2.0, "test premise: rate above the old cap");
+        assert!(
+            paced_bps > one_burst_per_tick_bps * 2.0,
+            "test premise: rate above the old cap"
+        );
         assert!(
             achieved_bps > paced_bps * 0.95,
             "achieved {achieved_bps} of paced {paced_bps}"
@@ -13425,9 +13446,13 @@ mod tests {
         let factory_source = Arc::clone(&source);
         let factory: RestartFactory =
             Arc::new(move |_restart| Arc::clone(&factory_source) as Arc<dyn MediaSource>);
-        let server =
-            HostServer::bind_with_media_advertising_and_factory(config, source, Some(factory), false)
-                .unwrap();
+        let server = HostServer::bind_with_media_advertising_and_factory(
+            config,
+            source,
+            Some(factory),
+            false,
+        )
+        .unwrap();
         let tcp_addr = server.tcp_addr().unwrap();
         let server_thread = thread::spawn(move || server.serve_n(1).unwrap());
 

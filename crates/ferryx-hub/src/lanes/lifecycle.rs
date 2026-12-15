@@ -161,11 +161,17 @@ pub struct LaneLifecycleModel {
 /// A lifecycle write. `Activate` clears whatever state the row was in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LifecycleOp {
-    Pin { pinned: bool },
+    Pin {
+        pinned: bool,
+    },
     /// `reason` is what the row records for settling (migration 0058): `None` for an owner's own
     /// settle, `Some("inactivity")` / `Some("pr_merged")` for the auto-settle rule.
-    Settle { reason: Option<String> },
-    Snooze { until: Option<String> },
+    Settle {
+        reason: Option<String>,
+    },
+    Snooze {
+        until: Option<String>,
+    },
     Archive,
     Activate,
 }
@@ -228,7 +234,12 @@ impl Row {
     /// the whole page in two queries, [`one`] and [`apply`] join a single row.
     fn into_lifecycle(self, now: &str, pull_request: Option<LanePullRequest>) -> LaneLifecycle {
         let pinned_tabs: Vec<String> = serde_json::from_str(&self.pinned_tabs).unwrap_or_default();
-        let effective_state = effective_state(&self.state, self.snoozed_until.as_deref(), now, !pinned_tabs.is_empty());
+        let effective_state = effective_state(
+            &self.state,
+            self.snoozed_until.as_deref(),
+            now,
+            !pinned_tabs.is_empty(),
+        );
         LaneLifecycle {
             worktree_key: self.worktree_key,
             workspace_id: self.workspace_id,
@@ -251,7 +262,12 @@ impl Row {
 
 /// The rendered state. An expiry is computed on read, so no background job is needed to wake a
 /// snoozed row and a restart cannot leave one stuck.
-pub fn effective_state(state: &str, snoozed_until: Option<&str>, now: &str, pinned: bool) -> &'static str {
+pub fn effective_state(
+    state: &str,
+    snoozed_until: Option<&str>,
+    now: &str,
+    pinned: bool,
+) -> &'static str {
     if pinned && state != "archived" {
         return "pinned";
     }
@@ -308,19 +324,27 @@ pub async fn model(pool: &SqlitePool, now: &str) -> Result<LaneLifecycleModel> {
         }
     }
     for section in &mut sections {
-        section.rows.sort_by_key(|row| match row.effective_state.as_str() {
-            "pinned" => 0,
-            "active" | "snoozed" => 1,
-            "settled" => 2,
-            _ => 3,
-        });
+        section
+            .rows
+            .sort_by_key(|row| match row.effective_state.as_str() {
+                "pinned" => 0,
+                "active" | "snoozed" => 1,
+                "settled" => 2,
+                _ => 3,
+            });
     }
-    Ok(LaneLifecycleModel { sections, revision: total })
+    Ok(LaneLifecycleModel {
+        sections,
+        revision: total,
+    })
 }
 
 /// The model grouped as `workspaceId -> ordered worktree keys`, which is the exact input the
 /// sidebar builder orders its rows with.
-pub async fn order_by_workspace(pool: &SqlitePool, now: &str) -> Result<BTreeMap<String, Vec<String>>> {
+pub async fn order_by_workspace(
+    pool: &SqlitePool,
+    now: &str,
+) -> Result<BTreeMap<String, Vec<String>>> {
     let model = model(pool, now).await?;
     Ok(model
         .sections
@@ -328,7 +352,11 @@ pub async fn order_by_workspace(pool: &SqlitePool, now: &str) -> Result<BTreeMap
         .map(|section| {
             (
                 section.workspace_id,
-                section.rows.into_iter().map(|row| row.worktree_key).collect(),
+                section
+                    .rows
+                    .into_iter()
+                    .map(|row| row.worktree_key)
+                    .collect(),
             )
         })
         .collect())
@@ -366,19 +394,20 @@ pub async fn apply(
     now: &str,
 ) -> Result<Applied> {
     if matches!(op, LifecycleOp::Snooze { until: None }) && parse_rfc3339(now).is_none() {
-        return Err(HubError::message("now must be an RFC 3339 timestamp to calculate the default snooze"));
+        return Err(HubError::message(
+            "now must be an RFC 3339 timestamp to calculate the default snooze",
+        ));
     }
     if !valid_key(key) {
         return Err(HubError::message(format!("not a lifecycle key: {key}")));
     }
     let mut tx = pool.begin_write().await?;
     converge_managed_row(&mut tx, key, workspace_id, path).await?;
-    let current: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT revision, position FROM lane_lifecycles WHERE worktree_key = ?",
-    )
-    .bind(key)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let current: Option<(i64, i64)> =
+        sqlx::query_as("SELECT revision, position FROM lane_lifecycles WHERE worktree_key = ?")
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?;
     if let (Some(expected), Some((revision, _))) = (expected_revision, current) {
         if revision != expected {
             let row: Option<Row> = sqlx::query_as(&format!(
@@ -390,7 +419,8 @@ pub async fn apply(
             tx.commit().await?;
             return Ok(match row {
                 Some(row) => {
-                    let linked = pull_request::for_row(pool, &row.worktree_key, &row.worktree_path).await?;
+                    let linked =
+                        pull_request::for_row(pool, &row.worktree_key, &row.worktree_path).await?;
                     Applied::Stale(Box::new(row.into_lifecycle(now, linked)))
                 }
                 None => Applied::Stale(Box::new(empty_row(key, workspace_id, path, now))),
@@ -534,8 +564,8 @@ pub async fn set_pinned_tabs(
     if !valid_key(key) {
         return Err(HubError::message(format!("not a lifecycle key: {key}")));
     }
-    let encoded = serde_json::to_string(pinned_tabs)
-        .map_err(|error| HubError::message(error.to_string()))?;
+    let encoded =
+        serde_json::to_string(pinned_tabs).map_err(|error| HubError::message(error.to_string()))?;
     let mut tx = pool.begin_write().await?;
     converge_managed_row(&mut tx, key, workspace_id, path).await?;
     let position = sqlx::query_scalar::<_, Option<i64>>(
@@ -588,12 +618,11 @@ async fn converge_managed_row(
         return Ok(());
     }
     let provisional = worktree_key(workspace_id, path, None);
-    let existing: Option<String> = sqlx::query_scalar(
-        "SELECT worktree_key FROM lane_lifecycles WHERE worktree_key = ?",
-    )
-    .bind(key)
-    .fetch_optional(&mut **tx)
-    .await?;
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT worktree_key FROM lane_lifecycles WHERE worktree_key = ?")
+            .bind(key)
+            .fetch_optional(&mut **tx)
+            .await?;
     if existing.is_some() {
         // An old import could already have created the alias. The managed row owns state;
         // preserve the imported order before removing that obsolete alias.
@@ -611,12 +640,14 @@ async fn converge_managed_row(
             .execute(&mut **tx)
             .await?;
     } else {
-        sqlx::query("UPDATE lane_lifecycles SET worktree_key = ?, worktree_path = ? WHERE worktree_key = ?")
-            .bind(key)
-            .bind(path)
-            .bind(&provisional)
-            .execute(&mut **tx)
-            .await?;
+        sqlx::query(
+            "UPDATE lane_lifecycles SET worktree_key = ?, worktree_path = ? WHERE worktree_key = ?",
+        )
+        .bind(key)
+        .bind(path)
+        .bind(&provisional)
+        .execute(&mut **tx)
+        .await?;
     }
     Ok(())
 }
@@ -631,12 +662,21 @@ async fn store_order_row(
     now: &str,
 ) -> Result<()> {
     let Some(mut key) = key_for_identifier(workspace_id, identifier) else {
-        return Err(HubError::message(format!("identifier names no row: {identifier}")));
+        return Err(HubError::message(format!(
+            "identifier names no row: {identifier}"
+        )));
     };
     let mut path = if let Some(rest) = key.strip_prefix("p:") {
-        let encoded = rest.split_once('/').map(|(_, path)| path).unwrap_or_default();
+        let encoded = rest
+            .split_once('/')
+            .map(|(_, path)| path)
+            .unwrap_or_default();
         if valid_key(identifier.trim()) {
-            if is_drive_path(encoded) { encoded.to_owned() } else { format!("/{encoded}") }
+            if is_drive_path(encoded) {
+                encoded.to_owned()
+            } else {
+                format!("/{encoded}")
+            }
         } else {
             identifier_path(identifier.trim()).to_owned()
         }
@@ -650,13 +690,19 @@ async fn store_order_row(
     .bind(workspace_id)
     .fetch_all(&mut **tx)
     .await?;
-    let matched = stored.iter().find(|(stored_key, stored_path)| {
-        !path.is_empty() && stored_key.starts_with("w:")
-            && normalize_path(stored_path) == normalize_path(&path)
-    }).or_else(|| stored.iter().find(|(stored_key, _)| stored_key == &key));
+    let matched = stored
+        .iter()
+        .find(|(stored_key, stored_path)| {
+            !path.is_empty()
+                && stored_key.starts_with("w:")
+                && normalize_path(stored_path) == normalize_path(&path)
+        })
+        .or_else(|| stored.iter().find(|(stored_key, _)| stored_key == &key));
     if let Some((managed, directory)) = matched {
         key = managed.clone();
-        if !directory.is_empty() { path = directory.clone(); }
+        if !directory.is_empty() {
+            path = directory.clone();
+        }
     }
     converge_managed_row(tx, &key, workspace_id, &path).await?;
     sqlx::query(
@@ -699,7 +745,10 @@ pub async fn reconcile_identities(pool: &SqlitePool, rows: &[ListedIdentity]) ->
     let mut tx = pool.begin_write().await?;
     for row in rows {
         if !valid_key(&row.worktree_key) {
-            return Err(HubError::message(format!("not a lifecycle key: {}", row.worktree_key)));
+            return Err(HubError::message(format!(
+                "not a lifecycle key: {}",
+                row.worktree_key
+            )));
         }
         converge_managed_row(&mut tx, &row.worktree_key, &row.workspace_id, &row.path).await?;
         sqlx::query("UPDATE lane_lifecycles SET worktree_path = ? WHERE worktree_key = ?")
@@ -715,7 +764,12 @@ pub async fn reconcile_identities(pool: &SqlitePool, rows: &[ListedIdentity]) ->
 /// The server-owned section order for one workspace: `keys` become positions 0..n. Keys the
 /// server does not hold yet are created in that order, which is how the one-time import of the
 /// desktop's `localStorage` order lands.
-pub async fn reorder(pool: &SqlitePool, workspace_id: &str, keys: &[String], now: &str) -> Result<()> {
+pub async fn reorder(
+    pool: &SqlitePool,
+    workspace_id: &str,
+    keys: &[String],
+    now: &str,
+) -> Result<()> {
     let mut tx = pool.begin_write().await?;
     for (index, key) in keys.iter().enumerate() {
         if !valid_key(key) {
@@ -849,12 +903,27 @@ mod tests {
 
     #[test]
     fn a_managed_worktree_is_keyed_by_identity_and_anything_else_by_path() {
-        assert_eq!(worktree_key("ferryx", "/code/ferryx/x", Some("sidebar-polish")), "w:ferryx/sidebar-polish");
+        assert_eq!(
+            worktree_key("ferryx", "/code/ferryx/x", Some("sidebar-polish")),
+            "w:ferryx/sidebar-polish"
+        );
         // The checkout may move; the key does not.
-        assert_eq!(worktree_key("ferryx", "/elsewhere/x", Some("sidebar-polish")), "w:ferryx/sidebar-polish");
-        assert_eq!(worktree_key("ferryx", "/code/ferryx/", None), "p:ferryx/code/ferryx");
-        assert_eq!(worktree_key("ferryx", "C:\\code\\ferryx\\", None), "p:ferryx/C:/code/ferryx");
-        assert_eq!(worktree_key("ferryx", "/code/ferryx", Some("  ")), "p:ferryx/code/ferryx");
+        assert_eq!(
+            worktree_key("ferryx", "/elsewhere/x", Some("sidebar-polish")),
+            "w:ferryx/sidebar-polish"
+        );
+        assert_eq!(
+            worktree_key("ferryx", "/code/ferryx/", None),
+            "p:ferryx/code/ferryx"
+        );
+        assert_eq!(
+            worktree_key("ferryx", "C:\\code\\ferryx\\", None),
+            "p:ferryx/C:/code/ferryx"
+        );
+        assert_eq!(
+            worktree_key("ferryx", "/code/ferryx", Some("  ")),
+            "p:ferryx/code/ferryx"
+        );
         // One checkout written three ways is ONE row: the separator before the path is supplied by
         // the key itself, so a leading, trailing or doubled one is a duplicate, not a difference.
         let absolute = worktree_key("ferryx", "/code/ferryx", None);
@@ -919,23 +988,41 @@ mod tests {
         );
         // Nothing to name: dropped, never stored as a key no read could match.
         assert_eq!(key_for_identifier("ferryx", ""), None);
-        assert_eq!(key_for_identifier("ferryx", "sidebar-worktree:ferryx:ferryx:/"), None);
+        assert_eq!(
+            key_for_identifier("ferryx", "sidebar-worktree:ferryx:ferryx:/"),
+            None
+        );
     }
 
     #[test]
     fn an_expired_snooze_reads_as_active_without_a_write() {
         let now = "2026-01-02T00:00:00Z";
-        assert_eq!(effective_state("snoozed", Some("2026-01-01T23:59:59Z"), now, false), "active");
-        assert_eq!(effective_state("snoozed", Some("2026-01-03T00:00:00Z"), now, false), "snoozed");
+        assert_eq!(
+            effective_state("snoozed", Some("2026-01-01T23:59:59Z"), now, false),
+            "active"
+        );
+        assert_eq!(
+            effective_state("snoozed", Some("2026-01-03T00:00:00Z"), now, false),
+            "snoozed"
+        );
         assert_eq!(effective_state("snoozed", None, now, false), "active");
     }
 
     #[test]
     fn a_non_empty_pin_set_reads_as_pinned() {
-        assert_eq!(effective_state("active", None, "2026-01-02T00:00:00Z", true), "pinned");
-        assert_eq!(effective_state("settled", None, "2026-01-02T00:00:00Z", true), "pinned");
+        assert_eq!(
+            effective_state("active", None, "2026-01-02T00:00:00Z", true),
+            "pinned"
+        );
+        assert_eq!(
+            effective_state("settled", None, "2026-01-02T00:00:00Z", true),
+            "pinned"
+        );
         // Archiving a row outranks its pin set: an archived row stays out of the live list.
-        assert_eq!(effective_state("archived", None, "2026-01-02T00:00:00Z", true), "archived");
+        assert_eq!(
+            effective_state("archived", None, "2026-01-02T00:00:00Z", true),
+            "archived"
+        );
     }
 
     #[tokio::test]
@@ -945,9 +1032,17 @@ mod tests {
         row(&pool, "ferryx", "p:ferryx/a", 0).await;
         row(&pool, "ferryx", "p:ferryx/b", 1).await;
         row(&pool, "ferryx", "p:ferryx/c", 2).await;
-        apply(&pool, "p:ferryx/c", "ferryx", "/a", &LifecycleOp::Pin { pinned: true }, None, now)
-            .await
-            .unwrap();
+        apply(
+            &pool,
+            "p:ferryx/c",
+            "ferryx",
+            "/a",
+            &LifecycleOp::Pin { pinned: true },
+            None,
+            now,
+        )
+        .await
+        .unwrap();
         apply(
             &pool,
             "p:ferryx/a",
@@ -959,11 +1054,23 @@ mod tests {
         )
         .await
         .unwrap();
-        apply(&pool, "p:ferryx/b", "ferryx", "/c", &LifecycleOp::Archive, None, now)
-            .await
-            .unwrap();
+        apply(
+            &pool,
+            "p:ferryx/b",
+            "ferryx",
+            "/c",
+            &LifecycleOp::Archive,
+            None,
+            now,
+        )
+        .await
+        .unwrap();
         let model = model(&pool, now).await.unwrap();
-        let keys: Vec<&str> = model.sections[0].rows.iter().map(|row| row.worktree_key.as_str()).collect();
+        let keys: Vec<&str> = model.sections[0]
+            .rows
+            .iter()
+            .map(|row| row.worktree_key.as_str())
+            .collect();
         assert_eq!(keys, ["p:ferryx/c", "p:ferryx/a"]);
         assert_eq!(model.sections[0].rows[0].effective_state, "pinned");
         assert_eq!(model.sections[0].rows[1].effective_state, "settled");
@@ -975,10 +1082,35 @@ mod tests {
         let now = "2026-01-02T00:00:00Z";
         row(&pool, "ferryx", "p:ferryx/snoozed", 0).await;
         row(&pool, "ferryx", "p:ferryx/active", 1).await;
-        apply(&pool, "p:ferryx/snoozed", "ferryx", "/snoozed", &LifecycleOp::Snooze { until: Some("2026-01-03T00:00:00Z".into()) }, None, now).await.unwrap();
-        set_pinned_tabs(&pool, "p:ferryx/active", "ferryx", "/active", &["tab".into()], now).await.unwrap();
+        apply(
+            &pool,
+            "p:ferryx/snoozed",
+            "ferryx",
+            "/snoozed",
+            &LifecycleOp::Snooze {
+                until: Some("2026-01-03T00:00:00Z".into()),
+            },
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        set_pinned_tabs(
+            &pool,
+            "p:ferryx/active",
+            "ferryx",
+            "/active",
+            &["tab".into()],
+            now,
+        )
+        .await
+        .unwrap();
         let model = model(&pool, now).await.unwrap();
-        let keys: Vec<&str> = model.sections[0].rows.iter().map(|item| item.worktree_key.as_str()).collect();
+        let keys: Vec<&str> = model.sections[0]
+            .rows
+            .iter()
+            .map(|item| item.worktree_key.as_str())
+            .collect();
         assert_eq!(keys, ["p:ferryx/active", "p:ferryx/snoozed"]);
         assert_eq!(model.sections[0].rows[0].effective_state, "pinned");
     }
@@ -987,23 +1119,47 @@ mod tests {
     async fn default_snooze_is_relative_to_the_supplied_timestamp() {
         let pool = crate::storage::memory().await.unwrap();
         let now = "2020-01-01T00:00:00Z";
-        let result = apply(&pool, "p:ferryx/snoozed", "ferryx", "/snoozed", &LifecycleOp::Snooze { until: None }, None, now).await.unwrap();
-        let Applied::Written(row) = result else { panic!("first write cannot be stale"); };
-        assert_eq!(row.snoozed_until.as_deref(), Some("2020-01-02T00:00:00+00:00"));
+        let result = apply(
+            &pool,
+            "p:ferryx/snoozed",
+            "ferryx",
+            "/snoozed",
+            &LifecycleOp::Snooze { until: None },
+            None,
+            now,
+        )
+        .await
+        .unwrap();
+        let Applied::Written(row) = result else {
+            panic!("first write cannot be stale");
+        };
+        assert_eq!(
+            row.snoozed_until.as_deref(),
+            Some("2020-01-02T00:00:00+00:00")
+        );
     }
 
     #[tokio::test]
     async fn a_lifecycle_survives_reopening_the_database() {
-        let dir = std::env::temp_dir().join(format!("ferryx-lane-lifecycle-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ferryx-lane-lifecycle-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hub.sqlite");
         let now = "2026-01-02T00:00:00Z";
         {
             let pool = crate::storage::connect(&path).await.unwrap();
-            apply(&pool, "w:ferryx/polish", "ferryx", "/code/ferryx/polish", &LifecycleOp::Pin { pinned: true }, None, now)
-                .await
-                .unwrap();
+            apply(
+                &pool,
+                "w:ferryx/polish",
+                "ferryx",
+                "/code/ferryx/polish",
+                &LifecycleOp::Pin { pinned: true },
+                None,
+                now,
+            )
+            .await
+            .unwrap();
             crate::storage::close_fully(&pool).await;
         }
         let pool = crate::storage::connect(&path).await.unwrap();
@@ -1049,31 +1205,61 @@ mod tests {
             Applied::Stale(row) => assert_eq!(row.state, "settled"),
             Applied::Written(_) => panic!("a stale revision must not write"),
         }
-        assert_eq!(one(&pool, "p:ferryx/a", now).await.unwrap().unwrap().state, "settled");
+        assert_eq!(
+            one(&pool, "p:ferryx/a", now).await.unwrap().unwrap().state,
+            "settled"
+        );
     }
 
     #[tokio::test]
     async fn the_import_of_the_local_order_runs_once() {
         let pool = crate::storage::memory().await.unwrap();
         let mut order = BTreeMap::new();
-        order.insert("ferryx".to_owned(), vec!["p:ferryx/b".to_owned(), "p:ferryx/a".to_owned()]);
-        assert!(import_local_order(&pool, &order, "2026-01-02T00:00:00Z").await.unwrap());
-        assert_eq!(order_by_workspace(&pool, "2026-01-02T00:00:00Z").await.unwrap()["ferryx"], ["p:ferryx/b", "p:ferryx/a"]);
-        // A second import is refused and leaves the order the owner now has alone.
-        reorder(&pool, "ferryx", &["p:ferryx/a".into(), "p:ferryx/b".into()], "2026-01-02T00:00:00Z")
+        order.insert(
+            "ferryx".to_owned(),
+            vec!["p:ferryx/b".to_owned(), "p:ferryx/a".to_owned()],
+        );
+        assert!(import_local_order(&pool, &order, "2026-01-02T00:00:00Z")
             .await
-            .unwrap();
-        assert!(!import_local_order(&pool, &order, "2026-01-03T00:00:00Z").await.unwrap());
-        assert_eq!(order_by_workspace(&pool, "2026-01-03T00:00:00Z").await.unwrap()["ferryx"], ["p:ferryx/a", "p:ferryx/b"]);
+            .unwrap());
+        assert_eq!(
+            order_by_workspace(&pool, "2026-01-02T00:00:00Z")
+                .await
+                .unwrap()["ferryx"],
+            ["p:ferryx/b", "p:ferryx/a"]
+        );
+        // A second import is refused and leaves the order the owner now has alone.
+        reorder(
+            &pool,
+            "ferryx",
+            &["p:ferryx/a".into(), "p:ferryx/b".into()],
+            "2026-01-02T00:00:00Z",
+        )
+        .await
+        .unwrap();
+        assert!(!import_local_order(&pool, &order, "2026-01-03T00:00:00Z")
+            .await
+            .unwrap());
+        assert_eq!(
+            order_by_workspace(&pool, "2026-01-03T00:00:00Z")
+                .await
+                .unwrap()["ferryx"],
+            ["p:ferryx/a", "p:ferryx/b"]
+        );
     }
 
     #[tokio::test]
     async fn reorder_lands_positions_the_read_returns() {
         let pool = crate::storage::memory().await.unwrap();
         let now = "2026-01-02T00:00:00Z";
-        reorder(&pool, "ferryx", &["p:ferryx/b".into(), "p:ferryx/a".into()], now)
-            .await
-            .unwrap();
+        reorder(
+            &pool,
+            "ferryx",
+            &["p:ferryx/b".into(), "p:ferryx/a".into()],
+            now,
+        )
+        .await
+        .unwrap();
         let order = order_by_workspace(&pool, now).await.unwrap();
         assert_eq!(order["ferryx"], ["p:ferryx/b", "p:ferryx/a"]);
     }
@@ -1084,10 +1270,23 @@ mod tests {
     async fn importing_a_path_reuses_its_existing_managed_row() {
         let pool = crate::storage::memory().await.expect("memory database");
         let now = "2026-01-02T00:00:00Z";
-        set_pinned_tabs(&pool, "w:ferryx/managed", "ferryx", "/code/managed", &["tab".into()], now)
-            .await.expect("pin tab");
-        let order = BTreeMap::from([("ferryx".to_owned(), vec!["p:ferryx/code/managed".to_owned()])]);
-        import_local_order(&pool, &order, now).await.expect("import");
+        set_pinned_tabs(
+            &pool,
+            "w:ferryx/managed",
+            "ferryx",
+            "/code/managed",
+            &["tab".into()],
+            now,
+        )
+        .await
+        .expect("pin tab");
+        let order = BTreeMap::from([(
+            "ferryx".to_owned(),
+            vec!["p:ferryx/code/managed".to_owned()],
+        )]);
+        import_local_order(&pool, &order, now)
+            .await
+            .expect("import");
         let shown = model(&pool, now).await.expect("model");
         assert_eq!(shown.sections[0].rows.len(), 1);
         let row = &shown.sections[0].rows[0];
@@ -1102,10 +1301,33 @@ mod tests {
     async fn reordered_plain_folders_keep_unix_and_windows_directories() {
         let pool = crate::storage::memory().await.expect("memory database");
         let now = "2026-01-02T00:00:00Z";
-        reorder(&pool, "ferryx", &["p:ferryx/code/plain".into(), "p:ferryx/C:/code/plain".into()], now)
-            .await.expect("reorder");
-        assert_eq!(one(&pool, "p:ferryx/code/plain", now).await.expect("read").expect("row").worktree_path, "/code/plain");
-        assert_eq!(one(&pool, "p:ferryx/C:/code/plain", now).await.expect("read").expect("row").worktree_path, "C:/code/plain");
+        reorder(
+            &pool,
+            "ferryx",
+            &[
+                "p:ferryx/code/plain".into(),
+                "p:ferryx/C:/code/plain".into(),
+            ],
+            now,
+        )
+        .await
+        .expect("reorder");
+        assert_eq!(
+            one(&pool, "p:ferryx/code/plain", now)
+                .await
+                .expect("read")
+                .expect("row")
+                .worktree_path,
+            "/code/plain"
+        );
+        assert_eq!(
+            one(&pool, "p:ferryx/C:/code/plain", now)
+                .await
+                .expect("read")
+                .expect("row")
+                .worktree_path,
+            "C:/code/plain"
+        );
     }
 
     /// A drag rewrites the whole section; rows whose position and path are unchanged must keep
@@ -1113,10 +1335,18 @@ mod tests {
     #[tokio::test]
     async fn reorder_leaves_unmoved_rows_untouched_and_still_backfills_paths() {
         let pool = crate::storage::memory().await.expect("memory database");
-        let (t1, t2, t3) = ("2026-01-02T00:00:00Z", "2026-01-03T00:00:00Z", "2026-01-04T00:00:00Z");
+        let (t1, t2, t3) = (
+            "2026-01-02T00:00:00Z",
+            "2026-01-03T00:00:00Z",
+            "2026-01-04T00:00:00Z",
+        );
         let (a, b, c) = ("p:ferryx/code/a", "p:ferryx/code/b", "p:ferryx/code/c");
-        reorder(&pool, "ferryx", &[a.into(), b.into(), c.into()], t1).await.expect("seed");
-        reorder(&pool, "ferryx", &[a.into(), c.into(), b.into()], t2).await.expect("swap");
+        reorder(&pool, "ferryx", &[a.into(), b.into(), c.into()], t1)
+            .await
+            .expect("seed");
+        reorder(&pool, "ferryx", &[a.into(), c.into(), b.into()], t2)
+            .await
+            .expect("swap");
         let read = |key: &'static str| {
             let pool = pool.clone();
             async move { one(&pool, key, t3).await.expect("read").expect("row") }
@@ -1125,15 +1355,28 @@ mod tests {
         assert_eq!((ra.revision, ra.position), (1, 0));
         assert_eq!((rb.revision, rb.position), (2, 2));
         assert_eq!((rc.revision, rc.position), (2, 1));
-        let updated: String = sqlx::query_scalar("SELECT updated_at FROM lane_lifecycles WHERE worktree_key = ?")
-            .bind(a).fetch_one(&pool).await.expect("updated_at");
+        let updated: String =
+            sqlx::query_scalar("SELECT updated_at FROM lane_lifecycles WHERE worktree_key = ?")
+                .bind(a)
+                .fetch_one(&pool)
+                .await
+                .expect("updated_at");
         assert_eq!(updated, t1);
         // A row stored without a path keeps its position but must still gain the directory.
         row(&pool, "ferryx", "p:ferryx/code/d", 3).await;
-        reorder(&pool, "ferryx", &[a.into(), c.into(), b.into(), "p:ferryx/code/d".into()], t3)
-            .await.expect("backfill");
+        reorder(
+            &pool,
+            "ferryx",
+            &[a.into(), c.into(), b.into(), "p:ferryx/code/d".into()],
+            t3,
+        )
+        .await
+        .expect("backfill");
         let rd = read("p:ferryx/code/d").await;
-        assert_eq!((rd.worktree_path.as_str(), rd.revision, rd.position), ("/code/d", 2, 3));
+        assert_eq!(
+            (rd.worktree_path.as_str(), rd.revision, rd.position),
+            ("/code/d", 2, 3)
+        );
         assert_eq!(read(a).await.revision, 1);
     }
 
@@ -1142,9 +1385,16 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let now = "2026-01-02T00:00:00Z";
         let key = worktree_key("ferryx", "/code/ferryx/polish", Some("polish"));
-        let row = set_pinned_tabs(&pool, &key, "ferryx", "/code/ferryx/polish", &["tab-1".into()], now)
-            .await
-            .unwrap();
+        let row = set_pinned_tabs(
+            &pool,
+            &key,
+            "ferryx",
+            "/code/ferryx/polish",
+            &["tab-1".into()],
+            now,
+        )
+        .await
+        .unwrap();
         assert_eq!(row.pinned_tabs, ["tab-1"]);
         assert_eq!(row.effective_state, "pinned");
         // Unpinning the last tab drops the row back to its stored state.

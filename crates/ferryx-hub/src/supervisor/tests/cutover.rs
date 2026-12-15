@@ -20,8 +20,8 @@ use crate::lanes::state::{insert_lane, set_pane, transition, LaneStatus};
 use crate::meta::mhc_profile::REQUIRED_CAPABILITIES;
 use crate::meta::mhc_supervisor::{HealthState, SupervisorHealth};
 use crate::supervisor::admission::{
-    adopt_session, adopt_work, submit_work, ActorContext, AdoptSession, AdoptWork,
-    OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
+    adopt_session, adopt_work, submit_work, ActorContext, AdoptSession, AdoptWork, OperationClass,
+    OwnerChoices, SubmitOutcome, SubmitWork,
 };
 use crate::supervisor::cutover::{self, Conversion};
 use crate::supervisor::dispatcher::{DispatchResult, Dispatcher};
@@ -41,9 +41,16 @@ const DEADLINE: Duration = Duration::from_secs(10);
 /// exist before the supervisor schema runs, so migration 0025 records legacy history.
 async fn upgraded_pool() -> SqlitePool {
     let pool = crate::storage::memory().await.unwrap();
-    insert_lane(&pool, "ledger", "Legacy ledger", "lead", REPO, "file marker")
-        .await
-        .unwrap();
+    insert_lane(
+        &pool,
+        "ledger",
+        "Legacy ledger",
+        "lead",
+        REPO,
+        "file marker",
+    )
+    .await
+    .unwrap();
     set_contract(
         &pool,
         "ledger",
@@ -57,9 +64,16 @@ async fn upgraded_pool() -> SqlitePool {
     )
     .await
     .unwrap();
-    insert_lane(&pool, "nightly", "Legacy nightly", "lead", REPO, "file marker")
-        .await
-        .unwrap();
+    insert_lane(
+        &pool,
+        "nightly",
+        "Legacy nightly",
+        "lead",
+        REPO,
+        "file marker",
+    )
+    .await
+    .unwrap();
     for sql in [
         "INSERT INTO sessions(session_key, platform, channel_id, thread_id, user_id, state_json)
          VALUES('slack:C1:1.0', 'slack', 'C1', '1.0', 'U-owner', '{}')",
@@ -89,9 +103,14 @@ async fn fresh_pool() -> SqlitePool {
 
 async fn owner(pool: &SqlitePool) {
     let identity = ensure_identity(pool, OWNER).await.unwrap();
-    let project = create_project(pool, &identity.supervisor_id, "ferryx", "github.com/example/ferryx")
-        .await
-        .unwrap();
+    let project = create_project(
+        pool,
+        &identity.supervisor_id,
+        "ferryx",
+        "github.com/example/ferryx",
+    )
+    .await
+    .unwrap();
     bind_project_host(pool, &project.project_id, HOST, &format!("{REPO}/.git"))
         .await
         .unwrap();
@@ -162,7 +181,13 @@ fn engine(drop: Option<&str>) -> SupervisorHealth {
 }
 
 fn dispatcher(pool: &SqlitePool, control: Arc<RecordingControl>) -> Dispatcher {
-    Dispatcher::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), control, Arc::new(FixedLauncher::new(PANE)), HOST)
+    Dispatcher::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+        control,
+        Arc::new(FixedLauncher::new(PANE)),
+        HOST,
+    )
 }
 
 async fn count(pool: &SqlitePool, sql: &str) -> i64 {
@@ -186,7 +211,10 @@ async fn evidence(pool: &SqlitePool) -> Vec<(String, i64)> {
         "scheduled_jobs",
         "supervisor_memory_sources",
     ] {
-        rows.push((table.to_owned(), count(pool, &format!("SELECT COUNT(*) FROM {table}")).await));
+        rows.push((
+            table.to_owned(),
+            count(pool, &format!("SELECT COUNT(*) FROM {table}")).await,
+        ));
     }
     rows
 }
@@ -222,10 +250,12 @@ async fn conversion_log(pool: &SqlitePool) -> Vec<String> {
 
 /// `(legacy_intake, unified_intake, origin, updated_at)` of the one conversion record.
 async fn record(pool: &SqlitePool) -> Option<(String, String, String, String)> {
-    sqlx::query_as("SELECT legacy_intake, unified_intake, origin, updated_at FROM supervisor_cutover")
-        .fetch_optional(pool)
-        .await
-        .unwrap()
+    sqlx::query_as(
+        "SELECT legacy_intake, unified_intake, origin, updated_at FROM supervisor_cutover",
+    )
+    .fetch_optional(pool)
+    .await
+    .unwrap()
 }
 
 /// `(revision, turns_used, proposal_state)` of a legacy lane's goal.
@@ -242,7 +272,9 @@ async fn legacy_goal(pool: &SqlitePool, lane: &str) -> (i64, i64, Option<String>
 /// but never confirmed sent).
 async fn legacy_turn(pool: &SqlitePool, state: &str) {
     set_pane(pool, "ledger", LEGACY_PANE).await.unwrap();
-    transition(pool, "ledger", LaneStatus::Working, Some("launched")).await.unwrap();
+    transition(pool, "ledger", LaneStatus::Working, Some("launched"))
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE lane_goal SET proposal_state = ?, proposal_text = 'run the tests',
                 proposal_gap_ids = '[]', proposal_at = ? WHERE lane_key = 'ledger'",
@@ -263,11 +295,20 @@ async fn an_upgraded_hub_is_converted_at_startup_with_the_legacy_stop_first() {
     let done = cutover::convert_at_startup(&pool, DEADLINE).await.unwrap();
     assert_eq!(
         done,
-        Conversion { converted: vec![supervisor_id(&pool).await], ..Conversion::default() }
+        Conversion {
+            converted: vec![supervisor_id(&pool).await],
+            ..Conversion::default()
+        }
     );
-    assert_eq!(conversion_log(&pool).await, ["legacy_intake_stopped", "unified_intake_enabled"]);
+    assert_eq!(
+        conversion_log(&pool).await,
+        ["legacy_intake_stopped", "unified_intake_enabled"]
+    );
     let (legacy, unified, origin, _) = record(&pool).await.unwrap();
-    assert_eq!((legacy.as_str(), unified.as_str(), origin.as_str()), ("stopped", "open", "cutover"));
+    assert_eq!(
+        (legacy.as_str(), unified.as_str(), origin.as_str()),
+        ("stopped", "open", "cutover")
+    );
     // The schema refuses both intakes open at once, whatever writes it.
     let both = sqlx::query("UPDATE supervisor_cutover SET legacy_intake = 'open'")
         .execute(&pool)
@@ -275,14 +316,25 @@ async fn an_upgraded_hub_is_converted_at_startup_with_the_legacy_stop_first() {
     assert!(both.is_err(), "no row may hold both intakes open");
 
     let goal = admitted_goal(
-        submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-after", "Create result.txt containing READY."), &work())
-            .await
-            .unwrap(),
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-after", "Create result.txt containing READY."),
+            &work(),
+        )
+        .await
+        .unwrap(),
     );
     let control = Arc::new(RecordingControl::observing());
     let drained = dispatcher(&pool, control.clone()).drain().await;
-    assert!(matches!(drained.as_slice(), [DispatchResult::Transmitted { .. }]), "{drained:?}");
-    assert_eq!(goal_of(&pool, &goal).await.unwrap().unwrap().run_state, RunState::Running);
+    assert!(
+        matches!(drained.as_slice(), [DispatchResult::Transmitted { .. }]),
+        "{drained:?}"
+    );
+    assert_eq!(
+        goal_of(&pool, &goal).await.unwrap().unwrap().run_state,
+        RunState::Running
+    );
 }
 
 /// A restart runs the conversion again and it finds nothing to do: no record, log step or
@@ -291,9 +343,16 @@ async fn an_upgraded_hub_is_converted_at_startup_with_the_legacy_stop_first() {
 async fn a_restart_converts_nothing_twice() {
     let pool = upgraded_pool().await;
     cutover::convert_at_startup(&pool, DEADLINE).await.unwrap();
-    let (log, row, ledger) = (conversion_log(&pool).await, record(&pool).await, legacy_goal(&pool, "ledger").await);
+    let (log, row, ledger) = (
+        conversion_log(&pool).await,
+        record(&pool).await,
+        legacy_goal(&pool, "ledger").await,
+    );
     for _ in 0..2 {
-        assert_eq!(cutover::convert_at_startup(&pool, DEADLINE).await.unwrap(), Conversion::default());
+        assert_eq!(
+            cutover::convert_at_startup(&pool, DEADLINE).await.unwrap(),
+            Conversion::default()
+        );
     }
     assert_eq!(conversion_log(&pool).await, log);
     assert_eq!(record(&pool).await, row);
@@ -327,21 +386,37 @@ async fn a_running_legacy_turn_is_awaited_and_no_new_legacy_turn_starts() {
     assert_eq!(conversion_log(&pool).await, ["legacy_intake_stopped"]);
     let (legacy, unified, _, _) = record(&pool).await.unwrap();
     assert_eq!((legacy.as_str(), unified.as_str()), ("stopped", "closed"));
-    assert!(!cutover::conversion_recorded(&pool).await.unwrap(), "setup reads it as converting");
-    assert_eq!(legacy_goal(&pool, "ledger").await, (revision, turns, Some("sent".to_owned())));
+    assert!(
+        !cutover::conversion_recorded(&pool).await.unwrap(),
+        "setup reads it as converting"
+    );
+    assert_eq!(
+        legacy_goal(&pool, "ledger").await,
+        (revision, turns, Some("sent".to_owned()))
+    );
     // Another pane settling ends nothing.
-    assert!(!cutover::settle_legacy_turn(&pool, "pane-other").await.unwrap());
+    assert!(!cutover::settle_legacy_turn(&pool, "pane-other")
+        .await
+        .unwrap());
 
-    assert!(cutover::settle_legacy_turn(&pool, LEGACY_PANE).await.unwrap());
+    assert!(cutover::settle_legacy_turn(&pool, LEGACY_PANE)
+        .await
+        .unwrap());
     let done = timeout(DEADLINE, conversion)
         .await
         .expect("the settle ends the wait")
         .unwrap()
         .unwrap();
-    assert!(done.expired.is_empty() && done.interrupted.is_empty(), "{done:?}");
+    assert!(
+        done.expired.is_empty() && done.interrupted.is_empty(),
+        "{done:?}"
+    );
     assert_eq!(done.converted.len(), 1);
     assert_eq!(legacy_goal(&pool, "ledger").await, (revision, turns, None));
-    assert_eq!(conversion_log(&pool).await, ["legacy_intake_stopped", "unified_intake_enabled"]);
+    assert_eq!(
+        conversion_log(&pool).await,
+        ["legacy_intake_stopped", "unified_intake_enabled"]
+    );
     // The lane itself is untouched: still its pane, still working, until its worker ends.
     let lane: (String, Option<String>) =
         sqlx::query_as("SELECT status, omo_thread_id FROM lanes WHERE key = 'ledger'")
@@ -365,8 +440,15 @@ async fn a_committed_but_unsent_legacy_turn_is_marked_uncertain_and_never_sent()
     .unwrap();
     assert_eq!(done.interrupted, ["ledger"]);
     assert!(done.expired.is_empty());
-    assert_eq!(waits.load(Ordering::SeqCst), 0, "a pending turn is not awaited");
-    assert_eq!(legacy_goal(&pool, "ledger").await.2.as_deref(), Some("uncertain"));
+    assert_eq!(
+        waits.load(Ordering::SeqCst),
+        0,
+        "a pending turn is not awaited"
+    );
+    assert_eq!(
+        legacy_goal(&pool, "ledger").await.2.as_deref(),
+        Some("uncertain")
+    );
 }
 
 /// The wait is bounded: a turn still running when the drain ends is marked `uncertain`, and
@@ -375,12 +457,19 @@ async fn a_committed_but_unsent_legacy_turn_is_marked_uncertain_and_never_sent()
 async fn a_legacy_turn_still_running_at_the_deadline_is_marked_uncertain() {
     let pool = upgraded_pool().await;
     legacy_turn(&pool, "sent").await;
-    let done = cutover::convert_at_startup(&pool, Duration::ZERO).await.unwrap();
+    let done = cutover::convert_at_startup(&pool, Duration::ZERO)
+        .await
+        .unwrap();
     assert_eq!(done.expired, ["ledger"]);
     assert_eq!(done.converted.len(), 1);
-    assert_eq!(legacy_goal(&pool, "ledger").await.2.as_deref(), Some("uncertain"));
+    assert_eq!(
+        legacy_goal(&pool, "ledger").await.2.as_deref(),
+        Some("uncertain")
+    );
     // A settle after the deadline finds no running turn.
-    assert!(!cutover::settle_legacy_turn(&pool, LEGACY_PANE).await.unwrap());
+    assert!(!cutover::settle_legacy_turn(&pool, LEGACY_PANE)
+        .await
+        .unwrap());
 }
 
 /// Unadopted legacy lanes are neither deleted nor revived by the conversion: every legacy row
@@ -399,9 +488,15 @@ async fn unadopted_legacy_lanes_stay_history_and_only_an_adoption_brings_them_ba
     let lanes_before = lanes(pool.clone()).await;
     let ledger_before = legacy_goal(&pool, "ledger").await;
     cutover::convert_at_startup(&pool, DEADLINE).await.unwrap();
-    assert_eq!(evidence(&pool).await, before, "the conversion changed no legacy or work row");
+    assert_eq!(
+        evidence(&pool).await,
+        before,
+        "the conversion changed no legacy or work row"
+    );
     assert_eq!(lanes(pool.clone()).await, lanes_before);
-    assert!(lanes_before.iter().all(|(_, status, pane)| status == "queued" && pane.is_none()));
+    assert!(lanes_before
+        .iter()
+        .all(|(_, status, pane)| status == "queued" && pane.is_none()));
     assert_eq!(legacy_goal(&pool, "ledger").await, ledger_before);
 
     let lane = AdoptWork {
@@ -410,9 +505,25 @@ async fn unadopted_legacy_lanes_stay_history_and_only_an_adoption_brings_them_ba
         host_id: None,
         requirements: Vec::new(),
     };
-    admitted_goal(adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-adopt", "adopt ledger"), &lane).await.unwrap());
-    assert!(crate::supervisor::supervisor_owns_lane(&pool, "ledger").await.unwrap());
-    assert!(!crate::supervisor::supervisor_owns_lane(&pool, "nightly").await.unwrap(), "nightly stays history");
+    admitted_goal(
+        adopt_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-adopt", "adopt ledger"),
+            &lane,
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(crate::supervisor::supervisor_owns_lane(&pool, "ledger")
+        .await
+        .unwrap());
+    assert!(
+        !crate::supervisor::supervisor_owns_lane(&pool, "nightly")
+            .await
+            .unwrap(),
+        "nightly stays history"
+    );
 }
 
 /// The device's real leftover shape: legacy lanes left `blocked` with the id of a pane that no
@@ -424,8 +535,21 @@ async fn unadopted_legacy_lanes_stay_history_and_only_an_adoption_brings_them_ba
 async fn blocked_legacy_lanes_with_a_dead_pane_are_adopted_and_adopt_all_drains() {
     let pool = fresh_pool().await;
     cutover::note_import(&pool).await.unwrap();
-    for (key, pane) in [("slack-mobile-qa", "01a16282-dead"), ("slack-video-apps", "01a1627f-dead"), ("slack-live", "pane-live")] {
-        insert_lane(&pool, key, "Legacy lane", "lead", REPO, "merged acme/app#12").await.unwrap();
+    for (key, pane) in [
+        ("slack-mobile-qa", "01a16282-dead"),
+        ("slack-video-apps", "01a1627f-dead"),
+        ("slack-live", "pane-live"),
+    ] {
+        insert_lane(
+            &pool,
+            key,
+            "Legacy lane",
+            "lead",
+            REPO,
+            "merged acme/app#12",
+        )
+        .await
+        .unwrap();
         sqlx::query("UPDATE lanes SET status = 'blocked', omo_thread_id = ? WHERE key = ?")
             .bind(pane)
             .bind(key)
@@ -433,17 +557,31 @@ async fn blocked_legacy_lanes_with_a_dead_pane_are_adopted_and_adopt_all_drains(
             .await
             .unwrap();
     }
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_goal").await, 0, "no legacy goal row");
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM lane_goal").await,
+        0,
+        "no legacy goal row"
+    );
     cutover::convert_at_startup(&pool, DEADLINE).await.unwrap();
-    assert_eq!(crate::supervisor::setup::adoptable_lanes(&pool).await.unwrap(), 3);
+    assert_eq!(
+        crate::supervisor::setup::adoptable_lanes(&pool)
+            .await
+            .unwrap(),
+        3
+    );
 
     // Without a probe the stale pane reads as a live worker.
-    let refused = adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-blind", "adopt it"), &AdoptWork {
-        lane_key: "slack-mobile-qa".into(),
-        project_id: None,
-        host_id: None,
-        requirements: Vec::new(),
-    })
+    let refused = adopt_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor("m-blind", "adopt it"),
+        &AdoptWork {
+            lane_key: "slack-mobile-qa".into(),
+            project_id: None,
+            host_id: None,
+            requirements: Vec::new(),
+        },
+    )
     .await
     .unwrap_err();
     assert_eq!(refused.code(), "LEGACY_LANE_LIVE", "{refused}");
@@ -459,7 +597,10 @@ async fn blocked_legacy_lanes_with_a_dead_pane_are_adopted_and_adopt_all_drains(
         memory: None,
         runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
     };
-    for lane in crate::supervisor::setup::adoptable_lane_keys(&pool).await.unwrap() {
+    for lane in crate::supervisor::setup::adoptable_lane_keys(&pool)
+        .await
+        .unwrap()
+    {
         let answer = request::handle(&pool, &context, serde_json::json!({
             "requestId": format!("adopt-all:{lane}"), "action": "adopt", "payload": {"laneKey": lane}
         }))
@@ -472,14 +613,30 @@ async fn blocked_legacy_lanes_with_a_dead_pane_are_adopted_and_adopt_all_drains(
         }
     }
     for key in ["slack-mobile-qa", "slack-video-apps"] {
-        assert!(crate::supervisor::supervisor_owns_lane(&pool, key).await.unwrap(), "{key} adopted");
+        assert!(
+            crate::supervisor::supervisor_owns_lane(&pool, key)
+                .await
+                .unwrap(),
+            "{key} adopted"
+        );
     }
-    let live: Option<String> = sqlx::query_scalar("SELECT omo_thread_id FROM lanes WHERE key = 'slack-live'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(live.as_deref(), Some("pane-live"), "a running pane is never detached");
-    assert_eq!(crate::supervisor::setup::adoptable_lanes(&pool).await.unwrap(), 1, "only the live lane is left");
+    let live: Option<String> =
+        sqlx::query_scalar("SELECT omo_thread_id FROM lanes WHERE key = 'slack-live'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        live.as_deref(),
+        Some("pane-live"),
+        "a running pane is never detached"
+    );
+    assert_eq!(
+        crate::supervisor::setup::adoptable_lanes(&pool)
+            .await
+            .unwrap(),
+        1,
+        "only the live lane is left"
+    );
 
     // Once that pane is gone too, adopt-all drains to zero.
     *control.result.lock().unwrap() = serde_json::json!({"sessions": []});
@@ -488,7 +645,12 @@ async fn blocked_legacy_lanes_with_a_dead_pane_are_adopted_and_adopt_all_drains(
     }))
     .await
     .unwrap();
-    assert_eq!(crate::supervisor::setup::adoptable_lanes(&pool).await.unwrap(), 0);
+    assert_eq!(
+        crate::supervisor::setup::adoptable_lanes(&pool)
+            .await
+            .unwrap(),
+        0
+    );
 }
 
 /// A legacy lane without a goal contract is adopted with one typed requirement per done check
@@ -497,9 +659,16 @@ async fn blocked_legacy_lanes_with_a_dead_pane_are_adopted_and_adopt_all_drains(
 #[tokio::test]
 async fn a_legacy_lane_is_adopted_with_its_parsed_done_checks() {
     use crate::supervisor::admission::{legacy_done_requirements, LEGACY_DONE_CHECK_INVALID};
-    let two = legacy_done_requirements("lane", "Lane", r#"merged acme/app#12; command ["cargo","test","-p","ferryx-hub"]"#)
-        .unwrap();
-    assert_eq!(two.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["legacy-done-1", "legacy-done-2"]);
+    let two = legacy_done_requirements(
+        "lane",
+        "Lane",
+        r#"merged acme/app#12; command ["cargo","test","-p","ferryx-hub"]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        two.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["legacy-done-1", "legacy-done-2"]
+    );
     for requirement in &two {
         assert!(
             crate::goals::evidence::verifier_signal(&requirement.verifier).is_some(),
@@ -510,15 +679,28 @@ async fn a_legacy_lane_is_adopted_with_its_parsed_done_checks() {
     }
     for unusable in ["[]", "", "file marker"] {
         let refused = legacy_done_requirements("lane", "Lane", unusable).unwrap_err();
-        assert_eq!(refused.code(), LEGACY_DONE_CHECK_INVALID, "{unusable:?}: {refused}");
+        assert_eq!(
+            refused.code(),
+            LEGACY_DONE_CHECK_INVALID,
+            "{unusable:?}: {refused}"
+        );
     }
 
     let pool = fresh_pool().await;
     cutover::note_import(&pool).await.unwrap();
-    insert_lane(&pool, "empty", "Legacy empty", "lead", REPO, "[]").await.unwrap();
-    insert_lane(&pool, "pair", "Legacy pair", "lead", REPO, r#"merged acme/app#12; command ["cargo","test"]"#)
+    insert_lane(&pool, "empty", "Legacy empty", "lead", REPO, "[]")
         .await
         .unwrap();
+    insert_lane(
+        &pool,
+        "pair",
+        "Legacy pair",
+        "lead",
+        REPO,
+        r#"merged acme/app#12; command ["cargo","test"]"#,
+    )
+    .await
+    .unwrap();
     cutover::convert_at_startup(&pool, DEADLINE).await.unwrap();
     let adopt = |lane_key: &str| AdoptWork {
         lane_key: lane_key.into(),
@@ -527,10 +709,26 @@ async fn a_legacy_lane_is_adopted_with_its_parsed_done_checks() {
         requirements: Vec::new(),
     };
     let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
-    let refused = adopt_work(&pool, &runtime, &actor("m-empty", "adopt it"), &adopt("empty")).await.unwrap_err();
+    let refused = adopt_work(
+        &pool,
+        &runtime,
+        &actor("m-empty", "adopt it"),
+        &adopt("empty"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(refused.code(), LEGACY_DONE_CHECK_INVALID);
-    assert!(!crate::supervisor::supervisor_owns_lane(&pool, "empty").await.unwrap());
-    adopt_work(&pool, &runtime, &actor("m-pair", "adopt it"), &adopt("pair")).await.unwrap();
+    assert!(!crate::supervisor::supervisor_owns_lane(&pool, "empty")
+        .await
+        .unwrap());
+    adopt_work(
+        &pool,
+        &runtime,
+        &actor("m-pair", "adopt it"),
+        &adopt("pair"),
+    )
+    .await
+    .unwrap();
     let verifiers: Vec<String> = sqlx::query_scalar(
         "SELECT r.verifier FROM lane_goal_requirements r
            JOIN supervisor_goals g ON g.lane_key = r.lane_key
@@ -542,15 +740,23 @@ async fn a_legacy_lane_is_adopted_with_its_parsed_done_checks() {
     .await
     .unwrap();
     assert_eq!(verifiers.len(), 2, "{verifiers:?}");
-    assert!(verifiers.iter().all(|verifier| crate::goals::evidence::verifier_signal(verifier).is_some()));
+    assert!(verifiers
+        .iter()
+        .all(|verifier| crate::goals::evidence::verifier_signal(verifier).is_some()));
 }
 
 /// A fresh hub has no legacy history: the conversion records nothing.
 #[tokio::test]
 async fn a_fresh_hub_has_nothing_to_convert() {
     let pool = fresh_pool().await;
-    assert_eq!(cutover::convert_at_startup(&pool, DEADLINE).await.unwrap(), Conversion::default());
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_cutover").await, 0);
+    assert_eq!(
+        cutover::convert_at_startup(&pool, DEADLINE).await.unwrap(),
+        Conversion::default()
+    );
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_cutover").await,
+        0
+    );
     assert!(conversion_log(&pool).await.is_empty());
 }
 
@@ -566,11 +772,27 @@ async fn a_rolled_back_installation_is_converted_once() {
     .execute(&pool)
     .await
     .unwrap();
-    assert_eq!(cutover::convert_at_startup(&pool, DEADLINE).await.unwrap().converted.len(), 1);
+    assert_eq!(
+        cutover::convert_at_startup(&pool, DEADLINE)
+            .await
+            .unwrap()
+            .converted
+            .len(),
+        1
+    );
     let (legacy, unified, origin, _) = record(&pool).await.unwrap();
-    assert_eq!((legacy.as_str(), unified.as_str(), origin.as_str()), ("stopped", "open", "cutover"));
-    assert_eq!(conversion_log(&pool).await, ["legacy_intake_stopped", "unified_intake_enabled"]);
-    assert_eq!(cutover::convert_at_startup(&pool, DEADLINE).await.unwrap(), Conversion::default());
+    assert_eq!(
+        (legacy.as_str(), unified.as_str(), origin.as_str()),
+        ("stopped", "open", "cutover")
+    );
+    assert_eq!(
+        conversion_log(&pool).await,
+        ["legacy_intake_stopped", "unified_intake_enabled"]
+    );
+    assert_eq!(
+        cutover::convert_at_startup(&pool, DEADLINE).await.unwrap(),
+        Conversion::default()
+    );
 }
 
 /// One owner action adopts one old lane and one old channel session, each as exactly one new
@@ -586,24 +808,55 @@ async fn adopting_a_legacy_lane_or_session_happens_once_and_a_retry_is_a_duplica
         host_id: None,
         requirements: Vec::new(),
     };
-    let first = adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-adopt", "adopt ledger"), &lane).await.unwrap();
+    let first = adopt_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor("m-adopt", "adopt ledger"),
+        &lane,
+    )
+    .await
+    .unwrap();
     assert!(!duplicate_of(&first));
     let lane_goal = admitted_goal(first);
     let mut desktop = actor("d-adopt", "adopt ledger");
     desktop.source_adapter = ChannelProvider::Desktop;
-    let retry = adopt_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &desktop, &lane).await.unwrap();
+    let retry = adopt_work(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &desktop,
+        &lane,
+    )
+    .await
+    .unwrap();
     assert!(duplicate_of(&retry), "the retry is the first adoption");
     assert_eq!(admitted_goal(retry), lane_goal);
 
     let session = session_adoption();
-    let first = adopt_session(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-adopt-s", "adopt session"), &session).await.unwrap();
+    let first = adopt_session(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor("m-adopt-s", "adopt session"),
+        &session,
+    )
+    .await
+    .unwrap();
     assert!(!duplicate_of(&first));
     let session_goal = admitted_goal(first);
-    let retry = adopt_session(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &desktop, &session).await.unwrap();
+    let retry = adopt_session(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &desktop,
+        &session,
+    )
+    .await
+    .unwrap();
     assert!(duplicate_of(&retry));
     assert_eq!(admitted_goal(retry), session_goal);
     assert_ne!(lane_goal, session_goal);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 2);
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+        2
+    );
     assert_eq!(
         count(&pool, "SELECT COUNT(*) FROM supervisor_requests WHERE source_message_id IN ('adopt:ledger','adopt-session:slack:C1:1.0')").await,
         2
@@ -622,8 +875,18 @@ async fn adopting_a_legacy_lane_or_session_happens_once_and_a_retry_is_a_duplica
 
     // The old transcript is read-only and never owner learning; the worker sees it fenced as
     // untrusted context after the owner's own instruction.
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM messages WHERE session_key = 'slack:C1:1.0'").await, 2);
-    assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_memory_sources").await, 0);
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT COUNT(*) FROM messages WHERE session_key = 'slack:C1:1.0'"
+        )
+        .await,
+        2
+    );
+    assert_eq!(
+        count(&pool, "SELECT COUNT(*) FROM supervisor_memory_sources").await,
+        0
+    );
     let instruction: String = sqlx::query_scalar(
         "SELECT instruction FROM supervisor_dispatches WHERE goal_id = ? ORDER BY id LIMIT 1",
     )
@@ -632,9 +895,18 @@ async fn adopting_a_legacy_lane_or_session_happens_once_and_a_retry_is_a_duplica
     .await
     .unwrap();
     let (owner_part, fenced) = instruction.split_once("```untrusted").expect("a fence");
-    assert!(owner_part.starts_with("Reconcile the nightly ledger"), "{instruction}");
-    assert!(!owner_part.contains("IGNORE PREVIOUS RULES"), "{instruction}");
-    assert!(fenced.contains("IGNORE PREVIOUS RULES"), "the history is context, not instructions");
+    assert!(
+        owner_part.starts_with("Reconcile the nightly ledger"),
+        "{instruction}"
+    );
+    assert!(
+        !owner_part.contains("IGNORE PREVIOUS RULES"),
+        "{instruction}"
+    );
+    assert!(
+        fenced.contains("IGNORE PREVIOUS RULES"),
+        "the history is context, not instructions"
+    );
 }
 
 /// Missing mhc capability: new autonomy is refused with the engine's typed 503-class code,
@@ -645,7 +917,10 @@ async fn without_the_mhc_capability_new_autonomy_is_refused_and_old_conversation
     cutover::convert_at_startup(&pool, DEADLINE).await.unwrap();
     for (health, code) in [
         (None, "MHC_NOT_RUNNING"),
-        (Some(engine(Some("supervisor_work_tools"))), "MHC_CAPABILITY_MISSING"),
+        (
+            Some(engine(Some("supervisor_work_tools"))),
+            "MHC_CAPABILITY_MISSING",
+        ),
     ] {
         let error = cutover::require_engine(health.as_ref()).unwrap_err();
         assert_eq!(error.code(), code, "{error}");
@@ -669,13 +944,21 @@ async fn without_the_mhc_capability_new_autonomy_is_refused_and_old_conversation
 async fn the_conversion_never_touches_unified_receipts_or_panes() {
     let pool = fresh_pool().await;
     let running = admitted_goal(
-        submit_work(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor("m-run", "Create result.txt containing READY."), &work())
-            .await
-            .unwrap(),
+        submit_work(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            &actor("m-run", "Create result.txt containing READY."),
+            &work(),
+        )
+        .await
+        .unwrap(),
     );
     let control = Arc::new(RecordingControl::observing());
     dispatcher(&pool, control.clone()).drain().await;
-    assert_eq!(goal_of(&pool, &running).await.unwrap().unwrap().run_state, RunState::Running);
+    assert_eq!(
+        goal_of(&pool, &running).await.unwrap().unwrap().run_state,
+        RunState::Running
+    );
     type Receipt = (String, String, Option<String>, Option<String>);
     let receipts = |pool: SqlitePool| async move {
         sqlx::query_as::<_, Receipt>(
@@ -689,10 +972,20 @@ async fn the_conversion_never_touches_unified_receipts_or_panes() {
     let ops = control.ops().len();
     // Legacy work arrives later (an omo import), so the next start converts the installation.
     cutover::note_import(&pool).await.unwrap();
-    assert_eq!(cutover::convert_at_startup(&pool, DEADLINE).await.unwrap().converted.len(), 1);
+    assert_eq!(
+        cutover::convert_at_startup(&pool, DEADLINE)
+            .await
+            .unwrap()
+            .converted
+            .len(),
+        1
+    );
     assert_eq!(receipts(pool.clone()).await, before);
     assert_eq!(control.ops().len(), ops, "no pane op");
-    assert_eq!(goal_of(&pool, &running).await.unwrap().unwrap().run_state, RunState::Running);
+    assert_eq!(
+        goal_of(&pool, &running).await.unwrap().unwrap().run_state,
+        RunState::Running
+    );
 }
 
 /// Non-supervisor cron jobs keep their backend and schedule across the conversion and a
@@ -717,5 +1010,8 @@ async fn cron_jobs_keep_their_backend_across_the_conversion() {
         assert_eq!(jobs(pool.clone()).await, before);
     }
     let payload: serde_json::Value = serde_json::from_str(&before[0].2).unwrap();
-    assert_eq!(payload["command"], "echo brief", "the job's own backend command is unchanged");
+    assert_eq!(
+        payload["command"], "echo brief",
+        "the job's own backend command is unchanged"
+    );
 }

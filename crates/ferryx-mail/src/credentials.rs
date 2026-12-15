@@ -93,7 +93,12 @@ pub(crate) fn credential_aad(account_id: &str, credential_type: &str) -> Vec<u8>
 }
 
 /// Decrypts a row bound to `aad`.
-fn decrypt_bound(key: &[u8; 32], aad: &[u8], ciphertext: &[u8], nonce_bytes: &[u8]) -> Result<String> {
+fn decrypt_bound(
+    key: &[u8; 32],
+    aad: &[u8],
+    ciphertext: &[u8],
+    nonce_bytes: &[u8],
+) -> Result<String> {
     if nonce_bytes.len() != 12 {
         return Err(MailFfiError::CredentialDecrypt(
             "invalid nonce length".into(),
@@ -102,7 +107,13 @@ fn decrypt_bound(key: &[u8; 32], aad: &[u8], ciphertext: &[u8], nonce_bytes: &[u
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| MailFfiError::CredentialDecrypt(format!("cipher init: {e}")))?;
     let plaintext = cipher
-        .decrypt(Nonce::from_slice(nonce_bytes), Payload { msg: ciphertext, aad })
+        .decrypt(
+            Nonce::from_slice(nonce_bytes),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
         .map_err(|e| MailFfiError::CredentialDecrypt(format!("decrypt: {e}")))?;
     String::from_utf8(plaintext).map_err(|e| MailFfiError::CredentialDecrypt(format!("utf8: {e}")))
 }
@@ -145,7 +156,13 @@ fn encrypt(key: &[u8; 32], plaintext: &str, aad: &[u8]) -> Result<(Vec<u8>, Vec<
         .map_err(|e| MailFfiError::CredentialEncrypt(format!("cipher init: {e}")))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
     let ciphertext = cipher
-        .encrypt(nonce, Payload { msg: plaintext.as_bytes(), aad })
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext.as_bytes(),
+                aad,
+            },
+        )
         .map_err(|e| MailFfiError::CredentialEncrypt(format!("encrypt: {e}")))?;
     Ok((ciphertext, nonce_bytes.to_vec()))
 }
@@ -200,8 +217,13 @@ pub fn get_encrypted_credential(
 
     match row {
         Ok((ciphertext, nonce)) => {
-            let (value, format) =
-                decrypt_stored(credential_key, account_id, credential_type, &ciphertext, &nonce)?;
+            let (value, format) = decrypt_stored(
+                credential_key,
+                account_id,
+                credential_type,
+                &ciphertext,
+                &nonce,
+            )?;
             if format == CredentialFormat::Legacy {
                 // Upgrade in place so the row is bound from now on. Best effort: a read must
                 // not fail because the write did (e.g. a read-only moment).
@@ -220,7 +242,9 @@ pub fn get_encrypted_credential(
             Ok(Some(value))
         }
         Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-        Err(e) => Err(MailFfiError::Core(ferryx_mail_core::error::AppError::Database(e))),
+        Err(e) => Err(MailFfiError::Core(
+            ferryx_mail_core::error::AppError::Database(e),
+        )),
     }
 }
 
@@ -246,10 +270,20 @@ pub fn upgrade_legacy_credentials(conn: &Connection, credential_key: &[u8; 32]) 
     };
     let mut upgraded = 0;
     for (account_id, credential_type, ciphertext, nonce) in rows {
-        if let Ok((value, CredentialFormat::Legacy)) =
-            decrypt_stored(credential_key, &account_id, &credential_type, &ciphertext, &nonce)
-        {
-            store_encrypted_credential(conn, credential_key, &account_id, &credential_type, &value)?;
+        if let Ok((value, CredentialFormat::Legacy)) = decrypt_stored(
+            credential_key,
+            &account_id,
+            &credential_type,
+            &ciphertext,
+            &nonce,
+        ) {
+            store_encrypted_credential(
+                conn,
+                credential_key,
+                &account_id,
+                &credential_type,
+                &value,
+            )?;
             upgraded += 1;
         }
     }
@@ -435,8 +469,7 @@ mod tests {
         creds_table(&conn);
         let key = [21u8; 32];
         store_encrypted_credential(&conn, &key, "victim", "password", "victim-secret").unwrap();
-        store_encrypted_credential(&conn, &key, "attacker", "password", "attacker-secret")
-            .unwrap();
+        store_encrypted_credential(&conn, &key, "attacker", "password", "attacker-secret").unwrap();
         // Copy the victim's ciphertext into the attacker's row.
         conn.execute(
             "UPDATE encrypted_credentials SET
@@ -459,7 +492,9 @@ mod tests {
         .unwrap();
         assert!(get_encrypted_credential(&conn, &key, "victim", "oauth2_client_secret").is_err());
         assert_eq!(
-            get_encrypted_credential(&conn, &key, "victim", "password").unwrap().as_deref(),
+            get_encrypted_credential(&conn, &key, "victim", "password")
+                .unwrap()
+                .as_deref(),
             Some("victim-secret")
         );
     }
@@ -477,7 +512,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            get_encrypted_credential(&conn, &key, "acc1", "password").unwrap().as_deref(),
+            get_encrypted_credential(&conn, &key, "acc1", "password")
+                .unwrap()
+                .as_deref(),
             Some("legacy-secret")
         );
         let (stored, stored_nonce): (Vec<u8>, Vec<u8>) = conn
@@ -512,7 +549,9 @@ mod tests {
         assert_eq!(upgrade_legacy_credentials(&conn, &key).unwrap(), 1);
         assert_eq!(upgrade_legacy_credentials(&conn, &key).unwrap(), 0);
         assert_eq!(
-            get_encrypted_credential(&conn, &key, "acc1", "password").unwrap().as_deref(),
+            get_encrypted_credential(&conn, &key, "acc1", "password")
+                .unwrap()
+                .as_deref(),
             Some("old")
         );
     }

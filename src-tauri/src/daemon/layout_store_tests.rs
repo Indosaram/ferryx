@@ -1,7 +1,7 @@
 //! Layout store behavior: revisions, stale-base conflict, per-workspace isolation and the
 //! long-poll wake path. No wall-clock sleeps: the waiter is registered before the write, so the
 //! only ordering the test relies on is that its own write happens after it subscribed.
-use crate::remote::machine_protocol::{SharedPane, SharedPaneDirection, SharedLayout, SharedTab};
+use crate::remote::machine_protocol::{SharedLayout, SharedPane, SharedPaneDirection, SharedTab};
 use std::time::Duration;
 
 fn service() -> crate::daemon::server::DaemonServer {
@@ -48,6 +48,61 @@ async fn layout_store_starts_empty_at_revision_zero() {
     assert_eq!(stored.revision, 1);
 }
 
+fn changes_leaf(leaf_id: &str) -> SharedPane {
+    SharedPane::Leaf {
+        leaf_id: leaf_id.into(),
+        backend_session_id: String::new(),
+        pane_kind: Some("changes".into()),
+        browser_id: None,
+        url: None,
+        file_rel_path: None,
+        dag_run_id: None,
+        host_id: None,
+        agent_type: None,
+        provider_session: None,
+    }
+}
+
+// DaemonServer starts background tasks, so it needs a Tokio runtime.
+#[tokio::test]
+async fn layout_store_drops_retired_changes_panes_instead_of_rejecting_them() {
+    use super::validate_layout_tabs;
+    let service = service().session_service;
+    let mut mixed = split_tab("t1");
+    if let Some(SharedPane::Split { second, .. }) = mixed.pane_tree.as_mut() {
+        **second = changes_leaf("leaf-changes");
+    }
+    let only_changes = SharedTab {
+        pane_tree: Some(changes_leaf("leaf-only")),
+        ..tab("t2", "")
+    };
+    let changes_tab = SharedTab {
+        kind: "changes".into(),
+        pane_tree: None,
+        ..tab("t3", "")
+    };
+    let tabs = vec![mixed, only_changes, changes_tab, tab("t4", "s4")];
+    // An older publisher's document is still valid input.
+    assert!(validate_layout_tabs(&tabs));
+    let stored = service
+        .put_layout("ws", 0, tabs)
+        .expect("a changes pane is not a refusal");
+    assert_eq!(stored.revision, 1);
+    let ids: Vec<&str> = stored.tabs.iter().map(|tab| tab.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["t1", "t4"],
+        "the Changes tab and the tab left empty are dropped"
+    );
+    // The split collapses to the sibling of the cut Changes leaf.
+    assert_eq!(
+        stored.tabs[0].pane_tree,
+        Some(SharedPane::leaf("leaf-t1-a", "session-a"))
+    );
+    assert_eq!(stored.tabs[1], tab("t4", "s4"));
+    assert_eq!(service.layout("ws"), stored);
+}
+
 // DaemonServer starts background tasks, so it needs a Tokio runtime.
 #[tokio::test]
 async fn layout_store_put_bumps_revision() {
@@ -86,12 +141,18 @@ async fn layout_store_put_with_stale_base_conflicts_and_keeps_current() {
 #[tokio::test]
 async fn layout_store_isolates_workspaces() {
     let service = service().session_service;
-    service.put_layout("a", 0, vec![tab("a1", "s1")]).expect("a");
-    service.put_layout("b", 0, vec![tab("b1", "s2")]).expect("b");
+    service
+        .put_layout("a", 0, vec![tab("a1", "s1")])
+        .expect("a");
+    service
+        .put_layout("b", 0, vec![tab("b1", "s2")])
+        .expect("b");
     assert_eq!(service.layout("a").tabs, vec![tab("a1", "s1")]);
     assert_eq!(service.layout("b").tabs, vec![tab("b1", "s2")]);
     // A write to one workspace does not advance the other's revision.
-    service.put_layout("a", 1, vec![tab("a2", "s3")]).expect("a2");
+    service
+        .put_layout("a", 1, vec![tab("a2", "s3")])
+        .expect("a2");
     assert_eq!(service.layout("b").revision, 1);
 }
 
@@ -118,17 +179,19 @@ async fn layout_store_long_poll_wakes_on_put() {
 #[tokio::test]
 async fn layout_store_long_poll_answers_at_once_when_already_ahead() {
     let service = service().session_service;
-    service.put_layout("ws", 0, vec![tab("t1", "s1")]).expect("publish");
-    let layout = service
-        .wait_layout("ws", 0, Duration::from_secs(30))
-        .await;
+    service
+        .put_layout("ws", 0, vec![tab("t1", "s1")])
+        .expect("publish");
+    let layout = service.wait_layout("ws", 0, Duration::from_secs(30)).await;
     assert_eq!(layout.revision, 1);
 }
 
 #[tokio::test]
 async fn layout_store_long_poll_times_out_with_the_stored_document() {
     let service = service().session_service;
-    service.put_layout("ws", 0, vec![tab("t1", "s1")]).expect("publish");
+    service
+        .put_layout("ws", 0, vec![tab("t1", "s1")])
+        .expect("publish");
     // Waiting on the current revision with no writer must end at the timeout, not park forever.
     let layout = service
         .wait_layout("ws", 1, Duration::from_millis(20))
@@ -169,7 +232,9 @@ async fn layout_store_lru_bounds_buckets_and_refreshes_reads_and_writes() {
     use super::MAX_LAYOUT_BUCKETS;
     let service = service().session_service;
     for index in 0..MAX_LAYOUT_BUCKETS {
-        service.put_layout(&format!("ws-{index}"), 0, vec![]).unwrap();
+        service
+            .put_layout(&format!("ws-{index}"), 0, vec![])
+            .unwrap();
     }
     assert_eq!(service.layout("ws-0").revision, 1);
     service.put_layout("ws-1", 1, vec![]).unwrap();
@@ -178,7 +243,9 @@ async fn layout_store_lru_bounds_buckets_and_refreshes_reads_and_writes() {
     assert!(service.put_layout("missing", 1, vec![]).is_err());
     assert_eq!(service.layouts.lock().len(), MAX_LAYOUT_BUCKETS);
     for index in MAX_LAYOUT_BUCKETS..MAX_LAYOUT_BUCKETS + 64 {
-        service.put_layout(&format!("ws-{index}"), 0, vec![]).unwrap();
+        service
+            .put_layout(&format!("ws-{index}"), 0, vec![])
+            .unwrap();
         assert_eq!(service.layouts.lock().len(), MAX_LAYOUT_BUCKETS);
     }
     assert_eq!(service.layout("ws-0").revision, 1);
@@ -195,7 +262,9 @@ async fn layout_store_eviction_wakes_a_parked_poll_without_retaining_a_bucket() 
     use futures_util::FutureExt;
     let service = service().session_service;
     for index in 0..MAX_LAYOUT_BUCKETS {
-        service.put_layout(&format!("ws-{index}"), 0, vec![]).unwrap();
+        service
+            .put_layout(&format!("ws-{index}"), 0, vec![])
+            .unwrap();
     }
     let receivers = service.layout_generation.receiver_count();
     let mut waiter = Box::pin(service.wait_layout("ws-0", 1, Duration::from_secs(30)));
@@ -206,10 +275,15 @@ async fn layout_store_eviction_wakes_a_parked_poll_without_retaining_a_bucket() 
         assert_eq!(service.layout(&format!("ws-{index}")).revision, 1);
     }
     service.put_layout("new", 0, vec![]).unwrap();
-    let layout = tokio::time::timeout(Duration::from_secs(5), waiter).await.unwrap();
+    let layout = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .unwrap();
     assert_eq!(layout.revision, 0);
     assert_eq!(service.layouts.lock().len(), MAX_LAYOUT_BUCKETS);
-    assert!(!service.layouts.lock().contains_key(&("ws-0".to_owned(), None)));
+    assert!(!service
+        .layouts
+        .lock()
+        .contains_key(&("ws-0".to_owned(), None)));
     assert_eq!(service.layout_generation.receiver_count(), receivers);
 }
 
@@ -226,22 +300,37 @@ async fn layout_store_isolates_worktree_buckets_of_one_workspace() {
     let service = service().session_service;
     // `main` and `wt:feature-a` are separate documents: each starts at revision 0 and their
     // revisions advance independently, so neither publish can overwrite the other.
-    assert_eq!(service.layout_for("ws", Some("main")), SharedLayout::empty_for("ws", Some("main")));
+    assert_eq!(
+        service.layout_for("ws", Some("main")),
+        SharedLayout::empty_for("ws", Some("main"))
+    );
     let main = service
         .put_layout_for("ws", Some("main"), 0, vec![tab("main-1", "s1")])
         .expect("main publish");
-    assert_eq!((main.revision, main.worktree_key.as_deref()), (1, Some("main")));
+    assert_eq!(
+        (main.revision, main.worktree_key.as_deref()),
+        (1, Some("main"))
+    );
     let feature = service
         .put_layout_for("ws", Some("wt:feature-a"), 0, vec![tab("feature-1", "s2")])
         .expect("feature publish");
-    assert_eq!((feature.revision, feature.worktree_key.as_deref()), (1, Some("wt:feature-a")));
+    assert_eq!(
+        (feature.revision, feature.worktree_key.as_deref()),
+        (1, Some("wt:feature-a"))
+    );
     // The second publish of one bucket leaves the other's revision and tabs untouched.
     service
         .put_layout_for("ws", Some("main"), 1, vec![tab("main-2", "s3")])
         .expect("main republish");
-    assert_eq!(service.layout_for("ws", Some("main")).tabs, vec![tab("main-2", "s3")]);
+    assert_eq!(
+        service.layout_for("ws", Some("main")).tabs,
+        vec![tab("main-2", "s3")]
+    );
     assert_eq!(service.layout_for("ws", Some("wt:feature-a")).revision, 1);
-    assert_eq!(service.layout_for("ws", Some("wt:feature-a")).tabs, vec![tab("feature-1", "s2")]);
+    assert_eq!(
+        service.layout_for("ws", Some("wt:feature-a")).tabs,
+        vec![tab("feature-1", "s2")]
+    );
     // The legacy workspace-level bucket is a third, independent document.
     assert_eq!(service.layout("ws").revision, 0);
     // A stale base in one bucket conflicts with that bucket, never with a sibling.
@@ -255,22 +344,35 @@ async fn layout_store_isolates_worktree_buckets_of_one_workspace() {
 async fn layout_store_forget_clears_every_worktree_bucket() {
     use futures_util::FutureExt;
     let service = service().session_service;
-    service.put_layout("ws", 0, vec![tab("legacy", "s0")]).unwrap();
-    service.put_layout_for("ws", Some("main"), 0, vec![tab("m", "s1")]).unwrap();
-    service.put_layout_for("ws", Some("wt:feature-a"), 0, vec![tab("f", "s2")]).unwrap();
-    service.put_layout("other", 0, vec![tab("o", "s3")]).unwrap();
-    let mut parked = Box::pin(service.wait_layout_for("ws", Some("wt:feature-a"), 1, Duration::from_secs(30)));
+    service
+        .put_layout("ws", 0, vec![tab("legacy", "s0")])
+        .unwrap();
+    service
+        .put_layout_for("ws", Some("main"), 0, vec![tab("m", "s1")])
+        .unwrap();
+    service
+        .put_layout_for("ws", Some("wt:feature-a"), 0, vec![tab("f", "s2")])
+        .unwrap();
+    service
+        .put_layout("other", 0, vec![tab("o", "s3")])
+        .unwrap();
+    let mut parked =
+        Box::pin(service.wait_layout_for("ws", Some("wt:feature-a"), 1, Duration::from_secs(30)));
     assert!(parked.as_mut().now_or_never().is_none());
     service.forget_layout("ws");
     // The parked poll wakes on the forget and reads the empty document of its own bucket.
-    let woken = tokio::time::timeout(Duration::from_secs(5), parked).await.unwrap();
+    let woken = tokio::time::timeout(Duration::from_secs(5), parked)
+        .await
+        .unwrap();
     assert_eq!(woken, SharedLayout::empty_for("ws", Some("wt:feature-a")));
     for key in [None, Some("main"), Some("wt:feature-a")] {
         assert_eq!(service.layout_for("ws", key).revision, 0, "{key:?}");
     }
     // Another workspace's buckets survive, and a forgotten bucket accepts revision 0 again.
     assert_eq!(service.layout("other").revision, 1);
-    assert!(service.put_layout_for("ws", Some("main"), 0, vec![]).is_ok());
+    assert!(service
+        .put_layout_for("ws", Some("main"), 0, vec![])
+        .is_ok());
 }
 
 #[tokio::test]
@@ -279,11 +381,15 @@ async fn layout_store_worktree_buckets_share_the_lru_bound() {
     let service = service().session_service;
     for index in 0..MAX_LAYOUT_BUCKETS {
         let workspace = format!("ws-{index}");
-        service.put_layout_for(&workspace, Some("main"), 0, vec![]).unwrap();
+        service
+            .put_layout_for(&workspace, Some("main"), 0, vec![])
+            .unwrap();
     }
     assert_eq!(service.layouts.lock().len(), MAX_LAYOUT_BUCKETS);
     // One more bucket evicts the least recently touched one, whichever workspace it belonged to.
-    service.put_layout_for("fresh", Some("main"), 0, vec![]).unwrap();
+    service
+        .put_layout_for("fresh", Some("main"), 0, vec![])
+        .unwrap();
     assert_eq!(service.layouts.lock().len(), MAX_LAYOUT_BUCKETS);
     assert_eq!(service.layout_for("ws-0", Some("main")).revision, 0);
     assert_eq!(service.layout_for("fresh", Some("main")).revision, 1);
@@ -292,11 +398,23 @@ async fn layout_store_worktree_buckets_share_the_lru_bound() {
 #[test]
 fn layout_worktree_keys_accept_only_the_three_documented_forms() {
     use crate::remote::machine_protocol::validate_shared_worktree_key;
-    for key in ["main", "wt:feature-a", "wt:a", "wt:A_1.2-3", "ext:0123456789abcdef"] {
+    for key in [
+        "main",
+        "wt:feature-a",
+        "wt:a",
+        "wt:A_1.2-3",
+        "ext:0123456789abcdef",
+    ] {
         assert!(validate_shared_worktree_key(key), "{key:?}");
     }
-    assert!(validate_shared_worktree_key(&format!("wt:{}", "a".repeat(128))));
-    assert!(validate_shared_worktree_key(&format!("ext:{}", "0".repeat(64))));
+    assert!(validate_shared_worktree_key(&format!(
+        "wt:{}",
+        "a".repeat(128)
+    )));
+    assert!(validate_shared_worktree_key(&format!(
+        "ext:{}",
+        "0".repeat(64)
+    )));
     for key in [
         "",
         " ",
@@ -324,8 +442,14 @@ fn layout_worktree_keys_accept_only_the_three_documented_forms() {
     ] {
         assert!(!validate_shared_worktree_key(key), "{key:?}");
     }
-    assert!(!validate_shared_worktree_key(&format!("wt:{}", "a".repeat(129))));
-    assert!(!validate_shared_worktree_key(&format!("ext:{}", "0".repeat(65))));
+    assert!(!validate_shared_worktree_key(&format!(
+        "wt:{}",
+        "a".repeat(129)
+    )));
+    assert!(!validate_shared_worktree_key(&format!(
+        "ext:{}",
+        "0".repeat(65)
+    )));
 }
 
 #[test]
@@ -374,22 +498,51 @@ fn layout_leaf_metadata_is_validated_only_when_present() {
     }
     // Absent metadata is the legacy shape and stays valid.
     assert!(validate_layout_tabs(&[leaf_with(None, None)]));
-    for kind in ["terminal", "browser", "file", "changes", "dag", "remoteDesktop"] {
-        assert!(validate_layout_tabs(&[leaf_with(Some(kind), None)]), "{kind:?}");
+    for kind in [
+        "terminal",
+        "browser",
+        "file",
+        "changes",
+        "dag",
+        "remoteDesktop",
+    ] {
+        assert!(
+            validate_layout_tabs(&[leaf_with(Some(kind), None)]),
+            "{kind:?}"
+        );
     }
     for kind in ["", "Terminal", "editor", "terminal "] {
-        assert!(!validate_layout_tabs(&[leaf_with(Some(kind), None)]), "{kind:?}");
+        assert!(
+            !validate_layout_tabs(&[leaf_with(Some(kind), None)]),
+            "{kind:?}"
+        );
     }
-    assert!(validate_layout_tabs(&[leaf_with(Some("file"), Some("src/main.rs"))]));
+    assert!(validate_layout_tabs(&[leaf_with(
+        Some("file"),
+        Some("src/main.rs")
+    )]));
     for path in ["/etc/passwd", "../secret", "C:\\repo", "a\\b"] {
-        assert!(!validate_layout_tabs(&[leaf_with(Some("file"), Some(path))]), "{path:?}");
+        assert!(
+            !validate_layout_tabs(&[leaf_with(Some("file"), Some(path))]),
+            "{path:?}"
+        );
     }
 }
 
 #[test]
 fn layout_workspace_ids_are_strict_without_requiring_registration() {
     use super::validate_layout_workspace_id;
-    for id in ["", " ws", "ws ", "../escape", "a..b", "a/b", "a\\b", "a\nb", "a\0b"] {
+    for id in [
+        "",
+        " ws",
+        "ws ",
+        "../escape",
+        "a..b",
+        "a/b",
+        "a\\b",
+        "a\nb",
+        "a\0b",
+    ] {
         assert!(!validate_layout_workspace_id(id), "{id:?}");
     }
     assert!(!validate_layout_workspace_id(&"a".repeat(129)));
@@ -412,8 +565,12 @@ fn pane_tree(depth: usize) -> SharedPane {
 
 #[test]
 fn layout_tabs_validate_ids_and_exact_size_boundaries() {
-    use super::{validate_layout_tabs, MAX_SHARED_LAYOUT_TABS, MAX_SHARED_PANE_DEPTH, MAX_SHARED_PANE_LEAVES};
-    let mut tabs: Vec<_> = (0..MAX_SHARED_LAYOUT_TABS).map(|index| tab(&format!("t-{index}"), "s")).collect();
+    use super::{
+        validate_layout_tabs, MAX_SHARED_LAYOUT_TABS, MAX_SHARED_PANE_DEPTH, MAX_SHARED_PANE_LEAVES,
+    };
+    let mut tabs: Vec<_> = (0..MAX_SHARED_LAYOUT_TABS)
+        .map(|index| tab(&format!("t-{index}"), "s"))
+        .collect();
     assert!(validate_layout_tabs(&tabs));
     tabs.push(tab("too-many", "s"));
     assert!(!validate_layout_tabs(&tabs));
@@ -441,8 +598,10 @@ fn layout_tabs_validate_ids_and_exact_size_boundaries() {
         let mut pairs = panes.into_iter();
         while let Some(first) = pairs.next() {
             next.push(SharedPane::Split {
-                direction: SharedPaneDirection::Vertical, ratio: 0.5,
-                first: Box::new(first), second: Box::new(pairs.next().unwrap()),
+                direction: SharedPaneDirection::Vertical,
+                ratio: 0.5,
+                first: Box::new(first),
+                second: Box::new(pairs.next().unwrap()),
             });
         }
         panes = next;
@@ -451,7 +610,8 @@ fn layout_tabs_validate_ids_and_exact_size_boundaries() {
     balanced.pane_tree = panes.pop();
     assert!(validate_layout_tabs(&[balanced.clone()]));
     balanced.pane_tree = Some(SharedPane::Split {
-        direction: SharedPaneDirection::Horizontal, ratio: 0.5,
+        direction: SharedPaneDirection::Horizontal,
+        ratio: 0.5,
         first: Box::new(balanced.pane_tree.take().unwrap()),
         second: Box::new(SharedPane::leaf("extra", "s")),
     });
@@ -549,7 +709,12 @@ fn layout_legacy_documents_deserialize_without_worktree_key_or_leaf_metadata() {
     }))
     .expect("a metadata leaf without a backend session");
     match &bare.tabs[0].pane_tree {
-        Some(SharedPane::Leaf { backend_session_id, pane_kind, url, .. }) => {
+        Some(SharedPane::Leaf {
+            backend_session_id,
+            pane_kind,
+            url,
+            ..
+        }) => {
             assert_eq!(backend_session_id, "");
             assert_eq!(pane_kind.as_deref(), Some("browser"));
             assert_eq!(url.as_deref(), Some("https://example.com"));
@@ -596,7 +761,12 @@ fn layout_terminal_leaf_conversation_identity_round_trips_and_legacy_leaf_decode
     use crate::daemon::protocol::AgentProviderSessionKey;
     use crate::remote::machine_protocol::SharedProviderSession;
     let mut leaf = SharedPane::leaf("leaf-agent", "backend-dead");
-    if let SharedPane::Leaf { agent_type, provider_session, .. } = &mut leaf {
+    if let SharedPane::Leaf {
+        agent_type,
+        provider_session,
+        ..
+    } = &mut leaf
+    {
         *agent_type = Some("claude".into());
         *provider_session = Some(SharedProviderSession {
             key: AgentProviderSessionKey::SessionId,
@@ -643,7 +813,12 @@ fn layout_leaf_conversation_identity_is_validated_only_when_present() {
     use crate::remote::machine_protocol::SharedProviderSession;
     fn leaf_with(agent: Option<&str>, id: Option<&str>) -> SharedTab {
         let mut leaf_tab = tab("t", "s");
-        if let Some(SharedPane::Leaf { agent_type, provider_session, .. }) = &mut leaf_tab.pane_tree {
+        if let Some(SharedPane::Leaf {
+            agent_type,
+            provider_session,
+            ..
+        }) = &mut leaf_tab.pane_tree
+        {
             *agent_type = agent.map(str::to_owned);
             *provider_session = id.map(|id| SharedProviderSession {
                 key: AgentProviderSessionKey::ConversationId,
@@ -653,12 +828,24 @@ fn layout_leaf_conversation_identity_is_validated_only_when_present() {
         leaf_tab
     }
     assert!(validate_layout_tabs(&[leaf_with(None, None)]));
-    assert!(validate_layout_tabs(&[leaf_with(Some("codex"), Some("conv-1"))]));
-    assert!(validate_layout_tabs(&[leaf_with(None, Some(&"a".repeat(512)))]));
+    assert!(validate_layout_tabs(&[leaf_with(
+        Some("codex"),
+        Some("conv-1")
+    )]));
+    assert!(validate_layout_tabs(&[leaf_with(
+        None,
+        Some(&"a".repeat(512))
+    )]));
     assert!(!validate_layout_tabs(&[leaf_with(Some(""), None)]));
-    assert!(!validate_layout_tabs(&[leaf_with(Some(&"a".repeat(65)), None)]));
+    assert!(!validate_layout_tabs(&[leaf_with(
+        Some(&"a".repeat(65)),
+        None
+    )]));
     assert!(!validate_layout_tabs(&[leaf_with(None, Some(""))]));
-    assert!(!validate_layout_tabs(&[leaf_with(None, Some(&"a".repeat(513)))]));
+    assert!(!validate_layout_tabs(&[leaf_with(
+        None,
+        Some(&"a".repeat(513))
+    )]));
     assert!(!validate_layout_tabs(&[leaf_with(None, Some("a\nb"))]));
 }
 

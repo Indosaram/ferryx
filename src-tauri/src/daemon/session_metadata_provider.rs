@@ -1,20 +1,15 @@
 //! Agent reports are hints; only the PTY owner can admit provider metadata.
 use crate::daemon::{
     protocol::{
-        AgentProviderSession, AgentStateReport, AgentStateReportLine, DaemonRequest, DaemonResponse,
-        TerminalStartup,
+        AgentProviderSession, AgentStateReport, AgentStateReportLine, DaemonRequest,
+        DaemonResponse, TerminalStartup,
     },
     session_service::{DaemonSessionService, ProviderSessionClaimKey},
 };
 use crate::remote::companion_state::{CompanionState, CompanionStateStore, FileEditStamp};
 use crate::remote::machine_protocol::{RemoteTerminalTarget, Session};
-use crate::worktree::turn_snapshots::{
-    global_turn_snapshot_recorder, TurnBoundaryKind, TurnDiffAvailability, TurnDiffSourceDto,
-    TERMINAL_TURN_SOURCE_LABEL,
-};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 /// Most file edits the companion state keeps per session; the oldest stamps fall off first.
 pub(crate) const MAX_SESSION_FILE_EDITS: usize = 500;
@@ -65,7 +60,10 @@ pub(crate) fn record_session_file_edits(
     if files.is_empty() {
         return 0;
     }
-    let edits = state.session_file_edits.entry(session_id.to_owned()).or_default();
+    let edits = state
+        .session_file_edits
+        .entry(session_id.to_owned())
+        .or_default();
     edits.extend(files.iter().map(|path| FileEditStamp {
         path: path.clone(),
         attribution_token: attribution_token.to_owned(),
@@ -93,8 +91,15 @@ pub(crate) async fn persist_session_file_edits(
         CompanionStateStore::open(store_path)
             .and_then(|store| {
                 store.update(now_ms, |state| {
-                    let token = crate::attribution::attribution_token_for(state, &session_id, now_ms);
-                    Ok(record_session_file_edits(state, &session_id, &files, &token, now_ms))
+                    let token =
+                        crate::attribution::attribution_token_for(state, &session_id, now_ms);
+                    Ok(record_session_file_edits(
+                        state,
+                        &session_id,
+                        &files,
+                        &token,
+                        now_ms,
+                    ))
                 })
             })
             .map_err(crate::ipc::IpcError::internal)
@@ -113,7 +118,10 @@ impl DaemonSessionService {
         line: AgentStateReportLine,
         store_path: Option<PathBuf>,
     ) -> Result<usize, String> {
-        let AgentStateReportLine { report, guard_event } = line;
+        let AgentStateReportLine {
+            report,
+            guard_event,
+        } = line;
         let observation = AgentReportObservation::from_report(&report);
         let session_id = report.session_id;
         if let Some(event) = guard_event.filter(|event| event.session_id == session_id) {
@@ -133,7 +141,13 @@ impl DaemonSessionService {
         if let Some(reason) = observation.degraded_policy_reason.as_deref() {
             tracing::debug!(session_id = %session_id, reason, "Agent guard runs a degraded policy");
         }
-        persist_session_file_edits(store_path, session_id, &observation, crate::agent_accounts::now_ms()).await
+        persist_session_file_edits(
+            store_path,
+            session_id,
+            &observation,
+            crate::agent_accounts::now_ms(),
+        )
+        .await
     }
 }
 
@@ -149,80 +163,7 @@ pub(crate) fn strip_path_for_legacy_peer(mut report: AgentStateReport) -> AgentS
     report
 }
 
-/// Whether each pane is inside an agent turn, by the hook states it last reported.
-static IN_TURN: LazyLock<parking_lot::Mutex<HashMap<String, bool>>> =
-    LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
-
-/// The turn edge one hook state marks for `session_id`. A hook reports `working` for its
-/// `UserPromptSubmit` and again for every tool event of the same turn, so only the first
-/// `working` or `blocked` after `idle` starts a turn, and only the `idle` of its `Stop` that
-/// follows ends it. Updates the pane's turn state.
-pub(crate) fn turn_edge(session_id: &str, state: &str) -> Option<TurnBoundaryKind> {
-    let in_turn = match state {
-        "working" | "blocked" => true,
-        "idle" => false,
-        _ => return None,
-    };
-    let previous = IN_TURN.lock().insert(session_id.to_owned(), in_turn).unwrap_or(false);
-    match (previous, in_turn) {
-        (false, true) => Some(TurnBoundaryKind::Start),
-        (true, false) => Some(TurnBoundaryKind::End),
-        _ => None,
-    }
-}
-
 impl DaemonSessionService {
-    /// Snapshots the pane's working tree at the turn edge an admitted hook state marks (see
-    /// [`turn_edge`]). A pane this daemon does not own, or a checkout that cannot be snapshotted,
-    /// records nothing; the snapshot runs git on the blocking pool.
-    pub(crate) async fn record_turn_boundary(&self, session_id: &str, state: &str) {
-        let Some(kind) = turn_edge(session_id, state) else {
-            return;
-        };
-        let Some(cwd) = self.session_metadata.read().get(session_id).map(|meta| meta.cwd.clone()) else {
-            return;
-        };
-        if let Err(error) = global_turn_snapshot_recorder().on_turn_boundary(session_id, &cwd, kind).await {
-            tracing::debug!(session_id, ?kind, %error, "Turn snapshot failed");
-        }
-    }
-
-    /// The terminal turn sources of the checkout at `worktree_path` (canonical). A named session
-    /// gives exactly one source, `Unavailable` unless it is this daemon's pane running in that
-    /// checkout; with no session, every pane of this daemon in the checkout that recorded a turn
-    /// gives one, or a single `Unavailable` source when none did. Reads memory only.
-    pub(crate) fn turn_sources(&self, worktree_path: &Path, session_id: Option<&str>) -> Vec<TurnDiffSourceDto> {
-        let recorder = global_turn_snapshot_recorder();
-        let metadata = self.session_metadata.read();
-        let in_checkout = |id: &str| metadata.get(id).is_some_and(|meta| meta.cwd.starts_with(worktree_path));
-        if let Some(id) = session_id {
-            let availability = if in_checkout(id) {
-                recorder.availability(id)
-            } else {
-                TurnDiffAvailability::no_boundary_signal()
-            };
-            return vec![TurnDiffSourceDto::new(TERMINAL_TURN_SOURCE_LABEL, availability)];
-        }
-        let mut ids: Vec<&String> = metadata.keys().filter(|id| in_checkout(id.as_str())).collect();
-        ids.sort();
-        let recorded: Vec<TurnDiffAvailability> = ids
-            .into_iter()
-            .map(|id| recorder.availability(id))
-            .filter(|availability| matches!(availability, TurnDiffAvailability::Available { .. }))
-            .collect();
-        match recorded.len() {
-            0 => vec![TurnDiffSourceDto::new(TERMINAL_TURN_SOURCE_LABEL, TurnDiffAvailability::no_boundary_signal())],
-            1 => recorded.into_iter().map(|availability| TurnDiffSourceDto::new(TERMINAL_TURN_SOURCE_LABEL, availability)).collect(),
-            _ => recorded
-                .into_iter()
-                .enumerate()
-                .map(|(index, availability)| {
-                    TurnDiffSourceDto::new(format!("{TERMINAL_TURN_SOURCE_LABEL} {}", index + 1), availability)
-                })
-                .collect(),
-        }
-    }
-
     /// Local authenticated IPC only: no HTTP metadata mutation surface exists.
     pub async fn validate_machine_agent_report(
         self: &Arc<Self>,
@@ -311,9 +252,9 @@ impl DaemonSessionService {
         } else {
             reported_provider
         };
-        match crate::ipc::agents::discover_agent_session(pid, agent)
-            .and_then(|(found, source)| crate::daemon::server::binding_discovery(agent, found, source))
-        {
+        match crate::ipc::agents::discover_agent_session(pid, agent).and_then(|(found, source)| {
+            crate::daemon::server::binding_discovery(agent, found, source)
+        }) {
             Some(discovered) if provider.id != discovered => {
                 return Err("AGENT_PROVIDER_MISMATCH".into());
             }
@@ -321,7 +262,9 @@ impl DaemonSessionService {
             // claude keeps no process-bound record of a fresh session (no open transcript, no id
             // in argv). Its proof is then the store-cwd check below, which it always gets because
             // it is not in MACHINE_RESUME_NO_CWD_PROOF.
-            None if crate::daemon::server::provider_has_no_process_bound_session(agent, provider) => {}
+            None if crate::daemon::server::provider_has_no_process_bound_session(
+                agent, provider,
+            ) => {}
             None => return Err("AGENT_PROVIDER_UNVERIFIED".into()),
         }
         crate::terminal::shell::resolve_agent_resume_plan(agent, provider)
@@ -356,9 +299,7 @@ impl DaemonSessionService {
         let _workspace_gate = self.workspace_service.mutation_gate.lock();
         let previous = {
             let metadata = self.session_metadata.read();
-            let meta = metadata
-                .get(&target.session_id)
-                .ok_or("SESSION_EXPIRED")?;
+            let meta = metadata.get(&target.session_id).ok_or("SESSION_EXPIRED")?;
             let session = meta.machine_session.as_ref().ok_or("SESSION_NOT_FOUND")?;
             if session.target != *target {
                 return Err("STALE_EPOCH".into());
@@ -398,9 +339,7 @@ impl DaemonSessionService {
                 return Err("SESSION_EXPIRED".into());
             }
             let metadata = self.session_metadata.read();
-            let meta = metadata
-                .get(&target.session_id)
-                .ok_or("SESSION_EXPIRED")?;
+            let meta = metadata.get(&target.session_id).ok_or("SESSION_EXPIRED")?;
             let session = meta.machine_session.as_ref().ok_or("SESSION_NOT_FOUND")?;
             if session.target != *target {
                 return Err("STALE_EPOCH".into());
@@ -428,9 +367,7 @@ impl DaemonSessionService {
             .update_session_metadata(&updated)?
         else {
             let metadata = self.session_metadata.read();
-            let meta = metadata
-                .get(&target.session_id)
-                .ok_or("SESSION_EXPIRED")?;
+            let meta = metadata.get(&target.session_id).ok_or("SESSION_EXPIRED")?;
             let session = meta.machine_session.as_ref().ok_or("SESSION_NOT_FOUND")?;
             if session.target != *target {
                 return Err("STALE_EPOCH".into());
@@ -438,9 +375,7 @@ impl DaemonSessionService {
             return Ok(session.clone());
         };
         let metadata = self.session_metadata.read();
-        let meta = metadata
-            .get(&target.session_id)
-            .ok_or("SESSION_EXPIRED")?;
+        let meta = metadata.get(&target.session_id).ok_or("SESSION_EXPIRED")?;
         let session = meta.machine_session.as_ref().ok_or("SESSION_NOT_FOUND")?;
         if session.target != *target {
             return Err("STALE_EPOCH".into());
@@ -454,8 +389,7 @@ impl DaemonSessionService {
         drop(metadata);
         if !matches!(
             pty.state(),
-            crate::terminal::PtySessionState::Starting
-                | crate::terminal::PtySessionState::Running
+            crate::terminal::PtySessionState::Starting | crate::terminal::PtySessionState::Running
         ) {
             return Err("SESSION_EXPIRED".into());
         }
@@ -504,18 +438,6 @@ impl DaemonSessionService {
 #[cfg(test)]
 mod tests {
     use crate::terminal::resume_cwd::machine_admits_agent;
-
-    #[test]
-    fn only_the_first_working_after_idle_starts_a_turn_and_the_next_idle_ends_it() {
-        use super::turn_edge;
-        use crate::worktree::turn_snapshots::TurnBoundaryKind::{End, Start};
-        let pane = "turn-edge-pane";
-        let edges: Vec<_> = ["idle", "working", "working", "blocked", "working", "idle", "idle", "done", "blocked"]
-            .into_iter()
-            .map(|state| turn_edge(pane, state))
-            .collect();
-        assert_eq!(edges, [None, Some(Start), None, None, None, Some(End), None, None, Some(Start)]);
-    }
 
     /// A path a pre-upgrade peer would reject must not reach it.
     ///
@@ -592,7 +514,10 @@ mod tests {
         }
         // CWD/newest-transcript guesses, and agents with no discovery adapter at all.
         for agent in ["antigravity", "opencode", "pi", "aider", ""] {
-            assert!(!machine_admits_agent(agent), "{agent} must stay unsupported");
+            assert!(
+                !machine_admits_agent(agent),
+                "{agent} must stay unsupported"
+            );
         }
     }
 
@@ -617,9 +542,16 @@ mod tests {
     #[test]
     fn a_report_observation_is_bounded_and_absent_for_older_reporters() {
         use super::AgentReportObservation;
-        assert_eq!(AgentReportObservation::from_report(&report_with(None, None, None)), None);
         assert_eq!(
-            AgentReportObservation::from_report(&report_with(Some(vec![" ".into()]), Some("  ".into()), None)),
+            AgentReportObservation::from_report(&report_with(None, None, None)),
+            None
+        );
+        assert_eq!(
+            AgentReportObservation::from_report(&report_with(
+                Some(vec![" ".into()]),
+                Some("  ".into()),
+                None
+            )),
             None
         );
         let mut files: Vec<String> = (0..40).map(|index| format!("src/f{index}.rs")).collect();
@@ -631,23 +563,40 @@ mod tests {
         ))
         .unwrap();
         // Clamped to the wire bound first, then de-duplicated.
-        assert_eq!(observation.files.len(), crate::daemon::protocol::AGENT_STATE_REPORT_MAX_FILES - 1);
-        assert_eq!(observation.files[..2], ["src/f0.rs".to_string(), "src/f1.rs".to_string()]);
+        assert_eq!(
+            observation.files.len(),
+            crate::daemon::protocol::AGENT_STATE_REPORT_MAX_FILES - 1
+        );
+        assert_eq!(
+            observation.files[..2],
+            ["src/f0.rs".to_string(), "src/f1.rs".to_string()]
+        );
         assert_eq!(
             observation.last_action.unwrap().chars().count(),
             crate::daemon::protocol::AGENT_STATE_REPORT_MAX_TEXT_CHARS
         );
-        assert_eq!(observation.degraded_policy_reason.as_deref(), Some("SNAPSHOT_PARSE_ERROR"));
+        assert_eq!(
+            observation.degraded_policy_reason.as_deref(),
+            Some("SNAPSHOT_PARSE_ERROR")
+        );
     }
 
     #[test]
     fn session_file_edits_keep_the_newest_five_hundred() {
         use super::{record_session_file_edits, MAX_SESSION_FILE_EDITS};
         let mut state = crate::remote::companion_state::CompanionState::default();
-        assert_eq!(record_session_file_edits(&mut state, "s", &[], "token", 1), 0);
+        assert_eq!(
+            record_session_file_edits(&mut state, "s", &[], "token", 1),
+            0
+        );
         assert!(state.session_file_edits.is_empty(), "no edits, no entry");
-        let first: Vec<String> = (0..MAX_SESSION_FILE_EDITS - 1).map(|index| format!("old{index}.rs")).collect();
-        assert_eq!(record_session_file_edits(&mut state, "s", &first, "token", 1), first.len());
+        let first: Vec<String> = (0..MAX_SESSION_FILE_EDITS - 1)
+            .map(|index| format!("old{index}.rs"))
+            .collect();
+        assert_eq!(
+            record_session_file_edits(&mut state, "s", &first, "token", 1),
+            first.len()
+        );
         let latest = vec!["a.rs".to_string(), "b.rs".to_string(), "c.rs".to_string()];
         record_session_file_edits(&mut state, "s", &latest, "token-2", 2);
         record_session_file_edits(&mut state, "other", &latest, "token-3", 3);
@@ -655,8 +604,19 @@ mod tests {
         assert_eq!(edits.len(), MAX_SESSION_FILE_EDITS);
         assert_eq!(edits[0].path, "old2.rs", "the two oldest stamps fell off");
         let last = edits.last().unwrap();
-        assert_eq!((last.path.as_str(), last.attribution_token.as_str(), last.edited_at_ms), ("c.rs", "token-2", 2));
-        assert_eq!(state.session_file_edits["other"].len(), 3, "sessions are bounded separately");
+        assert_eq!(
+            (
+                last.path.as_str(),
+                last.attribution_token.as_str(),
+                last.edited_at_ms
+            ),
+            ("c.rs", "token-2", 2)
+        );
+        assert_eq!(
+            state.session_file_edits["other"].len(),
+            3,
+            "sessions are bounded separately"
+        );
     }
 
     #[tokio::test]
@@ -671,16 +631,37 @@ mod tests {
             None,
         ))
         .unwrap();
-        let added = persist_session_file_edits(path.clone(), "s".into(), &observation, 7).await.unwrap();
+        let added = persist_session_file_edits(path.clone(), "s".into(), &observation, 7)
+            .await
+            .unwrap();
         assert_eq!(added, 1);
-        let stored = CompanionStateStore::open(path.clone()).unwrap().snapshot().unwrap();
+        let stored = CompanionStateStore::open(path.clone())
+            .unwrap()
+            .snapshot()
+            .unwrap();
         let stamp = &stored.session_file_edits["s"][0];
-        assert_eq!((stamp.path.as_str(), stamp.edited_at_ms), ("src/auth.rs", 7));
+        assert_eq!(
+            (stamp.path.as_str(), stamp.edited_at_ms),
+            ("src/auth.rs", 7)
+        );
         // The stamp names the session's own attribution token, so `ferryx why` can resolve it.
-        assert!(crate::attribution::is_attribution_token(&stamp.attribution_token));
-        assert_eq!(stored.attribution_tokens[&stamp.attribution_token].session_id, "s");
-        let empty = AgentReportObservation { last_action: Some("Ran cargo test".into()), ..Default::default() };
-        assert_eq!(persist_session_file_edits(path, "s".into(), &empty, 8).await.unwrap(), 0);
+        assert!(crate::attribution::is_attribution_token(
+            &stamp.attribution_token
+        ));
+        assert_eq!(
+            stored.attribution_tokens[&stamp.attribution_token].session_id,
+            "s"
+        );
+        let empty = AgentReportObservation {
+            last_action: Some("Ran cargo test".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            persist_session_file_edits(path, "s".into(), &empty, 8)
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     /// What the agent-state ingress hands over once a report's session resolves: the files are
@@ -694,12 +675,21 @@ mod tests {
         .unwrap();
         assert!(line.guard_event.is_some());
         assert_eq!(line.report.last_action.as_deref(), Some("Edited a.rs"));
-        assert_eq!(super::DaemonSessionService::record_agent_report_line(line.clone(), None).await, Ok(0));
+        assert_eq!(
+            super::DaemonSessionService::record_agent_report_line(line.clone(), None).await,
+            Ok(0)
+        );
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("team-machine-state.v1.json");
-        assert_eq!(super::DaemonSessionService::record_agent_report_line(line, Some(path.clone())).await, Ok(2));
+        assert_eq!(
+            super::DaemonSessionService::record_agent_report_line(line, Some(path.clone())).await,
+            Ok(2)
+        );
         let stored = CompanionStateStore::open(path).unwrap().snapshot().unwrap();
-        let paths: Vec<&str> = stored.session_file_edits["s"].iter().map(|stamp| stamp.path.as_str()).collect();
+        let paths: Vec<&str> = stored.session_file_edits["s"]
+            .iter()
+            .map(|stamp| stamp.path.as_str())
+            .collect();
         assert_eq!(paths, ["a.rs", "b.rs"]);
     }
 }

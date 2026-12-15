@@ -1,14 +1,13 @@
 use super::*;
-use crate::remote::{DeviceAccessScope, DevicePermission};
 use crate::remote::server::machine_teardown_probe;
+use crate::remote::{DeviceAccessScope, DevicePermission};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
 const DEADLINE: Duration = Duration::from_secs(10);
-type Socket = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 struct Gateway(tokio::task::JoinHandle<()>);
 impl Drop for Gateway {
@@ -19,15 +18,22 @@ impl Drop for Gateway {
 
 fn token(daemon: &DaemonServer) -> String {
     let auth = &daemon.remote_state().auth_manager;
-    let pin = auth.create_scoped_pairing_code(
-        DevicePermission::Control, DeviceAccessScope::Machine,
-    ).unwrap();
-    auth.exchange_pairing_code(&pin, "real SSH machine regression").unwrap().0
+    let pin = auth
+        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .unwrap();
+    auth.exchange_pairing_code(&pin, "real SSH machine regression")
+        .unwrap()
+        .0
 }
 
 async fn control(socket: &mut Socket, value: Value) {
-    tokio::time::timeout(DEADLINE, socket.send(Message::Text(value.to_string().into())))
-        .await.expect("bounded machine control send").unwrap();
+    tokio::time::timeout(
+        DEADLINE,
+        socket.send(Message::Text(value.to_string().into())),
+    )
+    .await
+    .expect("bounded machine control send")
+    .unwrap();
 }
 
 async fn text(socket: &mut Socket, kind: &str) -> Value {
@@ -37,18 +43,34 @@ async fn text(socket: &mut Socket, kind: &str) -> Value {
                 Message::Text(text) => {
                     let value: Value = serde_json::from_str(&text).unwrap();
                     assert_ne!(value["type"], "error", "{value}");
-                    if value["type"] == kind { return value; }
+                    if value["type"] == kind {
+                        return value;
+                    }
                 }
                 Message::Close(_) => panic!("machine socket closed before {kind}"),
                 _ => {}
             }
         }
-    }).await.unwrap_or_else(|_| panic!("bounded machine {kind} event"))
+    })
+    .await
+    .unwrap_or_else(|_| panic!("bounded machine {kind} event"))
 }
 
-async fn attach(base: &str, daemon: &DaemonServer, id: &str, token: &str, takeover: bool) -> (Socket, u64) {
-    let epoch = daemon.remote_state().daemon_epoch.load(std::sync::atomic::Ordering::Acquire);
-    let url = format!("{base}/api/v1/terminal/{id}?daemonEpoch={epoch}&takeover={}", u8::from(takeover));
+async fn attach(
+    base: &str,
+    daemon: &DaemonServer,
+    id: &str,
+    token: &str,
+    takeover: bool,
+) -> (Socket, u64) {
+    let epoch = daemon
+        .remote_state()
+        .daemon_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let url = format!(
+        "{base}/api/v1/terminal/{id}?daemonEpoch={epoch}&takeover={}",
+        u8::from(takeover)
+    );
     let (socket, attached) = open_machine_wire(url, token).await;
     let generation = attached["generation"].as_str().unwrap().parse().unwrap();
     (socket, generation)
@@ -56,9 +78,13 @@ async fn attach(base: &str, daemon: &DaemonServer, id: &str, token: &str, takeov
 
 async fn open_machine_wire(url: String, token: &str) -> (Socket, Value) {
     let mut request = url.into_client_request().unwrap();
-    request.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
     let (mut socket, _) = tokio::time::timeout(DEADLINE, tokio_tungstenite::connect_async(request))
-        .await.expect("bounded actual SSH machine admission").unwrap();
+        .await
+        .expect("bounded actual SSH machine admission")
+        .unwrap();
     let attached = text(&mut socket, "attached").await;
     (socket, attached)
 }
@@ -71,7 +97,9 @@ async fn output(socket: &mut Socket, marker: &str) {
                 Message::Binary(frame) => {
                     let frame = crate::remote::terminal_wire::decode_frame(&frame).unwrap();
                     bytes.extend_from_slice(frame.terminal_bytes);
-                    if String::from_utf8_lossy(&bytes).contains(marker) { break; }
+                    if String::from_utf8_lossy(&bytes).contains(marker) {
+                        break;
+                    }
                 }
                 Message::Text(text) => {
                     let value: Value = serde_json::from_str(&text).unwrap();
@@ -81,16 +109,27 @@ async fn output(socket: &mut Socket, marker: &str) {
                 _ => {}
             }
         }
-    }).await.unwrap_or_else(|_| panic!("bounded actual SSH output {marker}"));
+    })
+    .await
+    .unwrap_or_else(|_| panic!("bounded actual SSH output {marker}"));
 }
 
 async fn command(socket: &mut Socket, command: &str) {
-    tokio::time::timeout(DEADLINE, socket.send(Message::Binary(command.as_bytes().to_vec().into())))
-        .await.expect("bounded machine input send").unwrap();
+    tokio::time::timeout(
+        DEADLINE,
+        socket.send(Message::Binary(command.as_bytes().to_vec().into())),
+    )
+    .await
+    .expect("bounded machine input send")
+    .unwrap();
 }
 
 async fn resize(socket: &mut Socket, generation: u64, cols: u16, rows: u16) {
-    control(socket, json!({"type":"resize", "generation":generation.to_string(), "cols":cols, "rows":rows})).await;
+    control(
+        socket,
+        json!({"type":"resize", "generation":generation.to_string(), "cols":cols, "rows":rows}),
+    )
+    .await;
     control(socket, json!({"type":"ping"})).await;
     text(socket, "pong").await;
 }
@@ -107,22 +146,35 @@ async fn geometry(socket: &mut Socket, cols: u16, rows: u16) {
 async fn close(socket: &mut Socket, id: &str) {
     let (entered, release, finished) = machine_teardown_probe::register(id);
     tokio::time::timeout(DEADLINE, socket.send(Message::Close(None)))
-        .await.expect("bounded machine close send").unwrap();
-    tokio::time::timeout(DEADLINE, entered).await.unwrap().unwrap();
+        .await
+        .expect("bounded machine close send")
+        .unwrap();
+    tokio::time::timeout(DEADLINE, entered)
+        .await
+        .unwrap()
+        .unwrap();
     release.send(()).unwrap();
-    tokio::time::timeout(DEADLINE, finished).await.unwrap().unwrap();
+    tokio::time::timeout(DEADLINE, finished)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 async fn mirror_grant_cannot_open_real_ssh_session(daemon: &DaemonServer, base: &str, id: &str) {
     let auth = &daemon.remote_state().auth_manager;
-    let pairing_token =
-        crate::remote::machine_grant_admission_tests::issue_and_apply(auth, crate::remote::account_protocol::AccountGrantScope::Mirror)
-            .await;
+    let pairing_token = crate::remote::machine_grant_admission_tests::issue_and_apply(
+        auth,
+        crate::remote::account_protocol::AccountGrantScope::Mirror,
+    )
+    .await;
     let (device_token, device) = auth
         .exchange_pairing_code(&pairing_token, "SSH mirror gate")
         .expect("mirror pairing token is exchangeable");
     assert_eq!(device.access_scope, DeviceAccessScope::Mirror);
-    let epoch = daemon.remote_state().daemon_epoch.load(std::sync::atomic::Ordering::Acquire);
+    let epoch = daemon
+        .remote_state()
+        .daemon_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
     let mut request = format!("{base}/api/v1/terminal/{id}?daemonEpoch={epoch}")
         .into_client_request()
         .unwrap();
@@ -146,62 +198,100 @@ async fn mirror_grant_cannot_open_real_ssh_session(daemon: &DaemonServer, base: 
 
 async fn machine_grant_admits_real_ssh_session(daemon: &DaemonServer, base: &str, id: &str) {
     let auth = &daemon.remote_state().auth_manager;
-    let pairing_token =
-        crate::remote::machine_grant_admission_tests::issue_and_apply(auth, crate::remote::account_protocol::AccountGrantScope::Machine)
-            .await;
+    let pairing_token = crate::remote::machine_grant_admission_tests::issue_and_apply(
+        auth,
+        crate::remote::account_protocol::AccountGrantScope::Machine,
+    )
+    .await;
     let (device_token, device) = auth
         .exchange_pairing_code(&pairing_token, "SSH machine grant")
         .expect("machine pairing token is exchangeable");
     assert_eq!(device.permission, DevicePermission::Control);
     assert_eq!(device.access_scope, DeviceAccessScope::Machine);
     let http_base = base.replacen("ws://", "http://", 1);
-    let client = reqwest::Client::builder().no_proxy().timeout(DEADLINE).build().unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(DEADLINE)
+        .build()
+        .unwrap();
     let state = daemon.remote_state();
     let initial = state.active_selection();
     let mut first_row = None;
-    for selection in [None, Some(None), Some(Some(id)), Some(Some("other-session"))] {
-        state.set_active_selection_opt(selection.map(|sid| crate::remote::protocol::RemoteActiveDesktopSelection {
-            session_id: sid.map(str::to_string), ..Default::default()
+    for selection in [
+        None,
+        Some(None),
+        Some(Some(id)),
+        Some(Some("other-session")),
+    ] {
+        state.set_active_selection_opt(selection.map(|sid| {
+            crate::remote::protocol::RemoteActiveDesktopSelection {
+                session_id: sid.map(str::to_string),
+                ..Default::default()
+            }
         }));
-        let inventory = client.get(format!("{http_base}/api/v1/sessions"))
-            .bearer_auth(&device_token).send().await.unwrap();
+        let inventory = client
+            .get(format!("{http_base}/api/v1/sessions"))
+            .bearer_auth(&device_token)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(inventory.status(), reqwest::StatusCode::OK);
         let listing: crate::remote::machine_protocol::Sessions = inventory.json().await.unwrap();
         let row = listing.sessions.into_iter().find(|row| row.target.session_id == id)
             .expect("a machine grant must discover the live SSH session regardless of desktop selection");
         assert!(row.running);
-        if let Some(first) = &first_row { assert_eq!(first, &row.target); } else { first_row = Some(row.target); }
+        if let Some(first) = &first_row {
+            assert_eq!(first, &row.target);
+        } else {
+            first_row = Some(row.target);
+        }
     }
     state.set_active_selection_opt(initial);
     let listed = first_row.unwrap();
-    let (mut socket, generation) = attach(base, daemon, &listed.session_id, &device_token, false).await;
+    let (mut socket, generation) =
+        attach(base, daemon, &listed.session_id, &device_token, false).await;
     resize(&mut socket, generation, 101, 33).await;
     geometry(&mut socket, 101, 33).await;
     close(&mut socket, id).await;
 
     // The phone requests a grid, not the byte stream exercised above. Use its exact
     // URL and inventory target; only output from the shell can contain the plain marker.
-    let url = format!("{base}/api/v1/terminal/{}?daemonEpoch={}&render=grid", listed.session_id, listed.daemon_epoch.0);
+    let url = format!(
+        "{base}/api/v1/terminal/{}?daemonEpoch={}&render=grid",
+        listed.session_id, listed.daemon_epoch.0
+    );
     let (mut grid, attached) = open_machine_wire(url, &device_token).await;
     assert_eq!(attached["target"], serde_json::to_value(&listed).unwrap());
     let initial = text(&mut grid, "grid").await;
-    assert_eq!((initial["cols"].as_u64(), initial["rows"].as_u64()), (Some(101), Some(33)));
+    assert_eq!(
+        (initial["cols"].as_u64(), initial["rows"].as_u64()),
+        (Some(101), Some(33))
+    );
     let marker = format!("GRID-{}", uuid::Uuid::new_v4().simple());
     let octal: String = marker.bytes().map(|byte| format!("\\{byte:03o}")).collect();
     command(&mut grid, &format!("printf '\\n{octal}\\n'\n")).await;
     tokio::time::timeout(DEADLINE, async {
         loop {
-            match grid.next().await.expect("phone grid EOF").expect("phone grid frame") {
+            match grid
+                .next()
+                .await
+                .expect("phone grid EOF")
+                .expect("phone grid frame")
+            {
                 Message::Text(text) => {
                     let value: Value = serde_json::from_str(&text).unwrap();
                     assert_ne!(value["type"], "error", "{value}");
-                    if super::qa::extract_grid_text(&value).contains(&marker) { break; }
+                    if super::qa::extract_grid_text(&value).contains(&marker) {
+                        break;
+                    }
                 }
                 Message::Close(_) => panic!("phone grid closed before showing SSH output"),
                 _ => {}
             }
         }
-    }).await.expect("the phone grid displays the result of its own SSH input");
+    })
+    .await
+    .expect("the phone grid displays the result of its own SSH input");
     close(&mut grid, id).await;
     println!("FERRYX_MACHINE_SSH_GRID_OK listed-target rendered-input-output");
 }
@@ -236,11 +326,17 @@ async fn baseline_restores_after_a_successor_that_never_resized(
     let displaced = text(&mut first, "terminalOutcome").await;
     assert_eq!(displaced["state"], "blocked");
     assert_eq!(displaced["blockedReason"], "SESSION_OWNERSHIP_CHANGED");
-    tokio::time::timeout(DEADLINE, entered).await.unwrap().unwrap();
+    tokio::time::timeout(DEADLINE, entered)
+        .await
+        .unwrap()
+        .unwrap();
     // B takes over the resized PTY and never sends a resize of its own.
     geometry(&mut second, 122, 39).await;
     release.send(()).unwrap();
-    tokio::time::timeout(DEADLINE, finished).await.unwrap().unwrap();
+    tokio::time::timeout(DEADLINE, finished)
+        .await
+        .unwrap()
+        .unwrap();
     geometry(&mut second, 122, 39).await;
 
     close(&mut second, id).await;
@@ -252,7 +348,11 @@ async fn baseline_restores_after_a_successor_that_never_resized(
         .lock()
         .await
         .get(id)
-        .map(|controller| controller.resized.load(std::sync::atomic::Ordering::Acquire));
+        .map(|controller| {
+            controller
+                .resized
+                .load(std::sync::atomic::Ordering::Acquire)
+        });
     assert_ne!(
         debt,
         Some(true),
@@ -282,7 +382,9 @@ pub(super) async fn exercise(daemon: &DaemonServer, id: &str, store: &Path, rest
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("ws://{}", listener.local_addr().unwrap());
     let mut server = Gateway(tokio::spawn(async move {
-        axum::serve(listener, crate::remote::create_remote_router(state)).await.unwrap();
+        axum::serve(listener, crate::remote::create_remote_router(state))
+            .await
+            .unwrap();
     }));
     if !restored {
         mirror_grant_cannot_open_real_ssh_session(daemon, &base, id).await;
@@ -329,26 +431,40 @@ pub(super) async fn exercise(daemon: &DaemonServer, id: &str, store: &Path, rest
         assert_eq!(displaced["blockedReason"], "SESSION_OWNERSHIP_CHANGED");
         assert_eq!(displaced["generation"], generation.to_string());
         assert_eq!(displaced["target"]["sessionId"], id);
-        tokio::time::timeout(DEADLINE, entered).await.unwrap().unwrap();
+        tokio::time::timeout(DEADLINE, entered)
+            .await
+            .unwrap()
+            .unwrap();
         resize(&mut second, successor, 119, 41).await;
         geometry(&mut second, 119, 41).await;
         release.send(()).unwrap();
-        tokio::time::timeout(DEADLINE, finished).await.unwrap().unwrap();
+        tokio::time::timeout(DEADLINE, finished)
+            .await
+            .unwrap()
+            .unwrap();
         geometry(&mut second, 119, 41).await;
 
-        control(&mut second, json!({"type":"resize", "generation":generation.to_string(), "cols":70, "rows":20})).await;
+        control(
+            &mut second,
+            json!({"type":"resize", "generation":generation.to_string(), "cols":70, "rows":20}),
+        )
+        .await;
         let error = tokio::time::timeout(DEADLINE, async {
             loop {
                 match second.next().await.expect("stale control EOF").unwrap() {
                     Message::Text(text) => {
                         let value: Value = serde_json::from_str(&text).unwrap();
-                        if value["type"] == "error" { break value; }
+                        if value["type"] == "error" {
+                            break value;
+                        }
                     }
                     Message::Close(_) => panic!("closed before stale-control error"),
                     _ => {}
                 }
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert_eq!(error["code"], "INVALID_CONTROL_OR_GENERATION");
         control(&mut second, json!({"type":"ping"})).await;
         text(&mut second, "pong").await;
@@ -358,7 +474,11 @@ pub(super) async fn exercise(daemon: &DaemonServer, id: &str, store: &Path, rest
         // Hex-encoded sentinels prevent PTY echo from passing either assertion.
         command(&mut second, "stty isig -echo; perl -e '$|=1; $SIG{INT}=sub { print pack(\"H*\",\"5353482d494e544552525550542d4f4b0a\"); exit 0 }; print pack(\"H*\",\"5353482d494e544552525550542d52454144590a\"); while (1) { sysread(STDIN, my $b, 1) }'\n").await;
         output(&mut second, "SSH-INTERRUPT-READY").await;
-        control(&mut second, json!({"type":"signal", "generation":successor.to_string(), "signal":"interrupt"})).await;
+        control(
+            &mut second,
+            json!({"type":"signal", "generation":successor.to_string(), "signal":"interrupt"}),
+        )
+        .await;
         output(&mut second, "SSH-INTERRUPT-OK").await;
         control(&mut second, json!({"type":"ping"})).await;
         text(&mut second, "pong").await;
@@ -380,5 +500,8 @@ pub(super) async fn exercise(daemon: &DaemonServer, id: &str, store: &Path, rest
     assert_eq!(final_details.descriptor.target, original.descriptor.target);
     assert_eq!(final_details.generation, original.generation);
     server.0.abort();
-    assert!((&mut server.0).await.as_ref().is_err_and(|error| error.is_cancelled()));
+    assert!((&mut server.0)
+        .await
+        .as_ref()
+        .is_err_and(|error| error.is_cancelled()));
 }

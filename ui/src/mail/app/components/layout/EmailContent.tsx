@@ -5,7 +5,6 @@ import {
   ReplyAll,
   Sparkles,
   Tag,
-  MessageSquare,
   Loader2,
   ChevronDown,
   ChevronUp,
@@ -19,11 +18,11 @@ import {
   Image as ImageIcon,
   Maximize2,
   LogIn,
+  X,
 } from "lucide-react";
 import { EmptyState } from "../common/EmptyState";
 import { DelegateEmailDialog } from "../common/DelegateEmailDialog";
 import { CalendarInviteCard, hasCalendarInviteContent } from "../calendar/CalendarInviteCard";
-import { AutoDraftBanner } from "../email/AutoDraftBanner";
 import { EmailBodyView } from "./EmailBodyView";
 import { EmailNote } from "../email/EmailNote";
 import { ConversationThread } from "./ConversationThread";
@@ -47,12 +46,17 @@ import {
 } from "../../hooks/useTranslation";
 import { useClipboard } from "../../hooks/useClipboard";
 import { AddressPopover } from "../email/AddressPopover";
+import { Popover, PopoverContent, PopoverTrigger } from "../ui/popover";
+import { formatHotkeyLabel } from "../../hooks/useHotkeys";
+import { useIsMobile } from "../../utils/platform";
+import { cn } from "../../lib/utils";
 import { parseAddressList } from "../../utils/addresses";
 import { useTranslation as useI18nTranslation } from "react-i18next";
 import i18next from "i18next";
 import { usePopoutWindow } from "../../hooks/usePopoutWindow";
 import { useEmailSecurity } from "../../hooks/useEmailSecurity";
 import { useQuickReply } from "../../hooks/useQuickReply";
+import { UNDO_WINDOW_MS } from "../../hooks/useDeferredCommits";
 import { detectLanguage, isPotentialIdnHomograph } from "../../utils/languageDetect";
 import { sanitizeEmailHtml } from "../../utils/sanitizeHtml";
 import { blockExternalResources } from "../../utils/trackerBlocker";
@@ -144,7 +148,7 @@ export function AttachmentPreview({ attachment, email }: AttachmentPreviewProps)
       <div className="mb-2 flex max-h-44 items-center justify-center overflow-hidden bg-muted/20 p-2">
         <img
           src={previewSrc}
-          alt={attachment.filename ?? "Attachment image"}
+          alt={attachment.filename ?? t("email.attachmentImageAlt")}
           className="max-h-40 max-w-full rounded object-contain"
         />
       </div>
@@ -291,14 +295,14 @@ export function EmailContent({
   authRecoveryError,
   onReconnectAccount,
 }: EmailContentProps) {
-  const { toast } = useToast();
+  const { toast, toastAction } = useToast();
   const { t } = useI18nTranslation();
   const { copy } = useClipboard();
+  const isMobile = useIsMobile();
   const { openReader, openCompose } = usePopoutWindow();
   const [summary, setSummary] = useState<string | null>(null);
   const [summaryOpen, setSummaryOpen] = useState(false);
   const [summaryLoading, setSummaryLoading] = useState(false);
-  const [showAutoDraft, setShowAutoDraft] = useState(false);
   const [showOriginalBody, setShowOriginalBody] = useState(false);
   const [draftLoading, setDraftLoading] = useState(false);
   const [classifyLoading, setClassifyLoading] = useState(false);
@@ -394,7 +398,6 @@ export function EmailContent({
     clearTranslation();
     setSummary(null);
     setSummaryOpen(false);
-    setShowAutoDraft(false);
     setCategory(null);
     setAiError(null);
     setSummaryLoading(false);
@@ -669,11 +672,24 @@ export function EmailContent({
   }
 
   async function handleToggleLabel(labelId: string) {
-    const isAttached = emailLabels.some((l) => l.id === labelId);
+    const attached = emailLabels.find((l) => l.id === labelId);
     try {
-      if (isAttached) {
+      if (attached) {
         await api.removeLabelFromEmail(email.id, labelId);
         setEmailLabels((prev) => prev.filter((l) => l.id !== labelId));
+        const emailId = email.id;
+        toastAction("success", t("email.labelRemoved", { name: attached.name }), {
+          label: t("common.undo"),
+          onClick: () => {
+            api.addLabelToEmail(emailId, labelId).then(() => {
+              if (currentEmailIdRef.current === emailId) {
+                setEmailLabels((prev) => (prev.some((l) => l.id === labelId) ? prev : [...prev, attached]));
+              }
+            }).catch((err: unknown) => {
+              toast("error", err instanceof Error ? err.message : t("email.failedToUpdateLabel"));
+            });
+          },
+        }, UNDO_WINDOW_MS);
       } else {
         await api.addLabelToEmail(email.id, labelId);
         const label = allLabels.find((l) => l.id === labelId);
@@ -746,6 +762,8 @@ export function EmailContent({
             printWindow.document.close();
             printWindow.focus();
             printWindow.print();
+          } else {
+            toast("error", t("email.printBlocked"));
           }
         }}
         onDelete={() => onDelete(email.id)}
@@ -811,13 +829,24 @@ export function EmailContent({
                     </button>
                   </AddressPopover>
                   {isPotentialIdnHomograph(email.from_address) && (
-                    <span
-                      className="inline-flex items-center gap-1 rounded bg-destructive/10 px-1.5 py-0.5 text-[10px] font-medium text-destructive border border-destructive/20"
-                      title={t("email.homographWarning")}
-                    >
-                      <ShieldAlert className="h-3 w-3" />
-                      {t("email.homographRisk")}
-                    </span>
+                    // A button with a popover, not a hover title, so touch and keyboard users can read why.
+                    <Popover>
+                      <PopoverTrigger asChild>
+                        <button
+                          type="button"
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded-md border border-destructive/20 bg-destructive/10 px-2 text-xs font-medium text-destructive transition-colors hover:bg-destructive/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-destructive",
+                            isMobile ? "min-h-11" : "h-6 pointer-coarse:min-h-11",
+                          )}
+                        >
+                          <ShieldAlert className="h-3.5 w-3.5" />
+                          {t("email.lookalikeSender")}
+                        </button>
+                      </PopoverTrigger>
+                      <PopoverContent align="start" sideOffset={6} collisionPadding={8} className="w-72 max-w-[calc(100vw-1rem)] p-3 text-sm leading-relaxed text-foreground">
+                        {t("email.lookalikeSenderDetail")}
+                      </PopoverContent>
+                    </Popover>
                   )}
                   <span className="text-xs text-muted-foreground">
                     {formatRelativeDate(email.date)}
@@ -904,18 +933,28 @@ export function EmailContent({
       {(emailLabels.length > 0 || allLabels.length > 0) && (
         <div className="flex flex-wrap items-center gap-2 border-b border-border px-6 py-2">
           {emailLabels.map((label) => (
-            <button
+            <span
               key={label.id}
-              type="button"
-              onClick={() => void handleToggleLabel(label.id)}
-              className="mail-pressable pointer-coarse:min-h-11 flex h-7 items-center gap-1.5 rounded-full border border-border px-2.5 text-xs text-muted-foreground hover:border-destructive/50 hover:text-destructive"
-              title={t("email.removeLabel")}
-              aria-label={t("email.removeLabelNamed", { name: label.name })}
+              className={cn(
+                "flex items-center gap-1.5 rounded-full border border-border pl-2.5 text-xs text-foreground",
+                isMobile ? "min-h-11" : "h-7 pointer-coarse:min-h-11",
+              )}
             >
-              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: label.color }} />
+              <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: label.color }} />
               {label.name}
-              <span className="text-muted-foreground">&times;</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => void handleToggleLabel(label.id)}
+                className={cn(
+                  "mail-pressable -ml-0.5 flex shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  isMobile ? "h-11 w-11" : "mr-0.5 h-6 w-6 pointer-coarse:h-11 pointer-coarse:w-11",
+                )}
+                title={t("email.removeLabel")}
+                aria-label={t("email.removeLabelNamed", { name: label.name })}
+              >
+                <X size={12} />
+              </button>
+            </span>
           ))}
           <div className="relative">
             <button
@@ -937,10 +976,21 @@ export function EmailContent({
                   aria-label={t("email.closeLabelPicker")}
                   onClick={() => { setShowLabelPicker(false); setLabelSearch(""); }}
                 />
-                <div className="absolute left-0 top-full z-50 mt-1 min-w-[180px] rounded-xl border border-border bg-popover p-1 shadow-xl animate-scale-in">
+                <div
+                  className="absolute left-0 top-full z-50 mt-1 min-w-[180px] rounded-xl border border-border bg-popover p-1 shadow-xl animate-scale-in"
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.stopPropagation();
+                      setShowLabelPicker(false);
+                      setLabelSearch("");
+                    }
+                  }}
+                >
                   <div className="px-2 py-1.5">
                     <input
                       type="text"
+                      autoFocus
+                      aria-label={t("email.filterLabels")}
                       value={labelSearch}
                       onChange={(e) => setLabelSearch(e.target.value)}
                       placeholder={t("email.filterLabels")}
@@ -1152,29 +1202,22 @@ export function EmailContent({
             <span className="text-xs font-semibold text-foreground">{t("email.mailIntelligence")}</span>
             {category && (
           <span
-            className={`inline-flex items-center rounded-full border px-2.5 py-1 text-xs font-medium capitalize ${categoryStyles[category] ?? "border-border bg-card text-muted-foreground"}`}
+            className={`inline-flex items-center rounded-full border px-2.5 py-1 text-xs font-medium ${categoryStyles[category] ?? "border-border bg-card text-muted-foreground"}`}
           >
             <Tag size={12} className="mr-1" />
-            {category}
+            {t(`email.aiCategory.${category}`, { defaultValue: category })}
           </span>
             )}
             {aiError && <span className="min-w-0 flex-1 text-xs text-destructive">{aiError}</span>}
             {aiError && onOpenAiSettings && (
-              <button type="button" onClick={onOpenAiSettings} className="text-xs font-semibold text-primary hover:underline">
+              <button type="button" onClick={onOpenAiSettings} className="rounded-sm text-xs font-semibold text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
                 {t("email.openSettings")}
               </button>
             )}
-            <button type="button" onClick={() => { setAiError(null); setCategory(null); }} className="ml-auto text-xs text-muted-foreground hover:text-foreground">
+            <button type="button" onClick={() => { setAiError(null); setCategory(null); }} className="ml-auto rounded-sm text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
               {t("app.dismiss")}
             </button>
           </div>
-        </div>
-      )}
-
-      {threadEmails.length > 1 && (
-        <div className="flex items-center gap-2 border-b border-border px-6 py-3 text-sm text-muted-foreground">
-          <MessageSquare className="h-4 w-4" />
-          <span>{t("email.messagesInThread", { count: threadEmails.length })}</span>
         </div>
       )}
 
@@ -1185,7 +1228,8 @@ export function EmailContent({
           <button
             type="button"
             onClick={() => setSummaryOpen(!summaryOpen)}
-            className="flex w-full items-center gap-2 px-4 py-3 text-left text-xs font-semibold text-foreground"
+            aria-expanded={summaryOpen}
+            className="flex w-full items-center gap-2 rounded-2xl px-4 py-3 pointer-coarse:min-h-11 text-left text-xs font-semibold text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <Sparkles size={12} />
             {t("email.aiSummary")}
@@ -1268,19 +1312,6 @@ export function EmailContent({
         )}
       </div>
 
-      {showAutoDraft && (
-        <AutoDraftBanner
-          emailId={email.id}
-          accountId={email.account_id}
-          onAccept={(draftContent) => {
-            setQuickReplyText(draftContent);
-            setQuickReplyExpanded(true);
-            setShowAutoDraft(false);
-            requestAnimationFrame(() => quickReplyRef.current?.focus());
-          }}
-        />
-      )}
-
       <div className="border-t border-border px-4 py-3">
         {!quickReplyExpanded ? (
           <button
@@ -1296,9 +1327,14 @@ export function EmailContent({
                 requestAnimationFrame(() => quickReplyRef.current?.focus());
               }
             }}
-            className="w-full rounded-xl border border-border bg-card/40 px-4 py-2.5 pointer-coarse:min-h-11 text-left text-sm text-muted-foreground transition-colors hover:border-foreground/20 hover:bg-surface-hover"
+            className={cn(
+              "w-full truncate rounded-xl border border-border bg-card/40 px-4 py-2.5 pointer-coarse:min-h-11 text-left text-sm transition-colors hover:border-foreground/20 hover:bg-surface-hover",
+              isMobile && "min-h-11",
+              quickReplyText.trim() ? "text-foreground" : "text-muted-foreground",
+            )}
           >
-            {t("email.quickReplyPlaceholder")}
+            {/* Esc folds the box but keeps the typed reply; show it so the draft is not lost from view. */}
+            {quickReplyText.trim() ? quickReplyText : t("email.quickReplyPlaceholder")}
           </button>
         ) : (
           <div className="space-y-2">
@@ -1316,9 +1352,8 @@ export function EmailContent({
                   void handleQuickReply(quickReplyAll);
                 }
                 if (e.key === "Escape") {
-                  if (!quickReplyText.trim()) {
-                    setQuickReplyExpanded(false);
-                  }
+                  e.preventDefault();
+                  setQuickReplyExpanded(false);
                 }
               }}
             />
@@ -1365,9 +1400,11 @@ export function EmailContent({
                 <Maximize2 size={13} />
                 <span className="hidden sm:inline">{t("email.openInCompose")}</span>
               </button>
-              <span className="ml-auto text-xs text-muted-foreground">
-                {t("email.quickReplySendHint")}
-              </span>
+              {!isMobile && (
+                <span className="ml-auto text-xs text-muted-foreground pointer-coarse:hidden">
+                  {t("email.quickReplySendHintKeys", { keys: formatHotkeyLabel({ key: "Enter", mod: true }) })}
+                </span>
+              )}
             </div>
           </div>
         )}

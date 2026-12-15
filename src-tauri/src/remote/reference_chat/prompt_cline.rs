@@ -22,7 +22,10 @@ const FOOTER_LINES: usize = 3;
 
 /// The frozen detector shape.
 pub fn detect_reference_cline_prompt(agent: &str, screen: &str) -> Option<ReferencePrompt> {
-    (agent == REFERENCE_CLINE_AGENT).then(|| parse_cline_prompt(screen)).flatten().map(|card| card.prompt)
+    (agent == REFERENCE_CLINE_AGENT)
+        .then(|| parse_cline_prompt(screen))
+        .flatten()
+        .map(|card| card.prompt)
 }
 
 /// The permission prompt, while only the footer is drawn under its buttons.
@@ -33,7 +36,8 @@ pub fn parse_cline_prompt(screen: &str) -> Option<ScreenPromptCard> {
         return None;
     }
     let buttons = title + lines[title..].iter().position(|line| is_button_row(line))?;
-    if buttons + 1 + FOOTER_LINES != lines.len() || !lines[lines.len() - 1].contains(FOOTER_PREFIX) {
+    if buttons + 1 + FOOTER_LINES != lines.len() || !lines[lines.len() - 1].contains(FOOTER_PREFIX)
+    {
         return None;
     }
     let body = lines[title + 2..buttons].join("\n");
@@ -44,7 +48,10 @@ pub fn parse_cline_prompt(screen: &str) -> Option<ScreenPromptCard> {
         QUESTION.to_string(),
         (!body.is_empty()).then_some(body),
         vec!["Approve".to_string(), "Deny".to_string()],
-        vec![Some(vec![ReferenceKeyStep::typed("y")]), Some(vec![ReferenceKeyStep::typed("n")])],
+        vec![
+            Some(vec![ReferenceKeyStep::typed("y")]),
+            Some(vec![ReferenceKeyStep::typed("n")]),
+        ],
         None,
         // `[y] Approve   [n] Deny` draws no highlight: each button is its own key.
         None,
@@ -65,7 +72,10 @@ mod tests {
     const WORKING: &str = include_str!("fixtures/cline/prompt/working.screen");
 
     fn pick(index: u32) -> ReferencePromptAnswer {
-        ReferencePromptAnswer { option_index: Some(index), ..Default::default() }
+        ReferencePromptAnswer {
+            option_index: Some(index),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -75,12 +85,26 @@ mod tests {
         assert_eq!(card.prompt.kind, ReferencePromptKind::Approval);
         assert_eq!(card.prompt.title, "Cline needs permission");
         assert_eq!(card.prompt.question, "Approve tool call?");
-        assert_eq!(card.prompt.body.as_deref(), Some("run_commands\n$ touch probe.txt"));
-        let labels: Vec<&str> = card.prompt.options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(
+            card.prompt.body.as_deref(),
+            Some("run_commands\n$ touch probe.txt")
+        );
+        let labels: Vec<&str> = card
+            .prompt
+            .options
+            .iter()
+            .map(|o| o.label.as_str())
+            .collect();
         assert_eq!(labels, vec!["Approve", "Deny"]);
         assert_eq!(card.selected_index, None, "the buttons draw no highlight");
-        assert_eq!(card.answer_steps(&pick(0)).unwrap(), vec![ReferenceKeyStep::typed("y")]);
-        assert_eq!(card.answer_steps(&pick(1)).unwrap(), vec![ReferenceKeyStep::typed("n")]);
+        assert_eq!(
+            card.answer_steps(&pick(0)).unwrap(),
+            vec![ReferenceKeyStep::typed("y")]
+        );
+        assert_eq!(
+            card.answer_steps(&pick(1)).unwrap(),
+            vec![ReferenceKeyStep::typed("n")]
+        );
     }
 
     #[test]

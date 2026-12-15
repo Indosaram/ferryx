@@ -12,7 +12,6 @@ import {
   highlightMatches,
 } from "./threadFind";
 import { serializeTable, tableGridFromElement } from "./markdownTable";
-import { formatCompactDiffCount } from "./diffStatLabel";
 import { tailLines } from "./partKinds";
 import { filterPartsForVisibility } from "./toolCallVisibility";
 import { ProposedPlanCard } from "./planCard";
@@ -256,18 +255,10 @@ describe("F5 tool call visibility", () => {
 });
 
 /* ------------------------------------------------------------------ *
- * F6  Diff stats and live tails.
+ * F6  Live tails.
  * ------------------------------------------------------------------ */
 
-describe("F6 diff stats and live output", () => {
-  it("compacts counts the way the reference does", () => {
-    expect(formatCompactDiffCount(0)).toBe("0");
-    expect(formatCompactDiffCount(999)).toBe("999");
-    expect(formatCompactDiffCount(1000)).toBe("1k");
-    expect(formatCompactDiffCount(1234)).toBe("1.2k");
-    expect(formatCompactDiffCount(1_000_000)).toBe("1m");
-  });
-
+describe("F6 live output", () => {
   it("tails a long running output and keeps the whole finished one", () => {
     const output = Array.from({ length: 100 }, (_, index) => `line ${index}`).join("\n");
     expect(tailLines(output).split("\n")).toHaveLength(40);
@@ -307,7 +298,7 @@ describe("F6 diff stats and live output", () => {
  * ------------------------------------------------------------------ */
 
 describe("F7 copy", () => {
-  it("copies only the text parts of a turn that also has tools and a diff", async () => {
+  it("copies only the text parts of a turn that also has tools and tasks", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.assign(navigator, { clipboard: { writeText } });
     render(
@@ -318,7 +309,7 @@ describe("F7 copy", () => {
         referenceParts={[
           { kind: "text", text: "첫 문단" },
           tool("t", "completed"),
-          { kind: "diff", patch: { ref: "p", byteLength: 4, digest: "d", truncated: false } },
+          { kind: "taskResult", tasks: [{ id: "t1", title: "x", status: "completed", result: "r" }] },
           { kind: "text", text: "둘째 문단" },
         ]}
       />,

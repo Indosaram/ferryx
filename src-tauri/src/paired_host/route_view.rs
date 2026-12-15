@@ -94,7 +94,9 @@ pub async fn forward_route_events<L, Fut, E>(
                     }
                 }
                 Err(error) => {
-                    tracing::warn!("paired route resync after {skipped} dropped events failed: {error:?}");
+                    tracing::warn!(
+                        "paired route resync after {skipped} dropped events failed: {error:?}"
+                    );
                 }
             },
             Err(broadcast::error::RecvError::Closed) => return,

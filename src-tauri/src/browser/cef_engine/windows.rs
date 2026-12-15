@@ -23,14 +23,22 @@ pub fn grant_sandbox_read(dir: &std::path::Path) -> Result<(), crate::browser::B
     // ALL APPLICATION PACKAGES and ALL RESTRICTED APPLICATION PACKAGES.
     let status = std::process::Command::new("icacls")
         .arg(dir)
-        .args(["/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "*S-1-15-2-2:(OI)(CI)(RX)", "/T", "/Q"])
+        .args([
+            "/grant",
+            "*S-1-15-2-1:(OI)(CI)(RX)",
+            "*S-1-15-2-2:(OI)(CI)(RX)",
+            "/T",
+            "/Q",
+        ])
         .stdout(std::process::Stdio::null())
         .status()
         .map_err(|error| BrowserError::CreateFailed(format!("icacls: {error}")))?;
     if status.success() {
         Ok(())
     } else {
-        Err(BrowserError::CreateFailed(format!("icacls exited with {status}")))
+        Err(BrowserError::CreateFailed(format!(
+            "icacls exited with {status}"
+        )))
     }
 }
 
@@ -50,7 +58,12 @@ pub fn repaint(parent: isize, window: Option<isize>) -> bool {
                 0,
                 0,
                 0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                SWP_FRAMECHANGED
+                    | SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_ASYNCWINDOWPOS,
             );
         }
     }
@@ -78,7 +91,12 @@ unsafe extern "system" fn clip_if_own(window: HWND, lparam: LPARAM) -> BOOL {
                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
-            RedrawWindow(window, std::ptr::null(), std::ptr::null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+            RedrawWindow(
+                window,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            );
         }
     }
     1

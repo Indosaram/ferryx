@@ -327,7 +327,11 @@ async fn view_device_cannot_raise_its_own_permission() {
     server.stop().await;
     assert_eq!(status, 403, "{body}");
     assert_eq!(
-        state.auth_manager.validate_token(&view_token).unwrap().permission,
+        state
+            .auth_manager
+            .validate_token(&view_token)
+            .unwrap()
+            .permission,
         DevicePermission::View
     );
 }
@@ -358,7 +362,11 @@ async fn control_device_changes_another_device_role() {
     server.stop().await;
     assert_eq!(missing, 404);
     assert_eq!(
-        state.auth_manager.validate_token(&target_token).unwrap().permission,
+        state
+            .auth_manager
+            .validate_token(&target_token)
+            .unwrap()
+            .permission,
         DevicePermission::View
     );
 }
@@ -380,7 +388,11 @@ async fn control_device_cannot_promote_another_device_over_http() {
     server.stop().await;
     assert_eq!(status, 403, "{body}");
     assert_eq!(
-        state.auth_manager.validate_token(&target_token).unwrap().permission,
+        state
+            .auth_manager
+            .validate_token(&target_token)
+            .unwrap()
+            .permission,
         DevicePermission::View
     );
 }

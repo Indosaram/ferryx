@@ -56,12 +56,17 @@ impl Default for RdAudioPlayer {
 impl RdAudioPlayer {
     #[cfg(test)]
     pub(crate) fn new_headless_for_test() -> Self {
-        Self { unavailable: true, ..Self::default() }
+        Self {
+            unavailable: true,
+            ..Self::default()
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn queued_samples(&self) -> usize {
-        self.queue.queued_samples().expect("audio queue sample count")
+        self.queue
+            .queued_samples()
+            .expect("audio queue sample count")
     }
 
     pub fn push_pcm(&mut self, pcm_f32_le: &[u8]) {
@@ -373,7 +378,10 @@ mod platform {
             let _guard = OpenGuard::open()?;
             let change_count = unsafe { GetClipboardSequenceNumber() } as u64;
             if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } == 0 {
-                return Ok(ClipboardSnapshot { change_count, ..Default::default() });
+                return Ok(ClipboardSnapshot {
+                    change_count,
+                    ..Default::default()
+                });
             }
             unsafe {
                 let handle = GetClipboardData(CF_UNICODETEXT);
@@ -394,7 +402,8 @@ mod platform {
                 let end = slice.iter().position(|unit| *unit == 0);
                 let text = end.map(|end| String::from_utf16(&slice[..end]));
                 GlobalUnlock(handle);
-                let text = text.ok_or_else(|| unavailable("clipboard text exceeds the limit or lacks NUL"))?
+                let text = text
+                    .ok_or_else(|| unavailable("clipboard text exceeds the limit or lacks NUL"))?
                     .map_err(|_| unavailable("clipboard text is not valid UTF-16"))?;
                 if text.len() > ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES {
                     return Err(unavailable("clipboard text exceeds the protocol limit"));
@@ -454,7 +463,9 @@ mod platform {
     }
 
     pub(super) fn new() -> Clipboard {
-        Clipboard { observed: Mutex::new((0, None)) }
+        Clipboard {
+            observed: Mutex::new((0, None)),
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -470,16 +481,19 @@ mod platform {
     fn installed(name: &str) -> bool {
         env::var_os("PATH").is_some_and(|path| {
             env::split_paths(&path).any(|dir| {
-                dir.join(name).metadata().is_ok_and(|meta| {
-                    meta.is_file() && meta.permissions().mode() & 0o111 != 0
-                })
+                dir.join(name)
+                    .metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
             })
         })
     }
 
     fn has_non_blank_env(name: &str) -> bool {
-        env::var_os(name)
-            .is_some_and(|value| value.to_str().map_or(!value.is_empty(), |s| !s.trim().is_empty()))
+        env::var_os(name).is_some_and(|value| {
+            value
+                .to_str()
+                .map_or(!value.is_empty(), |s| !s.trim().is_empty())
+        })
     }
 
     fn backend() -> Result<Backend, ClipboardError> {
@@ -488,7 +502,9 @@ mod platform {
         } else if has_non_blank_env("DISPLAY") && installed("xclip") {
             Ok(Backend::X11)
         } else {
-            Err(unavailable("install wl-clipboard for Wayland or xclip for X11 clipboard support"))
+            Err(unavailable(
+                "install wl-clipboard for Wayland or xclip for X11 clipboard support",
+            ))
         }
     }
 
@@ -523,8 +539,16 @@ mod platform {
         let mut child = ChildGuard(
             Command::new(program)
                 .args(args)
-                .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
-                .stdout(if input.is_some() { Stdio::null() } else { Stdio::piped() })
+                .stdin(if input.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(if input.is_some() {
+                    Stdio::null()
+                } else {
+                    Stdio::piped()
+                })
                 .stderr(Stdio::null())
                 .spawn()
                 .map_err(unavailable)?,
@@ -548,9 +572,15 @@ mod platform {
             if let Some(pipe) = stdin.as_mut() {
                 let input = input.expect("stdin exists only for writes");
                 match pipe.write(&input[offset..]) {
-                    Ok(0) if offset < input.len() => return Err(unavailable("clipboard stdin closed")),
+                    Ok(0) if offset < input.len() => {
+                        return Err(unavailable("clipboard stdin closed"))
+                    }
                     Ok(count) => offset += count,
-                    Err(err) if matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) => {}
                     Err(err) => return Err(unavailable(err)),
                 }
                 if offset == input.len() {
@@ -572,7 +602,11 @@ mod platform {
                         // Drain available output before waiting for more.
                         continue;
                     }
-                    Err(err) if matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) => {}
                     Err(err) => return Err(unavailable(err)),
                 }
             }
@@ -586,12 +620,23 @@ mod platform {
             }
             let mut fds = Vec::new();
             if let Some(pipe) = &stdin {
-                fds.push(libc::pollfd { fd: pipe.as_raw_fd(), events: libc::POLLOUT, revents: 0 });
+                fds.push(libc::pollfd {
+                    fd: pipe.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                });
             }
             if let Some(pipe) = &stdout {
-                fds.push(libc::pollfd { fd: pipe.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                fds.push(libc::pollfd {
+                    fd: pipe.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
             }
-            let timeout = deadline.saturating_duration_since(Instant::now()).as_millis().min(20) as i32;
+            let timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(20) as i32;
             if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() != std::io::ErrorKind::Interrupted {
@@ -618,30 +663,66 @@ mod platform {
             let bytes = match backend()? {
                 Backend::Wayland => {
                     let listed = command("wl-paste", &["--list-types"], None, 64 * 1024)?;
-                    types = String::from_utf8(listed).map_err(unavailable)?
-                        .lines().map(str::to_owned).collect();
-                    if types.iter().any(|ty| ferryx_rd_app::CONCEALED_CLIPBOARD_TYPES.contains(&ty.as_str())) {
+                    types = String::from_utf8(listed)
+                        .map_err(unavailable)?
+                        .lines()
+                        .map(str::to_owned)
+                        .collect();
+                    if types
+                        .iter()
+                        .any(|ty| ferryx_rd_app::CONCEALED_CLIPBOARD_TYPES.contains(&ty.as_str()))
+                    {
                         return Ok(ClipboardSnapshot {
-                            change_count: self.observe(None)?, text: None, types,
+                            change_count: self.observe(None)?,
+                            text: None,
+                            types,
                         });
                     }
-                    command("wl-paste", &["--no-newline", "--type", "text/plain;charset=utf-8"], None,
-                        ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES)
-                        .or_else(|_| command("wl-paste", &["--no-newline", "--type", "text/plain"], None,
-                            ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES))?
+                    command(
+                        "wl-paste",
+                        &["--no-newline", "--type", "text/plain;charset=utf-8"],
+                        None,
+                        ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES,
+                    )
+                    .or_else(|_| {
+                        command(
+                            "wl-paste",
+                            &["--no-newline", "--type", "text/plain"],
+                            None,
+                            ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES,
+                        )
+                    })?
                 }
-                Backend::X11 => command("xclip", &["-selection", "clipboard", "-out"], None,
-                    ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES)?,
+                Backend::X11 => command(
+                    "xclip",
+                    &["-selection", "clipboard", "-out"],
+                    None,
+                    ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES,
+                )?,
             };
             let text = String::from_utf8(bytes).map_err(unavailable)?;
             let change_count = self.observe(Some(text.clone()))?;
-            Ok(ClipboardSnapshot { change_count, text: Some(text), types })
+            Ok(ClipboardSnapshot {
+                change_count,
+                text: Some(text),
+                types,
+            })
         }
 
         fn set_text(&self, text: &str) -> Result<u64, ClipboardError> {
             match backend()? {
-                Backend::Wayland => command("wl-copy", &["--type", "text/plain;charset=utf-8"], Some(text.as_bytes()), 0)?,
-                Backend::X11 => command("xclip", &["-selection", "clipboard", "-in"], Some(text.as_bytes()), 0)?,
+                Backend::Wayland => command(
+                    "wl-copy",
+                    &["--type", "text/plain;charset=utf-8"],
+                    Some(text.as_bytes()),
+                    0,
+                )?,
+                Backend::X11 => command(
+                    "xclip",
+                    &["-selection", "clipboard", "-in"],
+                    Some(text.as_bytes()),
+                    0,
+                )?,
             };
             self.observe(Some(text.to_owned()))
         }
@@ -802,7 +883,9 @@ mod tests {
     #[test]
     fn legacy_cursor_has_no_shape_and_hidden_sentinel_is_invisible() {
         let mut encoder = RdCursorEncoder::default();
-        let frame = encoder.encode(&ferryx_rd_app::CursorState::default(), |_| panic!("no shape"));
+        let frame = encoder.encode(&ferryx_rd_app::CursorState::default(), |_| {
+            panic!("no shape")
+        });
         let payload: RdCursorPayload = serde_json::from_slice(&frame[1..]).unwrap();
         assert_eq!(payload.shape_id, None);
         assert!(!payload.visible);

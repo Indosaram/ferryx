@@ -43,7 +43,9 @@ impl ProbeOptions {
                     index += 1;
                 }
                 "--bitrate-mbps" => {
-                    bitrate_mbps = value(index)?.parse().map_err(|_| "invalid --bitrate-mbps")?;
+                    bitrate_mbps = value(index)?
+                        .parse()
+                        .map_err(|_| "invalid --bitrate-mbps")?;
                     index += 1;
                 }
                 other if host_id.is_none() && !other.starts_with("--") => {
@@ -54,7 +56,9 @@ impl ProbeOptions {
             index += 1;
         }
         Ok(Self {
-            host_id: host_id.ok_or("usage: ferryx-cli rd-probe <host-id> [--seconds N] [--fps N] [--bitrate-mbps N]")?,
+            host_id: host_id.ok_or(
+                "usage: ferryx-cli rd-probe <host-id> [--seconds N] [--fps N] [--bitrate-mbps N]",
+            )?,
             seconds: seconds.max(1),
             fps: fps.clamp(1, 240),
             bitrate_mbps,
@@ -70,7 +74,18 @@ fn now_unix_ms() -> u64 {
 }
 
 /// Entry point of the desktop binary's rd-probe subcommand: one JSON report, then exit code.
+/// Diagnostics (bridge exits, reconnect causes) go to stderr so stdout stays one JSON report.
 pub fn run_cli(args: &[String]) -> i32 {
+    // FERRYX_RD_PROBE_LOG takes tracing targets (`info,tungstenite=trace`) to widen the trace.
+    use tracing_subscriber::{filter::Targets, prelude::*};
+    let filter = std::env::var("FERRYX_RD_PROBE_LOG")
+        .ok()
+        .and_then(|targets| targets.parse::<Targets>().ok())
+        .unwrap_or_else(|| Targets::new().with_default(tracing::Level::INFO));
+    let _ = tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(filter)
+        .try_init();
     let report = ProbeOptions::parse(args).and_then(|options| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -158,7 +173,15 @@ pub async fn run(options: ProbeOptions) -> Result<serde_json::Value, String> {
     let bitrate = options.bitrate_mbps.saturating_mul(1_000_000);
     let probe_session = Arc::clone(&session);
     let report = tokio::task::spawn_blocking(move || {
-        decode_for(&probe_session, pairing, loopback_tcp, loopback_udp, deadline, fps, bitrate)
+        decode_for(
+            &probe_session,
+            pairing,
+            loopback_tcp,
+            loopback_udp,
+            deadline,
+            fps,
+            bitrate,
+        )
     })
     .await
     .map_err(|error| error.to_string())?;
@@ -265,7 +288,9 @@ fn decode_for(
         }
     }
     let _ = tcp_runtime.stop();
-    let receiver = session.receiver_snapshot().map_err(|error| error.to_string())?;
+    let receiver = session
+        .receiver_snapshot()
+        .map_err(|error| error.to_string())?;
     let fps_measured = match (first_decode, last_decode) {
         (Some(first), Some(last)) if decoded_frames > 1 => {
             (decoded_frames - 1) as f64 / last.duration_since(first).as_secs_f64().max(1e-6)

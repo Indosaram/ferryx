@@ -15,7 +15,9 @@ pub struct PressReleaseFocusGate {
 
 impl PressReleaseFocusGate {
     pub const fn new() -> Self {
-        Self { pressed: Mutex::new(None) }
+        Self {
+            pressed: Mutex::new(None),
+        }
     }
 
     /// Records the pane under the pointer when the left button goes down; `None` when the
@@ -64,7 +66,11 @@ mod tests {
         let gate = PressReleaseFocusGate::new();
         gate.press(None);
         assert_eq!(gate.release(id("left")), None);
-        assert_eq!(gate.release(id("left")), None, "a release with no recorded press never focuses");
+        assert_eq!(
+            gate.release(id("left")),
+            None,
+            "a release with no recorded press never focuses"
+        );
     }
 
     #[test]

@@ -67,7 +67,11 @@ impl Step {
 /// of this kind, as an engine tab's act does. `browser.native_input` uses every kind this
 /// platform can dispatch whatever this says.
 pub const fn act_uses_trusted(_kind: StepKind) -> bool {
-    cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"))
+    cfg!(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux"
+    ))
 }
 
 /// The reason a system-webview tab has no trusted input on this build.
@@ -84,16 +88,26 @@ pub fn user_busy_error() -> BrowserError {
 }
 
 /// Validates a viewport click point and click count from an agent request.
-pub fn click_step(x: Option<f64>, y: Option<f64>, count: Option<u32>) -> Result<Step, BrowserError> {
+pub fn click_step(
+    x: Option<f64>,
+    y: Option<f64>,
+    count: Option<u32>,
+) -> Result<Step, BrowserError> {
     let (Some(x), Some(y)) = (x, y) else {
-        return Err(BrowserError::AutomationFailed("native click needs finite numeric x and y".into()));
+        return Err(BrowserError::AutomationFailed(
+            "native click needs finite numeric x and y".into(),
+        ));
     };
     if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
         return Err(BrowserError::AutomationFailed(
             "native click coordinates must be finite and non-negative".into(),
         ));
     }
-    Ok(Step::Click { x, y, count: count.unwrap_or(1).clamp(1, 3) })
+    Ok(Step::Click {
+        x,
+        y,
+        count: count.unwrap_or(1).clamp(1, 3),
+    })
 }
 
 /// The click count of an element action that clicks, if it is one.
@@ -110,7 +124,14 @@ pub fn clicks_of(action: &BrowserAutomationAction) -> Option<u32> {
 /// times any magnification). `flipped` is whether the view's y axis grows downward, as the
 /// web's does; AppKit's default grows upward. `None` when the point falls outside the view,
 /// where an event would land on something else.
-pub fn css_to_view(x: f64, y: f64, zoom: f64, width: f64, height: f64, flipped: bool) -> Option<(f64, f64)> {
+pub fn css_to_view(
+    x: f64,
+    y: f64,
+    zoom: f64,
+    width: f64,
+    height: f64,
+    flipped: bool,
+) -> Option<(f64, f64)> {
     if !(x.is_finite() && y.is_finite() && zoom.is_finite() && zoom > 0.0) {
         return None;
     }
@@ -155,22 +176,50 @@ where
             return Ok(false);
         }
         recheck()?;
-        let raw = page.eval(observe::element_op_script(reference, expect, false, "point")).await?;
-        let Some((x, y)) = observe::parse_point(&raw)? else { return Ok(false) };
+        let raw = page
+            .eval(observe::element_op_script(
+                reference, expect, false, "point",
+            ))
+            .await?;
+        let Some((x, y)) = observe::parse_point(&raw)? else {
+            return Ok(false);
+        };
         recheck()?;
         page.dispatch(Step::Click { x, y, count }).await?;
         return Ok(true);
     }
-    if let BrowserAutomationAction::Type { reference: Some(reference), text } = action {
+    if let BrowserAutomationAction::Type {
+        reference: Some(reference),
+        text,
+    } = action
+    {
         if !uses_trusted(StepKind::InsertText) {
             return Ok(false);
         }
         recheck()?;
-        observe::parse_act(&page.eval(observe::element_op_script(reference, expect, false, "credentialCheck")).await?)?;
+        observe::parse_act(
+            &page
+                .eval(observe::element_op_script(
+                    reference,
+                    expect,
+                    false,
+                    "credentialCheck",
+                ))
+                .await?,
+        )?;
         // Trusted insertion writes wherever the focus is: focus the element and prove the page
         // did not move the focus elsewhere before anything is inserted.
         recheck()?;
-        observe::parse_act(&page.eval(observe::element_op_script(reference, expect, false, "focusBind")).await?)?;
+        observe::parse_act(
+            &page
+                .eval(observe::element_op_script(
+                    reference,
+                    expect,
+                    false,
+                    "focusBind",
+                ))
+                .await?,
+        )?;
         recheck()?;
         page.dispatch(Step::InsertText(text.clone())).await?;
         return Ok(true);
@@ -180,7 +229,10 @@ where
 
 /// Dispatches one trusted step to a system-webview tab's webview on this platform.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-pub async fn dispatch<R: tauri::Runtime>(webview: &tauri::Webview<R>, step: Step) -> Result<(), BrowserError> {
+pub async fn dispatch<R: tauri::Runtime>(
+    webview: &tauri::Webview<R>,
+    step: Step,
+) -> Result<(), BrowserError> {
     #[cfg(target_os = "macos")]
     return macos::dispatch(webview, step).await;
     #[cfg(target_os = "windows")]
@@ -190,7 +242,10 @@ pub async fn dispatch<R: tauri::Runtime>(webview: &tauri::Webview<R>, step: Step
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-pub async fn dispatch<R: tauri::Runtime>(_webview: &tauri::Webview<R>, _step: Step) -> Result<(), BrowserError> {
+pub async fn dispatch<R: tauri::Runtime>(
+    _webview: &tauri::Webview<R>,
+    _step: Step,
+) -> Result<(), BrowserError> {
     Err(BrowserError::PlatformUnsupported(UNSUPPORTED_REASON.into()))
 }
 
@@ -202,8 +257,12 @@ pub(crate) async fn await_ui(
 ) -> Result<(), BrowserError> {
     tokio::time::timeout(std::time::Duration::from_secs(5), receiver)
         .await
-        .map_err(|_| BrowserError::AutomationFailed(format!("trusted {what} timed out on the UI thread")))?
-        .map_err(|_| BrowserError::AutomationFailed(format!("trusted {what} did not run on the UI thread")))?
+        .map_err(|_| {
+            BrowserError::AutomationFailed(format!("trusted {what} timed out on the UI thread"))
+        })?
+        .map_err(|_| {
+            BrowserError::AutomationFailed(format!("trusted {what} did not run on the UI thread"))
+        })?
 }
 
 #[cfg(test)]
@@ -214,11 +273,23 @@ mod tests {
 
     #[test]
     fn css_points_scale_by_zoom_and_flip_into_an_unflipped_view() {
-        assert_eq!(css_to_view(100.0, 50.0, 1.0, 800.0, 600.0, true), Some((100.0, 50.0)));
-        assert_eq!(css_to_view(100.0, 50.0, 1.25, 800.0, 600.0, true), Some((125.0, 62.5)));
+        assert_eq!(
+            css_to_view(100.0, 50.0, 1.0, 800.0, 600.0, true),
+            Some((100.0, 50.0))
+        );
+        assert_eq!(
+            css_to_view(100.0, 50.0, 1.25, 800.0, 600.0, true),
+            Some((125.0, 62.5))
+        );
         // AppKit's default view grows upward: CSS y 50 is 50 points below the top edge.
-        assert_eq!(css_to_view(100.0, 50.0, 1.0, 800.0, 600.0, false), Some((100.0, 550.0)));
-        assert_eq!(css_to_view(100.0, 50.0, 2.0, 800.0, 600.0, false), Some((200.0, 500.0)));
+        assert_eq!(
+            css_to_view(100.0, 50.0, 1.0, 800.0, 600.0, false),
+            Some((100.0, 550.0))
+        );
+        assert_eq!(
+            css_to_view(100.0, 50.0, 2.0, 800.0, 600.0, false),
+            Some((200.0, 500.0))
+        );
         // Outside the view (after zoom), or not a number, lands nowhere.
         assert_eq!(css_to_view(500.0, 10.0, 2.0, 800.0, 600.0, true), None);
         assert_eq!(css_to_view(10.0, 600.0, 1.0, 800.0, 600.0, true), None);
@@ -228,9 +299,30 @@ mod tests {
 
     #[test]
     fn click_requests_are_validated_and_their_count_clamped() {
-        assert_eq!(click_step(Some(1.0), Some(2.0), None).unwrap(), Step::Click { x: 1.0, y: 2.0, count: 1 });
-        assert_eq!(click_step(Some(1.0), Some(2.0), Some(9)).unwrap(), Step::Click { x: 1.0, y: 2.0, count: 3 });
-        assert_eq!(click_step(Some(1.0), Some(2.0), Some(0)).unwrap(), Step::Click { x: 1.0, y: 2.0, count: 1 });
+        assert_eq!(
+            click_step(Some(1.0), Some(2.0), None).unwrap(),
+            Step::Click {
+                x: 1.0,
+                y: 2.0,
+                count: 1
+            }
+        );
+        assert_eq!(
+            click_step(Some(1.0), Some(2.0), Some(9)).unwrap(),
+            Step::Click {
+                x: 1.0,
+                y: 2.0,
+                count: 3
+            }
+        );
+        assert_eq!(
+            click_step(Some(1.0), Some(2.0), Some(0)).unwrap(),
+            Step::Click {
+                x: 1.0,
+                y: 2.0,
+                count: 1
+            }
+        );
         assert!(click_step(None, Some(2.0), None).is_err());
         assert!(click_step(Some(-1.0), Some(2.0), None).is_err());
         assert!(click_step(Some(f64::INFINITY), Some(2.0), None).is_err());
@@ -239,7 +331,11 @@ mod tests {
     #[test]
     fn act_uses_trusted_input_on_every_desktop_platform() {
         let all = [StepKind::Click, StepKind::Key, StepKind::InsertText];
-        let desktop = cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"));
+        let desktop = cfg!(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux"
+        ));
         assert!(all.iter().all(|kind| act_uses_trusted(*kind) == desktop));
     }
 
@@ -252,7 +348,11 @@ mod tests {
 
     impl Recorder {
         fn new(answers: Vec<(&'static str, &'static str)>) -> Self {
-            Self { answers, evals: RefCell::default(), steps: RefCell::default() }
+            Self {
+                answers,
+                evals: RefCell::default(),
+                steps: RefCell::default(),
+            }
         }
 
         fn ops(&self) -> Vec<String> {
@@ -263,8 +363,14 @@ mod tests {
     impl TrustedPage for Recorder {
         async fn eval(&self, script: String) -> Result<String, BrowserError> {
             let payload = op_payload(&script);
-            let op = payload["action"]["type"].as_str().unwrap_or_default().to_string();
-            assert_eq!(payload["isolated"], false, "a webview tab runs observe.js in its own clean realm");
+            let op = payload["action"]["type"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            assert_eq!(
+                payload["isolated"], false,
+                "a webview tab runs observe.js in its own clean realm"
+            );
             self.evals.borrow_mut().push(op.clone());
             let answer = self
                 .answers
@@ -283,7 +389,10 @@ mod tests {
 
     fn op_payload(script: &str) -> serde_json::Value {
         let prefix = format!("({})(", crate::browser::agent::observe::OBSERVE_SOURCE);
-        let json = script.strip_prefix(prefix.as_str()).and_then(|rest| rest.strip_suffix(')')).expect("observe op");
+        let json = script
+            .strip_prefix(prefix.as_str())
+            .and_then(|rest| rest.strip_suffix(')'))
+            .expect("observe op");
         serde_json::from_str(json).expect("op JSON")
     }
 
@@ -298,16 +407,27 @@ mod tests {
     #[tokio::test]
     async fn a_ref_click_is_a_trusted_click_at_the_element_center() {
         let page = Recorder::new(vec![("point", r#"{"ok":true,"point":{"x":40.5,"y":12}}"#)]);
-        let click = BrowserAutomationAction::Dblclick { reference: "d1.1".into() };
+        let click = BrowserAutomationAction::Dblclick {
+            reference: "d1.1".into(),
+        };
         assert!(act_element(&page, &click, "x", &ok, &all).await.unwrap());
         assert_eq!(page.ops(), ["point"]);
-        assert_eq!(*page.steps.borrow(), [Step::Click { x: 40.5, y: 12.0, count: 2 }]);
+        assert_eq!(
+            *page.steps.borrow(),
+            [Step::Click {
+                x: 40.5,
+                y: 12.0,
+                count: 2
+            }]
+        );
     }
 
     #[tokio::test]
     async fn a_covered_element_falls_back_to_the_page_action_without_input() {
         let page = Recorder::new(vec![("point", r#"{"ok":true,"point":null}"#)]);
-        let click = BrowserAutomationAction::Click { reference: "d1.1".into() };
+        let click = BrowserAutomationAction::Click {
+            reference: "d1.1".into(),
+        };
         assert!(!act_element(&page, &click, "x", &ok, &all).await.unwrap());
         assert!(page.steps.borrow().is_empty());
     }
@@ -315,7 +435,10 @@ mod tests {
     #[tokio::test]
     async fn typing_checks_the_credential_then_binds_focus_then_inserts() {
         let page = Recorder::new(vec![]);
-        let typed = BrowserAutomationAction::Type { reference: Some("d1.2".into()), text: "héllo".into() };
+        let typed = BrowserAutomationAction::Type {
+            reference: Some("d1.2".into()),
+            text: "héllo".into(),
+        };
         assert!(act_element(&page, &typed, "x", &ok, &all).await.unwrap());
         assert_eq!(page.ops(), ["credentialCheck", "focusBind"]);
         assert_eq!(*page.steps.borrow(), [Step::InsertText("héllo".into())]);
@@ -327,18 +450,42 @@ mod tests {
             "focusBind",
             r#"{"ok":false,"code":"BROWSER_FOCUS_REDIRECTED","message":"the page moved focus away from the addressed element"}"#,
         )]);
-        let typed = BrowserAutomationAction::Type { reference: Some("d1.2".into()), text: "secret-ish".into() };
-        let error = act_element(&page, &typed, "x", &ok, &all).await.expect_err("focus was redirected");
-        assert_eq!(error, BrowserError::AutomationFailed("the page moved focus away from the addressed element".into()));
-        assert!(page.steps.borrow().is_empty(), "no text may be inserted after a redirected focus");
+        let typed = BrowserAutomationAction::Type {
+            reference: Some("d1.2".into()),
+            text: "secret-ish".into(),
+        };
+        let error = act_element(&page, &typed, "x", &ok, &all)
+            .await
+            .expect_err("focus was redirected");
+        assert_eq!(
+            error,
+            BrowserError::AutomationFailed(
+                "the page moved focus away from the addressed element".into()
+            )
+        );
+        assert!(
+            page.steps.borrow().is_empty(),
+            "no text may be inserted after a redirected focus"
+        );
     }
 
     #[tokio::test]
     async fn a_password_field_is_refused_before_focus_or_input() {
-        let page = Recorder::new(vec![("credentialCheck", r#"{"ok":false,"code":"BROWSER_CREDENTIAL_BLOCKED"}"#)]);
-        let typed = BrowserAutomationAction::Type { reference: Some("d1.2".into()), text: "pw".into() };
-        let error = act_element(&page, &typed, "x", &ok, &all).await.expect_err("password field");
-        assert_eq!(crate::ipc::error::IpcError::from(error).code.to_string(), "BROWSER_CREDENTIAL_BLOCKED");
+        let page = Recorder::new(vec![(
+            "credentialCheck",
+            r#"{"ok":false,"code":"BROWSER_CREDENTIAL_BLOCKED"}"#,
+        )]);
+        let typed = BrowserAutomationAction::Type {
+            reference: Some("d1.2".into()),
+            text: "pw".into(),
+        };
+        let error = act_element(&page, &typed, "x", &ok, &all)
+            .await
+            .expect_err("password field");
+        assert_eq!(
+            crate::ipc::error::IpcError::from(error).code.to_string(),
+            "BROWSER_CREDENTIAL_BLOCKED"
+        );
         assert_eq!(page.ops(), ["credentialCheck"]);
         assert!(page.steps.borrow().is_empty());
     }
@@ -356,8 +503,12 @@ mod tests {
                 Ok(())
             }
         };
-        let click = BrowserAutomationAction::Click { reference: "d1.1".into() };
-        assert!(act_element(&page, &click, "x", &recheck, &all).await.is_err());
+        let click = BrowserAutomationAction::Click {
+            reference: "d1.1".into(),
+        };
+        assert!(act_element(&page, &click, "x", &recheck, &all)
+            .await
+            .is_err());
         assert!(page.steps.borrow().is_empty());
     }
 
@@ -365,13 +516,20 @@ mod tests {
     async fn a_platform_whose_act_keeps_dom_input_runs_no_trusted_step() {
         let page = Recorder::new(vec![]);
         let none = |_: StepKind| false;
-        let click = BrowserAutomationAction::Click { reference: "d1.1".into() };
+        let click = BrowserAutomationAction::Click {
+            reference: "d1.1".into(),
+        };
         assert!(!act_element(&page, &click, "x", &ok, &none).await.unwrap());
-        let typed = BrowserAutomationAction::Type { reference: Some("d1.2".into()), text: "a".into() };
+        let typed = BrowserAutomationAction::Type {
+            reference: Some("d1.2".into()),
+            text: "a".into(),
+        };
         assert!(!act_element(&page, &typed, "x", &ok, &none).await.unwrap());
         assert!(page.ops().is_empty() && page.steps.borrow().is_empty());
         // Actions with no trusted form are left to the page.
-        let hover = BrowserAutomationAction::Hover { reference: "d1.1".into() };
+        let hover = BrowserAutomationAction::Hover {
+            reference: "d1.1".into(),
+        };
         assert!(!act_element(&page, &hover, "x", &ok, &all).await.unwrap());
     }
 }

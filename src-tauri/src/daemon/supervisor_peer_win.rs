@@ -67,7 +67,12 @@ pub fn v4_row(state: u32, local: (u32, u32), remote: (u32, u32), pid: u32) -> Tc
 }
 
 /// An IPv6 row (`MIB_TCP6ROW_OWNER_PID` fields, raw: address bytes, scope id, port).
-pub fn v6_row(state: u32, local: ([u8; 16], u32, u32), remote: ([u8; 16], u32, u32), pid: u32) -> TcpRow {
+pub fn v6_row(
+    state: u32,
+    local: ([u8; 16], u32, u32),
+    remote: ([u8; 16], u32, u32),
+    pid: u32,
+) -> TcpRow {
     let addr = |(ip, scope, port): ([u8; 16], u32, u32)| {
         SocketAddr::V6(std::net::SocketAddrV6::new(
             Ipv6Addr::from(ip),
@@ -172,11 +177,13 @@ pub mod sys {
     };
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicAccountingInformation,
-        QueryInformationJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+        JobObjectBasicAccountingInformation, QueryInformationJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
     };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -196,7 +203,14 @@ pub mod sys {
             // in/out pointer; the class/family pair selects MIB_TCP(6)TABLE_OWNER_PID, which the
             // kernel writes within `len` bytes or answers ERROR_INSUFFICIENT_BUFFER.
             let status = unsafe {
-                GetExtendedTcpTable(buf.as_mut_ptr().cast(), &mut len, 0, family, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+                GetExtendedTcpTable(
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                    0,
+                    family,
+                    TCP_TABLE_OWNER_PID_CONNECTIONS,
+                    0,
+                )
             };
             if status == ERROR_INSUFFICIENT_BUFFER {
                 wanted = len.max(wanted.saturating_mul(2));
@@ -209,25 +223,42 @@ pub mod sys {
             // SAFETY: the first `filled` bytes of `buf` are initialised (zeroed, then written).
             let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), filled) };
             return if v6 {
-                rows::<MIB_TCP6ROW_OWNER_PID>(bytes, std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table), |r| {
-                    v6_row(
-                        r.dwState,
-                        (r.ucLocalAddr, r.dwLocalScopeId, r.dwLocalPort),
-                        (r.ucRemoteAddr, r.dwRemoteScopeId, r.dwRemotePort),
-                        r.dwOwningPid,
-                    )
-                })
+                rows::<MIB_TCP6ROW_OWNER_PID>(
+                    bytes,
+                    std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table),
+                    |r| {
+                        v6_row(
+                            r.dwState,
+                            (r.ucLocalAddr, r.dwLocalScopeId, r.dwLocalPort),
+                            (r.ucRemoteAddr, r.dwRemoteScopeId, r.dwRemotePort),
+                            r.dwOwningPid,
+                        )
+                    },
+                )
             } else {
-                rows::<MIB_TCPROW_OWNER_PID>(bytes, std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table), |r| {
-                    v4_row(r.dwState, (r.dwLocalAddr, r.dwLocalPort), (r.dwRemoteAddr, r.dwRemotePort), r.dwOwningPid)
-                })
+                rows::<MIB_TCPROW_OWNER_PID>(
+                    bytes,
+                    std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table),
+                    |r| {
+                        v4_row(
+                            r.dwState,
+                            (r.dwLocalAddr, r.dwLocalPort),
+                            (r.dwRemoteAddr, r.dwRemotePort),
+                            r.dwOwningPid,
+                        )
+                    },
+                )
             };
         }
         None
     }
 
     /// The `dwNumEntries` rows after the header, bounds-checked against the bytes written.
-    fn rows<R: Copy>(bytes: &[u8], first: usize, decode: impl Fn(R) -> TcpRow) -> Option<Vec<TcpRow>> {
+    fn rows<R: Copy>(
+        bytes: &[u8],
+        first: usize,
+        decode: impl Fn(R) -> TcpRow,
+    ) -> Option<Vec<TcpRow>> {
         let count = u32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
         let size = std::mem::size_of::<R>();
         let end = count.checked_mul(size)?.checked_add(first)?;
@@ -240,7 +271,9 @@ pub mod sys {
                     // SAFETY: `first + i * size + size <= end <= bytes.len()`, and R is a plain
                     // C struct of integers and byte arrays, valid for any bit pattern; the read
                     // is unaligned-safe.
-                    decode(unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(first + i * size).cast::<R>()) })
+                    decode(unsafe {
+                        std::ptr::read_unaligned(bytes.as_ptr().add(first + i * size).cast::<R>())
+                    })
                 })
                 .collect(),
         )
@@ -264,11 +297,20 @@ pub mod sys {
 
     /// The process's creation time (FILETIME ticks).
     fn creation_time(process: &OwnedHandle) -> Option<u64> {
-        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
         let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
         // SAFETY: `process` is a valid handle with query access; the four out pointers are valid.
         let ok = unsafe {
-            GetProcessTimes(process.as_raw_handle(), &mut created, &mut exited, &mut kernel, &mut user)
+            GetProcessTimes(
+                process.as_raw_handle(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
         };
         if ok == 0 {
             return None;
@@ -310,7 +352,9 @@ pub mod sys {
     static ADOPTION_FAILED: AtomicBool = AtomicBool::new(false);
 
     fn pane_jobs() -> MutexGuard<'static, Vec<OwnedHandle>> {
-        PANE_JOBS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        PANE_JOBS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether `job` is known to hold no process. No process can join it again then, since only
@@ -429,7 +473,8 @@ pub mod sys {
             if jobs.is_empty() {
                 return Ok(false);
             }
-            let process = open(peer.pid).map_err(|_| "the process could not be opened".to_string())?;
+            let process =
+                open(peer.pid).map_err(|_| "the process could not be opened".to_string())?;
             if creation_time(&process) != Some(peer.start) {
                 return Err("its pid was reused".into());
             }
@@ -474,21 +519,47 @@ mod tests {
             IpAddr::V4(ip) => raw(ip.octets()),
             IpAddr::V6(_) => unreachable!(),
         };
-        v4_row(state, (ip(l), raw_port(l.port())), (ip(r), raw_port(r.port())), pid)
+        v4_row(
+            state,
+            (ip(l), raw_port(l.port())),
+            (ip(r), raw_port(r.port())),
+            pid,
+        )
     }
 
     #[test]
     fn a_kernel_row_decodes_to_the_endpoints_it_names() {
-        let row = v4(TCP_STATE_ESTABLISHED, "127.0.0.1:50123", "127.0.0.1:4100", 77);
+        let row = v4(
+            TCP_STATE_ESTABLISHED,
+            "127.0.0.1:50123",
+            "127.0.0.1:4100",
+            77,
+        );
         assert_eq!(row.local, addr("127.0.0.1:50123"));
         assert_eq!(row.remote, addr("127.0.0.1:4100"));
         let ip6 = "::1".parse::<Ipv6Addr>().unwrap().octets();
-        let row = v6_row(TCP_STATE_ESTABLISHED, (ip6, 0, raw_port(50124)), (ip6, 0, raw_port(4100)), 78);
+        let row = v6_row(
+            TCP_STATE_ESTABLISHED,
+            (ip6, 0, raw_port(50124)),
+            (ip6, 0, raw_port(4100)),
+            78,
+        );
         assert_eq!(row.local, addr("[::1]:50124"));
         assert_eq!(row.remote, addr("[::1]:4100"));
-        let scoped = v6_row(5, (ip6, 3u32.to_be(), raw_port(1)), (ip6, 0, raw_port(2)), 1);
-        let SocketAddr::V6(local) = scoped.local else { unreachable!() };
-        assert_eq!(local.scope_id(), 3, "scope ids are network order in the row");
+        let scoped = v6_row(
+            5,
+            (ip6, 3u32.to_be(), raw_port(1)),
+            (ip6, 0, raw_port(2)),
+            1,
+        );
+        let SocketAddr::V6(local) = scoped.local else {
+            unreachable!()
+        };
+        assert_eq!(
+            local.scope_id(),
+            3,
+            "scope ids are network order in the row"
+        );
     }
 
     /// The client row is the one whose local end is the accepted peer and whose remote end is
@@ -498,33 +569,104 @@ mod tests {
     fn only_the_exact_client_row_names_the_owner() {
         let peer = addr("127.0.0.1:50123");
         let listening = addr("127.0.0.1:4100");
-        let daemon_side = v4(TCP_STATE_ESTABLISHED, "127.0.0.1:4100", "127.0.0.1:50123", 10);
-        let client = v4(TCP_STATE_ESTABLISHED, "127.0.0.1:50123", "127.0.0.1:4100", 77);
-        let other = v4(TCP_STATE_ESTABLISHED, "127.0.0.1:50124", "127.0.0.1:4100", 88);
-        let other_listener = v4(TCP_STATE_ESTABLISHED, "127.0.0.1:50123", "127.0.0.1:4101", 99);
-        let other_ip = v4(TCP_STATE_ESTABLISHED, "127.0.0.2:50123", "127.0.0.1:4100", 99);
-        assert_eq!(owning_pid(&[daemon_side, other, other_listener, other_ip, client], peer, listening), Some(77));
-        assert_eq!(owning_pid(&[daemon_side, other, other_listener, other_ip], peer, listening), None);
+        let daemon_side = v4(
+            TCP_STATE_ESTABLISHED,
+            "127.0.0.1:4100",
+            "127.0.0.1:50123",
+            10,
+        );
+        let client = v4(
+            TCP_STATE_ESTABLISHED,
+            "127.0.0.1:50123",
+            "127.0.0.1:4100",
+            77,
+        );
+        let other = v4(
+            TCP_STATE_ESTABLISHED,
+            "127.0.0.1:50124",
+            "127.0.0.1:4100",
+            88,
+        );
+        let other_listener = v4(
+            TCP_STATE_ESTABLISHED,
+            "127.0.0.1:50123",
+            "127.0.0.1:4101",
+            99,
+        );
+        let other_ip = v4(
+            TCP_STATE_ESTABLISHED,
+            "127.0.0.2:50123",
+            "127.0.0.1:4100",
+            99,
+        );
+        assert_eq!(
+            owning_pid(
+                &[daemon_side, other, other_listener, other_ip, client],
+                peer,
+                listening
+            ),
+            Some(77)
+        );
+        assert_eq!(
+            owning_pid(
+                &[daemon_side, other, other_listener, other_ip],
+                peer,
+                listening
+            ),
+            None
+        );
         let closing = TcpRow { state: 8, ..client };
         assert_eq!(owning_pid(&[closing], peer, listening), None);
         let twin = TcpRow { pid: 78, ..client };
-        assert_eq!(owning_pid(&[client, twin], peer, listening), None, "ambiguous");
+        assert_eq!(
+            owning_pid(&[client, twin], peer, listening),
+            None,
+            "ambiguous"
+        );
         for pid in [0, 4] {
-            assert_eq!(owning_pid(&[TcpRow { pid, ..client }], peer, listening), None);
+            assert_eq!(
+                owning_pid(&[TcpRow { pid, ..client }], peer, listening),
+                None
+            );
         }
         let ip6 = "::1".parse::<Ipv6Addr>().unwrap().octets();
-        let client6 = v6_row(TCP_STATE_ESTABLISHED, (ip6, 0, raw_port(50123)), (ip6, 0, raw_port(4100)), 66);
-        assert_eq!(owning_pid(&[client, client6], addr("[::1]:50123"), addr("[::1]:4100")), Some(66));
-        assert_eq!(owning_pid(&[client6], peer, listening), None, "families never mix");
-        let scoped6 = v6_row(TCP_STATE_ESTABLISHED, (ip6, 2u32.to_be(), raw_port(50123)), (ip6, 0, raw_port(4100)), 65);
-        assert_eq!(owning_pid(&[scoped6], addr("[::1]:50123"), addr("[::1]:4100")), None, "scope differs");
+        let client6 = v6_row(
+            TCP_STATE_ESTABLISHED,
+            (ip6, 0, raw_port(50123)),
+            (ip6, 0, raw_port(4100)),
+            66,
+        );
+        assert_eq!(
+            owning_pid(&[client, client6], addr("[::1]:50123"), addr("[::1]:4100")),
+            Some(66)
+        );
+        assert_eq!(
+            owning_pid(&[client6], peer, listening),
+            None,
+            "families never mix"
+        );
+        let scoped6 = v6_row(
+            TCP_STATE_ESTABLISHED,
+            (ip6, 2u32.to_be(), raw_port(50123)),
+            (ip6, 0, raw_port(4100)),
+            65,
+        );
+        assert_eq!(
+            owning_pid(&[scoped6], addr("[::1]:50123"), addr("[::1]:4100")),
+            None,
+            "scope differs"
+        );
     }
 
     #[test]
     fn a_parent_created_after_its_child_is_a_reused_pid_and_ends_the_chain() {
         assert_eq!(chain_parent(40, 1000, Some(900)), 40);
         assert_eq!(chain_parent(40, 1000, Some(1000)), 40);
-        assert_eq!(chain_parent(40, 1000, Some(1001)), 0, "pid reused after the parent exited");
+        assert_eq!(
+            chain_parent(40, 1000, Some(1001)),
+            0,
+            "pid reused after the parent exited"
+        );
         assert_eq!(chain_parent(40, 1000, None), 0, "parent gone or unreadable");
         assert_eq!(chain_parent(0, 1000, Some(1)), 0);
     }
@@ -548,10 +690,18 @@ mod tests {
         }
     }
     fn proc(ppid: u32, start: u64) -> ProcInfo {
-        ProcInfo { ppid, session: None, tty: None, start }
+        ProcInfo {
+            ppid,
+            session: None,
+            tty: None,
+            start,
+        }
     }
     fn peer(pid: u32, table: &Table) -> PeerOrigin {
-        PeerOrigin::Process(PeerProcess { pid, start: table.procs[&pid].start })
+        PeerOrigin::Process(PeerProcess {
+            pid,
+            start: table.procs[&pid].start,
+        })
     }
     /// explorer(50) -> desktop app(60); daemon(100) -> pane child(200) -> agent(210) -> cli(220);
     /// orphan(230): its pane parent exited, so its chain ends at 0 but it is still in the job.
@@ -565,7 +715,11 @@ mod tests {
             (220, proc(210, 6)),
             (230, proc(0, 7)),
         ];
-        Table { procs: procs.into_iter().collect(), job: [200, 210, 220, 230].into(), job_unreadable: false }
+        Table {
+            procs: procs.into_iter().collect(),
+            job: [200, 210, 220, 230].into(),
+            job_unreadable: false,
+        }
     }
 
     #[test]
@@ -574,7 +728,11 @@ mod tests {
         let panes = PaneSet::of([200], &table);
         assert_eq!(classify(peer(60, &table), &panes, &table), None);
         for pid in [200, 220, 230] {
-            assert!(classify(peer(pid, &table), &panes, &table).is_some_and(|why| why.contains("Ferryx pane")), "{pid}");
+            assert!(
+                classify(peer(pid, &table), &panes, &table)
+                    .is_some_and(|why| why.contains("Ferryx pane")),
+                "{pid}"
+            );
         }
         // The orphan is caught by the job alone; the descendant by the parent chain alone.
         let mut no_job = world();

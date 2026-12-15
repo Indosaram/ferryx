@@ -80,7 +80,7 @@ export function MobileDayView({ date, onNavigate, events, onSelectEvent }: Mobil
           const formattedHour = `${String(hour).padStart(2, "0")}:00`;
           return (
             <div key={hour} className="flex border-b border-border/40 h-16 relative">
-              <span className="w-12 text-[10px] text-muted-foreground pt-1 pr-2 text-right">
+              <span className="w-12 text-xs text-muted-foreground pt-1 pr-2 text-right">
                 {formattedHour}
               </span>
               <div className="flex-1 relative" />
@@ -115,7 +115,7 @@ export function MobileDayView({ date, onNavigate, events, onSelectEvent }: Mobil
                   {ev.summary || t("calendar.untitled")}
                 </p>
                 {ev.location && (
-                  <p className="flex items-center gap-1 text-[10px] text-muted-foreground truncate">
+                  <p className="flex items-center gap-1 text-xs text-muted-foreground truncate">
                     <MapPin size={10} className="shrink-0" aria-hidden="true" /> {ev.location}
                   </p>
                 )}

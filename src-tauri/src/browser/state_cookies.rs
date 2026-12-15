@@ -10,7 +10,10 @@ pub struct PersistedCookie {
     pub value: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
-    #[serde(default = "default_cookie_path", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default = "default_cookie_path",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_unix: Option<i64>,
@@ -191,7 +194,9 @@ mod tests {
         assert_eq!(persisted.same_site.as_deref(), Some("strict"));
         assert_eq!(persisted.expires_unix, Some(1_893_456_000));
 
-        let restored = persisted.to_cookie().expect("restoring cookie must succeed");
+        let restored = persisted
+            .to_cookie()
+            .expect("restoring cookie must succeed");
         assert_eq!(restored.name(), "session_id");
         assert_eq!(restored.value(), "s3cret-token-123");
         assert_eq!(restored.domain(), Some("example.com"));

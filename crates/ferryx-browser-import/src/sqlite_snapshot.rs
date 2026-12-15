@@ -93,7 +93,9 @@ mod tests {
         assert!(dir.path().join("History-wal").exists());
 
         let snapshot = open_snapshot(&path).unwrap();
-        let value: String = snapshot.query_row("SELECT v FROM t", [], |r| r.get(0)).unwrap();
+        let value: String = snapshot
+            .query_row("SELECT v FROM t", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(value, "in-wal");
         drop(writer);
     }

@@ -7,9 +7,9 @@
 use crate::browser::download::{registry, DownloadFailureKind, DownloadStatus};
 use crate::browser::site_permissions;
 use crate::browser::system::{
-    accept_extensions, page_notification_action, page_permission_state, parse_page_notification, step_zoom,
-    unique_download_path, PageNotificationAction, PageNotificationMessage, SiteZoomStore, ZoomDirection,
-    SITE_ZOOM_FILE,
+    accept_extensions, page_notification_action, page_permission_state, parse_page_notification,
+    step_zoom, unique_download_path, PageNotificationAction, PageNotificationMessage,
+    SiteZoomStore, ZoomDirection, SITE_ZOOM_FILE,
 };
 use crate::browser::{BrowserError, BrowserFindResult, BrowserManager};
 use crate::ipc::error::{IpcError, IpcErrorCode};
@@ -56,7 +56,8 @@ pub struct BrowserDownloadPreferences {
     pub directory: Option<String>,
 }
 
-static DOWNLOAD_PREFERENCES: LazyLock<Mutex<BrowserDownloadPreferences>> = LazyLock::new(Default::default);
+static DOWNLOAD_PREFERENCES: LazyLock<Mutex<BrowserDownloadPreferences>> =
+    LazyLock::new(Default::default);
 static SITE_ZOOM: LazyLock<Mutex<Option<SiteZoomStore>>> = LazyLock::new(Default::default);
 
 fn io_error(error: impl std::fmt::Display) -> IpcError {
@@ -104,9 +105,11 @@ pub(crate) fn download_name_from_url(url: &str) -> String {
     url::Url::parse(url)
         .ok()
         .and_then(|parsed| {
-            parsed
-                .path_segments()
-                .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()).map(str::to_string))
+            parsed.path_segments().and_then(|mut segments| {
+                segments
+                    .rfind(|segment| !segment.is_empty())
+                    .map(str::to_string)
+            })
         })
         .map(|name| crate::browser::system::safe_file_name(&name))
         .unwrap_or_else(|| "download".to_string())
@@ -125,7 +128,10 @@ fn folder_download_path<R: Runtime>(app: &AppHandle<R>, url: &str) -> PathBuf {
 // Per-site zoom
 // ---------------------------------------------------------------------------------------------
 
-fn with_site_zoom<T>(app: &AppHandle<impl Runtime>, f: impl FnOnce(&mut SiteZoomStore) -> T) -> Result<T, IpcError> {
+fn with_site_zoom<T>(
+    app: &AppHandle<impl Runtime>,
+    f: impl FnOnce(&mut SiteZoomStore) -> T,
+) -> Result<T, IpcError> {
     let path = data_dir(app)?.join(SITE_ZOOM_FILE);
     let mut guard = SITE_ZOOM.lock();
     let store = guard.get_or_insert_with(|| SiteZoomStore::load(&path));
@@ -163,9 +169,9 @@ async fn apply_zoom<R: Runtime>(
     let webview = app
         .get_webview(&state.webview_label)
         .ok_or_else(|| BrowserError::WebviewNotFound(state.webview_label.clone()))?;
-    webview
-        .set_zoom(clamped)
-        .map_err(|error| BrowserError::Internal(format!("failed to set browser webview zoom: {error}")))?;
+    webview.set_zoom(clamped).map_err(|error| {
+        BrowserError::Internal(format!("failed to set browser webview zoom: {error}"))
+    })?;
     Ok(clamped)
 }
 
@@ -215,7 +221,8 @@ pub async fn apply_site_zoom<R: Runtime>(
     }
     let url = state.url.clone();
     let store_app = app.clone();
-    let remembered = run_blocking(move || with_site_zoom(&store_app, |store| store.get(&url))).await?;
+    let remembered =
+        run_blocking(move || with_site_zoom(&store_app, |store| store.get(&url))).await?;
     let target = remembered.unwrap_or(1.0);
     if (target - state.zoom_factor).abs() < 1e-6 {
         return Ok(remembered);
@@ -230,17 +237,34 @@ pub async fn apply_site_zoom<R: Runtime>(
 /// Starts or continues a native find in a Chromium tab. The count arrives as
 /// `browser_find_result` events; the returned value only says the search was sent.
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-pub fn cef_find(browser_id: &str, query: &str, backwards: bool) -> Result<BrowserFindResult, IpcError> {
+pub fn cef_find(
+    browser_id: &str,
+    query: &str,
+    backwards: bool,
+) -> Result<BrowserFindResult, IpcError> {
     use crate::browser::cef_engine::system;
     if query.trim().is_empty() {
         system::stop_find(browser_id)?;
-        return Ok(BrowserFindResult { match_count: 0, found: false });
+        return Ok(BrowserFindResult {
+            match_count: 0,
+            found: false,
+        });
     }
-    let previous = CEF_FIND_QUERIES.lock().insert(browser_id.to_string(), query.to_string());
+    let previous = CEF_FIND_QUERIES
+        .lock()
+        .insert(browser_id.to_string(), query.to_string());
     let find_next = previous.as_deref() == Some(query);
     system::find(browser_id, query, !backwards, find_next)?;
-    let last = CEF_FIND_COUNTS.lock().get(browser_id).copied().filter(|_| find_next).unwrap_or(0);
-    Ok(BrowserFindResult { match_count: last as usize, found: last > 0 })
+    let last = CEF_FIND_COUNTS
+        .lock()
+        .get(browser_id)
+        .copied()
+        .filter(|_| find_next)
+        .unwrap_or(0);
+    Ok(BrowserFindResult {
+        match_count: last as usize,
+        found: last > 0,
+    })
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -255,9 +279,11 @@ pub fn cef_clear_find(browser_id: &str) -> Result<(), IpcError> {
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-static CEF_FIND_QUERIES: LazyLock<Mutex<std::collections::HashMap<String, String>>> = LazyLock::new(Default::default);
+static CEF_FIND_QUERIES: LazyLock<Mutex<std::collections::HashMap<String, String>>> =
+    LazyLock::new(Default::default);
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-static CEF_FIND_COUNTS: LazyLock<Mutex<std::collections::HashMap<String, u32>>> = LazyLock::new(Default::default);
+static CEF_FIND_COUNTS: LazyLock<Mutex<std::collections::HashMap<String, u32>>> =
+    LazyLock::new(Default::default);
 
 /// Whether a drop at (x, y) lands inside a tab rect at (left, top) with width x height.
 ///
@@ -304,8 +330,7 @@ pub async fn cmd_browser_drop_paths<R: Runtime>(
                 bounds.y,
             ))
         });
-    let Some((browser_id, webview_label, engine, local_x, local_y, origin_x, origin_y)) =
-        target
+    let Some((browser_id, webview_label, engine, local_x, local_y, origin_x, origin_y)) = target
     else {
         return Ok(false);
     };
@@ -313,9 +338,16 @@ pub async fn cmd_browser_drop_paths<R: Runtime>(
     if engine == crate::browser::BrowserEngine::Chromium {
         let outcomes =
             crate::browser::cef_engine::drop_files(&browser_id, &paths, local_x, local_y).await;
-        let failed = outcomes.iter().filter(|(_, result)| result.is_err()).count();
+        let failed = outcomes
+            .iter()
+            .filter(|(_, result)| result.is_err())
+            .count();
         if failed > 0 {
-            tracing::warn!(browser_id, failed, "the Chromium engine refused part of a file drop");
+            tracing::warn!(
+                browser_id,
+                failed,
+                "the Chromium engine refused part of a file drop"
+            );
         }
         return Ok(true);
     }
@@ -332,10 +364,8 @@ pub async fn cmd_browser_drop_paths<R: Runtime>(
     };
     // local_x and local_y are relative to the tab; elementFromPoint takes viewport pixels,
     // so the pane origin is added back. A system tab fills its pane, so this is page space.
-    let script = crate::system_file_drop::file_drop_script(
-        &paths,
-        (origin_x + local_x, origin_y + local_y),
-    );
+    let script =
+        crate::system_file_drop::file_drop_script(&paths, (origin_x + local_x, origin_y + local_y));
     webview.eval(script).map_err(|error| {
         IpcError::new(
             IpcErrorCode::InternalError,
@@ -356,14 +386,18 @@ pub async fn cmd_browser_drop_paths<R: Runtime>(
 /// Save as PDF). Other platforms keep wry's print panel.
 #[cfg(target_os = "windows")]
 fn show_print_ui<R: Runtime>(webview: &tauri::Webview<R>) -> Result<(), IpcError> {
-    use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_16, COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER};
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_16, COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER,
+    };
     use windows::core::Interface;
     webview
         .with_webview(|platform| {
             // SAFETY: the tab's live controller and its ICoreWebView2_16, on the UI thread that owns them.
             let shown = unsafe { platform.controller().CoreWebView2() }
                 .and_then(|core| core.cast::<ICoreWebView2_16>())
-                .and_then(|core| unsafe { core.ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER) });
+                .and_then(|core| unsafe {
+                    core.ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER)
+                });
             if let Err(error) = shown {
                 tracing::warn!(%error, "WebView2 could not show its print preview");
             }
@@ -410,7 +444,14 @@ pub async fn cmd_browser_save_pdf<R: Runtime>(
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if crate::browser::cef_engine::is_cef_tab(&browser_id) {
         let title = state.title.clone().unwrap_or_default();
-        let suggested = format!("{}.pdf", if title.trim().is_empty() { "page" } else { title.trim() });
+        let suggested = format!(
+            "{}.pdf",
+            if title.trim().is_empty() {
+                "page"
+            } else {
+                title.trim()
+            }
+        );
         let dialog_app = app.clone();
         let path = run_blocking(move || {
             let dir = download_dir(&dialog_app);
@@ -440,14 +481,22 @@ pub async fn cmd_browser_save_pdf<R: Runtime>(
 // ---------------------------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn cmd_browser_set_download_preferences(preferences: BrowserDownloadPreferences) -> Result<(), IpcError> {
+pub async fn cmd_browser_set_download_preferences(
+    preferences: BrowserDownloadPreferences,
+) -> Result<(), IpcError> {
     *DOWNLOAD_PREFERENCES.lock() = preferences;
     Ok(())
 }
 
 #[tauri::command]
-pub async fn cmd_browser_download_pause(download_id: String, pause: bool) -> Result<bool, IpcError> {
-    Ok(crate::browser::download::pause_download(&download_id, pause))
+pub async fn cmd_browser_download_pause(
+    download_id: String,
+    pause: bool,
+) -> Result<bool, IpcError> {
+    Ok(crate::browser::download::pause_download(
+        &download_id,
+        pause,
+    ))
 }
 
 /// Saves a download the page started (a link the trusted bridge intercepted) into the download
@@ -479,13 +528,21 @@ pub async fn cmd_browser_download_to_folder<R: Runtime>(
 static CEF_DOWNLOADS: LazyLock<Mutex<std::collections::HashMap<(String, u32), String>>> =
     LazyLock::new(Default::default);
 
-fn failure_kind(failure: ferryx_browser_engine_protocol::DownloadFailure) -> (DownloadFailureKind, &'static str) {
+fn failure_kind(
+    failure: ferryx_browser_engine_protocol::DownloadFailure,
+) -> (DownloadFailureKind, &'static str) {
     use ferryx_browser_engine_protocol::DownloadFailure;
     match failure {
         DownloadFailure::DiskFull => (DownloadFailureKind::DiskFull, "not enough disk space"),
-        DownloadFailure::AccessDenied => (DownloadFailureKind::AccessDenied, "the folder cannot be written"),
+        DownloadFailure::AccessDenied => (
+            DownloadFailureKind::AccessDenied,
+            "the folder cannot be written",
+        ),
         DownloadFailure::Network => (DownloadFailureKind::Network, "network error"),
-        DownloadFailure::Server => (DownloadFailureKind::Server, "the server refused the download"),
+        DownloadFailure::Server => (
+            DownloadFailureKind::Server,
+            "the server refused the download",
+        ),
         DownloadFailure::Other => (DownloadFailureKind::Other, "download failed"),
     }
 }
@@ -528,26 +585,55 @@ pub fn handle_cef_event<R: Runtime>(
     use crate::browser::cef_engine::system;
     use ferryx_browser_engine_protocol::Event;
     match event {
-        Event::Loading { ref tab, loading: false, .. } => {
+        Event::Loading {
+            ref tab,
+            loading: false,
+            ..
+        } => {
             if let Ok(state) = manager.get_state(tab) {
                 on_webview_page_loaded(app, manager, tab, &state.url);
             }
             return Some(event);
         }
-        Event::FindResult { tab, count, active, final_update } => {
+        Event::FindResult {
+            tab,
+            count,
+            active,
+            final_update,
+        } => {
             CEF_FIND_COUNTS.lock().insert(tab.clone(), count);
             let _ = app.emit(
                 BROWSER_FIND_RESULT_EVENT,
-                BrowserFindResultPayload { browser_id: tab, match_count: count, active_match: active, final_update },
+                BrowserFindResultPayload {
+                    browser_id: tab,
+                    match_count: count,
+                    active_match: active,
+                    final_update,
+                },
             );
         }
         Event::PdfDone { tab, ok, path } => {
-            let _ = app.emit(BROWSER_PDF_SAVED_EVENT, BrowserPdfSavedPayload { browser_id: tab, ok, path });
+            let _ = app.emit(
+                BROWSER_PDF_SAVED_EVENT,
+                BrowserPdfSavedPayload {
+                    browser_id: tab,
+                    ok,
+                    path,
+                },
+            );
         }
-        Event::DownloadBegin { download, tab, total, url, name } => {
+        Event::DownloadBegin {
+            download,
+            tab,
+            total,
+            url,
+            name,
+        } => {
             let owner = (!tab.is_empty()).then_some(tab);
             let id = format!("cef-{}", uuid::Uuid::new_v4());
-            CEF_DOWNLOADS.lock().insert((profile.to_string(), download), id.clone());
+            CEF_DOWNLOADS
+                .lock()
+                .insert((profile.to_string(), download), id.clone());
             let app = app.clone();
             let profile = profile.to_string();
             tauri::async_runtime::spawn(async move {
@@ -564,12 +650,28 @@ pub fn handle_cef_event<R: Runtime>(
                 };
                 let path = path.to_string_lossy().to_string();
                 let control: Arc<dyn crate::browser::download::DownloadControl> =
-                    Arc::new(system::EngineDownloadControl { profile: profile.clone(), download });
-                registry().register_native(id, url, path.clone(), owner, total, Some((control, true)));
+                    Arc::new(system::EngineDownloadControl {
+                        profile: profile.clone(),
+                        download,
+                    });
+                registry().register_native(
+                    id,
+                    url,
+                    path.clone(),
+                    owner,
+                    total,
+                    Some((control, true)),
+                );
                 system::download_path(&profile, download, &path);
             });
         }
-        Event::DownloadUpdate { download, received, total, state, path } => {
+        Event::DownloadUpdate {
+            download,
+            received,
+            total,
+            state,
+            path,
+        } => {
             let key = (profile.to_string(), download);
             let id = CEF_DOWNLOADS.lock().get(&key).cloned();
             if let Some(id) = id {
@@ -584,13 +686,20 @@ pub fn handle_cef_event<R: Runtime>(
                 }
             }
         }
-        Event::FileDialog { request, mode, accept, default_path, .. } => {
+        Event::FileDialog {
+            request,
+            mode,
+            accept,
+            default_path,
+            ..
+        } => {
             let app = app.clone();
             let profile = profile.to_string();
             tauri::async_runtime::spawn(async move {
-                let paths = run_blocking(move || Ok(pick_files(&app, mode, &accept, &default_path)))
-                    .await
-                    .unwrap_or_default();
+                let paths =
+                    run_blocking(move || Ok(pick_files(&app, mode, &accept, &default_path)))
+                        .await
+                        .unwrap_or_default();
                 system::file_chosen(&profile, request, paths);
             });
         }
@@ -631,14 +740,33 @@ fn pick_files<R: Runtime>(
             dialog = dialog.set_file_name(name.to_string_lossy());
         }
     }
-    let into = |path: tauri_plugin_dialog::FilePath| path.into_path().ok().map(|path| path.to_string_lossy().to_string());
+    let into = |path: tauri_plugin_dialog::FilePath| {
+        path.into_path()
+            .ok()
+            .map(|path| path.to_string_lossy().to_string())
+    };
     match mode {
-        FileDialogMode::Open => dialog.blocking_pick_file().and_then(into).into_iter().collect(),
-        FileDialogMode::OpenMultiple => {
-            dialog.blocking_pick_files().unwrap_or_default().into_iter().filter_map(into).collect()
-        }
-        FileDialogMode::OpenFolder => dialog.blocking_pick_folder().and_then(into).into_iter().collect(),
-        FileDialogMode::Save => dialog.blocking_save_file().and_then(into).into_iter().collect(),
+        FileDialogMode::Open => dialog
+            .blocking_pick_file()
+            .and_then(into)
+            .into_iter()
+            .collect(),
+        FileDialogMode::OpenMultiple => dialog
+            .blocking_pick_files()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(into)
+            .collect(),
+        FileDialogMode::OpenFolder => dialog
+            .blocking_pick_folder()
+            .and_then(into)
+            .into_iter()
+            .collect(),
+        FileDialogMode::Save => dialog
+            .blocking_save_file()
+            .and_then(into)
+            .into_iter()
+            .collect(),
     }
 }
 
@@ -716,10 +844,14 @@ pub fn webview_download_handler<R: Runtime>(
         }
         tauri::webview::DownloadEvent::Finished { url, path, success } => {
             // wry names only the URL: the oldest live download of it is the one that ended.
-            let Some(id) = live.lock().oldest(url.as_str()).map(str::to_string) else { return true };
+            let Some(id) = live.lock().oldest(url.as_str()).map(str::to_string) else {
+                return true;
+            };
             // A pause stops the engine download, which wry reports as a failed finish. The
             // download is still live: keep it so its real finish after a resume is found.
-            let paused = registry().get(&id).is_some_and(|record| record.status == DownloadStatus::Paused);
+            let paused = registry()
+                .get(&id)
+                .is_some_and(|record| record.status == DownloadStatus::Paused);
             if !success && (paused || crate::browser::webview_download::engine_paused(&id)) {
                 registry().set_paused(&id, true);
                 return true;
@@ -746,7 +878,12 @@ pub fn webview_download_handler<R: Runtime>(
 /// start, and apply the site's remembered zoom. The open-dialog record is left alone: the old
 /// document's was cleared when the navigation started, and a dialog the new document opened
 /// before its load finished is still showing.
-pub fn on_webview_page_loaded<R: Runtime>(app: &AppHandle<R>, manager: &Arc<BrowserManager>, browser_id: &str, url: &str) {
+pub fn on_webview_page_loaded<R: Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    browser_id: &str,
+    url: &str,
+) {
     push_page_permission(app, manager, browser_id, url);
     let policy = crate::ipc::browser::webview_dialog_policy_script(browser_id);
     let app = app.clone();
@@ -754,7 +891,10 @@ pub fn on_webview_page_loaded<R: Runtime>(app: &AppHandle<R>, manager: &Arc<Brow
     let browser_id = browser_id.to_string();
     tauri::async_runtime::spawn(async move {
         if let Some(script) = policy {
-            if let Err(error) = crate::ipc::browser::eval_browser_session(&app, &manager, &browser_id, &script).await {
+            if let Err(error) =
+                crate::ipc::browser::eval_browser_session(&app, &manager, &browser_id, &script)
+                    .await
+            {
                 tracing::warn!(%browser_id, %error, "could not apply the dialog policy to the new page");
             }
         }
@@ -773,21 +913,32 @@ async fn answer_page_permission<R: Runtime>(
 ) {
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if crate::browser::cef_engine::is_cef_tab(browser_id) {
-        if let Err(error) = crate::browser::cef_engine::system::notification_permission(browser_id, state) {
+        if let Err(error) =
+            crate::browser::cef_engine::system::notification_permission(browser_id, state)
+        {
             tracing::debug!(%error, "could not answer a page notification request");
         }
         return;
     }
     let script = ferryx_browser_engine_protocol::notification_permission_script(state);
-    if let Err(error) = crate::ipc::browser::eval_browser_session(app, manager, browser_id, &script).await {
+    if let Err(error) =
+        crate::ipc::browser::eval_browser_session(app, manager, browser_id, &script).await
+    {
         tracing::debug!(%error, "could not answer a page notification request");
     }
 }
 
 /// Pushes the site's notification permission into a page that finished loading.
-pub fn push_page_permission<R: Runtime>(app: &AppHandle<R>, manager: &Arc<BrowserManager>, browser_id: &str, url: &str) {
+pub fn push_page_permission<R: Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    browser_id: &str,
+    url: &str,
+) {
     let state = page_permission_state(url, site_decider(manager, browser_id));
-    let Some(state) = page_load_push(state) else { return };
+    let Some(state) = page_load_push(state) else {
+        return;
+    };
     let app = app.clone();
     let manager = Arc::clone(manager);
     let browser_id = browser_id.to_string();
@@ -813,7 +964,10 @@ fn site_decider(
     manager: &BrowserManager,
     browser_id: &str,
 ) -> impl Fn(&str, site_permissions::PermissionKind) -> site_permissions::SitePermissionDecision {
-    let profile = manager.get_state(browser_id).ok().map(|state| state.profile_id.as_str().to_string());
+    let profile = manager
+        .get_state(browser_id)
+        .ok()
+        .map(|state| state.profile_id.as_str().to_string());
     move |origin, kind| match profile.as_deref() {
         Some(profile) => site_permissions::site_decision(profile, origin, kind),
         None => site_permissions::SitePermissionDecision::Denied,
@@ -828,7 +982,9 @@ pub fn handle_page_notification<R: Runtime>(
     url: &str,
     raw: &str,
 ) {
-    let Some(message) = parse_page_notification(raw) else { return };
+    let Some(message) = parse_page_notification(raw) else {
+        return;
+    };
     match page_notification_action(url, &message, site_decider(manager, browser_id)) {
         // An undecided site asked: the pane prompts, and the answer goes to the page's shim.
         PageNotificationAction::Ignore if message == PageNotificationMessage::Request => {
@@ -837,7 +993,11 @@ pub fn handle_page_notification<R: Runtime>(
             let target = browser_id.to_string();
             let answer = site_permissions::Answer::new(Box::new(move |allow| {
                 use ferryx_browser_engine_protocol::PagePermission;
-                let state = if allow { PagePermission::Granted } else { PagePermission::Denied };
+                let state = if allow {
+                    PagePermission::Granted
+                } else {
+                    PagePermission::Denied
+                };
                 tauri::async_runtime::spawn(async move {
                     answer_page_permission(&app, &manager, &target, state).await;
                 });
@@ -912,7 +1072,10 @@ mod tests {
             let workers: Vec<_> = (0..8)
                 .map(|_| scope.spawn(|| (0..25).try_for_each(|_| save_site_zoom_to(&path))))
                 .collect();
-            workers.into_iter().map(|worker| worker.join().unwrap()).collect()
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect()
         });
         *SITE_ZOOM.lock() = previous;
         assert!(results.iter().all(Result::is_ok), "{results:?}");
@@ -923,40 +1086,118 @@ mod tests {
     fn a_page_load_never_answers_a_pending_request_with_default() {
         use ferryx_browser_engine_protocol::PagePermission;
         assert_eq!(page_load_push(PagePermission::Default), None);
-        assert_eq!(page_load_push(PagePermission::Granted), Some(PagePermission::Granted));
-        assert_eq!(page_load_push(PagePermission::Denied), Some(PagePermission::Denied));
+        assert_eq!(
+            page_load_push(PagePermission::Granted),
+            Some(PagePermission::Granted)
+        );
+        assert_eq!(
+            page_load_push(PagePermission::Denied),
+            Some(PagePermission::Denied)
+        );
     }
 
     #[test]
     fn page_download_names_come_from_the_url_path() {
-        assert_eq!(download_name_from_url("http://127.0.0.1:1/download/ferryx-qa.txt"), "ferryx-qa.txt");
-        assert_eq!(download_name_from_url("https://e.test/files/report.pdf?x=1#y"), "report.pdf");
+        assert_eq!(
+            download_name_from_url("http://127.0.0.1:1/download/ferryx-qa.txt"),
+            "ferryx-qa.txt"
+        );
+        assert_eq!(
+            download_name_from_url("https://e.test/files/report.pdf?x=1#y"),
+            "report.pdf"
+        );
         assert_eq!(download_name_from_url("https://e.test/dir/"), "dir");
         assert_eq!(download_name_from_url("https://e.test/"), "download");
-        assert_eq!(download_name_from_url("https://e.test/a/..%5C..%5Cevil"), "%5C..%5Cevil");
+        assert_eq!(
+            download_name_from_url("https://e.test/a/..%5C..%5Cevil"),
+            "%5C..%5Cevil"
+        );
         assert_eq!(download_name_from_url("not a url"), "download");
     }
 
     #[test]
     fn engine_updates_drive_the_download_record_to_completion() {
         let registry = DownloadRegistry::new();
-        registry.register_native("d1".into(), "https://a.test/f".into(), "/tmp/f".into(), None, None, None);
-        apply_download_update(&registry, "d1", 10, Some(100), DownloadState::InProgress, "/tmp/f");
-        apply_download_update(&registry, "d1", 40, Some(100), DownloadState::Paused, "/tmp/f");
+        registry.register_native(
+            "d1".into(),
+            "https://a.test/f".into(),
+            "/tmp/f".into(),
+            None,
+            None,
+            None,
+        );
+        apply_download_update(
+            &registry,
+            "d1",
+            10,
+            Some(100),
+            DownloadState::InProgress,
+            "/tmp/f",
+        );
+        apply_download_update(
+            &registry,
+            "d1",
+            40,
+            Some(100),
+            DownloadState::Paused,
+            "/tmp/f",
+        );
         assert_eq!(registry.get("d1").unwrap().status, DownloadStatus::Paused);
-        apply_download_update(&registry, "d1", 60, Some(100), DownloadState::InProgress, "/tmp/f");
-        apply_download_update(&registry, "d1", 100, Some(100), DownloadState::Complete, "/tmp/f");
+        apply_download_update(
+            &registry,
+            "d1",
+            60,
+            Some(100),
+            DownloadState::InProgress,
+            "/tmp/f",
+        );
+        apply_download_update(
+            &registry,
+            "d1",
+            100,
+            Some(100),
+            DownloadState::Complete,
+            "/tmp/f",
+        );
         let record = registry.get("d1").unwrap();
-        assert_eq!((record.status, record.received_bytes, record.total_bytes), (DownloadStatus::Completed, 100, Some(100)));
-        apply_download_update(&registry, "d1", 100, Some(100), DownloadState::Cancelled, "/tmp/f");
-        assert_eq!(registry.get("d1").unwrap().status, DownloadStatus::Completed, "terminal states stick");
+        assert_eq!(
+            (record.status, record.received_bytes, record.total_bytes),
+            (DownloadStatus::Completed, 100, Some(100))
+        );
+        apply_download_update(
+            &registry,
+            "d1",
+            100,
+            Some(100),
+            DownloadState::Cancelled,
+            "/tmp/f",
+        );
+        assert_eq!(
+            registry.get("d1").unwrap().status,
+            DownloadStatus::Completed,
+            "terminal states stick"
+        );
     }
 
     #[test]
     fn an_engine_disk_full_failure_is_reported_as_such() {
         let registry = DownloadRegistry::new();
-        registry.register_native("d2".into(), "https://a.test/f".into(), "/tmp/f".into(), None, None, None);
-        apply_download_update(&registry, "d2", 5, None, DownloadState::Failed(DownloadFailure::DiskFull), "/tmp/f");
+        registry.register_native(
+            "d2".into(),
+            "https://a.test/f".into(),
+            "/tmp/f".into(),
+            None,
+            None,
+            None,
+        );
+        apply_download_update(
+            &registry,
+            "d2",
+            5,
+            None,
+            DownloadState::Failed(DownloadFailure::DiskFull),
+            "/tmp/f",
+        );
         let record = registry.get("d2").unwrap();
         assert_eq!(record.status, DownloadStatus::Failed);
         assert_eq!(record.failure, Some(DownloadFailureKind::DiskFull));
@@ -991,8 +1232,14 @@ mod tests {
     #[tokio::test]
     async fn print_and_save_pdf_reach_the_tabs_webview() {
         let app = print_app("print-wv", true);
-        cmd_browser_print(app.handle().clone(), app.state(), "print-wv".into()).await.expect("print");
-        assert!(cmd_browser_save_pdf(app.handle().clone(), app.state(), "print-wv".into()).await.expect("save pdf"));
+        cmd_browser_print(app.handle().clone(), app.state(), "print-wv".into())
+            .await
+            .expect("print");
+        assert!(
+            cmd_browser_save_pdf(app.handle().clone(), app.state(), "print-wv".into())
+                .await
+                .expect("save pdf")
+        );
     }
 
     #[tokio::test]
@@ -1004,7 +1251,11 @@ mod tests {
             "WEBVIEW_NOT_FOUND"
         );
         assert_eq!(
-            code(cmd_browser_save_pdf(app.handle().clone(), app.state(), "print-gone".into()).await.map(|_| ())),
+            code(
+                cmd_browser_save_pdf(app.handle().clone(), app.state(), "print-gone".into())
+                    .await
+                    .map(|_| ())
+            ),
             "WEBVIEW_NOT_FOUND"
         );
         assert_eq!(
@@ -1012,7 +1263,11 @@ mod tests {
             "BROWSER_NOT_FOUND"
         );
         assert_eq!(
-            code(cmd_browser_save_pdf(app.handle().clone(), app.state(), "no-such-tab".into()).await.map(|_| ())),
+            code(
+                cmd_browser_save_pdf(app.handle().clone(), app.state(), "no-such-tab".into())
+                    .await
+                    .map(|_| ())
+            ),
             "BROWSER_NOT_FOUND"
         );
     }
@@ -1027,17 +1282,30 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::<BrowserPdfSavedPayload>::new()));
         let sink = Arc::clone(&seen);
         app.listen_any(BROWSER_PDF_SAVED_EVENT, move |event| {
-            sink.lock().push(serde_json::from_str(event.payload()).expect("payload"));
+            sink.lock()
+                .push(serde_json::from_str(event.payload()).expect("payload"));
         });
         for (ok, path) in [(true, "/tmp/My Page.pdf"), (false, "/tmp/denied.pdf")] {
-            let event = ferryx_browser_engine_protocol::Event::PdfDone { tab: "pdf-tab".into(), ok, path: path.into() };
+            let event = ferryx_browser_engine_protocol::Event::PdfDone {
+                tab: "pdf-tab".into(),
+                ok,
+                path: path.into(),
+            };
             assert!(handle_cef_event(app.handle(), &manager, "default", event).is_none());
         }
         assert_eq!(
             *seen.lock(),
             vec![
-                BrowserPdfSavedPayload { browser_id: "pdf-tab".into(), ok: true, path: "/tmp/My Page.pdf".into() },
-                BrowserPdfSavedPayload { browser_id: "pdf-tab".into(), ok: false, path: "/tmp/denied.pdf".into() },
+                BrowserPdfSavedPayload {
+                    browser_id: "pdf-tab".into(),
+                    ok: true,
+                    path: "/tmp/My Page.pdf".into()
+                },
+                BrowserPdfSavedPayload {
+                    browser_id: "pdf-tab".into(),
+                    ok: false,
+                    path: "/tmp/denied.pdf".into()
+                },
             ]
         );
     }

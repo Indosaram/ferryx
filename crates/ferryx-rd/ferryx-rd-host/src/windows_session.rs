@@ -852,7 +852,10 @@ mod tests {
         assert!(dir_sddl.contains("(A;;FA;;;SY)"));
         assert!(dir_sddl.contains("(A;;FA;;;BA)"));
         assert!(dir_sddl.contains("(A;;0x20;;;AU)"));
-        assert!(!dir_sddl.contains("OICI"), "AU traverse must not inherit to files");
+        assert!(
+            !dir_sddl.contains("OICI"),
+            "AU traverse must not inherit to files"
+        );
 
         let sid = "S-1-5-21-3623811015-3361044348-30300820-1013";
         assert!(is_valid_windows_sid(sid));

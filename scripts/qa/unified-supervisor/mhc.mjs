@@ -20,7 +20,7 @@ export const MHC_FILTER = fileURLToPath(new URL('./fixture-mhc-filter.mjs', impo
 export const STUB_PROVIDER = 'qa-stub';
 export const STUB_MODEL = 'qa-supervisor-1';
 /// A second model of the stub provider that is the configured fallback of STUB_MODEL. The hub
-/// launches mhc with --no-model-fallback, so it must never receive a request.
+/// leaves mhc's model fallback on, so a failed STUB_MODEL turn is retried here by mhc itself.
 export const CANARY_MODEL = 'qa-fallback-canary';
 /// Both stub models: large enough for mhc's session prompt (a 32000-token window was refused
 /// on omarchy as 5185 tokens short of the 37185-token requirement).
@@ -225,11 +225,13 @@ export async function prepareEngineEnv(ctx, { baseUrl, mhcBin, label, extra = {}
   const models = { providers: { [STUB_PROVIDER]: { api: 'openai-completions', baseUrl, apiKey: 'qa-loopback-fixture',
     models: [STUB_MODEL, CANARY_MODEL].map((id) => ({ id, contextWindow: STUB_CONTEXT_WINDOW, maxTokens: 8192 })) } } };
   writeFileSync(join(agentDir, 'models.json'), `${JSON.stringify(models, null, 2)}\n`, { mode: 0o600 });
-  // Global settings (agent dir settings.json, maho-core settings_manager.rs:280-305): model
-  // fallback on, with the canary as STUB_MODEL's fallback chain (retry_fallback/controller.rs:
-  // 84-100). Only the hub's --no-model-fallback flag (agent_session.rs:1669-1671) keeps a
-  // failed turn off the canary, so a canary request proves a fallback happened.
-  const settings = { retry: { modelFallback: true, fallbackChains: { [`${STUB_PROVIDER}/${STUB_MODEL}`]: [`${STUB_PROVIDER}/${CANARY_MODEL}`] } } };
+  // Global settings (agent dir settings.json, maho-core settings_manager.rs:280-305): STUB_MODEL
+  // is mhc's default model, which the hub runs on since it passes no model, and model fallback is
+  // on with the canary as STUB_MODEL's fallback chain (retry_fallback/controller.rs:84-100). A
+  // failed turn (agent_session.rs is_hard_error_fallback_eligible) is retried on the canary, so a
+  // canary request proves mhc's own fallback ran.
+  const settings = { defaultProvider: STUB_PROVIDER, defaultModel: STUB_MODEL,
+    retry: { modelFallback: true, fallbackChains: { [`${STUB_PROVIDER}/${STUB_MODEL}`]: [`${STUB_PROVIDER}/${CANARY_MODEL}`] } } };
   writeFileSync(join(agentDir, 'settings.json'), `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600 });
   // Loopback only: mhc's built-in MCP servers (maho-omo-builtin-mcps index.rs:19-23,57-62:
   // context7 -> mcp.context7.com, grep_app -> mcp.grep.app) have no env switch; a global
@@ -242,8 +244,6 @@ export async function prepareEngineEnv(ctx, { baseUrl, mhcBin, label, extra = {}
   writeFileSync(envFile, [
     'FERRYX_HUB_MHC_SUPERVISOR=1',
     `FERRYX_HUB_MHC_BIN=${mhcBin}`,
-    `FERRYX_HUB_MHC_PROVIDER=${STUB_PROVIDER}`,
-    `FERRYX_HUB_MHC_MODEL=${STUB_MODEL}`,
     '',
   ].join('\n'), { mode: 0o600 });
   for (const path of [agentDir, join(agentDir, 'mcp.json'), envFile]) {
@@ -368,7 +368,7 @@ export async function awaitEngine(ctx, env, label, predicate, deadlineMs) {
 // ---------------------------------------------------------------------------
 // Restart only the owned engine.
 
-const ENGINE_ARGS = ['--mode', 'rpc', '--multi-session', '--no-model-fallback', '--ttsr-rules-disabled=repetitive-turns', '--omo-senpi-onboarding-disabled'];
+const ENGINE_ARGS = ['--mode', 'rpc', '--multi-session', '--ttsr-rules-disabled=repetitive-turns', '--omo-senpi-onboarding-disabled'];
 
 function argvOf(probe) {
   if (Array.isArray(probe.argv)) return probe.argv;
@@ -380,7 +380,7 @@ function argvOf(probe) {
  * Kills the engine the hub recorded in `<data>/mhc-supervisor.pid`, and nothing else. The pid
  * must match the engine status the daemon reported, the record must name the daemon as its
  * owner, the process's parent must be the daemon, the process argv must be `<mhc> --mode rpc
- * --multi-session --no-model-fallback` with the configured binary, and the start stamp read
+ * --multi-session` (without --no-model-fallback) with the configured binary, and the start stamp read
  * before signalling must equal the one re-read just before the signal. Anything else is
  * refused with a named HarnessError.
  */
@@ -473,7 +473,7 @@ const UNIT_COVERED = Object.freeze({
   tests: {
     occupied_slots_do_not_stall_other_slots_or_owner_cancellation: 'an occupied decision slot does not stall other slots or owner cancellation (todo 6 acceptance)',
     decision_slots_have_no_effect_tools_and_ignore_injected_policy: 'decision sessions open with the effect-tool exclusion and memory_write deny whatever the prompt asks',
-    a_provider_error_is_a_typed_fault_with_no_fallback: 'a provider error is MHC_PROVIDER and no other model answers',
+    a_provider_error_is_a_typed_fault_after_mhc_fallback: 'a provider error is MHC_PROVIDER after mhc retried it on its fallback model',
   },
 });
 
@@ -748,7 +748,7 @@ async function runRuntime(ctx) {
         && third.json.engine.profileCwd === readyA.engine.profileCwd
         && same(bindingOf(third.json), binding) && same(identityB, identityA), { engine: third.json.engine, identityA, identityB });
 
-      // 5. A provider error is a typed fault from the 400, with no fallback model.
+      // 5. A provider error is a typed fault from the 400, after mhc's own fallback model also failed.
       const engineArgv = await argvOfPid(third.json.engine.pid);
       const faultFrom = stub.requests.length;
       stub.failNext(400, 'qa stub refused the request');
@@ -758,16 +758,15 @@ async function runRuntime(ctx) {
       const afterFault = await engineStatus(ctx, env, 'b-after-provider-error');
       const faultMessage = String(providerFault.json?.message ?? '');
       ctx.evidence.writeJson('runtime/provider-fault.json', { reply: replyDetail(providerFault), failedRequests, engineArgv });
-      ctx.assert('provider-error-reached-the-stub', failedRequests.length >= 1 && failedRequests.every((entry) => entry.model === STUB_MODEL), { failedRequests });
+      ctx.assert('provider-error-reached-the-stub', failedRequests.length >= 1 && failedRequests[0].model === STUB_MODEL, { failedRequests });
+      ctx.assert('provider-error-fell-back-in-mhc', failedRequests.some((entry) => entry.model === CANARY_MODEL), { failedRequests });
       ctx.assert('provider-error-is-a-typed-fault', providerFault.code !== 0 && providerFault.json?.code === 'MHC_PROVIDER'
         && !/fell back/i.test(faultMessage), replyDetail(providerFault));
-      ctx.assert('engine-runs-without-model-fallback', Boolean(engineArgv?.includes('--no-model-fallback')) && killed.noModelFallback, { engineArgv, killedArgv: killed.argv });
+      ctx.assert('engine-runs-with-mhc-model-fallback', Boolean(engineArgv) && !engineArgv.includes('--no-model-fallback') && !killed.noModelFallback, { engineArgv, killedArgv: killed.argv });
       ctx.assert('provider-error-sent-no-pane-input', replied(afterFault) && noPaneInput(afterFault.json), replyDetail(afterFault));
       if (replied(afterFault)) lastBinding = bindingOf(afterFault.json);
     };
     await realLegs();
-    ctx.assert('no-fallback-canary-got-zero-requests', stub.requests.every((entry) => entry.model !== CANARY_MODEL),
-      { canaryRequests: stub.requests.filter((entry) => entry.model === CANARY_MODEL) });
     // The hub launches mhc with --ttsr-rules-disabled=repetitive-turns; an mhc that does not
     // know the flag drops it silently in multi-session RPC mode (host_runtime.rs:785-786), so the
     // engine's own session files must show that the guard never fired. Every session file under
@@ -838,8 +837,8 @@ export const RUNTIME_SCENARIO = Object.freeze({
     'resume-from-another-parent-cwd-keeps-identity-and-session',
     'provider-error-reached-the-stub',
     'provider-error-is-a-typed-fault',
-    'engine-runs-without-model-fallback',
-    'no-fallback-canary-got-zero-requests',
+    'provider-error-fell-back-in-mhc',
+    'engine-runs-with-mhc-model-fallback',
     'repetition-guard-never-fired',
     'missing-capability-is-refused-as-degraded',
     'degraded-engine-got-zero-sends',

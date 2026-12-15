@@ -67,7 +67,8 @@ fn recover_deleted_project_only_from_unique_ready_same_host_path() {
         "projects": [{ "workspaceId": "new-id", "repoRoot": "/data/daas",
             "gitRoot": null, "gitCommonDir": null, "gitRemote": null,
             "gitBranch": null, "gitHead": null, "availability": "ready", "revision": "50" }]
-    })).unwrap();
+    }))
+    .unwrap();
     let mut rows = projects("host-a", raw);
     let response = crate::daemon::protocol::DaemonResponse::PairedHostOperationOk {
         response: crate::paired_host::client::OperationResponse {
@@ -79,21 +80,46 @@ fn recover_deleted_project_only_from_unique_ready_same_host_path() {
     let wire = serde_json::to_vec(&response).unwrap();
     serde_json::from_slice::<crate::daemon::protocol::DaemonResponse>(&wire)
         .expect("project inventory must survive the desktop IPC response boundary");
-    assert_eq!(recover_remote_id(&rows, "host-a", "old-id", "/data/daas"), Some("new-id"));
-    assert_eq!(recover_remote_id(&rows, "host-b", "old-id", "/data/daas"), None);
-    assert_eq!(recover_remote_id(&rows, "host-a", "old-id", "/data/other"), None);
-    assert_eq!(recover_remote_id(&rows, "host-a", "new-id", "/data/daas"), None);
+    assert_eq!(
+        recover_remote_id(&rows, "host-a", "old-id", "/data/daas"),
+        Some("new-id")
+    );
+    assert_eq!(
+        recover_remote_id(&rows, "host-b", "old-id", "/data/daas"),
+        None
+    );
+    assert_eq!(
+        recover_remote_id(&rows, "host-a", "old-id", "/data/other"),
+        None
+    );
+    assert_eq!(
+        recover_remote_id(&rows, "host-a", "new-id", "/data/daas"),
+        None
+    );
     rows.completeness = m::Completeness::Partial;
-    assert_eq!(recover_remote_id(&rows, "host-a", "old-id", "/data/daas"), None);
+    assert_eq!(
+        recover_remote_id(&rows, "host-a", "old-id", "/data/daas"),
+        None
+    );
     rows.completeness = m::Completeness::Complete;
-    rows.unavailable_workspace_ids.push(rows.projects[0].metadata.workspace_id.clone());
-    assert_eq!(recover_remote_id(&rows, "host-a", "old-id", "/data/daas"), None);
+    rows.unavailable_workspace_ids
+        .push(rows.projects[0].metadata.workspace_id.clone());
+    assert_eq!(
+        recover_remote_id(&rows, "host-a", "old-id", "/data/daas"),
+        None
+    );
     rows.unavailable_workspace_ids.clear();
     rows.projects[0].metadata.availability = m::Availability::Missing;
-    assert_eq!(recover_remote_id(&rows, "host-a", "old-id", "/data/daas"), None);
+    assert_eq!(
+        recover_remote_id(&rows, "host-a", "old-id", "/data/daas"),
+        None
+    );
     rows.projects[0].metadata.availability = m::Availability::Ready;
     let mut duplicate = rows.projects[0].clone();
     duplicate.remote_workspace_id = "other-id".into();
     rows.projects.push(duplicate);
-    assert_eq!(recover_remote_id(&rows, "host-a", "old-id", "/data/daas"), None);
+    assert_eq!(
+        recover_remote_id(&rows, "host-a", "old-id", "/data/daas"),
+        None
+    );
 }

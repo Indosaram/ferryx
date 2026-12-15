@@ -50,7 +50,10 @@ impl Outbox {
             return;
         }
         self.bytes.fetch_add(bytes.len(), Ordering::AcqRel);
-        self.queue.lock().expect("outbox").push_back(Item::Frame(bytes));
+        self.queue
+            .lock()
+            .expect("outbox")
+            .push_back(Item::Frame(bytes));
         self.notify.notify_one();
     }
 
@@ -60,7 +63,10 @@ impl Outbox {
             return;
         }
         self.bytes.fetch_add(item.bytes.len(), Ordering::AcqRel);
-        self.queue.lock().expect("outbox").push_back(Item::Snap(item));
+        self.queue
+            .lock()
+            .expect("outbox")
+            .push_back(Item::Snap(item));
         self.notify.notify_one();
     }
 
@@ -81,7 +87,9 @@ impl Outbox {
         let mut kept = VecDeque::with_capacity(q.len());
         for item in q.drain(..) {
             match item {
-                Item::Snap(s) if s.subscription_id == subscription_id && s.snapshot_id == snapshot_id => {
+                Item::Snap(s)
+                    if s.subscription_id == subscription_id && s.snapshot_id == snapshot_id =>
+                {
                     self.bytes.fetch_sub(s.bytes.len(), Ordering::AcqRel);
                     removed = Some(s);
                 }
@@ -123,7 +131,11 @@ impl Outbox {
 }
 
 fn release(s: &SnapItem) {
-    let _ = s.session.send(Event::Released { subscription_id: s.subscription_id, reservation_id: s.reservation_id, snapshot_id: s.snapshot_id });
+    let _ = s.session.send(Event::Released {
+        subscription_id: s.subscription_id,
+        reservation_id: s.reservation_id,
+        snapshot_id: s.snapshot_id,
+    });
 }
 
 pub async fn run_writer<W: AsyncWrite + Unpin>(outbox: Arc<Outbox>, mut w: W) {

@@ -557,19 +557,20 @@ async fn rewrite_copy(
     }
     let own = map.get(LOCAL_HOST_ID).cloned().unwrap_or_default();
     for table in HOST_ID_TABLES {
-        let columns: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pragma_table_info(?) WHERE name = 'host_id'",
-        )
-        .bind(*table)
-        .fetch_one(&mut *conn)
-        .await?;
+        let columns: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pragma_table_info(?) WHERE name = 'host_id'")
+                .bind(*table)
+                .fetch_one(&mut *conn)
+                .await?;
         if columns == 0 {
             continue;
         }
-        sqlx::query(&format!("UPDATE {table} SET host_id = ? WHERE host_id IS NULL"))
-            .bind(&own)
-            .execute(&mut *conn)
-            .await?;
+        sqlx::query(&format!(
+            "UPDATE {table} SET host_id = ? WHERE host_id IS NULL"
+        ))
+        .bind(&own)
+        .execute(&mut *conn)
+        .await?;
         for (from, to) in map {
             sqlx::query(&format!("UPDATE {table} SET host_id = ? WHERE host_id = ?"))
                 .bind(to)
@@ -843,8 +844,8 @@ mod tests {
     struct TempDir(PathBuf);
     impl TempDir {
         fn new() -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("ferryx-checkpoint-{}", uuid::Uuid::new_v4()));
+            let dir =
+                std::env::temp_dir().join(format!("ferryx-checkpoint-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
@@ -873,7 +874,9 @@ mod tests {
     }
 
     async fn hub(dir: &Path) -> SqlitePool {
-        crate::storage::connect(&dir.join("hub.sqlite")).await.unwrap()
+        crate::storage::connect(&dir.join("hub.sqlite"))
+            .await
+            .unwrap()
     }
 
     async fn seed(pool: &SqlitePool) {
@@ -954,7 +957,10 @@ mod tests {
         assert_eq!(exported.compressed_bytes, bytes.len() as u64);
         assert_eq!(exported.checkpoint_id, sha256_hex(&bytes));
         assert_eq!(exported.checkpoint_id.len(), 64);
-        assert_eq!(exported.manifest.supervisor_id.as_deref(), Some(SUPERVISOR_ID));
+        assert_eq!(
+            exported.manifest.supervisor_id.as_deref(),
+            Some(SUPERVISOR_ID)
+        );
         assert_eq!(
             exported.manifest.host_map.get("mac-b").map(String::as_str),
             Some("machine:machine-b")
@@ -970,7 +976,14 @@ mod tests {
                 .fetch_all(&copy)
                 .await
                 .unwrap();
-        assert_eq!(hosts, ["machine:machine-a", "machine:machine-b", "unmapped:stranger"]);
+        assert_eq!(
+            hosts,
+            [
+                "machine:machine-a",
+                "machine:machine-b",
+                "unmapped:stranger"
+            ]
+        );
         let lanes: Vec<String> = sqlx::query_scalar("SELECT host_id FROM lanes ORDER BY key")
             .fetch_all(&copy)
             .await
@@ -1020,7 +1033,10 @@ mod tests {
         let dir = TempDir::new();
         let pool = hub(dir.path()).await;
         let exported = export(&pool, &request(dir.path())).await.unwrap();
-        let mode = std::fs::metadata(&exported.path).unwrap().permissions().mode();
+        let mode = std::fs::metadata(&exported.path)
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
 
@@ -1153,13 +1169,21 @@ mod tests {
         let pool = hub(dir.path()).await;
         // ~26 MB each of incompressible text in the two excluded tables, ~28 MB kept.
         for (table, columns, values) in [
-            ("inbox_digests", "body, created_at", "hex(randomblob(4096)), 'now'"),
+            (
+                "inbox_digests",
+                "body, created_at",
+                "hex(randomblob(4096)), 'now'",
+            ),
             (
                 "messages",
                 "id, session_key, role, content",
                 "'m' || i, 's', 'user', hex(randomblob(4096))",
             ),
-            ("hub_meta", "key, value", "'big' || i, hex(randomblob(4096))"),
+            (
+                "hub_meta",
+                "key, value",
+                "'big' || i, hex(randomblob(4096))",
+            ),
         ] {
             sqlx::query(&format!(
                 "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3300)

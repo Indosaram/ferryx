@@ -400,7 +400,10 @@ pub enum BrowserChallengeAnswer {
     Proceed,
     /// Either kind: stop the load.
     Cancel,
-    Credentials { username: String, password: String },
+    Credentials {
+        username: String,
+        password: String,
+    },
 }
 
 impl std::fmt::Debug for BrowserChallengeAnswer {
@@ -408,9 +411,11 @@ impl std::fmt::Debug for BrowserChallengeAnswer {
         match self {
             Self::Proceed => f.write_str("Proceed"),
             Self::Cancel => f.write_str("Cancel"),
-            Self::Credentials { username, .. } => {
-                f.debug_struct("Credentials").field("username", username).field("password", &"<redacted>").finish()
-            }
+            Self::Credentials { username, .. } => f
+                .debug_struct("Credentials")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
         }
     }
 }
@@ -638,7 +643,10 @@ pub enum BrowserDragEnd {
         #[serde(alias = "ref")]
         reference: String,
     },
-    Point { x: serde_json::Number, y: serde_json::Number },
+    Point {
+        x: serde_json::Number,
+        y: serde_json::Number,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -952,15 +960,23 @@ mod tests {
             serde_json::to_value(&exited).unwrap(),
             serde_json::json!({ "browserId": "b2", "reason": "engineExited" })
         );
-        let old: BrowserCloseRequestedPayload = serde_json::from_str(r#"{"browserId":"b3"}"#).unwrap();
+        let old: BrowserCloseRequestedPayload =
+            serde_json::from_str(r#"{"browserId":"b3"}"#).unwrap();
         assert_eq!(old.reason, BrowserCloseReason::Closed);
         assert_eq!(old.session_sequence, None);
     }
 
     #[test]
     fn a_challenge_answer_debug_hides_the_password() {
-        let answer = BrowserChallengeAnswer::Credentials { username: "me@corp".into(), password: "hunter2".into() };
-        for debug in [format!("{answer:?}"), format!("{answer:#?}"), format!("{:?}", Some(&answer))] {
+        let answer = BrowserChallengeAnswer::Credentials {
+            username: "me@corp".into(),
+            password: "hunter2".into(),
+        };
+        for debug in [
+            format!("{answer:?}"),
+            format!("{answer:#?}"),
+            format!("{:?}", Some(&answer)),
+        ] {
             assert!(!debug.contains("hunter2"), "{debug}");
             assert!(debug.contains("me@corp"), "{debug}");
         }
@@ -969,7 +985,12 @@ mod tests {
     #[test]
     fn logical_rect_rejects_non_finite_fields() {
         // A-CORE-13: every field must be finite, not only the origin.
-        let rect = |x: f64, y: f64, width: f64, height: f64| LogicalRect { x, y, width, height };
+        let rect = |x: f64, y: f64, width: f64, height: f64| LogicalRect {
+            x,
+            y,
+            width,
+            height,
+        };
         assert!(rect(0.0, 0.0, 10.0, 10.0).is_valid());
         assert!(!rect(0.0, 0.0, f64::INFINITY, 10.0).is_valid());
         assert!(!rect(0.0, 0.0, 10.0, f64::INFINITY).is_valid());
@@ -1161,7 +1182,9 @@ mod tests {
                 r#"{"type":"fill","reference":"input1","value":"hello"}"#,
             ),
             (
-                BrowserAutomationAction::Keypress { key: "Enter".into() },
+                BrowserAutomationAction::Keypress {
+                    key: "Enter".into(),
+                },
                 r#"{"type":"keypress","key":"Enter"}"#,
             ),
             (
@@ -1226,8 +1249,13 @@ mod tests {
 
         cases.push((
             BrowserAutomationAction::Drag {
-                from: BrowserDragEnd::Element { reference: "f2:d.4".into() },
-                to: BrowserDragEnd::Point { x: 10.into(), y: serde_json::Number::from_f64(20.5).unwrap() },
+                from: BrowserDragEnd::Element {
+                    reference: "f2:d.4".into(),
+                },
+                to: BrowserDragEnd::Point {
+                    x: 10.into(),
+                    y: serde_json::Number::from_f64(20.5).unwrap(),
+                },
             },
             r#"{"type":"drag","from":{"reference":"f2:d.4"},"to":{"x":10,"y":20.5}}"#,
         ));
@@ -1294,7 +1322,10 @@ mod tests {
         let req_json = r#"{"profileId":"default","source":"chrome","sourceProfile":"Profile 1"}"#;
         let req: ImportInstalledBrowserCookiesRequest = serde_json::from_str(req_json).unwrap();
         assert_eq!(req.profile_id, "default");
-        assert_eq!(req.source, crate::browser::cookies::InstalledBrowserKind::Chrome);
+        assert_eq!(
+            req.source,
+            crate::browser::cookies::InstalledBrowserKind::Chrome
+        );
         assert_eq!(req.source_profile.as_deref(), Some("Profile 1"));
 
         let res = ImportInstalledBrowserCookiesResult {
@@ -1320,7 +1351,8 @@ mod tests {
             blocked_json,
             r#"{"importedCount":3,"skippedCount":2,"blocked":{"reason":"app-bound-key-refused","skippedCount":2,"hresult":"0x8004A007"}}"#
         );
-        let parsed: ImportInstalledBrowserCookiesResult = serde_json::from_str(&blocked_json).unwrap();
+        let parsed: ImportInstalledBrowserCookiesResult =
+            serde_json::from_str(&blocked_json).unwrap();
         assert_eq!(parsed, blocked_res);
     }
 }
@@ -1359,4 +1391,3 @@ pub struct InstalledCookieImportBlock {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hresult: Option<String>,
 }
-

@@ -15,10 +15,12 @@ use crate::error::Result as HubResult;
 use crate::meta::mhc_fault::SupervisorFault;
 use crate::meta::mhc_profile::ConversationScope;
 use crate::meta::mhc_supervisor::{IngestOutcome, MemoryRequestError, OwnerMemory};
-use crate::supervisor::panel_contract::{EvidenceRef, RuleKind, RuleScope, RuleStore, StandingRule};
+use crate::supervisor::panel_contract::{
+    EvidenceRef, RuleKind, RuleScope, RuleStore, StandingRule,
+};
 use crate::supervisor::request::{RequestContext, RequestFailure};
 use crate::supervisor::transcript::{
-    append, app_scope, by_request, converse, page, store_report, AppConversation, Converse,
+    app_scope, append, by_request, converse, page, store_report, AppConversation, Converse,
     ConverseInput, Flights, Role, REPORT_PREFIX,
 };
 use crate::supervisor::ChannelProvider;
@@ -159,10 +161,21 @@ fn ctx<'a>(
 async fn append_then_read_pages_by_cursor_in_order() {
     let pool = crate::storage::memory().await.unwrap();
     for (index, id) in ["a", "b", "c"].into_iter().enumerate() {
-        let role = if index % 2 == 0 { Role::Owner } else { Role::Supervisor };
-        append(&pool, role, &format!("text {id}"), &[], id, 1_000 + index as i64)
-            .await
-            .unwrap();
+        let role = if index % 2 == 0 {
+            Role::Owner
+        } else {
+            Role::Supervisor
+        };
+        append(
+            &pool,
+            role,
+            &format!("text {id}"),
+            &[],
+            id,
+            1_000 + index as i64,
+        )
+        .await
+        .unwrap();
     }
 
     let first = page(&pool, 0, 2).await.unwrap();
@@ -202,7 +215,13 @@ async fn a_repeated_request_id_stores_one_row_and_keeps_the_first() {
     assert!(!fresh);
     assert_eq!(again, first);
     assert_eq!(again.evidence, evidence);
-    assert_eq!(page(&pool, 0, 10).await.unwrap()["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        page(&pool, 0, 10).await.unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -234,14 +253,24 @@ async fn converse_stores_the_owner_text_and_an_unverified_reply_on_channel_app()
 async fn a_retried_request_id_replays_the_stored_reply_without_a_second_turn() {
     let pool = crate::storage::memory().await.unwrap();
     let engine = FakeEngine::replying("done");
-    let first = converse_at(&pool, &engine, &input("hello", "req-1"), 1).await.unwrap();
+    let first = converse_at(&pool, &engine, &input("hello", "req-1"), 1)
+        .await
+        .unwrap();
 
-    let again = converse_at(&pool, &engine, &input("hello", "req-1"), 2).await.unwrap();
+    let again = converse_at(&pool, &engine, &input("hello", "req-1"), 2)
+        .await
+        .unwrap();
 
     assert_eq!(again["replayed"], true);
     assert_eq!(again["reply"], first["reply"]);
     assert_eq!(engine.turns().len(), 1);
-    assert_eq!(page(&pool, 0, 10).await.unwrap()["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        page(&pool, 0, 10).await.unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -256,11 +285,16 @@ async fn a_failed_turn_keeps_the_owner_text_and_a_retry_stores_the_reply() {
         .unwrap_err();
     assert_eq!(failure.code, "MHC_NOT_RUNNING");
     assert_eq!(failure.status, 503);
-    assert_eq!(by_request(&pool, "req-1").await.unwrap().unwrap().text, "hello");
+    assert_eq!(
+        by_request(&pool, "req-1").await.unwrap().unwrap().text,
+        "hello"
+    );
     assert!(by_request(&pool, "reply:req-1").await.unwrap().is_none());
 
     let engine = FakeEngine::replying("back");
-    let done = converse_at(&pool, &engine, &input("hello", "req-1"), 2).await.unwrap();
+    let done = converse_at(&pool, &engine, &input("hello", "req-1"), 2)
+        .await
+        .unwrap();
     assert_eq!(done["reply"]["text"], "back");
     assert_eq!(engine.turns().len(), 1);
 }
@@ -288,28 +322,46 @@ async fn mentions_reach_the_turn_and_bad_input_is_refused_before_any_write() {
         let failure = converse_at(&pool, &engine, &bad, 1).await.unwrap_err();
         assert_eq!(failure.code, "INVALID_REQUEST");
     }
-    assert_eq!(page(&pool, 0, 10).await.unwrap()["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        page(&pool, 0, 10).await.unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     assert_eq!(engine.turns().len(), 1);
 }
 
 #[tokio::test]
 async fn a_worker_report_is_one_supervisor_row_and_a_replay_stores_nothing_more() {
     let pool = crate::storage::memory().await.unwrap();
-    let (first, inserted) = store_report(&pool, "lane_event:7", "# Report\n\nEnd of report", 10).await.unwrap();
+    let (first, inserted) = store_report(&pool, "lane_event:7", "# Report\n\nEnd of report", 10)
+        .await
+        .unwrap();
     assert!(inserted);
     assert_eq!(first.role, Role::Supervisor);
     assert_eq!(first.request_id, "report:lane_event:7");
     assert!(first.evidence.is_empty());
 
-    let (again, inserted) = store_report(&pool, "lane_event:7", "a different body", 99).await.unwrap();
+    let (again, inserted) = store_report(&pool, "lane_event:7", "a different body", 99)
+        .await
+        .unwrap();
     assert!(!inserted, "a replay is not stored again");
     assert_eq!(again.id, first.id);
     assert_eq!(again.text, "# Report\n\nEnd of report");
 
-    let (other, inserted) = store_report(&pool, "lane_event:8", "next report", 11).await.unwrap();
+    let (other, inserted) = store_report(&pool, "lane_event:8", "next report", 11)
+        .await
+        .unwrap();
     assert!(inserted);
     assert_ne!(other.id, first.id);
-    assert_eq!(page(&pool, 0, 10).await.unwrap()["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        page(&pool, 0, 10).await.unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -317,8 +369,16 @@ async fn an_owner_cannot_take_a_report_row_before_the_report_arrives() {
     let pool = crate::storage::memory().await.unwrap();
     let engine = FakeEngine::replying("ok");
     let squat = input("squatting", "report:lane_event:7");
-    assert_eq!(converse_at(&pool, &engine, &squat, 1).await.unwrap_err().code, "INVALID_REQUEST");
-    let (stored, inserted) = store_report(&pool, "lane_event:7", "the real report", 2).await.unwrap();
+    assert_eq!(
+        converse_at(&pool, &engine, &squat, 1)
+            .await
+            .unwrap_err()
+            .code,
+        "INVALID_REQUEST"
+    );
+    let (stored, inserted) = store_report(&pool, "lane_event:7", "the real report", 2)
+        .await
+        .unwrap();
     assert!(inserted, "the report row was never suppressed");
     assert_eq!(stored.text, "the real report");
 }
@@ -342,12 +402,22 @@ async fn concurrent_duplicates_share_one_turn_and_only_the_follower_is_replayed(
     );
     let (first, second) = (first.unwrap(), second.unwrap());
 
-    assert_eq!(engine.turns().len(), 1, "a duplicate must not run the engine again");
+    assert_eq!(
+        engine.turns().len(),
+        1,
+        "a duplicate must not run the engine again"
+    );
     assert_eq!(first["replayed"], false);
     assert_eq!(second["replayed"], true);
     assert_eq!(first["reply"], second["reply"]);
     assert_eq!(first["reply"]["text"], "done once");
-    assert_eq!(page(&pool, 0, 10).await.unwrap()["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        page(&pool, 0, 10).await.unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -394,7 +464,10 @@ async fn the_owner_row_is_announced_while_the_turn_is_still_running() {
         engine.entered.notified().await;
         // The turn has not answered, yet the owner message is stored and announced.
         assert_eq!(announced.load(Ordering::SeqCst), 1);
-        assert_eq!(by_request(&pool, "req-1").await.unwrap().unwrap().text, "hello");
+        assert_eq!(
+            by_request(&pool, "req-1").await.unwrap().unwrap().text,
+            "hello"
+        );
         assert!(by_request(&pool, "reply:req-1").await.unwrap().is_none());
         engine.release();
     });
@@ -428,15 +501,23 @@ async fn a_dropped_request_leaves_a_failure_marker_and_a_retry_runs_the_turn() {
     let refused = follower.await.unwrap_err();
     assert_eq!(refused.code, "SUPERVISOR_UNAVAILABLE");
     assert_eq!(stuck.turns().len(), 1);
-    let marker = by_request(&pool, "failed:req-1").await.unwrap().expect("failure marker");
+    let marker = by_request(&pool, "failed:req-1")
+        .await
+        .unwrap()
+        .expect("failure marker");
     assert_eq!(marker.role, Role::Supervisor);
     assert!(marker.text.contains("did not finish"), "{}", marker.text);
-    assert_eq!(by_request(&pool, "req-1").await.unwrap().unwrap().text, "restart the build");
+    assert_eq!(
+        by_request(&pool, "req-1").await.unwrap().unwrap().text,
+        "restart the build"
+    );
     assert!(by_request(&pool, "reply:req-1").await.unwrap().is_none());
 
     // Sending the same request id again runs the turn: the abandoned flight is not a replay.
     let engine = FakeEngine::replying("restarted");
-    let done = converse(&ctx(&pool, &engine, None, &flights), &request).await.unwrap();
+    let done = converse(&ctx(&pool, &engine, None, &flights), &request)
+        .await
+        .unwrap();
     assert_eq!(done["replayed"], false);
     assert_eq!(done["reply"]["text"], "restarted");
     assert_eq!(engine.turns().len(), 1);
@@ -450,7 +531,9 @@ async fn retry_every_5_min_creates_a_300_second_rule_and_replies_with_it_as_evid
     let flights = Flights::default();
     let context = ctx(&pool, &engine, Some(&rules), &flights);
 
-    let done = converse(&context, &input("retry every 5 min", "req-1")).await.unwrap();
+    let done = converse(&context, &input("retry every 5 min", "req-1"))
+        .await
+        .unwrap();
 
     let stored = rules.list().await.unwrap();
     assert_eq!(stored.len(), 1);
@@ -470,10 +553,15 @@ async fn retry_every_5_min_creates_a_300_second_rule_and_replies_with_it_as_evid
     );
     let text = done["reply"]["text"].as_str().unwrap();
     assert!(text.contains("5 min") && text.contains("300 s"), "{text}");
-    assert!(engine.turns().is_empty(), "a rule change is not an engine turn");
+    assert!(
+        engine.turns().is_empty(),
+        "a rule change is not an engine turn"
+    );
 
     // The evidence is stored with the reply, so a replay carries it too.
-    let again = converse(&context, &input("retry every 5 min", "req-1")).await.unwrap();
+    let again = converse(&context, &input("retry every 5 min", "req-1"))
+        .await
+        .unwrap();
     assert_eq!(again["replayed"], true);
     assert_eq!(again["reply"]["evidence"], done["reply"]["evidence"]);
     assert_eq!(rules.list().await.unwrap().len(), 1);
@@ -487,16 +575,33 @@ async fn rule_changes_replace_in_place_per_scope_and_scope_names_the_repo() {
     let flights = Flights::default();
     let context = ctx(&pool, &engine, Some(&rules), &flights);
 
-    converse(&context, &input("Retry every 5 min.", "a")).await.unwrap();
-    converse(&context, &input("please retry every 2 minutes", "b")).await.unwrap();
-    converse(&context, &input("retry every 90 seconds in mahoquot projects", "c")).await.unwrap();
-    converse(&context, &input("retry every 1 hour", "d")).await.unwrap();
+    converse(&context, &input("Retry every 5 min.", "a"))
+        .await
+        .unwrap();
+    converse(&context, &input("please retry every 2 minutes", "b"))
+        .await
+        .unwrap();
+    converse(
+        &context,
+        &input("retry every 90 seconds in mahoquot projects", "c"),
+    )
+    .await
+    .unwrap();
+    converse(&context, &input("retry every 1 hour", "d"))
+        .await
+        .unwrap();
 
     let stored = rules.list().await.unwrap();
     assert_eq!(stored.len(), 2, "one global rule, one for mahoquot");
-    let global = stored.iter().find(|rule| rule.scope == RuleScope::default()).unwrap();
+    let global = stored
+        .iter()
+        .find(|rule| rule.scope == RuleScope::default())
+        .unwrap();
     assert_eq!(global.params["thenEverySecs"], 3_600);
-    let scoped = stored.iter().find(|rule| rule.scope.repo.as_deref() == Some("mahoquot")).unwrap();
+    let scoped = stored
+        .iter()
+        .find(|rule| rule.scope.repo.as_deref() == Some("mahoquot"))
+        .unwrap();
     assert_eq!(scoped.params["thenEverySecs"], 90);
     assert!(engine.turns().is_empty());
 }
@@ -507,19 +612,32 @@ async fn a_rule_change_without_a_rule_store_or_with_a_bad_interval_is_refused_no
     let engine = FakeEngine::replying("unused");
     let flights = Flights::default();
 
-    let failure = converse(&ctx(&pool, &engine, None, &flights), &input("retry every 5 min", "req-1"))
-        .await
-        .unwrap_err();
+    let failure = converse(
+        &ctx(&pool, &engine, None, &flights),
+        &input("retry every 5 min", "req-1"),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(failure.code, "SUPERVISOR_UNAVAILABLE");
     assert_eq!(failure.status, 503);
-    assert_eq!(by_request(&pool, "req-1").await.unwrap().unwrap().text, "retry every 5 min");
+    assert_eq!(
+        by_request(&pool, "req-1").await.unwrap().unwrap().text,
+        "retry every 5 min"
+    );
     assert!(by_request(&pool, "reply:req-1").await.unwrap().is_none());
 
     let rules = FakeRules::default();
-    for bad in ["retry every 1 second", "retry every 25 hours", "retry every 99999999999999999999 s"] {
-        let failure = converse(&ctx(&pool, &engine, Some(&rules), &flights), &input(bad, "bad"))
-            .await
-            .unwrap_err();
+    for bad in [
+        "retry every 1 second",
+        "retry every 25 hours",
+        "retry every 99999999999999999999 s",
+    ] {
+        let failure = converse(
+            &ctx(&pool, &engine, Some(&rules), &flights),
+            &input(bad, "bad"),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(failure.code, "INVALID_REQUEST", "{bad}");
     }
     assert!(rules.list().await.unwrap().is_empty());
@@ -534,7 +652,12 @@ async fn text_that_is_not_a_rule_change_or_addresses_sessions_goes_to_the_engine
     let flights = Flights::default();
     let context = ctx(&pool, &engine, Some(&rules), &flights);
 
-    converse(&context, &input("can you retry the build every so often?", "a")).await.unwrap();
+    converse(
+        &context,
+        &input("can you retry the build every so often?", "a"),
+    )
+    .await
+    .unwrap();
     let mut mentioned = input("retry every 5 min", "b");
     mentioned.mentions = vec!["host-a:pty-1".into()];
     let done = converse(&context, &mentioned).await.unwrap();
@@ -562,7 +685,9 @@ impl FakeOwnerMemory {
 async fn wait_queued(pool: &SqlitePool, count: usize) -> Vec<(String, String)> {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
-            let queued = crate::supervisor::memory::queued_owner_text(pool).await.unwrap();
+            let queued = crate::supervisor::memory::queued_owner_text(pool)
+                .await
+                .unwrap();
             if queued.len() >= count {
                 return queued;
             }
@@ -602,7 +727,9 @@ const OWNER: &str = "desktop:owner";
 /// A pool with this installation's owner provisioned, plus the memory the app chat teaches.
 async fn learn_fixture() -> (SqlitePool, Arc<FakeOwnerMemory>) {
     let pool = crate::storage::memory().await.unwrap();
-    crate::supervisor::ensure_identity(&pool, OWNER).await.unwrap();
+    crate::supervisor::ensure_identity(&pool, OWNER)
+        .await
+        .unwrap();
     (pool, Arc::new(FakeOwnerMemory::default()))
 }
 
@@ -633,7 +760,9 @@ async fn a_fresh_owner_app_turn_is_learned_once_and_a_replay_learns_nothing() {
         ..ctx(&pool, &engine, None, &flights)
     };
 
-    let done = converse(&context, &input("앞으로 커밋 메시지는 영어로", "req-1")).await.unwrap();
+    let done = converse(&context, &input("앞으로 커밋 메시지는 영어로", "req-1"))
+        .await
+        .unwrap();
 
     let queued = wait_queued(&pool, 1).await;
     assert_eq!(
@@ -647,11 +776,16 @@ async fn a_fresh_owner_app_turn_is_learned_once_and_a_replay_learns_nothing() {
     assert_eq!(done["learning"]["sourceId"], "desktop:req-1");
 
     // The same request id is the same source: nothing is learned twice.
-    let again = converse(&context, &input("앞으로 커밋 메시지는 영어로", "req-1")).await.unwrap();
+    let again = converse(&context, &input("앞으로 커밋 메시지는 영어로", "req-1"))
+        .await
+        .unwrap();
     assert_eq!(again["replayed"], true);
     assert!(again.get("learning").is_none());
     assert_eq!(wait_queued(&pool, 1).await.len(), 1);
-    assert!(memory.ingests().is_empty(), "no engine turn per owner message");
+    assert!(
+        memory.ingests().is_empty(),
+        "no engine turn per owner message"
+    );
 }
 
 #[tokio::test]
@@ -665,10 +799,15 @@ async fn a_phone_app_turn_is_learned_as_the_phone_surface() {
         ..ctx(&pool, &engine, None, &flights)
     };
 
-    converse(&context, &input("prefers small commits", "req-1")).await.unwrap();
+    converse(&context, &input("prefers small commits", "req-1"))
+        .await
+        .unwrap();
 
     let queued = wait_queued(&pool, 1).await;
-    assert_eq!(queued, vec![("phone:req-1".to_owned(), "prefers small commits".to_owned())]);
+    assert_eq!(
+        queued,
+        vec![("phone:req-1".to_owned(), "prefers small commits".to_owned())]
+    );
     assert!(memory.ingests().is_empty());
 }
 
@@ -687,7 +826,9 @@ async fn mention_instruction_and_rule_change_turns_teach_nothing() {
     let mut mentioned = input("stop the build", "req-mention");
     mentioned.mentions = vec!["host-a:pty-1".into()];
     let ordered = converse(&context, &mentioned).await.unwrap();
-    let ruled = converse(&context, &input("retry every 5 min", "req-rule")).await.unwrap();
+    let ruled = converse(&context, &input("retry every 5 min", "req-rule"))
+        .await
+        .unwrap();
 
     // The answer carries `learning` only when this turn queued an ingest, so its absence is
     // the proof: neither the @-instruction nor the rule change reached owner memory.
@@ -695,9 +836,17 @@ async fn mention_instruction_and_rule_change_turns_teach_nothing() {
     assert!(ruled.get("learning").is_none());
 
     // A plain turn on the same context does, and it is the only thing learned.
-    converse(&context, &input("prefers squash merges", "req-plain")).await.unwrap();
+    converse(&context, &input("prefers squash merges", "req-plain"))
+        .await
+        .unwrap();
     let queued = wait_queued(&pool, 1).await;
-    assert_eq!(queued, vec![("desktop:req-plain".to_owned(), "prefers squash merges".to_owned())]);
+    assert_eq!(
+        queued,
+        vec![(
+            "desktop:req-plain".to_owned(),
+            "prefers squash merges".to_owned()
+        )]
+    );
     assert!(memory.ingests().is_empty());
 }
 
@@ -707,9 +856,12 @@ async fn without_a_learning_context_nothing_is_learned() {
     let engine = FakeEngine::replying("ok");
     let flights = Flights::default();
 
-    let done = converse(&ctx(&pool, &engine, None, &flights), &input("hello", "req-1"))
-        .await
-        .unwrap();
+    let done = converse(
+        &ctx(&pool, &engine, None, &flights),
+        &input("hello", "req-1"),
+    )
+    .await
+    .unwrap();
 
     assert!(done.get("learning").is_none());
     assert!(memory.ingests().is_empty());
@@ -728,7 +880,10 @@ async fn a_no_reply_answer_stores_and_shows_nothing_and_a_retry_runs_no_second_t
     assert_eq!(done["silent"], true);
     assert!(done["reply"].is_null(), "{done}");
     assert_eq!(done["owner"]["text"], "thanks");
-    let messages = page(&pool, 0, 10).await.unwrap()["messages"].as_array().unwrap().clone();
+    let messages = page(&pool, 0, 10).await.unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(messages.len(), 1, "only the owner's row: {messages:?}");
     assert_eq!(messages[0]["role"], "owner");
 
@@ -738,5 +893,11 @@ async fn a_no_reply_answer_stores_and_shows_nothing_and_a_retry_runs_no_second_t
     assert_eq!(again["replayed"], true);
     assert!(again["reply"].is_null(), "{again}");
     assert_eq!(engine.turns().len(), 1, "a retry never runs the turn again");
-    assert_eq!(page(&pool, 0, 10).await.unwrap()["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        page(&pool, 0, 10).await.unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }

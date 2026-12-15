@@ -7,9 +7,9 @@
 //! least [`MIN_INTERVAL_MS`] since it was written, a changed transcript hash, one in-flight call
 //! per session, a known model price and room under the `$1/day` summary cap (reserved atomically
 //! through [`spend_guard::reserve_summary_budget`]). The turn is a fresh stateless [`ModelTurn`]
-//! on the background small lane (`OMON_MODEL_SMALL`, else the background model), never the
-//! owner's default model, with input capped at [`MAX_INPUT_TOKENS`] estimated tokens. A provider
-//! error releases the reservation; a reply settles it.
+//! on mhc's default model ([`crate::model_policy::default_model`]), with input capped at
+//! [`MAX_INPUT_TOKENS`] estimated tokens. A provider error releases the reservation; a reply
+//! settles it.
 //!
 //! The free per-session preview (`last_action`) never comes from here: clients render it from
 //! daemon telemetry even when the hub is stopped.
@@ -30,8 +30,6 @@ use crate::supervisor::panel_contract::FleetSession;
 
 /// Opt-in switch. Only `1` or `true` enable live summaries.
 pub const ENABLE_KEY: &str = "FERRYX_HUB_SESSION_SUMMARIES";
-/// The background small lane model (`provider/model`).
-pub const SMALL_MODEL_KEY: &str = "OMON_MODEL_SMALL";
 /// New messages since the stored summary before another summary is due.
 pub const MIN_NEW_MESSAGES: u64 = 4;
 /// Minimum age of the stored summary before another one is due.
@@ -49,22 +47,19 @@ const CHARS_PER_TOKEN: u64 = 4;
 #[derive(Debug, Clone, Default)]
 pub struct SummaryConfig {
     pub enabled: bool,
-    /// The small background lane model the summary runs on.
+    /// mhc's default model (`provider/model`), which the summary runs on and is priced by.
     pub model: Option<String>,
-    /// The owner's own model (DM / reply threads). A summary never runs on it.
-    pub owner_model: Option<String>,
     /// Judge's remaining daily allowance in microdollars, when one is configured.
     pub judge_remaining_microusd: Option<i64>,
 }
 
 impl SummaryConfig {
-    /// Blocking: the opt-in switch is read fresh ([`enabled_now`]).
-    pub fn from_env() -> Self {
+    /// Blocking: the opt-in switch is read fresh ([`enabled_now`]). `model` is mhc's default
+    /// model, resolved by the caller.
+    pub fn from_env(model: Option<String>) -> Self {
         Self {
             enabled: enabled_now(),
-            model: trimmed(crate::hub_env::var(SMALL_MODEL_KEY).ok().as_deref())
-                .or_else(crate::model_policy::background_model),
-            owner_model: crate::model_policy::default_model(),
+            model,
             judge_remaining_microusd: None,
         }
     }
@@ -83,7 +78,10 @@ pub fn enabled_now() -> bool {
 /// wins over the file ([`enabled_now`]). Blocking: writes the hub env file.
 pub fn set_enabled(enabled: bool) -> Result<()> {
     let mut entries = std::collections::BTreeMap::new();
-    entries.insert(ENABLE_KEY.to_owned(), if enabled { "1" } else { "0" }.to_owned());
+    entries.insert(
+        ENABLE_KEY.to_owned(),
+        if enabled { "1" } else { "0" }.to_owned(),
+    );
     crate::hub_env::set_file_entries(&entries).map(|_| ())
 }
 
@@ -94,7 +92,9 @@ pub fn enabled_from(raw: Option<&str>) -> bool {
 }
 
 fn trimmed(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned)
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 /// Why a pass made no model call and nothing is wrong.
@@ -115,7 +115,6 @@ pub enum SkipReason {
 pub enum SummaryRefusal {
     DryRunRequired,
     ModelUnconfigured,
-    OwnerModelPinned,
     ModelUnavailable,
     Fenced,
     Budget(SummaryBudgetError),
@@ -126,7 +125,6 @@ impl SummaryRefusal {
         match self {
             Self::DryRunRequired => "DRY_RUN_REQUIRED",
             Self::ModelUnconfigured => "SUMMARY_MODEL_UNCONFIGURED",
-            Self::OwnerModelPinned => "SUMMARY_OWNER_MODEL_REFUSED",
             Self::ModelUnavailable => "SUMMARY_MODEL_UNAVAILABLE",
             Self::Fenced => "SUMMARY_SPEND_FENCED",
             Self::Budget(SummaryBudgetError::UnknownModelPricing) => "SUMMARY_UNKNOWN_PRICING",
@@ -170,7 +168,12 @@ impl TranscriptSource for ControlTranscript {
     async fn tail(&self, session_id: &str) -> Result<Vec<TranscriptLine>> {
         let read = self
             .0
-            .execute(None, AgentOp::Read { session_id: session_id.to_owned() })
+            .execute(
+                None,
+                AgentOp::Read {
+                    session_id: session_id.to_owned(),
+                },
+            )
             .await?;
         Ok(transcript_from_read(&read))
     }
@@ -178,7 +181,10 @@ impl TranscriptSource for ControlTranscript {
 
 /// History lines of a `read` reply. An object line is `{text, secret?, kind?}`.
 pub fn transcript_from_read(value: &serde_json::Value) -> Vec<TranscriptLine> {
-    let Some(items) = value.pointer("/session/history").and_then(serde_json::Value::as_array) else {
+    let Some(items) = value
+        .pointer("/session/history")
+        .and_then(serde_json::Value::as_array)
+    else {
         return Vec::new();
     };
     items
@@ -196,7 +202,10 @@ pub fn transcript_from_read(value: &serde_json::Value) -> Vec<TranscriptLine> {
                 .or_else(|| item.get("type"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
-            let flagged = item.get("secret").and_then(serde_json::Value::as_bool).unwrap_or(false)
+            let flagged = item
+                .get("secret")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
                 || kind.eq_ignore_ascii_case("secret_request")
                 || kind.eq_ignore_ascii_case("secret");
             Some(TranscriptLine {
@@ -210,9 +219,18 @@ pub fn transcript_from_read(value: &serde_json::Value) -> Vec<TranscriptLine> {
 /// A prompt that asks for a credential. Conservative: a false positive only drops a line.
 fn looks_like_secret_request(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    ["password:", "password for", "passphrase", "api key:", "token:", "secret:", "one-time code", "otp:"]
-        .iter()
-        .any(|needle| lower.contains(needle))
+    [
+        "password:",
+        "password for",
+        "passphrase",
+        "api key:",
+        "token:",
+        "secret:",
+        "one-time code",
+        "otp:",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// At most one summary call per session at a time.
@@ -231,13 +249,20 @@ impl InFlight {
             .lock()
             .expect("summary in-flight lock")
             .insert(session_id.to_owned());
-        inserted.then(|| InFlightGuard { set: self, session_id: session_id.to_owned() })
+        inserted.then(|| InFlightGuard {
+            set: self,
+            session_id: session_id.to_owned(),
+        })
     }
 }
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        self.set.0.lock().expect("summary in-flight lock").remove(&self.session_id);
+        self.set
+            .0
+            .lock()
+            .expect("summary in-flight lock")
+            .remove(&self.session_id);
     }
 }
 
@@ -288,15 +313,20 @@ pub struct Summarizer {
 
 impl Summarizer {
     pub fn new(model: Option<Arc<dyn ModelTurn>>, transcript: Arc<dyn TranscriptSource>) -> Self {
-        Self { model, transcript, in_flight: InFlight::default() }
+        Self {
+            model,
+            transcript,
+            in_flight: InFlight::default(),
+        }
     }
 
     /// The hub's backend: a fresh mhc RPC turn per call (no thread), reading transcripts through
     /// the agent control. Unit tests get no model, so nothing can reach a provider.
     pub fn production(control: Arc<dyn AgentControl>) -> Self {
         let model = (!cfg!(test)).then(|| {
-            Arc::new(crate::meta::backend::RpcModel::new(crate::meta::supervisor::mhc_bin()))
-                as Arc<dyn ModelTurn>
+            Arc::new(crate::meta::backend::RpcModel::new(
+                crate::meta::supervisor::mhc_bin(),
+            )) as Arc<dyn ModelTurn>
         });
         Self::new(model, Arc::new(ControlTranscript(control)))
     }
@@ -330,7 +360,10 @@ impl Summarizer {
         let Some(input) = assemble_input(&lines) else {
             return Ok(SummaryOutcome::Skipped(SkipReason::EmptyTranscript));
         };
-        if stored.as_ref().is_some_and(|row| row.source_content_hash == input.content_hash) {
+        if stored
+            .as_ref()
+            .is_some_and(|row| row.source_content_hash == input.content_hash)
+        {
             return Ok(SummaryOutcome::Skipped(SkipReason::Unchanged));
         }
         let model_id = match lane_model(config) {
@@ -343,7 +376,11 @@ impl Summarizer {
         let Some(model) = self.model.as_ref() else {
             return Ok(SummaryOutcome::Refused(SummaryRefusal::ModelUnavailable));
         };
-        let estimate = match spend_guard::estimate_summary_cost_microusd(&model_id, input.tokens, MAX_OUTPUT_TOKENS) {
+        let estimate = match spend_guard::estimate_summary_cost_microusd(
+            &model_id,
+            input.tokens,
+            MAX_OUTPUT_TOKENS,
+        ) {
             Ok(estimate) => estimate,
             Err(error) => return budget_refusal(error),
         };
@@ -361,10 +398,15 @@ impl Summarizer {
         {
             return budget_refusal(error);
         }
-        let reply = match model.complete_with(&input.prompt, Some(&model_id), &[]).await {
+        let reply = match model
+            .complete_with(&input.prompt, Some(&model_id), &[])
+            .await
+        {
             Ok(reply) => reply,
             Err(error) => {
-                if let Err(release) = spend_guard::release_summary_budget(pool, &reservation_id).await {
+                if let Err(release) =
+                    spend_guard::release_summary_budget(pool, &reservation_id).await
+                {
                     tracing::warn!(error = %release, "the summary reservation was not released");
                 }
                 return Err(error);
@@ -372,8 +414,9 @@ impl Summarizer {
         };
         let output_tokens = estimate_tokens(&reply).min(MAX_OUTPUT_TOKENS);
         // Settlement can never exceed the reservation, which already priced the full reply.
-        let actual = spend_guard::estimate_summary_cost_microusd(&model_id, input.tokens, output_tokens)
-            .map_or(estimate, |cost| cost.min(estimate));
+        let actual =
+            spend_guard::estimate_summary_cost_microusd(&model_id, input.tokens, output_tokens)
+                .map_or(estimate, |cost| cost.min(estimate));
         spend_guard::settle_summary_budget(pool, &reservation_id, actual)
             .await
             .map_err(budget_error)?;
@@ -427,19 +470,28 @@ impl Summarizer {
         now_ms: i64,
     ) -> Result<DryRunEstimate> {
         let stored = load(pool, session_id).await?;
-        let new_messages = message_count
-            .saturating_sub(stored.as_ref().map_or(0, |row| u64::try_from(row.source_message_count).unwrap_or(0)));
+        let new_messages = message_count.saturating_sub(stored.as_ref().map_or(0, |row| {
+            u64::try_from(row.source_message_count).unwrap_or(0)
+        }));
         let lines = self.transcript.tail(session_id).await?;
         let input = assemble_input(&lines);
         let model = lane_model(config).ok();
         let estimated_input_tokens = input.as_ref().map_or(0, |input| input.tokens);
         let estimated_cost_microusd = model.as_deref().and_then(|model| {
-            spend_guard::estimate_summary_cost_microusd(model, estimated_input_tokens, MAX_OUTPUT_TOKENS).ok()
+            spend_guard::estimate_summary_cost_microusd(
+                model,
+                estimated_input_tokens,
+                MAX_OUTPUT_TOKENS,
+            )
+            .ok()
         });
-        let daily_remaining_microusd =
-            (spend_guard::summary_daily_cap_microusd() - daily_spent(pool, &utc_day(now_ms)).await?).max(0);
+        let daily_remaining_microusd = (spend_guard::summary_daily_cap_microusd()
+            - daily_spent(pool, &utc_day(now_ms)).await?)
+            .max(0);
         let changed = input.as_ref().is_some_and(|input| {
-            stored.as_ref().is_none_or(|row| row.source_content_hash != input.content_hash)
+            stored
+                .as_ref()
+                .is_none_or(|row| row.source_content_hash != input.content_hash)
         });
         let eligible = cadence_skip(stored.as_ref(), message_count, now_ms).is_none()
             && changed
@@ -476,7 +528,9 @@ pub async fn summary_view(
     session_id: &str,
     current_message_count: Option<u64>,
 ) -> Result<Option<SessionSummaryView>> {
-    let Some(row) = load(pool, session_id).await? else { return Ok(None) };
+    let Some(row) = load(pool, session_id).await? else {
+        return Ok(None);
+    };
     if row.summary_text.is_empty() {
         return Ok(None);
     }
@@ -540,12 +594,14 @@ async fn load(pool: &SqlitePool, session_id: &str) -> Result<Option<StoredSummar
     .bind(session_id)
     .fetch_optional(pool)
     .await?;
-    Ok(row.map(|(summary_text, source_message_count, source_content_hash, updated_at_ms)| StoredSummary {
-        summary_text,
-        source_message_count,
-        source_content_hash,
-        updated_at_ms,
-    }))
+    Ok(row.map(
+        |(summary_text, source_message_count, source_content_hash, updated_at_ms)| StoredSummary {
+            summary_text,
+            source_message_count,
+            source_content_hash,
+            updated_at_ms,
+        },
+    ))
 }
 
 /// Settled plus outstanding summary spend of one UTC day, as the reservation counts it.
@@ -562,8 +618,14 @@ async fn daily_spent(pool: &SqlitePool, utc_day: &str) -> Result<i64> {
 }
 
 /// The message-count and age gates. `None` means the cadence allows a pass.
-fn cadence_skip(stored: Option<&StoredSummary>, message_count: u64, now_ms: i64) -> Option<SkipReason> {
-    let summarized = stored.map_or(0, |row| u64::try_from(row.source_message_count).unwrap_or(0));
+fn cadence_skip(
+    stored: Option<&StoredSummary>,
+    message_count: u64,
+    now_ms: i64,
+) -> Option<SkipReason> {
+    let summarized = stored.map_or(0, |row| {
+        u64::try_from(row.source_message_count).unwrap_or(0)
+    });
     if message_count.saturating_sub(summarized) < MIN_NEW_MESSAGES {
         return Some(SkipReason::TooFewMessages);
     }
@@ -574,14 +636,9 @@ fn cadence_skip(stored: Option<&StoredSummary>, message_count: u64, now_ms: i64)
     None
 }
 
-/// The small background lane model, refusing an unset model and the owner's own model.
+/// The summary model, refusing an unset one (mhc could not be asked).
 fn lane_model(config: &SummaryConfig) -> std::result::Result<String, SummaryRefusal> {
-    let model = trimmed(config.model.as_deref()).ok_or(SummaryRefusal::ModelUnconfigured)?;
-    let owner = trimmed(config.owner_model.as_deref());
-    if owner.is_some_and(|owner| owner.eq_ignore_ascii_case(&model)) {
-        return Err(SummaryRefusal::OwnerModelPinned);
-    }
-    Ok(model)
+    trimmed(config.model.as_deref()).ok_or(SummaryRefusal::ModelUnconfigured)
 }
 
 fn budget_refusal(error: SummaryBudgetError) -> Result<SummaryOutcome> {
@@ -710,7 +767,6 @@ mod tests {
     use super::*;
 
     const SMALL: &str = "openai/gpt-4o-mini";
-    const OWNER: &str = "mahoquot/claude-opus-5-5";
     const T0: i64 = 1_765_000_000_000;
 
     #[derive(Default)]
@@ -731,8 +787,16 @@ mod tests {
             self.complete_with(prompt, None, &[]).await
         }
 
-        async fn complete_with(&self, prompt: &str, model: Option<&str>, _toolsets: &[String]) -> Result<String> {
-            self.calls.lock().unwrap().push((prompt.to_owned(), model.map(str::to_owned)));
+        async fn complete_with(
+            &self,
+            prompt: &str,
+            model: Option<&str>,
+            _toolsets: &[String],
+        ) -> Result<String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((prompt.to_owned(), model.map(str::to_owned)));
             if self.fail {
                 return Err(HubError::message("provider unavailable"));
             }
@@ -756,23 +820,30 @@ mod tests {
     }
 
     fn line(text: &str) -> TranscriptLine {
-        TranscriptLine { text: text.to_owned(), secret_request: false }
+        TranscriptLine {
+            text: text.to_owned(),
+            secret_request: false,
+        }
     }
 
     fn transcript(tag: &str) -> Vec<TranscriptLine> {
-        (0..6).map(|index| line(&format!("{tag} message {index}"))).collect()
+        (0..6)
+            .map(|index| line(&format!("{tag} message {index}")))
+            .collect()
     }
 
     fn enabled() -> SummaryConfig {
         SummaryConfig {
             enabled: true,
             model: Some(SMALL.to_owned()),
-            owner_model: Some(OWNER.to_owned()),
             judge_remaining_microusd: None,
         }
     }
 
-    fn summarizer(model: &Arc<StubModel>, lines: Vec<TranscriptLine>) -> (Summarizer, Arc<StubTranscript>) {
+    fn summarizer(
+        model: &Arc<StubModel>,
+        lines: Vec<TranscriptLine>,
+    ) -> (Summarizer, Arc<StubTranscript>) {
         let source = Arc::new(StubTranscript::new(lines));
         let summarizer = Summarizer::new(
             Some(Arc::clone(model) as Arc<dyn ModelTurn>),
@@ -782,10 +853,12 @@ mod tests {
     }
 
     async fn ledger(pool: &SqlitePool) -> Vec<(String, i64, Option<i64>)> {
-        sqlx::query_as("SELECT status, reserved_microusd, settled_microusd FROM summary_spend_ledger")
-            .fetch_all(pool)
-            .await
-            .unwrap()
+        sqlx::query_as(
+            "SELECT status, reserved_microusd, settled_microusd FROM summary_spend_ledger",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
     }
 
     #[test]
@@ -809,7 +882,10 @@ mod tests {
             .on_idle(&pool, &SummaryConfig::default(), "s1", 40, T0)
             .await
             .unwrap();
-        assert!(matches!(outcome, SummaryOutcome::Skipped(SkipReason::Disabled)));
+        assert!(matches!(
+            outcome,
+            SummaryOutcome::Skipped(SkipReason::Disabled)
+        ));
         assert_eq!(model.calls(), 0);
         assert!(ledger(&pool).await.is_empty());
     }
@@ -819,8 +895,13 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let model = Arc::new(StubModel::default());
         let (summarizer, _) = summarizer(&model, transcript("a"));
-        let outcome = summarizer.on_idle(&pool, &enabled(), "s1", 40, T0).await.unwrap();
-        let SummaryOutcome::Refused(refusal) = outcome else { panic!("expected a refusal") };
+        let outcome = summarizer
+            .on_idle(&pool, &enabled(), "s1", 40, T0)
+            .await
+            .unwrap();
+        let SummaryOutcome::Refused(refusal) = outcome else {
+            panic!("expected a refusal")
+        };
         assert_eq!(refusal.code(), "DRY_RUN_REQUIRED");
         assert_eq!(model.calls(), 0);
         assert!(ledger(&pool).await.is_empty());
@@ -837,11 +918,19 @@ mod tests {
             .unwrap();
         assert!(estimate.eligible);
         assert_eq!(estimate.new_messages, 6);
-        assert!(estimate.estimated_input_tokens > 0 && estimate.estimated_input_tokens <= MAX_INPUT_TOKENS);
+        assert!(
+            estimate.estimated_input_tokens > 0
+                && estimate.estimated_input_tokens <= MAX_INPUT_TOKENS
+        );
         assert_eq!(estimate.estimated_output_tokens, MAX_OUTPUT_TOKENS);
         assert_eq!(estimate.model_id.as_deref(), Some(SMALL));
-        assert!(estimate.estimated_cost_microusd.is_some_and(|cost| cost > 0));
-        assert_eq!(estimate.daily_remaining_microusd, spend_guard::DEFAULT_SUMMARY_DAILY_CAP_MICROUSD);
+        assert!(estimate
+            .estimated_cost_microusd
+            .is_some_and(|cost| cost > 0));
+        assert_eq!(
+            estimate.daily_remaining_microusd,
+            spend_guard::DEFAULT_SUMMARY_DAILY_CAP_MICROUSD
+        );
         assert_eq!(model.calls(), 0);
         assert!(ledger(&pool).await.is_empty());
         let stamped: Option<i64> = sqlx::query_scalar(
@@ -854,8 +943,14 @@ mod tests {
         // A dry run leaves no visible summary behind.
         assert_eq!(summary_view(&pool, "s1", Some(6)).await.unwrap(), None);
 
-        let outcome = summarizer.on_idle(&pool, &enabled(), "s1", 6, T0).await.unwrap();
-        assert!(matches!(outcome, SummaryOutcome::Summarized { .. }), "{outcome:?}");
+        let outcome = summarizer
+            .on_idle(&pool, &enabled(), "s1", 6, T0)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, SummaryOutcome::Summarized { .. }),
+            "{outcome:?}"
+        );
         assert_eq!(model.calls(), 1);
     }
 
@@ -864,14 +959,29 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let model = Arc::new(StubModel::default());
         let (summarizer, source) = summarizer(&model, transcript("a"));
-        summarizer.dry_run_summary_estimate(&pool, &enabled(), "s1", 0, T0).await.unwrap();
+        summarizer
+            .dry_run_summary_estimate(&pool, &enabled(), "s1", 0, T0)
+            .await
+            .unwrap();
 
-        let outcome = summarizer.on_idle(&pool, &enabled(), "s1", 3, T0).await.unwrap();
-        assert!(matches!(outcome, SummaryOutcome::Skipped(SkipReason::TooFewMessages)));
+        let outcome = summarizer
+            .on_idle(&pool, &enabled(), "s1", 3, T0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            SummaryOutcome::Skipped(SkipReason::TooFewMessages)
+        ));
         assert_eq!(model.calls(), 0);
 
-        let outcome = summarizer.on_idle(&pool, &enabled(), "s1", 4, T0).await.unwrap();
-        assert!(matches!(outcome, SummaryOutcome::Summarized { .. }), "{outcome:?}");
+        let outcome = summarizer
+            .on_idle(&pool, &enabled(), "s1", 4, T0)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, SummaryOutcome::Summarized { .. }),
+            "{outcome:?}"
+        );
         assert_eq!(model.calls(), 1);
 
         // Four more messages, but not ten minutes yet.
@@ -879,13 +989,19 @@ mod tests {
             .on_idle(&pool, &enabled(), "s1", 8, T0 + MIN_INTERVAL_MS - 1)
             .await
             .unwrap();
-        assert!(matches!(outcome, SummaryOutcome::Skipped(SkipReason::TooSoon)));
+        assert!(matches!(
+            outcome,
+            SummaryOutcome::Skipped(SkipReason::TooSoon)
+        ));
         // Ten minutes and four messages, but the transcript did not change.
         let outcome = summarizer
             .on_idle(&pool, &enabled(), "s1", 8, T0 + MIN_INTERVAL_MS)
             .await
             .unwrap();
-        assert!(matches!(outcome, SummaryOutcome::Skipped(SkipReason::Unchanged)));
+        assert!(matches!(
+            outcome,
+            SummaryOutcome::Skipped(SkipReason::Unchanged)
+        ));
         assert_eq!(model.calls(), 1);
 
         *source.0.lock().unwrap() = transcript("b");
@@ -893,11 +1009,20 @@ mod tests {
             .on_idle(&pool, &enabled(), "s1", 8, T0 + MIN_INTERVAL_MS)
             .await
             .unwrap();
-        assert!(matches!(outcome, SummaryOutcome::Summarized { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, SummaryOutcome::Summarized { .. }),
+            "{outcome:?}"
+        );
         assert_eq!(model.calls(), 2);
         let view = summary_view(&pool, "s1", Some(11)).await.unwrap().unwrap();
         assert!(!view.summary_stale);
-        assert!(summary_view(&pool, "s1", Some(12)).await.unwrap().unwrap().summary_stale);
+        assert!(
+            summary_view(&pool, "s1", Some(12))
+                .await
+                .unwrap()
+                .unwrap()
+                .summary_stale
+        );
     }
 
     #[tokio::test]
@@ -905,31 +1030,64 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let model = Arc::new(StubModel::default());
         let (summarizer, _) = summarizer(&model, transcript("a"));
-        summarizer.dry_run_summary_estimate(&pool, &enabled(), "s1", 0, T0).await.unwrap();
+        summarizer
+            .dry_run_summary_estimate(&pool, &enabled(), "s1", 0, T0)
+            .await
+            .unwrap();
         let claim = summarizer.in_flight.try_claim("s1").unwrap();
-        let outcome = summarizer.on_idle(&pool, &enabled(), "s1", 10, T0).await.unwrap();
-        assert!(matches!(outcome, SummaryOutcome::Skipped(SkipReason::InFlight)));
+        let outcome = summarizer
+            .on_idle(&pool, &enabled(), "s1", 10, T0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            SummaryOutcome::Skipped(SkipReason::InFlight)
+        ));
         assert_eq!(model.calls(), 0);
         drop(claim);
-        let outcome = summarizer.on_idle(&pool, &enabled(), "s1", 10, T0).await.unwrap();
-        assert!(matches!(outcome, SummaryOutcome::Summarized { .. }), "{outcome:?}");
+        let outcome = summarizer
+            .on_idle(&pool, &enabled(), "s1", 10, T0)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, SummaryOutcome::Summarized { .. }),
+            "{outcome:?}"
+        );
     }
 
     #[tokio::test]
-    async fn a_valid_trigger_caps_input_runs_on_the_small_lane_and_settles() {
+    async fn a_valid_trigger_caps_input_runs_on_the_mhc_model_and_settles() {
         let pool = crate::storage::memory().await.unwrap();
         let model = Arc::new(StubModel::default());
         let mut lines: Vec<TranscriptLine> = (0..200)
             .map(|index| line(&format!("{index:03} {}", "x".repeat(500))))
             .collect();
-        lines.push(TranscriptLine { text: "Password: hunter-sentinel".to_owned(), secret_request: false });
-        lines.push(TranscriptLine { text: "flagged-secret-sentinel".to_owned(), secret_request: true });
+        lines.push(TranscriptLine {
+            text: "Password: hunter-sentinel".to_owned(),
+            secret_request: false,
+        });
+        lines.push(TranscriptLine {
+            text: "flagged-secret-sentinel".to_owned(),
+            secret_request: true,
+        });
         lines.push(line("latest line"));
         let (summarizer, _) = summarizer(&model, lines);
-        summarizer.dry_run_summary_estimate(&pool, &enabled(), "s1", 0, T0).await.unwrap();
+        summarizer
+            .dry_run_summary_estimate(&pool, &enabled(), "s1", 0, T0)
+            .await
+            .unwrap();
 
-        let outcome = summarizer.on_idle(&pool, &enabled(), "s1", 20, T0).await.unwrap();
-        let SummaryOutcome::Summarized { summary_text, input_tokens, output_tokens, cost_microusd } = outcome else {
+        let outcome = summarizer
+            .on_idle(&pool, &enabled(), "s1", 20, T0)
+            .await
+            .unwrap();
+        let SummaryOutcome::Summarized {
+            summary_text,
+            input_tokens,
+            output_tokens,
+            cost_microusd,
+        } = outcome
+        else {
             panic!("expected a summary");
         };
         assert!(input_tokens <= MAX_INPUT_TOKENS);
@@ -942,12 +1100,14 @@ mod tests {
         assert_eq!(calls.len(), 1);
         let (prompt, lane) = &calls[0];
         assert_eq!(lane.as_deref(), Some(SMALL));
-        assert_ne!(lane.as_deref(), Some(OWNER));
         assert!(estimate_tokens(prompt) <= MAX_INPUT_TOKENS);
         assert!(prompt.contains("latest line"));
         assert!(!prompt.contains("hunter-sentinel"));
         assert!(!prompt.contains("flagged-secret-sentinel"));
-        assert!(!prompt.contains("000 x"), "the oldest lines are cut to fit the cap");
+        assert!(
+            !prompt.contains("000 x"),
+            "the oldest lines are cut to fit the cap"
+        );
 
         let rows = ledger(&pool).await;
         assert_eq!(rows.len(), 1);
@@ -960,18 +1120,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_owner_model_and_an_unset_lane_are_refused() {
+    async fn an_unresolved_model_is_refused() {
         let pool = crate::storage::memory().await.unwrap();
         let model = Arc::new(StubModel::default());
         let (summarizer, _) = summarizer(&model, transcript("a"));
-        summarizer.dry_run_summary_estimate(&pool, &enabled(), "s1", 0, T0).await.unwrap();
-        let owner = SummaryConfig { model: Some(OWNER.to_owned()), ..enabled() };
-        let SummaryOutcome::Refused(refusal) = summarizer.on_idle(&pool, &owner, "s1", 10, T0).await.unwrap() else {
-            panic!("expected a refusal");
+        summarizer
+            .dry_run_summary_estimate(&pool, &enabled(), "s1", 0, T0)
+            .await
+            .unwrap();
+        let unset = SummaryConfig {
+            model: None,
+            ..enabled()
         };
-        assert_eq!(refusal.code(), "SUMMARY_OWNER_MODEL_REFUSED");
-        let unset = SummaryConfig { model: None, ..enabled() };
-        let SummaryOutcome::Refused(refusal) = summarizer.on_idle(&pool, &unset, "s1", 10, T0).await.unwrap() else {
+        let SummaryOutcome::Refused(refusal) = summarizer
+            .on_idle(&pool, &unset, "s1", 10, T0)
+            .await
+            .unwrap()
+        else {
             panic!("expected a refusal");
         };
         assert_eq!(refusal.code(), "SUMMARY_MODEL_UNCONFIGURED");
@@ -983,12 +1148,23 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let model = Arc::new(StubModel::default());
         let (summarizer, _) = summarizer(&model, transcript("a"));
-        summarizer.dry_run_summary_estimate(&pool, &enabled(), "s1", 0, T0).await.unwrap();
-        let config = SummaryConfig { model: Some("mahoquot/gpt-6-luna".to_owned()), ..enabled() };
-        let outcome = summarizer.on_idle(&pool, &config, "s1", 10, T0).await.unwrap();
+        summarizer
+            .dry_run_summary_estimate(&pool, &enabled(), "s1", 0, T0)
+            .await
+            .unwrap();
+        let config = SummaryConfig {
+            model: Some("mahoquot/gpt-6-luna".to_owned()),
+            ..enabled()
+        };
+        let outcome = summarizer
+            .on_idle(&pool, &config, "s1", 10, T0)
+            .await
+            .unwrap();
         assert!(matches!(
             outcome,
-            SummaryOutcome::Refused(SummaryRefusal::Budget(SummaryBudgetError::UnknownModelPricing))
+            SummaryOutcome::Refused(SummaryRefusal::Budget(
+                SummaryBudgetError::UnknownModelPricing
+            ))
         ));
         assert_eq!(model.calls(), 0);
         assert!(ledger(&pool).await.is_empty());
@@ -999,7 +1175,10 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let model = Arc::new(StubModel::default());
         let (summarizer, _) = summarizer(&model, transcript("a"));
-        summarizer.dry_run_summary_estimate(&pool, &enabled(), "s1", 0, T0).await.unwrap();
+        summarizer
+            .dry_run_summary_estimate(&pool, &enabled(), "s1", 0, T0)
+            .await
+            .unwrap();
         spend_guard::reserve_summary_budget(
             &pool,
             "earlier",
@@ -1011,7 +1190,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let outcome = summarizer.on_idle(&pool, &enabled(), "s1", 10, T0).await.unwrap();
+        let outcome = summarizer
+            .on_idle(&pool, &enabled(), "s1", 10, T0)
+            .await
+            .unwrap();
         assert!(matches!(
             outcome,
             SummaryOutcome::Refused(SummaryRefusal::Budget(SummaryBudgetError::DailyCapExceeded))
@@ -1029,10 +1211,19 @@ mod tests {
     #[tokio::test]
     async fn a_provider_error_releases_the_reservation() {
         let pool = crate::storage::memory().await.unwrap();
-        let model = Arc::new(StubModel { fail: true, ..StubModel::default() });
+        let model = Arc::new(StubModel {
+            fail: true,
+            ..StubModel::default()
+        });
         let (summarizer, _) = summarizer(&model, transcript("a"));
-        summarizer.dry_run_summary_estimate(&pool, &enabled(), "s1", 0, T0).await.unwrap();
-        assert!(summarizer.on_idle(&pool, &enabled(), "s1", 10, T0).await.is_err());
+        summarizer
+            .dry_run_summary_estimate(&pool, &enabled(), "s1", 0, T0)
+            .await
+            .unwrap();
+        assert!(summarizer
+            .on_idle(&pool, &enabled(), "s1", 10, T0)
+            .await
+            .is_err());
         assert_eq!(model.calls(), 1);
         let rows = ledger(&pool).await;
         assert_eq!(rows.len(), 1);
@@ -1053,16 +1244,25 @@ mod tests {
         assert_eq!(empty.summarized_sessions, 0);
         assert_eq!(empty.spent_today_microusd, 0);
 
-        summarizer.dry_run_summary_estimate(&pool, &enabled(), "s1", 0, T0).await.unwrap();
+        summarizer
+            .dry_run_summary_estimate(&pool, &enabled(), "s1", 0, T0)
+            .await
+            .unwrap();
         let dry = summary_status(&pool, T0).await.unwrap();
         assert!(dry.dry_run_completed);
         assert_eq!(dry.summarized_sessions, 0, "a dry run writes no summary");
 
-        summarizer.on_idle(&pool, &enabled(), "s1", 10, T0).await.unwrap();
+        summarizer
+            .on_idle(&pool, &enabled(), "s1", 10, T0)
+            .await
+            .unwrap();
         let live = summary_status(&pool, T0).await.unwrap();
         assert_eq!(live.summarized_sessions, 1);
         assert!(live.spent_today_microusd > 0);
-        assert_eq!(live.daily_cap_microusd, spend_guard::summary_daily_cap_microusd());
+        assert_eq!(
+            live.daily_cap_microusd,
+            spend_guard::summary_daily_cap_microusd()
+        );
     }
 
     #[test]
@@ -1075,7 +1275,13 @@ mod tests {
             {"other": 1},
         ]}}));
         assert_eq!(lines.len(), 4);
-        assert_eq!(lines.iter().map(|line| line.secret_request).collect::<Vec<_>>(), [false, true, false, true]);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.secret_request)
+                .collect::<Vec<_>>(),
+            [false, true, false, true]
+        );
         assert!(transcript_from_read(&serde_json::json!({})).is_empty());
     }
 

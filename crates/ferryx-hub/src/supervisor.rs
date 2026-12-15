@@ -739,7 +739,9 @@ pub enum Receipt {
         run_id: String,
         provider_session_id: String,
     },
-    Uncertain { code: String },
+    Uncertain {
+        code: String,
+    },
 }
 
 impl Receipt {
@@ -931,47 +933,50 @@ pub mod admission;
 pub mod answer_history;
 pub mod answers;
 pub mod app_work;
+pub mod assistant;
 pub mod autonomy;
 pub mod changes;
 pub mod completion;
-pub mod panel_contract;
-pub mod pr_lane;
-pub mod push_policy;
 pub mod cutover;
 pub mod delivery;
 pub mod discovery;
 pub mod dispatcher;
 pub mod fence_gate;
+pub mod goal_report;
 pub mod handover;
+pub mod health;
 pub mod hold;
 pub mod lane_admission;
 pub mod lane_launch;
-pub mod ownership;
-pub mod goal_report;
-pub mod health;
 pub mod lessons;
 pub mod measurements;
 pub mod memory;
-pub mod obligations;
 pub mod memory_import;
+pub mod obligations;
 pub mod owner_memory;
-pub mod role_health;
-pub mod runtime;
+pub mod ownership;
+pub mod panel_contract;
+pub mod pr_lane;
+pub mod project_digest;
 pub mod project_memory;
+pub mod project_record;
 pub mod prompt_judge;
+pub mod push_policy;
 pub mod questions;
 pub mod receipts;
 pub mod recovery;
 pub mod reference_docs;
 pub mod request;
+pub mod role_health;
 pub mod rules;
+pub mod runtime;
 pub mod session_control;
 pub mod settings;
 pub mod settlement;
 pub mod setup;
 pub mod system_work;
-pub mod worker_screen;
 pub mod transcript;
 pub mod undo;
 pub mod wakes;
 pub mod work_list;
+pub mod worker_screen;

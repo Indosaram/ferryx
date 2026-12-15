@@ -1,9 +1,4 @@
-use axum::{
-    extract::State,
-    http::StatusCode,
-    routing::post,
-    Json, Router,
-};
+use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -42,13 +37,10 @@ pub fn verify_grant_signature(
     let Some(pinned) = account_public_key else {
         return Err(StatusCode::FORBIDDEN);
     };
-    let pinned = STANDARD
-        .decode(pinned)
-        .ok()
-        .and_then(|bytes| {
-            let key: [u8; 32] = bytes.as_slice().try_into().ok()?;
-            VerifyingKey::from_bytes(&key).ok()
-        });
+    let pinned = STANDARD.decode(pinned).ok().and_then(|bytes| {
+        let key: [u8; 32] = bytes.as_slice().try_into().ok()?;
+        VerifyingKey::from_bytes(&key).ok()
+    });
     let Some(pinned) = pinned else {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     };
@@ -77,7 +69,11 @@ impl GrantGate {
         verify_grant_signature(&self.account_public_key, &submission)?;
         let delivered = self
             .delivery
-            .deliver_grant_offer(&submission.machine_id, submission.envelope, Some(submission.signature))
+            .deliver_grant_offer(
+                &submission.machine_id,
+                submission.envelope,
+                Some(submission.signature),
+            )
             .await?;
         Ok(Json(serde_json::json!({
             "accepted": true,
@@ -88,10 +84,7 @@ impl GrantGate {
 
 pub fn grant_gate_router(gate: GrantGate) -> Router {
     Router::new()
-        .route(
-            "/api/v1/attach/grant",
-            post(accept_grant),
-        )
+        .route("/api/v1/attach/grant", post(accept_grant))
         .with_state(gate)
 }
 
@@ -124,8 +117,11 @@ mod tests {
     fn a_pinned_account_key_is_the_only_way_in() {
         let signing = SigningKey::from_bytes(&[7u8; 32]);
         let mut submission = submission();
-        submission.signature = STANDARD
-            .encode(signing.sign(&submission_signing_input(&submission)).to_bytes());
+        submission.signature = STANDARD.encode(
+            signing
+                .sign(&submission_signing_input(&submission))
+                .to_bytes(),
+        );
 
         let pinned = Some(STANDARD.encode(signing.verifying_key().as_bytes()));
         assert_eq!(
@@ -144,8 +140,7 @@ mod tests {
     fn a_tampered_or_foreign_submission_is_refused() {
         let signing = SigningKey::from_bytes(&[7u8; 32]);
         let mut base = submission();
-        base.signature = STANDARD
-            .encode(signing.sign(&submission_signing_input(&base)).to_bytes());
+        base.signature = STANDARD.encode(signing.sign(&submission_signing_input(&base)).to_bytes());
         let pinned = Some(STANDARD.encode(signing.verifying_key().as_bytes()));
 
         let mut renamed = base.clone();
@@ -165,8 +160,8 @@ mod tests {
 
         let other = SigningKey::from_bytes(&[9u8; 32]);
         let mut foreign = submission();
-        foreign.signature = STANDARD
-            .encode(other.sign(&submission_signing_input(&foreign)).to_bytes());
+        foreign.signature =
+            STANDARD.encode(other.sign(&submission_signing_input(&foreign)).to_bytes());
         assert_eq!(
             verify_grant_signature(&pinned, &foreign),
             Err(StatusCode::FORBIDDEN)

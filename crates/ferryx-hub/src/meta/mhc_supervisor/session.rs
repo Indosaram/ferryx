@@ -3,12 +3,18 @@ use super::*;
 impl Inner {
     /// The routing handle of a role's session: the live one, a resumed persisted one, or a new
     /// one. A resumed session must return the persisted identity or it is closed and refused.
-    pub(super) async fn session(&self, engine: &Engine, spec: &RoleSpec) -> Result<OpenSession, SupervisorFault> {
+    pub(super) async fn session(
+        &self,
+        engine: &Engine,
+        spec: &RoleSpec,
+    ) -> Result<OpenSession, SupervisorFault> {
         // The lead opens with the recovery summary the hub built, refreshed after compaction.
         let mut scoped = spec.clone();
         if scoped.role == "conversation" {
             if let Some(summary) = self.lead_recovery() {
-                scoped.context.insert("recovery_summary".to_owned(), summary);
+                scoped
+                    .context
+                    .insert("recovery_summary".to_owned(), summary);
             }
         }
         let spec = &scoped;
@@ -43,11 +49,9 @@ impl Inner {
                 }
                 present
             });
-        let command = self.profile.open_session_command(
-            spec,
-            &durable_id,
-            resume_path.as_deref(),
-        );
+        let command = self
+            .profile
+            .open_session_command(spec, &durable_id, resume_path.as_deref());
         let data = engine
             .client
             .request(command, self.profile.config.timeouts.request)
@@ -74,10 +78,7 @@ impl Inner {
                 actual: redact(&returned),
             });
         }
-        let open = OpenSession {
-            handle,
-            durable_id,
-        };
+        let open = OpenSession { handle, durable_id };
         if spec.durable {
             let session_file = state
                 .get("sessionFile")
@@ -114,27 +115,14 @@ impl Inner {
         // drain too: the engine's stdin is never closed under a turn being drained.
         let awake = Awake::enter(self.clone());
         let spec = self.profile.role_spec(&role);
-        // Taken here: the turn's task does not inherit a test's scoped registry.
-        let health = crate::model_health::handle();
-        let model_id = spec.model.as_ref().map(|(provider, model)| route_id(provider, model));
-        // A background role whose model's pool reported exhaustion is not sent at all until the
-        // window ends; the owner's conversation still reaches the engine (it has no fallback
-        // here, and the owner gets the provider's own answer).
-        if !matches!(role, SessionRole::Conversation(_)) {
-            if let Some(unavailable) = health
-                .as_ref()
-                .zip(model_id.as_deref())
-                .and_then(|(health, model)| health.unavailable(model))
-            {
-                tracing::debug!(role = spec.role, model = %unavailable.model, "supervisor engine call skipped: model is marked unavailable");
-                return Err(SupervisorFault::model_unavailable(&unavailable));
-            }
-        }
         let pending = match &role {
-            SessionRole::Conversation(scope) => match pending::PendingTurn::create(self.profile.state_dir(), scope, &message).await {
-                Ok(pending) => Some(pending),
-                Err(fault) => return Err(fault),
-            },
+            SessionRole::Conversation(scope) => {
+                match pending::PendingTurn::create(self.profile.state_dir(), scope, &message).await
+                {
+                    Ok(pending) => Some(pending),
+                    Err(fault) => return Err(fault),
+                }
+            }
             SessionRole::OwnerIngest | SessionRole::Decision(_) | SessionRole::Convergence => None,
         };
         let (sender, receiver) = oneshot::channel();
@@ -147,7 +135,17 @@ impl Inner {
             let mut retried = false;
             let (mut outcome, after) = loop {
                 let (outcome, after) = self
-                    .execute(&spec, &message, TurnLink { cancel: &mut cancel, epoch, caller: &mut sender }, &mut call, pending.as_ref())
+                    .execute(
+                        &spec,
+                        &message,
+                        TurnLink {
+                            cancel: &mut cancel,
+                            epoch,
+                            caller: &mut sender,
+                        },
+                        &mut call,
+                        pending.as_ref(),
+                    )
                     .await;
                 let retry = !retried
                     && matches!(&outcome, Err(SupervisorFault::EngineExited { .. }))
@@ -185,9 +183,6 @@ impl Inner {
                 if let Some(engine) = current {
                     self.engine_gone(&engine).await;
                 }
-            }
-            if let (Some(health), Err(fault)) = (&health, &outcome) {
-                health.record_failure(model_id.as_deref(), &fault.to_string());
             }
             call.ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             call.outcome = match &outcome {
@@ -228,7 +223,11 @@ impl Inner {
         call: &mut crate::usage::ModelCall,
         pending: Option<&Arc<pending::PendingTurn>>,
     ) -> (TurnResult, Option<Cleanup>) {
-        let TurnLink { cancel, epoch, caller } = link;
+        let TurnLink {
+            cancel,
+            epoch,
+            caller,
+        } = link;
         if spec.cancellable && *cancel.borrow() != epoch {
             return (Err(SupervisorFault::Cancelled), None);
         }
@@ -319,13 +318,22 @@ impl Inner {
                 if unknown {
                     engine.forget(&spec.key);
                 }
-                let fault = if call.cause.cause == crate::supervisor::memory_import::OMO_MEMORY_CAUSE
-                    && spec.role == "owner_ingest" && compaction::refused(&error)
+                let fault = if call.cause.cause
+                    == crate::supervisor::memory_import::OMO_MEMORY_CAUSE
+                    && spec.role == "owner_ingest"
+                    && compaction::refused(&error)
                 {
                     // Admission was refused: no provider turn ran, so its spend is known zero.
                     call.usage.input = None;
                     call.usage.output = None;
-                    match compaction::wait(&engine, &handle, &mut events, self.profile.config.timeouts.request).await {
+                    match compaction::wait(
+                        &engine,
+                        &handle,
+                        &mut events,
+                        self.profile.config.timeouts.request,
+                    )
+                    .await
+                    {
                         Ok(()) => {
                             self.refresh_lead_recovery().await;
                             request_fault("prompt", error)
@@ -372,19 +380,24 @@ impl Inner {
         }
         let goal_lane = match self.spend_pool() {
             Some(pool) => match call.cause.goal_id.as_deref() {
-                Some(goal) => crate::spend_guard::lane_of_goal(&pool, goal).await.ok().flatten(),
+                Some(goal) => crate::spend_guard::lane_of_goal(&pool, goal)
+                    .await
+                    .ok()
+                    .flatten(),
                 None => None,
             },
             None => None,
         };
         let pinned = match (&self.spend_pool(), &goal_lane) {
-            (Some(pool), Some(lane)) => crate::spend_guard::pinned_model(pool, lane).await.ok().flatten(),
+            (Some(pool), Some(lane)) => crate::spend_guard::pinned_model(pool, lane)
+                .await
+                .ok()
+                .flatten(),
             _ => None,
         };
         let mut meter = Meter {
             call,
             collector: TurnCollector {
-                expected: spec.model.clone(),
                 pinned,
                 ..TurnCollector::default()
             },
@@ -517,7 +530,10 @@ impl Inner {
     /// conversation owns the emitting session; a request from any other session is rejected.
     pub(super) async fn answer_work(&self, engine: &Engine, record: Value) {
         let data = record.get("data").cloned().unwrap_or(Value::Null);
-        let Some(request_id) = data.get("requestId").and_then(Value::as_str).map(str::to_owned)
+        let Some(request_id) = data
+            .get("requestId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
         else {
             tracing::warn!("a supervisor work request without a requestId was ignored");
             return;
@@ -527,7 +543,10 @@ impl Inner {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let routed = record.get("sessionId").and_then(Value::as_str).map(str::to_owned);
+        let routed = record
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let owner = {
             let handles = engine.handles();
             handles
@@ -539,7 +558,9 @@ impl Inner {
             if routed.as_deref().is_some_and(|routed| routed != handle) {
                 return None;
             }
-            self.conversations().get(key).map(|(scope, _)| scope.clone())
+            self.conversations()
+                .get(key)
+                .map(|(scope, _)| scope.clone())
         });
         let position = record
             .get(WORK_SEQUENCE_FIELD)

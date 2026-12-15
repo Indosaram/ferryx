@@ -162,10 +162,9 @@ const RESOLVED_PENDING_INPUT_KEEP: usize = 100;
 /// on it.
 fn prune_resolved_pending_inputs(inputs: &mut BTreeMap<String, PendingInput>, now: u64) {
     inputs.retain(|_, input| {
-        input
-            .resolution
-            .as_ref()
-            .is_none_or(|resolved| now.saturating_sub(resolved.at) < RESOLVED_PENDING_INPUT_TTL_SECS)
+        input.resolution.as_ref().is_none_or(|resolved| {
+            now.saturating_sub(resolved.at) < RESOLVED_PENDING_INPUT_TTL_SECS
+        })
     });
     let mut settled: Vec<(u64, String)> = inputs
         .iter()
@@ -307,7 +306,10 @@ impl MachineOperationJournal {
                 stamp: None,
             },
             Ok(mut file) => {
-                let file_stamp = file.metadata().ok().and_then(|m| FileStamp::from_metadata(&m));
+                let file_stamp = file
+                    .metadata()
+                    .ok()
+                    .and_then(|m| FileStamp::from_metadata(&m));
                 let mut bytes = Vec::new();
                 let store = file
                     .read_to_end(&mut bytes)
@@ -323,8 +325,10 @@ impl MachineOperationJournal {
                         lift_schema(&mut s);
                         for r in s.records.values_mut() {
                             if matches!(r.operation, Operation::Pending { .. })
-                                && matches!(classify_replay_kind(&r.kind),
-                                    ReplayClass::DispatchedInput | ReplayClass::ExternalSideEffect)
+                                && matches!(
+                                    classify_replay_kind(&r.kind),
+                                    ReplayClass::DispatchedInput | ReplayClass::ExternalSideEffect
+                                )
                             {
                                 r.operation = Operation::OutcomeUnknown {
                                     request_id: r.request_id.clone(),
@@ -373,7 +377,10 @@ impl MachineOperationJournal {
                     }
                     Err(_) => return Err("MACHINE_SERVICE_UNAVAILABLE".into()),
                 };
-                let file_stamp = file.metadata().ok().and_then(|m| FileStamp::from_metadata(&m));
+                let file_stamp = file
+                    .metadata()
+                    .ok()
+                    .and_then(|m| FileStamp::from_metadata(&m));
                 let mut bytes = Vec::new();
                 use std::io::Read as _;
                 file.read_to_end(&mut bytes)
@@ -511,14 +518,18 @@ impl MachineOperationJournal {
         companion: &super::companion_state::CompanionStateStore,
         now_ms: u64,
     ) -> Result<super::companion_state::CompanionReconcileReport, String> {
-        use super::companion_state::{CompanionReconcileReport, CompanionStateError, ReplaySafeEntry, RETENTION_MS};
+        use super::companion_state::{
+            CompanionReconcileReport, CompanionStateError, ReplaySafeEntry, RETENTION_MS,
+        };
         let mut state = self.state.lock();
         let _file_lock = self.refresh_locked(&mut state)?;
         let mut candidate = state.as_ref().map_err(Clone::clone)?.clone();
         let horizon = now_ms.saturating_sub(RETENTION_MS);
         let mut journal_error = None;
         let result = companion.update(now_ms, |sidecar| {
-            let epoch = sidecar.reconcile_epoch.checked_add(1)
+            let epoch = sidecar
+                .reconcile_epoch
+                .checked_add(1)
                 .ok_or(CompanionStateError::CapacityExceeded)?;
             let mut report = CompanionReconcileReport {
                 reconcile_epoch: epoch,
@@ -544,14 +555,20 @@ impl MachineOperationJournal {
             let mut changed = false;
             for (slot, record) in &mut candidate.records {
                 if matches!(record.operation, Operation::Completed { .. })
-                    && record.completed_at.is_some_and(|at| at.saturating_mul(1000) < horizon)
+                    && record
+                        .completed_at
+                        .is_some_and(|at| at.saturating_mul(1000) < horizon)
                 {
-                    record.operation = Operation::ResultExpired { request_id: record.request_id.clone() };
+                    record.operation = Operation::ResultExpired {
+                        request_id: record.request_id.clone(),
+                    };
                     sidecar.expired_before_ms = sidecar.expired_before_ms.max(horizon);
                     changed = true;
                 }
                 if matches!(record.operation, Operation::ResultExpired { .. })
-                    && record.completed_at.is_some_and(|at| at.saturating_mul(1000) < horizon)
+                    && record
+                        .completed_at
+                        .is_some_and(|at| at.saturating_mul(1000) < horizon)
                 {
                     sidecar.expired_before_ms = sidecar.expired_before_ms.max(horizon);
                 }
@@ -561,11 +578,16 @@ impl MachineOperationJournal {
                     // The journal wins over a stale companion after a downgrade. A digest-bound
                     // baseline slot cannot authorize an intent for a different device/request.
                     let matching = send.device_id == record.device_id
-                        && send.request_id == record.request_id && send.digest == record.digest;
-                    if matches!(record.operation, Operation::Completed { .. } | Operation::ResultExpired { .. }) {
+                        && send.request_id == record.request_id
+                        && send.digest == record.digest;
+                    if matches!(
+                        record.operation,
+                        Operation::Completed { .. } | Operation::ResultExpired { .. }
+                    ) {
                         send.awaiting_dispatch = false;
                         if matching {
-                            send.completed_at_ms = record.completed_at.map(|at| at.saturating_mul(1000));
+                            send.completed_at_ms =
+                                record.completed_at.map(|at| at.saturating_mul(1000));
                             send.outcome_unknown = false;
                             send.revision = candidate.session_revision;
                         } else {
@@ -589,39 +611,44 @@ impl MachineOperationJournal {
                 }
                 let unknown = match classify_replay_kind(&record.kind) {
                     ReplayClass::PureStateMutation => {
-                        sidecar.replay_queue.insert(slot.clone(), ReplaySafeEntry {
-                            device_id: record.device_id.clone(),
-                            request_id: record.request_id.clone(),
-                            kind: record.kind.clone(),
-                            digest: record.digest.clone(),
-                            resource: record.resource.clone(),
-                            issued_at_ms: record.created_at.saturating_mul(1000),
-                            journal_revision: candidate.session_revision,
-                        });
+                        sidecar.replay_queue.insert(
+                            slot.clone(),
+                            ReplaySafeEntry {
+                                device_id: record.device_id.clone(),
+                                request_id: record.request_id.clone(),
+                                kind: record.kind.clone(),
+                                digest: record.digest.clone(),
+                                resource: record.resource.clone(),
+                                issued_at_ms: record.created_at.saturating_mul(1000),
+                                journal_revision: candidate.session_revision,
+                            },
+                        );
                         report.requeued.push(slot.clone());
                         false
                     }
-                    ReplayClass::QueuedInputIntent => {
-                        match sidecar.pending_sends.get_mut(slot) {
-                            Some(send) if send.device_id == record.device_id
+                    ReplayClass::QueuedInputIntent => match sidecar.pending_sends.get_mut(slot) {
+                        Some(send)
+                            if send.device_id == record.device_id
                                 && send.request_id == record.request_id
                                 && send.digest == record.digest
                                 && send.awaiting_dispatch
                                 && send.dispatch_started_at_ms.is_none()
                                 && send.completed_at_ms.is_none()
-                                && !send.outcome_unknown => {
-                                    send.revision = candidate.session_revision;
-                                    report.awaiting_dispatch.push(slot.clone());
-                                    false
-                                }
-                            Some(_) | None => true,
+                                && !send.outcome_unknown =>
+                        {
+                            send.revision = candidate.session_revision;
+                            report.awaiting_dispatch.push(slot.clone());
+                            false
                         }
-                    }
+                        Some(_) | None => true,
+                    },
                     ReplayClass::DispatchedInput | ReplayClass::ExternalSideEffect => true,
                 };
                 if unknown {
                     record.status = 409;
-                    record.operation = Operation::OutcomeUnknown { request_id: record.request_id.clone() };
+                    record.operation = Operation::OutcomeUnknown {
+                        request_id: record.request_id.clone(),
+                    };
                     if let Some(send) = sidecar.pending_sends.get_mut(slot) {
                         send.awaiting_dispatch = false;
                         send.outcome_unknown = true;
@@ -635,7 +662,9 @@ impl MachineOperationJournal {
             if changed {
                 if let Err(error) = self.persist(&mut state, candidate) {
                     journal_error = Some(error);
-                    return Err(CompanionStateError::Io(std::io::Error::other("journal persist failed")));
+                    return Err(CompanionStateError::Io(std::io::Error::other(
+                        "journal persist failed",
+                    )));
                 }
             }
             sidecar.reconcile_epoch = epoch;
@@ -740,7 +769,9 @@ impl MachineOperationJournal {
     ) -> Result<BTreeMap<String, crate::agent_control::events::SessionStamps>, String> {
         let state = self.state.lock();
         let store = state.as_ref().map_err(Clone::clone)?;
-        let mut stamps: BTreeMap<_, _> = store.sessions.iter()
+        let mut stamps: BTreeMap<_, _> = store
+            .sessions
+            .iter()
             .filter_map(|(id, session)| Some((id.clone(), session.agent_stamps.clone()?)))
             .collect();
         stamps.extend(store.agent_stamps.clone());
@@ -796,9 +827,9 @@ impl MachineOperationJournal {
         let mut state = self.state.lock();
         let _file_lock = self.refresh_locked(&mut state)?;
         let current = state.store.as_ref().map_err(Clone::clone)?;
-        let stamps_differ = stamps.iter().any(|(id, stamps)| {
-            current.agent_stamps.get(id) != Some(stamps)
-        });
+        let stamps_differ = stamps
+            .iter()
+            .any(|(id, stamps)| current.agent_stamps.get(id) != Some(stamps));
         if !stamps_differ && observations.is_empty() && removed.is_empty() {
             return Ok(());
         }
@@ -810,7 +841,10 @@ impl MachineOperationJournal {
                 changed |= session.agent_stamps.take().is_some();
             }
             let before = candidate.observation_history.retained.len();
-            candidate.observation_history.retained.retain(|row| &row.observation.session_id != id);
+            candidate
+                .observation_history
+                .retained
+                .retain(|row| &row.observation.session_id != id);
             changed |= before != candidate.observation_history.retained.len();
         }
         for (id, stamps) in &stamps {
@@ -883,24 +917,25 @@ impl MachineOperationJournal {
                 continue;
             }
             if input.is_in_crash_window()
-                || input.attempt.as_ref().is_some_and(|attempt| attempt.outcome.as_deref() == Some("outcomeUnknown"))
+                || input
+                    .attempt
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.outcome.as_deref() == Some("outcomeUnknown"))
             {
                 continue;
             }
-            input.resolution = Some(crate::agent_control::pending_input::PendingInputResolution {
-                at: now,
-                outcome: "gone".into(),
-                receipt: None,
-            });
+            input.resolution = Some(
+                crate::agent_control::pending_input::PendingInputResolution {
+                    at: now,
+                    outcome: "gone".into(),
+                    receipt: None,
+                },
+            );
         }
         let recorded = match found {
             Some(request) => {
                 let (slot, current) = pending_slot(&candidate, &request.prompt_id, session_id);
-                let record = crate::agent_control::pending_input::adopt(
-                    current,
-                    request,
-                    now,
-                )?;
+                let record = crate::agent_control::pending_input::adopt(current, request, now)?;
                 candidate.pending_inputs.insert(slot, record.clone());
                 Some(record)
             }
@@ -981,7 +1016,13 @@ impl MachineOperationJournal {
     pub(crate) fn update_pending_input<T>(
         &self,
         prompt_id: &str,
-        edit: impl FnOnce(Option<crate::agent_control::pending_input::PendingInput>) -> (Option<crate::agent_control::pending_input::PendingInput>, bool, T),
+        edit: impl FnOnce(
+            Option<crate::agent_control::pending_input::PendingInput>,
+        ) -> (
+            Option<crate::agent_control::pending_input::PendingInput>,
+            bool,
+            T,
+        ),
     ) -> Result<T, String> {
         #[cfg(test)]
         self.probe("update_pending_input");
@@ -1029,7 +1070,9 @@ impl MachineOperationJournal {
         &self,
         prompt_id: &str,
         session_id: &str,
-        edit: impl FnOnce(PendingInputEntry) -> (
+        edit: impl FnOnce(
+            PendingInputEntry,
+        ) -> (
             Option<crate::agent_control::pending_input::PendingInput>,
             bool,
             T,
@@ -1207,8 +1250,8 @@ mod contention_tests;
 
 #[cfg(test)]
 mod companion_tests {
-    use super::*;
     use super::super::companion_state::{CompanionStateStore, PendingSendRecord, RETENTION_MS};
+    use super::*;
 
     #[derive(Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1257,41 +1300,65 @@ mod companion_tests {
         },"sessions":{},"session_revision":7,"schema":55,"pending_inputs":{},"agent_stamps":{}
     }"#;
 
-    fn fixture(kind: &str) -> (tempfile::TempDir, MachineOperationJournal, CompanionStateStore) {
+    fn fixture(
+        kind: &str,
+    ) -> (
+        tempfile::TempDir,
+        MachineOperationJournal,
+        CompanionStateStore,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("machine-operations.v1.json");
         std::fs::write(&path, PRE_56.replace("settleSession", kind)).unwrap();
         let journal = MachineOperationJournal::open(path);
-        let companion = CompanionStateStore::open(dir.path().join("team-machine-state.v1.json")).unwrap();
+        let companion =
+            CompanionStateStore::open(dir.path().join("team-machine-state.v1.json")).unwrap();
         (dir, journal, companion)
     }
 
     fn queued(companion: &CompanionStateStore, started: Option<u64>) {
-        companion.update(1000, |state| {
-            state.pending_sends.insert(key("device", REQUEST), PendingSendRecord {
-                device_id: "device".into(), request_id: REQUEST.into(), digest: "digest".into(),
-                awaiting_dispatch: true, dispatch_started_at_ms: started, ..Default::default()
-            });
-            Ok(())
-        }).unwrap();
+        companion
+            .update(1000, |state| {
+                state.pending_sends.insert(
+                    key("device", REQUEST),
+                    PendingSendRecord {
+                        device_id: "device".into(),
+                        request_id: REQUEST.into(),
+                        digest: "digest".into(),
+                        awaiting_dispatch: true,
+                        dispatch_started_at_ms: started,
+                        ..Default::default()
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
     fn populated_upgrade_downgrade_legacy_write_reupgrade_preserves_companion() {
         // Given a literal strict step-55 journal and every populated companion map.
         let (dir, journal, companion) = fixture("settleSession");
-        companion.update(1000, |state| {
-            *state = super::super::companion_state::tests::populated();
-            Ok(())
-        }).unwrap();
+        companion
+            .update(1000, |state| {
+                *state = super::super::companion_state::tests::populated();
+                Ok(())
+            })
+            .unwrap();
         journal.reconcile_with_companion(&companion, 1000).unwrap();
-        journal.complete("device", REQUEST, 204, OperationOutcome::NoContent).unwrap();
+        journal
+            .complete("device", REQUEST, 204, OperationOutcome::NoContent)
+            .unwrap();
         let path = dir.path().join("machine-operations.v1.json");
         let bytes = std::fs::read(&path).unwrap();
         let mut legacy: Step55Store = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(legacy.schema, 55);
         legacy.session_revision = 8;
-        legacy.records.get_mut(&key("device", REQUEST)).unwrap().outcome_summary = Some("legacy".into());
+        legacy
+            .records
+            .get_mut(&key("device", REQUEST))
+            .unwrap()
+            .outcome_summary = Some("legacy".into());
         let before = companion.snapshot().unwrap();
         // When an older daemon persists its baseline view and the new daemon reconciles again.
         std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
@@ -1304,7 +1371,15 @@ mod companion_tests {
         assert_eq!(companion.snapshot().unwrap(), expected);
         assert_eq!(report.journal_revision, 8);
         assert!(report.requeued.is_empty());
-        assert_eq!(reopened.reconcile("device", REQUEST).unwrap().unwrap().outcome_summary.as_deref(), Some("legacy"));
+        assert_eq!(
+            reopened
+                .reconcile("device", REQUEST)
+                .unwrap()
+                .unwrap()
+                .outcome_summary
+                .as_deref(),
+            Some("legacy")
+        );
         let _: Step55Store = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     }
 
@@ -1320,7 +1395,14 @@ mod companion_tests {
         let state = companion.snapshot().unwrap();
         assert_eq!(state.replay_queue[&slot].journal_revision, 7);
         assert_eq!(state.replay_queue[&slot].digest, "digest");
-        assert!(matches!(journal.reconcile("device", REQUEST).unwrap().unwrap().operation, Operation::Pending { .. }));
+        assert!(matches!(
+            journal
+                .reconcile("device", REQUEST)
+                .unwrap()
+                .unwrap()
+                .operation,
+            Operation::Pending { .. }
+        ));
     }
 
     #[test]
@@ -1334,7 +1416,14 @@ mod companion_tests {
         assert_eq!(report.awaiting_dispatch, vec![key("device", REQUEST)]);
         assert!(report.requeued.is_empty());
         assert!(companion.snapshot().unwrap().replay_queue.is_empty());
-        assert!(matches!(journal.reconcile("device", REQUEST).unwrap().unwrap().operation, Operation::Pending { .. }));
+        assert!(matches!(
+            journal
+                .reconcile("device", REQUEST)
+                .unwrap()
+                .unwrap()
+                .operation,
+            Operation::Pending { .. }
+        ));
     }
 
     #[test]
@@ -1342,11 +1431,13 @@ mod companion_tests {
         let (dir, journal, companion) = fixture("queueSend");
         queued(&companion, Some(999));
         let path = dir.path().join("machine-operations.v1.json");
-        let mut legacy: Step55Store = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut legacy: Step55Store =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         let receipt = legacy.records.get_mut(&key("device", REQUEST)).unwrap();
         receipt.completed_at = Some(2);
         receipt.operation = Operation::Completed {
-            request_id: REQUEST.into(), outcome: Box::new(OperationOutcome::NoContent),
+            request_id: REQUEST.into(),
+            outcome: Box::new(OperationOutcome::NoContent),
         };
         legacy.session_revision = 9;
         std::fs::write(path, serde_json::to_vec(&legacy).unwrap()).unwrap();
@@ -1379,19 +1470,35 @@ mod companion_tests {
         assert!(send.outcome_unknown);
         assert!(!send.awaiting_dispatch);
         assert!(state.replay_queue.is_empty());
-        assert!(matches!(reopened.reconcile("device", REQUEST).unwrap().unwrap().operation, Operation::OutcomeUnknown { .. }));
+        assert!(matches!(
+            reopened
+                .reconcile("device", REQUEST)
+                .unwrap()
+                .unwrap()
+                .operation,
+            Operation::OutcomeUnknown { .. }
+        ));
     }
 
     #[test]
     fn unsafe_and_unrecognized_kinds_reload_as_unknown() {
-        for kind in ["sendInput", "answerInput", "createSession", "gitCommit", "futureKind"] {
+        for kind in [
+            "sendInput",
+            "answerInput",
+            "createSession",
+            "gitCommit",
+            "futureKind",
+        ] {
             // Given a pending dispatched input or external effect, including an unknown kind.
             let (_dir, journal, companion) = fixture(kind);
             // When startup reads and reconciles it.
             let record = journal.reconcile("device", REQUEST).unwrap().unwrap();
             let report = journal.reconcile_with_companion(&companion, 1000).unwrap();
             // Then none is eligible for automatic replay or queued pickup.
-            assert!(matches!(record.operation, Operation::OutcomeUnknown { .. }), "{kind}");
+            assert!(
+                matches!(record.operation, Operation::OutcomeUnknown { .. }),
+                "{kind}"
+            );
             assert_eq!(report.outcome_unknown, vec![key("device", REQUEST)]);
             assert!(report.requeued.is_empty());
             assert!(report.awaiting_dispatch.is_empty());
@@ -1403,15 +1510,44 @@ mod companion_tests {
         // Given one completed receipt and one unresolved external side effect.
         let (_dir, journal, companion) = fixture("createSession");
         let completed = "00000000-0000-4000-8000-000000000002";
-        journal.begin("device", completed, "settleSession", "digest", "session").unwrap();
-        journal.complete("device", completed, 204, OperationOutcome::NoContent).unwrap();
-        let completed_ms = journal.reconcile("device", completed).unwrap().unwrap().completed_at.unwrap() * 1000;
+        journal
+            .begin("device", completed, "settleSession", "digest", "session")
+            .unwrap();
+        journal
+            .complete("device", completed, 204, OperationOutcome::NoContent)
+            .unwrap();
+        let completed_ms = journal
+            .reconcile("device", completed)
+            .unwrap()
+            .unwrap()
+            .completed_at
+            .unwrap()
+            * 1000;
         // When retention runs more than seven days after completion.
-        journal.reconcile_with_companion(&companion, completed_ms + RETENTION_MS + 1).unwrap();
+        journal
+            .reconcile_with_companion(&companion, completed_ms + RETENTION_MS + 1)
+            .unwrap();
         // Then only the completed receipt expires and stale request IDs are fenced out.
-        assert!(matches!(journal.reconcile("device", completed).unwrap().unwrap().operation, Operation::ResultExpired { .. }));
-        assert!(matches!(journal.reconcile("device", REQUEST).unwrap().unwrap().operation, Operation::OutcomeUnknown { .. }));
-        assert_eq!(companion.check_request_id_freshness(completed, completed_ms), Err("REQUEST_ID_EXPIRED".into()));
+        assert!(matches!(
+            journal
+                .reconcile("device", completed)
+                .unwrap()
+                .unwrap()
+                .operation,
+            Operation::ResultExpired { .. }
+        ));
+        assert!(matches!(
+            journal
+                .reconcile("device", REQUEST)
+                .unwrap()
+                .unwrap()
+                .operation,
+            Operation::OutcomeUnknown { .. }
+        ));
+        assert_eq!(
+            companion.check_request_id_freshness(completed, completed_ms),
+            Err("REQUEST_ID_EXPIRED".into())
+        );
     }
 
     #[test]
@@ -1421,10 +1557,16 @@ mod companion_tests {
             let (_dir, journal, companion) = fixture("queueSend");
             if mismatch {
                 queued(&companion, None);
-                companion.update(1000, |state| {
-                    state.pending_sends.get_mut(&key("device", REQUEST)).unwrap().digest = "other".into();
-                    Ok(())
-                }).unwrap();
+                companion
+                    .update(1000, |state| {
+                        state
+                            .pending_sends
+                            .get_mut(&key("device", REQUEST))
+                            .unwrap()
+                            .digest = "other".into();
+                        Ok(())
+                    })
+                    .unwrap();
             }
             // When reconciliation attempts recovery.
             let report = journal.reconcile_with_companion(&companion, 1000).unwrap();
@@ -1494,13 +1636,20 @@ mod agent_stamp_tests {
     fn stamps_round_trip_through_the_file_and_a_reopened_journal() {
         let dir = tempfile::tempdir().unwrap();
         let journal = journal_with(&dir, &["s1", "s2"]);
-        assert!(journal.agent_stamps().unwrap().is_empty(), "nothing is persisted before a reading");
+        assert!(
+            journal.agent_stamps().unwrap().is_empty(),
+            "nothing is persisted before a reading"
+        );
         let batch = BTreeMap::from([("s1".to_string(), stamps("r1", 100, 200))]);
         journal.record_agent_stamps(&batch).unwrap();
 
         let reopened = MachineOperationJournal::open(dir.path().join("machine-operations.v1.json"));
         let loaded = reopened.agent_stamps().unwrap();
-        assert_eq!(loaded.len(), 1, "only a session with stamps appears: {loaded:?}");
+        assert_eq!(
+            loaded.len(),
+            1,
+            "only a session with stamps appears: {loaded:?}"
+        );
         assert_eq!(loaded["s1"], stamps("r1", 100, 200));
     }
 
@@ -1514,8 +1663,11 @@ mod agent_stamp_tests {
         saved.completed_at_ms = Some(3);
         saved.last_seen_at_ms = Some(4);
         saved.read = Some(crate::agent_control::events::ReadMark {
-            episode: Some("done:3".into()), read: true,
-            completed_at_ms: Some(3), last_seen_at_ms: Some(4), lease_expires_at_ms: None,
+            episode: Some("done:3".into()),
+            read: true,
+            completed_at_ms: Some(3),
+            last_seen_at_ms: Some(4),
+            lease_expires_at_ms: None,
         });
         let batch = BTreeMap::from([("desktop-pane".to_string(), saved.clone())]);
         journal.record_agent_stamps(&batch).unwrap();
@@ -1528,7 +1680,11 @@ mod agent_stamp_tests {
         assert_eq!(bus.completed_at_ms("desktop-pane"), Some(3));
         assert_eq!(bus.last_seen_at_ms("desktop-pane"), Some(4));
         assert!(bus.read_state("desktop-pane"));
-        assert_eq!(journal.session_revision().unwrap(), revision, "stamps never move the session revision");
+        assert_eq!(
+            journal.session_revision().unwrap(),
+            revision,
+            "stamps never move the session revision"
+        );
     }
 
     #[test]
@@ -1536,11 +1692,17 @@ mod agent_stamp_tests {
         let dir = tempfile::tempdir().unwrap();
         let journal = journal_with(&dir, &["s1"]);
         journal
-            .record_agent_stamps(&BTreeMap::from([("s1".to_string(), stamps("r1", 100, 200))]))
+            .record_agent_stamps(&BTreeMap::from([(
+                "s1".to_string(),
+                stamps("r1", 100, 200),
+            )]))
             .unwrap();
         // A later save carries the caller's snapshot of the session, which has no stamps.
         journal.save_session(machine_session("s1")).unwrap();
-        assert_eq!(journal.agent_stamps().unwrap()["s1"], stamps("r1", 100, 200));
+        assert_eq!(
+            journal.agent_stamps().unwrap()["s1"],
+            stamps("r1", 100, 200)
+        );
     }
 
     #[test]
@@ -1550,13 +1712,23 @@ mod agent_stamp_tests {
         let journal = journal_with(&dir, &["s1"]);
         drop(journal);
         // The file as an older build wrote it: the same session record without the field.
-        let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert!(value["sessions"]["s1"].get("agentStamps").is_none(), "no stamps are written until there are some");
-        value["sessions"]["s1"].as_object_mut().unwrap().remove("agentStamps");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(
+            value["sessions"]["s1"].get("agentStamps").is_none(),
+            "no stamps are written until there are some"
+        );
+        value["sessions"]["s1"]
+            .as_object_mut()
+            .unwrap()
+            .remove("agentStamps");
         std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
 
         let legacy = MachineOperationJournal::open(path);
-        assert!(legacy.session("s1").unwrap().is_some(), "the legacy journal loads");
+        assert!(
+            legacy.session("s1").unwrap().is_some(),
+            "the legacy journal loads"
+        );
         assert!(legacy.agent_stamps().unwrap().is_empty());
         legacy
             .record_agent_stamps(&BTreeMap::from([("s1".to_string(), stamps("r1", 5, 6))]))
@@ -1566,11 +1738,16 @@ mod agent_stamp_tests {
 
     #[test]
     fn a_persisted_restart_keeps_the_old_times_on_an_unchanged_reading() {
-        use crate::agent_control::{events::AgentEventBus, events::ObservationDraft, AgentStateSource, AgentTier};
+        use crate::agent_control::{
+            events::AgentEventBus, events::ObservationDraft, AgentStateSource, AgentTier,
+        };
         let dir = tempfile::tempdir().unwrap();
         let journal = journal_with(&dir, &["s1"]);
         journal
-            .record_agent_stamps(&BTreeMap::from([("s1".to_string(), stamps("rev", 100, 200))]))
+            .record_agent_stamps(&BTreeMap::from([(
+                "s1".to_string(),
+                stamps("rev", 100, 200),
+            )]))
             .unwrap();
         drop(journal);
 
@@ -1596,7 +1773,10 @@ mod agent_stamp_tests {
         assert_eq!(unchanged.screen_changed_at_ms, Some(200));
         let moved = bus.publish(reading("rev-2"));
         assert_eq!(moved.state_since_ms, Some(100));
-        assert!(moved.screen_changed_at_ms.is_some_and(|at| at > 200), "{moved:?}");
+        assert!(
+            moved.screen_changed_at_ms.is_some_and(|at| at > 200),
+            "{moved:?}"
+        );
     }
 
     /// The durability claim of T1, on the real file: publish through the bus with the daemon's
@@ -1673,11 +1853,26 @@ mod agent_stamp_tests {
 
         let reopened = MachineOperationJournal::open(path.clone());
         let stored = reopened.observation_history().unwrap();
-        assert_eq!(stored.instance.as_deref(), Some(epoch.as_str()), "the epoch is durable");
-        assert_eq!(stored.retained.len(), 3, "every row is durable, not only the newest");
+        assert_eq!(
+            stored.instance.as_deref(),
+            Some(epoch.as_str()),
+            "the epoch is durable"
+        );
+        assert_eq!(
+            stored.retained.len(),
+            3,
+            "every row is durable, not only the newest"
+        );
         let restarted = AgentEventBus::new(AGENT_EVENT_RETAIN);
-        assert!(restarted.adopt_history(stored), "the restarted bus adopts the stored history");
-        assert_ne!(restarted.instance(), epoch, "the restarted bus has a fresh cursor epoch");
+        assert!(
+            restarted.adopt_history(stored),
+            "the restarted bus adopts the stored history"
+        );
+        assert_ne!(
+            restarted.instance(),
+            epoch,
+            "the restarted bus has a fresh cursor epoch"
+        );
         match restarted.replay_in_instance(cursor, Some(&epoch)) {
             crate::agent_control::events::AgentReplay::Gap { snapshot, .. } => {
                 assert_eq!(snapshot, vec![published[2].clone()]);
@@ -1701,33 +1896,41 @@ mod agent_stamp_tests {
         let restarted_epoch = restarted.instance().to_owned();
         let overflow: Vec<_> = (0..AGENT_EVENT_RETAIN + 2)
             .map(|n| {
-                let observation = restarted.publish(draft(
-                    AgentControlState::Working,
-                    &format!("overflow-{n}"),
-                ));
+                let observation =
+                    restarted.publish(draft(AgentControlState::Working, &format!("overflow-{n}")));
                 (restarted_epoch.clone(), observation)
             })
             .collect();
         let retained_cursor = overflow[overflow.len() - 2].1.sequence;
         let newest = overflow[overflow.len() - 1].1.clone();
-        reopened.record_journal(crate::agent_control::events::JournalBatch {
-            stamps: BTreeMap::new(),
-            observations: overflow,
-            removed: Default::default(),
-        }).unwrap();
+        reopened
+            .record_journal(crate::agent_control::events::JournalBatch {
+                stamps: BTreeMap::new(),
+                observations: overflow,
+                removed: Default::default(),
+            })
+            .unwrap();
         let evicted = MachineOperationJournal::open(path.clone())
-            .observation_history().unwrap();
-        assert!(evicted.evicted_through > cursor, "the file records a genuinely evicted head");
+            .observation_history()
+            .unwrap();
+        assert!(
+            evicted.evicted_through > cursor,
+            "the file records a genuinely evicted head"
+        );
         let trimmed = AgentEventBus::new(AGENT_EVENT_RETAIN);
         assert!(trimmed.adopt_history(evicted));
-        assert!(matches!(
-            trimmed.replay(cursor),
-            crate::agent_control::events::AgentReplay::Gap { .. }
-        ), "a cursor behind the evicted head must gap");
+        assert!(
+            matches!(
+                trimmed.replay(cursor),
+                crate::agent_control::events::AgentReplay::Gap { .. }
+            ),
+            "a cursor behind the evicted head must gap"
+        );
         match restarted.replay_in_instance(retained_cursor, Some(&restarted_epoch)) {
             crate::agent_control::events::AgentReplay::Events { events, .. } => {
                 assert_eq!(
-                    events, vec![newest.clone()],
+                    events,
+                    vec![newest.clone()],
                     "a retained row replays on the epoch that issued it, eviction notwithstanding"
                 );
             }
@@ -1743,7 +1946,9 @@ mod agent_stamp_tests {
                 );
             }
             crate::agent_control::events::AgentReplay::Events { events, .. } => {
-                panic!("a previous-epoch cursor must gap even while its row is retained: {events:?}")
+                panic!(
+                    "a previous-epoch cursor must gap even while its row is retained: {events:?}"
+                )
             }
         }
 
@@ -1753,8 +1958,15 @@ mod agent_stamp_tests {
         let after_delete = emptied.observation_history().unwrap();
         assert!(after_delete.is_empty(), "the rows are gone from the file");
         let no_history = AgentEventBus::new(AGENT_EVENT_RETAIN);
-        assert!(!no_history.adopt_history(after_delete), "nothing left to resume");
-        assert_ne!(no_history.instance(), epoch, "without the rows the epoch is a new one");
+        assert!(
+            !no_history.adopt_history(after_delete),
+            "nothing left to resume"
+        );
+        assert_ne!(
+            no_history.instance(),
+            epoch,
+            "without the rows the epoch is a new one"
+        );
         match no_history.replay(cursor) {
             crate::agent_control::events::AgentReplay::Gap { .. } => {}
             crate::agent_control::events::AgentReplay::Events { events, .. } => {
@@ -1778,9 +1990,7 @@ mod agent_stamp_tests {
         }));
 
         // Identical stamps skip both disk read/parse and persist.
-        let unchanged = BTreeMap::from([
-            ("s1".to_string(), stamps("r1", 100, 200)),
-        ]);
+        let unchanged = BTreeMap::from([("s1".to_string(), stamps("r1", 100, 200))]);
         journal
             .record_journal(JournalBatch {
                 stamps: unchanged,
@@ -1815,7 +2025,10 @@ mod agent_stamp_tests {
             observed.iter().any(|p| p == "persist"),
             "changed stamp on newly-observed session must persist, got: {observed:?}"
         );
-        assert_eq!(journal.agent_stamps().unwrap()["s2"], stamps("r3", 500, 600));
+        assert_eq!(
+            journal.agent_stamps().unwrap()["s2"],
+            stamps("r3", 500, 600)
+        );
     }
 
     #[test]
@@ -1856,7 +2069,10 @@ mod agent_stamp_tests {
         assert_eq!(persists.load(std::sync::atomic::Ordering::SeqCst), 1);
         drop(journal);
         let reopened = MachineOperationJournal::open(path);
-        assert_eq!(reopened.agent_stamps().unwrap()["s1"], stamps("r19", 19, 19));
+        assert_eq!(
+            reopened.agent_stamps().unwrap()["s1"],
+            stamps("r19", 19, 19)
+        );
     }
 }
 
@@ -1883,12 +2099,21 @@ mod pending_input_retention_tests {
     fn settled_rows_expire_after_a_day_and_open_rows_never_do() {
         let mut inputs = BTreeMap::from([
             ("open-old".to_string(), row("open-old", None)),
-            ("settled-old".to_string(), row("settled-old", Some(NOW - RESOLVED_PENDING_INPUT_TTL_SECS))),
-            ("settled-new".to_string(), row("settled-new", Some(NOW - 60))),
+            (
+                "settled-old".to_string(),
+                row("settled-old", Some(NOW - RESOLVED_PENDING_INPUT_TTL_SECS)),
+            ),
+            (
+                "settled-new".to_string(),
+                row("settled-new", Some(NOW - 60)),
+            ),
         ]);
         prune_resolved_pending_inputs(&mut inputs, NOW);
         let kept: Vec<_> = inputs.keys().cloned().collect();
-        assert_eq!(kept, vec!["open-old".to_string(), "settled-new".to_string()]);
+        assert_eq!(
+            kept,
+            vec!["open-old".to_string(), "settled-new".to_string()]
+        );
     }
 
     #[test]

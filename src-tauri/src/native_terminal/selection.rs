@@ -9,23 +9,22 @@ use super::mouse::{MouseAction, MouseButton, MouseEvent};
 use super::search::screen_cell_text;
 use super::sys::ffi::{
     ghostty_free, ghostty_grid_ref_hyperlink_uri, ghostty_grid_ref_row, ghostty_row_get,
-    ghostty_selection_gesture_event,
-    ghostty_selection_gesture_event_new, ghostty_selection_gesture_event_set,
-    ghostty_selection_gesture_get, ghostty_selection_gesture_new, ghostty_selection_gesture_reset,
-    ghostty_terminal_get, ghostty_terminal_grid_ref, ghostty_terminal_point_from_grid_ref,
-    ghostty_terminal_select_all, ghostty_terminal_select_line, ghostty_terminal_select_word,
+    ghostty_selection_gesture_event, ghostty_selection_gesture_event_new,
+    ghostty_selection_gesture_event_set, ghostty_selection_gesture_get,
+    ghostty_selection_gesture_new, ghostty_selection_gesture_reset, ghostty_terminal_get,
+    ghostty_terminal_grid_ref, ghostty_terminal_point_from_grid_ref, ghostty_terminal_select_all,
+    ghostty_terminal_select_line, ghostty_terminal_select_word,
     ghostty_terminal_selection_format_alloc, ghostty_terminal_selection_ordered,
     ghostty_terminal_set,
 };
 use super::sys::types::{
     GhosttyGridRef, GhosttyPoint, GhosttyPointCoordinate, GhosttyPointValue, GhosttyRow,
-    GhosttySelection,
-    GhosttySelectionGesture, GhosttySelectionGestureEvent, GhosttySelectionGestureGeometry,
-    GhosttySurfacePosition, GhosttyTerminalImpl, GhosttyTerminalSelectLineOptions,
-    GhosttyTerminalSelectWordOptions, GhosttyTerminalSelectionFormatOptions,
-    GHOSTTY_FORMATTER_FORMAT_PLAIN, GHOSTTY_NO_VALUE, GHOSTTY_OUT_OF_SPACE,
-    GHOSTTY_POINT_TAG_SCREEN, GHOSTTY_POINT_TAG_VIEWPORT, GHOSTTY_ROW_DATA_WRAP,
-    GHOSTTY_ROW_DATA_WRAP_CONTINUATION,
+    GhosttySelection, GhosttySelectionGesture, GhosttySelectionGestureEvent,
+    GhosttySelectionGestureGeometry, GhosttySurfacePosition, GhosttyTerminalImpl,
+    GhosttyTerminalSelectLineOptions, GhosttyTerminalSelectWordOptions,
+    GhosttyTerminalSelectionFormatOptions, GHOSTTY_FORMATTER_FORMAT_PLAIN, GHOSTTY_NO_VALUE,
+    GHOSTTY_OUT_OF_SPACE, GHOSTTY_POINT_TAG_SCREEN, GHOSTTY_POINT_TAG_VIEWPORT,
+    GHOSTTY_ROW_DATA_WRAP, GHOSTTY_ROW_DATA_WRAP_CONTINUATION,
     GHOSTTY_SELECTION_GESTURE_DATA_CLICK_COUNT, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_GEOMETRY,
     GHOSTTY_SELECTION_GESTURE_EVENT_OPT_POSITION, GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REF,
     GHOSTTY_SELECTION_GESTURE_EVENT_OPT_REPEAT_DISTANCE,
@@ -207,13 +206,20 @@ pub fn bottom_screen_anchor(
 
 /// Current screen row of an anchor taken by [`bottom_screen_anchor`], or `None` when the
 /// anchored page no longer belongs to the active screen.
-pub fn screen_anchor_row(handle: NonNull<GhosttyTerminalImpl>, anchor: &GhosttyGridRef) -> Option<u32> {
+pub fn screen_anchor_row(
+    handle: NonNull<GhosttyTerminalImpl>,
+    anchor: &GhosttyGridRef,
+) -> Option<u32> {
     // ghostty_terminal_point_from_grid_ref only compares the anchor's page pointer against the
     // live page list (it never dereferences it), so a ref whose page was pruned resolves to
     // NoValue instead of reading freed memory.
-    screen_point(handle, anchor, "ghostty_terminal_point_from_grid_ref(PruneAnchor)")
-        .ok()
-        .map(|point| point.y)
+    screen_point(
+        handle,
+        anchor,
+        "ghostty_terminal_point_from_grid_ref(PruneAnchor)",
+    )
+    .ok()
+    .map(|point| point.y)
 }
 
 fn format_selection(
@@ -627,12 +633,7 @@ pub fn hyperlink_uri_at(
     // SAFETY: Category: Foreign Hyperlink Query.
     // Invariant: grid_ref was produced by this terminal and is valid; buf points to writable heap storage of 2048 bytes; out_len is valid writable stack storage.
     let mut result = unsafe {
-        ghostty_grid_ref_hyperlink_uri(
-            &grid_ref,
-            buf.as_mut_ptr(),
-            buf.len(),
-            &mut out_len,
-        )
+        ghostty_grid_ref_hyperlink_uri(&grid_ref, buf.as_mut_ptr(), buf.len(), &mut out_len)
     };
 
     if (result == GHOSTTY_OUT_OF_SPACE || out_len > buf.len()) && out_len > 0 {
@@ -641,12 +642,7 @@ pub fn hyperlink_uri_at(
         // SAFETY: Category: Foreign Hyperlink Query Retry.
         // Invariant: grid_ref is unchanged and valid; buf is resized to retry_len bytes; out_len is valid writable stack storage.
         result = unsafe {
-            ghostty_grid_ref_hyperlink_uri(
-                &grid_ref,
-                buf.as_mut_ptr(),
-                buf.len(),
-                &mut out_len,
-            )
+            ghostty_grid_ref_hyperlink_uri(&grid_ref, buf.as_mut_ptr(), buf.len(), &mut out_len)
         };
     }
 

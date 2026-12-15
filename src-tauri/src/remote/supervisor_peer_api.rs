@@ -24,12 +24,27 @@ pub(crate) const REMOTE_HOST_UNMAPPED_CODE: &str = "REMOTE_HOST_UNMAPPED";
 /// One panel control a standby desktop sends its holder (`POST supervisor/peer/control`).
 /// `hostId` is the holder's own name for the pane's machine: absent or `local` is the holder.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "action", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub(crate) enum SupervisorPeerControl {
-    SetPaused { lane_key: String, paused: bool },
-    GlobalPause { paused: bool },
-    Goal { request: SupervisorGoalAction },
-    HandOver { host_id: String, session_id: String, instruction: String },
+    SetPaused {
+        lane_key: String,
+        paused: bool,
+    },
+    GlobalPause {
+        paused: bool,
+    },
+    Goal {
+        request: SupervisorGoalAction,
+    },
+    HandOver {
+        host_id: String,
+        session_id: String,
+        instruction: String,
+    },
     /// The owner's tap on one option of a decision card.
     Answer {
         #[serde(default)]
@@ -54,14 +69,22 @@ pub(crate) enum SupervisorPeerControl {
         host_id: Option<String>,
         operation: AgentControlOp,
     },
-    Undo { id: i64 },
-    Setup { request: SupervisorSetupAction },
+    Undo {
+        id: i64,
+    },
+    Setup {
+        request: SupervisorSetupAction,
+    },
     Settings {
         #[serde(default)]
         enabled: Option<bool>,
     },
-    Engine { request: SupervisorEngineAction },
-    Dispatch { request: SupervisorDispatchAction },
+    Engine {
+        request: SupervisorEngineAction,
+    },
+    Dispatch {
+        request: SupervisorDispatchAction,
+    },
 }
 
 /// The admitted caller machine and its audit actor, or the refusal: the same-account machine
@@ -78,13 +101,18 @@ async fn admit(
     if let Some(refusal) = crate::hub_runtime::standby_refusal() {
         return Err(service_refusal(&refusal));
     }
-    let machine_id = device.account_machine_id.or(device.installation_id).unwrap_or(device.id);
+    let machine_id = device
+        .account_machine_id
+        .or(device.installation_id)
+        .unwrap_or(device.id);
     let by = format!("peer:{machine_id}");
     Ok((SupervisorCaller::Peer { machine_id }, by))
 }
 
 fn coded(code: &str, message: String) -> Response {
-    service_refusal(&ferryx_hub::supervisor::request::RequestFailure::new(code, message))
+    service_refusal(&ferryx_hub::supervisor::request::RequestFailure::new(
+        code, message,
+    ))
 }
 
 /// `POST /api/v1/supervisor/peer/read` `{view, ...}`: one [`SupervisorReadAction`]. The
@@ -100,15 +128,21 @@ pub(crate) async fn http_peer_read(
         Err(response) => return response,
     };
     let Ok(Json(request)) = body else {
-        return reference_chat_error(ScopeErrorCode::InvalidRequest, "the body must be one supervisor read {view}");
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the body must be one supervisor read {view}",
+        );
     };
     let snapshot = matches!(request, SupervisorReadAction::Snapshot);
     tracing::debug!(%by, "supervisor peer read");
-    let mut value = match crate::hub_runtime::supervisor_read_local(&state, caller.clone(), request).await {
-        Ok(value) => value,
-        Err(failure) => return service_refusal(&failure),
-    };
-    if let (true, SupervisorCaller::Peer { machine_id }, Some(fields)) = (snapshot, &caller, value.as_object_mut()) {
+    let mut value =
+        match crate::hub_runtime::supervisor_read_local(&state, caller.clone(), request).await {
+            Ok(value) => value,
+            Err(failure) => return service_refusal(&failure),
+        };
+    if let (true, SupervisorCaller::Peer { machine_id }, Some(fields)) =
+        (snapshot, &caller, value.as_object_mut())
+    {
         let (self_host, machines) = host_machines(&state, machine_id).await;
         fields.insert("selfHostIdOnHolder".into(), self_host);
         fields.insert("hostMachines".into(), machines);
@@ -118,7 +152,10 @@ pub(crate) async fn http_peer_read(
 
 /// The caller's host id on this holder and `{hostId: machineId}` for every paired host; both
 /// null when the inventory cannot be read, so the caller never takes a failed read for none.
-async fn host_machines(state: &RemoteGatewayState, machine_id: &str) -> (serde_json::Value, serde_json::Value) {
+async fn host_machines(
+    state: &RemoteGatewayState,
+    machine_id: &str,
+) -> (serde_json::Value, serde_json::Value) {
     let listed = match state.paired_hosts() {
         Some(hosts) => hosts.list().await,
         None => Ok(Vec::new()),
@@ -130,12 +167,18 @@ async fn host_machines(state: &RemoteGatewayState, machine_id: &str) -> (serde_j
             return (serde_json::Value::Null, serde_json::Value::Null);
         }
     };
-    let self_host = hosts.iter().find(|host| host.machine_id == machine_id).map(|host| host.host_id.clone());
+    let self_host = hosts
+        .iter()
+        .find(|host| host.machine_id == machine_id)
+        .map(|host| host.host_id.clone());
     let machines: serde_json::Map<String, serde_json::Value> = hosts
         .into_iter()
         .map(|host| (host.host_id, serde_json::Value::String(host.machine_id)))
         .collect();
-    (serde_json::json!(self_host), serde_json::Value::Object(machines))
+    (
+        serde_json::json!(self_host),
+        serde_json::Value::Object(machines),
+    )
 }
 
 /// `POST /api/v1/supervisor/peer/converse {text, mentions, requestId, questionId}`: one owner
@@ -143,14 +186,20 @@ async fn host_machines(state: &RemoteGatewayState, machine_id: &str) -> (serde_j
 pub(crate) async fn http_peer_converse(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
-    body: Result<Json<ferryx_hub::supervisor::transcript::ConverseInput>, axum::extract::rejection::JsonRejection>,
+    body: Result<
+        Json<ferryx_hub::supervisor::transcript::ConverseInput>,
+        axum::extract::rejection::JsonRejection,
+    >,
 ) -> Response {
     let (caller, by) = match admit(&state, &headers, true).await {
         Ok(admitted) => admitted,
         Err(response) => return response,
     };
     let Ok(Json(input)) = body else {
-        return reference_chat_error(ScopeErrorCode::InvalidRequest, "the body must be {text, mentions, requestId}");
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the body must be {text, mentions, requestId}",
+        );
     };
     tracing::info!(%by, request_id = %input.request_id, "supervisor peer converse");
     match crate::hub_runtime::supervisor_converse(&state, caller, input).await {
@@ -171,74 +220,148 @@ pub(crate) async fn http_peer_control(
         Err(response) => return response,
     };
     let Ok(Json(action)) = body else {
-        return reference_chat_error(ScopeErrorCode::InvalidRequest, "the body must be one supervisor control {action}");
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the body must be one supervisor control {action}",
+        );
     };
     tracing::info!(%by, "supervisor peer control");
     use crate::hub_runtime as hub;
     match action {
         SupervisorPeerControl::SetPaused { lane_key, paused } => {
-            match hub::set_lane_paused_gated(&state, &lane_key, paused, &by, hub::PauseGate::default()).await {
-                Ok(changed) => no_store(serde_json::json!({ "laneKey": lane_key, "paused": paused, "changed": changed })),
+            match hub::set_lane_paused_gated(
+                &state,
+                &lane_key,
+                paused,
+                &by,
+                hub::PauseGate::default(),
+            )
+            .await
+            {
+                Ok(changed) => no_store(
+                    serde_json::json!({ "laneKey": lane_key, "paused": paused, "changed": changed }),
+                ),
                 Err(error) => pause_refusal(&error),
             }
         }
-        SupervisorPeerControl::GlobalPause { paused } => match hub::set_supervisor_paused(&state, paused, &by).await {
-            Ok(changed) => no_store(serde_json::json!({ "paused": paused, "changed": changed })),
-            Err(error) => control_refusal(&error),
-        },
-        SupervisorPeerControl::Goal { request } => match hub::supervisor_goal_local(&state, caller, request).await {
-            Ok(snapshot) => no_store(snapshot),
-            Err(error) => coded(error.code(), error.to_string()),
-        },
-        SupervisorPeerControl::HandOver { host_id, session_id, instruction } => {
+        SupervisorPeerControl::GlobalPause { paused } => {
+            match hub::set_supervisor_paused(&state, paused, &by).await {
+                Ok(changed) => {
+                    no_store(serde_json::json!({ "paused": paused, "changed": changed }))
+                }
+                Err(error) => control_refusal(&error),
+            }
+        }
+        SupervisorPeerControl::Goal { request } => {
+            match hub::supervisor_goal_local(&state, caller, request).await {
+                Ok(snapshot) => no_store(snapshot),
+                Err(error) => coded(error.code(), error.to_string()),
+            }
+        }
+        SupervisorPeerControl::HandOver {
+            host_id,
+            session_id,
+            instruction,
+        } => {
             if let Err(response) = pane_host(&state, Some(&host_id)).await {
                 return response;
             }
-            match hub::panel_autonomy::hand_to_supervisor_local(&caller, &host_id, &session_id, &instruction).await {
-                Some(Ok(admission)) => no_store(serde_json::json!({ "goalId": admission.receipt.goal_id })),
+            match hub::panel_autonomy::hand_to_supervisor_local(
+                &caller,
+                &host_id,
+                &session_id,
+                &instruction,
+            )
+            .await
+            {
+                Some(Ok(admission)) => {
+                    no_store(serde_json::json!({ "goalId": admission.receipt.goal_id }))
+                }
                 Some(Err(error)) => coded(error.code(), error.to_string()),
-                None => coded(SUPERVISOR_UNAVAILABLE_CODE, "the supervisor hub is not open in this daemon".into()),
+                None => coded(
+                    SUPERVISOR_UNAVAILABLE_CODE,
+                    "the supervisor hub is not open in this daemon".into(),
+                ),
             }
         }
-        SupervisorPeerControl::Answer { host_id, session_id, prompt_id, screen_revision, option_index, request_id } => {
+        SupervisorPeerControl::Answer {
+            host_id,
+            session_id,
+            prompt_id,
+            screen_revision,
+            option_index,
+            request_id,
+        } => {
             let answer = crate::remote::reference_chat::types::ReferencePromptAnswer {
                 option_index: Some(option_index),
                 ..Default::default()
             };
-            let op = AgentControlOp::Answer { session_id, prompt_id, screen_revision, answer, request_id };
+            let op = AgentControlOp::Answer {
+                session_id,
+                prompt_id,
+                screen_revision,
+                answer,
+                request_id,
+            };
             agent_control(&state, &by, host_id, op).await
         }
-        SupervisorPeerControl::Stop { host_id, session_id, request_id } => {
-            agent_control(&state, &by, host_id, AgentControlOp::Stop { session_id, request_id }).await
+        SupervisorPeerControl::Stop {
+            host_id,
+            session_id,
+            request_id,
+        } => {
+            agent_control(
+                &state,
+                &by,
+                host_id,
+                AgentControlOp::Stop {
+                    session_id,
+                    request_id,
+                },
+            )
+            .await
         }
-        SupervisorPeerControl::Team { host_id, operation } => agent_control(&state, &by, host_id, operation).await,
+        SupervisorPeerControl::Team { host_id, operation } => {
+            agent_control(&state, &by, host_id, operation).await
+        }
         SupervisorPeerControl::Undo { id } => match hub::undo_supervisor_action(&state, id).await {
             Ok(()) => no_store(serde_json::json!({ "undone": id })),
             Err(error) => control_refusal(&error),
         },
-        SupervisorPeerControl::Setup { request } => match hub::supervisor_setup_local(&state, caller, request).await {
-            Ok(value) => no_store(value),
-            Err(error) => setup_refusal(&error),
-        },
-        SupervisorPeerControl::Settings { enabled } => match hub::supervisor_settings(&state, enabled).await {
-            Ok(value) => no_store(value),
-            Err(error) => control_refusal(&error),
-        },
-        SupervisorPeerControl::Engine { request } => match hub::supervisor_engine(&state, request).await {
-            Ok(value) => no_store(value),
-            Err(error) => coded(error.code(), error.to_string()),
-        },
-        SupervisorPeerControl::Dispatch { request } => match hub::supervisor_dispatch(&state, request).await {
-            Ok(value) => no_store(value),
-            Err(error) => coded(error.code(), error.to_string()),
-        },
+        SupervisorPeerControl::Setup { request } => {
+            match hub::supervisor_setup_local(&state, caller, request).await {
+                Ok(value) => no_store(value),
+                Err(error) => setup_refusal(&error),
+            }
+        }
+        SupervisorPeerControl::Settings { enabled } => {
+            match hub::supervisor_settings(&state, enabled).await {
+                Ok(value) => no_store(value),
+                Err(error) => control_refusal(&error),
+            }
+        }
+        SupervisorPeerControl::Engine { request } => {
+            match hub::supervisor_engine(&state, request).await {
+                Ok(value) => no_store(value),
+                Err(error) => coded(error.code(), error.to_string()),
+            }
+        }
+        SupervisorPeerControl::Dispatch { request } => {
+            match hub::supervisor_dispatch(&state, request).await {
+                Ok(value) => no_store(value),
+                Err(error) => coded(error.code(), error.to_string()),
+            }
+        }
     }
 }
 
 /// Where a pane named by `host_id` lives: `None` for this holder (absent, `local`, or its own
 /// host id), else one of its paired hosts; any other host is 409 `REMOTE_HOST_UNMAPPED`. The id
 /// is the holder's own name for the machine: nothing here remaps it relative to the caller.
-async fn pane_host(state: &RemoteGatewayState, host_id: Option<&str>) -> Result<Option<String>, Response> {
+async fn pane_host(
+    state: &RemoteGatewayState,
+    host_id: Option<&str>,
+) -> Result<Option<String>, Response> {
     let Some(host_id) = host_id.filter(|host| {
         *host != ferryx_hub::agent_control::LOCAL_HOST_ID
             && *host != crate::remote::reference_chat::files::reference_host_id()
@@ -247,7 +370,13 @@ async fn pane_host(state: &RemoteGatewayState, host_id: Option<&str>) -> Result<
     };
     let known = match state.paired_hosts() {
         Some(hosts) => hosts.list().await.map_err(|error| {
-            coded("INVENTORY_INCOMPLETE", format!("the paired-host inventory could not be read: {}", error.code))
+            coded(
+                "INVENTORY_INCOMPLETE",
+                format!(
+                    "the paired-host inventory could not be read: {}",
+                    error.code
+                ),
+            )
         })?,
         None => Vec::new(),
     };
@@ -267,7 +396,12 @@ async fn pane_host(state: &RemoteGatewayState, host_id: Option<&str>) -> Result<
 /// One agent-control operation for a pane: on this holder's own agent-control service, audited
 /// under the caller machine, or sent once to the paired host that owns the pane
 /// (`Operation::AgentControl`). A lost answer is outcome-unknown and is not sent again.
-async fn agent_control(state: &Arc<RemoteGatewayState>, by: &str, host_id: Option<String>, op: AgentControlOp) -> Response {
+async fn agent_control(
+    state: &Arc<RemoteGatewayState>,
+    by: &str,
+    host_id: Option<String>,
+    op: AgentControlOp,
+) -> Response {
     let target = match pane_host(state, host_id.as_deref()).await {
         Ok(target) => target,
         Err(response) => return response,
@@ -279,13 +413,19 @@ async fn agent_control(state: &Arc<RemoteGatewayState>, by: &str, host_id: Optio
         };
     };
     let Some(hosts) = state.paired_hosts() else {
-        return coded("INVENTORY_INCOMPLETE", "this computer has no paired-host service".into());
+        return coded(
+            "INVENTORY_INCOMPLETE",
+            "this computer has no paired-host service".into(),
+        );
     };
     match agent_control_service::forward_daemon(state, &hosts, host_id, op, None).await {
         crate::daemon::protocol::DaemonResponse::AgentControlOk { result } => no_store(result),
         crate::daemon::protocol::DaemonResponse::Error { message, code, .. } => {
             coded(code.as_deref().unwrap_or("INTERNAL"), message)
         }
-        _ => coded("INTERNAL", "the paired host answered a different operation".into()),
+        _ => coded(
+            "INTERNAL",
+            "the paired host answered a different operation".into(),
+        ),
     }
 }

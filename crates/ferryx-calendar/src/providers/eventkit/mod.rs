@@ -93,7 +93,10 @@ mod tests {
             Utc.with_ymd_and_hms(2026, 12, 11, 0, 0, 0).unwrap(),
         );
         let unavailable = CalendarError::Unavailable(UNAVAILABLE.into());
-        assert_eq!(calendar.list_events(&window).await, Err(unavailable.clone()));
+        assert_eq!(
+            calendar.list_events(&window).await,
+            Err(unavailable.clone())
+        );
         assert_eq!(calendar.delete_event("x").await, Err(unavailable.clone()));
         assert_eq!(request_access().await, Err(unavailable));
     }

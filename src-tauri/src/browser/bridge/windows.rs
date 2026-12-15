@@ -24,18 +24,23 @@
 //! This module never sends the Runtime domain's disable command or any Debugger domain
 //! method: an open DevTools window shares the target and owns that state (design 3.7).
 
-use super::keys::{chord_to_action, Chord, KeyId, KeyPlatform};
 use super::cdp_order::{
     leak_probe_outcome, parse_script_identifier, CdpBridgeCommand, CdpBridgeEvent,
     CdpBridgeLifecycle, ProbeOutcome, DISARM_BROKER_SCRIPT,
 };
-use super::{normalize_user_initiated_uri, Attestation, BridgeInstallCtx, TrustedBridgeKind, TRUSTED_BROKER_SCRIPT};
+use super::keys::{chord_to_action, Chord, KeyId, KeyPlatform};
+use super::{
+    normalize_user_initiated_uri, Attestation, BridgeInstallCtx, TrustedBridgeKind,
+    TRUSTED_BROKER_SCRIPT,
+};
 use crate::browser::load_error::{
     auth_header_realm, challenge_host, challenge_id, map_webview2_error, BrowserChallengeClosed,
     BROWSER_CHALLENGE_CLOSED_EVENT,
 };
 use crate::browser::manager::BrowserManager;
-use crate::browser::model::{BrowserChallenge, BrowserChallengeAnswer, BrowserChallengeKind, BROWSER_CHALLENGE_EVENT};
+use crate::browser::model::{
+    BrowserChallenge, BrowserChallengeAnswer, BrowserChallengeKind, BROWSER_CHALLENGE_EVENT,
+};
 use crate::browser::security::BrowserError;
 use crate::browser::{BrowserShortcutRequestedPayload, BROWSER_SHORTCUT_REQUESTED_EVENT};
 use parking_lot::Mutex;
@@ -49,8 +54,8 @@ use tauri::{Emitter, Manager};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2BasicAuthenticationRequestedEventArgs, ICoreWebView2Controller,
     ICoreWebView2Deferral, ICoreWebView2NavigationCompletedEventArgs2,
-    ICoreWebView2ServerCertificateErrorDetectedEventArgs, ICoreWebView2_10,
-    ICoreWebView2_14, COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    ICoreWebView2ServerCertificateErrorDetectedEventArgs, ICoreWebView2_10, ICoreWebView2_14,
+    COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
     COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
@@ -116,7 +121,10 @@ pub fn add_binding() -> CdpMessage {
 }
 
 pub fn remove_binding() -> CdpMessage {
-    ("Runtime.removeBinding", json!({ "name": BINDING_NAME }).to_string())
+    (
+        "Runtime.removeBinding",
+        json!({ "name": BINDING_NAME }).to_string(),
+    )
 }
 
 pub fn remove_broker_script(identifier: &str) -> CdpMessage {
@@ -151,7 +159,9 @@ pub fn evaluate_in_context(expression: &str, context_id: i64) -> CdpMessage {
 /// Page.getFrameTree result -> main frame id.
 pub fn parse_frame_tree_main_id(result: &str) -> Option<String> {
     let value: Value = serde_json::from_str(result).ok()?;
-    value["frameTree"]["frame"]["id"].as_str().map(str::to_string)
+    value["frameTree"]["frame"]["id"]
+        .as_str()
+        .map(str::to_string)
 }
 
 /// Page.createIsolatedWorld result -> execution context id.
@@ -164,8 +174,8 @@ pub fn parse_created_world_context(result: &str) -> Option<i64> {
 /// output (a string comes back JSON-quoted, undefined as "null"), so callers can use
 /// crate::browser::picker::unwrap_eval_json exactly as for the page world.
 pub fn parse_evaluate_response(result: &str) -> Result<String, String> {
-    let value: Value =
-        serde_json::from_str(result).map_err(|error| format!("bad Runtime.evaluate reply: {error}"))?;
+    let value: Value = serde_json::from_str(result)
+        .map_err(|error| format!("bad Runtime.evaluate reply: {error}"))?;
     if let Some(details) = value.get("exceptionDetails") {
         let message = details["exception"]["description"]
             .as_str()
@@ -195,7 +205,10 @@ pub fn accept_binding_call(params: &str, main_contexts: &[i64]) -> Option<String
     if value["name"].as_str() != Some(BINDING_NAME) {
         return None;
     }
-    if !value["executionContextId"].as_i64().is_some_and(|id| main_contexts.contains(&id)) {
+    if !value["executionContextId"]
+        .as_i64()
+        .is_some_and(|id| main_contexts.contains(&id))
+    {
         return None;
     }
     value["payload"].as_str().map(str::to_string)
@@ -370,8 +383,11 @@ pub fn accelerator_outcome(
     virtual_key: u32,
     mods: WinModifiers,
 ) -> AcceleratorOutcome {
-    let up = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP.0 || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP.0;
-    let control = [VK_CONTROL.0, VK_LCONTROL.0, VK_RCONTROL.0].map(u32::from).contains(&virtual_key);
+    let up = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP.0
+        || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP.0;
+    let control = [VK_CONTROL.0, VK_LCONTROL.0, VK_RCONTROL.0]
+        .map(u32::from)
+        .contains(&virtual_key);
     if up && control {
         return AcceleratorOutcome::Notify(crate::browser::bridge::keys::CONTROL_RELEASED_ACTION);
     }
@@ -422,14 +438,22 @@ pub(crate) type Done<T> = Box<dyn FnOnce(T)>;
 type CdpDoneSlot = Rc<RefCell<Option<Done<Result<String, String>>>>>;
 
 /// Calls one CDP method; done gets the result JSON or an error string exactly once.
-pub(crate) fn cdp_call(core: &ICoreWebView2, message: CdpMessage, done: Done<Result<String, String>>) {
+pub(crate) fn cdp_call(
+    core: &ICoreWebView2,
+    message: CdpMessage,
+    done: Done<Result<String, String>>,
+) {
     let (method, params) = message;
     let slot: CdpDoneSlot = Rc::new(RefCell::new(Some(done)));
     let handler_slot = Rc::clone(&slot);
     let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
         move |result: windows::core::Result<()>, json: String| {
             if let Some(done) = handler_slot.borrow_mut().take() {
-                done(result.map(|()| json).map_err(|error| format!("{method}: {error}")));
+                done(
+                    result
+                        .map(|()| json)
+                        .map_err(|error| format!("{method}: {error}")),
+                );
             }
             Ok(())
         },
@@ -500,7 +524,11 @@ struct Installed {
 
 impl Installed {
     fn set_kind(&self, kind: TrustedBridgeKind) {
-        if let Err(error) = self.ctx.manager.set_trusted_bridge(&self.ctx.browser_id, kind) {
+        if let Err(error) = self
+            .ctx
+            .manager
+            .set_trusted_bridge(&self.ctx.browser_id, kind)
+        {
             tracing::debug!(browser_id = %self.ctx.browser_id, %error, "trusted bridge kind not recorded (tab gone)");
         }
     }
@@ -530,7 +558,9 @@ impl Installed {
                     core,
                     Box::new(move |outcome: ProbeOutcome| {
                         let reason = match outcome {
-                            ProbeOutcome::Leaked => "typeof __ferryxTrusted is not undefined in the page world",
+                            ProbeOutcome::Leaked => {
+                                "typeof __ferryxTrusted is not undefined in the page world"
+                            }
                             _ => "the leak probe failed twice without a verdict",
                         };
                         this.drive(&next_core, outcome.event(), reason);
@@ -543,14 +573,18 @@ impl Installed {
                 cdp_call(
                     core,
                     add_broker_script(TRUSTED_BROKER_SCRIPT),
-                    Box::new(move |result| match result.map(|json| parse_script_identifier(&json)) {
-                        Ok(Some(id)) => this.drive(&next_core, CdpBridgeEvent::BrokerRegistered(id), ""),
-                        Ok(None) => this.drive(
-                            &next_core,
-                            CdpBridgeEvent::Failed,
-                            "Page.addScriptToEvaluateOnNewDocument returned no identifier",
-                        ),
-                        Err(error) => this.drive(&next_core, CdpBridgeEvent::Failed, &error),
+                    Box::new(move |result| {
+                        match result.map(|json| parse_script_identifier(&json)) {
+                            Ok(Some(id)) => {
+                                this.drive(&next_core, CdpBridgeEvent::BrokerRegistered(id), "")
+                            }
+                            Ok(None) => this.drive(
+                                &next_core,
+                                CdpBridgeEvent::Failed,
+                                "Page.addScriptToEvaluateOnNewDocument returned no identifier",
+                            ),
+                            Err(error) => this.drive(&next_core, CdpBridgeEvent::Failed, &error),
+                        }
                     }),
                 );
             }
@@ -618,7 +652,9 @@ impl Installed {
                         return;
                     }
                 };
-                with_world(&this.label, |world| world.tracker.on_world_created(&frame, context));
+                with_world(&this.label, |world| {
+                    world.tracker.on_world_created(&frame, context)
+                });
                 // A downgrade may have landed while createIsolatedWorld was in flight; a
                 // broker injected now would find the binding and cancel clicks nobody accepts.
                 if !with_world(&this.label, |world| world.life.is_isolated()).unwrap_or(false) {
@@ -645,15 +681,16 @@ fn subscribe(
     mut on_event: impl FnMut(Option<ICoreWebView2>, &str) + 'static,
 ) -> windows::core::Result<()> {
     let receiver = unsafe { core.GetDevToolsProtocolEventReceiver(&HSTRING::from(event)) }?;
-    let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |sender, args| {
-        let Some(args) = args else {
-            return Ok(());
-        };
-        let mut raw = PWSTR::null();
-        unsafe { args.ParameterObjectAsJson(&mut raw) }?;
-        on_event(sender, &take_pwstr(raw));
-        Ok(())
-    }));
+    let handler =
+        DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut raw = PWSTR::null();
+            unsafe { args.ParameterObjectAsJson(&mut raw) }?;
+            on_event(sender, &take_pwstr(raw));
+            Ok(())
+        }));
     let mut token = 0i64;
     unsafe { receiver.add_DevToolsProtocolEventReceived(&handler, &mut token) }
 }
@@ -670,39 +707,51 @@ fn register_cdp_events(core: &ICoreWebView2, installed: &Installed) -> windows::
         })
         .unwrap_or_default();
         match accept_binding_call(params, &main) {
-            Some(payload) => (this.ctx.sink)(&this.ctx.browser_id, &payload, Attestation::IsolatedWorld),
-            None => tracing::warn!(browser_id = %this.ctx.browser_id, "dropped a binding call outside the main-frame ferryx-bridge world"),
+            Some(payload) => {
+                (this.ctx.sink)(&this.ctx.browser_id, &payload, Attestation::IsolatedWorld)
+            }
+            None => {
+                tracing::warn!(browser_id = %this.ctx.browser_id, "dropped a binding call outside the main-frame ferryx-bridge world")
+            }
         }
     })?;
 
     let this = installed.clone();
-    subscribe(core, "Runtime.executionContextCreated", move |sender, params| {
-        let (reprobe, disarm) = with_world(&this.label, |world| {
-            let main = world.tracker.on_context_created(params);
-            // A main-frame document that committed after the downgrade but before CDP
-            // processed Runtime.removeBinding may still get the binding and the broker.
-            let disarm = if main && world.life.is_downgraded() {
-                world.tracker.main_context()
-            } else {
-                None
-            };
-            (main && world.life.is_isolated(), disarm)
-        })
-        .unwrap_or((false, None));
-        if let (Some(context), Some(core)) = (disarm, sender.as_ref()) {
-            this.run(core, CdpBridgeCommand::DisarmBroker(context));
-        }
-        // Every new main-frame document re-checks that the binding stayed out of the page
-        // (MainWorldCreated -> RunLeakProbe, with one retry on a probe error).
-        if let (true, Some(core)) = (reprobe, sender) {
-            this.drive(&core, CdpBridgeEvent::MainWorldCreated, "");
-        }
-    })?;
+    subscribe(
+        core,
+        "Runtime.executionContextCreated",
+        move |sender, params| {
+            let (reprobe, disarm) = with_world(&this.label, |world| {
+                let main = world.tracker.on_context_created(params);
+                // A main-frame document that committed after the downgrade but before CDP
+                // processed Runtime.removeBinding may still get the binding and the broker.
+                let disarm = if main && world.life.is_downgraded() {
+                    world.tracker.main_context()
+                } else {
+                    None
+                };
+                (main && world.life.is_isolated(), disarm)
+            })
+            .unwrap_or((false, None));
+            if let (Some(context), Some(core)) = (disarm, sender.as_ref()) {
+                this.run(core, CdpBridgeCommand::DisarmBroker(context));
+            }
+            // Every new main-frame document re-checks that the binding stayed out of the page
+            // (MainWorldCreated -> RunLeakProbe, with one retry on a probe error).
+            if let (true, Some(core)) = (reprobe, sender) {
+                this.drive(&core, CdpBridgeEvent::MainWorldCreated, "");
+            }
+        },
+    )?;
 
     let label = installed.label.clone();
-    subscribe(core, "Runtime.executionContextDestroyed", move |_, params| {
-        with_world(&label, |world| world.tracker.on_context_destroyed(params));
-    })?;
+    subscribe(
+        core,
+        "Runtime.executionContextDestroyed",
+        move |_, params| {
+            with_world(&label, |world| world.tracker.on_context_destroyed(params));
+        },
+    )?;
 
     let label = installed.label.clone();
     subscribe(core, "Runtime.executionContextsCleared", move |_, _| {
@@ -766,7 +815,12 @@ fn register_accelerators<R: tauri::Runtime>(
         unsafe { args.VirtualKey(&mut virtual_key) }?;
         let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
         unsafe { args.PhysicalKeyStatus(&mut status) }?;
-        match accelerator_outcome(kind.0, status.WasKeyDown.as_bool(), virtual_key, read_modifiers()) {
+        match accelerator_outcome(
+            kind.0,
+            status.WasKeyDown.as_bool(),
+            virtual_key,
+            read_modifiers(),
+        ) {
             AcceleratorOutcome::Ignore => {}
             AcceleratorOutcome::Swallow => unsafe { args.SetHandled(true) }?,
             AcceleratorOutcome::Notify(action) => {
@@ -796,7 +850,10 @@ fn register_accelerators<R: tauri::Runtime>(
 }
 
 /// Observe only: never SetCancel/SetHandled; wry's own handlers keep deciding (design 3.3).
-fn register_user_initiated_observers(core: &ICoreWebView2, ctx: &BridgeInstallCtx) -> windows::core::Result<()> {
+fn register_user_initiated_observers(
+    core: &ICoreWebView2,
+    ctx: &BridgeInstallCtx,
+) -> windows::core::Result<()> {
     let record = {
         let manager = Arc::clone(&ctx.manager);
         let browser_id = ctx.browser_id.clone();
@@ -880,7 +937,9 @@ fn finish_challenge(id: &str, answer: BrowserChallengeAnswer) {
                     response.SetPassword(&HSTRING::from(password.as_str()))
                 })(),
                 // The server's 401 page stands.
-                BrowserChallengeAnswer::Proceed | BrowserChallengeAnswer::Cancel => unsafe { args.SetCancel(true) },
+                BrowserChallengeAnswer::Proceed | BrowserChallengeAnswer::Cancel => unsafe {
+                    args.SetCancel(true)
+                },
             };
             (answered, deferral)
         }
@@ -905,7 +964,10 @@ fn ask_user<R: tauri::Runtime>(
     PENDING_REQUESTS.with_borrow_mut(|requests| requests.insert(id.clone(), pending));
     manager.mark_load_answered(&ask.browser_id);
     let runner = app.clone();
-    let closed = BrowserChallengeClosed { browser_id: ask.browser_id.clone(), challenge_id: id.clone() };
+    let closed = BrowserChallengeClosed {
+        browser_id: ask.browser_id.clone(),
+        challenge_id: id.clone(),
+    };
     manager.wait_for_challenge_answer(&ask, move |answer| {
         let _ = runner.emit(BROWSER_CHALLENGE_CLOSED_EVENT, &closed);
         if let Err(error) = runner.run_on_main_thread(move || finish_challenge(&id, answer)) {
@@ -973,13 +1035,22 @@ fn history_flags(core: &ICoreWebView2) -> windows::core::Result<(bool, bool)> {
 }
 
 /// Moves the guest's own history one step. False when the engine has no entry that way.
-pub(crate) fn history_step(platform: &tauri::webview::PlatformWebview, forward: bool) -> Result<bool, String> {
+pub(crate) fn history_step(
+    platform: &tauri::webview::PlatformWebview,
+    forward: bool,
+) -> Result<bool, String> {
     (|| -> windows::core::Result<bool> {
         let core = unsafe { platform.controller().CoreWebView2() }?;
         let (back, ahead) = history_flags(&core)?;
         let can_move = if forward { ahead } else { back };
         if can_move {
-            unsafe { if forward { core.GoForward() } else { core.GoBack() } }?;
+            unsafe {
+                if forward {
+                    core.GoForward()
+                } else {
+                    core.GoBack()
+                }
+            }?;
         }
         Ok(can_move)
     })()
@@ -987,7 +1058,10 @@ pub(crate) fn history_step(platform: &tauri::webview::PlatformWebview, forward: 
 }
 
 /// Starts a cache-bypassing reload; `on_error` hears any failure, now or from the CDP reply.
-pub(crate) fn hard_reload(platform: &tauri::webview::PlatformWebview, on_error: Box<dyn FnOnce(String) + Send>) {
+pub(crate) fn hard_reload(
+    platform: &tauri::webview::PlatformWebview,
+    on_error: Box<dyn FnOnce(String) + Send>,
+) {
     match unsafe { platform.controller().CoreWebView2() } {
         Ok(core) => cdp_call(
             &core,
@@ -1025,7 +1099,9 @@ fn register_navigation_observers<R: tauri::Runtime>(
         unsafe { args.Cancel(&mut cancelled) }?;
         let mut uri = PWSTR::null();
         unsafe { args.Uri(&mut uri) }?;
-        starting_in_flight.borrow_mut().started(id, take_pwstr(uri), cancelled.as_bool());
+        starting_in_flight
+            .borrow_mut()
+            .started(id, take_pwstr(uri), cancelled.as_bool());
         Ok(())
     }));
     let mut token = 0i64;
@@ -1063,10 +1139,15 @@ fn register_navigation_observers<R: tauri::Runtime>(
         let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
         unsafe { args.WebErrorStatus(&mut status) }?;
         // An HTTP error page the server sent also completes with IsSuccess false.
-        let http_status = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>().ok().and_then(|args| {
-            let mut code = 0i32;
-            unsafe { args.HttpStatusCode(&mut code) }.ok().map(|()| code)
-        });
+        let http_status = args
+            .cast::<ICoreWebView2NavigationCompletedEventArgs2>()
+            .ok()
+            .and_then(|args| {
+                let mut code = 0i32;
+                unsafe { args.HttpStatusCode(&mut code) }
+                    .ok()
+                    .map(|()| code)
+            });
         if let Some(code) = map_webview2_error(status.0, http_status) {
             if let Ok(state) = manager.fail_load(&browser_id, code, failed_uri.as_deref()) {
                 manager.notify_state(&state);
@@ -1086,9 +1167,15 @@ fn register_navigation_observers<R: tauri::Runtime>(
             return Ok(());
         };
         let (back, forward) = history_flags(&core)?;
-        if let Ok(state) =
-            manager.update_navigation_state(&browser_id, None, None, None, Some(back), Some(forward), None)
-        {
+        if let Ok(state) = manager.update_navigation_state(
+            &browser_id,
+            None,
+            None,
+            None,
+            Some(back),
+            Some(forward),
+            None,
+        ) {
             manager.notify_state(&state);
         }
         Ok(())
@@ -1113,7 +1200,9 @@ fn register_navigation_observers<R: tauri::Runtime>(
         let mut uri = PWSTR::null();
         unsafe { core.Source(&mut uri) }?;
         let url = Some(take_pwstr(uri)).filter(|url| !url.is_empty());
-        if let Ok(state) = manager.update_navigation_state(&browser_id, url, None, Some(false), None, None, None) {
+        if let Ok(state) =
+            manager.update_navigation_state(&browser_id, url, None, Some(false), None, None, None)
+        {
             manager.notify_state(&state);
         }
         Ok(())
@@ -1126,29 +1215,37 @@ fn register_navigation_observers<R: tauri::Runtime>(
             let manager = Arc::clone(&ctx.manager);
             let browser_id = ctx.browser_id.clone();
             let app = app.clone();
-            let certificate = ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_, args| {
-                let Some(args) = args else {
-                    return Ok(());
-                };
-                let mut uri = PWSTR::null();
-                unsafe { args.RequestUri(&mut uri) }?;
-                let uri = take_pwstr(uri);
-                let deferral = unsafe { args.GetDeferral() }?;
-                let ask = BrowserChallenge {
-                    browser_id: browser_id.clone(),
-                    challenge_id: challenge_id(&browser_id),
-                    kind: BrowserChallengeKind::Certificate,
-                    host: challenge_host(&uri),
-                    realm: None,
-                    detail: None,
-                };
-                ask_user(&app, &manager, ask, PendingRequest::Certificate { args, deferral });
-                Ok(())
-            }));
+            let certificate =
+                ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut uri = PWSTR::null();
+                    unsafe { args.RequestUri(&mut uri) }?;
+                    let uri = take_pwstr(uri);
+                    let deferral = unsafe { args.GetDeferral() }?;
+                    let ask = BrowserChallenge {
+                        browser_id: browser_id.clone(),
+                        challenge_id: challenge_id(&browser_id),
+                        kind: BrowserChallengeKind::Certificate,
+                        host: challenge_host(&uri),
+                        realm: None,
+                        detail: None,
+                    };
+                    ask_user(
+                        &app,
+                        &manager,
+                        ask,
+                        PendingRequest::Certificate { args, deferral },
+                    );
+                    Ok(())
+                }));
             let mut token = 0i64;
             unsafe { core.add_ServerCertificateErrorDetected(&certificate, &mut token) }?;
         }
-        Err(error) => tracing::warn!(browser_id = %ctx.browser_id, %error, "this WebView2 runtime reports no certificate errors; they show as load errors"),
+        Err(error) => {
+            tracing::warn!(browser_id = %ctx.browser_id, %error, "this WebView2 runtime reports no certificate errors; they show as load errors")
+        }
     }
 
     match core.cast::<ICoreWebView2_10>() {
@@ -1156,32 +1253,40 @@ fn register_navigation_observers<R: tauri::Runtime>(
             let manager = Arc::clone(&ctx.manager);
             let browser_id = ctx.browser_id.clone();
             let app = app.clone();
-            let credentials = BasicAuthenticationRequestedEventHandler::create(Box::new(move |_, args| {
-                let Some(args) = args else {
-                    return Ok(());
-                };
-                let mut uri = PWSTR::null();
-                unsafe { args.Uri(&mut uri) }?;
-                let uri = take_pwstr(uri);
-                let mut header = PWSTR::null();
-                unsafe { args.Challenge(&mut header) }?;
-                let header = take_pwstr(header);
-                let deferral = unsafe { args.GetDeferral() }?;
-                let ask = BrowserChallenge {
-                    browser_id: browser_id.clone(),
-                    challenge_id: challenge_id(&browser_id),
-                    kind: BrowserChallengeKind::Credentials,
-                    host: challenge_host(&uri),
-                    realm: auth_header_realm(&header),
-                    detail: None,
-                };
-                ask_user(&app, &manager, ask, PendingRequest::Credentials { args, deferral });
-                Ok(())
-            }));
+            let credentials =
+                BasicAuthenticationRequestedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut uri = PWSTR::null();
+                    unsafe { args.Uri(&mut uri) }?;
+                    let uri = take_pwstr(uri);
+                    let mut header = PWSTR::null();
+                    unsafe { args.Challenge(&mut header) }?;
+                    let header = take_pwstr(header);
+                    let deferral = unsafe { args.GetDeferral() }?;
+                    let ask = BrowserChallenge {
+                        browser_id: browser_id.clone(),
+                        challenge_id: challenge_id(&browser_id),
+                        kind: BrowserChallengeKind::Credentials,
+                        host: challenge_host(&uri),
+                        realm: auth_header_realm(&header),
+                        detail: None,
+                    };
+                    ask_user(
+                        &app,
+                        &manager,
+                        ask,
+                        PendingRequest::Credentials { args, deferral },
+                    );
+                    Ok(())
+                }));
             let mut token = 0i64;
             unsafe { core.add_BasicAuthenticationRequested(&credentials, &mut token) }?;
         }
-        Err(error) => tracing::warn!(browser_id = %ctx.browser_id, %error, "this WebView2 runtime has no HTTP auth event; WebView2 keeps its own prompt"),
+        Err(error) => {
+            tracing::warn!(browser_id = %ctx.browser_id, %error, "this WebView2 runtime has no HTTP auth event; WebView2 keeps its own prompt")
+        }
     }
     Ok(())
 }
@@ -1224,7 +1329,10 @@ pub(crate) fn install<R: tauri::Runtime>(
 ) -> TrustedBridgeKind {
     let label = webview.label().to_string();
     WORLDS.lock().insert(label.clone(), WorldState::default());
-    let installed = Installed { label: label.clone(), ctx: ctx.clone() };
+    let installed = Installed {
+        label: label.clone(),
+        ctx: ctx.clone(),
+    };
     let app = webview.app_handle().clone();
     if let Err(error) = webview.with_webview(move |platform| {
         install_on_ui_thread(platform.controller(), app, installed);
@@ -1237,7 +1345,10 @@ pub(crate) fn install<R: tauri::Runtime>(
 
 /// A page-world new-document script (no `worldName`), for [`add_page_document_start_script`].
 pub fn add_page_script(source: &str) -> CdpMessage {
-    ("Page.addScriptToEvaluateOnNewDocument", json!({ "source": source }).to_string())
+    (
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({ "source": source }).to_string(),
+    )
 }
 
 /// Adds `script` to the page world of every later document over CDP. `done` hears the CDP
@@ -1303,23 +1414,27 @@ pub(crate) async fn eval_in_world<R: tauri::Runtime>(
     let message = evaluate_in_context(&script, context_id);
     let (sender, receiver) = tokio::sync::oneshot::channel::<Result<String, String>>();
     webview
-        .with_webview(move |platform| match unsafe { platform.controller().CoreWebView2() } {
-            Ok(core) => cdp_call(
-                &core,
-                message,
-                Box::new(move |result| {
-                    let _ = sender.send(result.and_then(|json| parse_evaluate_response(&json)));
-                }),
-            ),
-            Err(error) => {
-                let _ = sender.send(Err(error.to_string()));
-            }
-        })
+        .with_webview(
+            move |platform| match unsafe { platform.controller().CoreWebView2() } {
+                Ok(core) => cdp_call(
+                    &core,
+                    message,
+                    Box::new(move |result| {
+                        let _ = sender.send(result.and_then(|json| parse_evaluate_response(&json)));
+                    }),
+                ),
+                Err(error) => {
+                    let _ = sender.send(Err(error.to_string()));
+                }
+            },
+        )
         .map_err(|error| BrowserError::AutomationFailed(error.to_string()))?;
     tokio::time::timeout(std::time::Duration::from_secs(5), receiver)
         .await
         .map_err(|_| BrowserError::AutomationFailed("isolated-world evaluation timed out".into()))?
-        .map_err(|_| BrowserError::AutomationFailed("isolated-world evaluation was cancelled".into()))?
+        .map_err(|_| {
+            BrowserError::AutomationFailed("isolated-world evaluation was cancelled".into())
+        })?
         .map_err(BrowserError::AutomationFailed)
 }
 
@@ -1331,8 +1446,18 @@ mod tests {
     const SYSTEM_KEY_DOWN: i32 = COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN.0;
     const KEY_UP: i32 = COREWEBVIEW2_KEY_EVENT_KIND_KEY_UP.0;
     const SYSTEM_KEY_UP: i32 = COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_UP.0;
-    const CTRL: WinModifiers = WinModifiers { ctrl: true, alt: false, shift: false, win: false };
-    const ALT: WinModifiers = WinModifiers { ctrl: false, alt: true, shift: false, win: false };
+    const CTRL: WinModifiers = WinModifiers {
+        ctrl: true,
+        alt: false,
+        shift: false,
+        win: false,
+    };
+    const ALT: WinModifiers = WinModifiers {
+        ctrl: false,
+        alt: true,
+        shift: false,
+        win: false,
+    };
 
     #[test]
     fn virtual_keys_map_to_physical_keys() {
@@ -1359,16 +1484,43 @@ mod tests {
         assert_eq!(chord(0x57, CTRL), Some("tab-close"));
         assert_eq!(chord(0x54, CTRL), Some("tab-new-browser"));
         assert_eq!(chord(0x4C, CTRL), Some("focus-address"));
-        assert_eq!(chord(0x54, WinModifiers { shift: true, ..CTRL }), Some("tab-reopen-closed"));
+        assert_eq!(
+            chord(
+                0x54,
+                WinModifiers {
+                    shift: true,
+                    ..CTRL
+                }
+            ),
+            Some("tab-reopen-closed")
+        );
         assert_eq!(chord(0x31, ALT), Some("workspace-select-1"));
         assert_eq!(chord(0x33, CTRL), Some("tab-select-3"));
         assert_eq!(chord(0x09, CTRL), Some("tab-next"));
-        assert_eq!(chord(0x09, WinModifiers { shift: true, ..CTRL }), Some("tab-previous"));
+        assert_eq!(
+            chord(
+                0x09,
+                WinModifiers {
+                    shift: true,
+                    ..CTRL
+                }
+            ),
+            Some("tab-previous")
+        );
         assert_eq!(chord(0x22, CTRL), Some("tab-next"));
         // AltGr arrives as Ctrl+Alt and must never be a chord.
         assert_eq!(chord(0x57, WinModifiers { alt: true, ..CTRL }), None);
         // The Windows key is not the primary modifier on Windows.
-        assert_eq!(chord(0x57, WinModifiers { win: true, ..WinModifiers::default() }), None);
+        assert_eq!(
+            chord(
+                0x57,
+                WinModifiers {
+                    win: true,
+                    ..WinModifiers::default()
+                }
+            ),
+            None
+        );
         assert_eq!(chord(0x57, WinModifiers::default()), None);
         // Ctrl+R is self-scoped and stays on the page route.
         assert_eq!(chord(0x52, CTRL), None);
@@ -1376,13 +1528,22 @@ mod tests {
 
     #[test]
     fn accelerator_emits_once_and_swallows_repeats() {
-        assert_eq!(accelerator_outcome(KEY_DOWN, false, 0x57, CTRL), AcceleratorOutcome::Emit("tab-close"));
-        assert_eq!(accelerator_outcome(KEY_DOWN, true, 0x57, CTRL), AcceleratorOutcome::Swallow);
+        assert_eq!(
+            accelerator_outcome(KEY_DOWN, false, 0x57, CTRL),
+            AcceleratorOutcome::Emit("tab-close")
+        );
+        assert_eq!(
+            accelerator_outcome(KEY_DOWN, true, 0x57, CTRL),
+            AcceleratorOutcome::Swallow
+        );
         assert_eq!(
             accelerator_outcome(SYSTEM_KEY_DOWN, false, 0x31, ALT),
             AcceleratorOutcome::Emit("workspace-select-1")
         );
-        assert_eq!(accelerator_outcome(KEY_UP, false, 0x57, CTRL), AcceleratorOutcome::Ignore);
+        assert_eq!(
+            accelerator_outcome(KEY_UP, false, 0x57, CTRL),
+            AcceleratorOutcome::Ignore
+        );
         // Releasing Control (generic, left or right; plain or system key-up) commits the switcher
         // and is never consumed; pressing it is not a chord.
         for vk in [0x11, 0xA2, 0xA3] {
@@ -1392,28 +1553,52 @@ mod tests {
                     AcceleratorOutcome::Notify("control-released")
                 );
             }
-            assert_eq!(accelerator_outcome(KEY_DOWN, false, vk, CTRL), AcceleratorOutcome::Ignore);
+            assert_eq!(
+                accelerator_outcome(KEY_DOWN, false, vk, CTRL),
+                AcceleratorOutcome::Ignore
+            );
         }
-        assert_eq!(accelerator_outcome(3, false, 0x31, ALT), AcceleratorOutcome::Ignore);
-        assert_eq!(accelerator_outcome(KEY_DOWN, false, VK_PROCESSKEY, CTRL), AcceleratorOutcome::Ignore);
-        assert_eq!(accelerator_outcome(KEY_DOWN, false, 0x41, CTRL), AcceleratorOutcome::Ignore);
-        assert_eq!(accelerator_outcome(KEY_DOWN, true, 0x41, CTRL), AcceleratorOutcome::Ignore);
+        assert_eq!(
+            accelerator_outcome(3, false, 0x31, ALT),
+            AcceleratorOutcome::Ignore
+        );
+        assert_eq!(
+            accelerator_outcome(KEY_DOWN, false, VK_PROCESSKEY, CTRL),
+            AcceleratorOutcome::Ignore
+        );
+        assert_eq!(
+            accelerator_outcome(KEY_DOWN, false, 0x41, CTRL),
+            AcceleratorOutcome::Ignore
+        );
+        assert_eq!(
+            accelerator_outcome(KEY_DOWN, true, 0x41, CTRL),
+            AcceleratorOutcome::Ignore
+        );
     }
 
     #[test]
     fn cdp_builders_produce_the_documented_messages() {
         let (method, params) = page_reload_ignore_cache();
         assert_eq!(method, "Page.reload");
-        assert_eq!(serde_json::from_str::<Value>(&params).unwrap(), json!({ "ignoreCache": true }));
+        assert_eq!(
+            serde_json::from_str::<Value>(&params).unwrap(),
+            json!({ "ignoreCache": true })
+        );
 
         let (method, params) = add_page_script("SRC");
         assert_eq!(method, "Page.addScriptToEvaluateOnNewDocument");
-        assert_eq!(serde_json::from_str::<Value>(&params).unwrap(), json!({ "source": "SRC" }));
+        assert_eq!(
+            serde_json::from_str::<Value>(&params).unwrap(),
+            json!({ "source": "SRC" })
+        );
 
         let (method, params) = add_broker_script("SRC");
         assert_eq!(method, "Page.addScriptToEvaluateOnNewDocument");
         let value: Value = serde_json::from_str(&params).unwrap();
-        assert_eq!(value, json!({ "source": "SRC", "worldName": "ferryx-bridge" }));
+        assert_eq!(
+            value,
+            json!({ "source": "SRC", "worldName": "ferryx-bridge" })
+        );
 
         let (method, params) = add_binding();
         assert_eq!(method, "Runtime.addBinding");
@@ -1424,11 +1609,17 @@ mod tests {
 
         let (method, params) = remove_binding();
         assert_eq!(method, "Runtime.removeBinding");
-        assert_eq!(serde_json::from_str::<Value>(&params).unwrap(), json!({ "name": "__ferryxTrusted" }));
+        assert_eq!(
+            serde_json::from_str::<Value>(&params).unwrap(),
+            json!({ "name": "__ferryxTrusted" })
+        );
 
         let (method, params) = remove_broker_script("12");
         assert_eq!(method, "Page.removeScriptToEvaluateOnNewDocument");
-        assert_eq!(serde_json::from_str::<Value>(&params).unwrap(), json!({ "identifier": "12" }));
+        assert_eq!(
+            serde_json::from_str::<Value>(&params).unwrap(),
+            json!({ "identifier": "12" })
+        );
 
         let (method, params) = evaluate_in_context("1 + \"x\"", 42);
         assert_eq!(method, "Runtime.evaluate");
@@ -1457,21 +1648,38 @@ mod tests {
 
     #[test]
     fn evaluate_and_frame_tree_replies_parse() {
-        assert_eq!(parse_frame_tree_main_id(r#"{"frameTree":{"frame":{"id":"MAIN","loaderId":"L"}}}"#).as_deref(), Some("MAIN"));
+        assert_eq!(
+            parse_frame_tree_main_id(r#"{"frameTree":{"frame":{"id":"MAIN","loaderId":"L"}}}"#)
+                .as_deref(),
+            Some("MAIN")
+        );
         assert_eq!(parse_frame_tree_main_id("{}"), None);
-        assert_eq!(parse_created_world_context(r#"{"executionContextId":7}"#), Some(7));
+        assert_eq!(
+            parse_created_world_context(r#"{"executionContextId":7}"#),
+            Some(7)
+        );
         assert_eq!(
             parse_evaluate_response(r#"{"result":{"type":"string","value":"{\"a\":1}"}}"#).unwrap(),
             r#""{\"a\":1}""#
         );
         assert_eq!(
             crate::browser::picker::unwrap_eval_json(
-                &parse_evaluate_response(r#"{"result":{"type":"string","value":"armed"}}"#).unwrap()
+                &parse_evaluate_response(r#"{"result":{"type":"string","value":"armed"}}"#)
+                    .unwrap()
             ),
             "armed"
         );
-        assert_eq!(parse_evaluate_response(r#"{"result":{"type":"undefined"}}"#).unwrap(), "null");
-        assert_eq!(parse_evaluate_response(r#"{"result":{"type":"object","subtype":"null","value":null}}"#).unwrap(), "null");
+        assert_eq!(
+            parse_evaluate_response(r#"{"result":{"type":"undefined"}}"#).unwrap(),
+            "null"
+        );
+        assert_eq!(
+            parse_evaluate_response(
+                r#"{"result":{"type":"object","subtype":"null","value":null}}"#
+            )
+            .unwrap(),
+            "null"
+        );
         let error = parse_evaluate_response(
             r#"{"result":{"type":"object"},"exceptionDetails":{"text":"Uncaught","exception":{"description":"Error: no world"}}}"#,
         )
@@ -1543,13 +1751,26 @@ mod tests {
         assert!(!tracker.on_context_created(&created(60, WORLD_NAME, "SUB", false)));
         assert_eq!(tracker.main_context(), Some(45));
         assert_eq!(tracker.main_contexts(), &[45, 46, 51]);
-        let envelope = r#"{"v":1,"kind":"download","url":"http://127.0.0.1/download/ferryx-qa.txt"}"#;
-        let call = |ctx: i64| json!({ "name": BINDING_NAME, "payload": envelope, "executionContextId": ctx }).to_string();
+        let envelope =
+            r#"{"v":1,"kind":"download","url":"http://127.0.0.1/download/ferryx-qa.txt"}"#;
+        let call = |ctx: i64| {
+            json!({ "name": BINDING_NAME, "payload": envelope, "executionContextId": ctx })
+                .to_string()
+        };
         // The broker that saw the click runs in the first world: its call is the bridge's.
-        assert_eq!(accept_binding_call(&call(45), tracker.main_contexts()).as_deref(), Some(envelope));
-        assert_eq!(accept_binding_call(&call(51), tracker.main_contexts()).as_deref(), Some(envelope));
+        assert_eq!(
+            accept_binding_call(&call(45), tracker.main_contexts()).as_deref(),
+            Some(envelope)
+        );
+        assert_eq!(
+            accept_binding_call(&call(51), tracker.main_contexts()).as_deref(),
+            Some(envelope)
+        );
         // A subframe world is still refused.
-        assert_eq!(accept_binding_call(&call(60), tracker.main_contexts()), None);
+        assert_eq!(
+            accept_binding_call(&call(60), tracker.main_contexts()),
+            None
+        );
         tracker.on_context_destroyed(r#"{"executionContextId":45}"#);
         assert_eq!(tracker.main_context(), Some(46));
         // A new document starts over and asks for one re-probe.
@@ -1569,22 +1790,43 @@ mod tests {
             Some(envelope)
         );
         // Page world or subframe world context ids are dropped.
-        assert_eq!(accept_binding_call(&call(BINDING_NAME, 1, json!(envelope)), &[9]), None);
+        assert_eq!(
+            accept_binding_call(&call(BINDING_NAME, 1, json!(envelope)), &[9]),
+            None
+        );
         // No tracked context means nothing is trusted.
-        assert_eq!(accept_binding_call(&call(BINDING_NAME, 9, json!(envelope)), &[]), None);
+        assert_eq!(
+            accept_binding_call(&call(BINDING_NAME, 9, json!(envelope)), &[]),
+            None
+        );
         // Another binding name, a non-string payload, or garbage are dropped.
-        assert_eq!(accept_binding_call(&call("other", 9, json!(envelope)), &[9]), None);
-        assert_eq!(accept_binding_call(&call(BINDING_NAME, 9, json!({"v":1})), &[9]), None);
+        assert_eq!(
+            accept_binding_call(&call("other", 9, json!(envelope)), &[9]),
+            None
+        );
+        assert_eq!(
+            accept_binding_call(&call(BINDING_NAME, 9, json!({"v":1})), &[9]),
+            None
+        );
         assert_eq!(accept_binding_call("not json", &[9]), None);
     }
 
     /// N2: a same-document URL change ends loading only when no real navigation is running.
     #[test]
     fn source_change_clears_loading_only_with_no_navigation_in_flight() {
-        assert!(source_change_clears_loading(false, 0), "Back onto a pushState entry");
-        assert!(!source_change_clears_loading(false, 1), "pushState while a document loads");
+        assert!(
+            source_change_clears_loading(false, 0),
+            "Back onto a pushState entry"
+        );
+        assert!(
+            !source_change_clears_loading(false, 1),
+            "pushState while a document loads"
+        );
         assert!(!source_change_clears_loading(false, 2));
-        assert!(!source_change_clears_loading(true, 0), "a new document reports its own load");
+        assert!(
+            !source_change_clears_loading(true, 0),
+            "a new document reports its own load"
+        );
         assert!(!source_change_clears_loading(true, 1));
     }
 
@@ -1594,7 +1836,11 @@ mod tests {
     fn only_navigations_that_will_complete_stay_in_flight() {
         let mut in_flight = NavigationsInFlight::default();
         in_flight.started(1, "https://a.test/".into(), true);
-        assert_eq!(in_flight.len(), 0, "a cancelled navigation raises no completion");
+        assert_eq!(
+            in_flight.len(),
+            0,
+            "a cancelled navigation raises no completion"
+        );
         assert!(source_change_clears_loading(false, in_flight.len()));
 
         in_flight.started(2, "https://a.test/".into(), false);
@@ -1630,8 +1876,15 @@ mod tests {
         let mut in_flight = NavigationsInFlight::default();
         in_flight.started(9, "https://link.test/".into(), false);
         in_flight.started(9, "https://redirected.test/".into(), false);
-        assert_eq!(in_flight.completed(9).as_deref(), Some("https://redirected.test/"));
-        assert_eq!(in_flight.completed(9), None, "one completion per navigation");
+        assert_eq!(
+            in_flight.completed(9).as_deref(),
+            Some("https://redirected.test/")
+        );
+        assert_eq!(
+            in_flight.completed(9),
+            None,
+            "one completion per navigation"
+        );
         in_flight.started(10, "https://gone.test/".into(), false);
         in_flight.process_failed(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED);
         assert_eq!(in_flight.completed(10), None);

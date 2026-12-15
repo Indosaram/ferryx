@@ -842,16 +842,7 @@ impl Judge {
         let (outcome, result) = match answer {
             Ok(Ok(text)) => (std::borrow::Cow::Borrowed("ok"), Ok(text)),
             Ok(Err(crate::meta::mhc_fault::TurnFault::Supervisor(fault))) => {
-                // The breaker logged the unavailable model once when its window opened; each
-                // skipped call is not worth another warning.
-                if matches!(
-                    fault,
-                    crate::meta::mhc_fault::SupervisorFault::ModelUnavailable { .. }
-                ) {
-                    tracing::debug!(%fault, purpose = purpose.as_str(), "structured judge turn skipped: model unavailable");
-                } else {
-                    tracing::warn!(%fault, purpose = purpose.as_str(), "structured judge turn hit a supervisor engine fault");
-                }
+                tracing::warn!(%fault, purpose = purpose.as_str(), "structured judge turn hit a supervisor engine fault");
                 (
                     std::borrow::Cow::Owned(format!("fault:{}", fault.code())),
                     Err(GoalError::SupervisorFault(fault)),
@@ -1186,13 +1177,8 @@ impl Judge {
                 })
             })
         } else {
-            // No configured background model: the fallback turn runs on the default model.
-            let small = crate::model_policy::background_model();
-            tokio::time::timeout(
-                FALLBACK_TIMEOUT,
-                model.complete_with(&prompt, small.as_deref(), &[]),
-            )
-            .await
+            // The fallback turn names no model: mhc's default model runs it.
+            tokio::time::timeout(FALLBACK_TIMEOUT, model.complete_with(&prompt, None, &[])).await
         };
         let selected = match answer {
             Ok(Ok(text)) => parse_json_loose(&text).and_then(|value| {
@@ -1945,7 +1931,7 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
     }
 
     #[tokio::test]
-    async fn a_failed_jev_call_falls_back_to_a_small_model_json_turn_then_its_cap() {
+    async fn a_failed_jev_call_falls_back_to_a_default_model_json_turn_then_its_cap() {
         let pool = crate::storage::memory().await.unwrap();
         let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let judge = Judge::bare()
@@ -1964,10 +1950,8 @@ if [ "$mode" = "choice" ]; then echo hold; else echo 0.8; fi
         assert_eq!(choice, Choice::fallback("fyi"));
         let sent = prompts.lock().unwrap().clone();
         assert_eq!(sent.len(), 1);
-        assert!(sent[0].starts_with(&format!(
-            "{}|You are a strict JSON classifier",
-            crate::model_policy::background_model().unwrap_or_default()
-        )));
+        // No model named: mhc's default model answers.
+        assert!(sent[0].starts_with("|You are a strict JSON classifier"));
         assert!(sent[0].contains("\"options\":[\"owner_must_act\""));
         // The day's one fallback turn is used: the conservative answer, marked capped.
         let capped = judge

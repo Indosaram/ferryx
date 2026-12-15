@@ -408,8 +408,8 @@ impl MacosCompositorTarget {
                 NativeTerminalError::GpuPipelineError("Child view pointer is null".into())
             })?;
 
-        let raw_layer_ptr =
-            NonNull::new(Retained::into_raw(metal_layer) as *mut c_void).ok_or_else(|| {
+        let raw_layer_ptr = NonNull::new(Retained::into_raw(metal_layer) as *mut c_void)
+            .ok_or_else(|| {
                 NativeTerminalError::GpuPipelineError("Metal layer pointer is null".into())
             })?;
 
@@ -673,11 +673,13 @@ fn trace_revealed_view(view: &FerryxNativeTerminalView) {
                 "sublayerCount": count,
             })
         });
-        let window = view.window().map(|window| serde_json::json!({
-            "windowPtr": format!("{:p}", &*window),
-            "visible": window.isVisible(),
-            "miniaturized": window.isMiniaturized(),
-        }));
+        let window = view.window().map(|window| {
+            serde_json::json!({
+                "windowPtr": format!("{:p}", &*window),
+                "visible": window.isVisible(),
+                "miniaturized": window.isMiniaturized(),
+            })
+        });
         serde_json::json!({
             "viewPtr": format!("{view:p}"),
             "views": views,
@@ -704,7 +706,9 @@ impl Drop for MacosCompositorTarget {
         if let Some(mtm) = MainThreadMarker::new() {
             let _ = mtm;
             unsafe {
-                if let Some(view) = Retained::from_raw(raw_view_ptr as *mut FerryxNativeTerminalView) {
+                if let Some(view) =
+                    Retained::from_raw(raw_view_ptr as *mut FerryxNativeTerminalView)
+                {
                     view.removeFromSuperview();
                 }
                 let _ = Retained::from_raw(raw_layer_ptr as *mut CAMetalLayer);
@@ -712,7 +716,9 @@ impl Drop for MacosCompositorTarget {
         } else {
             // When dropping from a worker thread, dispatch removeFromSuperview and release to main queue.
             dispatch2::DispatchQueue::main().exec_async(move || unsafe {
-                if let Some(view) = Retained::from_raw(raw_view_ptr as *mut FerryxNativeTerminalView) {
+                if let Some(view) =
+                    Retained::from_raw(raw_view_ptr as *mut FerryxNativeTerminalView)
+                {
                     view.removeFromSuperview();
                 }
                 let _ = Retained::from_raw(raw_layer_ptr as *mut CAMetalLayer);

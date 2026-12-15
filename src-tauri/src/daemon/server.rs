@@ -13,15 +13,16 @@ use crate::agent_detect::OwnerProof;
 use crate::daemon::agent_state::{
     AgentState, AgentStateHub, AgentStateSubscription, IdentityCorrection,
 };
+#[cfg(any(unix, test))]
+use crate::daemon::protocol::DaemonSessionDetails;
+#[cfg(test)]
+use crate::daemon::protocol::TerminalStartup;
 use crate::daemon::protocol::{store_semantics, AgentProviderSessionKey, StoreSemantics};
 use crate::daemon::protocol::{
     AgentProviderSession, AgentStateReport, AgentStateReportLine, DaemonRemoteEvent,
-    DaemonRemoteStatus, DaemonRequest,
-    DaemonResponse, DaemonStreamMessage, HistorySegmentWire,
+    DaemonRemoteStatus, DaemonRequest, DaemonResponse, DaemonStreamMessage, HistorySegmentWire,
     DAEMON_PROTOCOL_VERSION,
 };
-#[cfg(any(unix, test))]
-use crate::daemon::protocol::DaemonSessionDetails;
 use crate::remote::auth::DevicePermission;
 use crate::remote::server::{start_remote_server, RemoteServerHandle};
 use crate::remote::state::{
@@ -30,8 +31,6 @@ use crate::remote::state::{
 use crate::session::{clear_session_from_path, load_session_from_path, save_session_to_path};
 use crate::terminal::{PtyManager, TerminalOutputHub, TerminalService};
 use crate::worktree::WorkspaceRegistry;
-#[cfg(test)]
-use crate::daemon::protocol::TerminalStartup;
 #[cfg(test)]
 use crate::worktree::WorktreeIdentity;
 use bytes::Bytes;
@@ -69,9 +68,13 @@ pub(crate) enum Target {
 impl Target {
     pub(crate) fn current() -> Self {
         #[cfg(unix)]
-        { Self::Unix }
+        {
+            Self::Unix
+        }
         #[cfg(not(unix))]
-        { Self::Windows }
+        {
+            Self::Windows
+        }
     }
 }
 
@@ -111,14 +114,18 @@ async fn rollback_transferred_readers<R, A, D>(
 where
     R: std::future::Future<Output = Result<(), String>>,
     A: std::future::Future<Output = Result<DaemonResponse, String>>,
-    D: std::future::Future<Output = Result<Option<super::handover_transaction::HandoverState>, String>>,
+    D: std::future::Future<
+        Output = Result<Option<super::handover_transaction::HandoverState>, String>,
+    >,
 {
     relinquish.await?;
     match abort().await {
         Ok(DaemonResponse::AbortHandoverOk) => Ok(()),
         response => match decision().await? {
             Some(super::handover_transaction::HandoverState::Active) => Ok(()),
-            _ => Err(format!("Abort decision is unconfirmed: {response:?}; predecessor must not resume")),
+            _ => Err(format!(
+                "Abort decision is unconfirmed: {response:?}; predecessor must not resume"
+            )),
         },
     }
 }
@@ -144,7 +151,9 @@ fn adopt_transferred_ownership(
         ));
     }
     let Some(workspace_id) = declared.workspace_id.as_deref().filter(|id| !id.is_empty()) else {
-        return Err(format!("Missing authoritative workspace owner of '{session_id}'"));
+        return Err(format!(
+            "Missing authoritative workspace owner of '{session_id}'"
+        ));
     };
     let Some(exported) = exported else {
         return Err(format!(
@@ -220,10 +229,7 @@ where
 /// Drops the ownership records a successor installed for sessions it handed back to the
 /// predecessor: a relinquished session must not leave this daemon claiming its workspace.
 #[cfg(any(unix, test))]
-fn release_adopted_ownership(
-    metadata: &RwLock<SessionMetaTable>,
-    session_ids: &[String],
-) {
+fn release_adopted_ownership(metadata: &RwLock<SessionMetaTable>, session_ids: &[String]) {
     let mut records = metadata.write();
     for session_id in session_ids {
         records.remove(session_id);
@@ -243,7 +249,10 @@ fn prompt_moved(
     if shown.len() >= PROMPT_MOVED_SESSIONS && !shown.contains_key(&observation.session_id) {
         shown.clear();
     }
-    shown.insert(observation.session_id.clone(), observation.prompt_id.clone());
+    shown.insert(
+        observation.session_id.clone(),
+        observation.prompt_id.clone(),
+    );
     true
 }
 
@@ -320,7 +329,10 @@ fn prompt_changed_event(frame: &str) -> Option<DaemonRemoteEvent> {
             payload,
         }),
         Ok(_) => {
-            tracing::warn!(frame, "agentPromptChanged frame is not an object; not relayed");
+            tracing::warn!(
+                frame,
+                "agentPromptChanged frame is not an object; not relayed"
+            );
             None
         }
         Err(error) => {
@@ -349,8 +361,13 @@ mod prompt_changed_event_tests {
     #[tokio::test]
     async fn ssh_no_mirror_ack_records_the_local_read_watermark() {
         let server = DaemonServer::new();
-        assert!(crate::remote::server::agent_control_service::acknowledge_read_episode(
-            &server.remote_state, "ssh-no-mirror", None));
+        assert!(
+            crate::remote::server::agent_control_service::acknowledge_read_episode(
+                &server.remote_state,
+                "ssh-no-mirror",
+                None
+            )
+        );
         assert!(server.remote_state.agent_events.read_state("ssh-no-mirror"));
     }
 
@@ -393,19 +410,22 @@ mod prompt_changed_event_tests {
     async fn a_published_prompt_change_reaches_the_desktop_event_stream() {
         let server = DaemonServer::new();
         let mut desktop = server.remote_event_tx.subscribe();
-        server.remote_state.agent_events.publish(crate::agent_control::events::ObservationDraft {
-            session_id: "relay-pane".into(),
-            state: crate::agent_control::AgentControlState::Blocked,
-            state_source: crate::agent_control::AgentStateSource::Screen,
-            tier: crate::agent_control::AgentTier::Screen,
-            prompt_id: Some("relay-prompt".into()),
-            kind: None,
-            screen_revision: Some("relay-rev".into()),
-            workspace_id: None,
-            outcome: None,
-            lease_expires_at_ms: None,
-            interrupted: false,
-        });
+        server
+            .remote_state
+            .agent_events
+            .publish(crate::agent_control::events::ObservationDraft {
+                session_id: "relay-pane".into(),
+                state: crate::agent_control::AgentControlState::Blocked,
+                state_source: crate::agent_control::AgentStateSource::Screen,
+                tier: crate::agent_control::AgentTier::Screen,
+                prompt_id: Some("relay-prompt".into()),
+                kind: None,
+                screen_revision: Some("relay-rev".into()),
+                workspace_id: None,
+                outcome: None,
+                lease_expires_at_ms: None,
+                interrupted: false,
+            });
         let event = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 match desktop.recv().await {
@@ -494,28 +514,44 @@ mod prompt_changed_event_tests {
 
     #[test]
     fn a_repaint_under_the_same_prompt_is_not_a_prompt_change() {
-        let observation = |prompt: Option<&str>, revision: &str| crate::agent_control::events::AgentObservation {
-            sequence: 1,
-            session_id: "s".into(),
-            state: crate::agent_control::AgentControlState::Blocked,
-            state_source: crate::agent_control::AgentStateSource::Screen,
-            tier: crate::agent_control::AgentTier::Screen,
-            prompt_id: prompt.map(str::to_string),
-            kind: None,
-            screen_revision: Some(revision.into()),
-            state_since_ms: None,
-            screen_changed_at_ms: None,
-            read: false,
-            completed_at_ms: None,
-            last_seen_at_ms: None,
-            lease_expires_at_ms: None,
-        };
+        let observation =
+            |prompt: Option<&str>, revision: &str| crate::agent_control::events::AgentObservation {
+                sequence: 1,
+                session_id: "s".into(),
+                state: crate::agent_control::AgentControlState::Blocked,
+                state_source: crate::agent_control::AgentStateSource::Screen,
+                tier: crate::agent_control::AgentTier::Screen,
+                prompt_id: prompt.map(str::to_string),
+                kind: None,
+                screen_revision: Some(revision.into()),
+                state_since_ms: None,
+                screen_changed_at_ms: None,
+                read: false,
+                completed_at_ms: None,
+                last_seen_at_ms: None,
+                lease_expires_at_ms: None,
+            };
         let mut shown = HashMap::new();
-        assert!(prompt_moved(&mut shown, &observation(Some("p"), "r1")), "a first prompt is news");
-        assert!(!prompt_moved(&mut shown, &observation(Some("p"), "r2")), "a repaint is not");
-        assert!(prompt_moved(&mut shown, &observation(Some("p~1"), "r2")), "a new occurrence is");
-        assert!(prompt_moved(&mut shown, &observation(None, "r3")), "the card leaving is");
-        assert!(!prompt_moved(&mut shown, &observation(None, "r4")), "a repaint with no card is not");
+        assert!(
+            prompt_moved(&mut shown, &observation(Some("p"), "r1")),
+            "a first prompt is news"
+        );
+        assert!(
+            !prompt_moved(&mut shown, &observation(Some("p"), "r2")),
+            "a repaint is not"
+        );
+        assert!(
+            prompt_moved(&mut shown, &observation(Some("p~1"), "r2")),
+            "a new occurrence is"
+        );
+        assert!(
+            prompt_moved(&mut shown, &observation(None, "r3")),
+            "the card leaving is"
+        );
+        assert!(
+            !prompt_moved(&mut shown, &observation(None, "r4")),
+            "a repaint with no card is not"
+        );
     }
 }
 
@@ -530,19 +566,28 @@ mod pane_reader_rollback_tests {
         let relinquished = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reader_state = relinquished.clone();
         let abort_state = relinquished.clone();
-        let rollback = rollback_transferred_readers(async move {
-            entered.send(()).unwrap();
-            released.await.unwrap();
-            reader_state.store(true, std::sync::atomic::Ordering::Release);
-            Ok(())
-        }, move || async move {
-            assert!(abort_state.load(std::sync::atomic::Ordering::Acquire));
-            Ok(DaemonResponse::AbortHandoverOk)
-        }, || async { Ok(None) });
-        let trigger = async move { started.await.unwrap(); release.send(()).unwrap(); };
+        let rollback = rollback_transferred_readers(
+            async move {
+                entered.send(()).unwrap();
+                released.await.unwrap();
+                reader_state.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            },
+            move || async move {
+                assert!(abort_state.load(std::sync::atomic::Ordering::Acquire));
+                Ok(DaemonResponse::AbortHandoverOk)
+            },
+            || async { Ok(None) },
+        );
+        let trigger = async move {
+            started.await.unwrap();
+            release.send(()).unwrap();
+        };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
             tokio::join!(rollback, trigger)
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         result.unwrap();
         assert!(relinquished.load(std::sync::atomic::Ordering::Acquire));
     }
@@ -577,8 +622,12 @@ mod pane_reader_rollback_tests {
 
     #[tokio::test]
     async fn pane_liveness_reader_rollback_failed_relinquish_never_sends_abort() {
-        let result = rollback_transferred_readers(async { Err("reader still owns handle".into()) },
-            || async { panic!("predecessor must remain frozen") }, || async { Ok(None) }).await;
+        let result = rollback_transferred_readers(
+            async { Err("reader still owns handle".into()) },
+            || async { panic!("predecessor must remain frozen") },
+            || async { Ok(None) },
+        )
+        .await;
         assert!(result.is_err());
     }
 
@@ -586,9 +635,12 @@ mod pane_reader_rollback_tests {
     async fn pane_liveness_reader_rollback_ambiguous_abort_never_confirms_resume() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("undecided.sock");
-        let result = rollback_transferred_readers(async { Ok(()) },
+        let result = rollback_transferred_readers(
+            async { Ok(()) },
             || async { Err("abort delivery ambiguous".into()) },
-            || async { HandoverManager::recorded_decision(&path) }).await;
+            || async { HandoverManager::recorded_decision(&path) },
+        )
+        .await;
         assert!(result.is_err());
     }
 
@@ -598,11 +650,21 @@ mod pane_reader_rollback_tests {
         let path = root.path().join("legacy.sock");
         let identity = path.to_string_lossy().into_owned();
         let mut transaction = super::super::handover_transaction::HandoverTransaction::new_simple(
-            &identity, &identity, 1, 1, 2, 2, &identity);
+            &identity, &identity, 1, 1, 2, 2, &identity,
+        );
         transaction.rollback_reason = Some("abort".into());
-        std::fs::write(path.with_extension("transaction"), serde_json::to_vec(&transaction).unwrap()).unwrap();
-        rollback_transferred_readers(async { Ok(()) }, || async { Err("lost ACK".into()) },
-            || async { HandoverManager::recorded_decision(&path) }).await.unwrap();
+        std::fs::write(
+            path.with_extension("transaction"),
+            serde_json::to_vec(&transaction).unwrap(),
+        )
+        .unwrap();
+        rollback_transferred_readers(
+            async { Ok(()) },
+            || async { Err("lost ACK".into()) },
+            || async { HandoverManager::recorded_decision(&path) },
+        )
+        .await
+        .unwrap();
     }
 }
 
@@ -646,19 +708,20 @@ mod pane_liveness_adopted_ownership_tests {
         worktree: Option<WorktreeIdentity>,
         incarnation: Option<&str>,
     ) -> DaemonSessionDetails {
-        let mut details = DaemonSessionDetails::new(crate::daemon::protocol::DaemonSessionDetailsParams {
-            session_id: "session-owned".into(),
-            workspace_id: workspace_id.map(str::to_owned),
-            worktree,
-            cwd: Some("/repo".into()),
-            cols: 80,
-            rows: 24,
-            running: true,
-            start_sequence: None,
-            end_sequence: None,
-            last_output_age_ms: None,
-            suspended: false,
-        });
+        let mut details =
+            DaemonSessionDetails::new(crate::daemon::protocol::DaemonSessionDetailsParams {
+                session_id: "session-owned".into(),
+                workspace_id: workspace_id.map(str::to_owned),
+                worktree,
+                cwd: Some("/repo".into()),
+                cols: 80,
+                rows: 24,
+                running: true,
+                start_sequence: None,
+                end_sequence: None,
+                last_output_age_ms: None,
+                suspended: false,
+            });
         details.incarnation = incarnation.map(str::to_owned);
         details
     }
@@ -698,7 +761,10 @@ mod pane_liveness_adopted_ownership_tests {
             &declared(Some("ws-declared"), None, Some("incarnation-a")),
             Some(serde_json::to_value(owner_record("ws-other", None)).unwrap()),
         );
-        assert!(result.is_err(), "an export outside the declared workspace is refused");
+        assert!(
+            result.is_err(),
+            "an export outside the declared workspace is refused"
+        );
         assert!(
             metadata.read().is_empty(),
             "a refused session must not leave a workspace owner behind"
@@ -717,11 +783,13 @@ mod pane_liveness_adopted_ownership_tests {
                 Some("incarnation-a"),
             ),
             Some(
-                serde_json::to_value(owner_record("ws-declared", Some(worktree("other"))))
-                    .unwrap(),
+                serde_json::to_value(owner_record("ws-declared", Some(worktree("other")))).unwrap(),
             ),
         );
-        assert!(result.is_err(), "a different worktree is a different identity domain");
+        assert!(
+            result.is_err(),
+            "a different worktree is a different identity domain"
+        );
         assert!(metadata.read().is_empty());
     }
 
@@ -734,7 +802,10 @@ mod pane_liveness_adopted_ownership_tests {
             &declared(Some("ws-declared"), None, Some("incarnation-a")),
             None,
         );
-        assert!(result.is_err(), "a session with no exported record cannot be owned");
+        assert!(
+            result.is_err(),
+            "a session with no exported record cannot be owned"
+        );
         assert!(metadata.read().is_empty());
     }
 
@@ -747,7 +818,10 @@ mod pane_liveness_adopted_ownership_tests {
             &declared(Some("ws-declared"), None, None),
             Some(serde_json::to_value(owner_record("ws-declared", None)).unwrap()),
         );
-        assert!(result.is_err(), "an unprovable incarnation is not an identity domain");
+        assert!(
+            result.is_err(),
+            "an unprovable incarnation is not an identity domain"
+        );
         assert!(metadata.read().is_empty());
     }
 
@@ -815,13 +889,19 @@ fn transport_qa_isolated_profile(runtime_dir: &Path, data_dir: Option<&std::ffi:
     let Ok(data_dir) = data_dir.canonicalize() else {
         return false;
     };
-    runtime_dir != Path::new("/") && data_dir != Path::new("/")
-        && runtime_dir != data_dir && !runtime_dir.starts_with(&data_dir) && !data_dir.starts_with(&runtime_dir)
+    runtime_dir != Path::new("/")
+        && data_dir != Path::new("/")
+        && runtime_dir != data_dir
+        && !runtime_dir.starts_with(&data_dir)
+        && !data_dir.starts_with(&runtime_dir)
 }
 
 #[cfg(feature = "local-split-qa")]
 fn active_transport_qa_profile() -> bool {
-    transport_qa_isolated_profile(&get_runtime_dir(), std::env::var_os("FERRYX_DATA_DIR").as_deref())
+    transport_qa_isolated_profile(
+        &get_runtime_dir(),
+        std::env::var_os("FERRYX_DATA_DIR").as_deref(),
+    )
 }
 
 /// QA-only gateway port (supervisor F3 harness): an isolated QA daemon must not try to bind the
@@ -834,13 +914,18 @@ pub(crate) const QA_GATEWAY_PORT_ENV: &str = "FERRYX_QA_GATEWAY_PORT";
 /// [`REMOTE_GATEWAY_PORT`].
 pub(crate) fn effective_gateway_port() -> Result<u16, String> {
     Ok(qa_gateway_port(
-        std::env::var(crate::host_boot::QA_RUN_ID_ENV).ok().as_deref(),
+        std::env::var(crate::host_boot::QA_RUN_ID_ENV)
+            .ok()
+            .as_deref(),
         std::env::var(QA_GATEWAY_PORT_ENV).ok().as_deref(),
     )?
     .unwrap_or(REMOTE_GATEWAY_PORT))
 }
 
-pub(crate) fn qa_gateway_port(run_id: Option<&str>, value: Option<&str>) -> Result<Option<u16>, String> {
+pub(crate) fn qa_gateway_port(
+    run_id: Option<&str>,
+    value: Option<&str>,
+) -> Result<Option<u16>, String> {
     if !cfg!(feature = "local-split-qa") || !matches!(run_id, Some(id) if !id.trim().is_empty()) {
         return Ok(None);
     }
@@ -849,7 +934,9 @@ pub(crate) fn qa_gateway_port(run_id: Option<&str>, value: Option<&str>) -> Resu
     };
     match value.parse::<u16>() {
         Ok(port) if port >= 1024 => Ok(Some(port)),
-        _ => Err(format!("{QA_GATEWAY_PORT_ENV}={value} is not a port in 1024..=65535")),
+        _ => Err(format!(
+            "{QA_GATEWAY_PORT_ENV}={value} is not a port in 1024..=65535"
+        )),
     }
 }
 
@@ -857,13 +944,24 @@ pub(crate) fn qa_gateway_port(run_id: Option<&str>, value: Option<&str>) -> Resu
 #[test]
 fn qa_gateway_port_is_qa_only_and_never_falls_back_silently() {
     assert_eq!(qa_gateway_port(Some("run"), None), Ok(None));
-    assert_eq!(qa_gateway_port(None, Some("47000")), Ok(None), "no QA marker, no override");
+    assert_eq!(
+        qa_gateway_port(None, Some("47000")),
+        Ok(None),
+        "no QA marker, no override"
+    );
     if cfg!(feature = "local-split-qa") {
-        assert_eq!(qa_gateway_port(Some("run"), Some(" 47000 ")), Ok(Some(47000)));
+        assert_eq!(
+            qa_gateway_port(Some("run"), Some(" 47000 ")),
+            Ok(Some(47000))
+        );
         assert!(qa_gateway_port(Some("run"), Some("80")).is_err());
         assert!(qa_gateway_port(Some("run"), Some("nope")).is_err());
     } else {
-        assert_eq!(qa_gateway_port(Some("run"), Some("47000")), Ok(None), "a release build ignores it");
+        assert_eq!(
+            qa_gateway_port(Some("run"), Some("47000")),
+            Ok(None),
+            "a release build ignores it"
+        );
     }
 }
 
@@ -881,10 +979,22 @@ fn transport_qa_profile_refuses_missing_and_shared_profile_paths() {
     std::fs::create_dir_all(&sibling).expect("sibling data dir");
 
     assert!(!transport_qa_isolated_profile(&runtime, None));
-    assert!(!transport_qa_isolated_profile(&runtime, Some(profile.as_os_str())));
-    assert!(!transport_qa_isolated_profile(&profile, Some(profile.as_os_str())));
-    assert!(transport_qa_isolated_profile(&runtime, Some(sibling.as_os_str())));
-    assert!(!transport_qa_isolated_profile(Path::new("/qa/runtime"), Some(OsStr::new("/"))));
+    assert!(!transport_qa_isolated_profile(
+        &runtime,
+        Some(profile.as_os_str())
+    ));
+    assert!(!transport_qa_isolated_profile(
+        &profile,
+        Some(profile.as_os_str())
+    ));
+    assert!(transport_qa_isolated_profile(
+        &runtime,
+        Some(sibling.as_os_str())
+    ));
+    assert!(!transport_qa_isolated_profile(
+        Path::new("/qa/runtime"),
+        Some(OsStr::new("/"))
+    ));
 }
 
 pub(crate) fn resolve_session_path(
@@ -1103,7 +1213,10 @@ async fn wait_for_disconnect<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R)
 /// never leaves the connection task parked. The EOF probe only fills the buffer and never
 /// consumes bytes; a pipelined request keeps the park waiting on release alone.
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-async fn qa_hold_write_ack<R: tokio::io::AsyncBufRead + Unpin>(session_id: &str, reader: &mut R) -> bool {
+async fn qa_hold_write_ack<R: tokio::io::AsyncBufRead + Unpin>(
+    session_id: &str,
+    reader: &mut R,
+) -> bool {
     let Some(release) = crate::ipc::qa_barrier::write_ack_hold().applied(session_id) else {
         return true;
     };
@@ -1122,7 +1235,11 @@ async fn qa_hold_write_ack<R>(_session_id: &str, _reader: &mut R) -> bool {
 mod qa_write_ack_hold_close_tests {
     use std::time::Duration;
 
-    fn connection() -> (tokio::io::DuplexStream, tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>, tokio::io::WriteHalf<tokio::io::DuplexStream>) {
+    fn connection() -> (
+        tokio::io::DuplexStream,
+        tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    ) {
         let (client, server) = tokio::io::duplex(64);
         let (read_half, write_half) = tokio::io::split(server);
         (client, tokio::io::BufReader::new(read_half), write_half)
@@ -1135,18 +1252,32 @@ mod qa_write_ack_hold_close_tests {
         hold.arm(session);
         let mut applied = hold.subscribe_applied();
         let (client, mut reader, _write_half) = connection();
-        let parked = tokio::spawn(async move { super::qa_hold_write_ack(session, &mut reader).await });
+        let parked =
+            tokio::spawn(async move { super::qa_hold_write_ack(session, &mut reader).await });
         // The write-applied event proves the task reached the park.
         loop {
-            let event = tokio::time::timeout(Duration::from_secs(5), applied.recv()).await.unwrap().unwrap();
-            if event.session_id == session { break; }
+            let event = tokio::time::timeout(Duration::from_secs(5), applied.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if event.session_id == session {
+                break;
+            }
         }
-        assert!(!parked.is_finished(), "nothing released the hold and the client is still connected");
+        assert!(
+            !parked.is_finished(),
+            "nothing released the hold and the client is still connected"
+        );
         drop(client);
-        let deliver = tokio::time::timeout(Duration::from_secs(5), parked).await
-            .expect("connection close must end the park").unwrap();
+        let deliver = tokio::time::timeout(Duration::from_secs(5), parked)
+            .await
+            .expect("connection close must end the park")
+            .unwrap();
         assert!(!deliver, "WriteOk must be dropped for a closed connection");
-        assert!(hold.release(session), "close does not disarm; explicit release still does");
+        assert!(
+            hold.release(session),
+            "close does not disarm; explicit release still does"
+        );
     }
 
     #[tokio::test]
@@ -1156,13 +1287,22 @@ mod qa_write_ack_hold_close_tests {
         hold.arm(session);
         let mut applied = hold.subscribe_applied();
         let (_client, mut reader, _write_half) = connection();
-        let parked = tokio::spawn(async move { super::qa_hold_write_ack(session, &mut reader).await });
+        let parked =
+            tokio::spawn(async move { super::qa_hold_write_ack(session, &mut reader).await });
         loop {
-            let event = tokio::time::timeout(Duration::from_secs(5), applied.recv()).await.unwrap().unwrap();
-            if event.session_id == session { break; }
+            let event = tokio::time::timeout(Duration::from_secs(5), applied.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if event.session_id == session {
+                break;
+            }
         }
         assert!(hold.release(session));
-        let deliver = tokio::time::timeout(Duration::from_secs(5), parked).await.unwrap().unwrap();
+        let deliver = tokio::time::timeout(Duration::from_secs(5), parked)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(deliver);
     }
 }
@@ -1364,12 +1504,16 @@ fn dirs_next() -> Option<PathBuf> {
 /// `dirs_next` (APPDATA there), because roaming profiles must not carry executables.
 pub fn daemon_runtime_root() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
-    let platform_base = std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Ferryx"));
+    let platform_base =
+        std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Ferryx"));
     #[cfg(target_os = "macos")]
     let platform_base = dirs_next().map(|dir| dir.join("Ferryx"));
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let platform_base = dirs_next().map(|dir| dir.join("ferryx"));
-    super::runtime_stage::runtime_root_from(std::env::var_os("FERRYX_DATA_DIR").as_deref(), platform_base)
+    super::runtime_stage::runtime_root_from(
+        std::env::var_os("FERRYX_DATA_DIR").as_deref(),
+        platform_base,
+    )
 }
 
 fn dirs_fallback() -> Option<PathBuf> {
@@ -1917,11 +2061,17 @@ mod endpoint_artifact_tests {
         publish(&replaced, "51971");
         let recorded: Vec<EndpointArtifact> = [&own, &replaced]
             .iter()
-            .map(|path| EndpointArtifact { path: path.to_path_buf(), identity: endpoint_artifact_identity(path).unwrap() })
+            .map(|path| EndpointArtifact {
+                path: path.to_path_buf(),
+                identity: endpoint_artifact_identity(path).unwrap(),
+            })
             .collect();
         // A later owner publishes its own endpoint at the second path.
         publish(&replaced, "53058");
-        assert_eq!(remove_owned_endpoint_artifacts(&recorded), vec![own.clone()]);
+        assert_eq!(
+            remove_owned_endpoint_artifacts(&recorded),
+            vec![own.clone()]
+        );
         assert!(!own.exists(), "this owner's endpoint must be gone");
         assert!(replaced.exists(), "a later owner's endpoint must survive");
     }
@@ -1949,11 +2099,16 @@ pub(crate) fn endpoint_artifact_identity(path: &Path) -> Option<EndpointIdentity
     {
         use std::os::unix::fs::MetadataExt;
         let meta = fs::symlink_metadata(path).ok()?;
-        Some(EndpointIdentity::Inode { dev: meta.dev(), ino: meta.ino() })
+        Some(EndpointIdentity::Inode {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
     }
     #[cfg(not(unix))]
     {
-        fs::read_to_string(path).ok().map(EndpointIdentity::Contents)
+        fs::read_to_string(path)
+            .ok()
+            .map(EndpointIdentity::Contents)
     }
 }
 
@@ -1968,7 +2123,9 @@ pub(crate) fn remove_owned_endpoint_artifacts(artifacts: &[EndpointArtifact]) ->
         match fs::remove_file(&artifact.path) {
             Ok(()) => removed.push(artifact.path.clone()),
             Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(%error, path = %artifact.path.display(), "Failed to remove endpoint artifact"),
+            Err(error) => {
+                tracing::warn!(%error, path = %artifact.path.display(), "Failed to remove endpoint artifact")
+            }
         }
     }
     removed
@@ -2227,7 +2384,10 @@ pub(crate) fn agent_has_no_process_bound_session(agent: &str) -> bool {
     crate::agent_detect::registry::no_process_bound_session(agent)
 }
 
-pub(crate) fn provider_has_no_process_bound_session(agent: &str, provider: &AgentProviderSession) -> bool {
+pub(crate) fn provider_has_no_process_bound_session(
+    agent: &str,
+    provider: &AgentProviderSession,
+) -> bool {
     // Native mhc opens its JSONL only for each append (maho-core/session_manager.rs),
     // so an idle or fresh session has no persistent transcript handle to discover.
     // That only follows for an agent the launcher can host: a provider whose registry entry
@@ -2296,10 +2456,7 @@ pub(crate) fn effective_report(
             agent,
             provider: provider.map(without_launcher),
         },
-        _ => EffectiveReport {
-            agent,
-            provider,
-        },
+        _ => EffectiveReport { agent, provider },
     }
 }
 
@@ -2384,7 +2541,11 @@ fn ingress_path_is_agent_store(
     claimed: &Path,
     roots: &[(crate::scoped_contracts::CanonicalProvider, PathBuf)],
 ) -> bool {
-    let wire = if agent == "cursor-agent" { "cursor" } else { agent };
+    let wire = if agent == "cursor-agent" {
+        "cursor"
+    } else {
+        agent
+    };
     let Some(provider) = crate::agent_history::history::provider_from_wire(wire) else {
         return false;
     };
@@ -2506,9 +2667,8 @@ fn discovered_machine_report(
 }
 
 /// Takes the full process listing the foreground observer classifies sessions against.
-type ProcessSnapshotCapture = Arc<
-    dyn Fn() -> std::io::Result<crate::terminal::foreground::ProcessSnapshot> + Send + Sync,
->;
+type ProcessSnapshotCapture =
+    Arc<dyn Fn() -> std::io::Result<crate::terminal::foreground::ProcessSnapshot> + Send + Sync>;
 
 /// How often the foreground marker of a pane with recent activity is re-read.
 const FOREGROUND_POLL: Duration = Duration::from_millis(250);
@@ -2643,7 +2803,8 @@ impl crate::terminal::program_status_ingest::ProgramStatusPublisher for ProgramS
 
     fn transient_applied(&self, session_id: &str, revision: u64) {
         let group = self.foreground_group(session_id);
-        self.reporters.transient_applied(session_id, revision, group);
+        self.reporters
+            .transient_applied(session_id, revision, group);
     }
 }
 
@@ -2924,7 +3085,11 @@ mod agent_state_transport_tests {
     /// TCP ingress (Windows) with the boot token beside it, which was refused before.
     #[test]
     fn a_supervisor_report_line_parses_with_or_without_the_transport_token() {
-        let report = Some(("s-1".to_string(), "e-1".to_string(), "# Report\nlast line".to_string()));
+        let report = Some((
+            "s-1".to_string(),
+            "e-1".to_string(),
+            "# Report\nlast line".to_string(),
+        ));
         assert_eq!(
             supervisor_report_line(
                 r##"{"type":"supervisorReport","sessionId":"s-1","eventId":"e-1","body":"# Report\nlast line"}"##
@@ -2933,9 +3098,14 @@ mod agent_state_transport_tests {
         );
         let with_token = r##"{"type":"supervisorReport","sessionId":"s-1","eventId":"e-1","body":"# Report\nlast line","token":"abc"}"##;
         assert_eq!(supervisor_report_line(with_token), report);
-        assert_eq!(transport_token_from_line(with_token).as_deref(), Some("abc"));
         assert_eq!(
-            supervisor_report_line(r#"{"type":"agentState","sessionId":"s-1","eventId":"e-1","body":"b"}"#),
+            transport_token_from_line(with_token).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            supervisor_report_line(
+                r#"{"type":"agentState","sessionId":"s-1","eventId":"e-1","body":"b"}"#
+            ),
             None
         );
         assert_eq!(
@@ -2944,7 +3114,12 @@ mod agent_state_transport_tests {
             ),
             None
         );
-        assert_eq!(supervisor_report_line(r#"{"type":"agentState","sessionId":"s","state":"idle","token":"abc"}"#), None);
+        assert_eq!(
+            supervisor_report_line(
+                r#"{"type":"agentState","sessionId":"s","state":"idle","token":"abc"}"#
+            ),
+            None
+        );
     }
 
     /// The envelope crush's `internal/herdr` client sends, as measured on omarchy.
@@ -2974,7 +3149,10 @@ mod agent_state_transport_tests {
         let (_, state, _, provider, _) =
             DaemonServer::parse_herdr_report(&crush_report("idle", "")).expect("init report");
         assert_eq!(state, "idle");
-        assert_eq!(provider, None, "an empty agent_session_id is not a provider session");
+        assert_eq!(
+            provider, None,
+            "an empty agent_session_id is not a provider session"
+        );
     }
 
     #[test]
@@ -2985,9 +3163,13 @@ mod agent_state_transport_tests {
             herdr_response_line(release).is_some(),
             "release is still answered so crush does not wait out its timeout"
         );
-        let unknown_agent = crush_report("working", "s").replace(r#""agent":"crush""#, r#""agent":"other""#);
+        let unknown_agent =
+            crush_report("working", "s").replace(r#""agent":"crush""#, r#""agent":"other""#);
         assert_eq!(DaemonServer::parse_herdr_report(&unknown_agent), None);
-        assert_eq!(DaemonServer::parse_herdr_report(&crush_report("bogus", "s")), None);
+        assert_eq!(
+            DaemonServer::parse_herdr_report(&crush_report("bogus", "s")),
+            None
+        );
         assert_eq!(
             DaemonServer::parse_herdr_report(&crush_report("idle", "s").replace("pane-7", "")),
             None
@@ -3168,7 +3350,9 @@ mod agent_state_transport_tests {
         // The pair exists under a single name, and the staged file the rename consumed is gone.
         assert!(!runtime_dir.join("agent-state.port").exists());
         assert!(!runtime_dir.join("agent-state.token").exists());
-        assert!(!runtime_dir.join(format!("{AGENT_STATE_RENDEZVOUS_FILE}.tmp")).exists());
+        assert!(!runtime_dir
+            .join(format!("{AGENT_STATE_RENDEZVOUS_FILE}.tmp"))
+            .exists());
 
         // A later boot replaces the record in place rather than leaving two halves behind.
         publish_agent_state_rendezvous(&runtime_dir, 41_235, "token-def")
@@ -3180,8 +3364,7 @@ mod agent_state_transport_tests {
 
         // Clearing drops the record and the two-file pair older builds published.
         fs::write(runtime_dir.join("agent-state.port"), "41234").expect("stage legacy port");
-        fs::write(runtime_dir.join("agent-state.token"), "token-abc")
-            .expect("stage legacy token");
+        fs::write(runtime_dir.join("agent-state.token"), "token-abc").expect("stage legacy token");
         clear_stale_agent_state_rendezvous(&runtime_dir);
         assert!(!record.exists());
         assert!(!runtime_dir.join("agent-state.port").exists());
@@ -3215,7 +3398,10 @@ mod agent_integration_tests {
     /// seeded as an inherited value so its absence proves Ferryx withheld it.
     async fn pane_env(server: &DaemonServer) -> String {
         let mut cmd = portable_pty::CommandBuilder::new("/usr/bin/env");
-        cmd.env("FERRYX_AGENT_STATE_SOCKET", "/inherited/should-not-survive.sock");
+        cmd.env(
+            "FERRYX_AGENT_STATE_SOCKET",
+            "/inherited/should-not-survive.sock",
+        );
         let (_id, mut rx) = server
             .terminal_service
             .pty_manager()
@@ -3276,9 +3462,15 @@ mod agent_integration_tests {
             .to_owned();
         assert!(env.contains(&format!("HERDR_PANE_ID={session}")), "{env}");
 
-        server.agent_integration.set(false).expect("disable integration");
+        server
+            .agent_integration
+            .set(false)
+            .expect("disable integration");
         let env = pane_env_without_user_herdr(&server).await;
-        assert!(env.contains("FERRYX_SESSION_ID="), "the pane ran env: {env}");
+        assert!(
+            env.contains("FERRYX_SESSION_ID="),
+            "the pane ran env: {env}"
+        );
         assert!(!env.contains("HERDR_"), "{env}");
     }
 
@@ -3323,7 +3515,10 @@ mod agent_integration_tests {
         assert_eq!(published.state, "blocked");
         assert_eq!(published.agent.as_deref(), Some("crush"));
         assert_eq!(
-            published.provider_session.map(|provider| provider.id).as_deref(),
+            published
+                .provider_session
+                .map(|provider| provider.id)
+                .as_deref(),
             Some("3df112d9-e56f-4f69-b8bb-c58b5d580e89")
         );
         drop(write_half);
@@ -3340,11 +3535,22 @@ mod agent_integration_tests {
         let (read_half, mut write_half) = client.into_split();
         let mut reader = BufReader::new(read_half);
 
-        let resp = exchange(&mut write_half, &mut reader, DaemonRequest::GetAgentIntegration).await;
-        assert!(matches!(resp, DaemonResponse::AgentIntegrationOk { enabled: true }), "{resp:?}");
+        let resp = exchange(
+            &mut write_half,
+            &mut reader,
+            DaemonRequest::GetAgentIntegration,
+        )
+        .await;
+        assert!(
+            matches!(resp, DaemonResponse::AgentIntegrationOk { enabled: true }),
+            "{resp:?}"
+        );
         let env = pane_env(&server).await;
         assert!(
-            env.contains(&format!("FERRYX_AGENT_STATE_SOCKET={}", agent_state_socket_path())),
+            env.contains(&format!(
+                "FERRYX_AGENT_STATE_SOCKET={}",
+                agent_state_socket_path()
+            )),
             "{env}"
         );
 
@@ -3354,13 +3560,27 @@ mod agent_integration_tests {
             DaemonRequest::SetAgentIntegration { enabled: false },
         )
         .await;
-        assert!(matches!(resp, DaemonResponse::AgentIntegrationOk { enabled: false }), "{resp:?}");
-        let resp = exchange(&mut write_half, &mut reader, DaemonRequest::GetAgentIntegration).await;
-        assert!(matches!(resp, DaemonResponse::AgentIntegrationOk { enabled: false }), "{resp:?}");
+        assert!(
+            matches!(resp, DaemonResponse::AgentIntegrationOk { enabled: false }),
+            "{resp:?}"
+        );
+        let resp = exchange(
+            &mut write_half,
+            &mut reader,
+            DaemonRequest::GetAgentIntegration,
+        )
+        .await;
+        assert!(
+            matches!(resp, DaemonResponse::AgentIntegrationOk { enabled: false }),
+            "{resp:?}"
+        );
 
         // Same daemon, no restart: the very next pane has no endpoint.
         let env = pane_env(&server).await;
-        assert!(env.contains("FERRYX_SESSION_ID="), "the pane ran env: {env}");
+        assert!(
+            env.contains("FERRYX_SESSION_ID="),
+            "the pane ran env: {env}"
+        );
         assert!(!env.contains("FERRYX_AGENT_STATE_SOCKET"), "{env}");
 
         // The opt-out sits beside remote-config.json and survives a restart.
@@ -3537,7 +3757,9 @@ mod paired_inventory_capability_tests {
         let mut server = DaemonServer::new();
         server.set_test_pairing_directory(root.path().to_path_buf());
         let advertised = |capabilities: Vec<String>| {
-            capabilities.iter().any(|capability| capability == "pairedHostInventoryV1")
+            capabilities
+                .iter()
+                .any(|capability| capability == "pairedHostInventoryV1")
         };
         assert!(advertised(server.capabilities(true).await));
 
@@ -3552,13 +3774,22 @@ mod paired_inventory_capability_tests {
                 device_token: "fixture-token-cloud-box".into(),
             })
             .unwrap();
-        assert!(advertised(server.capabilities(true).await), "a valid external write keeps the capability");
+        assert!(
+            advertised(server.capabilities(true).await),
+            "a valid external write keeps the capability"
+        );
 
         let valid = std::fs::read(&file).unwrap();
         std::fs::write(&file, b"{not json").unwrap();
-        assert!(!advertised(server.capabilities(true).await), "an invalid file withdraws it");
+        assert!(
+            !advertised(server.capabilities(true).await),
+            "an invalid file withdraws it"
+        );
         std::fs::write(&file, &valid).unwrap();
-        assert!(advertised(server.capabilities(true).await), "a valid write re-advertises it");
+        assert!(
+            advertised(server.capabilities(true).await),
+            "a valid write re-advertises it"
+        );
     }
 }
 
@@ -3757,12 +3988,14 @@ mod live_inventory_paired_tests {
         let address = listener.local_addr().unwrap();
         let (received_tx, received) = tokio::sync::watch::channel(Vec::<u8>::new());
         let received_tx = Arc::new(received_tx);
-        let session = || json!({
-            "target": {"machineId": "a", "daemonEpoch": "1", "sessionId": "s"},
-            "workspaceId": "w", "worktree": null, "cwd": "/fixture", "cols": 80, "rows": 24,
-            "running": true, "providerSession": null, "startSequence": "10", "endSequence": "10",
-            "pid": REMOTE_PID
-        });
+        let session = || {
+            json!({
+                "target": {"machineId": "a", "daemonEpoch": "1", "sessionId": "s"},
+                "workspaceId": "w", "worktree": null, "cwd": "/fixture", "cols": 80, "rows": 24,
+                "running": true, "providerSession": null, "startSequence": "10", "endSequence": "10",
+                "pid": REMOTE_PID
+            })
+        };
         let router = Router::new()
             .route("/api/v1/pair/exchange", post(|| async {
                 Json(json!({"token": "fixture-secret", "machineId": "a", "device": {"id": "d", "name": "d",
@@ -3804,11 +4037,18 @@ mod live_inventory_paired_tests {
         let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
             axum::serve(listener, router)
-                .with_graceful_shutdown(async { let _ = stopped.await; })
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
                 .await
                 .unwrap();
         });
-        MockHost { origin: format!("http://{address}"), received, shutdown: Some(shutdown), server }
+        MockHost {
+            origin: format!("http://{address}"),
+            received,
+            shutdown: Some(shutdown),
+            server,
+        }
     }
 
     /// A daemon serving UDS clients with a loopback paired-host inventory paired to `host`,
@@ -3816,7 +4056,12 @@ mod live_inventory_paired_tests {
     async fn daemon_with_paired_host(
         root: &Path,
         host: &MockHost,
-    ) -> (Arc<DaemonServer>, PathBuf, crate::terminal::paired_daemon::Descriptor, tokio::task::JoinHandle<()>) {
+    ) -> (
+        Arc<DaemonServer>,
+        PathBuf,
+        crate::terminal::paired_daemon::Descriptor,
+        tokio::task::JoinHandle<()>,
+    ) {
         // root stands in for the daemon runtime directory: legacy handover sockets live there,
         // and LegacyPeer refuses a socket whose directory is not 0700 (validate_runtime_socket_path),
         // which would make the successor drop the predecessor's route as unreachable.
@@ -3826,13 +4071,19 @@ mod live_inventory_paired_tests {
         }
         let data = root.join("data");
         fs::create_dir_all(&data).unwrap();
-        let mut daemon = DaemonServer::new_with_paths(Some(data.join("config")), Some(data.join("auth")));
-        daemon.paired_hosts = crate::paired_host::service::PairedHostService::open_test_loopback(data.join("paired"));
-        let view = daemon.paired_hosts.pair(crate::paired_host::service::PairRequest {
-            relay_origin: host.origin.clone(),
-            pin: crate::paired_host::service::Secret("fixture".into()),
-            display_label: "fixture".into(),
-        }).await.unwrap();
+        let mut daemon =
+            DaemonServer::new_with_paths(Some(data.join("config")), Some(data.join("auth")));
+        daemon.paired_hosts =
+            crate::paired_host::service::PairedHostService::open_test_loopback(data.join("paired"));
+        let view = daemon
+            .paired_hosts
+            .pair(crate::paired_host::service::PairRequest {
+                relay_origin: host.origin.clone(),
+                pin: crate::paired_host::service::Secret("fixture".into()),
+                display_label: "fixture".into(),
+            })
+            .await
+            .unwrap();
         let descriptor = crate::terminal::paired_daemon::Descriptor {
             host_id: view.host_id,
             generation: view.generation,
@@ -3858,11 +4109,15 @@ mod live_inventory_paired_tests {
 
     async fn live_entry(socket: &Path, id: &str) -> crate::daemon::protocol::LiveSessionInfo {
         let client = crate::daemon::client::DaemonClient::new_with_socket(socket.to_owned());
-        let sessions = tokio::time::timeout(Duration::from_secs(10), client.describe_live_sessions())
-            .await
-            .expect("describe_live_sessions timed out")
-            .expect("describe_live_sessions failed");
-        sessions.into_iter().find(|s| s.backend_id == id).expect("paired session missing from inventory")
+        let sessions =
+            tokio::time::timeout(Duration::from_secs(10), client.describe_live_sessions())
+                .await
+                .expect("describe_live_sessions timed out")
+                .expect("describe_live_sessions failed");
+        sessions
+            .into_iter()
+            .find(|s| s.backend_id == id)
+            .expect("paired session missing from inventory")
     }
 
     /// Reattach answers as soon as the proxy actor is installed (with a placeholder generation);
@@ -3888,11 +4143,18 @@ mod live_inventory_paired_tests {
         .expect("paired proxy did not attach to the host")
         .expect("paired proxy actor ended before attaching")
         .clone();
-        let generation = attached.generation.expect("an attached proxy holds a controller generation");
+        let generation = attached
+            .generation
+            .expect("an attached proxy holds a controller generation");
         (id, crate::scoped_contracts::Epoch(generation))
     }
 
-    async fn teardown(mut host: MockHost, accept: tokio::task::JoinHandle<()>, daemon: Arc<DaemonServer>, id: &str) {
+    async fn teardown(
+        mut host: MockHost,
+        accept: tokio::task::JoinHandle<()>,
+        daemon: Arc<DaemonServer>,
+        id: &str,
+    ) {
         let _ = daemon.terminal_service.paired().detach(id).await;
         accept.abort();
         let _ = accept.await;
@@ -3906,7 +4168,8 @@ mod live_inventory_paired_tests {
     async fn paired_session_keeps_backend_id_and_remote_pid_across_client_reconnect() {
         let root = tempfile::tempdir().unwrap();
         let host = mock_host().await;
-        let (daemon, socket, descriptor, accept) = daemon_with_paired_host(root.path(), &host).await;
+        let (daemon, socket, descriptor, accept) =
+            daemon_with_paired_host(root.path(), &host).await;
 
         // First client attaches, observes the session, then disconnects (GUI quit).
         let first = crate::daemon::client::DaemonClient::new_with_socket(socket.clone());
@@ -3916,12 +4179,18 @@ mod live_inventory_paired_tests {
 
         // A fresh client (GUI relaunch) sees the same live identity.
         let after = live_entry(&socket, &id).await;
-        assert_eq!(before.kind, crate::daemon::protocol::LiveSessionKind::Paired);
+        assert_eq!(
+            before.kind,
+            crate::daemon::protocol::LiveSessionKind::Paired
+        );
         assert_eq!(after.backend_id, before.backend_id);
         assert_eq!(before.remote_pid, Some(REMOTE_PID));
         assert_eq!(after.remote_pid, before.remote_pid);
         assert!(after.connected && after.reader_open, "{after:?}");
-        assert_eq!(after.local_child_pid, None, "a remote pid is never a local pid");
+        assert_eq!(
+            after.local_child_pid, None,
+            "a remote pid is never a local pid"
+        );
         assert_eq!(after.local_child_start_time, None);
 
         teardown(host, accept, daemon, &id).await;
@@ -3929,11 +4198,16 @@ mod live_inventory_paired_tests {
 
     /// Makes daemon a committed predecessor that kept its paired session: prepared on a
     /// legacy socket inside root, then committed through the real v5 commit.
-    async fn commit_predecessor_keeping_retained(daemon: &Arc<DaemonServer>, root: &Path) -> PathBuf {
+    async fn commit_predecessor_keeping_retained(
+        daemon: &Arc<DaemonServer>,
+        root: &Path,
+    ) -> PathBuf {
         let legacy = root.join("legacy-a.sock");
         let listener = tokio::net::UnixListener::bind(&legacy).unwrap();
         Arc::clone(daemon).serve_legacy_handover_socket(listener);
-        daemon.handover_manager.force_prepared_for_test(legacy.clone());
+        daemon
+            .handover_manager
+            .force_prepared_for_test(legacy.clone());
         let (retired_tx, _retired_rx) = std::sync::mpsc::channel::<()>();
         let retired_tx = std::sync::Mutex::new(retired_tx);
         daemon.handover_manager.set_retirement_action(move || {
@@ -3954,23 +4228,47 @@ mod live_inventory_paired_tests {
     async fn committed_predecessor_keeps_serving_its_paired_session_through_the_successor() {
         let root = tempfile::tempdir().unwrap();
         let host = mock_host().await;
-        let (daemon, socket, descriptor, accept) = daemon_with_paired_host(root.path(), &host).await;
+        let (daemon, socket, descriptor, accept) =
+            daemon_with_paired_host(root.path(), &host).await;
         let client = crate::daemon::client::DaemonClient::new_with_socket(socket.clone());
         let (id, generation) = reattach_attached(&daemon, &client, descriptor).await;
         let before = live_entry(&socket, &id).await;
 
         let durable = root.path().join("remote_sessions.json");
-        daemon.persist_remote_sessions_at(durable.clone()).await.unwrap();
+        daemon
+            .persist_remote_sessions_at(durable.clone())
+            .await
+            .unwrap();
         let legacy = commit_predecessor_keeping_retained(&daemon, root.path()).await;
-        assert_eq!(daemon.handover_manager.status(), crate::daemon::handover::HandoverStatus::Draining);
+        assert_eq!(
+            daemon.handover_manager.status(),
+            crate::daemon::handover::HandoverStatus::Draining
+        );
         assert_eq!(
             crate::daemon::handover::HandoverManager::recorded_decision(&legacy).unwrap(),
             Some(crate::daemon::handover_transaction::HandoverState::Retired),
             "the durable decision stays Retired while the process drains"
         );
-        assert!(!daemon.handover_manager.accept_gate_open(), "public listeners accept nothing after commit");
-        let manifest = crate::daemon::manifest::HandoverManifest::load_from_path(&root.path().join("handover_routes.json"));
-        assert!(manifest.routes.iter().any(|r| r.legacy_socket_path == legacy && r.sessions.contains(&id)));
+        assert!(
+            !daemon.handover_manager.accept_gate_open(),
+            "public listeners accept nothing after commit"
+        );
+        assert!(
+            *daemon
+                .session_service
+                .workspace_service
+                .machine_events
+                .retirement()
+                .borrow(),
+            "the commit retires open events sockets so paired holders reconnect to the successor"
+        );
+        let manifest = crate::daemon::manifest::HandoverManifest::load_from_path(
+            &root.path().join("handover_routes.json"),
+        );
+        assert!(manifest
+            .routes
+            .iter()
+            .any(|r| r.legacy_socket_path == legacy && r.sessions.contains(&id)));
 
         // The successor adopts the route and restores nothing for the retained session.
         let successor = Arc::new(DaemonServer::new_with_paths(
@@ -3985,8 +4283,14 @@ mod live_inventory_paired_tests {
         // The successor's real restore path, run after the route adoption exactly as the
         // committed candidate does, creates no controller for the retained session.
         successor.restore_remote_sessions_at(durable).await.unwrap();
-        assert!(successor.terminal_service.remote().list().is_empty(), "successor created an SSH controller");
-        assert!(successor.terminal_service.paired().list().is_empty(), "successor created a controller");
+        assert!(
+            successor.terminal_service.remote().list().is_empty(),
+            "successor created an SSH controller"
+        );
+        assert!(
+            successor.terminal_service.paired().list().is_empty(),
+            "successor created a controller"
+        );
         let successor_socket = root.path().join("successor.sock");
         let successor_listener = tokio::net::UnixListener::bind(&successor_socket).unwrap();
         let serving = Arc::clone(&successor);
@@ -4001,15 +4305,22 @@ mod live_inventory_paired_tests {
         let mut received = host.received.clone();
         let baseline = received.borrow().len();
         let marker = b"todo8-retained\n".to_vec();
-        let through_successor = crate::daemon::client::DaemonClient::new_with_socket(successor_socket.clone());
-        tokio::time::timeout(Duration::from_secs(10), through_successor.write_terminal_at_generation(&id, Some(generation.0), marker.clone()))
-            .await
-            .expect("routed write timed out")
-            .expect("routed write accepted");
-        tokio::time::timeout(Duration::from_secs(10), received.wait_for(|all| all.len() >= baseline + marker.len()))
-            .await
-            .expect("input never reached the host")
-            .unwrap();
+        let through_successor =
+            crate::daemon::client::DaemonClient::new_with_socket(successor_socket.clone());
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            through_successor.write_terminal_at_generation(&id, Some(generation.0), marker.clone()),
+        )
+        .await
+        .expect("routed write timed out")
+        .expect("routed write accepted");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            received.wait_for(|all| all.len() >= baseline + marker.len()),
+        )
+        .await
+        .expect("input never reached the host")
+        .unwrap();
         // Same backend_session_id and remote_pid, still served by the predecessor.
         let after = live_entry(&socket, &id).await;
         assert_eq!(after.backend_id, before.backend_id);
@@ -4026,19 +4337,28 @@ mod live_inventory_paired_tests {
     async fn transferred_local_answers_session_not_owned_and_retained_session_is_served() {
         let root = tempfile::tempdir().unwrap();
         let host = mock_host().await;
-        let (daemon, socket, descriptor, accept) = daemon_with_paired_host(root.path(), &host).await;
+        let (daemon, socket, descriptor, accept) =
+            daemon_with_paired_host(root.path(), &host).await;
         let client = crate::daemon::client::DaemonClient::new_with_socket(socket.clone());
         let (id, _generation) = reattach_attached(&daemon, &client, descriptor).await;
-        daemon.handover_manager.note_transferred_local("local-moved");
+        daemon
+            .handover_manager
+            .note_transferred_local("local-moved");
         let legacy = commit_predecessor_keeping_retained(&daemon, root.path()).await;
 
         let on_legacy = crate::daemon::client::DaemonClient::new_with_socket(legacy.clone());
         let moved = on_legacy
-            .send_request(DaemonRequest::Write { session_id: "local-moved".into(), data: b"x".to_vec() })
+            .send_request(DaemonRequest::Write {
+                session_id: "local-moved".into(),
+                data: b"x".to_vec(),
+            })
             .await;
         match moved {
             Ok(DaemonResponse::Error { code, .. }) => {
-                assert_eq!(code.as_deref(), Some(crate::daemon::handover::SESSION_NOT_OWNED));
+                assert_eq!(
+                    code.as_deref(),
+                    Some(crate::daemon::handover::SESSION_NOT_OWNED)
+                );
             }
             other => panic!("expected SESSION_NOT_OWNED, got {other:?}"),
         }
@@ -4053,7 +4373,8 @@ mod live_inventory_paired_tests {
     async fn draining_predecessor_stops_its_paired_host_probe_loop() {
         let root = tempfile::tempdir().unwrap();
         let host = mock_host().await;
-        let (daemon, socket, descriptor, accept) = daemon_with_paired_host(root.path(), &host).await;
+        let (daemon, socket, descriptor, accept) =
+            daemon_with_paired_host(root.path(), &host).await;
         let client = crate::daemon::client::DaemonClient::new_with_socket(socket.clone());
         let (id, _generation) = reattach_attached(&daemon, &client, descriptor).await;
         let probe = daemon.spawn_paired_host_probe(crate::paired_host::client::ProbeCadence {
@@ -4062,11 +4383,18 @@ mod live_inventory_paired_tests {
         });
         // The loop exits only once its predicate reads false, so while it reads true the
         // loop is still running and the bounded wait below measures the commit alone.
-        assert!(DaemonServer::owns_paired_host_inventory(&Arc::downgrade(&daemon)));
+        assert!(DaemonServer::owns_paired_host_inventory(&Arc::downgrade(
+            &daemon
+        )));
         assert!(!probe.is_finished());
         commit_predecessor_keeping_retained(&daemon, root.path()).await;
-        assert_eq!(daemon.handover_manager.status(), crate::daemon::handover::HandoverStatus::Draining);
-        assert!(!DaemonServer::owns_paired_host_inventory(&Arc::downgrade(&daemon)));
+        assert_eq!(
+            daemon.handover_manager.status(),
+            crate::daemon::handover::HandoverStatus::Draining
+        );
+        assert!(!DaemonServer::owns_paired_host_inventory(&Arc::downgrade(
+            &daemon
+        )));
         // The test and the accept task still hold the server, so only the handover state
         // can end the loop.
         tokio::time::timeout(Duration::from_secs(5), probe)
@@ -4089,7 +4417,8 @@ mod live_inventory_paired_tests {
         let remote_pid = live_entry(&socket_a, &id).await.remote_pid;
         let (a_retired_tx, mut a_retired) = tokio::sync::watch::channel(false);
         let legacy_a = root.path().join("legacy-a.sock");
-        Arc::clone(&a).serve_legacy_handover_socket(tokio::net::UnixListener::bind(&legacy_a).unwrap());
+        Arc::clone(&a)
+            .serve_legacy_handover_socket(tokio::net::UnixListener::bind(&legacy_a).unwrap());
         a.handover_manager.force_prepared_for_test(legacy_a.clone());
         a.handover_manager.set_retirement_action(move || {
             a_retired_tx.send_replace(true);
@@ -4097,13 +4426,22 @@ mod live_inventory_paired_tests {
         {
             let manager = Arc::clone(&a.handover_manager);
             let service = Arc::clone(&a.terminal_service);
-            tokio::task::spawn_blocking(move || manager.commit_handover_v5(&service)).await.unwrap().unwrap();
+            tokio::task::spawn_blocking(move || manager.commit_handover_v5(&service))
+                .await
+                .unwrap()
+                .unwrap();
         }
         let manifest_path = root.path().join("handover_routes.json");
 
         // B: adopted A's route, owns nothing itself.
-        let b = Arc::new(DaemonServer::new_with_paths(Some(root.path().join("b/config")), Some(root.path().join("b/auth"))));
-        b.session_router.adopt_routes_from_manifest_at(manifest_path.clone()).await.unwrap();
+        let b = Arc::new(DaemonServer::new_with_paths(
+            Some(root.path().join("b/config")),
+            Some(root.path().join("b/auth")),
+        ));
+        b.session_router
+            .adopt_routes_from_manifest_at(manifest_path.clone())
+            .await
+            .unwrap();
         let legacy_b = root.path().join("legacy-b.sock");
         b.handover_manager.force_prepared_for_test(legacy_b.clone());
         let (b_retired_tx, b_retired) = std::sync::mpsc::channel::<()>();
@@ -4114,46 +4452,93 @@ mod live_inventory_paired_tests {
         {
             let manager = Arc::clone(&b.handover_manager);
             let service = Arc::clone(&b.terminal_service);
-            tokio::task::spawn_blocking(move || manager.commit_handover_v5(&service)).await.unwrap().unwrap();
+            tokio::task::spawn_blocking(move || manager.commit_handover_v5(&service))
+                .await
+                .unwrap()
+                .unwrap();
         }
         // B counts only its own sessions (none): it retires although A still serves one.
-        assert_eq!(b.handover_manager.status(), crate::daemon::handover::HandoverStatus::Retired);
+        assert_eq!(
+            b.handover_manager.status(),
+            crate::daemon::handover::HandoverStatus::Retired
+        );
         tokio::task::spawn_blocking(move || b_retired.recv_timeout(Duration::from_secs(10)))
             .await
             .unwrap()
             .expect("B exits 0 after its commit");
         let manifest = crate::daemon::manifest::HandoverManifest::load_from_path(&manifest_path);
-        assert!(manifest.routes.iter().all(|r| r.legacy_socket_path != legacy_b), "B wrote a route it does not need");
-        assert!(manifest.routes.iter().any(|r| r.legacy_socket_path == legacy_a), "A's route was disturbed");
+        assert!(
+            manifest
+                .routes
+                .iter()
+                .all(|r| r.legacy_socket_path != legacy_b),
+            "B wrote a route it does not need"
+        );
+        assert!(
+            manifest
+                .routes
+                .iter()
+                .any(|r| r.legacy_socket_path == legacy_a),
+            "A's route was disturbed"
+        );
 
         // C: talks to A directly.
-        let c = Arc::new(DaemonServer::new_with_paths(Some(root.path().join("c/config")), Some(root.path().join("c/auth"))));
-        c.session_router.adopt_routes_from_manifest_at(manifest_path.clone()).await.unwrap();
-        let peer = c.session_router.find_legacy_peer_for_session(&id).expect("C routes A's session");
+        let c = Arc::new(DaemonServer::new_with_paths(
+            Some(root.path().join("c/config")),
+            Some(root.path().join("c/auth")),
+        ));
+        c.session_router
+            .adopt_routes_from_manifest_at(manifest_path.clone())
+            .await
+            .unwrap();
+        let peer = c
+            .session_router
+            .find_legacy_peer_for_session(&id)
+            .expect("C routes A's session");
         assert_eq!(peer.socket_path(), legacy_a.as_path());
         assert!(c.terminal_service.paired().list().is_empty());
         let mut received = host.received.clone();
         let baseline = received.borrow().len();
-        match peer.send_request(&DaemonRequest::RemoteWrite { session_id: id.clone(), generation: generation.0, data: b"chained\n".to_vec() }).await {
+        match peer
+            .send_request(&DaemonRequest::RemoteWrite {
+                session_id: id.clone(),
+                generation: generation.0,
+                data: b"chained\n".to_vec(),
+            })
+            .await
+        {
             Ok(DaemonResponse::WriteOk) => {}
             other => panic!("routed write failed: {other:?}"),
         }
-        tokio::time::timeout(Duration::from_secs(10), received.wait_for(|all| all.len() >= baseline + 8))
-            .await
-            .expect("chained input never reached the host")
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            received.wait_for(|all| all.len() >= baseline + 8),
+        )
+        .await
+        .expect("chained input never reached the host")
+        .unwrap();
         assert_eq!(live_entry(&legacy_a, &id).await.remote_pid, remote_pid);
-        assert!(!*a_retired.borrow(), "A must stay while its session is open");
+        assert!(
+            !*a_retired.borrow(),
+            "A must stay while its session is open"
+        );
 
         // Closing A's last session retires A and removes its route.
         a.terminal_service.paired().detach(&id).await.unwrap();
-        a.handover_manager.check_retirement_if_empty(&a.terminal_service);
+        a.handover_manager
+            .check_retirement_if_empty(&a.terminal_service);
         tokio::time::timeout(Duration::from_secs(10), a_retired.wait_for(|done| *done))
             .await
             .expect("A never retired")
             .unwrap();
         let manifest = crate::daemon::manifest::HandoverManifest::load_from_path(&manifest_path);
-        assert!(manifest.routes.iter().all(|r| r.legacy_socket_path != legacy_a), "A's route outlived A");
+        assert!(
+            manifest
+                .routes
+                .iter()
+                .all(|r| r.legacy_socket_path != legacy_a),
+            "A's route outlived A"
+        );
         teardown(host, accept, a, &id).await;
     }
 
@@ -4162,7 +4547,8 @@ mod live_inventory_paired_tests {
     async fn held_write_ack_applies_marker_exactly_once_without_resend() {
         let root = tempfile::tempdir().unwrap();
         let host = mock_host().await;
-        let (daemon, socket, descriptor, accept) = daemon_with_paired_host(root.path(), &host).await;
+        let (daemon, socket, descriptor, accept) =
+            daemon_with_paired_host(root.path(), &host).await;
         let attach = crate::daemon::client::DaemonClient::new_with_socket(socket.clone());
         let (id, generation) = reattach_attached(&daemon, &attach, descriptor).await;
         drop(attach);
@@ -4179,7 +4565,11 @@ mod live_inventory_paired_tests {
         let writer = {
             let client = crate::daemon::client::DaemonClient::new_with_socket(socket.clone());
             let (id, marker) = (id.clone(), marker.clone());
-            tokio::spawn(async move { client.write_terminal_at_generation(&id, Some(generation.0), marker).await })
+            tokio::spawn(async move {
+                client
+                    .write_terminal_at_generation(&id, Some(generation.0), marker)
+                    .await
+            })
         };
         loop {
             let event = tokio::time::timeout(Duration::from_secs(10), applied.recv())
@@ -4190,16 +4580,22 @@ mod live_inventory_paired_tests {
                 break;
             }
         }
-        tokio::time::timeout(Duration::from_secs(10), received.wait_for(|all| all.len() >= baseline + marker.len()))
-            .await
-            .expect("marker never reached the host")
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            received.wait_for(|all| all.len() >= baseline + marker.len()),
+        )
+        .await
+        .expect("marker never reached the host")
+        .unwrap();
         assert!(!writer.is_finished(), "WriteOk must stay held while armed");
 
         // Disconnect before the acknowledgement is delivered.
         writer.abort();
         assert!(writer.await.unwrap_err().is_cancelled());
-        assert!(hold.release(&id), "connection close leaves the hold armed until released");
+        assert!(
+            hold.release(&id),
+            "connection close leaves the hold armed until released"
+        );
 
         // Reconnect: same identity, and the next write is the next thing the host sees, so a
         // resend of the marker would land between them.
@@ -4209,21 +4605,37 @@ mod live_inventory_paired_tests {
         assert!(after.connected, "{after:?}");
         let sentinel = b"todo11-sentinel\n".to_vec();
         let next = crate::daemon::client::DaemonClient::new_with_socket(socket.clone());
-        tokio::time::timeout(Duration::from_secs(10), next.write_terminal_at_generation(&id, Some(generation.0), sentinel.clone()))
-            .await
-            .expect("sentinel write timed out")
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), received.wait_for(|all| all.len() >= baseline + marker.len() + sentinel.len()))
-            .await
-            .expect("sentinel never reached the host")
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            next.write_terminal_at_generation(&id, Some(generation.0), sentinel.clone()),
+        )
+        .await
+        .expect("sentinel write timed out")
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            received.wait_for(|all| all.len() >= baseline + marker.len() + sentinel.len()),
+        )
+        .await
+        .expect("sentinel never reached the host")
+        .unwrap();
 
         let all = received.borrow().clone();
         let delivered = &all[baseline..];
-        let occurrences = delivered.windows(marker.len()).filter(|w| *w == marker.as_slice()).count();
+        let occurrences = delivered
+            .windows(marker.len())
+            .filter(|w| *w == marker.as_slice())
+            .count();
         assert_eq!(occurrences, 1, "marker must reach the remote exactly once");
-        assert_eq!(delivered.len(), marker.len() + sentinel.len(), "host received bytes grew by exactly the marker (+ sentinel): no resend");
-        assert_eq!(delivered, [marker.as_slice(), sentinel.as_slice()].concat().as_slice());
+        assert_eq!(
+            delivered.len(),
+            marker.len() + sentinel.len(),
+            "host received bytes grew by exactly the marker (+ sentinel): no resend"
+        );
+        assert_eq!(
+            delivered,
+            [marker.as_slice(), sentinel.as_slice()].concat().as_slice()
+        );
 
         teardown(host, accept, daemon, &id).await;
     }
@@ -4262,15 +4674,25 @@ const TRASH_SWEEP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 mod team_machine {
     use crate::daemon::protocol::*;
     use crate::ipc::{IpcError, IpcErrorCode};
-    use crate::ssh::helper_runtime::agent_guard_core::{self as guard, GuardAction, GuardRule, GuardRuleSnapshot, Severity};
+    use crate::ssh::helper_runtime::agent_guard_core::{
+        self as guard, GuardAction, GuardRule, GuardRuleSnapshot, Severity,
+    };
     use std::path::PathBuf;
 
     fn failure(code: &str, message: impl Into<String>) -> DaemonResponse {
-        DaemonResponse::Error { message: message.into(), code: Some(code.to_owned()), details: None }
+        DaemonResponse::Error {
+            message: message.into(),
+            code: Some(code.to_owned()),
+            details: None,
+        }
     }
 
     fn ipc_failure(error: IpcError) -> DaemonResponse {
-        DaemonResponse::Error { message: error.message, code: Some(error.code.to_string()), details: error.details }
+        DaemonResponse::Error {
+            message: error.message,
+            code: Some(error.code.to_string()),
+            details: error.details,
+        }
     }
 
     fn data_dir() -> Result<PathBuf, IpcError> {
@@ -4283,7 +4705,9 @@ mod team_machine {
             id: rule.id.clone(),
             pattern: rule.match_pattern.clone(),
             action: match rule.action {
-                GuardAction::Allow | GuardAction::Log | GuardAction::Warn => AgentGuardAction::Allow,
+                GuardAction::Allow | GuardAction::Log | GuardAction::Warn => {
+                    AgentGuardAction::Allow
+                }
                 GuardAction::Ask => AgentGuardAction::Ask,
                 GuardAction::Deny => AgentGuardAction::Deny,
             },
@@ -4295,7 +4719,10 @@ mod team_machine {
     /// limited to one provider is refused rather than applied to every provider.
     fn guard_rule(rule: AgentGuardRule) -> Result<GuardRule, IpcError> {
         if rule.provider.is_some() {
-            return Err(IpcError::new(IpcErrorCode::InvalidArgument, "per-provider guard rules are not supported"));
+            return Err(IpcError::new(
+                IpcErrorCode::InvalidArgument,
+                "per-provider guard rules are not supported",
+            ));
         }
         let (action, severity) = match rule.action {
             AgentGuardAction::Allow => (GuardAction::Allow, Severity::Allow),
@@ -4344,8 +4771,16 @@ mod team_machine {
     /// Publishes a new snapshot one revision past the stored one. `expected_revision` refuses
     /// the write with `REQUEST_CONFLICT` when another writer got there first.
     pub(super) async fn agent_guard_rules_set(request: AgentGuardRulesSetReq) -> DaemonResponse {
-        let AgentGuardRulesSetReq { request_id, rules, expected_revision } = request;
-        let rules = match rules.into_iter().map(guard_rule).collect::<Result<Vec<_>, _>>() {
+        let AgentGuardRulesSetReq {
+            request_id,
+            rules,
+            expected_revision,
+        } = request;
+        let rules = match rules
+            .into_iter()
+            .map(guard_rule)
+            .collect::<Result<Vec<_>, _>>()
+        {
             Ok(rules) => rules,
             Err(error) => return ipc_failure(error),
         };
@@ -4357,7 +4792,8 @@ mod team_machine {
             if expected_revision.is_some_and(|expected| expected != current) {
                 return Ok(None);
             }
-            let snapshot = GuardRuleSnapshot::new(current + 1, None, rules).map_err(IpcError::internal)?;
+            let snapshot =
+                GuardRuleSnapshot::new(current + 1, None, rules).map_err(IpcError::internal)?;
             snapshot.write_atomic(&path).map_err(IpcError::internal)?;
             Ok(Some(guard::read_snapshot(&path, now_ms)))
         })
@@ -4370,7 +4806,10 @@ mod team_machine {
                     rules: loaded.rules.iter().map(wire_rule).collect(),
                 },
             },
-            Ok(None) => failure("REQUEST_CONFLICT", "the guard rules changed since that revision"),
+            Ok(None) => failure(
+                "REQUEST_CONFLICT",
+                "the guard rules changed since that revision",
+            ),
             Err(error) => ipc_failure(error),
         }
     }
@@ -4389,7 +4828,13 @@ mod team_machine {
         let sha = request.commit_sha.clone();
         let report = crate::ipc::run_blocking(move || {
             let state = crate::attribution::companion_state_path(&data_dir()?);
-            Ok(crate::attribution::why(std::ffi::OsStr::new("git"), &repo, &sha, &state, crate::attribution::DEFAULT_WINDOW_MS))
+            Ok(crate::attribution::why(
+                std::ffi::OsStr::new("git"),
+                &repo,
+                &sha,
+                &state,
+                crate::attribution::DEFAULT_WINDOW_MS,
+            ))
         })
         .await;
         let report = match report {
@@ -4403,37 +4848,52 @@ mod team_machine {
                 agent: candidate.agent,
                 provider_session_id: None,
                 confidence: match candidate.source {
-                    crate::attribution::AttributionSource::Trailer | crate::attribution::AttributionSource::Note => {
+                    crate::attribution::AttributionSource::Trailer
+                    | crate::attribution::AttributionSource::Note => {
                         CommitOwnerConfidence::Recorded
                     }
-                    crate::attribution::AttributionSource::FileOverlap => CommitOwnerConfidence::Inferred,
+                    crate::attribution::AttributionSource::FileOverlap => {
+                        CommitOwnerConfidence::Inferred
+                    }
                 },
             })
         });
         DaemonResponse::CommitOwnerResolveOk {
-            response: CommitOwnerResolveResp { request_id: request.request_id, commit_sha: report.sha, owner },
+            response: CommitOwnerResolveResp {
+                request_id: request.request_id,
+                commit_sha: report.sha,
+                owner,
+            },
         }
     }
 
     /// One page of the indexed history of every provider (or the named ones), sanitized exactly
     /// as the remote history search is.
     pub(super) async fn history_search(request: HistorySearchCrossProviderReq) -> DaemonResponse {
-        let HistorySearchCrossProviderReq { request_id, query, providers, limit, cursor } = request;
+        let HistorySearchCrossProviderReq {
+            request_id,
+            query,
+            providers,
+            limit,
+            cursor,
+        } = request;
         let single = match providers.as_slice() {
             [provider] => Some(provider.clone()),
             _ => None,
         };
         let page = crate::ipc::run_blocking(move || {
-            crate::ipc::agent_history::search_for_remote(crate::agent_history::history::index::IndexedSearchQuery {
-                provider: single.as_deref(),
-                account_id: None,
-                cwd: None,
-                tags: &[],
-                human_only: false,
-                query: &query,
-                cursor: cursor.as_deref(),
-                limit: usize::try_from(limit).unwrap_or(usize::MAX),
-            })
+            crate::ipc::agent_history::search_for_remote(
+                crate::agent_history::history::index::IndexedSearchQuery {
+                    provider: single.as_deref(),
+                    account_id: None,
+                    cwd: None,
+                    tags: &[],
+                    human_only: false,
+                    query: &query,
+                    cursor: cursor.as_deref(),
+                    limit: usize::try_from(limit).unwrap_or(usize::MAX),
+                },
+            )
         })
         .await;
         let page = match page {
@@ -4444,7 +4904,10 @@ mod team_machine {
             .items
             .into_iter()
             .filter_map(|hit| {
-                let provider = serde_json::to_value(hit.entry.provider).ok()?.as_str()?.to_owned();
+                let provider = serde_json::to_value(hit.entry.provider)
+                    .ok()?
+                    .as_str()?
+                    .to_owned();
                 (providers.is_empty() || providers.contains(&provider)).then(|| HistorySearchHit {
                     provider,
                     session_id: hit.entry.provider_session.id,
@@ -4465,8 +4928,12 @@ mod team_machine {
     }
 
     fn account_provider(name: &str) -> Result<crate::agent_accounts::AccountProvider, IpcError> {
-        serde_json::from_value(serde_json::Value::String(name.to_owned()))
-            .map_err(|_| IpcError::new(IpcErrorCode::InvalidArgument, format!("unknown account provider {name}")))
+        serde_json::from_value(serde_json::Value::String(name.to_owned())).map_err(|_| {
+            IpcError::new(
+                IpcErrorCode::InvalidArgument,
+                format!("unknown account provider {name}"),
+            )
+        })
     }
 
     /// The stored profiles (of one provider, when named) and that provider's fallback chain.
@@ -4488,8 +4955,14 @@ mod team_machine {
                 email_hint: None,
             })
             .collect();
-        let chain = provider.and_then(|provider| file.fallback_chains.get(&provider).cloned()).unwrap_or_default();
-        Ok(AccountProfilesListResp { request_id, profiles, chain })
+        let chain = provider
+            .and_then(|provider| file.fallback_chains.get(&provider).cloned())
+            .unwrap_or_default();
+        Ok(AccountProfilesListResp {
+            request_id,
+            profiles,
+            chain,
+        })
     }
 
     /// Every `AccountProfiles*` request against the account store, answered with the view after it.
@@ -4498,7 +4971,11 @@ mod team_machine {
             let store = crate::agent_accounts::AgentAccountStore::from_env()?;
             match request {
                 DaemonRequest::AccountProfilesList { request } => {
-                    let provider = request.provider.as_deref().map(account_provider).transpose()?;
+                    let provider = request
+                        .provider
+                        .as_deref()
+                        .map(account_provider)
+                        .transpose()?;
                     profiles_view(&store, request.request_id, provider)
                 }
                 DaemonRequest::AccountProfilesUpsert { request } => {
@@ -4535,16 +5012,20 @@ mod team_machine {
     }
 
     /// The input fence the host holds for one sequenced input stream.
-    pub(super) fn input_ack_snapshot(key: &crate::remote::input_ack::InputStreamKey) -> DaemonResponse {
+    pub(super) fn input_ack_snapshot(
+        key: &crate::remote::input_ack::InputStreamKey,
+    ) -> DaemonResponse {
         let authority = crate::remote::server::input_ack_authority().lock();
         DaemonResponse::TerminalInputAckSnapshotOk {
-            snapshot: authority.stream(key).map(|stream| TerminalInputAckSnapshotResp {
-                session_id: key.backend_session_id.clone(),
-                pty_incarnation: key.pty_incarnation.clone(),
-                input_epoch: key.input_epoch,
-                accepted_seq: stream.accepted_seq,
-                committed_seq: stream.committed_seq,
-            }),
+            snapshot: authority
+                .stream(key)
+                .map(|stream| TerminalInputAckSnapshotResp {
+                    session_id: key.backend_session_id.clone(),
+                    pty_incarnation: key.pty_incarnation.clone(),
+                    input_epoch: key.input_epoch,
+                    accepted_seq: stream.accepted_seq,
+                    committed_seq: stream.committed_seq,
+                }),
         }
     }
 
@@ -4554,8 +5035,17 @@ mod team_machine {
 
         #[test]
         fn wire_rules_round_trip_through_the_guard_snapshot_shape() {
-            for action in [AgentGuardAction::Allow, AgentGuardAction::Ask, AgentGuardAction::Deny] {
-                let wire = AgentGuardRule { id: "r".into(), pattern: "rm *".into(), action, provider: None };
+            for action in [
+                AgentGuardAction::Allow,
+                AgentGuardAction::Ask,
+                AgentGuardAction::Deny,
+            ] {
+                let wire = AgentGuardRule {
+                    id: "r".into(),
+                    pattern: "rm *".into(),
+                    action,
+                    provider: None,
+                };
                 assert_eq!(wire_rule(&guard_rule(wire.clone()).unwrap()), wire);
             }
             let scoped = AgentGuardRule {
@@ -4564,9 +5054,15 @@ mod team_machine {
                 action: AgentGuardAction::Deny,
                 provider: Some("claude".into()),
             };
-            assert_eq!(guard_rule(scoped).unwrap_err().code, IpcErrorCode::InvalidArgument);
+            assert_eq!(
+                guard_rule(scoped).unwrap_err().code,
+                IpcErrorCode::InvalidArgument
+            );
             assert!(account_provider("claude").is_ok());
-            assert_eq!(account_provider("nope").unwrap_err().code, IpcErrorCode::InvalidArgument);
+            assert_eq!(
+                account_provider("nope").unwrap_err().code,
+                IpcErrorCode::InvalidArgument
+            );
         }
     }
 }
@@ -4597,7 +5093,12 @@ fn send_transfer_done_recorded(
 /// so it is an error rather than TransferSessionsOk; the candidate then aborts and the
 /// predecessor, which never stopped serving, keeps every session.
 #[cfg(unix)]
-fn transfer_sessions_reply(done: bool, count: usize, requested: usize, failures: &[String]) -> DaemonResponse {
+fn transfer_sessions_reply(
+    done: bool,
+    count: usize,
+    requested: usize,
+    failures: &[String],
+) -> DaemonResponse {
     if !done {
         return daemon_error(format!(
             "Session transfer incomplete ({count} of {requested} sent): {}",
@@ -4626,11 +5127,19 @@ mod transfer_done_tests {
         let mut failures = Vec::new();
         let transfer_id = uuid::Uuid::new_v4().to_string();
         let done = send_transfer_done_recorded(&stream, &transfer_id, 3, &mut failures);
-        assert!(!done, "a closed candidate stream cannot receive TRANSFER_DONE");
+        assert!(
+            !done,
+            "a closed candidate stream cannot receive TRANSFER_DONE"
+        );
         assert_eq!(failures.len(), 1, "{failures:?}");
-        assert!(failures[0].starts_with("transfer done not sent"), "{failures:?}");
+        assert!(
+            failures[0].starts_with("transfer done not sent"),
+            "{failures:?}"
+        );
         match transfer_sessions_reply(done, 2, 2, &failures) {
-            DaemonResponse::Error { message, .. } => assert!(message.contains("2 of 2"), "{message}"),
+            DaemonResponse::Error { message, .. } => {
+                assert!(message.contains("2 of 2"), "{message}")
+            }
             other => panic!("a failed TRANSFER_DONE must not answer TransferSessionsOk: {other:?}"),
         }
     }
@@ -4640,15 +5149,23 @@ mod transfer_done_tests {
         let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let mut failures = Vec::new();
         let transfer_id = uuid::Uuid::new_v4().to_string();
-        assert!(send_transfer_done_recorded(&stream, &transfer_id, 1, &mut failures), "{failures:?}");
+        assert!(
+            send_transfer_done_recorded(&stream, &transfer_id, 1, &mut failures),
+            "{failures:?}"
+        );
         assert!(failures.is_empty(), "{failures:?}");
         assert!(
-            crate::daemon::handover_socket::recv_session_with_owner(&peer).unwrap().is_none(),
+            crate::daemon::handover_socket::recv_session_with_owner(&peer)
+                .unwrap()
+                .is_none(),
             "the candidate reads TRANSFER_DONE"
         );
         assert!(matches!(
             transfer_sessions_reply(true, 1, 1, &failures),
-            DaemonResponse::TransferSessionsOk { transferred_count: 1, requested_count: 1 }
+            DaemonResponse::TransferSessionsOk {
+                transferred_count: 1,
+                requested_count: 1
+            }
         ));
     }
 }
@@ -4692,7 +5209,10 @@ async fn expiry_abort_reason(handover_socket_path: &Path, reason: &str) -> Strin
                 path = %handover_socket_path.display(),
                 "Could not wake the handover accept worker after the request expired"
             );
-            format!("{reason}; waking the handover accept worker at {} failed: {error}", handover_socket_path.display())
+            format!(
+                "{reason}; waking the handover accept worker at {} failed: {error}",
+                handover_socket_path.display()
+            )
         }
     }
 }
@@ -4703,7 +5223,8 @@ async fn expiry_abort_reason(handover_socket_path: &Path, reason: &str) -> Strin
 fn owner_publish_held() -> bool {
     #[cfg(feature = "local-split-qa")]
     {
-        std::env::var_os("FERRYX_QA_OWNER_PUBLISH_HOLD").is_some_and(|path| Path::new(&path).exists())
+        std::env::var_os("FERRYX_QA_OWNER_PUBLISH_HOLD")
+            .is_some_and(|path| Path::new(&path).exists())
     }
     #[cfg(not(feature = "local-split-qa"))]
     {
@@ -4747,7 +5268,10 @@ mod long_poll_ask_tests {
                 question: "Ship it?".into(),
                 options: Vec::new(),
                 expires_at_ms: None,
-                hold: AskHold { blocking, ..AskHold::default() },
+                hold: AskHold {
+                    blocking,
+                    ..AskHold::default()
+                },
             }),
             host_id: None,
             supervisor_fence: None,
@@ -4758,7 +5282,10 @@ mod long_poll_ask_tests {
     #[tokio::test]
     async fn only_a_blocking_ask_is_a_long_poll_and_its_wait_ends_when_the_caller_hangs_up() {
         assert!(is_long_poll_ask(&ask(true)));
-        assert!(!is_long_poll_ask(&ask(false)), "a --no-wait ask answers at once");
+        assert!(
+            !is_long_poll_ask(&ask(false)),
+            "a --no-wait ask answers at once"
+        );
 
         let (client, server) = tokio::io::duplex(64);
         let (read_half, _write_half) = tokio::io::split(server);
@@ -4960,10 +5487,17 @@ struct ScreenReadings {
 
 impl ScreenReadings {
     fn new(readings: broadcast::Receiver<crate::agent_control::events::AgentObservation>) -> Self {
-        Self { readings, last: None }
+        Self {
+            readings,
+            last: None,
+        }
     }
 
-    fn detect(&self, hub: &TerminalOutputHub, session_id: &str) -> Option<crate::agent_detect::Detection> {
+    fn detect(
+        &self,
+        hub: &TerminalOutputHub,
+        session_id: &str,
+    ) -> Option<crate::agent_detect::Detection> {
         let screen = hub.visible_screen_text(session_id)?;
         let input = crate::agent_detect::ScreenInput {
             rows: screen.text.lines().map(str::to_string).collect(),
@@ -4973,7 +5507,11 @@ impl ScreenReadings {
     }
 
     /// The screen's activity and agent now, or `None` when no agent rule matches the screen.
-    fn reading<'s>(&mut self, hub: &TerminalOutputHub, session_id: &'s str) -> Option<DaemonStreamMessage<'s>> {
+    fn reading<'s>(
+        &mut self,
+        hub: &TerminalOutputHub,
+        session_id: &'s str,
+    ) -> Option<DaemonStreamMessage<'s>> {
         let found = self.detect(hub, session_id)?;
         self.last = Some(found.state);
         Some(DaemonStreamMessage::AgentScreen {
@@ -4998,7 +5536,9 @@ impl ScreenReadings {
         Some(DaemonStreamMessage::AgentScreen {
             session_id: Cow::Borrowed(session_id),
             state: None,
-            agent: self.detect(hub, session_id).map(|found| Cow::Owned(found.manifest_id)),
+            agent: self
+                .detect(hub, session_id)
+                .map(|found| Cow::Owned(found.manifest_id)),
             rule_id: None,
         })
     }
@@ -5007,7 +5547,9 @@ impl ScreenReadings {
 /// Live local attach streams per session, split by whether they carry output. `DescribeSession`
 /// reports it so a client can prove how many output-carrying streams a session really has.
 #[derive(Default)]
-struct StreamAttachmentRegistry(Mutex<HashMap<String, crate::daemon::protocol::StreamAttachmentCounts>>);
+struct StreamAttachmentRegistry(
+    Mutex<HashMap<String, crate::daemon::protocol::StreamAttachmentCounts>>,
+);
 
 impl StreamAttachmentRegistry {
     fn track(&self, session_id: &str, control_only: bool) -> StreamAttachmentGuard<'_> {
@@ -5018,7 +5560,11 @@ impl StreamAttachmentRegistry {
         } else {
             entry.output += 1;
         }
-        StreamAttachmentGuard { registry: self, session_id: session_id.to_owned(), control_only }
+        StreamAttachmentGuard {
+            registry: self,
+            session_id: session_id.to_owned(),
+            control_only,
+        }
     }
 
     fn counts(&self, session_id: &str) -> crate::daemon::protocol::StreamAttachmentCounts {
@@ -5053,7 +5599,8 @@ impl Drop for StreamAttachmentGuard<'_> {
 /// avoiding an intermediate `tokio::io::duplex` + `BufReader::lines()` wrapper per subscriber.
 enum StreamStatusSource {
     Paired {
-        updates: tokio::sync::watch::Receiver<crate::terminal::paired_runtime::PairedRecoveryOutcome>,
+        updates:
+            tokio::sync::watch::Receiver<crate::terminal::paired_runtime::PairedRecoveryOutcome>,
         descriptor: crate::terminal::paired_daemon::Descriptor,
         initial: Box<crate::terminal::paired_runtime::PairedRecoveryOutcome>,
         /// Encoded bytes of the last frame this stream wrote; a repeat is not sent again.
@@ -5111,9 +5658,11 @@ impl StreamStatusSource {
                         message: reason.clone(),
                     })
                     .or_else(|| {
-                        (outcome.state == "blocked").then(|| crate::terminal::remote::RemoteFailure {
-                            kind: crate::terminal::remote::RemoteFailureKind::Disconnected,
-                            message: "blocked".to_string(),
+                        (outcome.state == "blocked").then(|| {
+                            crate::terminal::remote::RemoteFailure {
+                                kind: crate::terminal::remote::RemoteFailureKind::Disconnected,
+                                message: "blocked".to_string(),
+                            }
                         })
                     });
                 let status = DaemonStreamMessage::RemoteStatus {
@@ -5130,7 +5679,9 @@ impl StreamStatusSource {
                         "daemonEpoch": outcome.daemon_epoch,
                     })),
                 };
-                if crate::daemon::protocol::encode_daemon_stream_message(&status, binary, buf).is_err() {
+                if crate::daemon::protocol::encode_daemon_stream_message(&status, binary, buf)
+                    .is_err()
+                {
                     return false;
                 }
                 if *buf == *last_frame {
@@ -5164,7 +5715,9 @@ impl StreamStatusSource {
                     replay_gap: details.replay_gap,
                     descriptor: Some(serde_json::json!(details.descriptor)),
                 };
-                if crate::daemon::protocol::encode_daemon_stream_message(&status, binary, buf).is_err() {
+                if crate::daemon::protocol::encode_daemon_stream_message(&status, binary, buf)
+                    .is_err()
+                {
                     return false;
                 }
             }
@@ -5293,10 +5846,12 @@ impl DaemonServer {
         // budget, so the per-session ceiling is `SCROLLBACK_BUDGET_BYTES / live sessions` and
         // session 193 is refused with `SESSION_CAPACITY_EXHAUSTED` instead of over-committing.
         let output_hub = Arc::new(TerminalOutputHub::for_daemon());
-        let terminal_service = terminal_service.unwrap_or_else(|| Arc::new(TerminalService::new(
-            Arc::clone(&pty_manager),
-            Arc::clone(&output_hub),
-        )));
+        let terminal_service = terminal_service.unwrap_or_else(|| {
+            Arc::new(TerminalService::new(
+                Arc::clone(&pty_manager),
+                Arc::clone(&output_hub),
+            ))
+        });
         #[cfg(windows)]
         {
             // Windows has no supported way to observe a stop, so the suspension backend
@@ -5306,8 +5861,7 @@ impl DaemonServer {
             crate::terminal::install_ownership_verifier(move |pid, incarnation| {
                 ownership.list_sessions().into_iter().any(|session_id| {
                     ownership.get_session(&session_id).is_some_and(|session| {
-                        session.pid() == Some(pid)
-                            && session.incarnation() == Some(incarnation)
+                        session.pid() == Some(pid) && session.incarnation() == Some(incarnation)
                     })
                 })
             });
@@ -5353,8 +5907,11 @@ impl DaemonServer {
             .unwrap_or(1);
         let session_service = Arc::new(DaemonSessionService {
             epoch,
-            machine_identity_dir: auth_path.as_deref().and_then(std::path::Path::parent)
-                .map(std::path::Path::to_path_buf).or_else(crate::remote::auth::canonical_remote_dir),
+            machine_identity_dir: auth_path
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .map(std::path::Path::to_path_buf)
+                .or_else(crate::remote::auth::canonical_remote_dir),
             workspace_service,
             terminal_service: Arc::clone(&terminal_service),
             vault: Arc::clone(&vault),
@@ -5536,7 +6093,9 @@ impl DaemonServer {
                                 payload,
                             });
                         }
-                        Err(broadcast::error::RecvError::Lagged(_)) => emit_panel_resync(&panel_tx, "panelLagged"),
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            emit_panel_resync(&panel_tx, "panelLagged")
+                        }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -5546,7 +6105,10 @@ impl DaemonServer {
             runtime.spawn(crate::hub_runtime::relay_holder_events(
                 paired_hosts.clone(),
                 Arc::new(move |event: &'static str, payload: serde_json::Value| {
-                    let _ = holder_tx.send(DaemonRemoteEvent { event: event.to_owned(), payload });
+                    let _ = holder_tx.send(DaemonRemoteEvent {
+                        event: event.to_owned(),
+                        payload,
+                    });
                 }),
             ));
             // A session's state transition (a new session included) reaches the desktop panel as
@@ -5556,7 +6118,9 @@ impl DaemonServer {
             let panel_state = Arc::downgrade(&remote_state);
             let prune_sessions = Arc::downgrade(&session_service);
             let session_tx = remote_event_tx.clone();
-            let transitions = Arc::new(parking_lot::Mutex::new(crate::remote::machine_events::PanelTransitions::default()));
+            let transitions = Arc::new(parking_lot::Mutex::new(
+                crate::remote::machine_events::PanelTransitions::default(),
+            ));
             let removed_panel = transitions.clone();
             let removed_tx = session_tx.clone();
             let removed_state = Arc::downgrade(&remote_state);
@@ -5571,10 +6135,13 @@ impl DaemonServer {
                         &crate::remote::reference_chat::files::reference_host_id(), id),
                 });
                 let _ = removed_tx.send(DaemonRemoteEvent {
-                    event: SUPERVISOR_PANEL_EVENT.to_owned(), payload: payload.clone(),
+                    event: SUPERVISOR_PANEL_EVENT.to_owned(),
+                    payload: payload.clone(),
                 });
                 if let Some(state) = removed_state.upgrade() {
-                    removed_runtime.spawn(async move { let _ = state.handle_panel_frame(&payload).await; });
+                    removed_runtime.spawn(async move {
+                        let _ = state.handle_panel_frame(&payload).await;
+                    });
                 }
             }));
             runtime.spawn(async move {
@@ -5612,7 +6179,9 @@ impl DaemonServer {
                             if !prompt_moved(&mut shown, &observation) {
                                 continue;
                             }
-                            let Some(frame) = filter.frame(&observation) else { continue };
+                            let Some(frame) = filter.frame(&observation) else {
+                                continue;
+                            };
                             if let Some(event) = prompt_changed_event(&frame) {
                                 let _ = prompt_tx.send(event);
                             }
@@ -5649,7 +6218,10 @@ impl DaemonServer {
                 if let (Ok(runtime), Some(cors_state)) =
                     (tokio::runtime::Handle::try_current(), cors_state.upgrade())
                 {
-                    runtime.spawn(refresh_cors_saved_host_origins(cors_lister.clone(), cors_state));
+                    runtime.spawn(refresh_cors_saved_host_origins(
+                        cors_lister.clone(),
+                        cors_state,
+                    ));
                 }
                 let payload = serde_json::to_value(&event).unwrap_or(serde_json::Value::Null);
                 let _ = inventory_sink_tx.send(DaemonRemoteEvent {
@@ -5664,14 +6236,16 @@ impl DaemonServer {
             paired_hosts.set_platform_sink(Arc::new(move |entry| {
                 let payload = serde_json::to_value(&entry).unwrap_or(serde_json::Value::Null);
                 let _ = platform_sink_tx.send(DaemonRemoteEvent {
-                    event: crate::paired_host::platform_view::PAIRED_HOST_PLATFORM_CHANGED_EVENT.to_string(),
+                    event: crate::paired_host::platform_view::PAIRED_HOST_PLATFORM_CHANGED_EVENT
+                        .to_string(),
                     payload,
                 });
             }));
             paired_hosts.set_reachability_sink(Arc::new(move |entry| {
                 let payload = serde_json::to_value(&entry).unwrap_or(serde_json::Value::Null);
                 let _ = reachability_sink_tx.send(DaemonRemoteEvent {
-                    event: crate::paired_host::reachability::PAIRED_HOST_REACHABILITY_CHANGED_EVENT.to_string(),
+                    event: crate::paired_host::reachability::PAIRED_HOST_REACHABILITY_CHANGED_EVENT
+                        .to_string(),
                     payload,
                 });
             }));
@@ -5683,12 +6257,16 @@ impl DaemonServer {
         {
             let remote_state_cb = Arc::clone(&remote_state);
             let remote_handle_cb = Arc::clone(&remote_handle_for_handover);
+            let machine_events_cb = Arc::clone(&session_service.workspace_service.machine_events);
             handover_manager.on_commit(move || {
                 tracing::info!("Handover committed: tearing down legacy Remote Gateway listener and clearing active selection");
                 let prev_handle = remote_handle_cb.lock().take();
                 if let Some(handle) = prev_handle {
                     handle.stop();
                 }
+                // stop() ends the listener, not sockets it already upgraded: close the events
+                // streams so paired holders reconnect to the successor.
+                machine_events_cb.retire();
                 remote_state_cb.clear_active_selection();
                 *remote_state_cb.is_running.write() = false;
                 *remote_state_cb.bound_address.write() = None;
@@ -5742,7 +6320,10 @@ impl DaemonServer {
         &self,
         park: Arc<(tokio::sync::Notify, tokio::sync::Notify)>,
     ) {
-        assert!(self.close_park.set(park).is_ok(), "close park installed once");
+        assert!(
+            self.close_park.set(park).is_ok(),
+            "close park installed once"
+        );
     }
 
     /// Installs a loopback-permitting paired inventory for isolated fixtures.
@@ -5810,9 +6391,7 @@ impl DaemonServer {
         reconcile: F,
     ) -> crate::paired_host::account_reconcile::ReconcileReport
     where
-        F: std::future::Future<
-            Output = crate::paired_host::account_reconcile::ReconcileReport,
-        >,
+        F: std::future::Future<Output = crate::paired_host::account_reconcile::ReconcileReport>,
     {
         let report = reconcile.await;
         if report.paired.is_empty() && report.already_usable.is_empty() {
@@ -5866,12 +6445,15 @@ impl DaemonServer {
             };
         }
         let outcome = tokio::task::spawn_blocking(move || match request {
-            DaemonRequest::RemoteDesktopHostSet { enabled, allow_input, allow_clipboard } => {
-                host.set(enabled, allow_input, allow_clipboard)
-            }
-            DaemonRequest::RemoteDesktopHostRespond { request_id, approve } => {
-                host.respond(&request_id, approve)
-            }
+            DaemonRequest::RemoteDesktopHostSet {
+                enabled,
+                allow_input,
+                allow_clipboard,
+            } => host.set(enabled, allow_input, allow_clipboard),
+            DaemonRequest::RemoteDesktopHostRespond {
+                request_id,
+                approve,
+            } => host.respond(&request_id, approve),
             _ => Ok(host.state()),
         })
         .await;
@@ -5902,16 +6484,21 @@ impl DaemonServer {
 
     async fn capabilities(&self, is_local: bool) -> Vec<String> {
         let mut capabilities: Vec<String> = capability_vector(is_local, Target::current())
-            .into_iter().map(str::to_owned).collect();
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         if self.paired_hosts.available().await {
             capabilities.push("pairedHostInventoryV1".into());
-            capabilities.push(crate::paired_host::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY.into());
-            capabilities.push(crate::paired_host::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY.into());
+            capabilities
+                .push(crate::paired_host::reachability::PAIRED_HOST_REACHABILITY_CAPABILITY.into());
+            capabilities
+                .push(crate::paired_host::platform_view::PAIRED_HOST_PLATFORM_CAPABILITY.into());
             capabilities.push(crate::paired_host::route_view::PAIRED_HOST_ROUTE_CAPABILITY.into());
             capabilities.push("pairedHostE2EV1".into());
         }
         capabilities.push(crate::paired_host::file_read::PAIRED_FILE_READ_PROXY_CAPABILITY.into());
-        capabilities.push(crate::paired_host::file_write::PAIRED_FILE_WRITE_PROXY_CAPABILITY.into());
+        capabilities
+            .push(crate::paired_host::file_write::PAIRED_FILE_WRITE_PROXY_CAPABILITY.into());
         capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_LIST_PROXY_CAPABILITY.into());
         capabilities.push(crate::paired_host::file_tree::PAIRED_FILE_MKDIR_PROXY_CAPABILITY.into());
         #[cfg(unix)]
@@ -5938,7 +6525,8 @@ impl DaemonServer {
         capabilities.push(crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY.into());
         capabilities.push(crate::hub_runtime::SUPERVISOR_CONTROL_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::AGENT_PROMPT_CAPABILITY.into());
-        capabilities.push(crate::daemon::protocol::AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY.into());
+        capabilities
+            .push(crate::daemon::protocol::AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::AGENT_LAUNCH_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::SETUP_COMMAND_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::AGENT_MEMORY_BLOCK_CAPABILITY.into());
@@ -5979,10 +6567,18 @@ impl DaemonServer {
         if self.session_router.is_local_session(session_id) {
             match self.handle_describe_session(session_id) {
                 DaemonResponse::DescribeSessionOk { mut session, .. } => {
-                    if let Some(pid) = self.terminal_service.get_session(session_id).and_then(|s| s.pid()) {
+                    if let Some(pid) = self
+                        .terminal_service
+                        .get_session(session_id)
+                        .and_then(|s| s.pid())
+                    {
                         session.cwd = crate::ipc::run_blocking::<Option<PathBuf>, _>(move || {
                             Ok(crate::ipc::terminal::process_cwd(pid))
-                        }).await.ok().flatten().map(|path| path.to_string_lossy().into_owned());
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|path| path.to_string_lossy().into_owned());
                     }
                     if let Some(ref mut auth) = session.recovery_authority {
                         auth.daemon_epoch = Some(self.epoch.to_string());
@@ -5998,7 +6594,8 @@ impl DaemonServer {
         } else if let Some(peer) = self.session_router.find_legacy_peer_for_session(session_id) {
             match peer.describe_session_identity(session_id).await {
                 Ok((session, daemon_epoch)) => DaemonResponse::DescribeSessionOk {
-                    session, daemon_epoch,
+                    session,
+                    daemon_epoch,
                 },
                 Err(message) => DaemonResponse::Error {
                     message,
@@ -6086,14 +6683,18 @@ impl DaemonServer {
     /// Stages the git hook wrappers, the `git` shim and the initial guard snapshot in the
     /// background, so readiness never waits on disk or the login-shell self-check.
     fn spawn_git_guard_staging(&self) {
-        let Some(data_dir) = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key)) else {
+        let Some(data_dir) =
+            crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
+        else {
             tracing::warn!("Ferryx data directory unavailable; skipping the git guard staging");
             return;
         };
         let setting = Arc::clone(&self.agent_integration);
         let runtime_dir = get_runtime_dir();
         drop(tokio::spawn(async move {
-            let staged = crate::daemon::agent_extension::stage_git_guard(&setting, data_dir, runtime_dir).await;
+            let staged =
+                crate::daemon::agent_extension::stage_git_guard(&setting, data_dir, runtime_dir)
+                    .await;
             tracing::info!(
                 hooks = staged.git_hooks_dir.is_some(),
                 shim = staged.git_shim_dir.is_some(),
@@ -6106,7 +6707,9 @@ impl DaemonServer {
     /// Writes every sequenced remote input stream into the companion state before the sessions
     /// leave for the successor, so a client's retried input is not applied twice there.
     async fn export_input_ack_snapshots(&self) {
-        let Some(data_dir) = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key)) else {
+        let Some(data_dir) =
+            crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
+        else {
             return;
         };
         let exported = crate::ipc::run_blocking(move || {
@@ -6122,14 +6725,18 @@ impl DaemonServer {
         .await;
         match exported {
             Ok(streams) => tracing::info!(streams, "Exported input ack snapshots for the handover"),
-            Err(error) => tracing::warn!(error = %error.message, "Could not export input ack snapshots"),
+            Err(error) => {
+                tracing::warn!(error = %error.message, "Could not export input ack snapshots")
+            }
         }
     }
 
     /// Takes the input streams a predecessor exported, keeping those whose PTY arrived here on
     /// the same incarnation.
     async fn import_input_ack_snapshots(&self) {
-        let Some(data_dir) = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key)) else {
+        let Some(data_dir) =
+            crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
+        else {
             return;
         };
         let pty = self.terminal_service.pty_manager();
@@ -6153,8 +6760,12 @@ impl DaemonServer {
         })
         .await;
         match imported {
-            Ok(streams) => tracing::info!(streams, "Imported the predecessor's input ack snapshots"),
-            Err(error) => tracing::warn!(error = %error.message, "Could not import input ack snapshots"),
+            Ok(streams) => {
+                tracing::info!(streams, "Imported the predecessor's input ack snapshots")
+            }
+            Err(error) => {
+                tracing::warn!(error = %error.message, "Could not import input ack snapshots")
+            }
         }
     }
 
@@ -6170,7 +6781,9 @@ impl DaemonServer {
                 for (workspace_id, manager) in registry.list() {
                     let now_ms = crate::agent_accounts::now_ms();
                     if let Err(error) = crate::ipc::run_blocking(move || {
-                        manager.sweep_expired_trash(now_ms).map_err(crate::ipc::IpcError::from)
+                        manager
+                            .sweep_expired_trash(now_ms)
+                            .map_err(crate::ipc::IpcError::from)
                     })
                     .await
                     {
@@ -6248,7 +6861,8 @@ impl DaemonServer {
     /// knows, but no `transcript_path_for_session` layout produces a path under it, so a claim
     /// there stays refused exactly as the pre-split daemon refused it.
     fn ingress_path_is_own_store(provider_id: &str, claimed: &str, agent: &str) -> bool {
-        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) else {
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        else {
             return false;
         };
         Self::ingress_path_is_own_store_in(Path::new(&home), provider_id, claimed, agent)
@@ -6315,9 +6929,9 @@ impl DaemonServer {
                 .and_then(|(found, source)| binding_discovery(&agent, found, source));
             // With no discovered id, an agent that keeps no process-bound session record is
             // checked against the id it reported; every other agent proves nothing without one.
-            let store_id = discovered.clone().or_else(|| {
-                store_proof_only.then(|| id.trim().to_string())
-            });
+            let store_id = discovered
+                .clone()
+                .or_else(|| store_proof_only.then(|| id.trim().to_string()));
             let path_is_own_store = store_id.as_deref().is_some_and(|found| {
                 if store_semantics(&agent, launcher) == StoreSemantics::OmoCompatible {
                     Self::ingress_path_is_own_store(found, &claimed, &agent)
@@ -6388,8 +7002,8 @@ impl DaemonServer {
                 return false;
             }
             let local = effective_report(&reported_agent, previous.provider_session.clone(), owner);
-            let unchanged = local.agent == reported_agent
-                && local.provider == previous.provider_session;
+            let unchanged =
+                local.agent == reported_agent && local.provider == previous.provider_session;
             if unchanged {
                 return false;
             }
@@ -6482,7 +7096,6 @@ impl DaemonServer {
         report: AgentStateIngressReport,
         line: Option<AgentStateReportLine>,
     ) {
-        let (session_id, hook_state) = (report.0.clone(), report.1.clone());
         if let Some((_, state)) = self
             .resolve_agent_state_report(
                 sessions,
@@ -6496,15 +7109,21 @@ impl DaemonServer {
             // The action the agent named for itself, bounded like every other report field.
             let last_action = line
                 .as_ref()
-                .and_then(|line| crate::daemon::session_service::AgentReportObservation::from_report(&line.report))
+                .and_then(|line| {
+                    crate::daemon::session_service::AgentReportObservation::from_report(
+                        &line.report,
+                    )
+                })
                 .and_then(|observation| observation.last_action);
             states.publish_canonical_with_action(state, last_action);
-            sessions.record_turn_boundary(&session_id, &hook_state).await;
             if let Some(line) = line {
-                let store_path = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
-                    .map(|data_dir| crate::attribution::companion_state_path(&data_dir));
+                let store_path =
+                    crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
+                        .map(|data_dir| crate::attribution::companion_state_path(&data_dir));
                 drop(tokio::spawn(async move {
-                    if let Err(error) = DaemonSessionService::record_agent_report_line(line, store_path).await {
+                    if let Err(error) =
+                        DaemonSessionService::record_agent_report_line(line, store_path).await
+                    {
                         tracing::warn!(%error, "Could not record the agent's file edits");
                     }
                 }));
@@ -6529,7 +7148,9 @@ impl DaemonServer {
         // Ownership is decided before the ingress runs: the ingress must know whether this pane is
         // machine-owned to choose its answer, and it cannot ask without recursing into this call.
         let machine = match sessions.machine_detail_routed(&session_id, epoch).await {
-            Ok(crate::remote::machine_protocol::SessionDetail::Running { session }) => Some(session),
+            Ok(crate::remote::machine_protocol::SessionDetail::Running { session }) => {
+                Some(session)
+            }
             // An exited or expired session, or an unreachable owner, publishes nothing.
             Ok(_) => return None,
             Err(error) if error == "SESSION_NOT_FOUND" => None,
@@ -6542,16 +7163,16 @@ impl DaemonServer {
         // admission's store rules read the resolved name, and after the machine check because a
         // machine pane has no local PTY to walk.
         let owner = match (machine.is_none(), self.ingress_pty_pid(&session_id)) {
-            (true, Some(pid)) => crate::ipc::run_blocking(move || {
-                Ok(crate::ipc::agents::prove_pane_owner(pid))
-            })
-            .await
-            .unwrap_or(OwnerProof::None),
+            (true, Some(pid)) => {
+                crate::ipc::run_blocking(move || Ok(crate::ipc::agents::prove_pane_owner(pid)))
+                    .await
+                    .unwrap_or(OwnerProof::None)
+            }
             _ => OwnerProof::None,
         };
-        let resolved = agent.as_deref().map(|reported_agent| {
-            effective_report(reported_agent, reported.clone(), owner)
-        });
+        let resolved = agent
+            .as_deref()
+            .map(|reported_agent| effective_report(reported_agent, reported.clone(), owner));
         let (agent, reported) = match resolved {
             Some(resolved) => (Some(resolved.agent), resolved.provider),
             // No agent reported: nothing to resolve, and an empty name must never be published.
@@ -6575,7 +7196,10 @@ impl DaemonServer {
                     detail.clone(),
                     observed,
                 );
-                match sessions.validate_machine_agent_report(session.target, hint).await {
+                match sessions
+                    .validate_machine_agent_report(session.target, hint)
+                    .await
+                {
                     Ok(_) => IngressOutcome::Admitted,
                     // Not machine-owned: this pane's local consumer owns its metadata.
                     Err(error) if error == "SESSION_NOT_FOUND" => IngressOutcome::Local,
@@ -6622,7 +7246,9 @@ impl DaemonServer {
         baseline: Option<AgentProviderSession>,
     ) -> bool {
         let discovered = crate::ipc::run_blocking(move || {
-            Ok(crate::ipc::agents::discover_agent_session_id(pty_pid, agent))
+            Ok(crate::ipc::agents::discover_agent_session_id(
+                pty_pid, agent,
+            ))
         })
         .await
         .ok()
@@ -6655,11 +7281,17 @@ impl DaemonServer {
             // Only an admitted identity is published; a refusal or a local pane publishes nothing,
             // so a discovered guess can never reach the hub unverified.
             Some((IngressOutcome::Admitted, state)) if state.provider_session.is_some() => {
-                self.agent_states.publish_discovered(state, baseline.as_ref());
+                self.agent_states
+                    .publish_discovered(state, baseline.as_ref());
                 true
             }
             Some((outcome, _)) => {
-                tracing::debug!(session_id, agent, ?outcome, "discovered machine identity not admitted");
+                tracing::debug!(
+                    session_id,
+                    agent,
+                    ?outcome,
+                    "discovered machine identity not admitted"
+                );
                 false
             }
             None => false,
@@ -6812,10 +7444,10 @@ impl DaemonServer {
         };
         {
             use std::os::fd::AsRawFd;
-            if let Err(error) = self
-                .handover_manager
-                .register_authority_listener(AuthorityListenerRole::AgentState, listener.as_raw_fd())
-            {
+            if let Err(error) = self.handover_manager.register_authority_listener(
+                AuthorityListenerRole::AgentState,
+                listener.as_raw_fd(),
+            ) {
                 tracing::warn!(%error, "Agent state listener cannot be handed to a successor");
             }
         }
@@ -7053,7 +7685,10 @@ impl DaemonServer {
     /// neither a daemon restart nor `ferryx-cli up` repaired it. A host already usable at its
     /// current enrollment epoch costs one inventory read; a parked (terminally refused) machine
     /// is skipped. Stops with the daemon and once a handover leaves it Draining or Retired.
-    fn spawn_account_reconcile(self: &Arc<Self>, interval: Duration) -> tokio::task::JoinHandle<()> {
+    fn spawn_account_reconcile(
+        self: &Arc<Self>,
+        interval: Duration,
+    ) -> tokio::task::JoinHandle<()> {
         let server = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut ticks = tokio::time::interval(interval);
@@ -7077,12 +7712,16 @@ impl DaemonServer {
                         last_woken = Some(tokio::time::Instant::now());
                     }
                 }
-                let Some(daemon) = server.upgrade() else { break };
+                let Some(daemon) = server.upgrade() else {
+                    break;
+                };
                 if !Self::owns_paired_host_inventory(&server) {
                     break;
                 }
                 let report = daemon
-                    .reconcile_and_open_account_machines(daemon.paired_hosts.reconcile_account_machines())
+                    .reconcile_and_open_account_machines(
+                        daemon.paired_hosts.reconcile_account_machines(),
+                    )
                     .await;
                 drop(daemon);
                 if !report.paired.is_empty() || !report.skipped.is_empty() {
@@ -7115,7 +7754,8 @@ impl DaemonServer {
         let owner = pane_custody_owner();
         let read_ledger = ledger.clone();
         let candidates = match crate::ipc::run_blocking(move || {
-            crate::worktree::custody::pane_holders(&read_ledger, &owner).map_err(crate::ipc::IpcError::from)
+            crate::worktree::custody::pane_holders(&read_ledger, &owner)
+                .map_err(crate::ipc::IpcError::from)
         })
         .await
         {
@@ -7140,17 +7780,27 @@ impl DaemonServer {
         let router = Arc::clone(&self.session_router);
         let now_ms = crate::agent_accounts::now_ms();
         match crate::ipc::run_blocking(move || {
-            live.extend(candidates.iter().filter(|id| router.is_local_session(id.as_str())).cloned());
+            live.extend(
+                candidates
+                    .iter()
+                    .filter(|id| router.is_local_session(id.as_str()))
+                    .cloned(),
+            );
             crate::worktree::custody::reconcile_pane_holders(&ledger, &candidates, &live, now_ms)
                 .map_err(crate::ipc::IpcError::from)
         })
         .await
         {
             Ok(released) if !released.is_empty() => {
-                tracing::info!(count = released.len(), "Released worktree custody of panes that did not survive a restart");
+                tracing::info!(
+                    count = released.len(),
+                    "Released worktree custody of panes that did not survive a restart"
+                );
             }
             Ok(_) => {}
-            Err(error) => tracing::warn!(error = %error.message, "Worktree custody reconcile failed"),
+            Err(error) => {
+                tracing::warn!(error = %error.message, "Worktree custody reconcile failed")
+            }
         }
     }
 
@@ -7159,22 +7809,32 @@ impl DaemonServer {
     /// (`agent_accounts::due_probe_ids`). Stops with the daemon and once a handover leaves it
     /// Draining or Retired, so two generations never probe the same profile. No data directory
     /// means no store, and nothing to probe.
-    fn spawn_account_probe_scheduler(self: &Arc<Self>, tick: Duration) -> Option<tokio::task::JoinHandle<()>> {
+    fn spawn_account_probe_scheduler(
+        self: &Arc<Self>,
+        tick: Duration,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         let store = match crate::agent_accounts::AgentAccountStore::from_env() {
             Ok(store) => store,
             Err(error) => {
-                tracing::debug!(code = error.code(), "Agent account probe scheduler not started");
+                tracing::debug!(
+                    code = error.code(),
+                    "Agent account probe scheduler not started"
+                );
                 return None;
             }
         };
         let server = Arc::downgrade(self);
-        Some(crate::agent_accounts::spawn_account_probe_scheduler(store, tick, move || {
-            Self::owns_paired_host_inventory(&server)
-        }))
+        Some(crate::agent_accounts::spawn_account_probe_scheduler(
+            store,
+            tick,
+            move || Self::owns_paired_host_inventory(&server),
+        ))
     }
 
     /// This daemon's paired-host fleet watcher, once the daemon has booted.
-    pub fn paired_fleet(&self) -> Option<&Arc<crate::paired_host::fleet_watcher::PairedFleetWatcher>> {
+    pub fn paired_fleet(
+        &self,
+    ) -> Option<&Arc<crate::paired_host::fleet_watcher::PairedFleetWatcher>> {
         self.paired_fleet.get()
     }
 
@@ -7182,9 +7842,10 @@ impl DaemonServer {
     /// its changes to the desktop, whatever the hub or the supervisor lease does.
     fn start_paired_fleet(self: &Arc<Self>) {
         let fleet_owner = Arc::downgrade(self);
-        let watcher = crate::paired_host::fleet_watcher::start(self.paired_hosts.clone(), move || {
-            Self::owns_paired_host_inventory(&fleet_owner)
-        });
+        let watcher =
+            crate::paired_host::fleet_watcher::start(self.paired_hosts.clone(), move || {
+                Self::owns_paired_host_inventory(&fleet_owner)
+            });
         match self.paired_fleet.set(watcher) {
             Ok(()) => {
                 if let Some(watcher) = self.paired_fleet.get() {
@@ -7201,7 +7862,8 @@ impl DaemonServer {
         server.upgrade().is_some_and(|server| {
             !matches!(
                 server.handover_manager.status(),
-                super::handover::HandoverStatus::Draining | super::handover::HandoverStatus::Retired
+                super::handover::HandoverStatus::Draining
+                    | super::handover::HandoverStatus::Retired
             )
         })
     }
@@ -7221,10 +7883,12 @@ impl DaemonServer {
             move || {
                 let service = service.clone();
                 async move {
-                    service
-                        .list()
-                        .await
-                        .map(|hosts| hosts.into_iter().map(|host| host.host_id).collect::<Vec<_>>())
+                    service.list().await.map(|hosts| {
+                        hosts
+                            .into_iter()
+                            .map(|host| host.host_id)
+                            .collect::<Vec<_>>()
+                    })
                 }
             },
             move || server.strong_count() > 0,
@@ -7332,9 +7996,7 @@ impl DaemonServer {
                     watches.retain(|id, _| live_ids.contains(id.as_str()));
                     sampled_markers.retain(|id, _| live_ids.contains(id.as_str()));
                     markers.retain(|id, _| live_ids.contains(id.as_str()));
-                    server
-                        .protocol_reporters
-                        .retain(|id| live_ids.contains(id));
+                    server.protocol_reporters.retain(|id| live_ids.contains(id));
                 }
                 while let Ok((id, agent_pid, finished)) = probe_done.try_recv() {
                     if let Some(probe) = probes.get_mut(&id).filter(|p| p.agent_pid == agent_pid) {
@@ -7349,11 +8011,13 @@ impl DaemonServer {
                 }
                 for (id, _) in &sessions {
                     // A pane seen for the first time (or at startup) is listed at once.
-                    let watch = watches.entry(id.clone()).or_insert_with(|| ForegroundWatch {
-                        last_activity: None,
-                        wanted_since: Some(now),
-                        last_listed: None,
-                    });
+                    let watch = watches
+                        .entry(id.clone())
+                        .or_insert_with(|| ForegroundWatch {
+                            last_activity: None,
+                            wanted_since: Some(now),
+                            last_listed: None,
+                        });
                     if touched.contains(id) {
                         watch.last_activity = Some(now);
                         watch.wanted_since.get_or_insert(now);
@@ -7370,8 +8034,8 @@ impl DaemonServer {
                     // group marks that report as the child's.
                     server.protocol_reporters.sampled(id, marker);
                     // ConPTY has no marker, so a missing one never counts as a change.
-                    marker_changed |= marker.is_some()
-                        && sampled_markers.get(id).copied().flatten() != marker;
+                    marker_changed |=
+                        marker.is_some() && sampled_markers.get(id).copied().flatten() != marker;
                     markers.insert(id.clone(), marker);
                 }
                 if marker_changed {
@@ -7385,9 +8049,8 @@ impl DaemonServer {
                     .any(|watch| watch.listing_due_at().is_some_and(|at| now >= at));
                 let safety_due = last_marker_change.is_some_and(|changed| {
                     now.duration_since(changed) < FOREGROUND_SAFETY_WINDOW
-                        && last_snapshot_at.is_none_or(|at| {
-                            now.duration_since(at) >= FOREGROUND_SAFETY_REFRESH
-                        })
+                        && last_snapshot_at
+                            .is_none_or(|at| now.duration_since(at) >= FOREGROUND_SAFETY_REFRESH)
                 });
                 if !(marker_changed || probe_due || activity_due || safety_due) {
                     wake_at = next_foreground_wake(
@@ -7421,7 +8084,10 @@ impl DaemonServer {
                 // that changed no summary and so never reached the reporters.
                 requested_revisions.clear();
                 for (id, _) in &sessions {
-                    let mirror = server.terminal_service.output_hub().program_status_revision(id);
+                    let mirror = server
+                        .terminal_service
+                        .output_hub()
+                        .program_status_revision(id);
                     requested_revisions
                         .insert(id.clone(), server.protocol_reporters.newest(id).max(mirror));
                 }
@@ -7436,15 +8102,12 @@ impl DaemonServer {
                         .into_iter()
                         .map(|(id, session)| {
                             let observation = match &snapshot {
-                                Ok(snapshot) => {
-                                    crate::terminal::foreground::observe_with_snapshot(
-                                        &session, snapshot,
-                                    )
+                                Ok(snapshot) => crate::terminal::foreground::observe_with_snapshot(
+                                    &session, snapshot,
+                                ),
+                                Err(error) => {
+                                    Err(std::io::Error::new(error.kind(), error.to_string()))
                                 }
-                                Err(error) => Err(std::io::Error::new(
-                                    error.kind(),
-                                    error.to_string(),
-                                )),
                             };
                             (id, observation)
                         })
@@ -7515,19 +8178,18 @@ impl DaemonServer {
                                     // alone, for a report not attributed to the shell's own
                                     // group: that covers ConPTY, which has no group at all.
                                     // `Some` when the pending report is proven gone.
-                                    let released =
-                                        server.protocol_reporters.foreground_returned(
-                                            &id,
-                                            observation,
-                                            sampled_markers.get(&id).copied().flatten(),
-                                            alone_after,
-                                            || {
-                                                server
-                                                    .terminal_service
-                                                    .get_session(&id)
-                                                    .and_then(|session| foreground_marker(&session))
-                                            },
-                                        );
+                                    let released = server.protocol_reporters.foreground_returned(
+                                        &id,
+                                        observation,
+                                        sampled_markers.get(&id).copied().flatten(),
+                                        alone_after,
+                                        || {
+                                            server
+                                                .terminal_service
+                                                .get_session(&id)
+                                                .and_then(|session| foreground_marker(&session))
+                                        },
+                                    );
                                     if server.terminal_service.get_session(&id).is_some() {
                                         // The mirror drops only records applied before this
                                         // listing was requested (or the released report): one
@@ -7539,10 +8201,12 @@ impl DaemonServer {
                                             .max(released.unwrap_or(0));
                                         // The agent the listing proved, for a sighting edge.
                                         let sighted = match observation {
-                                            Some(crate::terminal::foreground::Foreground::Agent {
-                                                agent,
-                                                ..
-                                            }) => Some(agent),
+                                            Some(
+                                                crate::terminal::foreground::Foreground::Agent {
+                                                    agent,
+                                                    ..
+                                                },
+                                            ) => Some(agent),
                                             _ => None,
                                         };
                                         match edge {
@@ -7630,7 +8294,8 @@ impl DaemonServer {
         if self.handover_manager.holds_lock_files() {
             let artifacts = self.published_endpoints.lock().clone();
             let removed =
-                crate::ipc::run_blocking(move || Ok(remove_owned_endpoint_artifacts(&artifacts))).await;
+                crate::ipc::run_blocking(move || Ok(remove_owned_endpoint_artifacts(&artifacts)))
+                    .await;
             tracing::info!(?removed, "Removed this owner's public endpoint artifacts");
         }
     }
@@ -7674,6 +8339,12 @@ impl DaemonServer {
         // this process exits 0 holding no lock; no request means an ordinary start.
         #[cfg(unix)]
         let mut handover_expires_at: Option<u64> = None;
+        // A committed handover's session accounting, finished and written once the keeper pass
+        // below has run, so keeper ownership is checked against what this successor reattached.
+        #[cfg(unix)]
+        let mut pending_accounting: Option<
+            crate::daemon::handover_request::PendingAccounting,
+        > = None;
         #[cfg(unix)]
         if handover_from.is_none() {
             let dir = runtime_dir.clone();
@@ -7716,6 +8387,7 @@ impl DaemonServer {
                     expires_at_unix_ms,
                 } => {
                     tracing::info!(
+                        target: super::logging::HANDOVER_TARGET,
                         legacy_socket = %legacy_socket_path.display(),
                         "Starting as HandoverCandidate from the predecessor's handover request"
                     );
@@ -7723,7 +8395,7 @@ impl DaemonServer {
                     handover_expires_at = Some(expires_at_unix_ms);
                 }
                 crate::daemon::handover_request::StartupRole::Exit { reason } => {
-                    tracing::warn!(%reason, "Handover request rejected; exiting 0 without taking any lock");
+                    tracing::warn!(target: super::logging::HANDOVER_TARGET, %reason, "Handover request rejected; exiting 0 without taking any lock");
                     // A Type=notify unit that exits before READY=1 counts as failed; report
                     // ready so this clean exit is not restarted.
                     crate::daemon::supervisor_linux::notify_ready();
@@ -7753,13 +8425,18 @@ impl DaemonServer {
         #[cfg(unix)]
         let mut cross_rename_locks_installed = false;
         #[cfg(unix)]
-        let cross_rename = handover_from.as_deref().and_then(Path::parent).is_some_and(|parent| {
-            parent != runtime_dir.as_path()
-                && get_legacy_runtime_dir().as_deref() == Some(parent)
-        });
+        let cross_rename = handover_from
+            .as_deref()
+            .and_then(Path::parent)
+            .is_some_and(|parent| {
+                parent != runtime_dir.as_path()
+                    && get_legacy_runtime_dir().as_deref() == Some(parent)
+            });
 
         if let Some(ref legacy_path) = handover_from {
+            super::logging::mark_handover_successor();
             tracing::info!(
+                target: super::logging::HANDOVER_TARGET,
                 "Starting daemon with handover from {}",
                 legacy_path.display()
             );
@@ -7776,13 +8453,17 @@ impl DaemonServer {
 
             #[cfg(unix)]
             if crate::daemon::handover::is_v5_ownership_transfer_enabled() {
+                // False when the listing failed: the accounting then cannot treat a missing id as ended.
+                let mut listed_complete = true;
                 let listed = match legacy_peer.list_sessions().await {
                     Ok(sessions) => sessions,
                     Err(error) => {
                         tracing::warn!(
+                            target: super::logging::HANDOVER_TARGET,
                             %error,
                             "Failed to list predecessor sessions before handover transfer"
                         );
+                        listed_complete = false;
                         Vec::new()
                     }
                 };
@@ -7790,17 +8471,20 @@ impl DaemonServer {
                 let transfer_id = uuid::Uuid::new_v4().to_string();
                 let mut expected_owners = HashMap::new();
                 for session_id in &listed {
-                    let response = legacy_peer.send_request(&DaemonRequest::DescribeSession {
-                        session_id: session_id.clone(),
-                    }).await?;
+                    let response = legacy_peer
+                        .send_request(&DaemonRequest::DescribeSession {
+                            session_id: session_id.clone(),
+                        })
+                        .await?;
                     if let DaemonResponse::DescribeSessionOk { session, .. } = response {
                         expected_owners.insert(session_id.clone(), session);
                     }
                 }
                 let mut adopted_sessions = Vec::new();
                 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-                let mut adopted_records: Vec<crate::daemon::qa_producers::HandoverSessionRecord> =
-                    Vec::new();
+                let mut adopted_records: Vec<
+                    crate::daemon::qa_producers::HandoverSessionRecord,
+                > = Vec::new();
                 let mut commit_started = false;
                 // Set when the request's expiry passed before CommitHandover: the candidate then
                 // aborts and exits 0, and the predecessor keeps serving (todo 8).
@@ -7808,11 +8492,24 @@ impl DaemonServer {
                 // The CommitHandover answer never arrived (timeout, closed connection): the
                 // predecessor may still be writing its decision.
                 let mut commit_reply_lost = false;
+                // The predecessor refused CommitHandover with its retryable busy outcome (its
+                // in-flight requests did not drain in time): the GUI that asked retries later.
+                let mut commit_refused_busy = false;
+                // Backend ids in the durable remote-session snapshot, read during the transfer;
+                // the post-commit session accounting credits them as restored, not lost.
+                let mut durable_remote: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 // The predecessor's authority descriptors, validated but not yet used. Dropping
                 // them only closes this process's copies: the predecessor keeps serving.
-                let mut received_authority: Option<crate::daemon::handover_socket::TransferredAuthority> = None;
+                let mut received_authority: Option<
+                    crate::daemon::handover_socket::TransferredAuthority,
+                > = None;
                 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-                crate::daemon::qa_producers::note_authority_stage("candidate-admitted", &self.handover_manager).await;
+                crate::daemon::qa_producers::note_authority_stage(
+                    "candidate-admitted",
+                    &self.handover_manager,
+                )
+                .await;
                 let handover_socket_path =
                     crate::daemon::handover_socket::get_handover_socket_path(&transfer_id);
                 let listener = crate::daemon::handover_socket::HandoverSocketListener::bind(
@@ -7834,7 +8531,9 @@ impl DaemonServer {
                             Err(error) => return Err((error, exports.len())),
                         }
                     }
-                    Ok::<_, (crate::daemon::handover_socket::HandoverSocketError, usize)>((stream, exports))
+                    Ok::<_, (crate::daemon::handover_socket::HandoverSocketError, usize)>((
+                        stream, exports,
+                    ))
                 });
 
                 let transfer_outcome: Result<(usize, usize, usize, u64), String> = async {
@@ -7981,6 +8680,7 @@ impl DaemonServer {
                     });
                     let restorable =
                         handover_restorable_unexported(&listed, &exported, &durable);
+                    durable_remote = durable;
                     let listed_unique = listed
                         .iter()
                         .collect::<std::collections::HashSet<_>>()
@@ -7993,6 +8693,7 @@ impl DaemonServer {
                     // actually held; `offered` already excludes sessions it failed to export, so
                     // checking `accepted` against `offered` alone cannot see those casualties.
                     tracing::info!(
+                        target: super::logging::HANDOVER_TARGET,
                         owned,
                         listed_unique,
                         offered,
@@ -8007,7 +8708,7 @@ impl DaemonServer {
                     handover_delivery_verdict_owned(effective_owned, offered, accepted)?;
 
                     for (export, owner) in exports {
-                        tracing::info!(session_id = %export.session_id, "Adopting transferred session from predecessor");
+                        tracing::info!(target: super::logging::HANDOVER_TARGET, session_id = %export.session_id, "Adopting transferred session from predecessor");
                         let (master, snapshot) = export.into_parts();
                         let session_id = snapshot.session_id.clone();
                         let expected = expected_owners.get(&session_id).ok_or_else(||
@@ -8130,6 +8831,7 @@ impl DaemonServer {
                             // timing that is EOF on the reply or EPIPE/ECONNRESET on the request.
                             Err(error) if predecessor_closed_without_authority(&error) => {
                                 tracing::info!(
+                                    target: super::logging::HANDOVER_TARGET,
                                     %error,
                                     "Predecessor sent no authority (pre-plan daemon); taking the locks after commit"
                                 );
@@ -8167,6 +8869,14 @@ impl DaemonServer {
                         .inspect_err(|_| commit_reply_lost = true)
                         .map_err(|e| format!("CommitHandover request failed: {e}"))?;
                     if !matches!(commit_resp, DaemonResponse::CommitHandoverOk) {
+                        // HandoverRejected has no code field on the frozen wire; its reason starts
+                        // with the HANDOVER_BUSY token, the predecessor's typed retry contract
+                        // (handover.rs `is_spawn_gate_busy`).
+                        commit_refused_busy = matches!(
+                            &commit_resp,
+                            DaemonResponse::HandoverRejected { reason }
+                                if super::handover::is_spawn_gate_busy(reason)
+                        );
                         return Err(format!("CommitHandover failed: {commit_resp:?}"));
                     }
                     // The predecessor retires with exit 0 right after confirming; systemd must be
@@ -8200,6 +8910,7 @@ impl DaemonServer {
                             .await;
                         }
                         tracing::info!(
+                            target: super::logging::HANDOVER_TARGET,
                             accepted,
                             offered,
                             restorable,
@@ -8243,16 +8954,29 @@ impl DaemonServer {
                                 .await;
                             }
                         }
-                        self.adopt_and_restore_post_commit_remote_sessions(&legacy_path, cross_rename)
+                        let restore = self
+                            .adopt_and_restore_post_commit_remote_sessions(
+                                &legacy_path,
+                                cross_rename,
+                            )
                             .await;
+                        pending_accounting = Some(self.pending_handover_accounting(
+                            legacy_path,
+                            listed.clone(),
+                            listed_complete,
+                            adopted_sessions.clone(),
+                            std::mem::take(&mut durable_remote),
+                            restore,
+                        ));
                     }
                     Err(reason) => {
                         if commit_started {
-                            let decision = await_commit_decision(&legacy_path, commit_reply_lost).await?;
+                            let decision =
+                                await_commit_decision(&legacy_path, commit_reply_lost).await?;
                             if super::handover::resolve_commit(false, decision)
                                 == super::handover::CommitResolution::Owner
                             {
-                                tracing::info!("Recovered committed handover from recorded transaction decision");
+                                tracing::info!(target: super::logging::HANDOVER_TARGET, "Recovered committed handover from recorded transaction decision");
                                 if let Some(authority) = received_authority.take() {
                                     self.install_committed_authority(
                                         authority,
@@ -8262,14 +8986,24 @@ impl DaemonServer {
                                         &mut inherited_canonical,
                                     );
                                 }
-                                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-                                crate::daemon::qa_producers::note_authority_stage("authority-recovered", &self.handover_manager).await;
+                                #[cfg(all(
+                                    feature = "local-split-qa",
+                                    feature = "native-terminal"
+                                ))]
+                                crate::daemon::qa_producers::note_authority_stage(
+                                    "authority-recovered",
+                                    &self.handover_manager,
+                                )
+                                .await;
                                 // The predecessor committed and is retiring with exit 0; take over as
                                 // the unit's main process exactly as the confirmed path does.
                                 crate::daemon::supervisor_linux::notify_main_pid_ready();
                                 // QA fault (adoption todo 15): the recovered path also makes this
                                 // successor the committed owner, so Q03b's fault applies here too.
-                                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
+                                #[cfg(all(
+                                    feature = "local-split-qa",
+                                    feature = "native-terminal"
+                                ))]
                                 if crate::daemon::qa_producers::kill_adopted_requested() {
                                     crate::daemon::qa_producers::kill_adopted_children(
                                         &self.terminal_service,
@@ -8277,28 +9011,54 @@ impl DaemonServer {
                                     );
                                 }
                                 self.register_committed_login_generation().await;
-                                self.adopt_and_restore_post_commit_remote_sessions(
-                                    &legacy_path,
-                                    cross_rename,
-                                )
-                                .await;
+                                let restore = self
+                                    .adopt_and_restore_post_commit_remote_sessions(
+                                        &legacy_path,
+                                        cross_rename,
+                                    )
+                                    .await;
+                                pending_accounting = Some(self.pending_handover_accounting(
+                                    legacy_path,
+                                    listed.clone(),
+                                    listed_complete,
+                                    adopted_sessions.clone(),
+                                    std::mem::take(&mut durable_remote),
+                                    restore,
+                                ));
                             } else {
                                 // Not Retired: the predecessor never closed its authority. Closing
                                 // these copies releases nothing it holds.
                                 drop(received_authority.take());
-                                release_after_unconfirmed_commit(async {
-                                    for session_id in &adopted_sessions {
-                                        self.terminal_service.pty_manager().relinquish_transferred_session(session_id)
-                                            .await.map_err(|error| error.to_string())?;
-                                        release_adopted_ownership(&self.session_metadata, std::slice::from_ref(session_id));
-                                    }
-                                    Ok(())
-                                }, || async {
-                                    legacy_peer.send_request(&DaemonRequest::AbortHandover).await
-                                }).await?;
-                                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
+                                release_after_unconfirmed_commit(
+                                    async {
+                                        for session_id in &adopted_sessions {
+                                            self.terminal_service
+                                                .pty_manager()
+                                                .relinquish_transferred_session(session_id)
+                                                .await
+                                                .map_err(|error| error.to_string())?;
+                                            release_adopted_ownership(
+                                                &self.session_metadata,
+                                                std::slice::from_ref(session_id),
+                                            );
+                                        }
+                                        Ok(())
+                                    },
+                                    || async {
+                                        legacy_peer
+                                            .send_request(&DaemonRequest::AbortHandover)
+                                            .await
+                                    },
+                                )
+                                .await?;
+                                #[cfg(all(
+                                    feature = "local-split-qa",
+                                    feature = "native-terminal"
+                                ))]
                                 {
-                                    if let Some(channel) = crate::daemon::qa_producers::channel().await {
+                                    if let Some(channel) =
+                                        crate::daemon::qa_producers::channel().await
+                                    {
                                         crate::daemon::qa_producers::observe_reader_state(
                                             &self.terminal_service,
                                             &mut adopted_records,
@@ -8315,18 +9075,28 @@ impl DaemonServer {
                                         .await;
                                     }
                                 }
-                                if handover_expires_at.is_some() {
+                                if let Some(expires_at) = handover_expires_at {
                                     // The decision is not Retired: the predecessor kept its
                                     // authority and resumed; this candidate exits 0.
-                                    tracing::warn!(%reason, ?decision, "Unconfirmed commit aborted; exiting 0");
+                                    tracing::warn!(target: super::logging::HANDOVER_TARGET, %reason, ?decision, "Unconfirmed commit aborted; exiting 0");
+                                    crate::daemon::handover_request::record_candidate_outcome(
+                                        legacy_path,
+                                        if commit_refused_busy {
+                                            super::handover::HANDOVER_BUSY
+                                        } else {
+                                            crate::daemon::handover_request::OUTCOME_ABORTED
+                                        },
+                                        expires_at,
+                                    )
+                                    .await;
                                     crate::daemon::supervisor_linux::notify_ready();
                                     return Ok(());
                                 }
                                 return Err(format!("{reason}; recorded decision: {decision:?}"));
                             }
                         } else {
-                        drop(received_authority.take());
-                        let rollback = rollback_transferred_readers(async {
+                            drop(received_authority.take());
+                            let rollback = rollback_transferred_readers(async {
                             for session_id in &adopted_sessions {
                                 self.terminal_service.pty_manager().relinquish_transferred_session(session_id)
                                     .await.map_err(|failure| format!("{reason}; relinquish failed: {failure}; predecessor remains frozen"))?;
@@ -8340,23 +9110,33 @@ impl DaemonServer {
                             crate::ipc::run_blocking(move || HandoverManager::recorded_decision(&path)
                                 .map_err(crate::ipc::IpcError::internal)).await.map_err(|error| error.to_string())
                         }).await;
-                        let rolled_back = rollback.is_ok();
-                        #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-                        crate::daemon::qa_producers::note_authority_stage("candidate-aborted", &self.handover_manager).await;
-                        match rollback {
-                            Ok(()) => {
-                                tracing::warn!(
-                                    %reason,
-                                    "Handover transfer aborted; predecessor confirmed AbortHandover and resumed serving sessions"
-                                );
-                                #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-                                {
-                                    if let Some(channel) = crate::daemon::qa_producers::channel().await {
-                                        crate::daemon::qa_producers::observe_reader_state(
-                                            &self.terminal_service,
-                                            &mut adopted_records,
-                                        );
-                                        crate::daemon::qa_producers::emit_rollback_relinquishment_off_runtime(
+                            let rolled_back = rollback.is_ok();
+                            #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
+                            crate::daemon::qa_producers::note_authority_stage(
+                                "candidate-aborted",
+                                &self.handover_manager,
+                            )
+                            .await;
+                            match rollback {
+                                Ok(()) => {
+                                    tracing::warn!(
+                                        target: super::logging::HANDOVER_TARGET,
+                                        %reason,
+                                        "Handover transfer aborted; predecessor confirmed AbortHandover and resumed serving sessions"
+                                    );
+                                    #[cfg(all(
+                                        feature = "local-split-qa",
+                                        feature = "native-terminal"
+                                    ))]
+                                    {
+                                        if let Some(channel) =
+                                            crate::daemon::qa_producers::channel().await
+                                        {
+                                            crate::daemon::qa_producers::observe_reader_state(
+                                                &self.terminal_service,
+                                                &mut adopted_records,
+                                            );
+                                            crate::daemon::qa_producers::emit_rollback_relinquishment_off_runtime(
                                             &channel,
                                             &transfer_id,
                                             &legacy_path,
@@ -8366,26 +9146,35 @@ impl DaemonServer {
                                             &reason,
                                         )
                                         .await;
+                                        }
                                     }
                                 }
+                                other => {
+                                    tracing::error!(
+                                        target: super::logging::HANDOVER_TARGET,
+                                        %reason,
+                                        abort_result = ?other,
+                                        "Handover transfer failed ({reason}) and predecessor AbortHandover returned {other:?}; exported sessions stay paused on the predecessor"
+                                    );
+                                }
                             }
-                            other => {
-                                tracing::error!(
-                                    %reason,
-                                    abort_result = ?other,
-                                    "Handover transfer failed ({reason}) and predecessor AbortHandover returned {other:?}; exported sessions stay paused on the predecessor"
-                                );
+                            if crate::daemon::handover_request::candidate_exits_cleanly(
+                                handover_expires_at.is_some(),
+                                rolled_back,
+                            ) {
+                                tracing::warn!(target: super::logging::HANDOVER_TARGET, %reason, expired_before_commit, "HandoverCandidate aborted before commit; predecessor resumed, exiting 0");
+                                if let Some(expires_at) = handover_expires_at {
+                                    crate::daemon::handover_request::record_candidate_outcome(
+                                        legacy_path,
+                                        crate::daemon::handover_request::OUTCOME_ABORTED,
+                                        expires_at,
+                                    )
+                                    .await;
+                                }
+                                crate::daemon::supervisor_linux::notify_ready();
+                                return Ok(());
                             }
-                        }
-                        if crate::daemon::handover_request::candidate_exits_cleanly(
-                            handover_expires_at.is_some(),
-                            rolled_back,
-                        ) {
-                            tracing::warn!(%reason, expired_before_commit, "HandoverCandidate aborted before commit; predecessor resumed, exiting 0");
-                            crate::daemon::supervisor_linux::notify_ready();
-                            return Ok(());
-                        }
-                        return Err(reason);
+                            return Err(reason);
                         }
                     }
                 }
@@ -8494,12 +9283,10 @@ impl DaemonServer {
                     "ADMISSION_STORE_UNUSABLE: the durable reservation log could not be opened \
                      off the runtime; every create will be refused"
                 );
-                hub.refuse_admission(
-                    crate::terminal::admission_store::StoreError::Io {
-                        op: "run_blocking",
-                        message: error.to_string(),
-                    },
-                );
+                hub.refuse_admission(crate::terminal::admission_store::StoreError::Io {
+                    op: "run_blocking",
+                    message: error.to_string(),
+                });
             }
         }
 
@@ -8511,6 +9298,10 @@ impl DaemonServer {
         let mut vanished_keeper_sessions: Vec<String> = Vec::new();
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut vanished_keeper_principals: Vec<String> = Vec::new();
+        // Sessions the keeper pass attached; None until it completes. A committed handover's
+        // accounting credits a keeper session only when this pass really attached it.
+        #[cfg(target_os = "macos")]
+        let mut keeper_attached: Option<std::collections::HashSet<String>> = None;
 
         // The vault broker starts before the keeper pass, not merely before readiness.
         // `getCapabilities` advertises `vaultBrokerV1` only while this generation holds the writer
@@ -8545,9 +9336,8 @@ impl DaemonServer {
             // Install the GUI-forwarding browser fill handler before the broker publishes
             // readiness/capabilities. The handler is a metadata-only local-socket proxy; if the GUI
             // bridge is absent, calls fail closed with DENIED and the broker stays running.
-            let browser_fill_handler: Option<
-                Arc<dyn keyferryx_core::service::BrowserFillHandler>,
-            > = Some(Arc::new(crate::vault::GuiBrowserFillProxy::for_runtime()));
+            let browser_fill_handler: Option<Arc<dyn keyferryx_core::service::BrowserFillHandler>> =
+                Some(Arc::new(crate::vault::GuiBrowserFillProxy::for_runtime()));
             self.vault
                 .start_with_browser_fill(crate::vault::vault_home(), browser_fill_handler)
                 .await;
@@ -8587,6 +9377,7 @@ impl DaemonServer {
                     recovered_keeper_sessions = report.sessions.clone();
                     vanished_keeper_sessions = report.vanished.clone();
                     vanished_keeper_principals = report.vanished_principals.clone();
+                    keeper_attached = Some(report.attached.iter().cloned().collect());
                     tracing::info!(
                         generation = ?report.generation,
                         installed = report.installed,
@@ -8598,6 +9389,20 @@ impl DaemonServer {
                 }
                 Err(error) => tracing::warn!(%error, "keeper startup pass did not complete"),
             }
+        }
+        // The handover's session accounting: written off the startup path, after the keeper pass,
+        // so a keeper session counts as reattached only when this successor attached it. Without
+        // a keeper (every platform but macOS) no session is keeper-owned.
+        #[cfg(unix)]
+        if let Some(pending) = pending_accounting.take() {
+            #[cfg(target_os = "macos")]
+            let keeper_attached = keeper_attached.take();
+            #[cfg(not(target_os = "macos"))]
+            let keeper_attached = Some(std::collections::HashSet::new());
+            tokio::spawn(crate::daemon::handover_request::record_session_accounting(
+                pending,
+                keeper_attached,
+            ));
         }
 
         // Sessions this boot inherited are already running, so charging them must not consult the
@@ -8623,8 +9428,10 @@ impl DaemonServer {
         recovered.dedup();
         let durable_reconcile = hub.admission_refusal().is_none();
         let reconcile_hub = Arc::clone(&hub);
-        match crate::ipc::run_blocking(move || Ok(reconcile_hub.note_recovered_sessions(&recovered)))
-            .await
+        match crate::ipc::run_blocking(
+            move || Ok(reconcile_hub.note_recovered_sessions(&recovered)),
+        )
+        .await
         {
             Ok(Ok(accounting)) => tracing::info!(
                 counted = accounting.counted,
@@ -8744,6 +9551,13 @@ impl DaemonServer {
         self.note_published_endpoint(&get_transport_token_path());
 
         tracing::info!("Ferryx daemon listening on {}", socket_path.display());
+        if handover_from.is_some() {
+            tracing::info!(
+                target: super::logging::HANDOVER_TARGET,
+                socket = %socket_path.display(),
+                "Handover successor is serving"
+            );
+        }
         self.spawn_workspace_boot_scan();
 
         // One release of compatibility: GUIs from before the rename dial /tmp/rorca-{uid}.
@@ -8764,12 +9578,18 @@ impl DaemonServer {
             if handover_from.is_none() {
                 return Err(error);
             }
-            tracing::error!(%error, "Could not adopt the handover routes after a committed handover");
+            tracing::error!(target: super::logging::HANDOVER_TARGET, %error, "Could not adopt the handover routes after a committed handover");
         }
         // Routes a daemon from before the rename wrote live in its own runtime dir.
-        if let Some(legacy_manifest) = get_legacy_runtime_dir().map(|dir| dir.join("handover_routes.json")) {
+        if let Some(legacy_manifest) =
+            get_legacy_runtime_dir().map(|dir| dir.join("handover_routes.json"))
+        {
             // Only a pre-rename daemon writes this file; a bad one must not stop this start.
-            if let Err(error) = self.session_router.adopt_routes_from_manifest_at(legacy_manifest).await {
+            if let Err(error) = self
+                .session_router
+                .adopt_routes_from_manifest_at(legacy_manifest)
+                .await
+            {
                 tracing::warn!(%error, "Could not adopt the pre-rename handover routes");
             }
         }
@@ -8892,7 +9712,11 @@ impl DaemonServer {
             // path connectable with nobody accepting after the successor retired (run-int1
             // Q08b), and it keeps serving its retained sessions on the legacy socket until
             // check_retirement_if_empty exits the process.
-            let Some(accepted) = self.handover_manager.gated_accept(|| listener.accept()).await else {
+            let Some(accepted) = self
+                .handover_manager
+                .gated_accept(|| listener.accept())
+                .await
+            else {
                 drop(listener);
                 std::future::pending::<()>().await;
                 unreachable!("pending never resolves");
@@ -9041,7 +9865,8 @@ impl DaemonServer {
             stream,
             super::supervisor_peer::PeerOrigin::Unknown,
             ConnectionTransport::Paired,
-        )).await;
+        ))
+        .await;
     }
 
     pub async fn handle_client_with_origin<S>(
@@ -9051,7 +9876,8 @@ impl DaemonServer {
     ) where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        self.handle_client_on_transport(stream, origin, ConnectionTransport::Local).await;
+        self.handle_client_on_transport(stream, origin, ConnectionTransport::Local)
+            .await;
     }
 
     async fn handle_client_on_transport<S>(
@@ -9362,6 +10188,9 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::Ping) => DaemonResponse::Pong,
+                Ok(DaemonRequest::DirectPathStatus) => DaemonResponse::DirectPathStatusOk {
+                    status: crate::paired_host::direct_metrics::GLOBAL_DIRECT_METRICS.snapshot(),
+                },
                 Ok(DaemonRequest::ResourceUsage) => {
                     let probes = self.resource_probes();
                     let sampler = Arc::clone(&self.resource_sampler);
@@ -9371,11 +10200,9 @@ impl DaemonServer {
                         Err(error) => daemon_error(format!("Resource sampling failed: {error}")),
                     }
                 }
-                Ok(DaemonRequest::TurnSources { worktree_path, session_id }) => DaemonResponse::TurnSourcesOk {
-                    sources: self
-                        .session_service
-                        .turn_sources(Path::new(&worktree_path), session_id.as_deref()),
-                },
+                // Compat for GUIs before mobile-standalone-diff-removal; remove at the next
+                // DAEMON_PROTOCOL_VERSION bump. Terminal turns are no longer snapshotted.
+                Ok(DaemonRequest::TurnSources { .. }) => DaemonResponse::TurnSourcesOk { sources: Vec::new() },
                 Ok(DaemonRequest::AgentPromptGet { session_id, registry_id }) => {
                     match crate::remote::server::agent_control_service::prompt_get(&self.remote_state, &session_id, registry_id).await {
                         Ok(prompt) => DaemonResponse::AgentPromptGetOk { prompt },
@@ -12171,14 +12998,23 @@ impl DaemonServer {
     ) -> Result<(PathBuf, Vec<String>, UnixListener), String> {
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
         crate::daemon::qa_producers::arm_handover_faults(&self.handover_manager).await;
-        let (manager, terminals) = (Arc::clone(&self.handover_manager), Arc::clone(&self.terminal_service));
+        let (manager, terminals) = (
+            Arc::clone(&self.handover_manager),
+            Arc::clone(&self.terminal_service),
+        );
         let prepared = crate::ipc::run_blocking(move || {
-            manager.prepare_handover(&terminals).map_err(crate::ipc::IpcError::internal)
+            manager
+                .prepare_handover(&terminals)
+                .map_err(crate::ipc::IpcError::internal)
         })
         .await
         .map_err(|error| error.to_string())?;
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-        crate::daemon::qa_producers::note_authority_stage("predecessor-prepared", &self.handover_manager).await;
+        crate::daemon::qa_producers::note_authority_stage(
+            "predecessor-prepared",
+            &self.handover_manager,
+        )
+        .await;
         Ok(prepared)
     }
 
@@ -12312,11 +13148,8 @@ impl DaemonServer {
         let _ = stream.socket.close(None).await;
     }
 
-    async fn serve_mail_stream_passive<R, W>(
-        &self,
-        reader: &mut R,
-        write_half: &mut W,
-    ) where
+    async fn serve_mail_stream_passive<R, W>(&self, reader: &mut R, write_half: &mut W)
+    where
         R: tokio::io::AsyncBufReadExt + Unpin,
         W: tokio::io::AsyncWriteExt + Unpin,
     {
@@ -12353,16 +13186,21 @@ impl DaemonServer {
                     account_id: String::new(),
                 },
             ] {
-                if let Ok(mut json) = serde_json::to_string(&DaemonStreamMessage::Mail { event: bootstrap }) {
+                if let Ok(mut json) =
+                    serde_json::to_string(&DaemonStreamMessage::Mail { event: bootstrap })
+                {
                     json.push('\n');
-                    if write_half.write_all(json.as_bytes()).await.is_err() || write_half.flush().await.is_err() {
+                    if write_half.write_all(json.as_bytes()).await.is_err()
+                        || write_half.flush().await.is_err()
+                    {
                         return;
                     }
                 }
             }
             events
         };
-        self.serve_mail_stream(reader, write_half, events.subscribe()).await;
+        self.serve_mail_stream(reader, write_half, events.subscribe())
+            .await;
     }
 
     /// Writes every mail event as a `DaemonStreamMessage::Mail` line until the client closes
@@ -12642,12 +13480,14 @@ impl DaemonServer {
         // exiting. Failing the start here would kill every one of them, so a refused authority
         // falls back to the ordinary lock-and-bind path below, which waits out the predecessor.
         let installed = if cross_rename {
-            self.install_cross_rename_authority(authority).map(|listener| {
-                *legacy_compat = Some(listener);
-                *cross_rename_locks_installed = true;
-            })
+            self.install_cross_rename_authority(authority)
+                .map(|listener| {
+                    *legacy_compat = Some(listener);
+                    *cross_rename_locks_installed = true;
+                })
         } else {
-            self.install_adopted_authority(authority).map(|listener| *canonical = Some(listener))
+            self.install_adopted_authority(authority)
+                .map(|listener| *canonical = Some(listener))
         };
         if let Err(error) = installed {
             tracing::error!(%error, "Committed handover: the transferred authority was refused; acquiring locks and binding instead");
@@ -12672,10 +13512,11 @@ impl DaemonServer {
             crate::daemon::handover::successor_wait_from_env()
                 .map(|wait| std::time::Instant::now() + wait),
         )?;
-        self.handover_manager.set_lock_files(DaemonLockFiles::from_locked_files(
-            persistent,
-            canonical_lock.detach_without_unlock(),
-        ));
+        self.handover_manager
+            .set_lock_files(DaemonLockFiles::from_locked_files(
+                persistent,
+                canonical_lock.detach_without_unlock(),
+            ));
         *LEGACY_COMPAT_LOCK.lock() = Some(DaemonLockFile::from_locked_file(legacy));
         drop(adopted.control_listener);
         drop(adopted.agent_state_listener);
@@ -12723,7 +13564,10 @@ impl DaemonServer {
             if let Err(error) = result {
                 tracing::warn!(%session_id, %error, "Could not drop the transferred session entry");
             }
-            self.session_service.session_metadata.write().remove(&session_id);
+            self.session_service
+                .session_metadata
+                .write()
+                .remove(&session_id);
         }
     }
 
@@ -12740,7 +13584,10 @@ impl DaemonServer {
     /// generation kept it across an upgrade and still serves it (todo 8): then it is routed.
     fn serves_paired_here(&self, session_id: &str) -> bool {
         crate::terminal::paired_runtime::Runtime::owns(session_id)
-            && self.session_router.find_legacy_peer_for_session(session_id).is_none()
+            && self
+                .session_router
+                .find_legacy_peer_for_session(session_id)
+                .is_none()
     }
 
     /// Answers `ReleaseRetainedSession`. Kept out of `handle_client_on_transport`, whose poll frame
@@ -12757,7 +13604,9 @@ impl DaemonServer {
         } else if crate::terminal::paired_runtime::Runtime::owns(session_id) {
             match self.terminal_service.paired().detach(session_id).await {
                 Ok(()) => {
-                    self.terminal_service.output_hub().remove_session(session_id);
+                    self.terminal_service
+                        .output_hub()
+                        .remove_session(session_id);
                     self.session_service.unwatch_agent_session(session_id);
                     self.session_service.release_session_ownership(session_id);
                     self.handover_manager
@@ -12766,12 +13615,19 @@ impl DaemonServer {
                 }
                 Err(error) => DaemonResponse::Error {
                     code: Some("RELEASE_FAILED".to_string()),
-                    message: format!("Failed to detach retained paired session '{session_id}': {error}"),
+                    message: format!(
+                        "Failed to detach retained paired session '{session_id}': {error}"
+                    ),
                     details: None,
                 },
             }
         } else if self.terminal_service.remote().contains(session_id) {
-            match self.terminal_service.remote().release_local(session_id).await {
+            match self
+                .terminal_service
+                .remote()
+                .release_local(session_id)
+                .await
+            {
                 Ok(()) => {
                     self.session_service.unwatch_agent_session(session_id);
                     self.session_service.release_session_ownership(session_id);
@@ -12781,7 +13637,9 @@ impl DaemonServer {
                 }
                 Err(error) => DaemonResponse::Error {
                     code: Some("RELEASE_FAILED".to_string()),
-                    message: format!("Failed to release retained SSH session '{session_id}': {error}"),
+                    message: format!(
+                        "Failed to release retained SSH session '{session_id}': {error}"
+                    ),
                     details: None,
                 },
             }
@@ -12818,12 +13676,14 @@ impl DaemonServer {
         &self,
         legacy_path: &Path,
         cross_rename: bool,
-    ) {
+    ) -> crate::daemon::handover_request::PostCommitRestore {
+        let mut route_errors: Vec<String> = Vec::new();
         // The predecessor wrote a direct route for every SSH/paired session it kept (todo 8).
         // Adopting it first makes the restore below skip them, so this daemon creates no
         // controller for a session the predecessor still serves.
         if let Err(error) = self.session_router.adopt_routes_from_manifest().await {
             tracing::error!(%error, "Could not adopt the retained-session routes after commit");
+            route_errors.push(error);
         }
         if let Some(legacy_manifest) =
             cross_rename.then(|| legacy_path.with_file_name("handover_routes.json"))
@@ -12834,13 +13694,19 @@ impl DaemonServer {
                 .await
             {
                 tracing::error!(%error, "Could not adopt the pre-rename retained-session routes after commit");
+                route_errors.push(error);
             }
         }
-        if let Err(error) = self
+        let restore_error = self
             .restore_remote_sessions_at(self.remote_sessions_path.clone())
             .await
-        {
+            .err();
+        if let Some(error) = &restore_error {
             tracing::error!(%error, "Handover committed, but restoring the predecessor's SSH/remote sessions failed; they will reattach on the next daemon start");
+        }
+        crate::daemon::handover_request::PostCommitRestore {
+            route_error: (!route_errors.is_empty()).then(|| route_errors.join("; ")),
+            restore_error,
         }
     }
 
@@ -12935,7 +13801,9 @@ impl DaemonServer {
                 {
                     return;
                 }
-                self.session_service.retire_predecessors(&self.paired_hosts).await;
+                self.session_service
+                    .retire_predecessors(&self.paired_hosts)
+                    .await;
                 tokio::time::sleep(PASS_INTERVAL).await;
             }
         });
@@ -13002,7 +13870,9 @@ impl DaemonServer {
             });
             let mut left = remaining.load(std::sync::atomic::Ordering::SeqCst);
             loop {
-                let Some(next) = left.checked_sub(1) else { break false };
+                let Some(next) = left.checked_sub(1) else {
+                    break false;
+                };
                 match remaining.compare_exchange_weak(
                     left,
                     next,
@@ -13029,28 +13899,21 @@ impl DaemonServer {
         listener: UnixListener,
         exe: PathBuf,
     ) {
-        // The successor's stdout is `/dev/null` and its stderr is the pipe this process inherited,
-        // so nothing it prints reaches a terminal: the durable log file is the only record of what
-        // it was asked to take over.
+        // Nothing the successor prints reaches a terminal: its stderr is the pipe this process
+        // inherited, and it writes no line to stdout. Its handover records go to `daemon.log` and
+        // to `handover-successor.log`, which it writes itself; this line is the predecessor's half.
         tracing::info!(
             successor = %exe.display(),
             legacy_socket = %legacy_path.display(),
             "Spawning successor daemon for handover"
         );
         tokio::spawn(async move {
-            // Capture the successor's output to a durable log. With `Stdio::null()` a failed
-            // handover left no record at all, which is exactly the state a lost-session
-            // investigation needs and cannot get after the fact.
-            let successor_log = Some(get_runtime_dir().join("handover-successor.log"));
+            // The successor's stdout goes to its handover log as well, so anything printed there is
+            // kept next to its handover records rather than lost in `Stdio::null()`.
+            let successor_log = Some(get_runtime_dir().join(super::logging::HANDOVER_LOG_FILE));
             let successor_stdout = successor_log
                 .as_ref()
-                .and_then(|path| {
-                    std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(path)
-                        .ok()
-                })
+                .and_then(|path| super::logging::open_successor_stdout(path).ok())
                 .map(std::process::Stdio::from);
             let mut cmd = std::process::Command::new(exe);
             cmd.arg("--daemon")
@@ -13079,7 +13942,9 @@ impl DaemonServer {
             if let Err(e) = cmd.spawn() {
                 // No successor will ever transfer or decide: leave Prepared now instead of
                 // refusing every new session until the abandon timer fires.
-                tracing::error!("Failed to spawn new daemon for handover: {e}; predecessor stays the owner");
+                tracing::error!(
+                    "Failed to spawn new daemon for handover: {e}; predecessor stays the owner"
+                );
                 drop(listener);
                 self.abandon_prepared_handover(get_runtime_dir()).await;
                 return;
@@ -13272,8 +14137,11 @@ impl DaemonServer {
             let address = bound_address
                 .ok_or_else(|| "Remote gateway listener address unavailable".to_string())?;
             let client = RemoteServerHandle::prepare_relay(
-                Arc::clone(&self.remote_state), config.relay_url.as_deref(), address,
-            ).await?;
+                Arc::clone(&self.remote_state),
+                config.relay_url.as_deref(),
+                address,
+            )
+            .await?;
             let state = Arc::clone(&self.remote_state);
             let handles = Arc::clone(&self.remote_server_handle);
             return crate::ipc::run_blocking(move || {
@@ -13290,7 +14158,9 @@ impl DaemonServer {
                 }
                 handle.replace_relay(state, client);
                 Ok(())
-            }).await.map_err(|error| error.to_string());
+            })
+            .await
+            .map_err(|error| error.to_string());
         }
         if config.mode == RemoteNetworkMode::Off {
             let prev_handle = self.remote_server_handle.lock().take();
@@ -13341,7 +14211,11 @@ impl DaemonServer {
     {
         let exit_status = hub.exit_status(&session_id);
         Self::pump_sequenced_stream_with_agent_state(
-            SequencedStream { session_id, rx, hub },
+            SequencedStream {
+                session_id,
+                rx,
+                hub,
+            },
             writer,
             None,
             None::<tokio::io::Empty>,
@@ -13363,7 +14237,11 @@ impl DaemonServer {
         W: tokio::io::AsyncWrite + Unpin + Send + 'static,
         R: tokio::io::AsyncRead + Unpin + Send,
     {
-        let SequencedStream { session_id, rx, hub } = stream;
+        let SequencedStream {
+            session_id,
+            rx,
+            hub,
+        } = stream;
         // Captured before streaming: the PTY leaves the registry as soon as it exits, which is
         // exactly when the exit frame that must carry this incarnation is written.
         let incarnation = self
@@ -13398,7 +14276,11 @@ impl DaemonServer {
         let screen = (agent_rx.is_some() && !mode.control_only)
             .then(|| ScreenReadings::new(self.remote_state.agent_events.subscribe()));
         Self::pump_sequenced_stream_inner(
-            SequencedStream { session_id, rx, hub },
+            SequencedStream {
+                session_id,
+                rx,
+                hub,
+            },
             writer,
             agent_rx,
             client_reader,
@@ -13453,9 +14335,19 @@ impl DaemonServer {
         R: tokio::io::AsyncRead + Unpin + Send,
     {
         use crate::daemon::protocol::encode_daemon_stream_message as encode_stream_message;
-        let StreamOptions { incarnation, exit_status, mut status_source, control_only, binary_output, mut screen } =
-            options;
-        let SequencedStream { session_id, mut rx, hub } = stream;
+        let StreamOptions {
+            incarnation,
+            exit_status,
+            mut status_source,
+            control_only,
+            binary_output,
+            mut screen,
+        } = options;
+        let SequencedStream {
+            session_id,
+            mut rx,
+            hub,
+        } = stream;
         let mut writer = BufWriter::new(writer);
         // Reused serialization buffer: one allocation serves the whole stream instead of a
         // fresh String per frame (audit H2: optimized payload encoding). Shrink back after a
@@ -13563,7 +14455,10 @@ impl DaemonServer {
             reset_frame_buf(&mut frame_buf);
         }
         // The screen as the pane attaches, so an agent already on screen is shown at once.
-        if let Some(msg) = screen.as_mut().and_then(|screen| screen.reading(&hub, &session_id)) {
+        if let Some(msg) = screen
+            .as_mut()
+            .and_then(|screen| screen.reading(&hub, &session_id))
+        {
             if !write_frame(&mut writer, &mut frame_buf, &msg, binary_output).await {
                 return;
             }
@@ -13762,8 +14657,14 @@ impl DaemonServer {
                     if control_only {
                         continue;
                     }
-                    let Some(first_bytes) =
-                        write_output(&mut writer, &mut frame_buf, &session_id, &chunk, binary_output).await
+                    let Some(first_bytes) = write_output(
+                        &mut writer,
+                        &mut frame_buf,
+                        &session_id,
+                        &chunk,
+                        binary_output,
+                    )
+                    .await
                     else {
                         break;
                     };
@@ -13786,7 +14687,15 @@ impl DaemonServer {
                                     continue;
                                 }
                                 last_seen_sequence = Some(next.sequence);
-                                match write_output(&mut writer, &mut frame_buf, &session_id, &next, binary_output).await {
+                                match write_output(
+                                    &mut writer,
+                                    &mut frame_buf,
+                                    &session_id,
+                                    &next,
+                                    binary_output,
+                                )
+                                .await
+                                {
                                     Some(written) => batched_bytes += written,
                                     None => {
                                         write_failed = true;
@@ -13916,7 +14825,10 @@ mod protocol_release_tests {
     #[tokio::test]
     async fn a_stop_with_no_hub_takes_a_working_session_out_of_working() {
         use crate::agent_control::{AgentControlOp, AgentControlState};
-        assert!(!crate::hub_runtime::supervisor_available(), "no hub is open in this test");
+        assert!(
+            !crate::hub_runtime::supervisor_available(),
+            "no hub is open in this test"
+        );
         let (directory, script) = crate::ipc::run_blocking(|| {
             let directory = tempfile::tempdir().unwrap();
             let script = directory.path().join("stoppable");
@@ -13959,12 +14871,15 @@ mod protocol_release_tests {
                     match observations.recv().await {
                         Ok(observation)
                             if observation.session_id == id
-                                && (observation.state == AgentControlState::Working) == wanted_working =>
+                                && (observation.state == AgentControlState::Working)
+                                    == wanted_working =>
                         {
                             return observation;
                         }
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => panic!("observation bus closed"),
+                        Err(broadcast::error::RecvError::Closed) => {
+                            panic!("observation bus closed")
+                        }
                     }
                 }
             })
@@ -13975,7 +14890,10 @@ mod protocol_release_tests {
 
         let stopped = crate::remote::server::agent_control_service::handle(
             &server.remote_state,
-            AgentControlOp::Stop { session_id: id.clone(), request_id: None },
+            AgentControlOp::Stop {
+                session_id: id.clone(),
+                request_id: None,
+            },
         )
         .await
         .expect("the stop is accepted with no hub");
@@ -13996,7 +14914,9 @@ mod protocol_release_tests {
     /// row without a reload. The desktop receiver is subscribed before the pane exists.
     #[tokio::test]
     async fn a_session_observed_after_subscribe_reaches_the_desktop_panel() {
-        let directory = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap())).await.unwrap();
+        let directory = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+            .await
+            .unwrap();
         let server = Arc::new(DaemonServer::new());
         let mut desktop = server.remote_event_tx.subscribe();
         let mut command = portable_pty::CommandBuilder::new("/bin/bash");
@@ -14015,20 +14935,26 @@ mod protocol_release_tests {
                 },
             )
             .unwrap();
-        server.remote_state.agent_events.publish(crate::agent_control::events::ObservationDraft {
-            session_id: id.clone(),
-            state: crate::agent_control::AgentControlState::Working,
-            state_source: crate::agent_control::AgentStateSource::Screen,
-            tier: crate::agent_control::AgentTier::Screen,
-            prompt_id: None,
-            kind: None,
-            screen_revision: Some("late-rev".into()),
-            workspace_id: None,
-            outcome: None,
-            lease_expires_at_ms: None,
-            interrupted: false,
-        });
-        let wanted = format!("{}:{id}", crate::remote::reference_chat::files::reference_host_id());
+        server
+            .remote_state
+            .agent_events
+            .publish(crate::agent_control::events::ObservationDraft {
+                session_id: id.clone(),
+                state: crate::agent_control::AgentControlState::Working,
+                state_source: crate::agent_control::AgentStateSource::Screen,
+                tier: crate::agent_control::AgentTier::Screen,
+                prompt_id: None,
+                kind: None,
+                screen_revision: Some("late-rev".into()),
+                workspace_id: None,
+                outcome: None,
+                lease_expires_at_ms: None,
+                interrupted: false,
+            });
+        let wanted = format!(
+            "{}:{id}",
+            crate::remote::reference_chat::files::reference_host_id()
+        );
         let event = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match desktop.recv().await {
@@ -14083,7 +15009,11 @@ mod protocol_release_tests {
                 },
             )
             .unwrap();
-        let (_history, output) = server.terminal_service.output_hub().observe_for_test(&id).unwrap();
+        let (_history, output) = server
+            .terminal_service
+            .output_hub()
+            .observe_for_test(&id)
+            .unwrap();
         let collect_until = |marker: &'static str| {
             let mut output = output.resubscribe();
             async move {
@@ -14120,17 +15050,25 @@ mod protocol_release_tests {
             .unwrap();
         let text = agent_ready.await;
         let start = text.find("AGENT_PID=").unwrap() + "AGENT_PID=".len();
-        let pid: i32 = text[start..].split(';').next().unwrap().trim().parse().unwrap();
-        server.agent_states.publish_canonical(crate::daemon::agent_state::AgentState {
-            session_id: id.clone(),
-            state: "working".into(),
-            agent: Some("omo".into()),
-            provider_session: None,
-            detail: None,
-            origin: crate::daemon::protocol::AgentStateOrigin::Agent,
-            outcome: None,
-            kind: None,
-        });
+        let pid: i32 = text[start..]
+            .split(';')
+            .next()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        server
+            .agent_states
+            .publish_canonical(crate::daemon::agent_state::AgentState {
+                session_id: id.clone(),
+                state: "working".into(),
+                agent: Some("omo".into()),
+                provider_session: None,
+                detail: None,
+                origin: crate::daemon::protocol::AgentStateOrigin::Agent,
+                outcome: None,
+                kind: None,
+            });
         // Subscribe to the owner channel before the kill.
         let mut frames = crate::hub_runtime::subscribe_panel_events();
         // The second full process listing proves the first one was classified, so the observer
@@ -14151,7 +15089,10 @@ mod protocol_release_tests {
         .expect("the observer lists processes twice");
         // SAFETY: the pid is the pane's own agent process, read from its output.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-        let wanted = format!("{}:{id}", crate::remote::reference_chat::files::reference_host_id());
+        let wanted = format!(
+            "{}:{id}",
+            crate::remote::reference_chat::files::reference_host_id()
+        );
         let frame = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 match frames.recv().await {
@@ -14499,7 +15440,10 @@ mod protocol_release_tests {
         let renewed_payload = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let payload = next_panel_frame(&mut panel_events, &wanted_ref).await;
-                assert_eq!(payload["type"], "panel.session", "unexpected frame: {payload}");
+                assert_eq!(
+                    payload["type"], "panel.session",
+                    "unexpected frame: {payload}"
+                );
                 assert_eq!(
                     payload["session"]["state"], "working",
                     "working must remain active across >3s silence: {payload}"
@@ -14601,7 +15545,11 @@ mod protocol_release_tests {
             Some(AttentionGroup::Unread)
         );
         assert_eq!(
-            server.remote_state.agent_events.latest(&id).map(|obs| obs.state),
+            server
+                .remote_state
+                .agent_events
+                .latest(&id)
+                .map(|obs| obs.state),
             Some(AgentControlState::Idle)
         );
         let completed_at_ms = unread_fleet
@@ -14621,15 +15569,15 @@ mod protocol_release_tests {
             })
             .await
             .unwrap();
-        assert!(matches!(stale_ack, DaemonResponse::AcknowledgeAgentOutcomeOk));
+        assert!(matches!(
+            stale_ack,
+            DaemonResponse::AcknowledgeAgentOutcomeOk
+        ));
         assert!(
             !server.remote_state.agent_events.read_state(&id),
             "stale expected_episode must not mark unread episode as read"
         );
-        assert_eq!(
-            server.remote_state.agent_events.last_seen_at_ms(&id),
-            None
-        );
+        assert_eq!(server.remote_state.agent_events.last_seen_at_ms(&id), None);
         let read_after_stale = handle(
             &server.remote_state,
             AgentControlOp::Read {
@@ -14650,7 +15598,10 @@ mod protocol_release_tests {
             })
             .await
             .unwrap();
-        assert!(matches!(matching_ack, DaemonResponse::AcknowledgeAgentOutcomeOk));
+        assert!(matches!(
+            matching_ack,
+            DaemonResponse::AcknowledgeAgentOutcomeOk
+        ));
 
         let seen_payload = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
@@ -14690,10 +15641,9 @@ mod protocol_release_tests {
         assert_eq!(session_stamps.last_seen_at_ms, Some(last_seen_at_ms));
         assert_eq!(session_stamps.completed_at_ms, Some(completed_at_ms));
         assert!(
-            session_stamps
-                .read
-                .as_ref()
-                .is_some_and(|mark| mark.read && mark.episode.as_deref() == Some(episode_id.as_str())),
+            session_stamps.read.as_ref().is_some_and(
+                |mark| mark.read && mark.episode.as_deref() == Some(episode_id.as_str())
+            ),
             "persisted read mark must retain episode and read=true: {session_stamps:?}"
         );
 
@@ -14714,7 +15664,11 @@ mod protocol_release_tests {
             Some(completed_at_ms)
         );
         assert_eq!(
-            restarted.remote_state.agent_events.episode_id(&id).as_deref(),
+            restarted
+                .remote_state
+                .agent_events
+                .episode_id(&id)
+                .as_deref(),
             Some(episode_id.as_str())
         );
         restarted.remote_state.finish_agent_stamp_writer();
@@ -14965,7 +15919,11 @@ mod idle_cost_tests {
             wanted_since: Some(at(0)),
             last_listed: None,
         };
-        assert_eq!(watch.listing_due_at(), Some(at(300)), "listed once the burst settles");
+        assert_eq!(
+            watch.listing_due_at(),
+            Some(at(300)),
+            "listed once the burst settles"
+        );
         watch.last_activity = Some(at(1_900));
         assert_eq!(
             watch.listing_due_at(),
@@ -14974,7 +15932,11 @@ mod idle_cost_tests {
         );
         watch.last_listed = Some(at(1_000));
         watch.last_activity = Some(at(1_100));
-        assert_eq!(watch.listing_due_at(), Some(at(3_000)), "never twice within an interval");
+        assert_eq!(
+            watch.listing_due_at(),
+            Some(at(3_000)),
+            "never twice within an interval"
+        );
         watch.wanted_since = None;
         assert_eq!(watch.listing_due_at(), None, "no activity, no listing");
         assert!(watch.trailing(at(2_000)));
@@ -15027,41 +15989,88 @@ mod live_relay_apply_tests {
     }
 
     async fn fixture(root: &Path) -> (Gateway, std::net::SocketAddr, String) {
-        let server = Gateway(DaemonServer::new_with_paths(
-            Some(root.join("config.json")), Some(root.join("auth.json")),
-        ), [
-            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
-            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
-        ]);
-        server.0.configure_gateway(RemoteGatewayConfig {
-            mode: RemoteNetworkMode::Relay,
-            port: 0,
-            relay_url: Some(format!("http://{}", server.1[0].local_addr().unwrap())),
-            ..Default::default()
-        }).await.unwrap();
-        let address = server.0.remote_state.bound_address.read().as_ref()
-            .unwrap().parse().unwrap();
-        let pin = server.0.remote_state.auth_manager
+        let server = Gateway(
+            DaemonServer::new_with_paths(
+                Some(root.join("config.json")),
+                Some(root.join("auth.json")),
+            ),
+            [
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            ],
+        );
+        server
+            .0
+            .configure_gateway(RemoteGatewayConfig {
+                mode: RemoteNetworkMode::Relay,
+                port: 0,
+                relay_url: Some(format!("http://{}", server.1[0].local_addr().unwrap())),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let address = server
+            .0
+            .remote_state
+            .bound_address
+            .read()
+            .as_ref()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let pin = server
+            .0
+            .remote_state
+            .auth_manager
             .create_pairing_code(DevicePermission::Control);
-        let (token, _) = server.0.remote_state.auth_manager
-            .exchange_pairing_code(&pin, "relay-apply").unwrap();
+        let (token, _) = server
+            .0
+            .remote_state
+            .auth_manager
+            .exchange_pairing_code(&pin, "relay-apply")
+            .unwrap();
         (server, address, token)
     }
 
     async fn assert_listener(address: std::net::SocketAddr, token: &str) {
-        let client = reqwest::Client::builder().no_proxy()
-            .timeout(Duration::from_secs(5)).build().unwrap();
-        assert_eq!(client.get(format!("http://{address}/api/v1/health"))
-            .send().await.unwrap().status(), reqwest::StatusCode::OK);
-        assert_eq!(client.get(format!("http://{address}/api/v1/devices"))
-            .bearer_auth(token).send().await.unwrap().status(), reqwest::StatusCode::OK);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        assert_eq!(
+            client
+                .get(format!("http://{address}/api/v1/health"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("http://{address}/api/v1/devices"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::OK
+        );
     }
 
     #[tokio::test]
     async fn same_port_relay_apply_preserves_listener_and_auth() {
         let root = tempfile::tempdir().unwrap();
         let (server, address, token) = fixture(root.path()).await;
-        let previous_epoch = server.0.remote_state.relay_pairing.read().as_ref().unwrap().epoch;
+        let previous_epoch = server
+            .0
+            .remote_state
+            .relay_pairing
+            .read()
+            .as_ref()
+            .unwrap()
+            .epoch;
         assert_listener(address, &token).await;
         let mut config = server.0.remote_state.config.read().clone();
         config.port = address.port();
@@ -15071,10 +16080,23 @@ mod live_relay_apply_tests {
         server.0.configure_gateway(config).await.unwrap();
 
         assert!(*server.0.remote_state.is_running.read());
-        assert_eq!(server.0.remote_state.bound_address.read().as_deref(), Some(address.to_string().as_str()));
-        assert_ne!(server.0.remote_state.relay_pairing.read().as_ref().unwrap().epoch, previous_epoch);
-        let persisted: serde_json::Value = serde_json::from_slice(
-            &fs::read(root.path().join("config.json")).unwrap()).unwrap();
+        assert_eq!(
+            server.0.remote_state.bound_address.read().as_deref(),
+            Some(address.to_string().as_str())
+        );
+        assert_ne!(
+            server
+                .0
+                .remote_state
+                .relay_pairing
+                .read()
+                .as_ref()
+                .unwrap()
+                .epoch,
+            previous_epoch
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.path().join("config.json")).unwrap()).unwrap();
         assert_eq!(persisted["relayUrl"], next_url);
         assert_eq!(persisted["port"], address.port());
         assert_listener(address, &token).await;
@@ -15084,7 +16106,14 @@ mod live_relay_apply_tests {
     async fn invalid_relay_apply_preserves_config_publication_and_listener() {
         let root = tempfile::tempdir().unwrap();
         let (server, address, token) = fixture(root.path()).await;
-        let previous_epoch = server.0.remote_state.relay_pairing.read().as_ref().unwrap().epoch;
+        let previous_epoch = server
+            .0
+            .remote_state
+            .relay_pairing
+            .read()
+            .as_ref()
+            .unwrap()
+            .epoch;
         let previous_file = fs::read(root.path().join("config.json")).unwrap();
         let previous_config = serde_json::to_value(&*server.0.remote_state.config.read()).unwrap();
 
@@ -15093,11 +16122,30 @@ mod live_relay_apply_tests {
             config.relay_url = Some(url.into());
             assert!(server.0.configure_gateway(config).await.is_err());
 
-            assert_eq!(serde_json::to_value(&*server.0.remote_state.config.read()).unwrap(), previous_config);
-            assert_eq!(fs::read(root.path().join("config.json")).unwrap(), previous_file);
-            assert_eq!(server.0.remote_state.relay_pairing.read().as_ref().unwrap().epoch, previous_epoch);
+            assert_eq!(
+                serde_json::to_value(&*server.0.remote_state.config.read()).unwrap(),
+                previous_config
+            );
+            assert_eq!(
+                fs::read(root.path().join("config.json")).unwrap(),
+                previous_file
+            );
+            assert_eq!(
+                server
+                    .0
+                    .remote_state
+                    .relay_pairing
+                    .read()
+                    .as_ref()
+                    .unwrap()
+                    .epoch,
+                previous_epoch
+            );
             assert!(*server.0.remote_state.is_running.read());
-            assert_eq!(server.0.remote_state.bound_address.read().as_deref(), Some(address.to_string().as_str()));
+            assert_eq!(
+                server.0.remote_state.bound_address.read().as_deref(),
+                Some(address.to_string().as_str())
+            );
             assert_listener(address, &token).await;
         }
     }
@@ -15213,9 +16261,15 @@ mod tests {
         // The shape of the incident: 55 offered, 20 delivered.
         let verdict = super::handover_delivery_verdict(55, 20);
         let reason = verdict.expect_err("a short delivery must abort");
-        assert!(reason.contains("55"), "names how many were offered: {reason}");
+        assert!(
+            reason.contains("55"),
+            "names how many were offered: {reason}"
+        );
         assert!(reason.contains("20"), "names how many arrived: {reason}");
-        assert!(reason.contains("35"), "names how many would be terminated: {reason}");
+        assert!(
+            reason.contains("35"),
+            "names how many would be terminated: {reason}"
+        );
 
         // Losing even one session is enough to refuse.
         assert!(super::handover_delivery_verdict(1, 0).is_err());
@@ -15239,7 +16293,10 @@ mod tests {
         let reason = verdict.expect_err("failed exports must abort the handover");
         assert!(reason.contains("20"), "names how many were owned: {reason}");
         assert!(reason.contains("18"), "names how many survived: {reason}");
-        assert!(reason.contains("2"), "names how many would be terminated: {reason}");
+        assert!(
+            reason.contains("2"),
+            "names how many would be terminated: {reason}"
+        );
 
         // The delivery shortfall is still caught, and reported as a delivery failure.
         assert!(super::handover_delivery_verdict_owned(55, 55, 20).is_err());
@@ -15431,13 +16488,24 @@ mod tests {
     async fn real_pty_gap_attach_preserves_output_before_the_seam() {
         let server = Arc::new(DaemonServer::new_with_paths(None, None));
         let repo = init_test_git_repo();
-        server.handle_register_workspace("default", repo.path().to_str().unwrap()).unwrap();
-        let session_id = server.handle_spawn(
-            "gap-attach-qa", "default", crate::daemon::session_service::SpawnOptions {
-                worktree: None, cwd: None, cols: 80, rows: 24,
-                shell: Some("/bin/sh".to_string()),
-            }, None,
-        ).await.unwrap();
+        server
+            .handle_register_workspace("default", repo.path().to_str().unwrap())
+            .unwrap();
+        let session_id = server
+            .handle_spawn(
+                "gap-attach-qa",
+                "default",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: Some("/bin/sh".to_string()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
         let hub = server.terminal_service().output_hub();
         let mut live = hub.subscribe_with_sequence(&session_id, None).unwrap();
         // The marker is split in the command so terminal echo cannot satisfy the assertion.
@@ -15447,20 +16515,35 @@ mod tests {
         ).unwrap();
         let result = tokio::time::timeout(Duration::from_secs(10), async {
             let mut output = live.snapshot.history.to_vec();
-            while !output.windows(b"OUTPUT_READY".len()).any(|s| s == b"OUTPUT_READY") {
+            while !output
+                .windows(b"OUTPUT_READY".len())
+                .any(|s| s == b"OUTPUT_READY")
+            {
                 output.extend_from_slice(&live.receiver.recv().await.unwrap().bytes);
             }
-            assert!(output.windows(b"BEFORE_GAP".len()).any(|s| s == b"BEFORE_GAP"));
+            assert!(output
+                .windows(b"BEFORE_GAP".len())
+                .any(|s| s == b"BEFORE_GAP"));
             hub.publish_gap(&session_id).unwrap();
             let (client, peer) = UnixStream::pair().unwrap();
             let owner = Arc::clone(&server);
-            let mut handler = AbortTask(tokio::spawn(async move { owner.handle_client(peer).await; }));
+            let mut handler = AbortTask(tokio::spawn(async move {
+                owner.handle_client(peer).await;
+            }));
             let (read, mut write) = tokio::io::split(client);
             let mut reader = BufReader::new(read);
             let mut line = String::new();
             for request in [
-                DaemonRequest::Handshake { version: DAEMON_PROTOCOL_VERSION, token: None },
-                DaemonRequest::Attach { session_id: session_id.clone(), after_sequence: None, control_only: false, binary_output: false },
+                DaemonRequest::Handshake {
+                    version: DAEMON_PROTOCOL_VERSION,
+                    token: None,
+                },
+                DaemonRequest::Attach {
+                    session_id: session_id.clone(),
+                    after_sequence: None,
+                    control_only: false,
+                    binary_output: false,
+                },
             ] {
                 let attaching = matches!(request, DaemonRequest::Attach { .. });
                 let json = serde_json::to_string(&request).unwrap() + "\n";
@@ -15472,12 +16555,19 @@ mod tests {
                 match response {
                     DaemonResponse::HandshakeOk { .. } if !attaching => {}
                     DaemonResponse::AttachOk { history, .. } if attaching => {
-                        let before = history.windows(b"BEFORE_GAP".len())
-                            .position(|s| s == b"BEFORE_GAP").expect("real PTY output survived gap");
-                        let seam = history.windows(b"[Ferryx: ".len())
-                            .position(|s| s == b"[Ferryx: ").expect("gap seam is visible");
+                        let before = history
+                            .windows(b"BEFORE_GAP".len())
+                            .position(|s| s == b"BEFORE_GAP")
+                            .expect("real PTY output survived gap");
+                        let seam = history
+                            .windows(b"[Ferryx: ".len())
+                            .position(|s| s == b"[Ferryx: ")
+                            .expect("gap seam is visible");
                         assert!(before < seam, "pre-gap output precedes the gap marker");
-                        eprintln!("PTY_GAP_ATTACH_HISTORY={}", String::from_utf8_lossy(&history));
+                        eprintln!(
+                            "PTY_GAP_ATTACH_HISTORY={}",
+                            String::from_utf8_lossy(&history)
+                        );
                     }
                     response => panic!("unexpected gap attach response: {response:?}"),
                 }
@@ -15485,8 +16575,13 @@ mod tests {
             drop(reader);
             drop(write);
             (&mut handler.0).await.unwrap();
-        }).await;
-        server.terminal_service().close_session(&session_id).await.unwrap();
+        })
+        .await;
+        server
+            .terminal_service()
+            .close_session(&session_id)
+            .await
+            .unwrap();
         result.expect("real PTY gap attach completes within bound");
     }
 
@@ -15562,17 +16657,24 @@ mod tests {
         tokio::time::timeout(tokio::time::Duration::from_secs(3), async {
             let mut lines = client_reader.lines();
             loop {
-                let line = lines.next_line().await.expect("read unsubscribe frame")
+                let line = lines
+                    .next_line()
+                    .await
+                    .expect("read unsubscribe frame")
                     .expect("stream closed before unsubscribe acknowledgement");
-                if matches!(serde_json::from_str::<DaemonResponse>(&line),
-                    Ok(DaemonResponse::UnsubscribeDagOk)) {
+                if matches!(
+                    serde_json::from_str::<DaemonResponse>(&line),
+                    Ok(DaemonResponse::UnsubscribeDagOk)
+                ) {
                     break;
                 }
                 let frame: DaemonStreamMessage = serde_json::from_str(&line)
                     .expect("expected DAG update before unsubscribe acknowledgement");
                 assert!(matches!(frame, DaemonStreamMessage::DagRunUpdated { .. }));
             }
-        }).await.expect("unsubscribe acknowledgement timeout");
+        })
+        .await
+        .expect("unsubscribe acknowledgement timeout");
 
         tokio::time::timeout(tokio::time::Duration::from_secs(3), server_task)
             .await
@@ -15605,8 +16707,15 @@ mod tests {
         let forwarder = server.spawn_paired_host_route_forwarder();
         // GLOBAL_DIRECT_ROUTES is process-wide; a unique host keeps parallel tests apart.
         let host = format!("route-forwarder-test-{}", std::process::id());
-        let epoch = GLOBAL_DIRECT_ROUTES.begin_attempt(&host, std::time::Instant::now()).unwrap();
-        assert!(GLOBAL_DIRECT_ROUTES.publish(&host, epoch, "http://127.0.0.1:9".into(), DirectGuard::default()));
+        let epoch = GLOBAL_DIRECT_ROUTES
+            .begin_attempt(&host, std::time::Instant::now())
+            .unwrap();
+        assert!(GLOBAL_DIRECT_ROUTES.publish(
+            &host,
+            epoch,
+            "http://127.0.0.1:9".into(),
+            DirectGuard::default()
+        ));
         let mut states = Vec::new();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while states.len() < 2 {
@@ -15695,7 +16804,11 @@ mod tests {
         let hub = Arc::new(TerminalOutputHub::default());
 
         let pump_handle = tokio::spawn(DaemonServer::pump_sequenced_stream_with_agent_state(
-            SequencedStream { session_id: "exiting-session".to_string(), rx, hub },
+            SequencedStream {
+                session_id: "exiting-session".to_string(),
+                rx,
+                hub,
+            },
             server_side,
             None,
             None::<tokio::io::Empty>,
@@ -15725,7 +16838,11 @@ mod tests {
         let status = hub.exit_status("binary-pump").expect("exit slot");
         let (client, server_side) = tokio::io::duplex(64 * 1024);
         let pump = tokio::spawn(DaemonServer::pump_sequenced_stream_inner(
-            SequencedStream { session_id: "binary-pump".to_string(), rx, hub: Arc::clone(&hub) },
+            SequencedStream {
+                session_id: "binary-pump".to_string(),
+                rx,
+                hub: Arc::clone(&hub),
+            },
             server_side,
             None,
             None::<tokio::io::Empty>,
@@ -15757,7 +16874,9 @@ mod tests {
                             return messages;
                         }
                     }
-                    other => panic!("expected a frame before the exit, got {other:?} after {messages:?}"),
+                    other => {
+                        panic!("expected a frame before the exit, got {other:?} after {messages:?}")
+                    }
                 }
             }
         })
@@ -15765,7 +16884,9 @@ mod tests {
         .expect("frames within bound");
 
         assert_eq!(messages.len(), 4, "{messages:?}");
-        assert!(matches!(&messages[0], DaemonStreamMessage::Output { data, .. } if data.as_ref() == b"before"));
+        assert!(
+            matches!(&messages[0], DaemonStreamMessage::Output { data, .. } if data.as_ref() == b"before")
+        );
         assert!(matches!(&messages[1], DaemonStreamMessage::Gap { .. }));
         assert!(
             matches!(&messages[2], DaemonStreamMessage::Output { data, .. } if data.as_ref() == b"after\n\x00\xff")
@@ -15775,7 +16896,9 @@ mod tests {
             DaemonStreamMessage::Exit { exit_code: Some(4), incarnation: Some(inc), .. } if inc == "binary-incarnation"
         ));
         tokio::time::timeout(Duration::from_secs(5), pump)
-            .await.expect("pump completed").expect("pump succeeded");
+            .await
+            .expect("pump completed")
+            .expect("pump succeeded");
     }
 
     #[tokio::test]
@@ -15795,21 +16918,38 @@ mod tests {
         hub.record_exit("delayed-exit", Some(9));
         let (client, server_side) = tokio::io::duplex(4096);
         let pump = tokio::spawn(DaemonServer::pump_sequenced_stream_with_agent_state(
-            SequencedStream { session_id: "delayed-exit".to_string(), rx, hub }, server_side, None,
-            None::<tokio::io::Empty>, Some("original-incarnation".to_string()), Some(status),
+            SequencedStream {
+                session_id: "delayed-exit".to_string(),
+                rx,
+                hub,
+            },
+            server_side,
+            None,
+            None::<tokio::io::Empty>,
+            Some("original-incarnation".to_string()),
+            Some(status),
         ));
         let mut reader = BufReader::new(client);
         let mut line = String::new();
         tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
-            .await.expect("exit frame within bound").expect("read exit frame");
+            .await
+            .expect("exit frame within bound")
+            .expect("read exit frame");
         let frame: DaemonStreamMessage<'_> = serde_json::from_str(line.trim()).unwrap();
-        let DaemonStreamMessage::Exit { exit_code, incarnation, .. } = frame else {
+        let DaemonStreamMessage::Exit {
+            exit_code,
+            incarnation,
+            ..
+        } = frame
+        else {
             panic!("expected exit frame: {line}");
         };
         assert_eq!(exit_code, Some(37));
         assert_eq!(incarnation.as_deref(), Some("original-incarnation"));
         tokio::time::timeout(Duration::from_secs(5), pump)
-            .await.expect("pump completed").expect("pump succeeded");
+            .await
+            .expect("pump completed")
+            .expect("pump succeeded");
     }
 
     #[tokio::test]
@@ -15847,7 +16987,18 @@ mod tests {
 
         // 1. Spawning before registration must fail explicitly (no GUI CWD fallback)
         let unreg_res = server
-            .handle_spawn("req-unreg-1", "ws-app", crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None }, None)
+            .handle_spawn(
+                "req-unreg-1",
+                "ws-app",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
+                None,
+            )
             .await;
         assert!(
             unreg_res.is_err(),
@@ -15868,7 +17019,18 @@ mod tests {
 
         // 3. Spawning in registered workspace succeeds
         let spawn_res = server
-            .handle_spawn("req-reg-1", "ws-app", crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None }, None)
+            .handle_spawn(
+                "req-reg-1",
+                "ws-app",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
+                None,
+            )
             .await;
         assert!(spawn_res.is_ok());
 
@@ -15896,8 +17058,30 @@ mod tests {
 
         let req_id = "spawn-req-idempotency-1".to_string();
         let (first, second) = tokio::join!(
-            server.handle_spawn(&req_id, "default", crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None }, None),
-            server.handle_spawn(&req_id, "default", crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None }, None),
+            server.handle_spawn(
+                &req_id,
+                "default",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None
+                },
+                None
+            ),
+            server.handle_spawn(
+                &req_id,
+                "default",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None
+                },
+                None
+            ),
         );
         let session1 = first.expect("first spawn succeeds");
         let session2 = second.expect("concurrent duplicate succeeds");
@@ -15914,14 +17098,36 @@ mod tests {
             .await
             .expect("close first session");
         let replacement = server
-            .handle_spawn(&req_id, "default", crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None }, None)
+            .handle_spawn(
+                &req_id,
+                "default",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
+                None,
+            )
             .await
             .expect("dead cached session is never returned");
         assert_ne!(session1, replacement);
 
         server.expire_spawn_request_for_test(&req_id);
         let after_ttl = server
-            .handle_spawn(&req_id, "default", crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None }, None)
+            .handle_spawn(
+                &req_id,
+                "default",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
+                None,
+            )
             .await
             .expect("a repeated id never creates a second live shell");
         assert_eq!(replacement, after_ttl);
@@ -15970,7 +17176,13 @@ mod tests {
                     .handle_spawn(
                         request_id,
                         "default",
-                        crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None },
+                        crate::daemon::session_service::SpawnOptions {
+                            worktree: None,
+                            cwd: None,
+                            cols: 80,
+                            rows: 24,
+                            shell: None,
+                        },
                         Some(test_agent_resume_startup("production-provider")),
                     )
                     .await
@@ -15988,7 +17200,13 @@ mod tests {
             .handle_spawn(
                 "production-competing",
                 "default",
-                crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None },
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
                 Some(test_agent_resume_startup("production-provider")),
             )
             .await
@@ -16000,7 +17218,13 @@ mod tests {
             .handle_spawn(
                 "production-same",
                 "default",
-                crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 100, rows: 40, shell: None },
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 100,
+                    rows: 40,
+                    shell: None,
+                },
                 Some(test_agent_resume_startup("different-provider")),
             )
             .await
@@ -16035,7 +17259,13 @@ mod tests {
             .handle_spawn(
                 "same-request",
                 "default",
-                crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None },
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
                 Some(startup("/tmp/pi-first.json")),
             )
             .await
@@ -16044,7 +17274,13 @@ mod tests {
             .handle_spawn(
                 "same-request",
                 "default",
-                crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None },
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
                 Some(startup("/tmp/pi-second.json")),
             )
             .await
@@ -16182,7 +17418,13 @@ mod tests {
             .handle_spawn(
                 "omo-outside-workspace",
                 "default",
-                crate::daemon::session_service::SpawnOptions { worktree: None, cwd: Some(repo.path().to_string_lossy().into_owned()), cols: 80, rows: 24, shell: None },
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: Some(repo.path().to_string_lossy().into_owned()),
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
                 Some(TerminalStartup::AgentResume {
                     agent_type: "omo".to_string(),
                     provider_session: crate::daemon::protocol::AgentProviderSession {
@@ -16217,7 +17459,13 @@ mod tests {
             .handle_spawn(
                 "req-bad-cwd",
                 "default",
-                crate::daemon::session_service::SpawnOptions { worktree: None, cwd: Some("/nonexistent/path/for/rorca/test/123".to_string()), cols: 80, rows: 24, shell: None },
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: Some("/nonexistent/path/for/rorca/test/123".to_string()),
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
                 None,
             )
             .await;
@@ -16229,7 +17477,13 @@ mod tests {
             .handle_spawn(
                 "req-outside-cwd",
                 "default",
-                crate::daemon::session_service::SpawnOptions { worktree: None, cwd: Some(outside.path().to_string_lossy().into_owned()), cols: 80, rows: 24, shell: None },
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: Some(outside.path().to_string_lossy().into_owned()),
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
                 None,
             )
             .await;
@@ -16244,7 +17498,13 @@ mod tests {
             .handle_spawn(
                 "req-symlink-cwd",
                 "default",
-                crate::daemon::session_service::SpawnOptions { worktree: None, cwd: Some(symlink_outside.to_string_lossy().into_owned()), cols: 80, rows: 24, shell: None },
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: Some(symlink_outside.to_string_lossy().into_owned()),
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
                 None,
             )
             .await;
@@ -16259,7 +17519,13 @@ mod tests {
             .handle_spawn(
                 "req-good-cwd",
                 "default",
-                crate::daemon::session_service::SpawnOptions { worktree: None, cwd: Some(ok_cwd.clone()), cols: 80, rows: 24, shell: None },
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: Some(ok_cwd.clone()),
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
                 None,
             )
             .await;
@@ -17158,19 +18424,45 @@ mod tests {
         owner.epoch = 9_007_199_254_740_993;
         let owner = Arc::new(owner);
         let repo = init_test_git_repo();
-        owner.handle_register_workspace("default", repo.path().to_str().unwrap()).unwrap();
-        let session_id = owner.handle_spawn("owner-identity", "default", crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None }, None).await.unwrap();
+        owner
+            .handle_register_workspace("default", repo.path().to_str().unwrap())
+            .unwrap();
+        let session_id = owner
+            .handle_spawn(
+                "owner-identity",
+                "default",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
         let local = owner.describe_session_identity(&session_id).await;
-        let DaemonResponse::DescribeSessionOk { session: local_details, daemon_epoch } = local else {
+        let DaemonResponse::DescribeSessionOk {
+            session: local_details,
+            daemon_epoch,
+        } = local
+        else {
             panic!("unexpected local description: {local:?}");
         };
         assert_eq!(daemon_epoch.as_deref(), Some("9007199254740993"));
         assert!(local_details.incarnation.is_some());
-        let local_auth = local_details.recovery_authority.as_ref().expect("recovery_authority must be present");
+        let local_auth = local_details
+            .recovery_authority
+            .as_ref()
+            .expect("recovery_authority must be present");
         assert_eq!(local_auth.daemon_epoch.as_deref(), Some("9007199254740993"));
         assert_eq!(local_auth.incarnation, local_details.incarnation);
 
-        let root = tempfile::Builder::new().prefix("fx-owner").tempdir_in("/tmp").unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("fx-owner")
+            .tempdir_in("/tmp")
+            .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let socket = root.path().join("owner.sock");
@@ -17182,21 +18474,41 @@ mod tests {
         });
         let mut gateway = DaemonServer::new();
         gateway.epoch = 41;
-        gateway.session_router.add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(
-            socket, vec![session_id.clone()],
-        )));
-        let routed = tokio::time::timeout(Duration::from_secs(10),
-            gateway.describe_session_identity(&session_id)).await.unwrap();
-        let DaemonResponse::DescribeSessionOk { session, daemon_epoch } = routed else {
+        gateway
+            .session_router
+            .add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(
+                socket,
+                vec![session_id.clone()],
+            )));
+        let routed = tokio::time::timeout(
+            Duration::from_secs(10),
+            gateway.describe_session_identity(&session_id),
+        )
+        .await
+        .unwrap();
+        let DaemonResponse::DescribeSessionOk {
+            session,
+            daemon_epoch,
+        } = routed
+        else {
             panic!("unexpected routed description: {routed:?}");
         };
         assert_eq!(daemon_epoch.as_deref(), Some("9007199254740993"));
         assert_ne!(daemon_epoch, Some(gateway.epoch.to_string()));
         assert_eq!(session.incarnation, local_details.incarnation);
-        let routed_auth = session.recovery_authority.as_ref().expect("routed recovery_authority must be present");
-        assert_eq!(routed_auth.daemon_epoch.as_deref(), Some("9007199254740993"));
+        let routed_auth = session
+            .recovery_authority
+            .as_ref()
+            .expect("routed recovery_authority must be present");
+        assert_eq!(
+            routed_auth.daemon_epoch.as_deref(),
+            Some("9007199254740993")
+        );
         assert_eq!(routed_auth.incarnation, local_details.incarnation);
-        tokio::time::timeout(Duration::from_secs(10), serving).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .unwrap()
+            .unwrap();
         owner.handle_close(&session_id).await.unwrap();
     }
 
@@ -17260,7 +18572,18 @@ mod tests {
             .unwrap();
 
         let session_id = server
-            .handle_spawn("req-seq-1", "default", crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None }, None)
+            .handle_spawn(
+                "req-seq-1",
+                "default",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
+                None,
+            )
             .await
             .unwrap();
 
@@ -17358,7 +18681,11 @@ mod tests {
         let agent_rx = server.agent_states.subscribe(&session_id);
 
         let pump = tokio::spawn(DaemonServer::pump_sequenced_stream_with_agent_state(
-            SequencedStream { session_id: session_id.clone(), rx, hub },
+            SequencedStream {
+                session_id: session_id.clone(),
+                rx,
+                hub,
+            },
             client,
             Some(agent_rx),
             None::<tokio::io::Empty>,
@@ -17427,7 +18754,13 @@ mod tests {
             .handle_spawn(
                 "req-agent-snapshot",
                 "default",
-                crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None },
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
                 None,
             )
             .await
@@ -17618,7 +18951,14 @@ mod tests {
             (crate::daemon::protocol::AgentGuardAction::Ask, 7)
         );
 
-        let hint = machine_report_hint("s1", "working", Some("claude".into()), None, None, Some(&line.report));
+        let hint = machine_report_hint(
+            "s1",
+            "working",
+            Some("claude".into()),
+            None,
+            None,
+            Some(&line.report),
+        );
         assert_eq!(hint.last_action.as_deref(), Some("Edited auth.rs"));
         assert_eq!(hint.files, line.report.files);
         let mut long = line.report.clone();
@@ -17699,7 +19039,10 @@ mod tests {
         for agent in crate::terminal::resume_cwd::MACHINE_RESUME_AGENTS {
             assert!(machine_identity_probe_wanted(agent, true, false), "{agent}");
             // A local pane's UI probes for itself.
-            assert!(!machine_identity_probe_wanted(agent, false, false), "{agent}");
+            assert!(
+                !machine_identity_probe_wanted(agent, false, false),
+                "{agent}"
+            );
             // An identity already present is never replaced.
             assert!(!machine_identity_probe_wanted(agent, true, true), "{agent}");
         }
@@ -17708,13 +19051,19 @@ mod tests {
         }
         // Families whose discovery is a cwd guess stay out (C25).
         for agent in ["pi", "antigravity", "opencode", "aider", "unknown"] {
-            assert!(!machine_identity_probe_wanted(agent, true, false), "{agent}");
+            assert!(
+                !machine_identity_probe_wanted(agent, true, false),
+                "{agent}"
+            );
         }
     }
 
     #[test]
     fn machine_identity_probe_backs_off_and_stops_after_its_budget() {
-        assert_eq!(machine_identity_probe_delay(0), Some(MACHINE_IDENTITY_PROBE_FLOOR));
+        assert_eq!(
+            machine_identity_probe_delay(0),
+            Some(MACHINE_IDENTITY_PROBE_FLOOR)
+        );
         assert_eq!(
             machine_identity_probe_delay(1),
             Some(MACHINE_IDENTITY_PROBE_FLOOR * 2)
@@ -17726,7 +19075,10 @@ mod tests {
             previous = delay;
         }
         assert_eq!(previous, MACHINE_IDENTITY_PROBE_CEILING);
-        assert_eq!(machine_identity_probe_delay(MACHINE_IDENTITY_PROBE_ATTEMPTS), None);
+        assert_eq!(
+            machine_identity_probe_delay(MACHINE_IDENTITY_PROBE_ATTEMPTS),
+            None
+        );
         assert_eq!(machine_identity_probe_delay(u32::MAX), None);
     }
 
@@ -17819,11 +19171,17 @@ mod tests {
             last_action: None,
             degraded_policy_reason: None,
             model: None,
-        }).expect("valid native report");
+        })
+        .expect("valid native report");
         assert_eq!(admitted.3, Some(provider));
         let switched = discovered_machine_report("pane-1", "omo", "different-id", Some(&retained));
         assert_eq!(switched.3.unwrap().launcher, None);
-        let other_agent = discovered_machine_report("pane-1", "codex", &retained.provider_session.as_ref().unwrap().id, Some(&retained));
+        let other_agent = discovered_machine_report(
+            "pane-1",
+            "codex",
+            &retained.provider_session.as_ref().unwrap().id,
+            Some(&retained),
+        );
         assert_eq!(other_agent.3.unwrap().launcher, None);
     }
 
@@ -17932,12 +19290,9 @@ mod tests {
         };
         // Refused on a machine pane: the provider survives with its path intact, so the owner can
         // derive the identity and re-admit it pathless itself.
-        let passed = ingress_provider_for_admission(
-            &provider,
-            Ok(IngressAdmissionIdentity::Refused),
-            true,
-        )
-        .expect("a refused machine report is not destroyed");
+        let passed =
+            ingress_provider_for_admission(&provider, Ok(IngressAdmissionIdentity::Refused), true)
+                .expect("a refused machine report is not destroyed");
         assert_eq!(passed.transcript_path, provider.transcript_path);
         assert_eq!(
             passed.launcher,
@@ -17951,22 +19306,18 @@ mod tests {
         )
         .is_none());
         // An ingress error is the same distinction: a machine owner may still prove it.
-        assert!(
-            ingress_provider_for_admission(
-                &provider,
-                Err(crate::ipc::error::IpcError::internal("boom")),
-                true
-            )
-            .is_some()
-        );
-        assert!(
-            ingress_provider_for_admission(
-                &provider,
-                Err(crate::ipc::error::IpcError::internal("boom")),
-                false
-            )
-            .is_none()
-        );
+        assert!(ingress_provider_for_admission(
+            &provider,
+            Err(crate::ipc::error::IpcError::internal("boom")),
+            true
+        )
+        .is_some());
+        assert!(ingress_provider_for_admission(
+            &provider,
+            Err(crate::ipc::error::IpcError::internal("boom")),
+            false
+        )
+        .is_none());
         // The two answers the ingress already gives keep their exact shape on both pane kinds, so
         // no agent admitted today is routed differently by this change.
         for machine_owned in [true, false] {
@@ -18105,7 +19456,12 @@ mod tests {
             );
             // The same file never proves a different id.
             assert!(
-                !ingress_path_is_agent_store(agent, "01a00000-0000-0000-0000-000000000000", &path, &roots),
+                !ingress_path_is_agent_store(
+                    agent,
+                    "01a00000-0000-0000-0000-000000000000",
+                    &path,
+                    &roots
+                ),
                 "{agent} must refuse a store file of another session"
             );
             // A file of the same name outside the agent's own root is foreign.
@@ -18232,7 +19588,10 @@ mod tests {
 
     #[test]
     fn ingress_publishes_local_metadata_and_withholds_refused_identities() {
-        let reported = Some(reported_claim("reported-id", Some("/home/qa/.pi/store.jsonl")));
+        let reported = Some(reported_claim(
+            "reported-id",
+            Some("/home/qa/.pi/store.jsonl"),
+        ));
         let admitted = Some(reported_claim("admitted-id", None));
         // A local pane keeps the metadata it reported, path included: its consumer resolves the
         // transcript from that path.
@@ -18246,9 +19605,18 @@ mod tests {
             admitted
         );
         // A refusal publishes NO identity, so a stale or foreign claim is never published.
-        assert_eq!(ingress_publish_identity(IngressOutcome::Refused, reported, admitted), None);
-        assert_eq!(ingress_publish_identity(IngressOutcome::Refused, None, None), None);
-        assert_eq!(ingress_publish_identity(IngressOutcome::Local, None, None), None);
+        assert_eq!(
+            ingress_publish_identity(IngressOutcome::Refused, reported, admitted),
+            None
+        );
+        assert_eq!(
+            ingress_publish_identity(IngressOutcome::Refused, None, None),
+            None
+        );
+        assert_eq!(
+            ingress_publish_identity(IngressOutcome::Local, None, None),
+            None
+        );
     }
 
     #[test]
@@ -18360,8 +19728,7 @@ mod tests {
         let ret = unsafe { libc::pipe(control_fds.as_mut_ptr()) };
         assert_eq!(ret, 0);
         let [control_read, control_write] = control_fds;
-        let set_cloexec_ret =
-            unsafe { libc::fcntl(control_read, libc::F_SETFD, libc::FD_CLOEXEC) };
+        let set_cloexec_ret = unsafe { libc::fcntl(control_read, libc::F_SETFD, libc::FD_CLOEXEC) };
         assert_eq!(set_cloexec_ret, 0);
         let mut control_file = unsafe { std::fs::File::from_raw_fd(control_write) };
         control_file
@@ -18458,7 +19825,8 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let server = Arc::new(DaemonServer::new());
-        let client = crate::remote::relay_client::RelayClient::new("https://relay.example", "token");
+        let client =
+            crate::remote::relay_client::RelayClient::new("https://relay.example", "token");
         *server.remote_state.relay_pairing.write() = Some(crate::remote::state::PublishedPairing {
             coordinator: client.pairing_coordinator(),
             epoch: 1,
@@ -18473,7 +19841,10 @@ mod tests {
         let (read_half, mut write_half) = client_stream.into_split();
         let mut reader = BufReader::new(read_half);
 
-        async fn status(write_half: &mut tokio::net::unix::OwnedWriteHalf, reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) -> DaemonRemoteStatus {
+        async fn status(
+            write_half: &mut tokio::net::unix::OwnedWriteHalf,
+            reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        ) -> DaemonRemoteStatus {
             let mut line = String::new();
             let mut json = serde_json::to_string(&DaemonRequest::RemoteGetStatus).unwrap();
             json.push('\n');
@@ -18513,7 +19884,11 @@ mod tests {
         let session_id = "test-idle-session".to_string();
 
         let pump_handle = tokio::spawn(DaemonServer::pump_sequenced_stream_with_agent_state(
-            SequencedStream { session_id, rx, hub },
+            SequencedStream {
+                session_id,
+                rx,
+                hub,
+            },
             server_write_side,
             None,
             Some(server_read_side),
@@ -18543,7 +19918,18 @@ mod tests {
             .unwrap();
 
         let session_id = server
-            .handle_spawn("req-idle-1", "default", crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None }, None)
+            .handle_spawn(
+                "req-idle-1",
+                "default",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
+                None,
+            )
             .await
             .unwrap();
 
@@ -18610,7 +19996,10 @@ mod tests {
                     &format!("req-exit-code-{expected}"),
                     "default",
                     crate::daemon::session_service::SpawnOptions {
-                        worktree: None, cwd: None, cols: 80, rows: 24,
+                        worktree: None,
+                        cwd: None,
+                        cols: 80,
+                        rows: 24,
                         shell: Some("/bin/sh".to_string()),
                     },
                     None,
@@ -18636,7 +20025,9 @@ mod tests {
             write_half.write_all(hs_json.as_bytes()).await.unwrap();
             write_half.flush().await.unwrap();
             tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
-                .await.expect("handshake response within bound").unwrap();
+                .await
+                .expect("handshake response within bound")
+                .unwrap();
 
             let mut attach_json = serde_json::to_string(&DaemonRequest::Attach {
                 session_id: session_id.clone(),
@@ -18650,7 +20041,9 @@ mod tests {
             write_half.flush().await.unwrap();
             line.clear();
             tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
-                .await.expect("attach response within bound").unwrap();
+                .await
+                .expect("attach response within bound")
+                .unwrap();
             let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
             assert!(matches!(resp, DaemonResponse::AttachOk { .. }), "{line}");
 
@@ -18663,7 +20056,10 @@ mod tests {
             let exit_code = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     line.clear();
-                    let read = reader.read_line(&mut line).await.expect("read stream frame");
+                    let read = reader
+                        .read_line(&mut line)
+                        .await
+                        .expect("read stream frame");
                     assert!(read > 0, "stream ended without an exit frame");
                     if let Ok(DaemonStreamMessage::Exit { exit_code, .. }) =
                         serde_json::from_str::<DaemonStreamMessage<'_>>(line.trim())
@@ -18675,12 +20071,18 @@ mod tests {
             })
             .await
             .expect("exit frame within bound");
-            assert_eq!(exit_code, Some(expected), "exit frame must carry the shell's code");
+            assert_eq!(
+                exit_code,
+                Some(expected),
+                "exit frame must carry the shell's code"
+            );
 
             drop(reader);
             drop(write_half);
             tokio::time::timeout(Duration::from_secs(5), server_task)
-                .await.expect("attach task ends").expect("attach task succeeds");
+                .await
+                .expect("attach task ends")
+                .expect("attach task succeeds");
         }
     }
 
@@ -18701,7 +20103,10 @@ mod tests {
                 "req-binary-json-compat",
                 "default",
                 crate::daemon::session_service::SpawnOptions {
-                    worktree: None, cwd: None, cols: 80, rows: 24,
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
                     shell: Some("/bin/sh".to_string()),
                 },
                 None,
@@ -18720,7 +20125,10 @@ mod tests {
             let mut reader = BufReader::new(read_half);
             let mut line = String::new();
             for request in [
-                DaemonRequest::Handshake { version: DAEMON_PROTOCOL_VERSION, token: None },
+                DaemonRequest::Handshake {
+                    version: DAEMON_PROTOCOL_VERSION,
+                    token: None,
+                },
                 DaemonRequest::Attach {
                     session_id: session_id.clone(),
                     after_sequence: None,
@@ -18734,7 +20142,9 @@ mod tests {
                 write_half.flush().await.unwrap();
                 line.clear();
                 tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
-                    .await.expect("response within bound").unwrap();
+                    .await
+                    .expect("response within bound")
+                    .unwrap();
             }
             let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
             assert!(
@@ -18756,29 +20166,29 @@ mod tests {
                 let mut output = Vec::new();
                 let mut decoder = DaemonStreamDecoder::new(binary, session_id.clone());
                 loop {
-                    match decoder
-                        .read(&mut reader)
-                        .await
-                        .expect("read stream frame")
-                    {
+                    match decoder.read(&mut reader).await.expect("read stream frame") {
                         DaemonStreamRead::Message(DaemonStreamMessage::Output { data, .. }) => {
                             output.extend_from_slice(&data)
                         }
-                        DaemonStreamRead::Message(DaemonStreamMessage::Exit { exit_code, .. }) => {
-                            return (output, exit_code)
-                        }
+                        DaemonStreamRead::Message(DaemonStreamMessage::Exit {
+                            exit_code, ..
+                        }) => return (output, exit_code),
                         DaemonStreamRead::Message(_) => {}
                         DaemonStreamRead::Unrecognized => {
                             panic!("binary={binary}: a frame this build cannot decode")
                         }
-                        DaemonStreamRead::End => panic!("binary={binary}: stream ended without an exit frame"),
+                        DaemonStreamRead::End => {
+                            panic!("binary={binary}: stream ended without an exit frame")
+                        }
                     }
                 }
             })
             .await
             .expect("exit frame within bound");
             assert!(
-                output.windows(b"BIN-MARK".len()).any(|window| window == b"BIN-MARK"),
+                output
+                    .windows(b"BIN-MARK".len())
+                    .any(|window| window == b"BIN-MARK"),
                 "binary={binary}: {}",
                 String::from_utf8_lossy(&output)
             );
@@ -18786,7 +20196,9 @@ mod tests {
             drop(reader);
             drop(write_half);
             tokio::time::timeout(Duration::from_secs(5), server_task)
-                .await.expect("attach task ends").expect("attach task succeeds");
+                .await
+                .expect("attach task ends")
+                .expect("attach task succeeds");
         }
     }
 
@@ -18831,7 +20243,10 @@ mod tests {
                 "req-agent-screen",
                 "default",
                 crate::daemon::session_service::SpawnOptions {
-                    worktree: None, cwd: None, cols: 120, rows: 40,
+                    worktree: None,
+                    cwd: None,
+                    cols: 120,
+                    rows: 40,
                     shell: Some("/bin/sh".to_string()),
                 },
                 None,
@@ -18849,7 +20264,10 @@ mod tests {
         let mut reader = BufReader::new(read_half);
         let mut line = String::new();
         for request in [
-            DaemonRequest::Handshake { version: DAEMON_PROTOCOL_VERSION, token: None },
+            DaemonRequest::Handshake {
+                version: DAEMON_PROTOCOL_VERSION,
+                token: None,
+            },
             DaemonRequest::Attach {
                 session_id: session_id.clone(),
                 after_sequence: None,
@@ -18863,7 +20281,9 @@ mod tests {
             write_half.flush().await.unwrap();
             line.clear();
             tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
-                .await.expect("response within bound").unwrap();
+                .await
+                .expect("response within bound")
+                .unwrap();
         }
         assert!(line.contains("attachOk"), "{line}");
         let mut decoder = DaemonStreamDecoder::new(false, session_id.clone());
@@ -18873,22 +20293,25 @@ mod tests {
             reader: &mut R,
             decoder: &mut DaemonStreamDecoder,
             wanted: impl Fn(&DaemonStreamMessage<'static>) -> bool,
-        ) -> (DaemonStreamMessage<'static>, Vec<DaemonStreamMessage<'static>>) {
+        ) -> (
+            DaemonStreamMessage<'static>,
+            Vec<DaemonStreamMessage<'static>>,
+        ) {
             let mut seen = Vec::new();
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {
-                    match decoder
-                        .read(reader)
-                        .await
-                        .expect("read stream frame")
-                    {
-                        DaemonStreamRead::Message(message) if wanted(&message) => return (message, seen),
+                    match decoder.read(reader).await.expect("read stream frame") {
+                        DaemonStreamRead::Message(message) if wanted(&message) => {
+                            return (message, seen)
+                        }
                         DaemonStreamRead::Message(
                             message @ (DaemonStreamMessage::AgentScreen { .. }
                             | DaemonStreamMessage::AgentState { .. }),
                         ) => seen.push(message),
                         DaemonStreamRead::Message(_) => {}
-                        DaemonStreamRead::Unrecognized => panic!("a frame this build cannot decode"),
+                        DaemonStreamRead::Unrecognized => {
+                            panic!("a frame this build cannot decode")
+                        }
                         DaemonStreamRead::End => panic!("stream ended"),
                     }
                 }
@@ -18896,19 +20319,21 @@ mod tests {
             .await
             .expect("agent frame within bound")
         }
-        let screen_state = |wanted: &'static str| {
-            move |message: &DaemonStreamMessage<'static>| {
-                matches!(message, DaemonStreamMessage::AgentScreen { state: Some(state), .. } if state == wanted)
-            }
-        };
+        let screen_state = |wanted: &'static str| move |message: &DaemonStreamMessage<'static>| matches!(message, DaemonStreamMessage::AgentScreen { state: Some(state), .. } if state == wanted);
 
         server
             .terminal_service()
-            .write_input(&session_id, format!("/bin/sh '{}'\n", script.display()).as_bytes())
+            .write_input(
+                &session_id,
+                format!("/bin/sh '{}'\n", script.display()).as_bytes(),
+            )
             .expect("start the fake agent");
-        let (working, _) = next_agent_frame(&mut reader, &mut decoder, screen_state("working")).await;
+        let (working, _) =
+            next_agent_frame(&mut reader, &mut decoder, screen_state("working")).await;
         let screen_agent = match &working {
-            DaemonStreamMessage::AgentScreen { agent: Some(agent), .. } => agent.to_string(),
+            DaemonStreamMessage::AgentScreen {
+                agent: Some(agent), ..
+            } => agent.to_string(),
             other => panic!("a working reading names its agent: {other:?}"),
         };
 
@@ -18944,7 +20369,8 @@ mod tests {
             .terminal_service()
             .write_input(&session_id, b"\n")
             .expect("advance the fake agent");
-        let (blocked, _) = next_agent_frame(&mut reader, &mut decoder, screen_state("blocked")).await;
+        let (blocked, _) =
+            next_agent_frame(&mut reader, &mut decoder, screen_state("blocked")).await;
         let blocked_ms = stepped.elapsed().as_millis();
         eprintln!("L27_DAEMON_BLOCKED_FRAME_MS={blocked_ms} screen_agent={screen_agent} frame={blocked:?}");
         assert!(blocked_ms < 500, "the blocked reading took {blocked_ms} ms");
@@ -18952,7 +20378,9 @@ mod tests {
         drop(reader);
         drop(write_half);
         tokio::time::timeout(Duration::from_secs(5), server_task)
-            .await.expect("attach task ends").expect("attach task succeeds");
+            .await
+            .expect("attach task ends")
+            .expect("attach task succeeds");
         drop(directory);
     }
 
@@ -18964,7 +20392,8 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let server = Arc::new(DaemonServer::new_with_paths(
-            Some(root.path().join("config")), Some(root.path().join("auth")),
+            Some(root.path().join("config")),
+            Some(root.path().join("auth")),
         ));
         let listener = tokio::net::UnixListener::bind(root.path().join("child.sock")).unwrap();
         let mut command = portable_pty::CommandBuilder::new("python3");
@@ -18978,20 +20407,58 @@ mod tests {
         let handler = tokio::spawn(async move { owner.handle_client(server_stream).await });
         let mut wire = BufReader::new(client_stream);
         let result = std::panic::AssertUnwindSafe(async {
-            let (mut child, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept()).await.unwrap().unwrap();
-            assert_eq!(tokio::time::timeout(Duration::from_secs(5), child.read_u8()).await.unwrap().unwrap(), b'R');
-            let handshake = DaemonRequest::Handshake { version: DAEMON_PROTOCOL_VERSION, token: None };
-            wire.get_mut().write_all(format!("{}\n", serde_json::to_string(&handshake).unwrap()).as_bytes()).await.unwrap();
+            let (mut child, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), child.read_u8())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                b'R'
+            );
+            let handshake = DaemonRequest::Handshake {
+                version: DAEMON_PROTOCOL_VERSION,
+                token: None,
+            };
+            wire.get_mut()
+                .write_all(format!("{}\n", serde_json::to_string(&handshake).unwrap()).as_bytes())
+                .await
+                .unwrap();
             let mut line = String::new();
-            tokio::time::timeout(Duration::from_secs(5), wire.read_line(&mut line)).await.unwrap().unwrap();
-            assert!(matches!(serde_json::from_str::<DaemonResponse>(&line).unwrap(), DaemonResponse::HandshakeOk { .. }));
-            let request = DaemonRequest::Write { session_id: id.clone(), data: vec![b'x'; 65536] };
-            wire.get_mut().write_all(format!("{}\n", serde_json::to_string(&request).unwrap()).as_bytes()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), wire.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                serde_json::from_str::<DaemonResponse>(&line).unwrap(),
+                DaemonResponse::HandshakeOk { .. }
+            ));
+            let request = DaemonRequest::Write {
+                session_id: id.clone(),
+                data: vec![b'x'; 65536],
+            };
+            wire.get_mut()
+                .write_all(format!("{}\n", serde_json::to_string(&request).unwrap()).as_bytes())
+                .await
+                .unwrap();
             line.clear();
-            tokio::time::timeout(Duration::from_secs(15), wire.read_line(&mut line)).await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(15), wire.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
             child.write_all(b"D").await.unwrap();
-            let received = tokio::time::timeout(Duration::from_secs(5), child.read_u64_le()).await.unwrap().unwrap();
-            let DaemonResponse::Error { code, details: Some(details), .. } = serde_json::from_str(&line).unwrap() else {
+            let received = tokio::time::timeout(Duration::from_secs(5), child.read_u64_le())
+                .await
+                .unwrap()
+                .unwrap();
+            let DaemonResponse::Error {
+                code,
+                details: Some(details),
+                ..
+            } = serde_json::from_str(&line).unwrap()
+            else {
                 panic!("partial input receipt missing on daemon wire: {line}");
             };
             assert_eq!(code.as_deref(), Some("PTY_IO_ERROR"));
@@ -18999,16 +20466,31 @@ mod tests {
             assert_eq!(details["bytesWritten"], received);
             assert_eq!(details["partial"], true);
             assert_eq!(details["inputWritten"], true);
-            eprintln!("DAEMON_WIRE_PARTIAL_ACCEPTED={} CHILD_RECEIVED={received}", details["bytesWritten"]);
-        }).catch_unwind().await;
+            eprintln!(
+                "DAEMON_WIRE_PARTIAL_ACCEPTED={} CHILD_RECEIVED={received}",
+                details["bytesWritten"]
+            );
+        })
+        .catch_unwind()
+        .await;
         drop(wire);
-        if manager.has_session(&id) { manager.close_session(&id).await.unwrap(); }
-        tokio::time::timeout(Duration::from_secs(5), handler).await.unwrap().unwrap();
-        tokio::time::timeout(Duration::from_secs(5), drain).await.unwrap().unwrap();
+        if manager.has_session(&id) {
+            manager.close_session(&id).await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), handler)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .unwrap()
+            .unwrap();
         drop(listener);
         drop(server);
         root.close().unwrap();
-        if let Err(panic) = result { std::panic::resume_unwind(panic); }
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     #[tokio::test]
@@ -19019,7 +20501,8 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let server = Arc::new(DaemonServer::new_with_paths(
-            Some(root.path().join("config")), Some(root.path().join("auth")),
+            Some(root.path().join("config")),
+            Some(root.path().join("auth")),
         ));
         let listener = tokio::net::UnixListener::bind(root.path().join("child.sock")).unwrap();
         let mut command = portable_pty::CommandBuilder::new("python3");
@@ -19033,40 +20516,128 @@ mod tests {
         let handler = tokio::spawn(async move { owner.handle_client(server_stream).await });
         let mut wire = BufReader::new(client_stream);
         let result = std::panic::AssertUnwindSafe(async {
-            let (mut child, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept()).await.unwrap().unwrap();
-            assert_eq!(tokio::time::timeout(Duration::from_secs(5), child.read_u8()).await.unwrap().unwrap(), b'R');
-            let handshake = DaemonRequest::Handshake { version: DAEMON_PROTOCOL_VERSION, token: None };
-            wire.get_mut().write_all(format!("{}\n", serde_json::to_string(&handshake).unwrap()).as_bytes()).await.unwrap();
+            let (mut child, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), child.read_u8())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                b'R'
+            );
+            let handshake = DaemonRequest::Handshake {
+                version: DAEMON_PROTOCOL_VERSION,
+                token: None,
+            };
+            wire.get_mut()
+                .write_all(format!("{}\n", serde_json::to_string(&handshake).unwrap()).as_bytes())
+                .await
+                .unwrap();
             let mut line = String::new();
-            tokio::time::timeout(Duration::from_secs(5), wire.read_line(&mut line)).await.unwrap().unwrap();
-            assert!(matches!(serde_json::from_str::<DaemonResponse>(&line).unwrap(), DaemonResponse::HandshakeOk { .. }));
-            let begin = DaemonRequest::BeginPaste { session_id: id.clone() };
-            wire.get_mut().write_all(format!("{}\n", serde_json::to_string(&begin).unwrap()).as_bytes()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), wire.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                serde_json::from_str::<DaemonResponse>(&line).unwrap(),
+                DaemonResponse::HandshakeOk { .. }
+            ));
+            let begin = DaemonRequest::BeginPaste {
+                session_id: id.clone(),
+            };
+            wire.get_mut()
+                .write_all(format!("{}\n", serde_json::to_string(&begin).unwrap()).as_bytes())
+                .await
+                .unwrap();
             line.clear();
-            tokio::time::timeout(Duration::from_secs(5), wire.read_line(&mut line)).await.unwrap().unwrap();
-            let DaemonResponse::BeginPasteOk { paste_id } = serde_json::from_str(&line).unwrap() else { panic!("begin response: {line}"); };
-            let request = DaemonRequest::PasteWrite { session_id: id.clone(), paste_id: paste_id.clone(), data: vec![b'x'; 65536], final_chunk: false };
-            wire.get_mut().write_all(format!("{}\n", serde_json::to_string(&request).unwrap()).as_bytes()).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), wire.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            let DaemonResponse::BeginPasteOk { paste_id } = serde_json::from_str(&line).unwrap()
+            else {
+                panic!("begin response: {line}");
+            };
+            let request = DaemonRequest::PasteWrite {
+                session_id: id.clone(),
+                paste_id: paste_id.clone(),
+                data: vec![b'x'; 65536],
+                final_chunk: false,
+            };
+            wire.get_mut()
+                .write_all(format!("{}\n", serde_json::to_string(&request).unwrap()).as_bytes())
+                .await
+                .unwrap();
             line.clear();
-            tokio::time::timeout(Duration::from_secs(15), wire.read_line(&mut line)).await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(15), wire.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
             let partial_line = line.clone();
-            let cancel = DaemonRequest::CancelPaste { session_id: id.clone(), paste_id: paste_id.clone() };
-            wire.get_mut().write_all(format!("{}\n", serde_json::to_string(&cancel).unwrap()).as_bytes()).await.unwrap();
+            let cancel = DaemonRequest::CancelPaste {
+                session_id: id.clone(),
+                paste_id: paste_id.clone(),
+            };
+            wire.get_mut()
+                .write_all(format!("{}\n", serde_json::to_string(&cancel).unwrap()).as_bytes())
+                .await
+                .unwrap();
             line.clear();
-            tokio::time::timeout(Duration::from_secs(5), wire.read_line(&mut line)).await.unwrap().unwrap();
-            let DaemonResponse::CancelPasteOk { found, bytes_written, settled } = serde_json::from_str(&line).unwrap() else { panic!("cancel response: {line}"); };
+            tokio::time::timeout(Duration::from_secs(5), wire.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            let DaemonResponse::CancelPasteOk {
+                found,
+                bytes_written,
+                settled,
+            } = serde_json::from_str(&line).unwrap()
+            else {
+                panic!("cancel response: {line}");
+            };
             assert!(found && settled);
-            let late = DaemonRequest::PasteWrite { session_id: id.clone(), paste_id, data: b"unwanted".to_vec(), final_chunk: true };
-            wire.get_mut().write_all(format!("{}\n", serde_json::to_string(&late).unwrap()).as_bytes()).await.unwrap();
+            let late = DaemonRequest::PasteWrite {
+                session_id: id.clone(),
+                paste_id,
+                data: b"unwanted".to_vec(),
+                final_chunk: true,
+            };
+            wire.get_mut()
+                .write_all(format!("{}\n", serde_json::to_string(&late).unwrap()).as_bytes())
+                .await
+                .unwrap();
             line.clear();
-            tokio::time::timeout(Duration::from_secs(5), wire.read_line(&mut line)).await.unwrap().unwrap();
-            let DaemonResponse::Error { code, details: Some(late_details), .. } = serde_json::from_str(&line).unwrap() else { panic!("late chunk response: {line}"); };
-            assert_eq!(code.as_deref(), Some(crate::daemon::protocol::PASTE_CANCELLED_CODE));
+            tokio::time::timeout(Duration::from_secs(5), wire.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            let DaemonResponse::Error {
+                code,
+                details: Some(late_details),
+                ..
+            } = serde_json::from_str(&line).unwrap()
+            else {
+                panic!("late chunk response: {line}");
+            };
+            assert_eq!(
+                code.as_deref(),
+                Some(crate::daemon::protocol::PASTE_CANCELLED_CODE)
+            );
             assert_eq!(late_details["bytesWritten"], 0);
             line = partial_line;
             child.write_all(b"D").await.unwrap();
-            let received = tokio::time::timeout(Duration::from_secs(5), child.read_u64_le()).await.unwrap().unwrap();
-            let DaemonResponse::Error { code, details: Some(details), .. } = serde_json::from_str(&line).unwrap() else {
+            let received = tokio::time::timeout(Duration::from_secs(5), child.read_u64_le())
+                .await
+                .unwrap()
+                .unwrap();
+            let DaemonResponse::Error {
+                code,
+                details: Some(details),
+                ..
+            } = serde_json::from_str(&line).unwrap()
+            else {
                 panic!("partial input receipt missing on daemon wire: {line}");
             };
             assert_eq!(code.as_deref(), Some("PTY_IO_ERROR"));
@@ -19075,16 +20646,31 @@ mod tests {
             assert_eq!(bytes_written, received);
             assert_eq!(details["partial"], true);
             assert_eq!(details["inputWritten"], true);
-            eprintln!("DAEMON_WIRE_CANCEL_ACCEPTED={} CHILD_RECEIVED={received}", details["bytesWritten"]);
-        }).catch_unwind().await;
+            eprintln!(
+                "DAEMON_WIRE_CANCEL_ACCEPTED={} CHILD_RECEIVED={received}",
+                details["bytesWritten"]
+            );
+        })
+        .catch_unwind()
+        .await;
         drop(wire);
-        if manager.has_session(&id) { manager.close_session(&id).await.unwrap(); }
-        tokio::time::timeout(Duration::from_secs(5), handler).await.unwrap().unwrap();
-        tokio::time::timeout(Duration::from_secs(5), drain).await.unwrap().unwrap();
+        if manager.has_session(&id) {
+            manager.close_session(&id).await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), handler)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .unwrap()
+            .unwrap();
         drop(listener);
         drop(server);
         root.close().unwrap();
-        if let Err(panic) = result { std::panic::resume_unwind(panic); }
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     #[tokio::test]
@@ -19361,11 +20947,9 @@ mod instance_lock_deadline_tests {
         // 5. Pre-check passes with remaining window, but delay before lock crosses deadline:
         // Post-acquisition check deterministically detects late lock, drops it immediately, and returns Err.
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
-        let late_outcome = lock_file_with_optional_wait_internal(
-            &path,
-            Some(deadline),
-            || std::thread::sleep(std::time::Duration::from_millis(30)),
-        );
+        let late_outcome = lock_file_with_optional_wait_internal(&path, Some(deadline), || {
+            std::thread::sleep(std::time::Duration::from_millis(30))
+        });
         assert!(
             late_outcome.is_err(),
             "lock acquired past deadline must be dropped and rejected"
@@ -19383,7 +20967,12 @@ mod instance_lock_deadline_tests {
     async fn restored_remote_descriptor_is_the_desktop_baseline_after_restart() {
         let server = Arc::new(DaemonServer::new());
         let repo = tempfile::tempdir().unwrap();
-        assert_eq!(server.session_service.desktop_geometry("restored-baseline-session"), None);
+        assert_eq!(
+            server
+                .session_service
+                .desktop_geometry("restored-baseline-session"),
+            None
+        );
         let descriptor = serde_json::json!({
             "backendSessionId": "restored-baseline-session",
             "target": {"hostId":"restored-host","ownerId":"owner","epoch":"1","backendSessionId":"restored-target"},
@@ -19394,8 +20983,14 @@ mod instance_lock_deadline_tests {
             "rows": 43
         });
         let path = repo.path().join("remote_sessions.json");
-        let mut persisted = crate::session::PersistedWorkspaceSession { version: 3, ..Default::default() };
-        persisted.extra.insert("remoteSessions".into(), serde_json::json!([{"descriptor": descriptor, "metadata": null}]));
+        let mut persisted = crate::session::PersistedWorkspaceSession {
+            version: 3,
+            ..Default::default()
+        };
+        persisted.extra.insert(
+            "remoteSessions".into(),
+            serde_json::json!([{"descriptor": descriptor, "metadata": null}]),
+        );
         crate::session::save_session_to_path(&path, &persisted).unwrap();
 
         server
@@ -19404,11 +20999,16 @@ mod instance_lock_deadline_tests {
             .await
             .unwrap();
         assert!(
-            server.terminal_service.remote().contains("restored-baseline-session"),
+            server
+                .terminal_service
+                .remote()
+                .contains("restored-baseline-session"),
             "the persisted descriptor must be restored"
         );
         assert_eq!(
-            server.session_service.desktop_geometry("restored-baseline-session"),
+            server
+                .session_service
+                .desktop_geometry("restored-baseline-session"),
             Some((132, 43)),
             "a restart must adopt the persisted descriptor as the desktop baseline"
         );
@@ -19448,14 +21048,28 @@ mod instance_lock_deadline_tests {
 
         let server = Arc::new(DaemonServer::new());
         let repo = tempfile::tempdir().unwrap();
-        let _ = std::process::Command::new("git").args(["init"]).current_dir(repo.path()).output();
+        let _ = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(repo.path())
+            .output();
         server
             .handle_register_workspace("default", repo.path().to_str().unwrap())
             .unwrap();
 
         // 1. Spawn a session initially at 80x24.
         let session_id = server
-            .handle_spawn("req-restore-1", "default", crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None }, None)
+            .handle_spawn(
+                "req-restore-1",
+                "default",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
+                None,
+            )
             .await
             .unwrap();
 
@@ -19464,10 +21078,7 @@ mod instance_lock_deadline_tests {
 
         // 2. Desktop resize to 120x30 recorded via request dispatch.
         server.record_desktop_geometry(&session_id, 120, 30);
-        server
-            .resize_session(&session_id, 120, 30)
-            .await
-            .unwrap();
+        server.resize_session(&session_id, 120, 30).await.unwrap();
 
         assert_eq!(
             server.session_service.desktop_geometry(&session_id),
@@ -19550,12 +21161,26 @@ mod instance_lock_deadline_tests {
 
         let server = Arc::new(DaemonServer::new());
         let repo = tempfile::tempdir().unwrap();
-        let _ = std::process::Command::new("git").args(["init"]).current_dir(repo.path()).output();
+        let _ = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(repo.path())
+            .output();
         server
             .handle_register_workspace("default", repo.path().to_str().unwrap())
             .unwrap();
         let session_id = server
-            .handle_spawn("req-driver-1", "default", crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 82, rows: 61, shell: None }, None)
+            .handle_spawn(
+                "req-driver-1",
+                "default",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 82,
+                    rows: 61,
+                    shell: None,
+                },
+                None,
+            )
             .await
             .unwrap();
         let session = server.terminal_service.get_session(&session_id).unwrap();
@@ -19567,16 +21192,26 @@ mod instance_lock_deadline_tests {
 
         // Remote typing makes that socket the driver; its resize applies and a desktop resize is held.
         assert!(service.claim_remote_size(&session_id, "air", 1));
-        assert!(!service.claim_remote_size(&session_id, "air", 1), "re-claiming is not a change");
+        assert!(
+            !service.claim_remote_size(&session_id, "air", 1),
+            "re-claiming is not a change"
+        );
         assert!(service.remote_drives_size(&session_id, "air", 1));
-        assert!(!service.remote_drives_size(&session_id, "air", 2), "an older or newer socket does not drive");
+        assert!(
+            !service.remote_drives_size(&session_id, "air", 2),
+            "an older or newer socket does not drive"
+        );
         service.resize(&session_id, 50, 67).await.unwrap();
         assert!(!service.desktop_drives_size(&session_id));
         assert_eq!(session.get_size(), (50, 67));
 
         // Desktop typing takes the size back and restores the desktop geometry.
         service.take_desktop_size(&session_id, b"\x1b[12;40R").await;
-        assert_eq!(session.get_size(), (50, 67), "a terminal report is not typing");
+        assert_eq!(
+            session.get_size(),
+            (50, 67),
+            "a terminal report is not typing"
+        );
         service.take_desktop_size(&session_id, b"x").await;
         assert_eq!(session.get_size(), (82, 61));
         assert!(service.desktop_drives_size(&session_id));
@@ -19596,12 +21231,26 @@ mod instance_lock_deadline_tests {
     async fn test_daemon_request_resize_records_desktop_geometry() {
         let server = Arc::new(DaemonServer::new());
         let repo = tempfile::tempdir().unwrap();
-        let _ = std::process::Command::new("git").args(["init"]).current_dir(repo.path()).output();
+        let _ = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(repo.path())
+            .output();
         server
             .handle_register_workspace("default", repo.path().to_str().unwrap())
             .unwrap();
         let session_id = server
-            .handle_spawn("req-restore-2", "default", crate::daemon::session_service::SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None }, None)
+            .handle_spawn(
+                "req-restore-2",
+                "default",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
+                None,
+            )
             .await
             .unwrap();
 
@@ -19661,7 +21310,10 @@ mod instance_lock_deadline_tests {
         let server = Arc::new(DaemonServer::new());
         let session_id = "daemon-session:retained-paired".to_string();
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::Builder::new().prefix("fx-legacy").tempdir_in("/tmp").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("fx-legacy")
+            .tempdir_in("/tmp")
+            .unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let socket = dir.path().join("peer.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -19673,18 +21325,36 @@ mod instance_lock_deadline_tests {
                     while let Ok(Some(line)) = lines.next_line().await {
                         let response = match serde_json::from_str::<DaemonRequest>(&line).unwrap() {
                             DaemonRequest::Handshake { .. } => DaemonResponse::HandshakeOk {
-                                version: DAEMON_PROTOCOL_VERSION, pid: 1, epoch: 1, binary_path: None,
-                                binary_mtime_ms: None, daemon_version: None, capabilities: Vec::new(),
+                                version: DAEMON_PROTOCOL_VERSION,
+                                pid: 1,
+                                epoch: 1,
+                                binary_path: None,
+                                binary_mtime_ms: None,
+                                daemon_version: None,
+                                capabilities: Vec::new(),
                                 admission_time_unix_ms: None,
                             },
-                            DaemonRequest::RetryPairedSession { daemon_epoch, incarnation, .. } => {
-                                assert_eq!((daemon_epoch.as_str(), incarnation.as_str()), ("7", "inc"));
+                            DaemonRequest::RetryPairedSession {
+                                daemon_epoch,
+                                incarnation,
+                                ..
+                            } => {
+                                assert_eq!(
+                                    (daemon_epoch.as_str(), incarnation.as_str()),
+                                    ("7", "inc")
+                                );
                                 DaemonResponse::RetryPairedSessionResult {
-                                    admitted: true, owner_unavailable: false, stale_tuple: false,
-                                    blocked: false, affirmative_exit: false, blocked_code: None,
+                                    admitted: true,
+                                    owner_unavailable: false,
+                                    stale_tuple: false,
+                                    blocked: false,
+                                    affirmative_exit: false,
+                                    blocked_code: None,
                                 }
                             }
-                            other => panic!("unexpected request forwarded to the legacy peer: {other:?}"),
+                            other => {
+                                panic!("unexpected request forwarded to the legacy peer: {other:?}")
+                            }
                         };
                         let mut json = serde_json::to_string(&response).unwrap();
                         json.push('\n');
@@ -19696,33 +21366,60 @@ mod instance_lock_deadline_tests {
         });
         // The successor loads the stored descriptor at startup, exactly as on a real handover.
         let store = dir.path().join("paired_descriptors.json");
-        std::fs::write(&store, serde_json::json!({ session_id.clone(): {
-            "hostId": "https://relay.example.com/host/host-a", "generation": "1",
-            "target": { "machineId": "host-a", "daemonEpoch": "7", "sessionId": "s" },
-            "afterSequence": "0",
-        }}).to_string()).unwrap();
+        std::fs::write(
+            &store,
+            serde_json::json!({ session_id.clone(): {
+                "hostId": "https://relay.example.com/host/host-a", "generation": "1",
+                "target": { "machineId": "host-a", "daemonEpoch": "7", "sessionId": "s" },
+                "afterSequence": "0",
+            }})
+            .to_string(),
+        )
+        .unwrap();
         server.terminal_service.paired().set_store_path(store);
-        assert!(server.terminal_service.paired().descriptor(&session_id).is_some());
-        server.session_router.add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(
-            socket, vec![session_id.clone()],
-        )));
+        assert!(server
+            .terminal_service
+            .paired()
+            .descriptor(&session_id)
+            .is_some());
+        server
+            .session_router
+            .add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(
+                socket,
+                vec![session_id.clone()],
+            )));
         let (mut client_tx, server_rx) = tokio::io::duplex(4096);
         let s = server.clone();
         let server_handler = tokio::spawn(async move { s.handle_client(server_rx).await });
-        let mut hs = serde_json::to_string(&DaemonRequest::Handshake { version: DAEMON_PROTOCOL_VERSION, token: None }).unwrap();
+        let mut hs = serde_json::to_string(&DaemonRequest::Handshake {
+            version: DAEMON_PROTOCOL_VERSION,
+            token: None,
+        })
+        .unwrap();
         hs.push('\n');
         client_tx.write_all(hs.as_bytes()).await.unwrap();
         let (client_r, mut client_w) = tokio::io::split(client_tx);
         let mut client_lines = tokio::io::BufReader::new(client_r).lines();
         let _ = client_lines.next_line().await.unwrap();
         let mut req = serde_json::to_string(&DaemonRequest::RetryPairedSession {
-            backend_session_id: session_id.clone(), daemon_epoch: "7".into(), incarnation: "inc".into(),
-        }).unwrap();
+            backend_session_id: session_id.clone(),
+            daemon_epoch: "7".into(),
+            incarnation: "inc".into(),
+        })
+        .unwrap();
         req.push('\n');
         client_w.write_all(req.as_bytes()).await.unwrap();
-        let resp: DaemonResponse = serde_json::from_str(&client_lines.next_line().await.unwrap().unwrap()).unwrap();
+        let resp: DaemonResponse =
+            serde_json::from_str(&client_lines.next_line().await.unwrap().unwrap()).unwrap();
         assert!(
-            matches!(resp, DaemonResponse::RetryPairedSessionResult { admitted: true, owner_unavailable: false, .. }),
+            matches!(
+                resp,
+                DaemonResponse::RetryPairedSessionResult {
+                    admitted: true,
+                    owner_unavailable: false,
+                    ..
+                }
+            ),
             "a retained paired pane must be retried by the daemon that still owns it, got {resp:?}"
         );
         server_handler.abort();
@@ -19913,9 +21610,7 @@ mod instance_lock_deadline_tests {
         let mut client_lines = tokio::io::BufReader::new(client_r).lines();
         let _ = client_lines.next_line().await.unwrap();
 
-        let retry_req = DaemonRequest::RetryRemoteSession {
-            session_id,
-        };
+        let retry_req = DaemonRequest::RetryRemoteSession { session_id };
         let mut json = serde_json::to_string(&retry_req).unwrap();
         json.push('\n');
         client_w.write_all(json.as_bytes()).await.unwrap();
@@ -19925,7 +21620,11 @@ mod instance_lock_deadline_tests {
         let resp: DaemonResponse = serde_json::from_str(&resp_line).unwrap();
         match resp {
             DaemonResponse::Error { code, .. } => {
-                assert_eq!(code.as_deref(), Some("SSH_UNREACHABLE"), "RetryRemoteSession must preserve structured error code");
+                assert_eq!(
+                    code.as_deref(),
+                    Some("SSH_UNREACHABLE"),
+                    "RetryRemoteSession must preserve structured error code"
+                );
             }
             other => panic!("expected DaemonResponse::Error with code, got: {other:?}"),
         }
@@ -19958,13 +21657,17 @@ mod instance_lock_deadline_tests {
         );
         let mut json = serde_json::to_string(&DaemonRequest::RetryRemoteSession {
             session_id: local_id,
-        }).unwrap();
+        })
+        .unwrap();
         json.push('\n');
         client_w.write_all(json.as_bytes()).await.unwrap();
         client_w.flush().await.unwrap();
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(2), client_lines.next_line(),
-        ).await.unwrap().unwrap().unwrap();
+        let response =
+            tokio::time::timeout(std::time::Duration::from_secs(2), client_lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
         match serde_json::from_str::<DaemonResponse>(&response).unwrap() {
             DaemonResponse::Error { code, .. } => {
                 assert_eq!(code.as_deref(), Some("WORKSPACE_NOT_FOUND"));
@@ -20042,7 +21745,10 @@ mod instance_lock_deadline_tests {
         };
         let mut buf = Vec::new();
         assert!(source.write_current_frame("s1", false, &mut buf));
-        assert!(!buf.is_empty(), "the first frame after subscribe is always written");
+        assert!(
+            !buf.is_empty(),
+            "the first frame after subscribe is always written"
+        );
 
         let mut next = details.clone();
         for cursor in 1..=100 {
@@ -20050,7 +21756,10 @@ mod instance_lock_deadline_tests {
             next.pid = Some(crate::ssh::bridge::RemotePid(cursor as u32));
             tx.send_replace(next.clone());
             assert!(source.write_current_frame("s1", false, &mut buf));
-            assert!(buf.is_empty(), "cursor/pid-only change at {cursor} must not be re-sent");
+            assert!(
+                buf.is_empty(),
+                "cursor/pid-only change at {cursor} must not be re-sent"
+            );
         }
 
         next.state = RemoteConnectionState::Reconnecting;
@@ -20066,7 +21775,10 @@ mod instance_lock_deadline_tests {
             last_written: None,
         };
         assert!(resubscribed.write_current_frame("s1", false, &mut buf));
-        assert!(!buf.is_empty(), "a new stream starts with the current status");
+        assert!(
+            !buf.is_empty(),
+            "a new stream starts with the current status"
+        );
     }
 
     #[tokio::test]
@@ -20088,8 +21800,11 @@ mod instance_lock_deadline_tests {
             target,
             after_sequence: None,
         };
-        let mut proxy = crate::terminal::paired_daemon::Proxy::new(descriptor, hub.clone()).unwrap();
-        proxy.recovery_failed(&crate::paired_host::client::ClientError::local("PAIRED_HOST_UNAUTHORIZED"));
+        let mut proxy =
+            crate::terminal::paired_daemon::Proxy::new(descriptor, hub.clone()).unwrap();
+        proxy.recovery_failed(&crate::paired_host::client::ClientError::local(
+            "PAIRED_HOST_UNAUTHORIZED",
+        ));
         let session_id = server.terminal_service.paired().install(proxy).unwrap();
 
         let (client, server_writer) = tokio::io::duplex(32 * 1024);
@@ -20100,12 +21815,19 @@ mod instance_lock_deadline_tests {
         let pump_task = tokio::spawn(async move {
             pump_server
                 .pump_session_stream::<_, tokio::io::Empty>(
-                    SequencedStream { session_id: pump_session_id, rx, hub },
+                    SequencedStream {
+                        session_id: pump_session_id,
+                        rx,
+                        hub,
+                    },
                     server_writer,
                     None,
                     None,
                     None,
-                    StreamMode { control_only: false, binary_output: false },
+                    StreamMode {
+                        control_only: false,
+                        binary_output: false,
+                    },
                 )
                 .await;
         });
@@ -20143,11 +21865,12 @@ mod instance_lock_deadline_tests {
             .terminal_service
             .output_hub()
             .publish(&session_id, b"hello-paired".to_vec());
-        let output_frame = tokio::time::timeout(std::time::Duration::from_secs(3), lines.next_line())
-            .await
-            .expect("timeout reading output frame")
-            .expect("read error")
-            .expect("eof");
+        let output_frame =
+            tokio::time::timeout(std::time::Duration::from_secs(3), lines.next_line())
+                .await
+                .expect("timeout reading output frame")
+                .expect("read error")
+                .expect("eof");
         let output_msg: DaemonStreamMessage =
             serde_json::from_str(&output_frame).expect("valid output frame");
         match output_msg {
@@ -20251,7 +21974,10 @@ mod identity_admission_tests {
         assert_eq!(store_semantics("maho", None), StoreSemantics::Own);
         for agent in ["claude", "codex", "kimi", "copilot", "gjc", "pi", "crush"] {
             assert_eq!(store_semantics(agent, None), StoreSemantics::Own);
-            assert_eq!(store_semantics(agent, Some(crate::daemon::protocol::AgentLauncher::Mhc)), StoreSemantics::Own);
+            assert_eq!(
+                store_semantics(agent, Some(crate::daemon::protocol::AgentLauncher::Mhc)),
+                StoreSemantics::Own
+            );
         }
     }
 
@@ -20358,9 +22084,7 @@ mod identity_admission_tests {
                 launcher: None,
                 key: AgentProviderSessionKey::SessionId,
                 id: "0c7ba39e-4c8f-4a53-9d32-5a0f1e2d3c4b".to_string(),
-                transcript_path: Some(
-                    "/home/u/.omo/agent/sessions/p/0c7ba39e.jsonl".to_string(),
-                ),
+                transcript_path: Some("/home/u/.omo/agent/sessions/p/0c7ba39e.jsonl".to_string()),
             }),
             detail: None,
             origin: crate::daemon::protocol::AgentStateOrigin::Agent,
@@ -20375,7 +22099,8 @@ mod identity_admission_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_reloaded_omo_pane_owned_by_mhc_is_corrected_and_keeps_its_conversation() {
-        let (server, _repo, _bin, session_id) = server_with_mhc_owned_pane("reconcile-qa-mhc").await;
+        let (server, _repo, _bin, session_id) =
+            server_with_mhc_owned_pane("reconcile-qa-mhc").await;
         let retained = reloaded_omo_state(&session_id);
         server.agent_states.publish_canonical(retained.clone());
 

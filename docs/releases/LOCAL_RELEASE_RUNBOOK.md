@@ -130,8 +130,10 @@ the permitted fields. It must contain `repository`, the standalone `ghosttyRepos
 ```
 
 Windows paths in this JSON use forward slashes. Optional `path`, `expectedTools`, and
-`buildTimeoutMinutes` (positive integer minutes for the host build step; defaults to `180`, i.e. 3
-hours, while script staging and bundle/artifact transfers keep short timeouts) fields are
+`buildTimeoutMinutes` (positive integer minutes of compile budget for the host build step; defaults
+to `180`, i.e. 3 hours, and the step's timeout adds twice `FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES`
+for the cargo-target lock and foreign-build waits described below, so waiting never eats compile
+time; script staging and bundle/artifact transfers keep short timeouts) fields are
 supported. Non-release host entries in `hosts` (such as a SaladCloud `salad` entry) are ignored
 with a stderr warning rather than aborting `prepare`. Never put credentials, tokens, passwords,
 private keys, or credential-file paths in the config, plan, receipts, command arguments, or logs;
@@ -224,9 +226,15 @@ gone; on Windows it is an exclusively opened file the OS releases when the scrip
 when run on its own. A release that finds the lock held waits up to
 `FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES` (default 60; `0` fails at once) and then fails.
 
-Holding the lock, the script then waits while `cargo` or `rustc` processes of another session run
-on that host, so a release does not share cores with someone else's build or test. Processes in
-the script's own process group are not counted. It logs what it waits for every 5 minutes on
+Holding the lock, the script then waits while `cargo` or `rustc` processes of another session
+compile on that host, so a release does not share cores with someone else's build or test.
+Processes in the script's own process group are not counted, and a `cargo`/`rustc` counts only
+while it or a process under it (build script, C compiler, linker) is runnable and its CPU time
+advanced by at least 5% of a 5-second sample, i.e. 0.25 s. CPU time is read at a resolution that
+keeps that floor: on Linux from `/proc/<pid>/stat` (state and utime+stime in clock ticks, since
+`ps time` there counts whole seconds), on macOS from `ps` state and `time` (hundredths of a
+second), on Windows from Win32_Process CPU time (100 ns units). A stopped or zombie process, an idle `cargo run`, or a suspended pane's build
+does not hold the release. It logs what it waits for every 5 minutes on
 stderr and, after the same `FERRYX_RELEASE_FOREIGN_BUILD_WAIT_MINUTES` (`0` turns this wait off),
 compiles anyway with a warning. The release scripts never set or clear `RUSTC_WRAPPER`: the host's
 sccache wrapper stays in effect. A release removes only its run's workspace, never the per-host
@@ -731,16 +739,32 @@ Install safety rules enforced by the script:
 - The live bundle is renamed (never deleted) into
   `/Applications/.ferryx-previous-<ts>/` so draining daemons keep executing
   their inode and their PTY sessions.
-- After installing, trigger the UDS handover
+- After installing, launch the GUI (`open -a Ferryx`) directly and confirm
+  `initial.ok` in `/tmp/ferryx-<uid>/boot-trace.log`. On startup the GUI stages
+  `Contents/Helpers/Ferryx Daemon.app` into
+  `~/Library/Application Support/Ferryx/daemon-runtime/<key>/Ferryx Daemon.app`
+  and sends `control-v1` `RequestUpgrade` over `/tmp/ferryx-<uid>/control.sock`
+  so launchd starts `com.ferryx.daemon.<key>` (`com.ferryx.app.daemon`) as the
+  handover successor.
+- **Do not** trigger legacy protocol-5
   `{"type":"upgradeBinary","newBinaryPath":"/Applications/Ferryx.app/Contents/MacOS/ferryx"}`
-  before launching the GUI, then confirm `initial.ok` in
-  `/tmp/rorca-<uid>/boot-trace.log`.
-- Confirm the handover moved every session: the predecessor logs
+  on macOS: that spawns the daemon from the GUI bundle (`com.ferryx.app`)
+  outside launchd, makes the newly launched GUI skip `RequestUpgrade` because
+  the version already matches, and drops macOS TCC permissions granted to
+  `com.ferryx.app.daemon` (for example Accessibility for Remote Desktop input).
+  If a manual handover is needed after `Ferryx Daemon.app` is staged (such as
+  recovering a daemon stuck on `/Applications/Ferryx.app/Contents/MacOS/ferryx`),
+  send `control-v1` `RequestUpgrade` to `/tmp/ferryx-<uid>/control.sock` instead:
+  `{"control":1,"op":"RequestUpgrade","staged_executable":"$HOME/Library/Application Support/Ferryx/daemon-runtime/<key>/Ferryx Daemon.app/Contents/MacOS/ferryx","generation_key":"<key>"}`.
+- Confirm the handover moved every session and landed on `Ferryx Daemon.app`:
+  the predecessor logs
   `Transferred sessions to the successor over the handover socket` with `requested=<N>
   transferred=<M>` (`transfer_sessions_reply` in `src-tauri/src/daemon/server.rs`) in
-  `~/.ferryx/logs/daemon.log`. Require `requested == transferred`. A shortfall (for example
-  `requested=20 transferred=18`) means sessions were lost in the handover: stop and record it
-  before launching the GUI.
+  `~/.ferryx/logs/daemon.log`, and the live daemon process runs from
+  `daemon-runtime/<key>/Ferryx Daemon.app/Contents/MacOS/ferryx` under launchd
+  (`com.ferryx.daemon.<key>`). Require `requested == transferred`. A shortfall
+  (for example `requested=20 transferred=18`) means sessions were lost in the
+  handover: stop and record it before continuing.
 - Never `kill` a draining daemon: it retires itself when its sessions end.
   The first launch after a notarized install may take several extra seconds
   (Gatekeeper validation) - the readiness budget widening on main covers this.

@@ -105,7 +105,7 @@ export function Benchmarks({ locale, throughput }: { locale: LandingLocale; thro
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left">
-              <thead className="border-b border-line bg-page-raised text-[11px] uppercase tracking-[0.12em] text-ink-faint">
+              <thead className="border-b border-line bg-page-raised text-[12px] text-ink-faint">
                 <tr>
                   <th className="py-3.5 px-6 font-medium">{locale.benchmarks.component}</th>
                   <th className="py-3.5 px-6 font-medium text-ink">{locale.benchmarks.implementation}</th>

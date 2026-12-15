@@ -105,10 +105,7 @@ pub async fn put(
     ) {
         Ok(layout) => response(200, serde_json::json!({"layout": layout})),
         // A stale base carries the stored document, so the client rebases without a second read.
-        Err(layout) => response(
-            409,
-            serde_json::json!({"layout": layout, "conflict": true}),
-        ),
+        Err(layout) => response(409, serde_json::json!({"layout": layout, "conflict": true})),
     }
 }
 

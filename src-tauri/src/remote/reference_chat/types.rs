@@ -30,8 +30,7 @@ pub const REFERENCE_CHAT_ROUTE_PREFIX: &str = "/api/v1/reference-chat";
 /// The reference's own copy for a pane whose turns are same-pane output rather than a
 /// native transcript (`ChatView.tsx` details summary). Kept byte-exact on purpose: it is
 /// the disclosure the user reads, and it must not be re-worded into a promise.
-pub const REFERENCE_SCROLLBACK_DISCLOSURE: &str =
-    "Conversation unavailable — show terminal output";
+pub const REFERENCE_SCROLLBACK_DISCLOSURE: &str = "Conversation unavailable — show terminal output";
 
 /// The reference's composer cap (`compose.ts`: `MAX_COMPOSER_CHARS`), still subject to the
 /// existing transport byte limit.
@@ -61,12 +60,21 @@ pub struct ReferenceTargetRef {
 impl ReferenceTargetRef {
     /// A target whose provider session identity is not known.
     pub fn without_provider_session(target: TargetRef) -> Self {
-        Self { target, provider_session_id: None }
+        Self {
+            target,
+            provider_session_id: None,
+        }
     }
 
     /// A target bound to a reader-identified provider session.
-    pub fn with_provider_session(target: TargetRef, provider_session_id: impl Into<String>) -> Self {
-        Self { target, provider_session_id: Some(provider_session_id.into()) }
+    pub fn with_provider_session(
+        target: TargetRef,
+        provider_session_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            target,
+            provider_session_id: Some(provider_session_id.into()),
+        }
     }
 
     /// Does this target carry a reader-identified provider session?
@@ -74,7 +82,9 @@ impl ReferenceTargetRef {
     /// Callers use this to decide whether `providerRead` may ever be claimed: with no
     /// provider session identity there is nothing to match a native observation against.
     pub fn has_provider_session(&self) -> bool {
-        self.provider_session_id.as_deref().is_some_and(|id| !id.trim().is_empty())
+        self.provider_session_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
     }
 }
 
@@ -402,7 +412,11 @@ fn reference_boxed_option_is_none<T, B: std::ops::Deref<Target = Option<T>>>(val
 
 /// One part of a turn. The reference's `ConversationPart` union, ported field-for-field.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum ReferencePart {
     /// Prose. `phase` distinguishes an interim commentary line from the turn's answer.
     Text {
@@ -490,7 +504,8 @@ pub enum ReferencePart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
-    /// A native patch. The payload ref is opaque; it is not a host path.
+    /// A native patch. Retired: no host emits it any more, and it is still parsed so a page from
+    /// an older host loads. The payload ref is opaque; it is not a host path.
     Diff {
         patch: ReferencePayloadRef,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -516,7 +531,10 @@ impl ReferencePart {
 
     /// Does this part carry text the chat can render as prose without a fetch?
     pub fn is_inline_text(&self) -> bool {
-        matches!(self, Self::Text { .. } | Self::Thinking { .. } | Self::Compact { .. })
+        matches!(
+            self,
+            Self::Text { .. } | Self::Thinking { .. } | Self::Compact { .. }
+        )
     }
 }
 
@@ -622,7 +640,9 @@ impl ReferenceHistoryPage {
         match self.availability {
             ReferenceHistoryAvailability::Native => None,
             ReferenceHistoryAvailability::Scrollback => Some(REFERENCE_SCROLLBACK_DISCLOSURE),
-            ReferenceHistoryAvailability::NotStarted => Some("This session has not written a turn yet."),
+            ReferenceHistoryAvailability::NotStarted => {
+                Some("This session has not written a turn yet.")
+            }
         }
     }
 
@@ -763,7 +783,11 @@ pub enum ReferenceHistoryResetReason {
 
 /// Rev3 history read. A rev2 host never emits this; it keeps returning [`ReferenceHistoryPage`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "mode",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum ReferenceHistoryDeltaResponse {
     Delta {
         source: ReferenceHistorySource,
@@ -781,7 +805,11 @@ pub enum ReferenceHistoryDeltaResponse {
 
 /// Advisory frame. It carries no path, stream content, model, or transcript payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum ReferenceHistoryEvent {
     ReferenceHistoryChanged {
         target: ReferenceTargetRef,
@@ -799,7 +827,11 @@ pub enum ReferenceContinueMode {
 
 /// Host-validated startup for a new pane. Not a mutation of the source pane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum ReferenceSessionStartup {
     AgentContinue {
         agent_type: String,
@@ -1032,12 +1064,18 @@ pub struct ReferenceKeyStep {
 impl ReferenceKeyStep {
     /// A step that types literal text.
     pub fn typed(text: impl Into<String>) -> Self {
-        Self { keys: Vec::new(), text: Some(text.into()) }
+        Self {
+            keys: Vec::new(),
+            text: Some(text.into()),
+        }
     }
 
     /// A step that presses named keys.
     pub fn keys<K: Into<String>>(keys: impl IntoIterator<Item = K>) -> Self {
-        Self { keys: keys.into_iter().map(Into::into).collect(), text: None }
+        Self {
+            keys: keys.into_iter().map(Into::into).collect(),
+            text: None,
+        }
     }
 
     /// Does this step do anything at all?
@@ -1132,7 +1170,10 @@ pub fn reference_is_outcome_unknown(code: &str) -> bool {
 pub fn reference_draft_key(target: &ReferenceTargetRef) -> String {
     format!(
         "{}|{}|{}|{}",
-        target.target.host_id, target.target.owner_id, target.target.epoch.0, target.target.backend_session_id
+        target.target.host_id,
+        target.target.owner_id,
+        target.target.epoch.0,
+        target.target.backend_session_id
     )
 }
 
@@ -1151,8 +1192,10 @@ pub type ReferenceHistoryParser =
 pub type ReferencePromptDetector = fn(agent: &str, screen: &str) -> Option<ReferencePrompt>;
 
 /// Turn an answer into the keys that answer the prompt on the original pane.
-pub type ReferenceAnswerPlanner =
-    fn(prompt: &ReferencePrompt, answer: &ReferencePromptAnswer) -> Result<Vec<ReferenceKeyStep>, String>;
+pub type ReferenceAnswerPlanner = fn(
+    prompt: &ReferencePrompt,
+    answer: &ReferencePromptAnswer,
+) -> Result<Vec<ReferenceKeyStep>, String>;
 
 #[cfg(test)]
 mod tests {
@@ -1207,16 +1250,15 @@ mod tests {
             has_more: false,
             generation: "g1".into(),
             unavailable_reason: None,
-        
+
             composer: None,
         };
         assert!(native.is_native());
         assert_eq!(native.disclosure(), None);
-        assert!(native.can_reach_provider_read(&ReferenceTargetRef::with_provider_session(
-            target(),
-            "p"
-        )));
-        assert!(!native.can_reach_provider_read(&ReferenceTargetRef::without_provider_session(target())));
+        assert!(native
+            .can_reach_provider_read(&ReferenceTargetRef::with_provider_session(target(), "p")));
+        assert!(!native
+            .can_reach_provider_read(&ReferenceTargetRef::without_provider_session(target())));
 
         let scrollback = ReferenceHistoryPage {
             source: ReferenceHistorySource::Scrollback,
@@ -1226,15 +1268,16 @@ mod tests {
             has_more: false,
             generation: "g1".into(),
             unavailable_reason: Some("no native reader".into()),
-        
+
             composer: None,
         };
         assert!(!scrollback.is_native());
-        assert_eq!(scrollback.disclosure(), Some(REFERENCE_SCROLLBACK_DISCLOSURE));
-        assert!(!scrollback.can_reach_provider_read(&ReferenceTargetRef::with_provider_session(
-            target(),
-            "p"
-        )));
+        assert_eq!(
+            scrollback.disclosure(),
+            Some(REFERENCE_SCROLLBACK_DISCLOSURE)
+        );
+        assert!(!scrollback
+            .can_reach_provider_read(&ReferenceTargetRef::with_provider_session(target(), "p")));
 
         let not_started = ReferenceHistoryPage {
             availability: ReferenceHistoryAvailability::NotStarted,
@@ -1244,7 +1287,7 @@ mod tests {
             has_more: false,
             generation: "g1".into(),
             unavailable_reason: None,
-        
+
             composer: None,
         };
         assert!(not_started.disclosure().is_some());
@@ -1272,7 +1315,10 @@ mod tests {
 
     #[test]
     fn cursor_from_another_stream_is_refused() {
-        let cursor = ReferenceHistoryCursor { stream_id: "dev:ino".into(), offset: 4096 };
+        let cursor = ReferenceHistoryCursor {
+            stream_id: "dev:ino".into(),
+            offset: 4096,
+        };
         assert!(cursor.matches_stream("dev:ino"));
         assert!(!cursor.matches_stream("dev:other"));
         roundtrip::<ReferenceHistoryCursor>(json!({"streamId": "dev:ino", "offset": 4096}));
@@ -1281,12 +1327,18 @@ mod tests {
     #[test]
     fn every_part_variant_roundtrips_and_reports_its_kind() {
         let cases: Vec<(serde_json::Value, ReferencePartKind)> = vec![
-            (json!({"kind": "text", "text": "hi"}), ReferencePartKind::Text),
+            (
+                json!({"kind": "text", "text": "hi"}),
+                ReferencePartKind::Text,
+            ),
             (
                 json!({"kind": "text", "text": "hi", "phase": "finalAnswer"}),
                 ReferencePartKind::Text,
             ),
-            (json!({"kind": "thinking", "text": "hmm"}), ReferencePartKind::Thinking),
+            (
+                json!({"kind": "thinking", "text": "hmm"}),
+                ReferencePartKind::Thinking,
+            ),
             (
                 json!({"kind": "skill", "skill": {
                     "name": "frontend", "evidence": "instructions", "status": "loaded",
@@ -1306,8 +1358,14 @@ mod tests {
                 json!({"kind": "image", "mediaType": "image/png", "ref": "img-1"}),
                 ReferencePartKind::Image,
             ),
-            (json!({"kind": "compact", "text": "summary"}), ReferencePartKind::Compact),
-            (json!({"kind": "notice", "text": "job done", "source": "async-result"}), ReferencePartKind::Notice),
+            (
+                json!({"kind": "compact", "text": "summary"}),
+                ReferencePartKind::Compact,
+            ),
+            (
+                json!({"kind": "notice", "text": "job done", "source": "async-result"}),
+                ReferencePartKind::Notice,
+            ),
             (
                 json!({"kind": "taskResult", "tasks": [{
                     "id": "t1", "title": "task one", "status": "completed", "result": "ok"}]}),
@@ -1319,7 +1377,9 @@ mod tests {
             assert_eq!(part.kind(), kind, "kind mismatch for {wire}");
             assert_eq!(serde_json::to_value(&part).unwrap(), wire);
         }
-        assert!(serde_json::from_value::<ReferencePart>(json!({"kind": "video", "ref": "x"})).is_err());
+        assert!(
+            serde_json::from_value::<ReferencePart>(json!({"kind": "video", "ref": "x"})).is_err()
+        );
     }
 
     #[test]
@@ -1333,16 +1393,20 @@ mod tests {
                 "path": "/Users/dev/.claude/skills/lonely/SKILL.md"
             }
         });
-        let part: ReferencePart = serde_json::from_value(document.clone()).expect("the pinned skill part decodes");
+        let part: ReferencePart =
+            serde_json::from_value(document.clone()).expect("the pinned skill part decodes");
         assert_eq!(part.kind(), ReferencePartKind::Skill);
         assert!(!part.is_inline_text(), "a chip is not prose");
-        let ReferencePart::Skill { skill , ..} = &part else {
+        let ReferencePart::Skill { skill, .. } = &part else {
             panic!("the part is the skill variant, got {:?}", part.kind());
         };
         assert_eq!(skill.name, "lonely");
         assert_eq!(skill.evidence, ReferenceSkillEvidence::Instructions);
         assert_eq!(skill.status, ReferenceSkillStatus::Loaded);
-        assert_eq!(skill.path.as_deref(), Some("/Users/dev/.claude/skills/lonely/SKILL.md"));
+        assert_eq!(
+            skill.path.as_deref(),
+            Some("/Users/dev/.claude/skills/lonely/SKILL.md")
+        );
         assert_eq!(serde_json::to_value(&part).unwrap(), document);
 
         // An invocation chip names a skill with no document: a real shape, not a placeholder.
@@ -1378,9 +1442,18 @@ mod tests {
         };
         assert!(good.is_answerable());
         for broken in [
-            ReferenceScreenSnapshot { gap: true, ..good.clone() },
-            ReferenceScreenSnapshot { truncated: true, ..good.clone() },
-            ReferenceScreenSnapshot { text: String::new(), ..good.clone() },
+            ReferenceScreenSnapshot {
+                gap: true,
+                ..good.clone()
+            },
+            ReferenceScreenSnapshot {
+                truncated: true,
+                ..good.clone()
+            },
+            ReferenceScreenSnapshot {
+                text: String::new(),
+                ..good.clone()
+            },
         ] {
             assert!(!broken.is_answerable());
         }
@@ -1402,9 +1475,21 @@ mod tests {
     fn prompt_answer_requires_exactly_one_shape() {
         roundtrip::<ReferencePromptAnswerPayload>(json!({
             "promptId": "p1", "screenRevision": "r1", "answer": {"optionIndex": 0}}));
-        assert!(ReferencePromptAnswer { option_index: Some(0), ..Default::default() }.is_single_choice());
-        assert!(ReferencePromptAnswer { option_indices: Some(vec![0, 2]), ..Default::default() }.is_single_choice());
-        assert!(ReferencePromptAnswer { custom_text: Some("mine".into()), ..Default::default() }.is_single_choice());
+        assert!(ReferencePromptAnswer {
+            option_index: Some(0),
+            ..Default::default()
+        }
+        .is_single_choice());
+        assert!(ReferencePromptAnswer {
+            option_indices: Some(vec![0, 2]),
+            ..Default::default()
+        }
+        .is_single_choice());
+        assert!(ReferencePromptAnswer {
+            custom_text: Some("mine".into()),
+            ..Default::default()
+        }
+        .is_single_choice());
         assert!(!ReferencePromptAnswer::default().is_single_choice());
         assert_eq!(ReferencePromptAnswer::default().variant_count(), 0);
         let ambiguous = ReferencePromptAnswer {
@@ -1426,9 +1511,18 @@ mod tests {
             question: "Ready?".into(),
             body: None,
             options: vec![
-                ReferencePromptOption { label: "Yes".into(), description: None },
-                ReferencePromptOption { label: "No".into(), description: None },
-                ReferencePromptOption { label: "Other".into(), description: None },
+                ReferencePromptOption {
+                    label: "Yes".into(),
+                    description: None,
+                },
+                ReferencePromptOption {
+                    label: "No".into(),
+                    description: None,
+                },
+                ReferencePromptOption {
+                    label: "Other".into(),
+                    description: None,
+                },
             ],
             multi_select: false,
             custom_option_index: Some(2),
@@ -1437,8 +1531,14 @@ mod tests {
             fallback: None,
             answer_status: None,
         };
-        let pick = ReferencePromptAnswer { option_index: Some(0), ..Default::default() };
-        let typed = ReferencePromptAnswer { custom_text: Some("sure".into()), ..Default::default() };
+        let pick = ReferencePromptAnswer {
+            option_index: Some(0),
+            ..Default::default()
+        };
+        let typed = ReferencePromptAnswer {
+            custom_text: Some("sure".into()),
+            ..Default::default()
+        };
         assert!(prompt.needs_confirmation(&pick));
         assert!(!prompt.needs_confirmation(&typed));
         prompt.kind = ReferencePromptKind::Question;
@@ -1459,7 +1559,10 @@ mod tests {
             title: "Q".into(),
             question: "Q".into(),
             body: None,
-            options: vec![ReferencePromptOption { label: "Yes".into(), description: None }],
+            options: vec![ReferencePromptOption {
+                label: "Yes".into(),
+                description: None,
+            }],
             multi_select: false,
             custom_option_index: None,
             queued: None,
@@ -1468,7 +1571,10 @@ mod tests {
             answer_status: None,
         };
         let wire = serde_json::to_value(&prompt).unwrap();
-        assert!(wire.get("answerStatus").is_none(), "unset status is omitted: {wire}");
+        assert!(
+            wire.get("answerStatus").is_none(),
+            "unset status is omitted: {wire}"
+        );
         // A card decoded without the field is the same card, so older writers still parse.
         let decoded: ReferencePrompt = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(decoded, prompt);
@@ -1484,7 +1590,11 @@ mod tests {
         assert!(ReferenceKeyStep::keys(["Enter"]).is_effective());
         assert!(ReferenceKeyStep::typed("2").is_effective());
         assert!(!ReferenceKeyStep::typed("").is_effective());
-        assert!(!ReferenceKeyStep { keys: vec![], text: None }.is_effective());
+        assert!(!ReferenceKeyStep {
+            keys: vec![],
+            text: None
+        }
+        .is_effective());
         roundtrip::<ReferenceKeyStep>(json!({"keys": ["Enter"]}));
         roundtrip::<ReferenceKeyStep>(json!({"text": "2"}));
     }
@@ -1499,28 +1609,64 @@ mod tests {
         roundtrip::<ReferenceFileReceipt>(wire);
         roundtrip::<ReferenceFileStagePayload>(json!({
             "name": "shot.png", "mediaType": "image/png", "sizeBytes": 12, "contentBase64": "AAA="}));
-        assert_eq!(ReferenceFileReceipt::mention_for("/tmp/opaque-1"), "@/tmp/opaque-1 ");
+        assert_eq!(
+            ReferenceFileReceipt::mention_for("/tmp/opaque-1"),
+            "@/tmp/opaque-1 "
+        );
     }
 
     #[test]
     fn delivery_ladder_ranks_stages_in_order() {
-        assert!(reference_stage_at_least(DeliveryStage::Accepted, DeliveryStage::Staged));
-        assert!(reference_stage_at_least(DeliveryStage::ProviderRead, DeliveryStage::Accepted));
-        assert!(reference_stage_at_least(DeliveryStage::Staged, DeliveryStage::Staged));
-        assert!(!reference_stage_at_least(DeliveryStage::Staged, DeliveryStage::Accepted));
-        assert!(!reference_stage_at_least(DeliveryStage::Accepted, DeliveryStage::ProviderRead));
+        assert!(reference_stage_at_least(
+            DeliveryStage::Accepted,
+            DeliveryStage::Staged
+        ));
+        assert!(reference_stage_at_least(
+            DeliveryStage::ProviderRead,
+            DeliveryStage::Accepted
+        ));
+        assert!(reference_stage_at_least(
+            DeliveryStage::Staged,
+            DeliveryStage::Staged
+        ));
+        assert!(!reference_stage_at_least(
+            DeliveryStage::Staged,
+            DeliveryStage::Accepted
+        ));
+        assert!(!reference_stage_at_least(
+            DeliveryStage::Accepted,
+            DeliveryStage::ProviderRead
+        ));
         assert_eq!(reference_stage_rank(DeliveryStage::Staged), 0);
         assert_eq!(reference_stage_rank(DeliveryStage::ProviderRead), 2);
     }
 
     #[test]
     fn registry_ids_map_to_native_readers_without_guessing() {
-        assert_eq!(ReferenceNativeHistoryKind::from_registry_id("claude"), ReferenceNativeHistoryKind::Claude);
-        assert_eq!(ReferenceNativeHistoryKind::from_registry_id("  Codex "), ReferenceNativeHistoryKind::Codex);
-        assert_eq!(ReferenceNativeHistoryKind::from_registry_id("omp"), ReferenceNativeHistoryKind::Omp);
-        assert_eq!(ReferenceNativeHistoryKind::from_registry_id("omo"), ReferenceNativeHistoryKind::Omo);
-        assert_eq!(ReferenceNativeHistoryKind::from_registry_id("gjc"), ReferenceNativeHistoryKind::Gjc);
-        assert_eq!(ReferenceNativeHistoryKind::from_registry_id("pi"), ReferenceNativeHistoryKind::Pi);
+        assert_eq!(
+            ReferenceNativeHistoryKind::from_registry_id("claude"),
+            ReferenceNativeHistoryKind::Claude
+        );
+        assert_eq!(
+            ReferenceNativeHistoryKind::from_registry_id("  Codex "),
+            ReferenceNativeHistoryKind::Codex
+        );
+        assert_eq!(
+            ReferenceNativeHistoryKind::from_registry_id("omp"),
+            ReferenceNativeHistoryKind::Omp
+        );
+        assert_eq!(
+            ReferenceNativeHistoryKind::from_registry_id("omo"),
+            ReferenceNativeHistoryKind::Omo
+        );
+        assert_eq!(
+            ReferenceNativeHistoryKind::from_registry_id("gjc"),
+            ReferenceNativeHistoryKind::Gjc
+        );
+        assert_eq!(
+            ReferenceNativeHistoryKind::from_registry_id("pi"),
+            ReferenceNativeHistoryKind::Pi
+        );
         for (registry, kind) in [
             ("copilot", ReferenceNativeHistoryKind::Copilot),
             ("antigravity", ReferenceNativeHistoryKind::Antigravity),
@@ -1533,7 +1679,11 @@ mod tests {
             ("cursor-agent", ReferenceNativeHistoryKind::Cursor),
             ("crush", ReferenceNativeHistoryKind::Crush),
         ] {
-            assert_eq!(ReferenceNativeHistoryKind::from_registry_id(registry), kind, "{registry}");
+            assert_eq!(
+                ReferenceNativeHistoryKind::from_registry_id(registry),
+                kind,
+                "{registry}"
+            );
         }
         // No reader: aider binds no session id, droid records are unsettled.
         for unknown in ["mimo-code", "aider", "droid", "prime-agent", "openclaw", ""] {
@@ -1545,28 +1695,52 @@ mod tests {
         }
         assert!(!ReferenceNativeHistoryKind::Unavailable.is_native());
         assert!(ReferenceNativeHistoryKind::Pi.is_native());
-        assert_eq!(ReferenceHistorySource::PiTranscript.native_kind(), ReferenceNativeHistoryKind::Pi);
-        assert_eq!(ReferenceHistorySource::Scrollback.native_kind(), ReferenceNativeHistoryKind::Unavailable);
-        assert_eq!(ReferenceHistorySource::GjcTranscript.as_str(), "gjc-transcript");
+        assert_eq!(
+            ReferenceHistorySource::PiTranscript.native_kind(),
+            ReferenceNativeHistoryKind::Pi
+        );
+        assert_eq!(
+            ReferenceHistorySource::Scrollback.native_kind(),
+            ReferenceNativeHistoryKind::Unavailable
+        );
+        assert_eq!(
+            ReferenceHistorySource::GjcTranscript.as_str(),
+            "gjc-transcript"
+        );
         assert_eq!(REFERENCE_NATIVE_HISTORY_KINDS, 14);
     }
 
     #[test]
     fn history_source_wire_names_match_the_upstream_readers() {
         let cases = [
-            (ReferenceHistorySource::ClaudeTranscript, "claude-transcript"),
+            (
+                ReferenceHistorySource::ClaudeTranscript,
+                "claude-transcript",
+            ),
             (ReferenceHistorySource::CodexTranscript, "codex-transcript"),
             (ReferenceHistorySource::OmpTranscript, "omp-transcript"),
             (ReferenceHistorySource::OmoTranscript, "omo-transcript"),
             (ReferenceHistorySource::GjcTranscript, "gjc-transcript"),
             (ReferenceHistorySource::PiTranscript, "pi-transcript"),
-            (ReferenceHistorySource::CopilotTranscript, "copilot-transcript"),
-            (ReferenceHistorySource::AntigravityTranscript, "antigravity-transcript"),
+            (
+                ReferenceHistorySource::CopilotTranscript,
+                "copilot-transcript",
+            ),
+            (
+                ReferenceHistorySource::AntigravityTranscript,
+                "antigravity-transcript",
+            ),
             (ReferenceHistorySource::KimiTranscript, "kimi-transcript"),
             (ReferenceHistorySource::GrokTranscript, "grok-transcript"),
             (ReferenceHistorySource::ClineTranscript, "cline-transcript"),
-            (ReferenceHistorySource::OpencodeTranscript, "opencode-transcript"),
-            (ReferenceHistorySource::CursorTranscript, "cursor-transcript"),
+            (
+                ReferenceHistorySource::OpencodeTranscript,
+                "opencode-transcript",
+            ),
+            (
+                ReferenceHistorySource::CursorTranscript,
+                "cursor-transcript",
+            ),
             (ReferenceHistorySource::CrushTranscript, "crush-transcript"),
             (ReferenceHistorySource::Scrollback, "scrollback"),
         ];
@@ -1590,8 +1764,14 @@ mod tests {
 
     #[test]
     fn routes_and_unknown_outcome_helpers() {
-        assert_eq!(reference_chat_route("s1", "history"), "/api/v1/reference-chat/s1/history");
-        assert_eq!(reference_chat_route("s1", "/files/f1"), "/api/v1/reference-chat/s1/files/f1");
+        assert_eq!(
+            reference_chat_route("s1", "history"),
+            "/api/v1/reference-chat/s1/history"
+        );
+        assert_eq!(
+            reference_chat_route("s1", "/files/f1"),
+            "/api/v1/reference-chat/s1/files/f1"
+        );
         assert_eq!(reference_chat_route("s1", ""), "/api/v1/reference-chat/s1");
         assert!(reference_is_outcome_unknown(REFERENCE_OUTCOME_UNKNOWN_CODE));
         assert!(!reference_is_outcome_unknown("TIMEOUT"));
@@ -1608,8 +1788,14 @@ mod tests {
             owner_id: "owner-b".into(),
             ..target()
         });
-        assert_ne!(reference_draft_key(&base), reference_draft_key(&other_epoch));
-        assert_ne!(reference_draft_key(&base), reference_draft_key(&other_owner));
+        assert_ne!(
+            reference_draft_key(&base),
+            reference_draft_key(&other_epoch)
+        );
+        assert_ne!(
+            reference_draft_key(&base),
+            reference_draft_key(&other_owner)
+        );
         let bound = ReferenceTargetRef::with_provider_session(target(), "p9");
         assert_eq!(reference_draft_key(&base), reference_draft_key(&bound));
     }
@@ -1630,12 +1816,24 @@ mod tests {
         assert!(page.turns[0].id.is_none());
         assert!(page.turns[0].meta.is_none());
         let rendered = serde_json::to_string(&page).unwrap();
-        for key in ["composer", "callId", "outputPayload", "parentCallId", "\"id\""] {
-            assert!(!rendered.contains(key), "{key} leaked into a rev2 page: {rendered}");
+        for key in [
+            "composer",
+            "callId",
+            "outputPayload",
+            "parentCallId",
+            "\"id\"",
+        ] {
+            assert!(
+                !rendered.contains(key),
+                "{key} leaked into a rev2 page: {rendered}"
+            );
         }
         assert_eq!(REFERENCE_HISTORY_DELTA_V1, "referenceHistoryDeltaV1");
         assert_eq!(REFERENCE_PAYLOAD_V1, "referencePayloadV1");
-        assert_eq!(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY, "terminalContinueV1");
+        assert_eq!(
+            crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY,
+            "terminalContinueV1"
+        );
         assert_eq!(REFERENCE_HISTORY_CURSOR_AND_AFTER, "INVALID_REQUEST");
     }
 
@@ -1779,48 +1977,61 @@ mod tests {
                 ..
             }
         ));
-        assert!(serde_json::to_string(&cancelled).unwrap().contains("\"status\":\"cancelled\""));
+        assert!(serde_json::to_string(&cancelled)
+            .unwrap()
+            .contains("\"status\":\"cancelled\""));
         assert!(serde_json::from_value::<ReferencePart>(json!({
             "kind": "taskResult", "tasks": [{"id": "t", "title": "t", "status": "unknown", "result": "x"}]
         })).is_err());
         assert!(serde_json::from_value::<ReferencePart>(json!({
             "kind": "diff", "patch": {"ref": "p", "digest": "d", "truncated": false}
-        })).is_err());
+        }))
+        .is_err());
         assert!(serde_json::from_value::<ReferencePart>(json!({"kind": "diff"})).is_err());
         assert!(serde_json::from_value::<ReferenceHistoryEvent>(json!({
             "type": "referenceHistoryChanged",
             "target": {"hostId": "h", "ownerId": "o", "epoch": "1", "backendSessionId": "s"},
             "changeSeq": 1
-        })).is_err());
-        assert!(serde_json::from_value::<ReferenceHistoryDeltaResponse>(json!({
-            "mode": "reset",
-            "reason": "stale",
-            "page": {
-                "source": "scrollback",
-                "availability": "scrollback",
-                "turns": [],
-                "hasMore": false,
-                "generation": "g",
-                "unavailableReason": "x"
-            }
-        })).is_err());
+        }))
+        .is_err());
+        assert!(
+            serde_json::from_value::<ReferenceHistoryDeltaResponse>(json!({
+                "mode": "reset",
+                "reason": "stale",
+                "page": {
+                    "source": "scrollback",
+                    "availability": "scrollback",
+                    "turns": [],
+                    "hasMore": false,
+                    "generation": "g",
+                    "unavailableReason": "x"
+                }
+            }))
+            .is_err()
+        );
         assert!(serde_json::from_value::<ReferenceSessionStartup>(json!({
             "kind": "agentContinue",
             "agentType": "claude",
             "providerSession": {"key": "session_id", "id": "n"},
             "mode": "copy"
-        })).is_err());
+        }))
+        .is_err());
         assert!(serde_json::from_value::<ReferenceSessionStartup>(json!({
             "kind": "agentResume", "agentType": "claude", "mode": "resume"
-        })).is_err());
+        }))
+        .is_err());
         assert!(serde_json::from_value::<ReferenceHistoryAnchor>(json!({
             "streamId": "s", "generation": "g", "anchorTurnId": "t"
-        })).is_err());
-        assert!(serde_json::from_value::<ReferenceComposerCapabilities>(json!({
-            "models": {"current": null, "choices": [], "apply": "guess"},
-            "options": [],
-            "slashCommands": [],
-            "followUp": {"queue": false, "steer": false}
-        })).is_err());
+        }))
+        .is_err());
+        assert!(
+            serde_json::from_value::<ReferenceComposerCapabilities>(json!({
+                "models": {"current": null, "choices": [], "apply": "guess"},
+                "options": [],
+                "slashCommands": [],
+                "followUp": {"queue": false, "steer": false}
+            }))
+            .is_err()
+        );
     }
 }

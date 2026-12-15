@@ -51,7 +51,9 @@ import { ErrorBoundary } from "./components/ui/ErrorBoundary";
 import { useAutoSync } from "./hooks/useAutoSync";
 import { useOwnsMailAlerts, useOwnsMailSurface } from "./hooks/surfaceOwnership";
 import { createArrivalBatcher, type ArrivalBatch } from "./hooks/arrivalBatcher";
-import { mailHotkeyCheatsheet, useHotkeys, type MailHotkey } from "./hooks/useHotkeys";
+import { formatHotkeyLabel, mailHotkeyCheatsheet, useHotkeys, type MailHotkey } from "./hooks/useHotkeys";
+import { useBackDismiss, useBackDismissEnabled } from "./hooks/useBackDismiss";
+import { MailPaneSkeleton } from "@/components/MailPaneSkeleton";
 import { useToolbarConfig } from "./hooks/useToolbarConfig";
 import { ACTION_REGISTRY, type ActionId } from "./types/toolbar";
 import { ShortcutCheatsheet } from "./components/ui/ShortcutCheatsheet";
@@ -113,9 +115,9 @@ function BootingState() {
   const { t } = useTranslation();
 
   return (
-    <main className="relative flex h-full items-center justify-center bg-background text-foreground">
+    <main className="relative flex h-full flex-col bg-background text-foreground">
       <div className="absolute inset-x-0 top-0 h-8" data-tauri-drag-region />
-      <div className="text-sm text-muted-foreground">{t("app.loadingAccounts")}</div>
+      <MailPaneSkeleton label={t("app.loadingAccounts")} />
     </main>
   );
 }
@@ -204,6 +206,8 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   const [composeReferences, setComposeReferences] = useState<string | undefined>();
   const [showCheatsheet, setShowCheatsheet] = useState(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
+  /** The first key of a two-key shortcut (`g`), shown while the second is awaited. */
+  const [pendingChord, setPendingChord] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   // The drawer only shows at the narrow and compact steps (theme/app.css). Close it when the pane
@@ -213,6 +217,11 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   useEffect(() => {
     if (drawerOpen && !drawerShown) setDrawerOpen(false);
   }, [drawerOpen, drawerShown]);
+  // On a phone, back closes the drawer (and, below, the open message) instead of leaving Mail.
+  const backDismissEnabled = useBackDismissEnabled();
+  const closeDrawer = useCallback(() => setDrawerOpen(false), []);
+  useBackDismiss(drawerOpen, closeDrawer, backDismissEnabled);
+  useBackDismiss(belowMd && mail.selectedEmail !== null, mail.clearSelectedEmail, backDismissEnabled);
   const [searchRequest, setSearchRequest] = useState<{query: string} | null>(null);
   const [syntheticView, setSyntheticView] = useState<string | null>(null);
   useEffect(() => {
@@ -635,17 +644,19 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     });
 
   /**
-   * Archive and move-to-Trash act at once and offer Undo; the server sees them only after the
+   * Archive, move-to-Trash and move-to-folder act at once and offer Undo; the server sees them only after the
    * undo window (see useDeferredCommits). A failed commit puts the message back and says why;
    * one that failed on expired sign-in is queued to retry after reconnecting instead.
    * `onRestore` also puts the row back where the list removed it (its search results).
+   * `successMessage` replaces the default toast text (a move names its folder).
    */
   const removeWithUndo = (
     emails: readonly EmailSummary[],
-    kind: "archive" | "delete",
+    kind: "archive" | "delete" | "move",
     commit: () => Promise<void>,
     failureKey: string,
     onRestore?: () => void,
+    successMessage?: string,
   ) => {
     const ids = emails.map((email) => email.id);
     const listRows = emails
@@ -671,21 +682,23 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     };
     const key = `${kind}:${ids.join(",")}`;
     handleEmailsRemoved(ids);
+    const message = successMessage ?? (kind === "archive"
+      ? t("app.archivedUndoable")
+      : kind === "move"
+        ? t("app.emailMoved")
+        : ids.length > 1 ? t("email.batchDeleted", { count: ids.length }) : t("app.movedToTrashUndoable"));
     deferredCommits.schedule(key, async () => {
       try {
         await commit();
       } catch (err) {
         if (isMailAuthError(err)) {
-          enqueueRetry(emails[0].account_id, commit, t(kind === "archive" ? "app.archive" : "app.delete"));
+          enqueueRetry(emails[0].account_id, commit, kind === "move" ? message : t(kind === "archive" ? "app.archive" : "app.delete"));
           return;
         }
         restore();
         toast("error", errorToastMessage(err, t(isMailNoTrash(err) ? "app.noTrashFolder" : failureKey)));
       }
     });
-    const message = kind === "archive"
-      ? t("app.archivedUndoable")
-      : ids.length > 1 ? t("email.batchDeleted", { count: ids.length }) : t("app.movedToTrashUndoable");
     toastAction("success", message, {
       label: t("common.undo"),
       onClick: () => {
@@ -1163,7 +1176,41 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     }
   };
 
+  /**
+   * Moves messages to a folder at once with Undo, the same way as Archive (EmailList's bulk and
+   * smart-section archive, and dropping a message on a sidebar folder).
+   */
+  const moveEmailsWithUndo = (
+    emails: EmailSummary[],
+    target: string | ReadonlyMap<string, readonly string[]>,
+    successMessage: string,
+    onRestore?: () => void,
+  ) => {
+    if (emails.length === 0) return;
+    // One Undo for the whole move; the server gets one batch per target folder (each account's Archive).
+    const idsByTarget: ReadonlyMap<string, readonly string[]> = typeof target === "string"
+      ? new Map([[target, emails.map((email) => email.id)]])
+      : target;
+    const committed = new Set<string>();
+    removeWithUndo(emails, "move", async () => {
+      for (const [targetFolderId, ids] of idsByTarget) {
+        if (committed.has(targetFolderId)) continue;
+        await api.batchMove({ email_ids: [...ids], target_folder_id: targetFolderId });
+        committed.add(targetFolderId);
+        for (const id of ids) void emitMailUpdated(id, "move");
+      }
+    }, "app.failedToMoveEmail", onRestore, successMessage);
+  };
+
   const handleMoveEmail = async (emailId: string, targetFolderId: string) => {
+    const email = visibleEmails.find((candidate) => candidate.id === emailId);
+    if (email?.folder_id === targetFolderId) return;
+    if (email) {
+      const folderName = mail.folders.find((folder) => folder.id === targetFolderId)?.name;
+      moveEmailsWithUndo([email], targetFolderId, folderName ? t("app.movedToFolder", { folder: folderName }) : t("app.emailMoved"));
+      return;
+    }
+    // A message no longer in the list (it changed underneath the drag) is moved directly.
     try {
       await api.moveEmail(emailId, targetFolderId);
       toast("success", t("app.emailMoved"));
@@ -1309,8 +1356,16 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     { key: "k", mod: true, shift: true, descriptionKey: "app.commandPaletteShortcut", handler: () => setShowCommandPalette(true), disabled: modalsOpen },
     ...toolbarHotkeys,
   ];
-  useHotkeys(mailHotkeys, { scopeRef: shellRef, enabled: paneVisible });
+  useHotkeys(mailHotkeys, { scopeRef: shellRef, enabled: paneVisible, onChordChange: setPendingChord });
   const cheatsheetEntries = mailHotkeyCheatsheet(mailHotkeys, t);
+  // The palette shows each command's live key, in the same notation as the cheatsheet.
+  const hotkeyLabels = new Map<string, string>();
+  for (const hotkey of mailHotkeys) {
+    if (hotkey.descriptionKey && !hotkeyLabels.has(hotkey.descriptionKey)) {
+      hotkeyLabels.set(hotkey.descriptionKey, formatHotkeyLabel(hotkey));
+    }
+  }
+  const hotkeyLabelsSignature = [...hotkeyLabels].map(([key, label]) => `${key}=${label}`).join("|");
 
   // Below `md` the list pane is hidden while a message is open, so its card cannot be seen then.
   const listPaneHidden = belowMd && !!(mail.selectedEmail || mail.emailLoading || mail.authRecoveryError);
@@ -1324,7 +1379,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
             <span className="select-text break-all opacity-80">{mail.error}</span>
           </details>
         </div>
-      <button type="button" onClick={mail.clearError} className="flex min-h-8 shrink-0 items-center rounded-md px-2 font-medium text-destructive hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary pointer-coarse:min-h-11">
+      <button type="button" onClick={mail.clearError} className={cn("flex min-h-8 shrink-0 items-center rounded-md px-2 font-medium text-destructive hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary pointer-coarse:min-h-11", belowMd && "min-h-11")}>
         {t("app.dismiss")}
       </button>
     </div>
@@ -1408,18 +1463,21 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   };
 
   const paletteCommands: PaletteCommand[] = useMemo(() => {
-    const hasEmailDetail = mail.selectedEmail !== null;
+    const keyFor = (descriptionKey: string) => hotkeyLabels.get(descriptionKey);
+    // Message commands stay listed with nothing open, greyed with why, so a search for one explains itself.
+    const needsMessage = t('app.commandPalette.needsMessage');
     const commands: PaletteCommand[] = [
       {
         id: 'new-email',
         label: t('app.commands.newEmail'),
-        shortcut: 'C',
+        shortcut: keyFor('app.composeNew'),
         category: 'compose',
         handler: openCompose,
       },
       {
         id: 'go-inbox',
         label: t('app.commands.goInbox'),
+        shortcut: keyFor('app.goInboxShortcut'),
         category: 'navigate',
         handler: () => {
           setSyntheticView(null);
@@ -1429,7 +1487,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
       {
         id: 'go-sent',
         label: t('app.commands.goSent'),
-        shortcut: 'g s',
+        shortcut: keyFor('app.goSentShortcut'),
         category: 'navigate',
         handler: () => {
           setSyntheticView(null);
@@ -1439,7 +1497,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
       {
         id: 'go-archive',
         label: t('app.commands.goArchive'),
-        shortcut: 'g a',
+        shortcut: keyFor('app.goArchiveShortcut'),
         category: 'navigate',
         handler: () => {
           setSyntheticView(null);
@@ -1449,7 +1507,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
       {
         id: 'go-drafts',
         label: t('app.commands.goDrafts'),
-        shortcut: 'g d',
+        shortcut: keyFor('app.goDraftsShortcut'),
         category: 'navigate',
         handler: () => {
           setSyntheticView(null);
@@ -1471,19 +1529,21 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
       {
         id: 'next-email',
         label: t('app.commands.nextEmail'),
+        shortcut: keyFor('app.nextEmail'),
         category: 'navigate',
         handler: () => moveSelection(1),
       },
       {
         id: 'previous-email',
         label: t('app.commands.previousEmail'),
+        shortcut: keyFor('app.previousEmail'),
         category: 'navigate',
         handler: () => moveSelection(-1),
       },
       {
         id: 'search-emails',
         label: t('app.commands.searchEmails'),
-        shortcut: '/',
+        shortcut: keyFor('app.search'),
         category: 'search',
         handler: openSearch,
       },
@@ -1496,7 +1556,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
       {
         id: 'keyboard-shortcuts',
         label: t('app.commands.keyboardShortcuts'),
-        shortcut: '?',
+        shortcut: keyFor('app.showShortcuts'),
         category: 'settings',
         handler: () => setShowCheatsheet(true),
       },
@@ -1522,185 +1582,200 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
           window.dispatchEvent(new CustomEvent("maho-adjust-tone"));
         },
         enabled: () => composeOpen,
+        disabledReason: t('app.commandPalette.needsCompose'),
       },
     ];
 
-    if (hasEmailDetail) {
-      commands.push(
-        {
-          id: 'archive',
-          label: t('app.commands.archive'),
-          shortcut: 'E',
-          category: 'mail',
-          handler: handleArchiveShortcut,
-          enabled: () => selectedEmail !== null && archiveFolder != null,
+    commands.push(
+      {
+        id: 'archive',
+        label: t('app.commands.archive'),
+        shortcut: keyFor('app.archive'),
+        category: 'mail',
+        handler: handleArchiveShortcut,
+        enabled: () => selectedEmail !== null && archiveFolder != null,
+        disabledReason: needsMessage,
+      },
+      {
+        id: 'delete',
+        label: t('app.commands.delete'),
+        shortcut: keyFor('email.actions.delete'),
+        category: 'mail',
+        handler: () => {
+          if (mail.selectedEmail) {
+            void handleDeleteEmail(mail.selectedEmail.email.id);
+          }
         },
-        {
-          id: 'delete',
-          label: t('app.commands.delete'),
-          shortcut: '#',
-          category: 'mail',
-          handler: () => {
-            if (mail.selectedEmail) {
-              void handleDeleteEmail(mail.selectedEmail.email.id);
-            }
-          },
-          enabled: () => mail.selectedEmail !== null,
+        enabled: () => mail.selectedEmail !== null,
+        disabledReason: needsMessage,
+      },
+      {
+        id: 'toggle-read',
+        label: t('app.commands.toggleRead'),
+        shortcut: keyFor('app.toggleRead'),
+        category: 'mail',
+        handler: handleToggleReadShortcut,
+        enabled: () => selectedEmail !== null,
+        disabledReason: needsMessage,
+      },
+      {
+        id: 'toggle-star',
+        label: t('app.commands.toggleStar'),
+        shortcut: keyFor('email.actions.star'),
+        category: 'mail',
+        handler: () => {
+          if (mail.selectedEmail) {
+            void handleToggleStar(mail.selectedEmail.email.id);
+          }
         },
-        {
-          id: 'toggle-read',
-          label: t('app.commands.toggleRead'),
-          shortcut: 'U',
-          category: 'mail',
-          handler: handleToggleReadShortcut,
-          enabled: () => selectedEmail !== null,
+        enabled: () => mail.selectedEmail !== null,
+        disabledReason: needsMessage,
+      },
+      {
+        id: 'pin',
+        label: t('app.commands.pin'),
+        shortcut: keyFor('app.togglePinShortcut'),
+        category: 'mail',
+        handler: () => {
+          if (mail.selectedEmail) {
+            pinEmail(mail.selectedEmail.email.id);
+          }
         },
-        {
-          id: 'toggle-star',
-          label: t('app.commands.toggleStar'),
-          category: 'mail',
-          handler: () => {
-            if (mail.selectedEmail) {
-              void handleToggleStar(mail.selectedEmail.email.id);
-            }
-          },
-          enabled: () => mail.selectedEmail !== null,
+        enabled: () => mail.selectedEmail !== null,
+        disabledReason: needsMessage,
+      },
+      {
+        id: 'snooze',
+        label: t('app.commands.snooze'),
+        shortcut: keyFor('app.snoozeShortcut'),
+        category: 'mail',
+        handler: () => {
+          if (mail.selectedEmail) {
+            handleOpenSnooze(mail.selectedEmail.email.id);
+          }
         },
-        {
-          id: 'pin',
-          label: t('app.commands.pin'),
-          category: 'mail',
-          handler: () => {
-            if (mail.selectedEmail) {
-              pinEmail(mail.selectedEmail.email.id);
-            }
-          },
-          enabled: () => mail.selectedEmail !== null,
+        enabled: () => mail.selectedEmail !== null,
+        disabledReason: needsMessage,
+      },
+      {
+        id: 'mute',
+        label: t('app.commands.mute'),
+        shortcut: keyFor('app.toggleMuteShortcut'),
+        category: 'mail',
+        handler: () => {
+          void handleToggleMuteSelected();
         },
-        {
-          id: 'snooze',
-          label: t('app.commands.snooze'),
-          shortcut: 'Z',
-          category: 'mail',
-          handler: () => {
-            if (mail.selectedEmail) {
-              handleOpenSnooze(mail.selectedEmail.email.id);
-            }
-          },
-          enabled: () => mail.selectedEmail !== null,
+        enabled: () => mail.selectedEmail !== null,
+        disabledReason: needsMessage,
+      },
+      {
+        id: 'block-sender',
+        label: t('app.commands.blockSender'),
+        shortcut: keyFor('app.blockSenderShortcut'),
+        category: 'mail',
+        handler: () => {
+          void handleBlockSelectedSender();
         },
-        {
-          id: 'mute',
-          label: t('app.commands.mute'),
-          shortcut: 'M',
-          category: 'mail',
-          handler: () => {
-            void handleToggleMuteSelected();
-          },
-          enabled: () => mail.selectedEmail !== null,
+        enabled: () => mail.selectedEmail !== null,
+        disabledReason: needsMessage,
+      },
+      {
+        id: 'reply',
+        label: t('app.commands.reply'),
+        shortcut: keyFor('email.actions.reply'),
+        category: 'mail',
+        handler: () => {
+          if (mail.selectedEmail) {
+            void handleReply(mail.selectedEmail.email.id);
+          }
         },
-        {
-          id: 'block-sender',
-          label: t('app.commands.blockSender'),
-          shortcut: 'B',
-          category: 'mail',
-          handler: () => {
-            void handleBlockSelectedSender();
-          },
-          enabled: () => mail.selectedEmail !== null,
+        enabled: () => mail.selectedEmail !== null,
+        disabledReason: needsMessage,
+      },
+      {
+        id: 'reply-all',
+        label: t('app.commands.replyAll'),
+        shortcut: keyFor('app.replyAll'),
+        category: 'mail',
+        handler: () => {
+          if (mail.selectedEmail) {
+            void handleReplyAll(mail.selectedEmail.email.id);
+          }
         },
-        {
-          id: 'reply',
-          label: t('app.commands.reply'),
-          shortcut: 'R',
-          category: 'mail',
-          handler: () => {
-            if (mail.selectedEmail) {
-              void handleReply(mail.selectedEmail.email.id);
-            }
-          },
-          enabled: () => mail.selectedEmail !== null,
+        enabled: () => mail.selectedEmail !== null,
+        disabledReason: needsMessage,
+      },
+      {
+        id: 'forward',
+        label: t('app.commands.forward'),
+        shortcut: keyFor('email.actions.forward'),
+        category: 'mail',
+        handler: () => {
+          if (mail.selectedEmail) {
+            void handleForward(mail.selectedEmail.email.id);
+          }
         },
-        {
-          id: 'reply-all',
-          label: t('app.commands.replyAll'),
-          shortcut: 'Shift+R',
-          category: 'mail',
-          handler: () => {
-            if (mail.selectedEmail) {
-              void handleReplyAll(mail.selectedEmail.email.id);
-            }
-          },
-          enabled: () => mail.selectedEmail !== null,
-        },
-        {
-          id: 'forward',
-          label: t('app.commands.forward'),
-          shortcut: 'F',
-          category: 'mail',
-          handler: () => {
-            if (mail.selectedEmail) {
-              void handleForward(mail.selectedEmail.email.id);
-            }
-          },
-          enabled: () => mail.selectedEmail !== null,
-        }
-      );
+        enabled: () => mail.selectedEmail !== null,
+        disabledReason: needsMessage,
+      }
+    );
 
-      commands.push(
-        {
-          id: 'summarize',
-          label: t('app.commands.summarize'),
-          category: 'ai',
-          handler: async () => {
-            if (mail.selectedEmail) {
-              toast('info', t('app.summarizeStarted'));
-              try {
-                const res = await api.getEmailSummary(mail.selectedEmail.email.account_id, { email_ids: [mail.selectedEmail.email.id] });
-                toast('success', res.summary);
-              } catch (err) {
-                toast('error', errorToastMessage(err, t('app.failedToSummarize')));
-              }
+    commands.push(
+      {
+        id: 'summarize',
+        label: t('app.commands.summarize'),
+        category: 'ai',
+        handler: async () => {
+          if (mail.selectedEmail) {
+            toast('info', t('app.summarizeStarted'));
+            try {
+              const res = await api.getEmailSummary(mail.selectedEmail.email.account_id, { email_ids: [mail.selectedEmail.email.id] });
+              toast('success', res.summary);
+            } catch (err) {
+              toast('error', errorToastMessage(err, t('app.failedToSummarize')));
             }
-          },
-          enabled: () => mail.selectedEmail !== null,
+          }
         },
-        {
-          id: 'draft-reply',
-          label: t('app.commands.draftReply'),
-          category: 'ai',
-          handler: async () => {
-            if (mail.selectedEmail) {
-              toast('info', t('app.generatingReplyDraft'));
-              try {
-                const res = await api.getReplyDraft(mail.selectedEmail.email.account_id, { email_id: mail.selectedEmail.email.id });
-                void handleDraftReply(mail.selectedEmail.email.id, res.draft);
-              } catch (err) {
-                toast('error', errorToastMessage(err, t('app.failedToGenerateReplyDraft')));
-              }
+        enabled: () => mail.selectedEmail !== null,
+        disabledReason: needsMessage,
+      },
+      {
+        id: 'draft-reply',
+        label: t('app.commands.draftReply'),
+        category: 'ai',
+        handler: async () => {
+          if (mail.selectedEmail) {
+            toast('info', t('app.generatingReplyDraft'));
+            try {
+              const res = await api.getReplyDraft(mail.selectedEmail.email.account_id, { email_id: mail.selectedEmail.email.id });
+              void handleDraftReply(mail.selectedEmail.email.id, res.draft);
+            } catch (err) {
+              toast('error', errorToastMessage(err, t('app.failedToGenerateReplyDraft')));
             }
-          },
-          enabled: () => mail.selectedEmail !== null,
+          }
         },
-        {
-          id: 'classify-email',
-          label: t('app.commands.classify'),
-          category: 'ai',
-          handler: async () => {
-            if (mail.selectedEmail) {
-              toast('info', t('app.classifyingEmail'));
-              try {
-                const res = await api.classifyEmail(mail.selectedEmail.email.account_id, { email_id: mail.selectedEmail.email.id });
-                toast('success', t('app.classifiedAs', { category: res.category }));
-              } catch (err) {
-                toast('error', errorToastMessage(err, t('app.failedToClassify')));
-              }
+        enabled: () => mail.selectedEmail !== null,
+        disabledReason: needsMessage,
+      },
+      {
+        id: 'classify-email',
+        label: t('app.commands.classify'),
+        category: 'ai',
+        handler: async () => {
+          if (mail.selectedEmail) {
+            toast('info', t('app.classifyingEmail'));
+            try {
+              const res = await api.classifyEmail(mail.selectedEmail.email.account_id, { email_id: mail.selectedEmail.email.id });
+              toast('success', t('app.classifiedAs', { category: res.category }));
+            } catch (err) {
+              toast('error', errorToastMessage(err, t('app.failedToClassify')));
             }
-          },
-          enabled: () => mail.selectedEmail !== null,
-        }
-      );
-    }
+          }
+        },
+        enabled: () => mail.selectedEmail !== null,
+        disabledReason: needsMessage,
+      }
+    );
 
     return commands;
   }, [
@@ -1711,6 +1786,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     mail.selectedAccountId,
     openSettingsPanel,
     composeOpen,
+    hotkeyLabelsSignature,
     t,
     toast,
   ]);
@@ -1780,6 +1856,15 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
         <div className="absolute inset-x-0 top-0 z-30 h-titlebar pointer-events-none" data-tauri-drag-region />
       )}
       <LiveRegion message={syncing ? t("a11y.syncInProgress") : ""} />
+      {pendingChord && (
+        <div
+          role="status"
+          className="pointer-events-none absolute bottom-4 left-1/2 z-40 -translate-x-1/2 rounded-lg border border-border bg-card px-3 py-1.5 text-xs text-muted-foreground shadow-lg"
+        >
+          <kbd className="mr-1.5 rounded bg-muted px-1.5 py-0.5 font-sans text-foreground">{pendingChord}</kbd>
+          {t("app.chordPending")}
+        </div>
+      )}
 
       {/* The banners take their own row above the workspace, so they never cover its header. */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -1790,13 +1875,13 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
         </div>
       )}
       <div className="flex min-h-0 min-w-0 flex-1">
-      <nav
+      {/* A plain container: the sidebar inside carries the one navigation landmark. */}
+      <div
         style={{ width: desktopSidebarWidth }}
         className="mail-navigation mail-wide-only flex-shrink-0 transition-[width] duration-200 ease-out"
-        aria-label={t("a11y.mailNavigation")}
       >
         {sidebarContent}
-      </nav>
+      </div>
 
       {!settings.sidebarCollapsed && (
         <div
@@ -1829,7 +1914,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
       <div className="flex min-w-0 flex-1 flex-col">
         <button
           type="button"
-          className="mail-navigation-trigger items-center gap-2 p-3"
+          className="mail-navigation-trigger min-h-11 items-center gap-2 p-3"
           style={{ paddingLeft: "calc(0.75rem + var(--mail-traffic-light-clearance, 0px))" }}
           aria-label={t("app.openMailboxFolders")}
           onClick={() => setDrawerOpen(true)}
@@ -1846,9 +1931,12 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
           <div
             role="status"
             aria-live="polite"
-            className="flex items-center justify-between gap-2 border-b border-border bg-secondary/40 px-3 py-1 text-[11px] text-muted-foreground"
+            className={cn(
+              "flex items-center justify-between gap-2 border-b border-border bg-secondary/40 px-3 py-1 text-muted-foreground",
+              belowMd ? "text-xs" : "text-[11px]",
+            )}
           >
-            <span>Indexing message bodies for offline search…</span>
+            <span>{t("app.indexingBodies")}</span>
             <span className="tabular-nums">
               {backfillStatus.completed}/{backfillStatus.total}
             </span>
@@ -1907,6 +1995,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
                 onRefreshList={() => void mail.syncCurrentFolder()}
                 onBatchSnooze={handleOpenBatchSnooze}
                 toggleSelectRequest={toggleSelectRequest}
+                onMoveEmailsWithUndo={moveEmailsWithUndo}
               />
             </section>
           )}
@@ -2389,10 +2478,10 @@ export function App({renderMailClient}: AppProps = {}) {
         />
         </ConfirmProvider>
         <button
-          className="self-center text-sm text-muted-foreground underline pointer-coarse:min-h-11"
+          className="inline-flex min-h-11 items-center self-center rounded-md px-3 text-sm text-muted-foreground underline hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           onClick={() => handler.closeOnboarding()}
         >
-          Skip for now
+          {t("app.skipSetup")}
         </button>
         <CommandPalette
           open={showOnboardingCommandPalette}

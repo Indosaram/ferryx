@@ -1,18 +1,17 @@
 use crate::browser::{
     browser_find_script, browser_guest_bridge_script, browser_media_control_script_at,
-    cookie_from_imported, download_url_to_path, MediaControlAction,
-    parse_browser_find_callback, parse_browser_guest_action, parse_cookie_file,
-    BrowserAutomationAction, BrowserAutomationRequest,
-    BrowserAutomationSnapshot, BrowserAutomationTarget, BrowserDialogEntry,
-    BrowserDialogHandleRequest, BrowserDialogPolicyRequest, BrowserDownloadRequest,
-    BrowserDownloadRequestedPayload, BrowserElementPickedPayload, BrowserError, BrowserFindResult,
-    BrowserGuestAction, BrowserLinkClickedPayload, BrowserManager, BrowserMediaControlResult,
-    BrowserOpenRequestedPayload,
-    BrowserProfileId, BrowserSessionSummary, BrowserShortcutRequestedPayload, BrowserState,
+    cookie_from_imported, download_url_to_path, parse_browser_find_callback,
+    parse_browser_guest_action, parse_cookie_file, BrowserAutomationAction,
+    BrowserAutomationRequest, BrowserAutomationSnapshot, BrowserAutomationTarget,
+    BrowserDialogEntry, BrowserDialogHandleRequest, BrowserDialogPolicyRequest,
+    BrowserDownloadRequest, BrowserDownloadRequestedPayload, BrowserElementPickedPayload,
+    BrowserError, BrowserFindResult, BrowserGuestAction, BrowserLinkClickedPayload, BrowserManager,
+    BrowserMediaControlResult, BrowserOpenRequestedPayload, BrowserProfileId,
+    BrowserSessionSummary, BrowserShortcutRequestedPayload, BrowserState,
     BrowserStateChangedPayload, CreateBrowserRequest, ImportBrowserCookiesRequest,
     ImportBrowserCookiesResult, ImportInstalledBrowserCookiesRequest,
-    ImportInstalledBrowserCookiesResult, InstalledCookieImportBlock, LogicalRect, SnapshotOptions,
-    BROWSER_CLEAR_FIND_SCRIPT,
+    ImportInstalledBrowserCookiesResult, InstalledCookieImportBlock, LogicalRect,
+    MediaControlAction, SnapshotOptions, BROWSER_CLEAR_FIND_SCRIPT,
     BROWSER_DOWNLOAD_REQUESTED_EVENT, BROWSER_ELEMENT_PICKED_EVENT, BROWSER_LINK_CLICKED_EVENT,
     BROWSER_OPEN_REQUESTED_EVENT, BROWSER_SHORTCUT_REQUESTED_EVENT,
 };
@@ -220,21 +219,30 @@ fn automation_script(action: &BrowserAutomationAction) -> Result<String, Browser
                 "(() => {{ const target = document.activeElement || document.body || document.documentElement; const init = {{ bubbles: true, cancelable: true, key: {key}, metaKey: {meta_key}, ctrlKey: {ctrl_key}, altKey: {alt_key}, shiftKey: {shift_key} }}; const keydown = new KeyboardEvent('keydown', init); const notPrevented = target ? target.dispatchEvent(keydown) : true; const keyup = new KeyboardEvent('keyup', init); if (target) {{ target.dispatchEvent(keyup); }} if (!notPrevented) {{ throw new Error('keydown prevented'); }} return 'ok'; }})()"
             ))
         }
-        BrowserAutomationAction::Scroll { reference: None, x, y } => {
+        BrowserAutomationAction::Scroll {
+            reference: None,
+            x,
+            y,
+        } => {
             let dx = x.unwrap_or(0);
             let dy = y.unwrap_or(0);
             Ok(format!(
                 "(() => {{ window.scrollBy({{ left: {dx}, top: {dy}, behavior: 'instant' }}); return 'ok'; }})()"
             ))
         }
-        BrowserAutomationAction::Type { reference: None, text } => {
+        BrowserAutomationAction::Type {
+            reference: None,
+            text,
+        } => {
             let text_json = serde_json::to_string(text)
                 .map_err(|error| BrowserError::AutomationFailed(error.to_string()))?;
             Ok(format!(
                 "(() => {{ const element = document.activeElement || document.body; if (!element) throw new Error('element disappeared'); if (element.matches('input[type=\"password\"]')) return JSON.stringify({{ok:false,code:'BROWSER_CREDENTIAL_BLOCKED',message:'password fields require `ferryx browser vault`'}}); element.focus(); const str = {text_json}; for (const ch of str) {{ const init = {{ bubbles: true, cancelable: true, key: ch }}; element.dispatchEvent(new KeyboardEvent('keydown', init)); element.dispatchEvent(new KeyboardEvent('keypress', init)); if (element.value !== undefined) {{ element.value = (element.value || '') + ch; element.dispatchEvent(new Event('input', {{ bubbles: true }})); }} else if (element.isContentEditable) {{ document.execCommand('insertText', false, ch); }} element.dispatchEvent(new KeyboardEvent('keyup', init)); }} if (element.value !== undefined) {{ element.dispatchEvent(new Event('change', {{ bubbles: true }})); }} return JSON.stringify({{ok:true}}); }})()"
             ))
         }
-        _ => Err(BrowserError::AutomationFailed("element actions are addressed by ref".into())),
+        _ => Err(BrowserError::AutomationFailed(
+            "element actions are addressed by ref".into(),
+        )),
     }
 }
 
@@ -256,12 +264,21 @@ mod automation_tests {
         })
         .expect("type into the focused element");
         assert!(typed.contains("const str = \"hello'); window.bad = true; //\""));
-        let scroll = automation_script(&BrowserAutomationAction::Scroll { reference: None, x: Some(0), y: Some(200) })
-            .expect("window scroll");
+        let scroll = automation_script(&BrowserAutomationAction::Scroll {
+            reference: None,
+            x: Some(0),
+            y: Some(200),
+        })
+        .expect("window scroll");
         assert!(scroll.contains("window.scrollBy({ left: 0, top: 200"));
-        let error = automation_script(&BrowserAutomationAction::Click { reference: "d1.1".into() })
-            .expect_err("element actions go through observe.js");
-        assert_eq!(error, BrowserError::AutomationFailed("element actions are addressed by ref".into()));
+        let error = automation_script(&BrowserAutomationAction::Click {
+            reference: "d1.1".into(),
+        })
+        .expect_err("element actions go through observe.js");
+        assert_eq!(
+            error,
+            BrowserError::AutomationFailed("element actions are addressed by ref".into())
+        );
     }
 
     #[test]
@@ -270,7 +287,10 @@ mod automation_tests {
             postcondition: None,
             browser_id: "b1".into(),
             generation: 1,
-            action: BrowserAutomationAction::Type { reference: None, text: "pw".into() },
+            action: BrowserAutomationAction::Type {
+                reference: None,
+                text: "pw".into(),
+            },
         };
         let script = automation_script(&typed().action).expect("type into the focused element");
         // The page refuses before it touches value or input events.
@@ -278,15 +298,20 @@ mod automation_tests {
         assert!(script.contains("BROWSER_CREDENTIAL_BLOCKED"));
         // The dispatcher reads that refusal back instead of discarding it, so a blocked
         // password field never reports a successful keystroke.
-        let error = parse_type_refusal(&typed(), r#"{"ok":false,"code":"BROWSER_CREDENTIAL_BLOCKED"}"#)
-            .expect_err("a password refusal is not a successful act");
+        let error = parse_type_refusal(
+            &typed(),
+            r#"{"ok":false,"code":"BROWSER_CREDENTIAL_BLOCKED"}"#,
+        )
+        .expect_err("a password refusal is not a successful act");
         assert_eq!(
             crate::ipc::error::IpcError::from(error).code.to_string(),
             "BROWSER_CREDENTIAL_BLOCKED"
         );
         // The same page result on an action that only moves focus reads nothing, so it stands.
         let mut click = typed();
-        click.action = BrowserAutomationAction::Focus { reference: "d1.1".into() };
+        click.action = BrowserAutomationAction::Focus {
+            reference: "d1.1".into(),
+        };
         assert!(parse_type_refusal(&click, r#"{"ok":true}"#).is_ok());
     }
 
@@ -949,7 +974,10 @@ pub async fn create_browser_session_with_opener<R: tauri::Runtime>(
 /// Whether a tab being created is some tab's popup, which gives its page a `window.opener`.
 /// A native new-window tab arrives with the id the host already linked to its opener
 /// (handle_native_new_window): it is a popup too, though the UI passed no opener link.
-fn creation_is_popup(request: &CreateBrowserRequest, opener: Option<&crate::browser::BrowserOpenerLink>) -> bool {
+fn creation_is_popup(
+    request: &CreateBrowserRequest,
+    opener: Option<&crate::browser::BrowserOpenerLink>,
+) -> bool {
     opener.is_some()
         || request
             .browser_id
@@ -971,9 +999,16 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
         if let Ok(existing) = manager.get_state(restored_browser_id) {
             record_session_created(&existing.browser_id);
             if let Some(link) = opener.as_ref() {
-                if !crate::browser::popup::link(&existing.browser_id, &link.browser_id, &link.handle) {
+                if !crate::browser::popup::link(
+                    &existing.browser_id,
+                    &link.browser_id,
+                    &link.handle,
+                ) {
                     let _ = close_browser_session(app, manager, &existing.browser_id, None).await;
-                    return Err(BrowserError::CreateFailed("popup closed while creation pending".into()).into());
+                    return Err(BrowserError::CreateFailed(
+                        "popup closed while creation pending".into(),
+                    )
+                    .into());
                 }
             }
             return Ok(existing);
@@ -981,8 +1016,14 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
     }
     // A native new-window tab whose page handle closed before this create arrived (see
     // trusted_bridge_sink): refuse it rather than land a tab the page already closed.
-    if request.browser_id.as_deref().is_some_and(|id| manager.take_closed_before_create(id)) {
-        return Err(BrowserError::CreateFailed("popup closed while creation pending".into()).into());
+    if request
+        .browser_id
+        .as_deref()
+        .is_some_and(|id| manager.take_closed_before_create(id))
+    {
+        return Err(
+            BrowserError::CreateFailed("popup closed while creation pending".into()).into(),
+        );
     }
 
     let is_popup = creation_is_popup(&request, opener.as_ref());
@@ -996,7 +1037,11 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
     // A site the user moved to the system engine (it needs codecs Chromium lacks) stays there; a
     // named profile on macOS exists only in Chromium, so it keeps the engine.
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    let site_on_system = !(cfg!(target_os = "macos") && request.profile.as_ref().is_some_and(BrowserProfileId::is_named))
+    let site_on_system = !(cfg!(target_os = "macos")
+        && request
+            .profile
+            .as_ref()
+            .is_some_and(BrowserProfileId::is_named))
         && crate::browser::codec_fallback::site_engine(app, &request.url).await
             == Some(crate::browser::BrowserEngine::System);
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -1038,13 +1083,20 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
     #[cfg(target_os = "linux")]
     if let Some(message) = wayland_notice {
         let notice = crate::browser::engine_install::record_fallback(&state.browser_id, message);
-        let _ = app.emit(crate::ipc::browser_engine::BROWSER_ENGINE_FALLBACK_EVENT, notice);
+        let _ = app.emit(
+            crate::ipc::browser_engine::BROWSER_ENGINE_FALLBACK_EVENT,
+            notice,
+        );
     }
 
     #[cfg(target_os = "windows")]
-    let autoplay_gated =
-        crate::browser::gestures::system_autoplay_gated(request.profile.as_ref().unwrap_or(&BrowserProfileId::Default))
-            .is_ok();
+    let autoplay_gated = crate::browser::gestures::system_autoplay_gated(
+        request
+            .profile
+            .as_ref()
+            .unwrap_or(&BrowserProfileId::Default),
+    )
+    .is_ok();
     #[cfg(not(target_os = "macos"))]
     let profile_data_dir = match request.profile.as_ref() {
         Some(BrowserProfileId::Named(profile_id)) => {
@@ -1085,23 +1137,40 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
         // The default profile (and the private one off Windows) shares the app webview's folder,
         // which an isolated run moves under FERRYX_DATA_DIR (WebView2 would otherwise use
         // %LOCALAPPDATA%).
-        _ => crate::browser::data_paths::shared_webview_dir(std::env::var_os("FERRYX_DATA_DIR").as_deref()),
+        _ => crate::browser::data_paths::shared_webview_dir(
+            std::env::var_os("FERRYX_DATA_DIR").as_deref(),
+        ),
     };
     // WebKit has no data folder; an isolated run gets its own website data store instead.
     #[cfg(target_os = "macos")]
-    let isolated_store = crate::browser::data_paths::shared_webview_dir(std::env::var_os("FERRYX_DATA_DIR").as_deref())
-        .map(|dir| crate::browser::data_paths::data_store_identifier(&dir));
+    let isolated_store = crate::browser::data_paths::shared_webview_dir(
+        std::env::var_os("FERRYX_DATA_DIR").as_deref(),
+    )
+    .map(|dir| crate::browser::data_paths::data_store_identifier(&dir));
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     let state = match cef_engine_dir {
         Some(engine_dir) => {
             let browser_id = state.browser_id.clone();
-            match create_cef_browser_session(app, manager, state, engine_dir, None, host_window.clone()).await {
+            match create_cef_browser_session(
+                app,
+                manager,
+                state,
+                engine_dir,
+                None,
+                host_window.clone(),
+            )
+            .await
+            {
                 Ok(state) => return Ok(state),
                 // The engine could not open the tab: it opens on the system webview instead,
                 // and its pane says why.
                 Err(error) => crate::ipc::browser_engine::fall_back_to_system_webview(
-                    app, manager, &request, &browser_id, error,
+                    app,
+                    manager,
+                    &request,
+                    &browser_id,
+                    error,
                 )?,
             }
         }
@@ -1585,7 +1654,9 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
     if let Some(link) = opener.as_ref() {
         if !crate::browser::popup::link(&state.browser_id, &link.browser_id, &link.handle) {
             let _ = close_browser_session(app, manager, &state.browser_id, None).await;
-            return Err(BrowserError::CreateFailed("popup closed while creation pending".into()).into());
+            return Err(
+                BrowserError::CreateFailed("popup closed while creation pending".into()).into(),
+            );
         }
     }
     // Report the bridge kind the platform install recorded.
@@ -1628,7 +1699,9 @@ pub(crate) async fn create_cef_browser_session<R: tauri::Runtime>(
         }
     };
     let url = engine_url.unwrap_or_else(|| state.url.clone());
-    if let Err(error) = open_cef_tab(app, manager, &state, engine_dir, url.clone(), host_window).await {
+    if let Err(error) =
+        open_cef_tab(app, manager, &state, engine_dir, url.clone(), host_window).await
+    {
         discard_failed_session(manager, &browser_id);
         return Err(error);
     }
@@ -1674,7 +1747,10 @@ async fn open_cef_tab<R: tauri::Runtime>(
     let parent = match cef_engine::engine_parent(&host_window) {
         Ok(parent) => parent,
         Err(reason) => {
-            return Err(fail(format!("this Wayland window cannot show Chromium tabs ({})", reason.token())));
+            return Err(fail(format!(
+                "this Wayland window cannot show Chromium tabs ({})",
+                reason.token()
+            )));
         }
     };
     let bounds = manager
@@ -1709,8 +1785,17 @@ async fn open_cef_tab<R: tauri::Runtime>(
             cache_dir: cache_dir.as_deref(),
             parent,
         };
-        cef_engine::open(&launch, &profile, sink, &open_id, rect, &url, visible, session_sequence)
-            .map_err(IpcError::from)
+        cef_engine::open(
+            &launch,
+            &profile,
+            sink,
+            &open_id,
+            rect,
+            &url,
+            visible,
+            session_sequence,
+        )
+        .map_err(IpcError::from)
     })
     .await?;
     crate::window_registry::record_owner(app, &browser_id, host_window.label());
@@ -1724,7 +1809,12 @@ async fn open_cef_tab<R: tauri::Runtime>(
 /// Gives an off-screen tab its subsurface on `window` and places it over the pane: the
 /// device scale, the frame size the engine paints, and the surface position.
 #[cfg(target_os = "linux")]
-fn place_offscreen_tab<R: tauri::Runtime>(window: &tauri::Window<R>, browser_id: &str, bounds: &LogicalRect, visible: bool) {
+fn place_offscreen_tab<R: tauri::Runtime>(
+    window: &tauri::Window<R>,
+    browser_id: &str,
+    bounds: &LogicalRect,
+    visible: bool,
+) {
     use crate::browser::cef_engine;
     let fresh = match cef_engine::wayland_osr::attach(browser_id, window) {
         Ok(fresh) => fresh,
@@ -1752,9 +1842,15 @@ fn end_failed_engine_load<R: tauri::Runtime>(
     browser_id: &str,
     message: &str,
 ) {
-    if let Ok(state) =
-        manager.update_navigation_state(browser_id, None, None, Some(false), None, None, Some(message.to_string()))
-    {
+    if let Ok(state) = manager.update_navigation_state(
+        browser_id,
+        None,
+        None,
+        Some(false),
+        None,
+        None,
+        Some(message.to_string()),
+    ) {
         emit_session_state(app, &state);
     }
 }
@@ -1780,7 +1876,10 @@ fn sample_engine_tab(browser_id: &str) -> (bool, bool) {
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-fn sample_engine_tab_with(opening: impl FnOnce() -> bool, is_cef_tab: impl FnOnce() -> bool) -> (bool, bool) {
+fn sample_engine_tab_with(
+    opening: impl FnOnce() -> bool,
+    is_cef_tab: impl FnOnce() -> bool,
+) -> (bool, bool) {
     let opening = opening();
     (opening, is_cef_tab())
 }
@@ -1798,8 +1897,9 @@ async fn reopen_engine_tab<R: tauri::Runtime>(
     let open = async {
         let state = manager.get_state(browser_id)?;
         let data_dir = engine_data_dir(app)?;
-        let engine_dir = crate::browser::cef_engine::engine_dir(&data_dir)
-            .ok_or_else(|| BrowserError::CreateFailed("the Chromium engine is no longer installed".into()))?;
+        let engine_dir = crate::browser::cef_engine::engine_dir(&data_dir).ok_or_else(|| {
+            BrowserError::CreateFailed("the Chromium engine is no longer installed".into())
+        })?;
         let window = crate::window_registry::window_for_session(app, browser_id);
         open_cef_tab(app, manager, &state, engine_dir, url.clone(), window).await
     };
@@ -1916,7 +2016,10 @@ pub(crate) async fn ensure_cef_engine<R: tauri::Runtime>(
         .ok_or_else(|| BrowserError::CreateFailed("app window number unavailable".into()))?;
     #[cfg(target_os = "linux")]
     let parent = cef_engine::engine_parent(&host_window).map_err(|reason| {
-        BrowserError::CreateFailed(format!("this Wayland window cannot show Chromium tabs ({})", reason.token()))
+        BrowserError::CreateFailed(format!(
+            "this Wayland window cannot show Chromium tabs ({})",
+            reason.token()
+        ))
     })?;
     let profile_id = profile.as_str().to_string();
     let cache_dir = if profile.is_private() {
@@ -1946,18 +2049,22 @@ fn cef_event_sink<R: tauri::Runtime>(
     use crate::browser::cef_engine::{self, Event};
     use crate::browser::manager::EngineLoadEvent;
     let emit_app = app.clone();
-    let emit: cef_engine::challenges::Emit = Arc::new(move |name: &str, payload: serde_json::Value| {
-        if let Err(error) = emit_app.emit(name, payload) {
-            tracing::warn!(%error, event = name, "could not emit a CEF challenge event");
-        }
-    });
+    let emit: cef_engine::challenges::Emit =
+        Arc::new(move |name: &str, payload: serde_json::Value| {
+            if let Err(error) = emit_app.emit(name, payload) {
+                tracing::warn!(%error, event = name, "could not emit a CEF challenge event");
+            }
+        });
     Arc::new(move |profile: &str, event: Event| {
         // Certificate and login challenges; a crash also ends the engine's held challenges.
-        let Some(event) = cef_engine::challenges::handle_event(&manager, profile, event, &emit) else {
+        let Some(event) = cef_engine::challenges::handle_event(&manager, profile, event, &emit)
+        else {
             return;
         };
         // Downloads, find, PDF, file chooser and page notifications.
-        let Some(event) = crate::ipc::browser_system::handle_cef_event(&app, &manager, profile, event) else {
+        let Some(event) =
+            crate::ipc::browser_system::handle_cef_event(&app, &manager, profile, event)
+        else {
             return;
         };
         let (browser_id, update) = match event {
@@ -1965,7 +2072,9 @@ fn cef_event_sink<R: tauri::Runtime>(
                 cef_engine::repaint(&tab);
                 // Every new engine browser (an open, a reopen, a restarted engine) gets the probe
                 // that offers the system engine when its media cannot play.
-                tauri::async_runtime::spawn(async move { crate::browser::codec_fallback::arm_engine_tab(&tab).await });
+                tauri::async_runtime::spawn(async move {
+                    crate::browser::codec_fallback::arm_engine_tab(&tab).await
+                });
                 return;
             }
             Event::Address { tab, url } => {
@@ -1974,15 +2083,34 @@ fn cef_event_sink<R: tauri::Runtime>(
                 if manager.drops_superseded_engine_event(&tab, EngineLoadEvent::Address(&url)) {
                     return;
                 }
-                let update = manager.update_navigation_state(&tab, Some(url), None, None, None, None, None);
+                let update =
+                    manager.update_navigation_state(&tab, Some(url), None, None, None, None, None);
                 (tab, update)
             }
             Event::Title { tab, title } => {
-                let update = manager.update_navigation_state(&tab, None, Some(title), None, None, None, None);
+                let update = manager.update_navigation_state(
+                    &tab,
+                    None,
+                    Some(title),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
                 (tab, update)
             }
-            Event::Loading { tab, loading, can_go_back, can_go_forward, url } => {
-                let kind = if loading { EngineLoadEvent::Started } else { EngineLoadEvent::Finished(url.as_deref()) };
+            Event::Loading {
+                tab,
+                loading,
+                can_go_back,
+                can_go_forward,
+                url,
+            } => {
+                let kind = if loading {
+                    EngineLoadEvent::Started
+                } else {
+                    EngineLoadEvent::Finished(url.as_deref())
+                };
                 if manager.drops_superseded_engine_event(&tab, kind) {
                     return;
                 }
@@ -2019,10 +2147,15 @@ fn cef_event_sink<R: tauri::Runtime>(
                 if reason == BrowserCloseReason::Closed && !cef_engine::is_cef_tab(&tab) {
                     return;
                 }
-                let session_sequence = cef_engine::tab_session_sequence(&tab).or_else(|| manager.session_sequence(&tab));
+                let session_sequence = cef_engine::tab_session_sequence(&tab)
+                    .or_else(|| manager.session_sequence(&tab));
                 let _ = app.emit(
                     crate::browser::guest::BROWSER_CLOSE_REQUESTED_EVENT,
-                    crate::browser::model::BrowserCloseRequestedPayload { browser_id: tab, reason, session_sequence },
+                    crate::browser::model::BrowserCloseRequestedPayload {
+                        browser_id: tab,
+                        reason,
+                        session_sequence,
+                    },
                 );
                 return;
             }
@@ -2030,9 +2163,15 @@ fn cef_event_sink<R: tauri::Runtime>(
             Event::Crashed { tabs } => {
                 let mut crashed_tabs = Vec::with_capacity(tabs.len());
                 for crashed in tabs {
-                    if let Ok(state) =
-                        manager.update_navigation_state(&crashed.tab, None, None, Some(false), None, None, None)
-                    {
+                    if let Ok(state) = manager.update_navigation_state(
+                        &crashed.tab,
+                        None,
+                        None,
+                        Some(false),
+                        None,
+                        None,
+                        None,
+                    ) {
                         emit_session_state(&app, &state);
                     }
                     crashed_tabs.push(crate::browser::model::BrowserEngineCrashedTab {
@@ -2050,13 +2189,32 @@ fn cef_event_sink<R: tauri::Runtime>(
                 );
                 return;
             }
-            Event::Popup { popup, url, disposition, opener, .. } => {
-                adopt_cef_popup(&app, &manager, profile, popup, url, disposition.as_deref(), opener.as_deref());
+            Event::Popup {
+                popup,
+                url,
+                disposition,
+                opener,
+                ..
+            } => {
+                adopt_cef_popup(
+                    &app,
+                    &manager,
+                    profile,
+                    popup,
+                    url,
+                    disposition.as_deref(),
+                    opener.as_deref(),
+                );
                 return;
             }
             // DevTools answers go to their caller in `cef_engine`, never to the sink.
             Event::Devtools { .. } => return,
-            Event::PermissionRequest { tab, request, kinds, origin } => {
+            Event::PermissionRequest {
+                tab,
+                request,
+                kinds,
+                origin,
+            } => {
                 crate::browser::site_permissions::cef_request(profile, tab, request, kinds, origin);
                 return;
             }
@@ -2069,7 +2227,10 @@ fn cef_event_sink<R: tauri::Runtime>(
                 return;
             }
             Event::OsrCursor { tab, cursor } => {
-                let _ = app.emit(crate::ipc::browser_osr::BROWSER_OSR_CURSOR_EVENT, serde_json::json!({ "browserId": tab, "cursor": cursor }));
+                let _ = app.emit(
+                    crate::ipc::browser_osr::BROWSER_OSR_CURSOR_EVENT,
+                    serde_json::json!({ "browserId": tab, "cursor": cursor }),
+                );
                 return;
             }
             Event::OsrCaret { tab, rect } => {
@@ -2083,14 +2244,22 @@ fn cef_event_sink<R: tauri::Runtime>(
                 crate::ipc::browser_vault::handle_form_submitted(&app, &manager, &tab, &payload);
                 return;
             }
-            Event::DevtoolsEvent { tab, method, params, .. } if method == "Runtime.bindingCalled" => {
+            Event::DevtoolsEvent {
+                tab,
+                method,
+                params,
+                ..
+            } if method == "Runtime.bindingCalled" => {
                 let kind = serde_json::from_str(&params)
                     .ok()
                     .and_then(|params| crate::browser::codec_fallback::parse_binding_call(&params));
                 if let Some(kind) = kind {
                     let _ = app.emit(
                         crate::browser::codec_fallback::BROWSER_MEDIA_UNSUPPORTED_EVENT,
-                        crate::browser::codec_fallback::BrowserMediaUnsupported { browser_id: tab, kind },
+                        crate::browser::codec_fallback::BrowserMediaUnsupported {
+                            browser_id: tab,
+                            kind,
+                        },
                     );
                 }
                 return;
@@ -2120,7 +2289,9 @@ fn adopt_cef_popup<R: tauri::Runtime>(
     tracing::debug!(%profile, popup, ?disposition, ?opener, "adopting an engine window");
     // Host-side popup cap per opener, as for system-webview tabs. Over the cap the window is
     // closed at once, so it never shows and is not kept.
-    if let Some(opener) = opener.filter(|opener| !manager.admit_popup_open(opener, std::time::Instant::now())) {
+    if let Some(opener) =
+        opener.filter(|opener| !manager.admit_popup_open(opener, std::time::Instant::now()))
+    {
         tracing::warn!(%profile, popup, opener, "{}", crate::browser::bridge::DENY_POPUP_RATE);
         crate::browser::cef_engine::discard_popup(profile, popup);
         return;
@@ -2130,7 +2301,11 @@ fn adopt_cef_popup<R: tauri::Runtime>(
         workspace_id: None,
         worktree_path: None,
         // The page is already loading in the engine; the address event brings the real URL.
-        url: if url.starts_with("http") { url } else { "about:blank".to_string() },
+        url: if url.starts_with("http") {
+            url
+        } else {
+            "about:blank".to_string()
+        },
         profile: BrowserProfileId::from_id(profile),
         zoom_factor: None,
         bounds: None,
@@ -2144,7 +2319,8 @@ fn adopt_cef_popup<R: tauri::Runtime>(
         }
     };
     record_session_created(&state.browser_id);
-    let state = match manager.set_engine(&state.browser_id, crate::browser::BrowserEngine::Chromium) {
+    let state = match manager.set_engine(&state.browser_id, crate::browser::BrowserEngine::Chromium)
+    {
         Ok(state) => state,
         Err(error) => {
             discard_failed_session(manager, &state.browser_id);
@@ -2152,7 +2328,12 @@ fn adopt_cef_popup<R: tauri::Runtime>(
             return;
         }
     };
-    if !crate::browser::cef_engine::adopt(profile, &state.browser_id, popup, Some(state.session_sequence)) {
+    if !crate::browser::cef_engine::adopt(
+        profile,
+        &state.browser_id,
+        popup,
+        Some(state.session_sequence),
+    ) {
         discard_failed_session(manager, &state.browser_id);
         return;
     }
@@ -2227,11 +2408,15 @@ pub(crate) fn trusted_bridge_sink<R: tauri::Runtime>(
         }
         // Claimed here, before the hand-off, so Windows' native new-window request for the same
         // click sees it whatever thread runs first (see handle_native_new_window).
-        if let (crate::browser::bridge::TrustedAction::PopupOpen { url, handle }, crate::browser::bridge::Attestation::IsolatedWorld) =
-            (&action, attestation)
+        if let (
+            crate::browser::bridge::TrustedAction::PopupOpen { url, handle },
+            crate::browser::bridge::Attestation::IsolatedWorld,
+        ) = (&action, attestation)
         {
             let now = std::time::Instant::now();
-            if let crate::browser::manager::BrokerPopupClaim::OpenedNatively { tab } = manager.claim_broker_popup(browser_id, url, now) {
+            if let crate::browser::manager::BrokerPopupClaim::OpenedNatively { tab } =
+                manager.claim_broker_popup(browser_id, url, now)
+            {
                 // The native request already opened this click as `tab`: bind this page's popup
                 // handle to it so the handle's postMessage, close and closed state reach that tab.
                 if !crate::browser::popup::link(&tab, browser_id, handle) {
@@ -2254,7 +2439,8 @@ pub(crate) fn trusted_bridge_sink<R: tauri::Runtime>(
                                 session_sequence: manager.session_sequence(&tab),
                             },
                         );
-                        if let Err(error) = close_browser_session(&app, &manager, &tab, None).await {
+                        if let Err(error) = close_browser_session(&app, &manager, &tab, None).await
+                        {
                             tracing::debug!(%error, %tab, "the closed handle's tab was not open yet");
                         }
                     });
@@ -2324,7 +2510,12 @@ pub(crate) async fn dispatch_trusted_action<R: tauri::Runtime>(
         Decision::NeedsConfirmation(BridgeEmit::Download { url }) => {
             emit_download(url.clone(), true)
         }
-        Decision::Emit(BridgeEmit::Link { url, modifier, blank, background }) => {
+        Decision::Emit(BridgeEmit::Link {
+            url,
+            modifier,
+            blank,
+            background,
+        }) => {
             let _ = app.emit(
                 BROWSER_LINK_CLICKED_EVENT,
                 BrowserLinkClickedPayload {
@@ -2341,7 +2532,13 @@ pub(crate) async fn dispatch_trusted_action<R: tauri::Runtime>(
         // Nothing opens until the user confirms the offer; the confirm calls
         // cmd_browser_open_external_scheme, which validates the URL again.
         Decision::NeedsConfirmation(BridgeEmit::ExternalScheme { url }) => {
-            offer_new_window(app, manager, browser_id, url, crate::browser::model::BrowserSchemeKind::External);
+            offer_new_window(
+                app,
+                manager,
+                browser_id,
+                url,
+                crate::browser::model::BrowserSchemeKind::External,
+            );
         }
         Decision::Emit(BridgeEmit::NavigateInTab { url })
         | Decision::Downgrade(BridgeEmit::NavigateInTab { url }) => {
@@ -2531,14 +2728,22 @@ pub async fn cmd_browser_finish_element_pick<R: tauri::Runtime>(
     {
         tracing::warn!(%error, browser_id = %browser_id, "could not disarm the element picker");
     }
-    let png = match png_base64.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+    let png = match png_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         Some(encoded) => base64::engine::general_purpose::STANDARD
             .decode(encoded)
             .map_err(|e| IpcError::new(IpcErrorCode::ParseError, e.to_string()))?,
         None => {
-            crate::browser::capture_browser_snapshot(&app, &state.webview_label, SnapshotOptions::png())
-                .await?
-                .bytes
+            crate::browser::capture_browser_snapshot(
+                &app,
+                &state.webview_label,
+                SnapshotOptions::png(),
+            )
+            .await?
+            .bytes
         }
     };
     let mut snapshot = crate::browser::picker::element_pick_report(&json, &png)
@@ -2578,10 +2783,15 @@ mod trusted_dispatch_tests {
         manager.set_trusted_bridge(id, kind).unwrap();
     }
 
-    fn capture(app: &tauri::App<tauri::test::MockRuntime>, event: &str) -> Arc<StdMutex<Vec<String>>> {
+    fn capture(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        event: &str,
+    ) -> Arc<StdMutex<Vec<String>>> {
         let seen = Arc::new(StdMutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
-        app.listen_any(event, move |event| sink.lock().unwrap().push(event.payload().to_string()));
+        app.listen_any(event, move |event| {
+            sink.lock().unwrap().push(event.payload().to_string())
+        });
         seen
     }
 
@@ -2594,11 +2804,18 @@ mod trusted_dispatch_tests {
         session(&manager, "ext-1", TrustedBridgeKind::Isolated);
         let (sender, offers) = std::sync::mpsc::channel::<String>();
         let sender = StdMutex::new(sender);
-        app.listen_any(crate::browser::model::BROWSER_NEW_WINDOW_OFFER_EVENT, move |event| {
-            let _ = sender.lock().unwrap().send(event.payload().to_string());
-        });
+        app.listen_any(
+            crate::browser::model::BROWSER_NEW_WINDOW_OFFER_EVENT,
+            move |event| {
+                let _ = sender.lock().unwrap().send(event.payload().to_string());
+            },
+        );
         let sink = trusted_bridge_sink(app.handle().clone(), Arc::clone(&manager));
-        sink("ext-1", r#"{"v":1,"kind":"externalScheme","url":"mailto:a@b.test"}"#, Attestation::IsolatedWorld);
+        sink(
+            "ext-1",
+            r#"{"v":1,"kind":"externalScheme","url":"mailto:a@b.test"}"#,
+            Attestation::IsolatedWorld,
+        );
         let payload = offers
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the dispatch emits an offer");
@@ -2625,24 +2842,37 @@ mod trusted_dispatch_tests {
         let sink = trusted_bridge_sink(app.handle().clone(), Arc::clone(&manager));
         let popup_open = r#"{"v":1,"kind":"popupOpen","url":"https://a.test/x","handle":"h1","activationAgeMs":5}"#;
         let url: tauri::Url = "https://a.test/x".parse().unwrap();
-        let opener = |payload: &str| serde_json::from_str::<serde_json::Value>(payload).unwrap()["openerBrowserId"].clone();
+        let opener = |payload: &str| {
+            serde_json::from_str::<serde_json::Value>(payload).unwrap()["openerBrowserId"].clone()
+        };
 
         // Broker first: its tab opens, then the attested native request does nothing.
         session(&manager, "pop-b", TrustedBridgeKind::Isolated);
         manager.record_native_user_initiated("pop-b", url.as_str(), std::time::Instant::now());
         sink("pop-b", popup_open, Attestation::IsolatedWorld);
-        let first = opened.recv_timeout(std::time::Duration::from_secs(5)).expect("the broker opens the tab");
+        let first = opened
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the broker opens the tab");
         assert_eq!(opener(&first), "pop-b");
         handle_native_new_window(app.handle(), &manager, "pop-b", &url);
-        assert!(opened.try_recv().is_err(), "the native request opened a second tab");
+        assert!(
+            opened.try_recv().is_err(),
+            "the native request opened a second tab"
+        );
 
         // Native first: its tab opens, then the broker's popupOpen is dropped in the sink. This is
         // the page's window.open, so the shim's scripted-open note comes first.
         session(&manager, "pop-n", TrustedBridgeKind::Isolated);
         manager.record_native_user_initiated("pop-n", url.as_str(), std::time::Instant::now());
-        sink("pop-n", r#"{"v":1,"kind":"scriptedOpen","url":"https://a.test/x"}"#, Attestation::IsolatedWorld);
+        sink(
+            "pop-n",
+            r#"{"v":1,"kind":"scriptedOpen","url":"https://a.test/x"}"#,
+            Attestation::IsolatedWorld,
+        );
         handle_native_new_window(app.handle(), &manager, "pop-n", &url);
-        let first = opened.recv_timeout(std::time::Duration::from_secs(5)).expect("the native request opens the tab");
+        let first = opened
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the native request opens the tab");
         // F_links r4 item 3 / r5 N1: a scripted native tab is the opener's popup from the start.
         // The request names the opener and the tab id is already linked to it, so creation builds
         // the tab with a window.opener (is_popup) even before, or without, a broker popupOpen.
@@ -2656,15 +2886,31 @@ mod trusted_dispatch_tests {
             Some("pop-n".to_string())
         );
         sink("pop-n", popup_open, Attestation::IsolatedWorld);
-        assert!(opened.try_recv().is_err(), "the broker popupOpen opened a second tab");
+        assert!(
+            opened.try_recv().is_err(),
+            "the broker popupOpen opened a second tab"
+        );
         // F_links r3 defect 2: the dropped popupOpen binds the page's handle to the native tab,
         // so the handle's postMessage and close reach that tab.
-        assert_eq!(crate::browser::popup::popup_for_handle("pop-n", "h1"), Some(native_tab.clone()));
+        assert_eq!(
+            crate::browser::popup::popup_for_handle("pop-n", "h1"),
+            Some(native_tab.clone())
+        );
         crate::browser::popup::unlink(&native_tab);
 
-        assert!(offers.lock().unwrap().is_empty(), "a duplicate raised an offer: {:?}", offers.lock().unwrap());
-        assert!(manager.offer_new_window("pop-b", "https://probe.test/"), "pop-b's offer slot is held");
-        assert!(manager.offer_new_window("pop-n", "https://probe.test/"), "pop-n's offer slot is held");
+        assert!(
+            offers.lock().unwrap().is_empty(),
+            "a duplicate raised an offer: {:?}",
+            offers.lock().unwrap()
+        );
+        assert!(
+            manager.offer_new_window("pop-b", "https://probe.test/"),
+            "pop-b's offer slot is held"
+        );
+        assert!(
+            manager.offer_new_window("pop-n", "https://probe.test/"),
+            "pop-n's offer slot is held"
+        );
     }
 
     /// F_links r3 defect 1: in an Isolated tab an unattested native request that arrives before
@@ -2693,14 +2939,19 @@ mod trusted_dispatch_tests {
             r#"{"v":1,"kind":"popupOpen","url":"https://a.test/x","handle":"h1","activationAgeMs":5}"#,
             Attestation::IsolatedWorld,
         );
-        let tab = opened.recv_timeout(std::time::Duration::from_secs(5)).expect("the broker opens the tab");
+        let tab = opened
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the broker opens the tab");
         let tab: serde_json::Value = serde_json::from_str(&tab).unwrap();
         assert_eq!(tab["openerBrowserId"], "pop-u");
         assert_eq!(tab["popupHandle"], "h1");
         assert!(opened.try_recv().is_err(), "one click opened two tabs");
         let offers = offers.lock().unwrap();
         if cfg!(target_os = "windows") {
-            assert!(offers.is_empty(), "the native request raised an offer: {offers:?}");
+            assert!(
+                offers.is_empty(),
+                "the native request raised an offer: {offers:?}"
+            );
         } else {
             assert_eq!(offers.len(), 1, "{offers:?}");
             let offer: serde_json::Value = serde_json::from_str(&offers[0]).unwrap();
@@ -2709,8 +2960,14 @@ mod trusted_dispatch_tests {
         }
         // Every platform: the broker's open settled any offer for the URL, so the slot is free
         // (the UI takes the prompt down on the same open request).
-        assert!(!manager.take_new_window_offer("pop-u", "https://a.test/x"), "the offer outlived the broker's open");
-        assert!(manager.offer_new_window("pop-u", "https://probe.test/"), "pop-u's offer slot is held");
+        assert!(
+            !manager.take_new_window_offer("pop-u", "https://a.test/x"),
+            "the offer outlived the broker's open"
+        );
+        assert!(
+            manager.offer_new_window("pop-u", "https://probe.test/"),
+            "pop-u's offer slot is held"
+        );
     }
 
     /// F_links r5 N1: only the page's own window.open (the shim's scripted-open note) gets a
@@ -2733,7 +2990,9 @@ mod trusted_dispatch_tests {
             manager.record_native_user_initiated("pop-s", url.as_str(), std::time::Instant::now());
             handle_native_new_window(app.handle(), &manager, "pop-s", &url);
             let request: serde_json::Value = serde_json::from_str(
-                &opened.recv_timeout(std::time::Duration::from_secs(5)).expect("an attested request opens a tab"),
+                &opened
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("an attested request opens a tab"),
             )
             .unwrap();
             let tab = request["newBrowserId"].as_str().unwrap().to_string();
@@ -2751,24 +3010,43 @@ mod trusted_dispatch_tests {
         };
 
         let (opener, tab) = open_natively();
-        assert_eq!(opener, serde_json::Value::Null, "a context-menu tab got a window.opener");
+        assert_eq!(
+            opener,
+            serde_json::Value::Null,
+            "a context-menu tab got a window.opener"
+        );
         assert!(crate::browser::popup::lookup(&tab).is_none());
         assert!(!creation_is_popup(&create(&tab), None));
 
         // An unattested note (page-world) is never taken as proof of a scripted open.
-        sink("pop-s", r#"{"v":1,"kind":"scriptedOpen","url":"https://a.test/ctx"}"#, Attestation::None);
+        sink(
+            "pop-s",
+            r#"{"v":1,"kind":"scriptedOpen","url":"https://a.test/ctx"}"#,
+            Attestation::None,
+        );
         let (opener, _) = open_natively();
         assert_eq!(opener, serde_json::Value::Null);
 
-        sink("pop-s", r#"{"v":1,"kind":"scriptedOpen","url":"https://a.test/ctx"}"#, Attestation::IsolatedWorld);
+        sink(
+            "pop-s",
+            r#"{"v":1,"kind":"scriptedOpen","url":"https://a.test/ctx"}"#,
+            Attestation::IsolatedWorld,
+        );
         let (opener, tab) = open_natively();
         assert_eq!(opener, "pop-s");
-        assert_eq!(crate::browser::popup::lookup(&tab).map(|link| link.opener_browser_id), Some("pop-s".into()));
+        assert_eq!(
+            crate::browser::popup::lookup(&tab).map(|link| link.opener_browser_id),
+            Some("pop-s".into())
+        );
         assert!(creation_is_popup(&create(&tab), None));
         crate::browser::popup::unlink(&tab);
         // One note covers one open.
         let (opener, _) = open_natively();
-        assert_eq!(opener, serde_json::Value::Null, "a spent note made a second popup");
+        assert_eq!(
+            opener,
+            serde_json::Value::Null,
+            "a spent note made a second popup"
+        );
     }
 
     /// F_links r5 N2: when the page closed its handle before the broker could bind it to the
@@ -2785,17 +3063,31 @@ mod trusted_dispatch_tests {
         });
         let (close_sender, closed) = std::sync::mpsc::channel::<String>();
         let close_sender = StdMutex::new(close_sender);
-        app.listen_any(crate::browser::guest::BROWSER_CLOSE_REQUESTED_EVENT, move |event| {
-            let _ = close_sender.lock().unwrap().send(event.payload().to_string());
-        });
+        app.listen_any(
+            crate::browser::guest::BROWSER_CLOSE_REQUESTED_EVENT,
+            move |event| {
+                let _ = close_sender
+                    .lock()
+                    .unwrap()
+                    .send(event.payload().to_string());
+            },
+        );
         let sink = trusted_bridge_sink(app.handle().clone(), Arc::clone(&manager));
         let url: tauri::Url = "https://a.test/x".parse().unwrap();
         session(&manager, "pop-c", TrustedBridgeKind::Isolated);
         manager.record_native_user_initiated("pop-c", url.as_str(), std::time::Instant::now());
-        sink("pop-c", r#"{"v":1,"kind":"scriptedOpen","url":"https://a.test/x"}"#, Attestation::IsolatedWorld);
+        sink(
+            "pop-c",
+            r#"{"v":1,"kind":"scriptedOpen","url":"https://a.test/x"}"#,
+            Attestation::IsolatedWorld,
+        );
         handle_native_new_window(app.handle(), &manager, "pop-c", &url);
-        let request: serde_json::Value =
-            serde_json::from_str(&opened.recv_timeout(std::time::Duration::from_secs(5)).unwrap()).unwrap();
+        let request: serde_json::Value = serde_json::from_str(
+            &opened
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+        )
+        .unwrap();
         let tab = request["newBrowserId"].as_str().unwrap().to_string();
         // The page called handle.close() before its popupOpen reached the host.
         crate::browser::popup::record_pending_close("pop-c", "h1");
@@ -2804,13 +3096,26 @@ mod trusted_dispatch_tests {
             r#"{"v":1,"kind":"popupOpen","url":"https://a.test/x","handle":"h1","activationAgeMs":5}"#,
             Attestation::IsolatedWorld,
         );
-        let close: serde_json::Value =
-            serde_json::from_str(&closed.recv_timeout(std::time::Duration::from_secs(5)).expect("the native tab is closed")).unwrap();
+        let close: serde_json::Value = serde_json::from_str(
+            &closed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the native tab is closed"),
+        )
+        .unwrap();
         assert_eq!(close["browserId"], tab.as_str());
-        assert!(crate::browser::popup::lookup(&tab).is_none(), "the closed tab kept its host-made link");
-        assert!(opened.try_recv().is_err(), "the broker popupOpen opened a second tab");
+        assert!(
+            crate::browser::popup::lookup(&tab).is_none(),
+            "the closed tab kept its host-made link"
+        );
+        assert!(
+            opened.try_recv().is_err(),
+            "the broker popupOpen opened a second tab"
+        );
         // r6 D2: the tab did not exist yet, so its create is refused when it arrives.
-        assert!(manager.take_closed_before_create(&tab), "the not-yet-created tab was not marked");
+        assert!(
+            manager.take_closed_before_create(&tab),
+            "the not-yet-created tab was not marked"
+        );
     }
 
     /// F_links r5 N4: a native open request goes only to the window that owns the opener tab,
@@ -2823,7 +3128,9 @@ mod trusted_dispatch_tests {
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
         let window = |label: &str| {
-            let built = tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::default()).build().unwrap();
+            let built = tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
             let window = built.as_ref().window();
             let (sender, received) = std::sync::mpsc::channel::<String>();
             let sender = StdMutex::new(sender);
@@ -2840,8 +3147,13 @@ mod trusted_dispatch_tests {
         let url: tauri::Url = "https://a.test/x".parse().unwrap();
         manager.record_native_user_initiated("pop-w", url.as_str(), std::time::Instant::now());
         handle_native_new_window(app.handle(), &manager, "pop-w", &url);
-        second_requests.recv_timeout(std::time::Duration::from_secs(5)).expect("the opener's window gets the request");
-        assert!(main_requests.try_recv().is_err(), "another window got the opener's open request");
+        second_requests
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the opener's window gets the request");
+        assert!(
+            main_requests.try_recv().is_err(),
+            "another window got the opener's open request"
+        );
     }
 
     /// F_links r6 D3: a system-webview opener tab has no recorded owner unless its creation
@@ -2855,8 +3167,13 @@ mod trusted_dispatch_tests {
             .manage(Arc::clone(&manager))
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
-        let _main = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default()).build().unwrap();
-        let second = tauri::WebviewWindowBuilder::new(&app, "ws-second", tauri::WebviewUrl::default()).build().unwrap();
+        let _main = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+            .build()
+            .unwrap();
+        let second =
+            tauri::WebviewWindowBuilder::new(&app, "ws-second", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
         session(&manager, "pop-v", TrustedBridgeKind::Isolated);
         let label = manager.get_state("pop-v").unwrap().webview_label;
         second
@@ -2869,8 +3186,14 @@ mod trusted_dispatch_tests {
             )
             .unwrap();
         // No record_owner: without the webview lookup this resolves to "main".
-        assert_eq!(opener_window_label(app.handle(), "pop-v").as_deref(), Some("ws-second"));
-        assert_eq!(opener_window_label(app.handle(), "unknown-tab").as_deref(), Some("main"));
+        assert_eq!(
+            opener_window_label(app.handle(), "pop-v").as_deref(),
+            Some("ws-second")
+        );
+        assert_eq!(
+            opener_window_label(app.handle(), "unknown-tab").as_deref(),
+            Some("main")
+        );
     }
 
     /// F_links r6 D2: when the page closed its handle before the UI created the native tab, the
@@ -2899,9 +3222,18 @@ mod trusted_dispatch_tests {
             None,
         ));
         let error = refused.expect_err("a closed-before-create tab must not be created");
-        assert!(format!("{error:?}").contains("popup closed while creation pending"), "{error:?}");
-        assert!(manager.get_state("native-1").is_err(), "the refused create registered a session");
-        assert!(!manager.take_closed_before_create("native-1"), "one mark refuses one create");
+        assert!(
+            format!("{error:?}").contains("popup closed while creation pending"),
+            "{error:?}"
+        );
+        assert!(
+            manager.get_state("native-1").is_err(),
+            "the refused create registered a session"
+        );
+        assert!(
+            !manager.take_closed_before_create("native-1"),
+            "one mark refuses one create"
+        );
     }
 
     /// F_links r4 item 1: the broker sees an Isolated tab's native web new-window requests only
@@ -2912,7 +3244,10 @@ mod trusted_dispatch_tests {
         assert!(!native_web_offer_allowed(TrustedBridgeKind::Isolated, true));
         assert!(native_web_offer_allowed(TrustedBridgeKind::Isolated, false));
         for windows in [false, true] {
-            assert!(native_web_offer_allowed(TrustedBridgeKind::Unavailable, windows));
+            assert!(native_web_offer_allowed(
+                TrustedBridgeKind::Unavailable,
+                windows
+            ));
         }
     }
 
@@ -2932,7 +3267,10 @@ mod trusted_dispatch_tests {
         }
         manager.record_native_user_initiated("pop-cap", url.as_str(), now);
         handle_native_new_window(app.handle(), &manager, "pop-cap", &url);
-        assert!(opened.lock().unwrap().is_empty(), "the capped request opened a tab");
+        assert!(
+            opened.lock().unwrap().is_empty(),
+            "the capped request opened a tab"
+        );
         assert_eq!(
             manager.claim_broker_popup("pop-cap", url.as_str(), std::time::Instant::now()),
             crate::browser::manager::BrokerPopupClaim::Claimed,
@@ -2957,7 +3295,9 @@ mod trusted_dispatch_tests {
         manager.record_native_user_initiated("pop-d", url.as_str(), std::time::Instant::now());
         manager.note_scripted_open("pop-d", url.as_str(), std::time::Instant::now());
         handle_native_new_window(app.handle(), &manager, "pop-d", &url);
-        let request = opened.recv_timeout(std::time::Duration::from_secs(5)).expect("the native request opens the tab");
+        let request = opened
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the native request opens the tab");
         let tab = serde_json::from_str::<serde_json::Value>(&request).unwrap()["newBrowserId"]
             .as_str()
             .unwrap()
@@ -2981,7 +3321,10 @@ mod trusted_dispatch_tests {
         decline_native_popup(&manager, "someone-else", &tab);
         assert!(crate::browser::popup::lookup(&tab).is_some());
         decline_native_popup(&manager, "pop-d", &tab);
-        assert!(crate::browser::popup::lookup(&tab).is_none(), "the link outlived the declined tab");
+        assert!(
+            crate::browser::popup::lookup(&tab).is_none(),
+            "the link outlived the declined tab"
+        );
         assert!(!creation_is_popup(&create(&tab), None));
         assert_eq!(
             manager.claim_broker_popup("pop-d", url.as_str(), std::time::Instant::now()),
@@ -3007,7 +3350,10 @@ mod trusted_dispatch_tests {
             "javascript:alert(1)".into(),
         ));
         assert_eq!(result.unwrap_err().code, IpcErrorCode::BrowserUrlInvalid);
-        assert!(manager.offer_new_window("ext-bad", "mailto:a@b.test"), "the failed confirm kept the slot");
+        assert!(
+            manager.offer_new_window("ext-bad", "mailto:a@b.test"),
+            "the failed confirm kept the slot"
+        );
     }
 
     #[test]
@@ -3019,8 +3365,13 @@ mod trusted_dispatch_tests {
 
         // Nothing armed: denied, nothing emitted, finish has nothing to read.
         let denied = tauri::async_runtime::block_on(dispatch_trusted_action(
-            app.handle(), &manager, "pick-1",
-            TrustedAction::PickReady { token: "guess".into() }, Attestation::IsolatedWorld,
+            app.handle(),
+            &manager,
+            "pick-1",
+            TrustedAction::PickReady {
+                token: "guess".into(),
+            },
+            Attestation::IsolatedWorld,
         ));
         assert_eq!(denied, Decision::Deny(DENY_PICK_TOKEN));
         let error = require_consumed_pick(&manager, "pick-1").unwrap_err();
@@ -3029,14 +3380,29 @@ mod trusted_dispatch_tests {
 
         let token = manager.arm_pick_token("pick-1");
         let accepted = tauri::async_runtime::block_on(dispatch_trusted_action(
-            app.handle(), &manager, "pick-1",
-            TrustedAction::PickReady { token: token.clone() }, Attestation::IsolatedWorld,
+            app.handle(),
+            &manager,
+            "pick-1",
+            TrustedAction::PickReady {
+                token: token.clone(),
+            },
+            Attestation::IsolatedWorld,
         ));
-        assert_eq!(accepted, Decision::Emit(BridgeEmit::ElementPicked { token: token.clone() }));
+        assert_eq!(
+            accepted,
+            Decision::Emit(BridgeEmit::ElementPicked {
+                token: token.clone()
+            })
+        );
         // Replay of the consumed token is denied.
         let replay = tauri::async_runtime::block_on(dispatch_trusted_action(
-            app.handle(), &manager, "pick-1",
-            TrustedAction::PickReady { token: token.clone() }, Attestation::IsolatedWorld,
+            app.handle(),
+            &manager,
+            "pick-1",
+            TrustedAction::PickReady {
+                token: token.clone(),
+            },
+            Attestation::IsolatedWorld,
         ));
         assert_eq!(replay, Decision::Deny(DENY_PICK_TOKEN));
         assert_eq!(picked.lock().unwrap().len(), 1);
@@ -3051,10 +3417,18 @@ mod trusted_dispatch_tests {
         session(&manager, "dl-1", TrustedBridgeKind::Unavailable);
         session(&manager, "dl-2", TrustedBridgeKind::Isolated);
         let downloads = capture(&app, BROWSER_DOWNLOAD_REQUESTED_EVENT);
-        for (id, attestation) in [("dl-1", Attestation::None), ("dl-2", Attestation::IsolatedWorld)] {
+        for (id, attestation) in [
+            ("dl-1", Attestation::None),
+            ("dl-2", Attestation::IsolatedWorld),
+        ] {
             tauri::async_runtime::block_on(dispatch_trusted_action(
-                app.handle(), &manager, id,
-                TrustedAction::Download { url: "https://example.com/a.zip".into() }, attestation,
+                app.handle(),
+                &manager,
+                id,
+                TrustedAction::Download {
+                    url: "https://example.com/a.zip".into(),
+                },
+                attestation,
             ));
         }
         let seen = downloads.lock().unwrap().clone();
@@ -3075,16 +3449,22 @@ mod trusted_dispatch_tests {
         session(&manager, "close-1", TrustedBridgeKind::Isolated);
         let closes = capture(&app, crate::browser::guest::BROWSER_CLOSE_REQUESTED_EVENT);
         let decision = tauri::async_runtime::block_on(dispatch_trusted_action(
-            app.handle(), &manager, "close-1",
-            TrustedAction::PopupSelfClose, Attestation::IsolatedWorld,
+            app.handle(),
+            &manager,
+            "close-1",
+            TrustedAction::PopupSelfClose,
+            Attestation::IsolatedWorld,
         ));
         assert_eq!(decision, Decision::Deny(DENY_SELF_CLOSE_NOT_POPUP));
         assert!(closes.lock().unwrap().is_empty());
 
         assert!(crate::browser::popup::link("close-1", "opener-x", "h-1"));
         let decision = tauri::async_runtime::block_on(dispatch_trusted_action(
-            app.handle(), &manager, "close-1",
-            TrustedAction::PopupSelfClose, Attestation::IsolatedWorld,
+            app.handle(),
+            &manager,
+            "close-1",
+            TrustedAction::PopupSelfClose,
+            Attestation::IsolatedWorld,
         ));
         crate::browser::popup::unlink("close-1");
         assert_eq!(decision, Decision::Emit(BridgeEmit::CloseSelf));
@@ -3101,23 +3481,36 @@ mod trusted_dispatch_tests {
             crate::browser::bridge::parse_envelope(
                 r#"{"v":1,"kind":"geolocationDenied","origin":"https://embed.example"}"#
             ),
-            Ok(TrustedAction::GeolocationDenied { origin: "https://embed.example".into() })
+            Ok(TrustedAction::GeolocationDenied {
+                origin: "https://embed.example".into()
+            })
         );
         let app = tauri::test::mock_app();
         let manager = Arc::new(BrowserManager::new());
         session(&manager, "geo-1", TrustedBridgeKind::Unavailable);
-        manager.update_url("geo-1", "https://maps.example/place?q=1").unwrap();
-        let refusals = capture(&app, crate::browser::model::BROWSER_PERMISSION_REFUSED_EVENT);
+        manager
+            .update_url("geo-1", "https://maps.example/place?q=1")
+            .unwrap();
+        let refusals = capture(
+            &app,
+            crate::browser::model::BROWSER_PERMISSION_REFUSED_EVENT,
+        );
         let decision = tauri::async_runtime::block_on(dispatch_trusted_action(
-            app.handle(), &manager, "geo-1",
-            TrustedAction::GeolocationDenied { origin: "https://embed.example".into() },
+            app.handle(),
+            &manager,
+            "geo-1",
+            TrustedAction::GeolocationDenied {
+                origin: "https://embed.example".into(),
+            },
             Attestation::None,
         ));
         let refusals = refusals.lock().unwrap().clone();
         if crate::browser::bridge::geolocation_denial_is_os_refusal() {
             assert_eq!(
                 decision,
-                Decision::Emit(BridgeEmit::GeolocationRefused { origin: "https://embed.example".into() })
+                Decision::Emit(BridgeEmit::GeolocationRefused {
+                    origin: "https://embed.example".into()
+                })
             );
             assert_eq!(refusals.len(), 1);
             let payload: serde_json::Value = serde_json::from_str(&refusals[0]).unwrap();
@@ -3131,7 +3524,10 @@ mod trusted_dispatch_tests {
                 })
             );
         } else {
-            assert_eq!(decision, Decision::Deny(crate::browser::bridge::DENY_GEOLOCATION_ASKED));
+            assert_eq!(
+                decision,
+                Decision::Deny(crate::browser::bridge::DENY_GEOLOCATION_ASKED)
+            );
             assert!(refusals.is_empty());
         }
     }
@@ -3143,7 +3539,11 @@ mod trusted_dispatch_tests {
         session(&manager, "sink-1", TrustedBridgeKind::Isolated);
         let downloads = capture(&app, BROWSER_DOWNLOAD_REQUESTED_EVENT);
         let sink = trusted_bridge_sink(app.handle().clone(), Arc::clone(&manager));
-        sink("sink-1", r#"{"v":1,"kind":"download","url":"javascript:alert(1)"}"#, Attestation::IsolatedWorld);
+        sink(
+            "sink-1",
+            r#"{"v":1,"kind":"download","url":"javascript:alert(1)"}"#,
+            Attestation::IsolatedWorld,
+        );
         sink("sink-1", "not json", Attestation::IsolatedWorld);
         // Parsing is synchronous and rejected envelopes never spawn a dispatch.
         assert!(downloads.lock().unwrap().is_empty());
@@ -3162,15 +3562,21 @@ mod trusted_dispatch_tests {
         session(&manager, "bridge-1", TrustedBridgeKind::Unavailable);
         assert!(states.lock().unwrap().is_empty());
 
-        manager.set_trusted_bridge("bridge-1", TrustedBridgeKind::Isolated).unwrap();
-        manager.set_trusted_bridge("bridge-1", TrustedBridgeKind::Isolated).unwrap();
+        manager
+            .set_trusted_bridge("bridge-1", TrustedBridgeKind::Isolated)
+            .unwrap();
+        manager
+            .set_trusted_bridge("bridge-1", TrustedBridgeKind::Isolated)
+            .unwrap();
         let seen = states.lock().unwrap().clone();
         assert_eq!(seen.len(), 1, "exactly one emit per kind change: {seen:?}");
         let payload: serde_json::Value = serde_json::from_str(&seen[0]).unwrap();
         assert_eq!(payload["browserId"], "bridge-1");
         assert_eq!(payload["trustedBridge"], "isolated");
 
-        manager.set_trusted_bridge("bridge-1", TrustedBridgeKind::Unavailable).unwrap();
+        manager
+            .set_trusted_bridge("bridge-1", TrustedBridgeKind::Unavailable)
+            .unwrap();
         let seen = states.lock().unwrap().clone();
         assert_eq!(seen.len(), 2);
         let payload: serde_json::Value = serde_json::from_str(&seen[1]).unwrap();
@@ -3238,9 +3644,9 @@ pub async fn navigate_browser_session_with_context<R: tauri::Runtime>(
     let state = manager.get_state(browser_id)?;
 
     emit_browser_state(&webview, &state);
-    let parsed = valid_url.parse().map_err(|error| {
-        BrowserError::NavigationFailed(format!("invalid target URL: {error}"))
-    })?;
+    let parsed = valid_url
+        .parse()
+        .map_err(|error| BrowserError::NavigationFailed(format!("invalid target URL: {error}")))?;
     if let Err(error) = webview.navigate(parsed) {
         let message = error.to_string();
         if let Ok(error_state) = manager.update_navigation_state(
@@ -3275,7 +3681,10 @@ pub async fn cmd_browser_navigate<R: tauri::Runtime>(
         let (opening, is_cef_tab) = sample_engine_tab(&browser_id);
         // A tab its crashed engine gave up on is reopened by the navigation, and one whose open
         // still runs takes it once the engine holds it.
-        is_cef_tab || opening || is_engine_tab_gone(&state, is_cef_tab, opening) || app.get_webview(&state.webview_label).is_some()
+        is_cef_tab
+            || opening
+            || is_engine_tab_gone(&state, is_cef_tab, opening)
+            || app.get_webview(&state.webview_label).is_some()
     };
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     let has_view = app.get_webview(&state.webview_label).is_some();
@@ -3549,8 +3958,11 @@ pub async fn cmd_browser_import_installed_cookies<R: tauri::Runtime>(
             Some(&home_dir),
         )
         .map_err(|import_err| {
-            IpcError::new(IpcErrorCode::BrowserCookieImportFailed, import_err.to_string())
-                .with_details(import_err.details())
+            IpcError::new(
+                IpcErrorCode::BrowserCookieImportFailed,
+                import_err.to_string(),
+            )
+            .with_details(import_err.details())
         })
     })
     .await?;
@@ -3572,11 +3984,8 @@ pub async fn cmd_browser_import_installed_cookies<R: tauri::Runtime>(
         for cookie in &cookies {
             let cookie_to_set: cookie::Cookie<'static> = cookie.clone();
             target.set_cookie(cookie_to_set).map_err(|error| {
-                IpcError::new(
-                    IpcErrorCode::BrowserCookieImportFailed,
-                    error.to_string(),
-                )
-                .with_details(serde_json::json!({ "reason": "cookie-import-failed" }))
+                IpcError::new(IpcErrorCode::BrowserCookieImportFailed, error.to_string())
+                    .with_details(serde_json::json!({ "reason": "cookie-import-failed" }))
             })?;
         }
     }
@@ -3614,9 +4023,14 @@ pub async fn cmd_browser_reload<R: tauri::Runtime>(
 ) -> Result<(), IpcError> {
     crate::browser::agent::service::desktop_touched(&browser_id);
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    if reload_engine_tab(&app, manager.inner(), &browser_id, ignore_cache.unwrap_or(false))
-        .await?
-        .is_some()
+    if reload_engine_tab(
+        &app,
+        manager.inner(),
+        &browser_id,
+        ignore_cache.unwrap_or(false),
+    )
+    .await?
+    .is_some()
     {
         return Ok(());
     }
@@ -3690,7 +4104,10 @@ pub async fn cmd_browser_set_bounds<R: tauri::Runtime>(
         if let Some(window) = crate::window_registry::window_for_session(&app, &browser_id) {
             #[cfg(target_os = "linux")]
             if crate::browser::cef_engine::is_offscreen(&browser_id) {
-                let visible = manager.get_state(&browser_id).map(|state| state.visible).unwrap_or(false);
+                let visible = manager
+                    .get_state(&browser_id)
+                    .map(|state| state.visible)
+                    .unwrap_or(false);
                 place_offscreen_tab(&window, &browser_id, &bounds, visible);
             }
             crate::browser::cef_engine::set_bounds(&browser_id, cef_pane_rect(&window, &bounds));
@@ -3766,7 +4183,11 @@ pub fn set_browser_session_visible<R: tauri::Runtime>(
             BrowserError::Internal(format!("failed to schedule the Linux overlay visibility update: {error}"))
         })?;
     }
-    let outcome = if visible { webview.show() } else { webview.hide() };
+    let outcome = if visible {
+        webview.show()
+    } else {
+        webview.hide()
+    };
     // A dropped hide is what strands an opaque child webview over the pane that replaced it.
     outcome.map_err(|error| {
         BrowserError::Internal(format!("failed to set browser webview visibility: {error}"))
@@ -3791,7 +4212,12 @@ fn parse_hex_color(css: &str) -> Option<tauri::window::Color> {
         return None;
     }
     let channel = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).ok();
-    Some(tauri::window::Color(channel(0)?, channel(2)?, channel(4)?, 255))
+    Some(tauri::window::Color(
+        channel(0)?,
+        channel(2)?,
+        channel(4)?,
+        255,
+    ))
 }
 
 /// The colour scheme a system webview is told to use.
@@ -3803,7 +4229,9 @@ enum WebviewColorScheme {
     System,
 }
 
-fn webview_color_scheme(appearance: &crate::browser::model::BrowserAppearance) -> WebviewColorScheme {
+fn webview_color_scheme(
+    appearance: &crate::browser::model::BrowserAppearance,
+) -> WebviewColorScheme {
     if appearance.system {
         WebviewColorScheme::System
     } else if appearance.dark {
@@ -3896,8 +4324,8 @@ fn apply_webview_appearance<R: tauri::Runtime>(
         #[cfg(target_os = "macos")]
         unsafe {
             use objc2_app_kit::{
-                NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-                NSColor,
+                NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
+                NSAppearanceNameDarkAqua, NSColor,
             };
             let view = platform.inner();
             if view.is_null() {
@@ -3925,7 +4353,8 @@ fn apply_webview_appearance<R: tauri::Runtime>(
         {
             use webview2_com::Microsoft::Web::WebView2::Win32::{
                 ICoreWebView2_13, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
-                COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+                COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+                COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
             };
             use windows::core::Interface;
             // The scheme is profile-wide and the default/private profiles share the app
@@ -4080,10 +4509,14 @@ fn present_window<R: tauri::Runtime>(
         BrowserError::Internal(format!("failed to show the browser's window: {error}"))
     })?;
     window.unminimize().map_err(|error| {
-        BrowserError::Internal(format!("failed to unminimize the browser's window: {error}"))
+        BrowserError::Internal(format!(
+            "failed to unminimize the browser's window: {error}"
+        ))
     })?;
     let focused = window.is_focused().map_err(|error| {
-        BrowserError::Internal(format!("failed to read the browser's window focus: {error}"))
+        BrowserError::Internal(format!(
+            "failed to read the browser's window focus: {error}"
+        ))
     })?;
     if always_focus || !focused {
         window.set_focus().map_err(|error| {
@@ -4130,7 +4563,9 @@ pub fn focus_app_webview<R: tauri::Runtime>(
     if let Some(xid) = crate::browser::cef_engine::parent_xid(&window) {
         window
             .run_on_main_thread(move || crate::browser::cef_engine::take_x_focus(xid))
-            .map_err(|error| BrowserError::Internal(format!("failed to schedule X focus: {error}")))?;
+            .map_err(|error| {
+                BrowserError::Internal(format!("failed to schedule X focus: {error}"))
+            })?;
     }
     webview.set_focus().map_err(|error| {
         BrowserError::Internal(format!("failed to focus the app webview: {error}"))
@@ -4160,7 +4595,15 @@ pub fn forward_frame_focus<R: tauri::Runtime>(window: &tauri::Window<R>) {
     let frame = frame.0;
     // `Window::hwnd` and window events are only served on the UI thread that owns the frame.
     // SAFETY: the subclass procedure is a plain function with no reference data.
-    if unsafe { frame_focus::SetWindowSubclass(frame, Some(frame_focus::on_frame_message), frame_focus::ID, 0) } == 0 {
+    if unsafe {
+        frame_focus::SetWindowSubclass(
+            frame,
+            Some(frame_focus::on_frame_message),
+            frame_focus::ID,
+            0,
+        )
+    } == 0
+    {
         tracing::warn!("could not subclass the app window frame for keyboard focus");
     }
     frame_focus::forward_if_frame_focused(frame);
@@ -4179,7 +4622,9 @@ mod frame_focus {
     unsafe extern "system" {
         pub fn SetWindowSubclass(
             hwnd: Hwnd,
-            callback: Option<unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize>,
+            callback: Option<
+                unsafe extern "system" fn(Hwnd, u32, usize, isize, usize, usize) -> isize,
+            >,
             id: usize,
             data: usize,
         ) -> i32;
@@ -4218,9 +4663,16 @@ mod frame_focus {
                 return;
             }
             let class: Vec<u16> = "WRY_WEBVIEW\0".encode_utf16().collect();
-            let container = FindWindowExW(frame, std::ptr::null_mut(), class.as_ptr(), std::ptr::null());
+            let container = FindWindowExW(
+                frame,
+                std::ptr::null_mut(),
+                class.as_ptr(),
+                std::ptr::null(),
+            );
             if container.is_null() {
-                tracing::warn!("the app window has no WRY_WEBVIEW child; its frame keeps the keyboard focus");
+                tracing::warn!(
+                    "the app window has no WRY_WEBVIEW child; its frame keeps the keyboard focus"
+                );
                 return;
             }
             SetFocus(container);
@@ -4398,7 +4850,10 @@ fn webview_cookies_for_url<R: tauri::Runtime>(
     #[cfg(target_os = "macos")]
     {
         let cookies = webview.cookies()?;
-        Ok(cookies.into_iter().filter(|cookie| cookie_matches_url(cookie, &url)).collect())
+        Ok(cookies
+            .into_iter()
+            .filter(|cookie| cookie_matches_url(cookie, &url))
+            .collect())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -4417,22 +4872,39 @@ fn webview_cookies_for_url<R: tauri::Runtime>(
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn cookie_matches_url(cookie: &cookie::Cookie<'_>, url: &tauri::Url) -> bool {
     use std::net::IpAddr;
-    let Some(domain) = cookie.domain() else { return false };
-    let domain = domain.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let Some(domain) = cookie.domain() else {
+        return false;
+    };
+    let domain = domain
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
     let (host_matches, loopback) = match url.host() {
         Some(url::Host::Domain(host)) => {
             // `example.com.` is the same host as `example.com` to a browser's cookie jar.
             let host = host.trim_end_matches('.').to_ascii_lowercase();
-            (host == domain, host == "localhost" || host.ends_with(".localhost"))
+            (
+                host == domain,
+                host == "localhost" || host.ends_with(".localhost"),
+            )
         }
-        Some(url::Host::Ipv4(ip)) => (domain.parse::<IpAddr>().ok() == Some(IpAddr::V4(ip)), ip.is_loopback()),
-        Some(url::Host::Ipv6(ip)) => (domain.parse::<IpAddr>().ok() == Some(IpAddr::V6(ip)), ip.is_loopback()),
+        Some(url::Host::Ipv4(ip)) => (
+            domain.parse::<IpAddr>().ok() == Some(IpAddr::V4(ip)),
+            ip.is_loopback(),
+        ),
+        Some(url::Host::Ipv6(ip)) => (
+            domain.parse::<IpAddr>().ok() == Some(IpAddr::V6(ip)),
+            ip.is_loopback(),
+        ),
         None => (false, false),
     };
     if !host_matches {
         return false;
     }
-    let path = cookie.path().filter(|path| path.starts_with('/')).unwrap_or("/");
+    let path = cookie
+        .path()
+        .filter(|path| path.starts_with('/'))
+        .unwrap_or("/");
     let request_path = url.path();
     let path_matches = request_path == path
         || request_path
@@ -4477,7 +4949,10 @@ async fn download_cookie_header<R: tauri::Runtime>(
             .map_err(|error| {
                 IpcError::new(
                     IpcErrorCode::BrowserDownloadFailed,
-                    format!("failed to read session cookies for {}: {error}", request.url),
+                    format!(
+                        "failed to read session cookies for {}: {error}",
+                        request.url
+                    ),
                 )
             })?;
         return Ok(cookie_header_from_cookies(&cookies));
@@ -4551,7 +5026,8 @@ fn with_download_registration(error: IpcError, download_id: &str) -> IpcError {
 }
 
 #[tauri::command]
-pub async fn cmd_browser_download_list() -> Result<Vec<crate::browser::download::DownloadRecord>, IpcError> {
+pub async fn cmd_browser_download_list(
+) -> Result<Vec<crate::browser::download::DownloadRecord>, IpcError> {
     Ok(crate::browser::download::list_downloads())
 }
 
@@ -4609,12 +5085,13 @@ pub async fn browser_handle_dialog<R: tauri::Runtime>(
     }
 
     if let Some(dialog_val) = parsed.get("dialog") {
-        let entry: BrowserDialogEntry = serde_json::from_value(dialog_val.clone()).map_err(|e| {
-            IpcError::new(
-                IpcErrorCode::InternalError,
-                format!("failed to parse handled dialog entry: {e}"),
-            )
-        })?;
+        let entry: BrowserDialogEntry =
+            serde_json::from_value(dialog_val.clone()).map_err(|e| {
+                IpcError::new(
+                    IpcErrorCode::InternalError,
+                    format!("failed to parse handled dialog entry: {e}"),
+                )
+            })?;
         return Ok(entry);
     }
 
@@ -4669,8 +5146,14 @@ pub async fn browser_set_dialog_policy<R: tauri::Runtime>(
     // still loading follows it too. Only the engine's own answer counts: when it did not add the
     // script (or never answered), the policy is applied again after each load instead.
     let label = manager.get_webview_label(browser_id)?;
-    let webview = app.get_webview(&label).ok_or(BrowserError::WebviewNotFound(label))?;
-    let at_document_start = match crate::browser::bridge::add_page_document_start_script(&webview, script).await {
+    let webview = app
+        .get_webview(&label)
+        .ok_or(BrowserError::WebviewNotFound(label))?;
+    let at_document_start = match crate::browser::bridge::add_page_document_start_script(
+        &webview, script,
+    )
+    .await
+    {
         Ok(()) => true,
         Err(error) => {
             tracing::debug!(%browser_id, %error, "the dialog policy is applied after each load instead");
@@ -4683,23 +5166,26 @@ pub async fn browser_set_dialog_policy<R: tauri::Runtime>(
 
 /// The dialog policy an agent set on each system-webview tab, by browser id, and whether the
 /// tab's later documents already read it at document start.
-static WEBVIEW_DIALOG_POLICIES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, (String, bool)>>> =
-    std::sync::LazyLock::new(Default::default);
+static WEBVIEW_DIALOG_POLICIES: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<String, (String, bool)>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// The dialog each system-webview tab's page shows unanswered, as `(type, message)`, by webview
 /// label (an evaluation only knows its webview). The guest bridge reports it around the native
 /// call of its `passthrough` branch.
-static WEBVIEW_OPEN_DIALOGS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, (String, String)>>> =
-    std::sync::LazyLock::new(Default::default);
+static WEBVIEW_OPEN_DIALOGS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<String, (String, String)>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// Keeps a system-webview tab's policy for its later documents. Each one starts with the guest
 /// bridge's `passthrough`; the policy's document-start script then sets it before page script
 /// runs, or, where the target could not add one, the page-load hook applies
 /// [`webview_dialog_policy_script`].
 fn remember_webview_dialog_policy(browser_id: &str, policy: &str, at_document_start: bool) {
-    WEBVIEW_DIALOG_POLICIES
-        .lock()
-        .insert(browser_id.to_string(), (policy.to_string(), at_document_start));
+    WEBVIEW_DIALOG_POLICIES.lock().insert(
+        browser_id.to_string(),
+        (policy.to_string(), at_document_start),
+    );
 }
 
 /// The script that applies a system-webview tab's dialog policy to a document that just
@@ -4749,12 +5235,18 @@ mod webview_dialog_tests {
     /// load. A closed tab forgets it.
     #[test]
     fn a_webview_dialog_policy_is_applied_to_every_new_document_until_the_tab_closes() {
-        assert_eq!(webview_dialog_policy_script("wv-policy"), None, "no policy, nothing applied");
+        assert_eq!(
+            webview_dialog_policy_script("wv-policy"),
+            None,
+            "no policy, nothing applied"
+        );
         remember_webview_dialog_policy("wv-policy", "auto-accept", false);
         remember_webview_dialog_policy("wv-policy", "auto-dismiss", false);
         assert_eq!(
             webview_dialog_policy_script("wv-policy"),
-            Some(crate::browser::guest::build_dialog_policy_script("auto-dismiss"))
+            Some(crate::browser::guest::build_dialog_policy_script(
+                "auto-dismiss"
+            ))
         );
         // A document that read the policy at its start needs nothing after the load.
         remember_webview_dialog_policy("wv-policy", "auto-dismiss", true);
@@ -4766,7 +5258,9 @@ mod webview_dialog_tests {
 
     /// The body of `fn <name>` in `source`, up to the next top-level item.
     fn fn_body<'a>(source: &'a str, signature: &str) -> &'a str {
-        let start = source.find(signature).unwrap_or_else(|| panic!("missing {signature}"));
+        let start = source
+            .find(signature)
+            .unwrap_or_else(|| panic!("missing {signature}"));
         let rest = &source[start..];
         &rest[..rest.find("\n}\n").unwrap_or(rest.len())]
     }
@@ -4777,16 +5271,34 @@ mod webview_dialog_tests {
     fn reload_after_a_failed_load_loads_the_failed_address() {
         let browser = include_str!("browser.rs").replace("\r\n", "\n");
         let cli = include_str!("browser_cli.rs").replace("\r\n", "\n");
-        let remote_reload = &browser[browser.find("\"reload\" => {").expect("remote executor reload arm")..];
+        let remote_reload = &browser[browser
+            .find("\"reload\" => {")
+            .expect("remote executor reload arm")..];
         for (name, body) in [
-            ("cmd_browser_reload", fn_body(&browser, "pub async fn cmd_browser_reload<")),
-            ("reload_browser_session", fn_body(&cli, "async fn reload_browser_session<")),
+            (
+                "cmd_browser_reload",
+                fn_body(&browser, "pub async fn cmd_browser_reload<"),
+            ),
+            (
+                "reload_browser_session",
+                fn_body(&cli, "async fn reload_browser_session<"),
+            ),
             ("remote executor reload", remote_reload),
         ] {
-            let retry = body.find("failed_load_url(").unwrap_or_else(|| panic!("{name} must load the failed address"));
-            let reload = body.find("begin_reload(").unwrap_or_else(|| panic!("{name} must still reload"));
-            assert!(retry < reload, "{name}: the failed address is checked before the engine reload");
-            assert!(body[retry..reload].contains("navigate_browser_session"), "{name} navigates to it");
+            let retry = body
+                .find("failed_load_url(")
+                .unwrap_or_else(|| panic!("{name} must load the failed address"));
+            let reload = body
+                .find("begin_reload(")
+                .unwrap_or_else(|| panic!("{name} must still reload"));
+            assert!(
+                retry < reload,
+                "{name}: the failed address is checked before the engine reload"
+            );
+            assert!(
+                body[retry..reload].contains("navigate_browser_session"),
+                "{name} navigates to it"
+            );
         }
     }
 
@@ -4797,28 +5309,59 @@ mod webview_dialog_tests {
     fn the_webview_policy_and_dialog_call_sites_are_in_place() {
         let browser = include_str!("browser.rs").replace("\r\n", "\n");
         let system = include_str!("browser_system.rs").replace("\r\n", "\n");
-        let set = fn_body(&browser, "pub async fn browser_set_dialog_policy<");
+        // rustfmt may break a call across lines and add a trailing comma to its arguments, so the
+        // calls are compared without whitespace or trailing commas.
+        let squash = |text: &str| {
+            text.split_whitespace()
+                .collect::<String>()
+                .replace(",)", ")")
+        };
+        let set = squash(fn_body(&browser, "pub async fn browser_set_dialog_policy<"));
         for call in [
             "crate::browser::bridge::add_page_document_start_script(&webview, script).await",
             "remember_webview_dialog_policy(browser_id, policy, at_document_start);",
         ] {
-            assert!(set.contains(call), "browser_set_dialog_policy must run: {call}");
+            assert!(
+                set.contains(&squash(call)),
+                "browser_set_dialog_policy must run: {call}"
+            );
         }
         let loaded = fn_body(&system, "pub fn on_webview_page_loaded<");
         for call in [
             "let policy = crate::ipc::browser::webview_dialog_policy_script(browser_id);",
             "crate::ipc::browser::eval_browser_session(&app, &manager, &browser_id, &script)",
         ] {
-            assert!(loaded.contains(call), "on_webview_page_loaded must run: {call}");
+            assert!(
+                loaded.contains(call),
+                "on_webview_page_loaded must run: {call}"
+            );
         }
-        assert!(!loaded.contains("clear_webview_open_dialog"), "a finished load must keep a dialog opened during load");
-        let page_load = &browser[browser.find(".on_page_load(move |webview, payload| {").unwrap()..];
+        assert!(
+            !loaded.contains("clear_webview_open_dialog"),
+            "a finished load must keep a dialog opened during load"
+        );
+        let page_load = &browser[browser
+            .find(".on_page_load(move |webview, payload| {")
+            .unwrap()..];
         let page_load = &page_load[..page_load.find(".on_document_title_changed(").unwrap()];
-        assert_eq!(page_load.matches("clear_webview_open_dialog(").count(), 1, "one clear, on Started only");
-        let started = &page_load[page_load.find("if !loading {").expect("the finished-load branch")..];
-        let (finished, started) = started.split_at(started.find("} else {").expect("the Started branch"));
-        assert!(!finished.contains("clear_webview_open_dialog("), "not on a finished load");
-        assert!(started.contains("clear_webview_open_dialog(webview.label());"), "a starting navigation drops the dialog");
+        assert_eq!(
+            page_load.matches("clear_webview_open_dialog(").count(),
+            1,
+            "one clear, on Started only"
+        );
+        let started = &page_load[page_load
+            .find("if !loading {")
+            .expect("the finished-load branch")..];
+        let (finished, started) =
+            started.split_at(started.find("} else {").expect("the Started branch"));
+        assert!(
+            !finished.contains("clear_webview_open_dialog("),
+            "not on a finished load"
+        );
+        assert!(
+            started.contains("clear_webview_open_dialog(webview.label());"),
+            "a starting navigation drops the dialog"
+        );
         assert!(page_load.contains("crate::ipc::browser_system::on_webview_page_loaded("));
         let close = fn_body(&browser, "pub async fn close_browser_session<");
         assert!(close.contains("forget_webview_dialogs(browser_id, &session.webview_label);"));
@@ -4830,9 +5373,15 @@ mod webview_dialog_tests {
     fn a_new_document_drops_the_old_documents_dialog() {
         let label = "browser-wv-navigated";
         note_webview_dialog(label, Some(("alert".into(), "Saved".into())));
-        assert!(matches!(webview_timed_out(label), BrowserError::DialogBlocking { .. }));
+        assert!(matches!(
+            webview_timed_out(label),
+            BrowserError::DialogBlocking { .. }
+        ));
         clear_webview_open_dialog(label);
-        assert_eq!(webview_timed_out(label), BrowserError::AutomationFailed("webview evaluation timed out".into()));
+        assert_eq!(
+            webview_timed_out(label),
+            BrowserError::AutomationFailed("webview evaluation timed out".into())
+        );
     }
 
     /// r4 L: the guest bridge's dialog report turns a webview evaluation timeout into
@@ -4840,26 +5389,43 @@ mod webview_dialog_tests {
     #[test]
     fn a_webview_evaluation_blocked_by_an_open_dialog_says_so() {
         let label = "browser-wv-blocked";
-        assert_eq!(webview_timed_out(label), BrowserError::AutomationFailed("webview evaluation timed out".into()));
+        assert_eq!(
+            webview_timed_out(label),
+            BrowserError::AutomationFailed("webview evaluation timed out".into())
+        );
         let opened = crate::browser::guest::parse_dialog_envelope(
             r#"{"v":1,"kind":"dialog","open":true,"type":"prompt","message":"Your name?"}"#,
         )
         .expect("a dialog envelope");
         note_webview_dialog(label, opened);
         let error = IpcError::from(webview_timed_out(label));
-        assert_eq!(serde_json::to_value(&error.code).unwrap(), "BROWSER_DIALOG_BLOCKING");
-        assert_eq!(error.details, Some(serde_json::json!({ "type": "prompt", "message": "Your name?" })));
-        let closed = crate::browser::guest::parse_dialog_envelope(r#"{"v":1,"kind":"dialog","open":false}"#)
-            .expect("a dialog envelope");
+        assert_eq!(
+            serde_json::to_value(&error.code).unwrap(),
+            "BROWSER_DIALOG_BLOCKING"
+        );
+        assert_eq!(
+            error.details,
+            Some(serde_json::json!({ "type": "prompt", "message": "Your name?" }))
+        );
+        let closed =
+            crate::browser::guest::parse_dialog_envelope(r#"{"v":1,"kind":"dialog","open":false}"#)
+                .expect("a dialog envelope");
         note_webview_dialog(label, closed);
-        assert_eq!(webview_timed_out(label), BrowserError::AutomationFailed("webview evaluation timed out".into()));
+        assert_eq!(
+            webview_timed_out(label),
+            BrowserError::AutomationFailed("webview evaluation timed out".into())
+        );
         // Anything else is no dialog report.
         for raw in [
             r#"{"v":1,"kind":"dialog","open":true,"type":"script","message":"x"}"#,
             r#"{"v":1,"kind":"media","report":{"title":"dialog"}}"#,
             r#"{"v":2,"kind":"dialog","open":false}"#,
         ] {
-            assert_eq!(crate::browser::guest::parse_dialog_envelope(raw), None, "{raw}");
+            assert_eq!(
+                crate::browser::guest::parse_dialog_envelope(raw),
+                None,
+                "{raw}"
+            );
         }
     }
 }
@@ -4874,7 +5440,9 @@ mod webview_dialog_tests {
 pub(crate) async fn arm_agent_dialogs(browser_id: &str) {
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if crate::browser::agent::page::is_engine_tab(browser_id) {
-        if let Err(error) = crate::browser::agent::cef_backend::arm_dialogs_for_agent(browser_id).await {
+        if let Err(error) =
+            crate::browser::agent::cef_backend::arm_dialogs_for_agent(browser_id).await
+        {
             tracing::warn!(%browser_id, %error, "dialog capture not armed for the agent command");
         }
     }
@@ -4910,7 +5478,13 @@ pub async fn browser_automation_snapshot<R: tauri::Runtime>(
     // Both engines run observe.js: a Chromium engine tab in an isolated world over its
     // DevTools API, a system webview tab directly.
     let isolated = page::agent_world_isolated(&browser_id);
-    let raw = page::eval_agent(&app, manager, &browser_id, observe::observe_script(isolated)).await?;
+    let raw = page::eval_agent(
+        &app,
+        manager,
+        &browser_id,
+        observe::observe_script(isolated),
+    )
+    .await?;
     let mut observation = observe::parse_observation(&raw)?;
     let frames = page::complete_frames(&browser_id, &mut observation, None).await;
     // The record is bound to the generation read before the observe: a navigation in between
@@ -4985,18 +5559,27 @@ pub async fn browser_automation_act<R: tauri::Runtime>(
     let drag = match &request.action {
         BrowserAutomationAction::Drag { from, to } => {
             manager.assert_automation_generation(&request.browser_id, request.generation)?;
-            let end = |end: &crate::browser::model::BrowserDragEnd| -> Result<page::DragEnd, IpcError> {
-                Ok(match end {
-                    crate::browser::model::BrowserDragEnd::Element { reference } => page::DragEnd::Element {
-                        expect: manager.observed_ref(&request.browser_id, request.generation, reference)?,
-                        reference: reference.clone(),
-                    },
-                    crate::browser::model::BrowserDragEnd::Point { x, y } => page::DragEnd::Point {
-                        x: x.as_f64().unwrap_or(f64::NAN),
-                        y: y.as_f64().unwrap_or(f64::NAN),
-                    },
-                })
-            };
+            let end =
+                |end: &crate::browser::model::BrowserDragEnd| -> Result<page::DragEnd, IpcError> {
+                    Ok(match end {
+                        crate::browser::model::BrowserDragEnd::Element { reference } => {
+                            page::DragEnd::Element {
+                                expect: manager.observed_ref(
+                                    &request.browser_id,
+                                    request.generation,
+                                    reference,
+                                )?,
+                                reference: reference.clone(),
+                            }
+                        }
+                        crate::browser::model::BrowserDragEnd::Point { x, y } => {
+                            page::DragEnd::Point {
+                                x: x.as_f64().unwrap_or(f64::NAN),
+                                y: y.as_f64().unwrap_or(f64::NAN),
+                            }
+                        }
+                    })
+                };
             Some((end(from)?, end(to)?))
         }
         _ => None,
@@ -5011,7 +5594,9 @@ pub async fn browser_automation_act<R: tauri::Runtime>(
         None => false,
     };
     match (expect, drag) {
-        (Some(expect), _) => page::act_element(&app, manager, &request.browser_id, &request.action, &expect).await?,
+        (Some(expect), _) => {
+            page::act_element(&app, manager, &request.browser_id, &request.action, &expect).await?
+        }
         (None, Some((from, to))) => page::drag(&request.browser_id, &from, &to).await?,
         (None, None) => dispatch_untargeted_act(&app, manager, &request).await?,
     }
@@ -5029,7 +5614,10 @@ pub async fn browser_automation_act<R: tauri::Runtime>(
         ),
         None => None,
     };
-    Ok(crate::browser::model::BrowserActOutcome { dispatched: true, applied })
+    Ok(crate::browser::model::BrowserActOutcome {
+        dispatched: true,
+        applied,
+    })
 }
 
 /// Actions that address no element: a keypress, a window scroll, typing into whatever has
@@ -5047,7 +5635,8 @@ async fn dispatch_untargeted_act<R: tauri::Runtime>(
             let script = automation_script(&request.action)?;
             crate::browser::agent::service::recheck_act(&request.browser_id)?;
             let result =
-                crate::browser::agent::page::eval(app, manager, &request.browser_id, script).await?;
+                crate::browser::agent::page::eval(app, manager, &request.browser_id, script)
+                    .await?;
             parse_type_refusal(request, &result)?;
         }
         return Ok(());
@@ -5088,12 +5677,21 @@ async fn dispatch_untargeted_trusted<R: tauri::Runtime>(
                 Err(error) => Err(error.into()),
             }
         }
-        BrowserAutomationAction::Type { reference: None, text } if act_uses_trusted(StepKind::InsertText) => {
+        BrowserAutomationAction::Type {
+            reference: None,
+            text,
+        } if act_uses_trusted(StepKind::InsertText) => {
             // Typing at the current focus never writes into a password field.
             service::recheck_act(&request.browser_id)?;
             let check = observe::focused_credential_check_script().to_string();
             observe::parse_act(&page::eval(app, manager, &request.browser_id, check).await?)?;
-            page::dispatch_trusted(app, manager, &request.browser_id, Step::InsertText(text.clone())).await?;
+            page::dispatch_trusted(
+                app,
+                manager,
+                &request.browser_id,
+                Step::InsertText(text.clone()),
+            )
+            .await?;
             Ok(true)
         }
         _ => Ok(false),
@@ -5128,7 +5726,9 @@ async fn await_postcondition<R: tauri::Runtime>(
     let deadline = wait_deadline(tokio::time::Instant::now(), timeout);
     let interval = std::time::Duration::from_millis(250);
     loop {
-        match crate::browser::agent::page::eval_agent(app, manager, browser_id, script.clone()).await {
+        match crate::browser::agent::page::eval_agent(app, manager, browser_id, script.clone())
+            .await
+        {
             Ok(raw) => match crate::browser::agent::observe::parse_check(&raw) {
                 Ok(true) => return Ok(true),
                 Ok(false) => {}
@@ -5193,7 +5793,9 @@ async fn close_linked_popup<R: tauri::Runtime>(
     opener_browser_id: &str,
     handle: &str,
 ) {
-    if let Some(popup_browser_id) = crate::browser::popup::popup_for_handle(opener_browser_id, handle) {
+    if let Some(popup_browser_id) =
+        crate::browser::popup::popup_for_handle(opener_browser_id, handle)
+    {
         if let Err(error) = app.emit(
             crate::browser::guest::BROWSER_CLOSE_REQUESTED_EVENT,
             crate::browser::model::BrowserCloseRequestedPayload {
@@ -5247,7 +5849,8 @@ async fn deliver_popup_handle_message<R: tauri::Runtime>(
     handle: &str,
     raw_message: &str,
 ) {
-    let Some(popup_browser_id) = crate::browser::popup::popup_for_handle(opener_browser_id, handle) else {
+    let Some(popup_browser_id) = crate::browser::popup::popup_for_handle(opener_browser_id, handle)
+    else {
         warn_popup_page(
             app,
             manager,
@@ -5377,11 +5980,9 @@ async fn deliver_popup_opener_message<R: tauri::Runtime>(
                 &popup_origin,
             )
         }
-        _ => crate::browser::popup::opener_message_script(
-            &link.handle,
-            &popup_origin,
-            &message.data,
-        ),
+        _ => {
+            crate::browser::popup::opener_message_script(&link.handle, &popup_origin, &message.data)
+        }
     };
     if let Err(error) = eval_browser_session(app, manager, &link.opener_browser_id, &script).await {
         tracing::warn!(
@@ -5443,7 +6044,10 @@ pub async fn close_browser_session<R: tauri::Runtime>(
     crate::browser::media::forget_browser(browser_id);
     // The Now Playing card outlives the tab that produced it, so a closed tab has to publish
     // its empty state; the forgetting above already dropped the throttle that would suppress it.
-    crate::browser::media::publish(app, crate::browser::media::BrowserMediaState::empty(browser_id));
+    crate::browser::media::publish(
+        app,
+        crate::browser::media::BrowserMediaState::empty(browser_id),
+    );
     crate::browser::sign_in_handoff::untrack(browser_id);
     crate::ipc::browser_library::forget_tab(browser_id);
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -5492,13 +6096,21 @@ pub async fn cmd_browser_close<R: tauri::Runtime>(
     browser_id: String,
     session_sequence: Option<u64>,
 ) -> Result<(), IpcError> {
-    browser_close_outcome(&browser_id, close_browser_session(&app, manager.inner(), &browser_id, session_sequence).await)
+    browser_close_outcome(
+        &browser_id,
+        close_browser_session(&app, manager.inner(), &browser_id, session_sequence).await,
+    )
 }
 
 /// What a close from the UI reports: an id already gone is closed, and a close for an older
 /// session of a re-created id is ignored, leaving the new session and its save prompt alone.
 fn browser_close_outcome(browser_id: &str, closed: Result<(), IpcError>) -> Result<(), IpcError> {
-    if let Err(IpcError { code: crate::ipc::error::IpcErrorCode::Custom(code), message, .. }) = &closed {
+    if let Err(IpcError {
+        code: crate::ipc::error::IpcErrorCode::Custom(code),
+        message,
+        ..
+    }) = &closed
+    {
         if code == BROWSER_SESSION_SUPERSEDED {
             tracing::debug!(browser_id = %browser_id, %message, "ignored a close for an older browser session");
             return Ok(());
@@ -5506,7 +6118,10 @@ fn browser_close_outcome(browser_id: &str, closed: Result<(), IpcError>) -> Resu
     }
     crate::ipc::browser_vault::forget_browser(browser_id);
     match closed {
-        Err(IpcError { code: crate::ipc::error::IpcErrorCode::BrowserNotFound, .. }) => Ok(()),
+        Err(IpcError {
+            code: crate::ipc::error::IpcErrorCode::BrowserNotFound,
+            ..
+        }) => Ok(()),
         other => other,
     }
 }
@@ -5520,7 +6135,9 @@ pub async fn cmd_browser_list(
 
 /// Where the engine and its per-tab caches live: the app data dir, or `FERRYX_DATA_DIR` when an
 /// isolated (QA or test) instance set it, so such a run never touches the real install.
-pub(crate) fn engine_data_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<std::path::PathBuf, IpcError> {
+pub(crate) fn engine_data_dir<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> Result<std::path::PathBuf, IpcError> {
     crate::browser::data_paths::app_data_root(app)
         .map_err(|error| IpcError::new(crate::ipc::error::IpcErrorCode::IoError, error))
 }
@@ -5553,8 +6170,11 @@ pub async fn cmd_browser_engine_install<R: tauri::Runtime>(
     use crate::browser::engine_install;
     let data_dir = engine_data_dir(&app)?;
     let guard = engine_install::InstallGuard::acquire().map_err(engine_install_error)?;
-    let client = engine_install::http_client(engine_install::CONNECT_TIMEOUT, engine_install::READ_TIMEOUT)
-        .map_err(|error| IpcError::internal(error.to_string()))?;
+    let client = engine_install::http_client(
+        engine_install::CONNECT_TIMEOUT,
+        engine_install::READ_TIMEOUT,
+    )
+    .map_err(|error| IpcError::internal(error.to_string()))?;
     let cleanup_dir = data_dir.clone();
     let inactive = engine_inactive_reason(&app);
     crate::ipc::run_blocking(move || {
@@ -5566,14 +6186,20 @@ pub async fn cmd_browser_engine_install<R: tauri::Runtime>(
     let mut last_percent: Option<u64> = None;
     // Emits when the download has moved by at least 1% since the last event, and when done.
     let mut on_progress = move |received: u64, total: u64| {
-        let percent = received.saturating_mul(100).checked_div(total).unwrap_or(100);
+        let percent = received
+            .saturating_mul(100)
+            .checked_div(total)
+            .unwrap_or(100);
         if last_percent.is_some_and(|last| percent <= last) && received < total {
             return;
         }
         last_percent = Some(percent);
         let _ = progress_app.emit(
             BROWSER_ENGINE_INSTALL_PROGRESS_EVENT,
-            EngineInstallProgress { received_bytes: received, total_bytes: Some(total) },
+            EngineInstallProgress {
+                received_bytes: received,
+                total_bytes: Some(total),
+            },
         );
     };
     let downloaded = engine_install::download(&client, &data_dir, &mut on_progress)
@@ -5678,7 +6304,8 @@ pub fn cmd_browser_engine_offscreen<R: tauri::Runtime>(app: AppHandle<R>) -> boo
 /// the engine is not installed.
 #[cfg(target_os = "linux")]
 fn wayland_engine_notice(engine_installed: bool, has_engine_parent: bool) -> Option<&'static str> {
-    (engine_installed && !has_engine_parent).then_some(crate::browser::cef_engine::WAYLAND_FALLBACK_MESSAGE)
+    (engine_installed && !has_engine_parent)
+        .then_some(crate::browser::cef_engine::WAYLAND_FALLBACK_MESSAGE)
 }
 
 /// Where a pane's engine window goes, in the units the platform module places it in: pixels
@@ -5816,7 +6443,11 @@ fn open_with_first_available(
 ) -> Result<(), IpcError> {
     let mut missing = Vec::new();
     for (program, args) in candidates {
-        match std::process::Command::new(program).args(*args).arg(target).status() {
+        match std::process::Command::new(program)
+            .args(*args)
+            .arg(target)
+            .status()
+        {
             Ok(status) if status.success() => return Ok(()),
             Ok(status) => {
                 return Err(IpcError::internal(format!(
@@ -5862,7 +6493,10 @@ fn handle_native_new_window<R: tauri::Runtime>(
     use crate::browser::model::BrowserSchemeKind;
     let now = std::time::Instant::now();
     let state = manager.get_state(browser_id).ok();
-    let kind = state.as_ref().map(|state| state.trusted_bridge).unwrap_or_default();
+    let kind = state
+        .as_ref()
+        .map(|state| state.trusted_bridge)
+        .unwrap_or_default();
     let attested = new_window_attested(manager, browser_id, url.as_str());
     let http = matches!(url.scheme(), "http" | "https");
     let decision = new_window_policy(kind, url.as_str(), attested);
@@ -5888,7 +6522,11 @@ fn handle_native_new_window<R: tauri::Runtime>(
             // Linked before the tab exists, so creation builds it as this tab's popup even when
             // the broker popupOpen comes late; that popupOpen replaces this host-made handle
             // with the page's own.
-            crate::browser::popup::link(&new_browser_id, browser_id, &native_popup_handle(&new_browser_id));
+            crate::browser::popup::link(
+                &new_browser_id,
+                browser_id,
+                &native_popup_handle(&new_browser_id),
+            );
         }
         emit_to_opener_window(
             app,
@@ -5915,7 +6553,8 @@ fn handle_native_new_window<R: tauri::Runtime>(
         let app = app.clone();
         let manager = Arc::clone(manager);
         let browser_id = browser_id.to_string();
-        let script = crate::browser::popup::page_warning_script(&format!("[ferryx] {reason}: {url}"));
+        let script =
+            crate::browser::popup::page_warning_script(&format!("[ferryx] {reason}: {url}"));
         tauri::async_runtime::spawn(async move {
             if let Err(error) = eval_browser_session(&app, &manager, &browser_id, &script).await {
                 tracing::debug!(%error, "could not report a denied new window to the page");
@@ -5925,10 +6564,22 @@ fn handle_native_new_window<R: tauri::Runtime>(
     // Unproven: the user decides from the offer bar instead of the page.
     if http {
         if native_web_offer_allowed(kind, cfg!(target_os = "windows")) {
-            offer_new_window(app, manager, browser_id, url.as_str(), BrowserSchemeKind::Web);
+            offer_new_window(
+                app,
+                manager,
+                browser_id,
+                url.as_str(),
+                BrowserSchemeKind::Web,
+            );
         }
     } else if crate::browser::bridge::validate_external_scheme_url(url.as_str()).is_ok() {
-        offer_new_window(app, manager, browser_id, url.as_str(), BrowserSchemeKind::External);
+        offer_new_window(
+            app,
+            manager,
+            browser_id,
+            url.as_str(),
+            BrowserSchemeKind::External,
+        );
     }
 }
 
@@ -5952,7 +6603,10 @@ fn emit_to_opener_window<R: tauri::Runtime, S: serde::Serialize + Clone>(
 
 /// The window an opener tab's open requests go to: the window hosting its system webview,
 /// else its recorded owner (an engine tab), else the primary window.
-fn opener_window_label<R: tauri::Runtime>(app: &AppHandle<R>, opener_browser_id: &str) -> Option<String> {
+fn opener_window_label<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    opener_browser_id: &str,
+) -> Option<String> {
     let webview_window = app
         .try_state::<Arc<BrowserManager>>()
         .and_then(|manager| manager.get_state(opener_browser_id).ok())
@@ -5960,7 +6614,8 @@ fn opener_window_label<R: tauri::Runtime>(app: &AppHandle<R>, opener_browser_id:
         .map(|webview| webview.window().label().to_string())
         .filter(|label| crate::window_registry::is_app_window_label(label));
     webview_window.or_else(|| {
-        crate::window_registry::window_for_session(app, opener_browser_id).map(|window| window.label().to_string())
+        crate::window_registry::window_for_session(app, opener_browser_id)
+            .map(|window| window.label().to_string())
     })
 }
 
@@ -5968,7 +6623,10 @@ fn opener_window_label<R: tauri::Runtime>(app: &AppHandle<R>, opener_browser_id:
 /// does an Isolated tab's broker also see these clicks (the shim runs the native window.open
 /// alongside its popupOpen), so the broker opens them there. Elsewhere the broker runs in the
 /// top frame only, and iframe `_blank` links and "open in new window" arrive only here.
-fn native_web_offer_allowed(kind: crate::browser::bridge::TrustedBridgeKind, windows: bool) -> bool {
+fn native_web_offer_allowed(
+    kind: crate::browser::bridge::TrustedBridgeKind,
+    windows: bool,
+) -> bool {
     kind != crate::browser::bridge::TrustedBridgeKind::Isolated || !windows
 }
 
@@ -5990,7 +6648,12 @@ fn new_window_attested(manager: &BrowserManager, browser_id: &str, url: &str) ->
     manager
         .recent_native_user_initiated(browser_id)
         .iter()
-        .any(|(seen, at)| *seen == normalized && now.checked_duration_since(*at).is_some_and(|age| age <= window))
+        .any(|(seen, at)| {
+            *seen == normalized
+                && now
+                    .checked_duration_since(*at)
+                    .is_some_and(|age| age <= window)
+        })
 }
 
 fn is_external_scheme_target(url: &str) -> bool {
@@ -6051,7 +6714,10 @@ pub async fn cmd_browser_open_external_scheme(
     let valid_url = crate::browser::bridge::validate_external_scheme_url(&url)
         .map_err(|error| IpcError::new(IpcErrorCode::BrowserUrlInvalid, error.to_string()))?;
     if !offered && !manager.take_new_window_offer(&browser_id, &valid_url) {
-        return Err(IpcError::new(IpcErrorCode::BrowserUrlInvalid, "this tab did not offer that link"));
+        return Err(IpcError::new(
+            IpcErrorCode::BrowserUrlInvalid,
+            "this tab did not offer that link",
+        ));
     }
     crate::ipc::run_blocking::<(), _>(move || {
         #[cfg(target_os = "windows")]
@@ -6146,8 +6812,18 @@ pub async fn open_file_path_request(
     col: Option<u32>,
     editor: Option<String>,
 ) -> Result<bool, IpcError> {
-    open_file_path_admitted(daemon_client, path, cwd, session_id, None, line, col, editor, None)
-        .await
+    open_file_path_admitted(
+        daemon_client,
+        path,
+        cwd,
+        session_id,
+        None,
+        line,
+        col,
+        editor,
+        None,
+    )
+    .await
 }
 
 /// [`open_file_path_request`] with the remote-files cache root that remote
@@ -6280,7 +6956,9 @@ mod tests {
             "opened again",
         );
         assert!(browser_close_outcome("b1", Err(superseded)).is_ok());
-        assert!(browser_close_outcome("b1", Err(BrowserError::NotFound("b1".into()).into())).is_ok());
+        assert!(
+            browser_close_outcome("b1", Err(BrowserError::NotFound("b1".into()).into())).is_ok()
+        );
         let failed = IpcError::new(crate::ipc::error::IpcErrorCode::IoError, "x");
         assert!(browser_close_outcome("b1", Err(failed)).is_err());
     }
@@ -6312,7 +6990,10 @@ mod tests {
         }))
         .expect("a named refusal is carried into the result, not dropped on the success path");
         assert_eq!(blocked.reason, "app-bound-key-refused");
-        assert_eq!(blocked.skipped_count, 2, "the block names how many rows it cost");
+        assert_eq!(
+            blocked.skipped_count, 2,
+            "the block names how many rows it cost"
+        );
         assert_eq!(blocked.hresult.as_deref(), Some("0x8004A007"));
 
         let result = ImportInstalledBrowserCookiesResult {
@@ -6373,7 +7054,10 @@ mod tests {
         });
         assert_eq!(forgotten, vec![state.webview_label.clone()]);
         assert!(manager.get_state(&state.browser_id).is_err());
-        assert!(!CREATED_SESSION_IDS.lock().iter().any(|id| id == &state.browser_id));
+        assert!(!CREATED_SESSION_IDS
+            .lock()
+            .iter()
+            .any(|id| id == &state.browser_id));
     }
 
     #[test]
@@ -6432,7 +7116,10 @@ mod tests {
             || discarded += 1,
         );
         assert!(outcome.unwrap_err().contains("abandoned"));
-        assert_eq!(discarded, 1, "an abandoned session must close and forget its webview");
+        assert_eq!(
+            discarded, 1,
+            "an abandoned session must close and forget its webview"
+        );
     }
 
     #[test]
@@ -6443,12 +7130,17 @@ mod tests {
             "browser-id-1",
             || calls.borrow_mut().push("discard".into()),
             |label, browser_id| {
-                calls.borrow_mut().push(format!("close {label} {browser_id}"))
+                calls
+                    .borrow_mut()
+                    .push(format!("close {label} {browser_id}"))
             },
         );
         assert_eq!(
             calls.into_inner(),
-            vec!["close browser-label-1 browser-id-1".to_string(), "discard".to_string()],
+            vec![
+                "close browser-label-1 browser-id-1".to_string(),
+                "discard".to_string()
+            ],
             "a timed-out creation must queue its webview close before it drops the session"
         );
     }
@@ -6464,7 +7156,10 @@ mod tests {
         let source = source.as_str();
         let tests_at = source.find(&["mod ", "tests {"].concat()).unwrap();
         let start = source.find("match run_result {").unwrap();
-        let end = start + source[start..].find("if let Some(link) = opener.as_ref()").unwrap();
+        let end = start
+            + source[start..]
+                .find("if let Some(link) = opener.as_ref()")
+                .unwrap();
         assert!(end < tests_at);
         let exits: Vec<&str> = source[start..end]
             .split("return Err(BrowserError::CreateFailed(")
@@ -6487,9 +7182,14 @@ mod tests {
             );
         }
         let closure = &source[source.find("let bridge_kind =").unwrap()..start];
-        let install = closure.find("set_trusted_bridge(&browser_id, bridge_kind)").unwrap();
+        let install = closure
+            .find("set_trusted_bridge(&browser_id, bridge_kind)")
+            .unwrap();
         let recheck = closure.find("discard_if_abandoned_after_install(").unwrap();
-        assert!(install < recheck, "the session must be re-checked after the bridge install");
+        assert!(
+            install < recheck,
+            "the session must be re-checked after the bridge install"
+        );
         let discard_body = &closure[recheck..];
         let discard_body = &discard_body[..discard_body.find("break 'kept Err(message);").unwrap()];
         for call in [
@@ -6505,7 +7205,9 @@ mod tests {
         // The timeout exit hands the close to the main thread, and the close releases the
         // Linux overlay entry and Windows bridge world before closing the webview.
         let fn_body = |name: &str| {
-            let at = source.find(&["fn ", name, "<R: tauri::Runtime>("].concat()).unwrap();
+            let at = source
+                .find(&["fn ", name, "<R: tauri::Runtime>("].concat())
+                .unwrap();
             assert!(at < tests_at);
             let body = &source[at..];
             &body[..body.find("\n}\n").unwrap()]
@@ -6559,7 +7261,10 @@ mod tests {
         // Literal CDP params, so the test fails if the message builder and the event builder
         // drift together (both used to share one implementation).
         let enter = super::parse_keypress("Enter").unwrap();
-        let sent: Vec<(&str, serde_json::Value)> = crate::browser::agent::trusted_input::windows::messages(&crate::browser::agent::trusted_input::Step::Key(enter))
+        let sent: Vec<(&str, serde_json::Value)> =
+            crate::browser::agent::trusted_input::windows::messages(
+                &crate::browser::agent::trusted_input::Step::Key(enter),
+            )
             .into_iter()
             .map(|(method, params)| (method, serde_json::from_str(&params).unwrap()))
             .collect();
@@ -6583,8 +7288,13 @@ mod tests {
         );
         // A shortcut types nothing: the key goes down raw.
         let select_all = super::parse_keypress("Control+a").unwrap();
-        let down: serde_json::Value =
-            serde_json::from_str(&crate::browser::agent::trusted_input::windows::messages(&crate::browser::agent::trusted_input::Step::Key(select_all))[0].1).unwrap();
+        let down: serde_json::Value = serde_json::from_str(
+            &crate::browser::agent::trusted_input::windows::messages(
+                &crate::browser::agent::trusted_input::Step::Key(select_all),
+            )[0]
+            .1,
+        )
+        .unwrap();
         assert_eq!(down["type"], "rawKeyDown");
         assert_eq!(down["windowsVirtualKeyCode"], 65);
         assert!(down.get("text").is_none());
@@ -6592,8 +7302,12 @@ mod tests {
 
     #[test]
     fn a_forwarded_snapshot_runs_text_mode_only_when_asked() {
-        assert!(super::remote_snapshot_is_text(Some(&serde_json::json!({ "mode": "text" }))));
-        assert!(!super::remote_snapshot_is_text(Some(&serde_json::json!({ "mode": "elements" }))));
+        assert!(super::remote_snapshot_is_text(Some(
+            &serde_json::json!({ "mode": "text" })
+        )));
+        assert!(!super::remote_snapshot_is_text(Some(
+            &serde_json::json!({ "mode": "elements" })
+        )));
         assert!(!super::remote_snapshot_is_text(None));
     }
 
@@ -6601,15 +7315,32 @@ mod tests {
     fn the_app_theme_picks_the_webview_colour_scheme() {
         use super::{webview_color_scheme, WebviewColorScheme};
         use crate::browser::model::BrowserAppearance;
-        let look = |dark, system| BrowserAppearance { dark, system, background: None };
-        assert_eq!(webview_color_scheme(&look(true, false)), WebviewColorScheme::Dark);
-        assert_eq!(webview_color_scheme(&look(false, false)), WebviewColorScheme::Light);
+        let look = |dark, system| BrowserAppearance {
+            dark,
+            system,
+            background: None,
+        };
+        assert_eq!(
+            webview_color_scheme(&look(true, false)),
+            WebviewColorScheme::Dark
+        );
+        assert_eq!(
+            webview_color_scheme(&look(false, false)),
+            WebviewColorScheme::Light
+        );
         // "system" follows the OS whatever the scheme was when it was pushed.
-        assert_eq!(webview_color_scheme(&look(true, true)), WebviewColorScheme::System);
-        assert_eq!(webview_color_scheme(&look(false, true)), WebviewColorScheme::System);
+        assert_eq!(
+            webview_color_scheme(&look(true, true)),
+            WebviewColorScheme::System
+        );
+        assert_eq!(
+            webview_color_scheme(&look(false, true)),
+            WebviewColorScheme::System
+        );
         // A UI older than the field sends no `system` and keeps the pinned scheme.
         let legacy: BrowserAppearance =
-            serde_json::from_value(serde_json::json!({ "dark": true, "background": "#000000" })).unwrap();
+            serde_json::from_value(serde_json::json!({ "dark": true, "background": "#000000" }))
+                .unwrap();
         assert_eq!(webview_color_scheme(&legacy), WebviewColorScheme::Dark);
     }
 
@@ -6628,8 +7359,14 @@ mod tests {
         );
         // A pinned app theme never asks the OS.
         let unasked = || -> Option<tauri::Theme> { panic!("a pinned theme read the OS scheme") };
-        assert_eq!(gtk_window_theme(WebviewColorScheme::Dark, unasked), Some(tauri::Theme::Dark));
-        assert_eq!(gtk_window_theme(WebviewColorScheme::Light, unasked), Some(tauri::Theme::Light));
+        assert_eq!(
+            gtk_window_theme(WebviewColorScheme::Dark, unasked),
+            Some(tauri::Theme::Dark)
+        );
+        assert_eq!(
+            gtk_window_theme(WebviewColorScheme::Light, unasked),
+            Some(tauri::Theme::Light)
+        );
     }
 
     /// F_theme r3 new 2: "system" clears the pin before reading the portal scheme, and a repeat
@@ -6658,11 +7395,19 @@ mod tests {
         assert!(apply_gtk_theme(&window, &last, WebviewColorScheme::System));
         assert_eq!(
             window.0.take(),
-            vec![Call::Pin(None), Call::ReadOs, Call::Pin(Some(tauri::Theme::Dark))],
+            vec![
+                Call::Pin(None),
+                Call::ReadOs,
+                Call::Pin(Some(tauri::Theme::Dark))
+            ],
             "the pin is cleared before the portal scheme is read"
         );
         assert!(!apply_gtk_theme(&window, &last, WebviewColorScheme::System));
-        assert_eq!(window.0.take(), vec![], "a repeated System push must not touch GTK");
+        assert_eq!(
+            window.0.take(),
+            vec![],
+            "a repeated System push must not touch GTK"
+        );
 
         assert!(apply_gtk_theme(&window, &last, WebviewColorScheme::Light));
         assert_eq!(window.0.take(), vec![Call::Pin(Some(tauri::Theme::Light))]);
@@ -6676,8 +7421,14 @@ mod tests {
 
     #[test]
     fn theme_backgrounds_parse_as_opaque_colours() {
-        assert_eq!(super::parse_hex_color("#23262d"), Some(tauri::window::Color(0x23, 0x26, 0x2d, 255)));
-        assert_eq!(super::parse_hex_color(" #FFFFFF "), Some(tauri::window::Color(255, 255, 255, 255)));
+        assert_eq!(
+            super::parse_hex_color("#23262d"),
+            Some(tauri::window::Color(0x23, 0x26, 0x2d, 255))
+        );
+        assert_eq!(
+            super::parse_hex_color(" #FFFFFF "),
+            Some(tauri::window::Color(255, 255, 255, 255))
+        );
         assert_eq!(super::parse_hex_color("23262d"), None);
         assert_eq!(super::parse_hex_color("#fff"), None);
         assert_eq!(super::parse_hex_color("#gg0000"), None);
@@ -6794,7 +7545,10 @@ mod tests {
     #[test]
     fn wait_deadline_clamps_huge_timeouts_without_overflow() {
         let now = tokio::time::Instant::now();
-        assert_eq!(wait_deadline(now, Some(std::time::Duration::MAX)), now + MAX_WAIT_TIMEOUT);
+        assert_eq!(
+            wait_deadline(now, Some(std::time::Duration::MAX)),
+            now + MAX_WAIT_TIMEOUT
+        );
         assert_eq!(
             wait_deadline(now, Some(std::time::Duration::from_millis(u64::MAX))),
             now + MAX_WAIT_TIMEOUT
@@ -6864,7 +7618,9 @@ mod tests {
             state: "domcontentloaded".into(),
         });
         assert!(
-            dcl_script.contains(r#"document.readyState === "interactive" || document.readyState === "complete""#),
+            dcl_script.contains(
+                r#"document.readyState === "interactive" || document.readyState === "complete""#
+            ),
             r#"script for "domcontentloaded" must check interactive or complete, got: {dcl_script}"#
         );
         assert!(
@@ -6880,7 +7636,9 @@ mod tests {
         let upper_dcl = build_wait_condition_script(&BrowserWaitCondition::LoadState {
             state: "DOMContentLoaded".into(),
         });
-        assert!(upper_dcl.contains(r#"document.readyState === "interactive" || document.readyState === "complete""#));
+        assert!(upper_dcl.contains(
+            r#"document.readyState === "interactive" || document.readyState === "complete""#
+        ));
     }
 
     #[test]
@@ -6901,31 +7659,79 @@ mod tests {
     #[test]
     fn cookie_matches_url_like_a_browser_sends_it() {
         let matches = |cookie: &str, url: &str| {
-            cookie_matches_url(&cookie::Cookie::parse(cookie).unwrap(), &tauri::Url::parse(url).unwrap())
+            cookie_matches_url(
+                &cookie::Cookie::parse(cookie).unwrap(),
+                &tauri::Url::parse(url).unwrap(),
+            )
         };
         // An IP host: wry's own filter lists nothing here (`url.domain()` is None).
-        assert!(matches("s=1; Domain=127.0.0.1; Path=/; HttpOnly", "http://127.0.0.1:8080/app"));
-        assert!(!matches("s=1; Domain=127.0.0.2; Path=/", "http://127.0.0.1/"));
+        assert!(matches(
+            "s=1; Domain=127.0.0.1; Path=/; HttpOnly",
+            "http://127.0.0.1:8080/app"
+        ));
+        assert!(!matches(
+            "s=1; Domain=127.0.0.2; Path=/",
+            "http://127.0.0.1/"
+        ));
         assert!(matches("s=1; Domain=::1; Path=/", "http://[::1]:3000/"));
         // A store cookie for this host, `HttpOnly` or not; any other host gets none of it. The
         // dot wry strips is not visible here, so a cookie stored for the parent domain is
         // left out on a subdomain rather than sending a host-only one there.
-        assert!(matches("s=1; Domain=example.com; Path=/", "https://example.com/"));
-        assert!(matches("s=1; Domain=.example.com; Path=/", "https://Example.com/x"));
-        assert!(matches("s=1; Domain=example.com; Path=/", "https://example.com./"));
-        assert!(!matches("s=1; Domain=example.com; Path=/", "https://app.example.com/"));
-        assert!(!matches("s=1; Domain=example.com; Path=/", "https://badexample.com/"));
-        assert!(!matches("s=1; Domain=app.example.com; Path=/", "https://example.com/"));
+        assert!(matches(
+            "s=1; Domain=example.com; Path=/",
+            "https://example.com/"
+        ));
+        assert!(matches(
+            "s=1; Domain=.example.com; Path=/",
+            "https://Example.com/x"
+        ));
+        assert!(matches(
+            "s=1; Domain=example.com; Path=/",
+            "https://example.com./"
+        ));
+        assert!(!matches(
+            "s=1; Domain=example.com; Path=/",
+            "https://app.example.com/"
+        ));
+        assert!(!matches(
+            "s=1; Domain=example.com; Path=/",
+            "https://badexample.com/"
+        ));
+        assert!(!matches(
+            "s=1; Domain=app.example.com; Path=/",
+            "https://example.com/"
+        ));
         assert!(!matches("s=1; Path=/", "https://example.com/"));
         // Path prefixes match on a segment boundary.
-        assert!(matches("s=1; Domain=example.com; Path=/docs", "https://example.com/docs/a"));
-        assert!(matches("s=1; Domain=example.com; Path=/docs/", "https://example.com/docs/a"));
-        assert!(!matches("s=1; Domain=example.com; Path=/docs", "https://example.com/docsx"));
+        assert!(matches(
+            "s=1; Domain=example.com; Path=/docs",
+            "https://example.com/docs/a"
+        ));
+        assert!(matches(
+            "s=1; Domain=example.com; Path=/docs/",
+            "https://example.com/docs/a"
+        ));
+        assert!(!matches(
+            "s=1; Domain=example.com; Path=/docs",
+            "https://example.com/docsx"
+        ));
         // Secure goes to https and loopback only.
-        assert!(!matches("s=1; Domain=example.com; Path=/; Secure", "http://example.com/"));
-        assert!(matches("s=1; Domain=example.com; Path=/; Secure", "https://example.com/"));
-        assert!(matches("s=1; Domain=127.0.0.1; Path=/; Secure", "http://127.0.0.1/"));
-        assert!(matches("s=1; Domain=localhost; Path=/; Secure", "http://localhost:5173/"));
+        assert!(!matches(
+            "s=1; Domain=example.com; Path=/; Secure",
+            "http://example.com/"
+        ));
+        assert!(matches(
+            "s=1; Domain=example.com; Path=/; Secure",
+            "https://example.com/"
+        ));
+        assert!(matches(
+            "s=1; Domain=127.0.0.1; Path=/; Secure",
+            "http://127.0.0.1/"
+        ));
+        assert!(matches(
+            "s=1; Domain=localhost; Path=/; Secure",
+            "http://localhost:5173/"
+        ));
     }
 
     #[test]
@@ -6952,12 +7758,15 @@ mod tests {
 
     #[test]
     fn cookie_script_rejects_attribute_injection() {
-        assert!(build_cookie_script("set", Some("k"), Some("v; domain=.evil.test"), None, None)
-            .is_err());
+        assert!(
+            build_cookie_script("set", Some("k"), Some("v; domain=.evil.test"), None, None)
+                .is_err()
+        );
         assert!(build_cookie_script("set", Some("k; path=/"), Some("v"), None, None).is_err());
         assert!(build_cookie_script("set", Some("k"), Some("v\r\nX"), None, None).is_err());
-        assert!(build_cookie_script("set", Some("k"), Some("v"), Some("a.com; secure"), None)
-            .is_err());
+        assert!(
+            build_cookie_script("set", Some("k"), Some("v"), Some("a.com; secure"), None).is_err()
+        );
         assert!(build_cookie_script("clear", Some("k"), None, None, Some("/; domain=x")).is_err());
         assert!(build_cookie_script("set", Some("k"), Some("a=b"), None, None).is_ok());
     }
@@ -6992,12 +7801,20 @@ mod tests {
 
     #[test]
     fn test_storage_script_extended_all_and_scope() {
-        let clear_all = build_storage_script_extended("local", "clear", None, None, true, None, None).unwrap();
+        let clear_all =
+            build_storage_script_extended("local", "clear", None, None, true, None, None).unwrap();
         assert!(clear_all.contains("localStorage.clear"));
 
         let clear_domain = build_storage_script_extended(
-            "local", "clear", None, None, false, None, Some("example.com")
-        ).unwrap();
+            "local",
+            "clear",
+            None,
+            None,
+            false,
+            None,
+            Some("example.com"),
+        )
+        .unwrap();
         assert!(
             !clear_domain.contains("location.hostname.includes"),
             "a domain scope must not match by substring"
@@ -7005,22 +7822,36 @@ mod tests {
         assert!(clear_domain.contains(r#"h === d || h.endsWith("." + d)"#));
         assert!(clear_domain.contains(r#""example.com""#));
         let dotted = build_storage_script_extended(
-            "local", "clear", None, None, false, None, Some(".Example.COM")
-        ).unwrap();
+            "local",
+            "clear",
+            None,
+            None,
+            false,
+            None,
+            Some(".Example.COM"),
+        )
+        .unwrap();
         assert!(dotted.contains(r#""example.com""#));
 
         let clear_url = build_storage_script_extended(
-            "session", "clear", None, None, false, Some("https://example.com/app"), None
-        ).unwrap();
+            "session",
+            "clear",
+            None,
+            None,
+            false,
+            Some("https://example.com/app"),
+            None,
+        )
+        .unwrap();
         assert!(clear_url.contains("location.href.includes"));
         assert!(clear_url.contains("sessionStorage.clear"));
     }
 
     #[test]
     fn test_storage_script_extended_rejects_key_with_all() {
-        let err = build_storage_script_extended(
-            "local", "clear", Some("mykey"), None, true, None, None
-        ).expect_err("cannot specify both key and --all");
+        let err =
+            build_storage_script_extended("local", "clear", Some("mykey"), None, true, None, None)
+                .expect_err("cannot specify both key and --all");
         assert!(err.contains("cannot specify both key and --all"));
     }
 
@@ -7149,7 +7980,9 @@ mod tests {
         // A local server that answers HTTP 500: the failure comes after the registry took the
         // download, and is the same on every machine (no freed-port race).
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub");
         let port = listener.local_addr().expect("stub addr").port();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.expect("accept");
@@ -7178,7 +8011,10 @@ mod tests {
             Some(serde_json::json!({ "downloadRegistered": true, "downloadId": id }))
         );
         let record = crate::browser::download::get_download(&id).expect("failed record kept");
-        assert_eq!(record.status, crate::browser::download::DownloadStatus::Failed);
+        assert_eq!(
+            record.status,
+            crate::browser::download::DownloadStatus::Failed
+        );
     }
 
     #[test]
@@ -7206,7 +8042,10 @@ mod tests {
         write_browser_state_file(&path, b"{\"v\":2}").expect("write state");
         assert_eq!(std::fs::read(&path).unwrap(), b"{\"v\":2}");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "state file holds session cookies and must be owner-only");
+        assert_eq!(
+            mode, 0o600,
+            "state file holds session cookies and must be owner-only"
+        );
     }
 
     #[test]
@@ -7233,7 +8072,8 @@ mod tests {
         }"#;
 
         let parsed: BrowserPersistentState = serde_json::from_str(old_json).unwrap();
-        let restored = prepare_restored_cookies(&parsed).expect("legacy v1 cookie restoration must succeed");
+        let restored =
+            prepare_restored_cookies(&parsed).expect("legacy v1 cookie restoration must succeed");
         assert_eq!(restored.len(), 1);
         let cookie = &restored[0];
         assert_eq!(cookie.name(), "legacy_sid");
@@ -7269,8 +8109,9 @@ mod tests {
 
         for raw_json in malformed_states {
             let state: BrowserPersistentState = serde_json::from_str(raw_json).unwrap();
-            let err = prepare_restored_cookies(&state)
-                .expect_err("cookie restoration with domainless cookie and malformed URL must fail");
+            let err = prepare_restored_cookies(&state).expect_err(
+                "cookie restoration with domainless cookie and malformed URL must fail",
+            );
             assert_eq!(err.code, IpcErrorCode::InternalError);
         }
     }
@@ -7308,7 +8149,8 @@ mod tests {
 
     #[test]
     fn test_browser_highlight_script_structure() {
-        let script = crate::browser::picker::browser_highlight_script(".target-class", 1800).unwrap();
+        let script =
+            crate::browser::picker::browser_highlight_script(".target-class", 1800).unwrap();
         assert!(script.contains(".target-class"));
         assert!(script.contains("1800"));
         assert!(script.contains("__ferryx_highlight_overlay"));
@@ -7343,9 +8185,7 @@ pub fn build_wait_condition_script(
                 || state.eq_ignore_ascii_case("domcontentloaded")
             {
                 r#"(() => { return document.readyState === "interactive" || document.readyState === "complete"; })()"#.into()
-            } else if state.eq_ignore_ascii_case("complete")
-                || state.eq_ignore_ascii_case("load")
-            {
+            } else if state.eq_ignore_ascii_case("complete") || state.eq_ignore_ascii_case("load") {
                 r#"(() => { return document.readyState === "complete"; })()"#.into()
             } else {
                 let state_json = serde_json::to_string(state).unwrap_or_else(|_| "\"\"".into());
@@ -7423,8 +8263,13 @@ pub fn build_cookie_script(
     // Every part is spliced into one `document.cookie` assignment, where `;` starts a new
     // attribute: a value like `v; domain=.x` would otherwise set attributes of its own.
     fn check_cookie_part(label: &str, part: &str, extra: &[char]) -> Result<(), String> {
-        match part.chars().find(|c| *c == ';' || c.is_control() || extra.contains(c)) {
-            Some(c) => Err(format!("cookie {label} contains a forbidden character {c:?}")),
+        match part
+            .chars()
+            .find(|c| *c == ';' || c.is_control() || extra.contains(c))
+        {
+            Some(c) => Err(format!(
+                "cookie {label} contains a forbidden character {c:?}"
+            )),
             None => Ok(()),
         }
     }
@@ -7537,7 +8382,9 @@ pub fn build_storage_script_extended(
             });
 
             let scope_check = match (u_filter, d_filter) {
-                (Some(u), Some(d)) => format!("if (!location.href.includes({u}) || !{d}) return null;"),
+                (Some(u), Some(d)) => {
+                    format!("if (!location.href.includes({u}) || !{d}) return null;")
+                }
                 (Some(u), None) => format!("if (!location.href.includes({u})) return null;"),
                 (None, Some(d)) => format!("if (!{d}) return null;"),
                 (None, None) => "".to_string(),
@@ -7577,9 +8424,13 @@ pub async fn eval_browser_session<R: tauri::Runtime>(
     script: &str,
 ) -> Result<(Option<String>, bool), IpcError> {
     if crate::browser::agent::page::is_engine_tab(browser_id) {
-        let raw = crate::browser::agent::page::eval(app, manager, browser_id, script.to_string()).await?;
+        let raw =
+            crate::browser::agent::page::eval(app, manager, browser_id, script.to_string()).await?;
         let (truncated_str, truncated) = truncate_eval_result(raw);
-        return Ok(((truncated_str != "undefined").then_some(truncated_str), truncated));
+        return Ok((
+            (truncated_str != "undefined").then_some(truncated_str),
+            truncated,
+        ));
     }
     let state = manager.get_state(browser_id)?;
     let webview = app
@@ -7618,7 +8469,9 @@ fn wait_deadline(
     now: tokio::time::Instant,
     timeout: Option<std::time::Duration>,
 ) -> tokio::time::Instant {
-    let timeout = timeout.unwrap_or(DEFAULT_WAIT_TIMEOUT).min(MAX_WAIT_TIMEOUT);
+    let timeout = timeout
+        .unwrap_or(DEFAULT_WAIT_TIMEOUT)
+        .min(MAX_WAIT_TIMEOUT);
     now.checked_add(timeout).unwrap_or(now)
 }
 
@@ -7704,9 +8557,13 @@ fn encode_browser_thumbnail(bytes: &[u8]) -> Result<String, IpcError> {
         .map_err(|error| BrowserError::AutomationFailed(format!("thumbnail decode: {error}")))?;
     let thumbnail = image.thumbnail(208, 120);
     let mut png = std::io::Cursor::new(Vec::new());
-    thumbnail.write_to(&mut png, image::ImageFormat::Png)
+    thumbnail
+        .write_to(&mut png, image::ImageFormat::Png)
         .map_err(|error| BrowserError::AutomationFailed(format!("thumbnail encode: {error}")))?;
-    Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png.into_inner())))
+    Ok(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+    ))
 }
 
 #[tauri::command]
@@ -7717,8 +8574,12 @@ pub async fn cmd_browser_capture_thumbnail<R: tauri::Runtime>(
 ) -> Result<String, IpcError> {
     // The shared capture path preserves typed Unsupported refusals on other platforms.
     let snapshot = crate::browser::agent::page::capture(
-        &app, manager.inner(), &browser_id, SnapshotOptions::png().with_bounds(208, 120),
-    ).await?;
+        &app,
+        manager.inner(),
+        &browser_id,
+        SnapshotOptions::png().with_bounds(208, 120),
+    )
+    .await?;
     encode_browser_thumbnail(&snapshot.bytes)
 }
 
@@ -7731,7 +8592,9 @@ mod thumbnail_tests {
         let mut png = std::io::Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png).unwrap();
         let data = super::encode_browser_thumbnail(png.get_ref()).unwrap();
-        let bytes = base64::engine::general_purpose::STANDARD.decode(data.strip_prefix("data:image/png;base64,").unwrap()).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
         let decoded = image::load_from_memory(&bytes).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (208, 104));
         assert!(super::encode_browser_thumbnail(b"invalid").is_err());
@@ -7774,8 +8637,10 @@ pub async fn screenshot_browser_session<R: tauri::Runtime>(
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if crate::browser::agent::page::is_engine_tab(browser_id) {
         let source = crate::browser::agent::cef_backend::EngineSnapshotSource { browser_id };
-        return crate::browser::screenshot::take_browser_screenshot_with_source(&source, browser_id, target)
-            .await;
+        return crate::browser::screenshot::take_browser_screenshot_with_source(
+            &source, browser_id, target,
+        )
+        .await;
     }
     let state = manager.get_state(browser_id)?;
     crate::browser::screenshot::take_browser_screenshot(app, &state.webview_label, out_path).await
@@ -7784,7 +8649,10 @@ pub async fn screenshot_browser_session<R: tauri::Runtime>(
 /// For a target under the agent screenshot root: creates its folder owner-only and refuses it
 /// when the folder, once symlinks are resolved, is not inside the root, or when the file
 /// already exists (a planted link would redirect the write). Other targets pass untouched.
-fn confine_agent_screenshot(root: &std::path::Path, target: &std::path::Path) -> Result<(), IpcError> {
+fn confine_agent_screenshot(
+    root: &std::path::Path,
+    target: &std::path::Path,
+) -> Result<(), IpcError> {
     if !target.starts_with(root) {
         return Ok(());
     }
@@ -7794,7 +8662,9 @@ fn confine_agent_screenshot(root: &std::path::Path, target: &std::path::Path) ->
             format!("agent screenshot path {} {why}", target.display()),
         )
     };
-    let parent = target.parent().ok_or_else(|| refuse("has no folder".into()))?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| refuse("has no folder".into()))?;
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -7802,9 +8672,13 @@ fn confine_agent_screenshot(root: &std::path::Path, target: &std::path::Path) ->
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(parent).map_err(|error| refuse(format!("cannot be created: {error}")))?;
-    let real_root = std::fs::canonicalize(root).map_err(|error| refuse(format!("has no root: {error}")))?;
-    let real_parent = std::fs::canonicalize(parent).map_err(|error| refuse(format!("cannot be resolved: {error}")))?;
+    builder
+        .create(parent)
+        .map_err(|error| refuse(format!("cannot be created: {error}")))?;
+    let real_root =
+        std::fs::canonicalize(root).map_err(|error| refuse(format!("has no root: {error}")))?;
+    let real_parent = std::fs::canonicalize(parent)
+        .map_err(|error| refuse(format!("cannot be resolved: {error}")))?;
     if !real_parent.starts_with(&real_root) {
         return Err(refuse("leaves the agent screenshot folder".into()));
     }
@@ -7830,7 +8704,10 @@ async fn wait_engine_tab<R: tauri::Runtime>(
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(IpcError::new(IpcErrorCode::BrowserWaitTimeout, "browser wait condition timed out"));
+            return Err(IpcError::new(
+                IpcErrorCode::BrowserWaitTimeout,
+                "browser wait condition timed out",
+            ));
         }
         match crate::browser::agent::page::eval(app, manager, browser_id, script.clone()).await {
             Ok(raw) if parse_eval_boolean(&raw) => return Ok(()),
@@ -7839,7 +8716,10 @@ async fn wait_engine_tab<R: tauri::Runtime>(
             Err(BrowserError::NotFound(id)) => return Err(BrowserError::NotFound(id).into()),
             Err(_) => {}
         }
-        tokio::time::sleep(interval.min(deadline.saturating_duration_since(tokio::time::Instant::now()))).await;
+        tokio::time::sleep(
+            interval.min(deadline.saturating_duration_since(tokio::time::Instant::now())),
+        )
+        .await;
     }
 }
 
@@ -7895,7 +8775,13 @@ pub async fn cookies_browser_session<R: tauri::Runtime>(
     browser_id: &str,
     params: BrowserCookieParams<'_>,
 ) -> Result<Vec<crate::browser::model::BrowserCookieEntry>, IpcError> {
-    let BrowserCookieParams { action, name, value, domain, path } = params;
+    let BrowserCookieParams {
+        action,
+        name,
+        value,
+        domain,
+        path,
+    } = params;
     let state = manager.get_state(browser_id)?;
     // Built for every engine: it is also what checks the action and every cookie part.
     let script = build_cookie_script(action, name, value, domain, path)
@@ -7925,7 +8811,11 @@ pub async fn cookies_browser_session<R: tauri::Runtime>(
         }
         // No urls: the cookies of the page the tab shows now, HttpOnly ones included.
         let cookies = cef_backend::cookies(browser_id, &[]).await?;
-        return Ok(filter_cookie_entries(action, name, cookie_entries(&cookies)));
+        return Ok(filter_cookie_entries(
+            action,
+            name,
+            cookie_entries(&cookies),
+        ));
     }
     let webview = app
         .get_webview(&state.webview_label)
@@ -7933,26 +8823,42 @@ pub async fn cookies_browser_session<R: tauri::Runtime>(
     if !reads {
         // Writes stay page scripts: they set what the page itself could set.
         let raw = eval_webview(webview, script).await?;
-        return Ok(filter_cookie_entries(action, name, parse_document_cookie(&raw)));
+        return Ok(filter_cookie_entries(
+            action,
+            name,
+            parse_document_cookie(&raw),
+        ));
     }
     // Reads come from the webview's cookie store, so HttpOnly cookies are listed too. Its
     // getter blocks on the main thread and deadlocks a synchronous command on Windows.
     let url = tauri::Url::parse(state.url.trim()).map_err(|error| {
-        IpcError::new(IpcErrorCode::InvalidArgument, format!("the tab's url `{}` is not valid: {error}", state.url))
+        IpcError::new(
+            IpcErrorCode::InvalidArgument,
+            format!("the tab's url `{}` is not valid: {error}", state.url),
+        )
     })?;
     let page_url = state.url.clone();
     let cookies = crate::ipc::run_blocking(move || {
         webview_cookies_for_url(&webview, url).map_err(|error| {
-            IpcError::new(IpcErrorCode::InternalError, format!("failed to read cookies for {page_url}: {error}"))
+            IpcError::new(
+                IpcErrorCode::InternalError,
+                format!("failed to read cookies for {page_url}: {error}"),
+            )
         })
     })
     .await?;
-    Ok(filter_cookie_entries(action, name, cookie_entries(&cookies)))
+    Ok(filter_cookie_entries(
+        action,
+        name,
+        cookie_entries(&cookies),
+    ))
 }
 
 /// The name and value of each cookie a store returned; a cookie with no name is skipped, as
 /// `cookie_header_from_cookies` skips it.
-fn cookie_entries(cookies: &[cookie::Cookie<'static>]) -> Vec<crate::browser::model::BrowserCookieEntry> {
+fn cookie_entries(
+    cookies: &[cookie::Cookie<'static>],
+) -> Vec<crate::browser::model::BrowserCookieEntry> {
     cookies
         .iter()
         .filter(|cookie| !cookie.name().trim().is_empty())
@@ -7994,7 +8900,15 @@ pub async fn storage_browser_session_extended<R: tauri::Runtime>(
     browser_id: &str,
     params: BrowserStorageParams<'_>,
 ) -> Result<Option<String>, IpcError> {
-    let BrowserStorageParams { kind, action, key, value, clear_all, url, domain } = params;
+    let BrowserStorageParams {
+        kind,
+        action,
+        key,
+        value,
+        clear_all,
+        url,
+        domain,
+    } = params;
     let script = build_storage_script_extended(kind, action, key, value, clear_all, url, domain)
         .map_err(|e| IpcError::new(IpcErrorCode::InvalidArgument, e))?;
     let raw = crate::browser::agent::page::eval(app, manager, browser_id, script).await?;
@@ -8090,7 +9004,13 @@ pub async fn save_browser_state_session<R: tauri::Runtime>(
         .map(|c| crate::browser::state_cookies::PersistedCookie::from_cookie(&c))
         .collect::<Vec<_>>();
 
-    let raw = crate::browser::agent::page::eval(app, manager, browser_id, BROWSER_DUMP_STATE_SCRIPT.to_string()).await?;
+    let raw = crate::browser::agent::page::eval(
+        app,
+        manager,
+        browser_id,
+        BROWSER_DUMP_STATE_SCRIPT.to_string(),
+    )
+    .await?;
     let unquoted: String = serde_json::from_str(&raw).unwrap_or(raw);
     let dump: BrowserDumpResult = serde_json::from_str(&unquoted).map_err(|e| {
         IpcError::new(
@@ -8115,10 +9035,7 @@ pub async fn save_browser_state_session<R: tauri::Runtime>(
     })?;
 
     let path = std::path::PathBuf::from(out_path);
-    crate::ipc::run_blocking::<(), _>(move || {
-        write_browser_state_file(&path, &json_bytes)
-    })
-    .await?;
+    crate::ipc::run_blocking::<(), _>(move || write_browser_state_file(&path, &json_bytes)).await?;
 
     Ok(out_path.to_string())
 }
@@ -8237,7 +9154,12 @@ pub async fn load_browser_state_session<R: tauri::Runtime>(
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         None => {
             for cookie in &persistent_state.cookies {
-                crate::browser::agent::cef_backend::set_cookie(browser_id, cookie, &persistent_state.url).await?;
+                crate::browser::agent::cef_backend::set_cookie(
+                    browser_id,
+                    cookie,
+                    &persistent_state.url,
+                )
+                .await?;
             }
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -8569,10 +9491,9 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
                         .manager
                         .get_webview_label(&ctx.browser_id)
                         .map_err(|e| ipc_to_remote(e.into()))?;
-                    let webview = self
-                        .app
-                        .get_webview(&label)
-                        .ok_or_else(|| ipc_to_remote(BrowserError::WebviewNotFound(label).into()))?;
+                    let webview = self.app.get_webview(&label).ok_or_else(|| {
+                        ipc_to_remote(BrowserError::WebviewNotFound(label).into())
+                    })?;
                     let state = self
                         .manager
                         .begin_reload(&ctx.browser_id)
@@ -8610,7 +9531,9 @@ impl<R: tauri::Runtime> crate::remote::browser_backend::BrowserCommandExecutor
                         .unwrap_or((None, 1.0, 1));
                     if let Some(expected_vp) = expected_viewport_revision(p)? {
                         if expected_vp != current_vp_rev {
-                            return Err(RemoteBrowserError::StaleFrame("viewport revision changed since frame capture".into()));
+                            return Err(RemoteBrowserError::StaleFrame(
+                                "viewport revision changed since frame capture".into(),
+                            ));
                         }
                     }
 
@@ -8989,7 +9912,9 @@ fn ipc_to_remote(e: IpcError) -> crate::remote::browser_backend::RemoteBrowserEr
         IpcErrorCode::BrowserWaitTimeout => RemoteBrowserError::WaitTimeout,
         IpcErrorCode::BrowserHostUnavailable => RemoteBrowserError::Unavailable(e.message),
         // The dialog's type and text ride in the details the local error was built with.
-        IpcErrorCode::BrowserDialogBlocking => RemoteBrowserError::dialog_blocking(e.details.as_ref()),
+        IpcErrorCode::BrowserDialogBlocking => {
+            RemoteBrowserError::dialog_blocking(e.details.as_ref())
+        }
         _ => RemoteBrowserError::ExecutionFailed(e.message),
     }
 }
@@ -9033,7 +9958,9 @@ fn point_click_decode_error_to_remote(
     use crate::browser::remote_input::ActionDecodeError;
     use crate::remote::browser_backend::RemoteBrowserError;
     match e {
-        ActionDecodeError::Refused(input_err) => RemoteBrowserError::InputRefused(input_err.explanation()),
+        ActionDecodeError::Refused(input_err) => {
+            RemoteBrowserError::InputRefused(input_err.explanation())
+        }
         ActionDecodeError::NotFound(message) => RemoteBrowserError::TargetNotFound(message),
         ActionDecodeError::Failed(message) | ActionDecodeError::Malformed(message) => {
             RemoteBrowserError::ExecutionFailed(message)
@@ -9287,7 +10214,9 @@ mod r6_fill_tests {
             RemoteBrowserError::ExecutionFailed(_)
         ));
         assert!(matches!(
-            fill_decode_error_to_remote(ActionDecodeError::Failed("no active element to fill".into())),
+            fill_decode_error_to_remote(ActionDecodeError::Failed(
+                "no active element to fill".into()
+            )),
             RemoteBrowserError::ExecutionFailed(_)
         ));
         assert!(matches!(
@@ -9316,7 +10245,9 @@ mod r6_fill_tests {
 
     #[test]
     fn selector_click_missing_target_maps_to_target_not_found() {
-        use crate::browser::remote_input::{build_selector_click_script, decode_point_click_result};
+        use crate::browser::remote_input::{
+            build_selector_click_script, decode_point_click_result,
+        };
         use crate::remote::browser_backend::RemoteBrowserError;
         let script = build_selector_click_script(r##""#btn""##);
         assert!(
@@ -9358,7 +10289,11 @@ mod r6_fill_tests {
                 visible: Some(true),
             })
             .unwrap();
-        assert!(crate::browser::popup::link(&popup.browser_id, "b-popup-nav-opener", "h1"));
+        assert!(crate::browser::popup::link(
+            &popup.browser_id,
+            "b-popup-nav-opener",
+            "h1"
+        ));
         let _webview = open_mock_webview(&app, &popup.webview_label);
         let refused = navigate_linked_popup(
             app.handle(),
@@ -9368,12 +10303,27 @@ mod r6_fill_tests {
             "file:///tmp/x.html",
         )
         .await;
-        assert!(refused.is_err(), "a page must not load file:// into its popup");
-        assert_eq!(manager.get_state(&popup.browser_id).unwrap().url, "https://example.com/");
-        navigate_linked_popup(app.handle(), &manager, "b-popup-nav-opener", "h1", "https://example.org/cb")
-            .await
-            .expect("http(s) popup navigation is allowed");
-        assert_eq!(manager.get_state(&popup.browser_id).unwrap().url, "https://example.org/cb");
+        assert!(
+            refused.is_err(),
+            "a page must not load file:// into its popup"
+        );
+        assert_eq!(
+            manager.get_state(&popup.browser_id).unwrap().url,
+            "https://example.com/"
+        );
+        navigate_linked_popup(
+            app.handle(),
+            &manager,
+            "b-popup-nav-opener",
+            "h1",
+            "https://example.org/cb",
+        )
+        .await
+        .expect("http(s) popup navigation is allowed");
+        assert_eq!(
+            manager.get_state(&popup.browser_id).unwrap().url,
+            "https://example.org/cb"
+        );
         crate::browser::popup::unlink(&popup.browser_id);
     }
 
@@ -9427,9 +10377,14 @@ mod r6_fill_tests {
             "remote navigate to a malformed URL must be InvalidRequest, got {malformed:?}"
         );
         // Local callers keep the local policy.
-        navigate_browser_session(app.handle(), &manager, &state.browser_id, "file:///tmp/x.html")
-            .await
-            .expect("local navigate keeps the local file policy");
+        navigate_browser_session(
+            app.handle(),
+            &manager,
+            &state.browser_id,
+            "file:///tmp/x.html",
+        )
+        .await
+        .expect("local navigate keeps the local file policy");
     }
 
     #[tokio::test]
@@ -9451,9 +10406,14 @@ mod r6_fill_tests {
             })
             .unwrap();
         let before = manager.get_state(&state.browser_id).unwrap();
-        let err = navigate_browser_session(app.handle(), &manager, &state.browser_id, "https://example.org/")
-            .await
-            .expect_err("navigation without a webview must fail");
+        let err = navigate_browser_session(
+            app.handle(),
+            &manager,
+            &state.browser_id,
+            "https://example.org/",
+        )
+        .await
+        .expect_err("navigation without a webview must fail");
         assert_eq!(err.code, IpcErrorCode::WebviewNotFound);
         let after = manager.get_state(&state.browser_id).unwrap();
         assert_eq!(after.url, before.url);
@@ -9485,7 +10445,9 @@ mod r6_fill_tests {
             &handle,
             &manager,
             &state.browser_id,
-            crate::browser::model::BrowserWaitCondition::Selector { selector: "#never".into() },
+            crate::browser::model::BrowserWaitCondition::Selector {
+                selector: "#never".into(),
+            },
             Some(std::time::Duration::from_secs(60)),
         ));
         // The mock runtime drops every eval callback, so each poll's eval fails at once; with
@@ -9508,7 +10470,10 @@ mod r6_fill_tests {
         let app = tauri::test::mock_builder()
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("mock app");
-        assert!(app.get_window("main").is_none(), "the mock app has no main window");
+        assert!(
+            app.get_window("main").is_none(),
+            "the mock app has no main window"
+        );
         let manager = Arc::new(BrowserManager::new());
         let err = create_browser_session(
             app.handle(),
@@ -9528,7 +10493,10 @@ mod r6_fill_tests {
         .expect_err("creation without a main window must fail");
         assert_eq!(err.code, IpcErrorCode::BrowserCreateFailed);
         assert!(manager.get_state("b-no-main").is_err());
-        assert!(!CREATED_SESSION_IDS.lock().iter().any(|id| id == "b-no-main"));
+        assert!(!CREATED_SESSION_IDS
+            .lock()
+            .iter()
+            .any(|id| id == "b-no-main"));
     }
 
     #[tokio::test]
@@ -9692,14 +10660,23 @@ mod r6_fill_tests {
     fn ipc_errors_map_to_remote_errors_by_code() {
         use crate::remote::browser_backend::RemoteBrowserError;
         let map = |code| ipc_to_remote(IpcError::new(code, "m"));
-        assert!(matches!(map(IpcErrorCode::BrowserNotFound), RemoteBrowserError::NotFound(_)));
-        assert!(matches!(map(IpcErrorCode::WebviewNotFound), RemoteBrowserError::NotFound(_)));
+        assert!(matches!(
+            map(IpcErrorCode::BrowserNotFound),
+            RemoteBrowserError::NotFound(_)
+        ));
+        assert!(matches!(
+            map(IpcErrorCode::WebviewNotFound),
+            RemoteBrowserError::NotFound(_)
+        ));
         // Neither is a lease revocation, so neither may be Forbidden (BROWSER_FORBIDDEN drops it).
         assert!(matches!(
             map(IpcErrorCode::BrowserUrlSchemeDenied),
             RemoteBrowserError::SchemeDenied(_)
         ));
-        assert!(matches!(map(IpcErrorCode::BrowserStaleRef), RemoteBrowserError::StaleRef(_)));
+        assert!(matches!(
+            map(IpcErrorCode::BrowserStaleRef),
+            RemoteBrowserError::StaleRef(_)
+        ));
         assert!(matches!(
             map(IpcErrorCode::BrowserAutomationSnapshotStale),
             RemoteBrowserError::StaleRef(_)
@@ -9712,7 +10689,10 @@ mod r6_fill_tests {
             map(IpcErrorCode::BrowserInvalidReference),
             RemoteBrowserError::TargetNotFound(_)
         ));
-        assert!(matches!(map(IpcErrorCode::BrowserWaitTimeout), RemoteBrowserError::WaitTimeout));
+        assert!(matches!(
+            map(IpcErrorCode::BrowserWaitTimeout),
+            RemoteBrowserError::WaitTimeout
+        ));
         assert!(matches!(
             map(IpcErrorCode::BrowserAutomationFailed),
             RemoteBrowserError::ExecutionFailed(_)
@@ -9723,7 +10703,10 @@ mod r6_fill_tests {
         });
         assert_eq!(
             ipc_to_remote(blocked),
-            RemoteBrowserError::DialogBlocking { kind: "confirm".into(), message: "Leave?".into() }
+            RemoteBrowserError::DialogBlocking {
+                kind: "confirm".into(),
+                message: "Leave?".into()
+            }
         );
     }
 
@@ -9814,7 +10797,10 @@ mod r6_fill_tests {
             script.contains(r#"key: "a","#),
             "must dispatch the trimmed key that was validated, got {script}"
         );
-        assert!(!script.contains(r#"" a ""#), "raw padded key must not be dispatched");
+        assert!(
+            !script.contains(r#"" a ""#),
+            "raw padded key must not be dispatched"
+        );
         assert!(remote_keypress_script("\u{1b}").is_err());
     }
 
@@ -9857,7 +10843,10 @@ mod r6_fill_tests {
     #[test]
     fn viewport_revision_fence_refuses_unparseable_values() {
         use crate::remote::browser_backend::RemoteBrowserError;
-        assert_eq!(expected_viewport_revision(&serde_json::json!({})).unwrap(), None);
+        assert_eq!(
+            expected_viewport_revision(&serde_json::json!({})).unwrap(),
+            None
+        );
         assert_eq!(
             expected_viewport_revision(&serde_json::json!({ "viewportRevision": "7" })).unwrap(),
             Some(7)
@@ -9866,7 +10855,11 @@ mod r6_fill_tests {
             expected_viewport_revision(&serde_json::json!({ "viewport_revision": 9 })).unwrap(),
             Some(9)
         );
-        for bad in [serde_json::json!("abc"), serde_json::json!(-1), serde_json::json!(1.5)] {
+        for bad in [
+            serde_json::json!("abc"),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+        ] {
             assert!(matches!(
                 expected_viewport_revision(&serde_json::json!({ "viewportRevision": bad })),
                 Err(RemoteBrowserError::InvalidRequest(_))
@@ -9902,7 +10895,9 @@ mod r6_fill_tests {
         };
         let tracked = |id: &str| CREATED_SESSION_IDS.lock().iter().any(|t| t == id);
 
-        let failed = manager.register_session(request("b-profile-dir-fail")).unwrap();
+        let failed = manager
+            .register_session(request("b-profile-dir-fail"))
+            .unwrap();
         record_session_created(&failed.browser_id);
         let res: Result<(), BrowserError> = discard_session_on_error(
             &manager,
@@ -9913,9 +10908,12 @@ mod r6_fill_tests {
         assert!(manager.get_state(&failed.browser_id).is_err());
         assert!(!tracked(&failed.browser_id));
 
-        let kept = manager.register_session(request("b-profile-dir-ok")).unwrap();
+        let kept = manager
+            .register_session(request("b-profile-dir-ok"))
+            .unwrap();
         record_session_created(&kept.browser_id);
-        let ok: Result<u8, BrowserError> = discard_session_on_error(&manager, &kept.browser_id, Ok(1));
+        let ok: Result<u8, BrowserError> =
+            discard_session_on_error(&manager, &kept.browser_id, Ok(1));
         assert_eq!(ok, Ok(1));
         assert!(manager.get_state(&kept.browser_id).is_ok());
         assert!(tracked(&kept.browser_id));
@@ -9937,7 +10935,8 @@ mod r6_fill_tests {
         // In daemon mode without transport or PureGuiMode flag, reclaim MUST be rejected!
         let res = cmd_browser_remote_reclaim(app.handle().clone()).await;
         assert_eq!(
-            res.expect_err("Must reject missing DaemonReclaimTransport in daemon mode").code,
+            res.expect_err("Must reject missing DaemonReclaimTransport in daemon mode")
+                .code,
             IpcErrorCode::BrowserHostUnavailable
         );
     }
@@ -10046,14 +11045,15 @@ mod popup_handle_tests {
         let handle_id = "p1";
 
         // Register listener BEFORE calling close_linked_popup to capture the emitted close event
-        let (event_tx, mut event_rx) =
-            tokio::sync::mpsc::unbounded_channel::<crate::browser::model::BrowserCloseRequestedPayload>();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<
+            crate::browser::model::BrowserCloseRequestedPayload,
+        >();
         app.listen(
             crate::browser::guest::BROWSER_CLOSE_REQUESTED_EVENT,
             move |event: tauri::Event| {
-                let payload = serde_json::from_str::<crate::browser::model::BrowserCloseRequestedPayload>(
-                    event.payload(),
-                )
+                let payload = serde_json::from_str::<
+                    crate::browser::model::BrowserCloseRequestedPayload,
+                >(event.payload())
                 .expect("close event payload must deserialize to BrowserCloseRequestedPayload");
                 event_tx
                     .send(payload)
@@ -10112,11 +11112,16 @@ mod popup_handle_tests {
         close_linked_popup(app.handle(), &manager, opener_id, handle_id).await;
 
         // Pending close is recorded:
-        assert!(crate::browser::popup::is_pending_close(opener_id, handle_id));
+        assert!(crate::browser::popup::is_pending_close(
+            opener_id, handle_id
+        ));
 
         // When late creation attempts to link, it is rejected:
         let linked = crate::browser::popup::link("browser-popup-late", opener_id, handle_id);
-        assert!(!linked, "late creation must be rejected when pending close exists");
+        assert!(
+            !linked,
+            "late creation must be rejected when pending close exists"
+        );
 
         // The link registry does NOT register the late popup:
         assert_eq!(
@@ -10149,17 +11154,23 @@ mod popup_handle_tests {
             })
             .unwrap();
         crate::browser::popup::record_pending_close(&opener.browser_id, "never-created");
-        assert!(crate::browser::popup::link("browser-popup-orphan", &opener.browser_id, "p1"));
+        assert!(crate::browser::popup::link(
+            "browser-popup-orphan",
+            &opener.browser_id,
+            "p1"
+        ));
 
         close_browser_session(app.handle(), &manager, &opener.browser_id, None)
             .await
             .expect("close the opener");
 
-        assert!(!crate::browser::popup::is_pending_close(&opener.browser_id, "never-created"));
+        assert!(!crate::browser::popup::is_pending_close(
+            &opener.browser_id,
+            "never-created"
+        ));
         assert_eq!(crate::browser::popup::lookup("browser-popup-orphan"), None);
         crate::browser::popup::clear_all();
     }
-
 }
 
 #[cfg(test)]
@@ -10178,7 +11189,9 @@ mod desktop_reclaim_tests {
     /// Leases `browser_id` to an agent, so a later refusal proves the desktop reclaimed it.
     fn leased(browser_id: &str) -> String {
         assert!(
-            lease_tab_for_test(browser_id).expect("agent takes the lease").is_some(),
+            lease_tab_for_test(browser_id)
+                .expect("agent takes the lease")
+                .is_some(),
             "the agent holds the tab before the desktop command"
         );
         browser_id.to_string()
@@ -10246,7 +11259,9 @@ mod desktop_reclaim_tests {
         let request = BrowserAutomationRequest {
             browser_id: act.clone(),
             generation: 0,
-            action: BrowserAutomationAction::Click { reference: "e1".into() },
+            action: BrowserAutomationAction::Click {
+                reference: "e1".into(),
+            },
             postcondition: None,
         };
         let _ = cmd_browser_automation_act(handle.clone(), app.state(), request).await;
@@ -10254,7 +11269,10 @@ mod desktop_reclaim_tests {
     }
 }
 
-#[cfg(all(test, any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    test,
+    any(target_os = "windows", target_os = "macos", target_os = "linux")
+))]
 mod engine_reload_tests {
     use super::*;
 
@@ -10280,7 +11298,9 @@ mod engine_reload_tests {
                 visible: None,
             })
             .expect("register");
-        manager.set_engine(browser_id, crate::browser::BrowserEngine::Chromium).expect("engine");
+        manager
+            .set_engine(browser_id, crate::browser::BrowserEngine::Chromium)
+            .expect("engine");
     }
 
     /// A Chromium close names the session its window was opened for, so the UI can tell a late
@@ -10295,9 +11315,12 @@ mod engine_reload_tests {
         crate::browser::cef_engine::fake::opened_tab("close-seq-profile", "close-seq", live + 7);
         let (sender, closes) = std::sync::mpsc::channel::<String>();
         let sender = std::sync::Mutex::new(sender);
-        app.listen_any(crate::browser::guest::BROWSER_CLOSE_REQUESTED_EVENT, move |event| {
-            let _ = sender.lock().unwrap().send(event.payload().to_string());
-        });
+        app.listen_any(
+            crate::browser::guest::BROWSER_CLOSE_REQUESTED_EVENT,
+            move |event| {
+                let _ = sender.lock().unwrap().send(event.payload().to_string());
+            },
+        );
         let sink = cef_event_sink(app.handle().clone(), Arc::clone(&manager));
         sink(
             "close-seq-profile",
@@ -10306,8 +11329,12 @@ mod engine_reload_tests {
                 reason: crate::browser::cef_engine::ClosedReason::Page,
             },
         );
-        let payload: serde_json::Value =
-            serde_json::from_str(&closes.recv_timeout(std::time::Duration::from_secs(5)).expect("close event")).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(
+            &closes
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("close event"),
+        )
+        .unwrap();
         assert_eq!(payload["sessionSequence"], live + 7);
         crate::browser::cef_engine::fake::remove("close-seq-profile");
     }
@@ -10324,16 +11351,35 @@ mod engine_reload_tests {
         assert!(!crate::browser::cef_engine::is_cef_tab("late-close"));
         let (sender, closes) = std::sync::mpsc::channel::<String>();
         let sender = std::sync::Mutex::new(sender);
-        app.listen_any(crate::browser::guest::BROWSER_CLOSE_REQUESTED_EVENT, move |event| {
-            let _ = sender.lock().unwrap().send(event.payload().to_string());
-        });
+        app.listen_any(
+            crate::browser::guest::BROWSER_CLOSE_REQUESTED_EVENT,
+            move |event| {
+                let _ = sender.lock().unwrap().send(event.payload().to_string());
+            },
+        );
         let sink = cef_event_sink(app.handle().clone(), Arc::clone(&manager));
-        for reason in [crate::browser::cef_engine::ClosedReason::Page, crate::browser::cef_engine::ClosedReason::EngineExited] {
-            sink("late-close-profile", crate::browser::cef_engine::Event::Closed { tab: "late-close".into(), reason });
+        for reason in [
+            crate::browser::cef_engine::ClosedReason::Page,
+            crate::browser::cef_engine::ClosedReason::EngineExited,
+        ] {
+            sink(
+                "late-close-profile",
+                crate::browser::cef_engine::Event::Closed {
+                    tab: "late-close".into(),
+                    reason,
+                },
+            );
         }
-        let payload: serde_json::Value =
-            serde_json::from_str(&closes.recv_timeout(std::time::Duration::from_secs(5)).expect("close event")).unwrap();
-        assert_eq!(payload["reason"], "engineExited", "the page close emitted nothing");
+        let payload: serde_json::Value = serde_json::from_str(
+            &closes
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("close event"),
+        )
+        .unwrap();
+        assert_eq!(
+            payload["reason"], "engineExited",
+            "the page close emitted nothing"
+        );
     }
 
     /// F_links D5: over the popup cap the engine window is closed even when the engine refuses
@@ -10350,17 +11396,32 @@ mod engine_reload_tests {
             Arc::new(move |line: &str| {
                 seen.lock().push(line.to_string());
                 let refuse = line.starts_with("adopt ");
-                Some(if refuse { vec![crate::browser::cef_engine::fake::REFUSE.to_string()] } else { Vec::new() })
+                Some(if refuse {
+                    vec![crate::browser::cef_engine::fake::REFUSE.to_string()]
+                } else {
+                    Vec::new()
+                })
             }),
         );
         let now = std::time::Instant::now();
         for _ in 0..crate::browser::manager::POPUP_RATE_CAP {
             assert!(manager.admit_popup_open("capped-opener", now));
         }
-        adopt_cef_popup(app.handle(), &manager, "capped-profile", 7, "https://a.test/".into(), None, Some("capped-opener"));
+        adopt_cef_popup(
+            app.handle(),
+            &manager,
+            "capped-profile",
+            7,
+            "https://a.test/".into(),
+            None,
+            Some("capped-opener"),
+        );
         crate::browser::cef_engine::fake::remove("capped-profile");
         let tab = "popup-discarded-capped-profile-7";
-        assert_eq!(*lines.lock(), [format!("adopt {tab} 7"), format!("close {tab}")]);
+        assert_eq!(
+            *lines.lock(),
+            [format!("adopt {tab} 7"), format!("close {tab}")]
+        );
         assert!(!crate::browser::cef_engine::is_cef_tab(tab));
     }
 
@@ -10368,11 +11429,17 @@ mod engine_reload_tests {
     fn only_a_chromium_tab_missing_from_its_engine_is_gone() {
         let app = mock_app();
         engine_session(&app, "gone-check");
-        let state = app.state::<Arc<BrowserManager>>().get_state("gone-check").unwrap();
+        let state = app
+            .state::<Arc<BrowserManager>>()
+            .get_state("gone-check")
+            .unwrap();
         assert!(is_engine_tab_gone(&state, false, false));
         assert!(!is_engine_tab_gone(&state, true, false));
         assert!(!is_engine_tab_gone(&state, false, true));
-        let webkit = BrowserState { engine: crate::browser::BrowserEngine::default(), ..state };
+        let webkit = BrowserState {
+            engine: crate::browser::BrowserEngine::default(),
+            ..state
+        };
         assert!(!is_engine_tab_gone(&webkit, false, false));
     }
 
@@ -10384,7 +11451,10 @@ mod engine_reload_tests {
         use std::cell::Cell;
         let app = mock_app();
         engine_session(&app, "race-check");
-        let state = app.state::<Arc<BrowserManager>>().get_state("race-check").unwrap();
+        let state = app
+            .state::<Arc<BrowserManager>>()
+            .get_state("race-check")
+            .unwrap();
         // The open finishes right after the first read: before it, the tab is opening and not
         // served; after it, served and no longer opening. Read the other way round, both
         // flags come back false.
@@ -10394,8 +11464,12 @@ mod engine_reload_tests {
             reads.set(n + 1);
             n
         };
-        let (opening, is_cef_tab) = sample_engine_tab_with(|| next_read() == 0, || next_read() >= 1);
-        assert!(!is_engine_tab_gone(&state, is_cef_tab, opening), "opening={opening} served={is_cef_tab}");
+        let (opening, is_cef_tab) =
+            sample_engine_tab_with(|| next_read() == 0, || next_read() >= 1);
+        assert!(
+            !is_engine_tab_gone(&state, is_cef_tab, opening),
+            "opening={opening} served={is_cef_tab}"
+        );
     }
 
     /// N3: a tab whose open is still running is not gone, so a reload or navigate in that
@@ -10404,8 +11478,12 @@ mod engine_reload_tests {
     fn a_tab_being_opened_is_not_gone() {
         let app = mock_app();
         engine_session(&app, "opening-check");
-        let state = app.state::<Arc<BrowserManager>>().get_state("opening-check").unwrap();
-        let opening = crate::browser::cef_engine::begin_opening("opening-check").expect("first open");
+        let state = app
+            .state::<Arc<BrowserManager>>()
+            .get_state("opening-check")
+            .unwrap();
+        let opening =
+            crate::browser::cef_engine::begin_opening("opening-check").expect("first open");
         let (now_opening, is_cef_tab) = sample_engine_tab("opening-check");
         assert!(!is_engine_tab_gone(&state, is_cef_tab, now_opening));
         drop(opening);
@@ -10426,24 +11504,48 @@ mod engine_reload_tests {
         let open = async {
             let state = manager.get_state("reopen-ok")?;
             let (opening, is_cef_tab) = sample_engine_tab("reopen-ok");
-            assert!(!is_engine_tab_gone(&state, is_cef_tab, opening), "not gone while its open runs");
-            let second = reopen_engine_tab_with(app.handle(), &manager, "reopen-ok", "https://example.com/", async {
-                second_open_ran.store(true, Ordering::SeqCst);
-                Ok::<(), IpcError>(())
-            });
-            second.await.expect("the running open serves the second load");
-            crate::browser::cef_engine::fake::install("reopen-ok-profile", &["reopen-ok"], Arc::new(|_| Some(Vec::new())));
+            assert!(
+                !is_engine_tab_gone(&state, is_cef_tab, opening),
+                "not gone while its open runs"
+            );
+            let second = reopen_engine_tab_with(
+                app.handle(),
+                &manager,
+                "reopen-ok",
+                "https://example.com/",
+                async {
+                    second_open_ran.store(true, Ordering::SeqCst);
+                    Ok::<(), IpcError>(())
+                },
+            );
+            second
+                .await
+                .expect("the running open serves the second load");
+            crate::browser::cef_engine::fake::install(
+                "reopen-ok-profile",
+                &["reopen-ok"],
+                Arc::new(|_| Some(Vec::new())),
+            );
             Ok::<(), IpcError>(())
         };
-        reopen_engine_tab_with(app.handle(), &manager, "reopen-ok", "https://example.com/", open)
-            .await
-            .expect("reopened");
+        reopen_engine_tab_with(
+            app.handle(),
+            &manager,
+            "reopen-ok",
+            "https://example.com/",
+            open,
+        )
+        .await
+        .expect("reopened");
         assert!(!second_open_ran.load(Ordering::SeqCst), "one open per tab");
         assert!(crate::browser::cef_engine::is_cef_tab("reopen-ok"));
         assert!(!crate::browser::cef_engine::is_opening("reopen-ok"));
         let state = manager.get_state("reopen-ok").unwrap();
         assert!(!is_engine_tab_gone(&state, true, false));
-        assert!(state.loading, "the reopened tab's engine reports the load's end");
+        assert!(
+            state.loading,
+            "the reopened tab's engine reports the load's end"
+        );
         assert_eq!(state.load_error, None);
         crate::browser::cef_engine::fake::remove("reopen-ok-profile");
     }
@@ -10459,11 +11561,22 @@ mod engine_reload_tests {
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen = Arc::clone(&lines);
         let open = async {
-            cmd_browser_navigate(app.handle().clone(), app.state(), "opening-nav".into(), "https://example.com/next".into())
-                .await
-                .expect("a tab being opened takes the navigation");
-            assert_eq!(manager.get_state("opening-nav")?.url, "https://example.com/next");
-            assert!(lines.lock().is_empty(), "nothing reaches the engine before it holds the tab");
+            cmd_browser_navigate(
+                app.handle().clone(),
+                app.state(),
+                "opening-nav".into(),
+                "https://example.com/next".into(),
+            )
+            .await
+            .expect("a tab being opened takes the navigation");
+            assert_eq!(
+                manager.get_state("opening-nav")?.url,
+                "https://example.com/next"
+            );
+            assert!(
+                lines.lock().is_empty(),
+                "nothing reaches the engine before it holds the tab"
+            );
             // R4 defect 3: the engine reports the page the open started with (its address and
             // load end) before the queued navigation runs.
             manager.update_navigation_state(
@@ -10485,16 +11598,28 @@ mod engine_reload_tests {
             );
             Ok::<(), IpcError>(())
         };
-        reopen_engine_tab_with(app.handle(), &manager, "opening-nav", "https://example.com/", open)
-            .await
-            .expect("opened");
-        assert_eq!(*lines.lock(), ["navigate opening-nav https://example.com/next".to_string()]);
+        reopen_engine_tab_with(
+            app.handle(),
+            &manager,
+            "opening-nav",
+            "https://example.com/",
+            open,
+        )
+        .await
+        .expect("opened");
+        assert_eq!(
+            *lines.lock(),
+            ["navigate opening-nav https://example.com/next".to_string()]
+        );
         assert!(!crate::browser::cef_engine::is_opening("opening-nav"));
         let after_open = manager.get_state("opening-nav").unwrap();
         // The queued navigation's load is its own: an agent waiting for it is not handed the
         // opened page's finished load.
         assert_eq!(after_open.url, "https://example.com/next");
-        assert!(after_open.loading, "the queued navigation's load is still running");
+        assert!(
+            after_open.loading,
+            "the queued navigation's load is still running"
+        );
         crate::browser::cef_engine::fake::remove("opening-nav-profile");
 
         use crate::browser::cef_engine::Event;
@@ -10504,9 +11629,14 @@ mod engine_reload_tests {
         engine_session(&app, "opening-fast");
         let sink = cef_event_sink(app.handle().clone(), Arc::clone(&manager));
         let open = async {
-            cmd_browser_navigate(app.handle().clone(), app.state(), "opening-fast".into(), "https://example.com/fast".into())
-                .await
-                .expect("navigate");
+            cmd_browser_navigate(
+                app.handle().clone(),
+                app.state(),
+                "opening-fast".into(),
+                "https://example.com/fast".into(),
+            )
+            .await
+            .expect("navigate");
             crate::browser::cef_engine::fake::install(
                 "opening-fast-profile",
                 &["opening-fast"],
@@ -10515,7 +11645,16 @@ mod engine_reload_tests {
                         for loading in [true, false] {
                             let tab = "opening-fast".to_string();
                             let url = Some("https://example.com/fast".to_string());
-                            sink("opening-fast-profile", Event::Loading { tab, loading, can_go_back: true, can_go_forward: false, url });
+                            sink(
+                                "opening-fast-profile",
+                                Event::Loading {
+                                    tab,
+                                    loading,
+                                    can_go_back: true,
+                                    can_go_forward: false,
+                                    url,
+                                },
+                            );
                         }
                     }
                     Some(Vec::new())
@@ -10523,13 +11662,22 @@ mod engine_reload_tests {
             );
             Ok::<(), IpcError>(())
         };
-        reopen_engine_tab_with(app.handle(), &manager, "opening-fast", "https://example.com/", open)
-            .await
-            .expect("opened");
+        reopen_engine_tab_with(
+            app.handle(),
+            &manager,
+            "opening-fast",
+            "https://example.com/",
+            open,
+        )
+        .await
+        .expect("opened");
         let fast = manager.get_state("opening-fast").unwrap();
         assert_eq!(fast.url, "https://example.com/fast");
         // Not loading means the watchdog has nothing to expire, so no Timeout follows.
-        assert!(!fast.loading, "the queued page's own load end ended its load");
+        assert!(
+            !fast.loading,
+            "the queued page's own load end ended its load"
+        );
         assert_eq!(fast.load_error, None);
         assert_eq!(fast.load_error_code, None);
         crate::browser::cef_engine::fake::remove("opening-fast-profile");
@@ -10538,9 +11686,14 @@ mod engine_reload_tests {
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen = Arc::clone(&lines);
         let open = async {
-            cmd_browser_navigate(app.handle().clone(), app.state(), "opening-same".into(), "https://example.com/".into())
-                .await
-                .expect("navigate");
+            cmd_browser_navigate(
+                app.handle().clone(),
+                app.state(),
+                "opening-same".into(),
+                "https://example.com/".into(),
+            )
+            .await
+            .expect("navigate");
             crate::browser::cef_engine::fake::install(
                 "opening-same-profile",
                 &["opening-same"],
@@ -10551,9 +11704,15 @@ mod engine_reload_tests {
             );
             Ok::<(), IpcError>(())
         };
-        reopen_engine_tab_with(app.handle(), &manager, "opening-same", "https://example.com/", open)
-            .await
-            .expect("opened");
+        reopen_engine_tab_with(
+            app.handle(),
+            &manager,
+            "opening-same",
+            "https://example.com/",
+            open,
+        )
+        .await
+        .expect("opened");
         assert!(lines.lock().is_empty(), "the open already loads that page");
         crate::browser::cef_engine::fake::remove("opening-same-profile");
     }
@@ -10568,15 +11727,30 @@ mod engine_reload_tests {
         engine_session(&app, "opening-late");
         let manager = Arc::clone(&app.state::<Arc<BrowserManager>>());
         let open = async {
-            cmd_browser_navigate(app.handle().clone(), app.state(), "opening-late".into(), "https://example.com/next".into())
-                .await
-                .expect("navigate");
-            crate::browser::cef_engine::fake::install("opening-late-profile", &["opening-late"], Arc::new(|_| Some(Vec::new())));
+            cmd_browser_navigate(
+                app.handle().clone(),
+                app.state(),
+                "opening-late".into(),
+                "https://example.com/next".into(),
+            )
+            .await
+            .expect("navigate");
+            crate::browser::cef_engine::fake::install(
+                "opening-late-profile",
+                &["opening-late"],
+                Arc::new(|_| Some(Vec::new())),
+            );
             Ok::<(), IpcError>(())
         };
-        reopen_engine_tab_with(app.handle(), &manager, "opening-late", "https://example.com/", open)
-            .await
-            .expect("opened");
+        reopen_engine_tab_with(
+            app.handle(),
+            &manager,
+            "opening-late",
+            "https://example.com/",
+            open,
+        )
+        .await
+        .expect("opened");
         let sink = cef_event_sink(app.handle().clone(), Arc::clone(&manager));
         let tab = || "opening-late".to_string();
         let loading = |loading, url: &str| Event::Loading {
@@ -10588,19 +11762,49 @@ mod engine_reload_tests {
         };
         let queued = manager.get_state("opening-late").unwrap();
 
-        sink("opening-late-profile", Event::Address { tab: tab(), url: "https://example.com/".into() });
-        sink("opening-late-profile", loading(false, "https://example.com/"));
+        sink(
+            "opening-late-profile",
+            Event::Address {
+                tab: tab(),
+                url: "https://example.com/".into(),
+            },
+        );
+        sink(
+            "opening-late-profile",
+            loading(false, "https://example.com/"),
+        );
         let state = manager.get_state("opening-late").unwrap();
-        assert_eq!(state.url, "https://example.com/next", "the opened page's address is stale");
-        assert!(state.loading, "the opened page's load end is not the queued page's");
+        assert_eq!(
+            state.url, "https://example.com/next",
+            "the opened page's address is stale"
+        );
+        assert!(
+            state.loading,
+            "the opened page's load end is not the queued page's"
+        );
         assert_eq!(state.generation, queued.generation);
 
-        sink("opening-late-profile", loading(true, "https://example.com/next"));
-        sink("opening-late-profile", Event::Address { tab: tab(), url: "https://example.com/next".into() });
-        sink("opening-late-profile", loading(false, "https://example.com/next"));
+        sink(
+            "opening-late-profile",
+            loading(true, "https://example.com/next"),
+        );
+        sink(
+            "opening-late-profile",
+            Event::Address {
+                tab: tab(),
+                url: "https://example.com/next".into(),
+            },
+        );
+        sink(
+            "opening-late-profile",
+            loading(false, "https://example.com/next"),
+        );
         let state = manager.get_state("opening-late").unwrap();
         assert_eq!(state.url, "https://example.com/next");
-        assert!(!state.loading, "the queued page's own load end ends its load");
+        assert!(
+            !state.loading,
+            "the queued page's own load end ends its load"
+        );
         crate::browser::cef_engine::fake::remove("opening-late-profile");
     }
 
@@ -10613,30 +11817,54 @@ mod engine_reload_tests {
         engine_session(&app, "opening-refused");
         let manager = Arc::clone(&app.state::<Arc<BrowserManager>>());
         let open = async {
-            cmd_browser_navigate(app.handle().clone(), app.state(), "opening-refused".into(), "https://example.com/next".into())
-                .await
-                .expect("navigate");
+            cmd_browser_navigate(
+                app.handle().clone(),
+                app.state(),
+                "opening-refused".into(),
+                "https://example.com/next".into(),
+            )
+            .await
+            .expect("navigate");
             crate::browser::cef_engine::fake::install(
                 "opening-refused-profile",
                 &["opening-refused"],
                 Arc::new(|line: &str| {
                     let refuse = line.starts_with("navigate ");
-                    Some(if refuse { vec![crate::browser::cef_engine::fake::REFUSE.to_string()] } else { Vec::new() })
+                    Some(if refuse {
+                        vec![crate::browser::cef_engine::fake::REFUSE.to_string()]
+                    } else {
+                        Vec::new()
+                    })
                 }),
             );
             Ok::<(), IpcError>(())
         };
-        reopen_engine_tab_with(app.handle(), &manager, "opening-refused", "https://example.com/", open)
-            .await
-            .expect("opened");
+        reopen_engine_tab_with(
+            app.handle(),
+            &manager,
+            "opening-refused",
+            "https://example.com/",
+            open,
+        )
+        .await
+        .expect("opened");
         let refused = manager.get_state("opening-refused").unwrap();
         assert!(!refused.loading, "the refusal ends the queued load");
         assert!(refused.load_error.is_some());
 
         let sink = cef_event_sink(app.handle().clone(), Arc::clone(&manager));
-        sink("opening-refused-profile", Event::Address { tab: "opening-refused".into(), url: "https://example.com/".into() });
+        sink(
+            "opening-refused-profile",
+            Event::Address {
+                tab: "opening-refused".into(),
+                url: "https://example.com/".into(),
+            },
+        );
         let state = manager.get_state("opening-refused").unwrap();
-        assert_eq!(state.url, "https://example.com/", "the page the engine shows");
+        assert_eq!(
+            state.url, "https://example.com/",
+            "the page the engine shows"
+        );
         crate::browser::cef_engine::fake::remove("opening-refused-profile");
     }
 
@@ -10655,7 +11883,10 @@ mod engine_reload_tests {
         .await;
         let error = result.expect_err("no engine to reopen the tab in");
         assert_ne!(error.code, crate::ipc::error::IpcErrorCode::WebviewNotFound);
-        let state = app.state::<Arc<BrowserManager>>().get_state("gone-navigate").unwrap();
+        let state = app
+            .state::<Arc<BrowserManager>>()
+            .get_state("gone-navigate")
+            .unwrap();
         assert_eq!(state.url, "https://example.com/next");
         assert!(!state.loading, "the reopen failure ends the load");
         assert_eq!(state.load_error.as_deref(), Some(error.message.as_str()));
@@ -10668,10 +11899,19 @@ mod engine_reload_tests {
     async fn reloading_a_tab_its_engine_gave_up_on_reopens_it_or_ends_the_load() {
         let app = mock_app();
         engine_session(&app, "gone-reload");
-        let result = cmd_browser_reload(app.handle().clone(), app.state(), "gone-reload".into(), None).await;
+        let result = cmd_browser_reload(
+            app.handle().clone(),
+            app.state(),
+            "gone-reload".into(),
+            None,
+        )
+        .await;
         let error = result.expect_err("no engine to reopen the tab in");
         assert_ne!(error.code, crate::ipc::error::IpcErrorCode::WebviewNotFound);
-        let state = app.state::<Arc<BrowserManager>>().get_state("gone-reload").unwrap();
+        let state = app
+            .state::<Arc<BrowserManager>>()
+            .get_state("gone-reload")
+            .unwrap();
         assert!(!state.loading, "the reopen failure ends the load");
         assert_eq!(state.load_error.as_deref(), Some(error.message.as_str()));
     }
@@ -10682,9 +11922,18 @@ mod engine_reload_tests {
         let app = mock_app();
         engine_session(&app, "refused-reload");
         crate::browser::cef_engine::fake::orphan_tab("refused-reload-profile", "refused-reload");
-        let result = cmd_browser_reload(app.handle().clone(), app.state(), "refused-reload".into(), None).await;
+        let result = cmd_browser_reload(
+            app.handle().clone(),
+            app.state(),
+            "refused-reload".into(),
+            None,
+        )
+        .await;
         assert!(result.is_err());
-        let state = app.state::<Arc<BrowserManager>>().get_state("refused-reload").unwrap();
+        let state = app
+            .state::<Arc<BrowserManager>>()
+            .get_state("refused-reload")
+            .unwrap();
         assert!(!state.loading);
         assert!(state.load_error.is_some());
         crate::browser::cef_engine::fake::remove("refused-reload-profile");
@@ -10699,34 +11948,61 @@ mod engine_reload_tests {
         use ferryx_browser_engine_protocol::{Command as EngineCommand, Event as EngineEvent};
         let app = mock_app();
         engine_session(&app, "armed-by-agent");
-        let calls = Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let calls = Arc::new(std::sync::Mutex::new(
+            Vec::<(String, serde_json::Value)>::new(),
+        ));
         let recorded = Arc::clone(&calls);
         crate::browser::cef_engine::fake::install(
             "armed-by-agent-profile",
             &["armed-by-agent"],
             Arc::new(move |line: &str| {
-                let Some(EngineCommand::Devtools { tab, id, method, params }) = EngineCommand::parse(line) else {
+                let Some(EngineCommand::Devtools {
+                    tab,
+                    id,
+                    method,
+                    params,
+                }) = EngineCommand::parse(line)
+                else {
                     return Some(Vec::new());
                 };
-                let params: serde_json::Value = serde_json::from_str(&params).expect("CDP params are JSON");
+                let params: serde_json::Value =
+                    serde_json::from_str(&params).expect("CDP params are JSON");
                 // Tab creation also arms the media probe (`codec_fallback::arm_engine_tab`) from
                 // a task of its own; it is no dialog capture, so it is left out here.
                 let probe = crate::browser::codec_fallback::MEDIA_PROBE_SCRIPT;
-                let media_probe = params["name"] == crate::browser::codec_fallback::MEDIA_FALLBACK_BINDING
+                let media_probe = params["name"]
+                    == crate::browser::codec_fallback::MEDIA_FALLBACK_BINDING
                     || params["source"] == probe
                     || params["expression"] == probe;
                 if !media_probe {
                     recorded.lock().unwrap().push((method, params));
                 }
-                let result = serde_json::json!({ "identifier": "1", "result": { "type": "undefined" } }).to_string();
-                Some(vec![EngineEvent::Devtools { tab, id, ok: true, result }.to_line()])
+                let result =
+                    serde_json::json!({ "identifier": "1", "result": { "type": "undefined" } })
+                        .to_string();
+                Some(vec![EngineEvent::Devtools {
+                    tab,
+                    id,
+                    ok: true,
+                    result,
+                }
+                .to_line()])
             }),
         );
         let manager = Arc::clone(&app.state::<Arc<BrowserManager>>());
         // The sink handles `created` synchronously, so anything it sent is already recorded.
         let sink = cef_event_sink(app.handle().clone(), Arc::clone(&manager));
-        sink("armed-by-agent-profile", EngineEvent::Created { tab: "armed-by-agent".into(), handle: 1 });
-        assert!(calls.lock().unwrap().is_empty(), "tab creation must not install dialog capture");
+        sink(
+            "armed-by-agent-profile",
+            EngineEvent::Created {
+                tab: "armed-by-agent".into(),
+                handle: 1,
+            },
+        );
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "tab creation must not install dialog capture"
+        );
 
         let executor = GuiBrowserCommandExecutor::new(app.handle().clone(), manager);
         let get_state = |lease_epoch: Option<&str>| BrowserCommandContext {
@@ -10736,16 +12012,32 @@ mod engine_reload_tests {
             ..Default::default()
         };
         // A remote viewer's read is no agent at work.
-        executor.execute(get_state(None)).await.expect("viewer getState");
-        assert!(calls.lock().unwrap().is_empty(), "a viewer read must not install dialog capture");
+        executor
+            .execute(get_state(None))
+            .await
+            .expect("viewer getState");
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "a viewer read must not install dialog capture"
+        );
         for _ in 0..2 {
-            executor.execute(get_state(Some("1"))).await.expect("driver getState");
+            executor
+                .execute(get_state(Some("1")))
+                .await
+                .expect("driver getState");
         }
         let calls = calls.lock().unwrap().clone();
         let methods: Vec<&str> = calls.iter().map(|(method, _)| method.as_str()).collect();
-        assert_eq!(methods, ["Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate"], "armed exactly once");
+        assert_eq!(
+            methods,
+            ["Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate"],
+            "armed exactly once"
+        );
         assert!(
-            calls[0].1["source"].as_str().unwrap_or_default().contains("__ferryxDialogCapture"),
+            calls[0].1["source"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("__ferryxDialogCapture"),
             "the installed script is the dialog capture"
         );
         crate::browser::cef_engine::fake::remove("armed-by-agent-profile");

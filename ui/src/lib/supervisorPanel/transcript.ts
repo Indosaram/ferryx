@@ -143,22 +143,20 @@ function downloadInBrowser(fileName: string, text: string): void {
  * Saves the transcript as a file. Each shell has its own real route:
  * - the native iPhone/iPad companion writes the file and opens the system share sheet (Save to
  *   Files, AirDrop, Mail); only a completed share counts, a dismissed sheet is not an export;
+ * - the native Android companion opens the system save dialog and writes the file where the user
+ *   chose; a cancelled dialog is not an export;
  * - the desktop webview has no download handler, so it writes into the Downloads folder;
  * - the remote web downloads it in the browser.
- * The Android companion has no such route yet and says so rather than claiming a save.
  */
 export async function exportTranscriptFile(messages: readonly TranscriptMessage[], nowMs: number): Promise<ExportResult> {
   const fileName = transcriptFileName(nowMs);
   const text = formatTranscript(messages);
   try {
     if (isMobileCompanion()) {
-      if (!isIosCompanion()) {
-        return { ok: false, message: "Export is available on iPhone and iPad, and in the web app." };
-      }
-      const shared = await shareSupervisorTranscriptFile(fileName, text);
-      return shared
-        ? { ok: true, summary: `Shared ${fileName}` }
-        : { ok: false, message: "Export cancelled. Nothing was saved." };
+      const exported = await shareSupervisorTranscriptFile(fileName, text);
+      if (!exported) return { ok: false, message: "Export cancelled. Nothing was saved." };
+      // The Android dialog lets the user rename the file, so only the iPhone knows its final name.
+      return { ok: true, summary: isIosCompanion() ? `Shared ${fileName}` : "Saved the transcript where you chose" };
     }
     if (isTauriRuntime()) {
       const path = await saveSupervisorTranscriptFile(fileName, text);

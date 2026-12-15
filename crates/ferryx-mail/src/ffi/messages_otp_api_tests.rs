@@ -6,7 +6,8 @@ use std::time::Duration;
 /// Serializes tests that swap `TEST_DB_PATH`, which the FFI entrypoint reads.
 fn db_path_guard() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    LOCK.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn temp_db_path(tag: &str) -> PathBuf {
@@ -71,7 +72,12 @@ fn messages_text_code_is_returned() {
     let now = Utc::now();
     let path = fixture_db(
         "text",
-        &[(Some("Your verification code is 123456"), None, apple_ns(now), 0)],
+        &[(
+            Some("Your verification code is 123456"),
+            None,
+            apple_ns(now),
+            0,
+        )],
     );
     let value = messages_otp_json(&path, 600, None, now);
     std::fs::remove_file(&path).ok();
@@ -98,7 +104,12 @@ fn messages_outgoing_and_stale_rows_are_ignored() {
     let path = fixture_db(
         "ignored",
         &[
-            (Some("Your verification code is 111111"), None, apple_ns(now), 1),
+            (
+                Some("Your verification code is 111111"),
+                None,
+                apple_ns(now),
+                1,
+            ),
             (
                 Some("Your verification code is 222222"),
                 None,
@@ -121,7 +132,12 @@ fn messages_page_origin_requires_trusted_binding() {
     let path = fixture_db(
         "origin",
         &[
-            (Some("Your verification code is 333333"), None, apple_ns(now), 0),
+            (
+                Some("Your verification code is 333333"),
+                None,
+                apple_ns(now),
+                0,
+            ),
             (
                 Some("Your example.com verification code is 444444 https://example.com/verify"),
                 None,
@@ -145,7 +161,9 @@ fn messages_look_back_is_capped() {
         &[(
             Some("Your verification code is 777777"),
             None,
-            apple_ns(now - chrono::Duration::seconds(super::super::otp_api::MAX_OTP_AGE_SECONDS + 600)),
+            apple_ns(
+                now - chrono::Duration::seconds(super::super::otp_api::MAX_OTP_AGE_SECONDS + 600),
+            ),
             0,
         )],
     );
@@ -153,7 +171,12 @@ fn messages_look_back_is_capped() {
     let value = messages_otp_json(&path, 86_400, None, now);
     std::fs::remove_file(&path).ok();
     assert_eq!(value, json!([]));
-    assert!(!MahoMessagesExtractOtp(-1, std::ptr::null(), Some(capture), std::ptr::null_mut()));
+    assert!(!MahoMessagesExtractOtp(
+        -1,
+        std::ptr::null(),
+        Some(capture),
+        std::ptr::null_mut()
+    ));
 }
 
 #[test]
@@ -217,7 +240,12 @@ fn messages_ffi_returns_code_from_fixture() {
     let now = Utc::now();
     let path = fixture_db(
         "ffi",
-        &[(Some("Your verification code is 123456"), None, apple_ns(now), 0)],
+        &[(
+            Some("Your verification code is 123456"),
+            None,
+            apple_ns(now),
+            0,
+        )],
     );
     let value = ffi_extract(Some(path.clone()), Some(""));
     std::fs::remove_file(&path).ok();
@@ -227,11 +255,19 @@ fn messages_ffi_returns_code_from_fixture() {
 #[test]
 fn messages_ffi_missing_db_is_empty_array() {
     let _guard = db_path_guard();
-    assert_eq!(ffi_extract(Some(temp_db_path("ffi-missing")), None), json!([]));
+    assert_eq!(
+        ffi_extract(Some(temp_db_path("ffi-missing")), None),
+        json!([])
+    );
     assert_eq!(ffi_extract(None, None), json!([]));
 }
 
 #[test]
 fn messages_ffi_rejects_missing_callback() {
-    assert!(!MahoMessagesExtractOtp(600, std::ptr::null(), None, std::ptr::null_mut()));
+    assert!(!MahoMessagesExtractOtp(
+        600,
+        std::ptr::null(),
+        None,
+        std::ptr::null_mut()
+    ));
 }

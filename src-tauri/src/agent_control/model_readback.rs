@@ -77,12 +77,21 @@ mod tests {
     fn the_latest_report_per_pane_is_kept_and_bad_ids_are_dropped() {
         assert_eq!(reported("readback-pane-a"), None);
         note("readback-pane-a", " claude-opus-5-5 ");
-        assert_eq!(reported("readback-pane-a").as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(
+            reported("readback-pane-a").as_deref(),
+            Some("claude-opus-5-5")
+        );
         note("readback-pane-a", "claude-haiku-5-5");
-        assert_eq!(reported("readback-pane-a").as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(
+            reported("readback-pane-a").as_deref(),
+            Some("claude-haiku-5-5")
+        );
         note("readback-pane-a", "  ");
         note("readback-pane-a", "bad\nid");
-        assert_eq!(reported("readback-pane-a").as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(
+            reported("readback-pane-a").as_deref(),
+            Some("claude-haiku-5-5")
+        );
         assert_eq!(reported("readback-pane-b"), None);
         assert_eq!(
             clean_model(&"m".repeat(MAX_MODEL_CHARS + 9)).map(|model| model.len()),

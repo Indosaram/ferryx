@@ -27,7 +27,9 @@ pub enum DraftState {
     #[default]
     Empty,
     Editing,
-    Unknown { reason: DraftUnknownReason },
+    Unknown {
+        reason: DraftUnknownReason,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,9 +44,17 @@ enum Sequence {
     #[default]
     Ground,
     Escape,
-    Csi { number: usize, count: usize, complex: bool },
+    Csi {
+        number: usize,
+        count: usize,
+        complex: bool,
+    },
     Ss3,
-    Absorb { count: usize, escape: bool, osc: bool },
+    Absorb {
+        count: usize,
+        escape: bool,
+        osc: bool,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -70,9 +80,15 @@ impl HumanDraft {
             return DraftDisposition::Unknown { reason };
         }
         if self.utf8_remaining != 0 || !matches!(self.sequence, Sequence::Ground) {
-            return DraftDisposition::Unknown { reason: DraftUnknownReason::IncompleteInput };
+            return DraftDisposition::Unknown {
+                reason: DraftUnknownReason::IncompleteInput,
+            };
         }
-        let non_ws_cells = self.cells.iter().filter(|cell| **cell != DraftCell::Whitespace).count();
+        let non_ws_cells = self
+            .cells
+            .iter()
+            .filter(|cell| **cell != DraftCell::Whitespace)
+            .count();
         if non_ws_cells == 0 {
             DraftDisposition::Empty
         } else {
@@ -133,15 +149,27 @@ impl HumanDraft {
                     self.sequence = Sequence::Ground;
                     self.unknown(DraftUnknownReason::SequenceOverflow);
                 } else {
-                    self.sequence = Sequence::Absorb { count: count + 1, escape: byte == 27, osc };
+                    self.sequence = Sequence::Absorb {
+                        count: count + 1,
+                        escape: byte == 27,
+                        osc,
+                    };
                 }
                 return;
             }
             Sequence::Escape => {
                 self.sequence = match byte {
-                    b'[' => Sequence::Csi { number: 0, count: 0, complex: false },
+                    b'[' => Sequence::Csi {
+                        number: 0,
+                        count: 0,
+                        complex: false,
+                    },
                     b'O' => Sequence::Ss3,
-                    b']' | b'P' | b'_' => Sequence::Absorb { count: 0, escape: false, osc: byte == b']' },
+                    b']' | b'P' | b'_' => Sequence::Absorb {
+                        count: 0,
+                        escape: false,
+                        osc: byte == b']',
+                    },
                     _ if self.bracketed_paste => {
                         self.sequence = Sequence::Ground;
                         self.insert(DraftCell::Unknown);
@@ -157,13 +185,19 @@ impl HumanDraft {
                 };
                 return;
             }
-            Sequence::Csi { number, count, complex } => {
+            Sequence::Csi {
+                number,
+                count,
+                complex,
+            } => {
                 if count == SEQUENCE_LIMIT {
                     self.sequence = Sequence::Ground;
                     self.unknown(DraftUnknownReason::SequenceOverflow);
                 } else if byte.is_ascii_digit() {
                     self.sequence = Sequence::Csi {
-                        number: number.saturating_mul(10).saturating_add(usize::from(byte - b'0')),
+                        number: number
+                            .saturating_mul(10)
+                            .saturating_add(usize::from(byte - b'0')),
                         count: count + 1,
                         complex,
                     };
@@ -171,7 +205,11 @@ impl HumanDraft {
                     self.sequence = Sequence::Ground;
                     self.key(byte, number, complex);
                 } else {
-                    self.sequence = Sequence::Csi { number, count: count + 1, complex: true };
+                    self.sequence = Sequence::Csi {
+                        number,
+                        count: count + 1,
+                        complex: true,
+                    };
                 }
                 return;
             }
@@ -201,7 +239,11 @@ impl HumanDraft {
                     if value < self.utf8_min {
                         self.unknown(DraftUnknownReason::InvalidUtf8);
                     } else if let Some(scalar) = char::from_u32(value) {
-                        self.insert(if scalar.is_whitespace() { DraftCell::Whitespace } else { DraftCell::NonWhitespace });
+                        self.insert(if scalar.is_whitespace() {
+                            DraftCell::Whitespace
+                        } else {
+                            DraftCell::NonWhitespace
+                        });
                     } else {
                         self.unknown(DraftUnknownReason::InvalidUtf8);
                     }
@@ -211,7 +253,11 @@ impl HumanDraft {
             self.unknown(DraftUnknownReason::InvalidUtf8);
         }
         if self.bracketed_paste && byte < 0x80 {
-            self.insert(if byte.is_ascii_whitespace() { DraftCell::Whitespace } else { DraftCell::NonWhitespace });
+            self.insert(if byte.is_ascii_whitespace() {
+                DraftCell::Whitespace
+            } else {
+                DraftCell::NonWhitespace
+            });
             return;
         }
         match byte {
@@ -223,10 +269,26 @@ impl HumanDraft {
                     self.cells.remove(self.cursor);
                 }
             }
-            b'\t' | b' '..=b'~' => self.insert(if byte.is_ascii_whitespace() { DraftCell::Whitespace } else { DraftCell::NonWhitespace }),
-            0xc2..=0xdf => { self.utf8_value = u32::from(byte & 0x1f); self.utf8_min = 0x80; self.utf8_remaining = 1; }
-            0xe0..=0xef => { self.utf8_value = u32::from(byte & 0x0f); self.utf8_min = 0x800; self.utf8_remaining = 2; }
-            0xf0..=0xf4 => { self.utf8_value = u32::from(byte & 7); self.utf8_min = 0x10000; self.utf8_remaining = 3; }
+            b'\t' | b' '..=b'~' => self.insert(if byte.is_ascii_whitespace() {
+                DraftCell::Whitespace
+            } else {
+                DraftCell::NonWhitespace
+            }),
+            0xc2..=0xdf => {
+                self.utf8_value = u32::from(byte & 0x1f);
+                self.utf8_min = 0x80;
+                self.utf8_remaining = 1;
+            }
+            0xe0..=0xef => {
+                self.utf8_value = u32::from(byte & 0x0f);
+                self.utf8_min = 0x800;
+                self.utf8_remaining = 2;
+            }
+            0xf0..=0xf4 => {
+                self.utf8_value = u32::from(byte & 7);
+                self.utf8_min = 0x10000;
+                self.utf8_remaining = 3;
+            }
             _ => self.unknown(DraftUnknownReason::InvalidUtf8),
         }
     }
@@ -252,7 +314,9 @@ impl HumanDraft {
             b'H' => self.cursor = 0,
             b'F' => self.cursor = self.cells.len(),
             b'~' if number == 3 => {
-                if self.cursor < self.cells.len() { self.cells.remove(self.cursor); }
+                if self.cursor < self.cells.len() {
+                    self.cells.remove(self.cursor);
+                }
             }
             _ => self.unknown(DraftUnknownReason::UnsupportedSequence),
         }
@@ -271,7 +335,9 @@ pub fn split_canonical_paste_chunks(bytes: &[u8], max_chunk: usize) -> Vec<&[u8]
         while end < remaining.len() && end > 0 && remaining[end] & 0xc0 == 0x80 {
             end -= 1;
         }
-        if end == 0 { end = remaining.len().min(limit); }
+        if end == 0 {
+            end = remaining.len().min(limit);
+        }
         chunks.push(&remaining[..end]);
         remaining = &remaining[end..];
     }
@@ -333,7 +399,10 @@ mod tests {
         for byte in b"\x1b[200~a\r\nb\x1b[201~" {
             draft.observe(&[*byte]);
         }
-        assert_eq!(draft.disposition(), DraftDisposition::HasDraft { non_ws_cells: 2 });
+        assert_eq!(
+            draft.disposition(),
+            DraftDisposition::HasDraft { non_ws_cells: 2 }
+        );
         draft.observe(b"\r");
         assert_eq!(draft.disposition(), DraftDisposition::Empty);
     }
@@ -344,7 +413,10 @@ mod tests {
         for byte in "\u{d55c}\u{ae00}\u{4e2d}\u{3000}".as_bytes() {
             draft.observe(&[*byte]);
         }
-        assert_eq!(draft.disposition(), DraftDisposition::HasDraft { non_ws_cells: 3 });
+        assert_eq!(
+            draft.disposition(),
+            DraftDisposition::HasDraft { non_ws_cells: 3 }
+        );
         draft.observe(b"\x7f\x7f\x7f\x7f");
         assert_eq!(draft.disposition(), DraftDisposition::Empty);
     }
@@ -355,13 +427,23 @@ mod tests {
             let mut draft = HumanDraft::default();
             draft.observe(key);
             draft.observe(b"x\x7f");
-            assert_eq!(draft.disposition(), DraftDisposition::Unknown { reason: DraftUnknownReason::HistoryRecall });
+            assert_eq!(
+                draft.disposition(),
+                DraftDisposition::Unknown {
+                    reason: DraftUnknownReason::HistoryRecall
+                }
+            );
             draft.clear();
             assert_eq!(draft.disposition(), DraftDisposition::Empty);
         }
         let mut draft = HumanDraft::default();
         draft.observe(&vec![b'x'; CELL_LIMIT + 1]);
-        assert_eq!(draft.disposition(), DraftDisposition::Unknown { reason: DraftUnknownReason::CapacityExceeded });
+        assert_eq!(
+            draft.disposition(),
+            DraftDisposition::Unknown {
+                reason: DraftUnknownReason::CapacityExceeded
+            }
+        );
     }
 
     #[test]
@@ -370,11 +452,20 @@ mod tests {
             let mut draft = HumanDraft::default();
             draft.observe(prefix);
             draft.observe(&vec![b'x'; 5 * 1024]);
-            assert_eq!(draft.disposition(), DraftDisposition::Unknown { reason: DraftUnknownReason::SequenceOverflow });
+            assert_eq!(
+                draft.disposition(),
+                DraftDisposition::Unknown {
+                    reason: DraftUnknownReason::SequenceOverflow
+                }
+            );
             draft.observe(b"\r");
             assert_eq!(draft.disposition(), DraftDisposition::Empty);
         }
-        for sequence in [b"\x1b]ignored\x07".as_slice(), b"\x1bPignored\x1b\\", b"\x1b_ignored\x1b\\"] {
+        for sequence in [
+            b"\x1b]ignored\x07".as_slice(),
+            b"\x1bPignored\x1b\\",
+            b"\x1b_ignored\x1b\\",
+        ] {
             let mut draft = HumanDraft::default();
             draft.observe(sequence);
             assert_eq!(draft.disposition(), DraftDisposition::Empty);
@@ -383,22 +474,44 @@ mod tests {
 
     #[test]
     fn invalid_or_partial_utf8_and_unknown_sequences_hold_injection() {
-        for bytes in [b"\xe0\x80\x80".as_slice(), b"\xff", b"\xed\xa0\x80", b"\xf4\x90\x80\x80"] {
+        for bytes in [
+            b"\xe0\x80\x80".as_slice(),
+            b"\xff",
+            b"\xed\xa0\x80",
+            b"\xf4\x90\x80\x80",
+        ] {
             let mut draft = HumanDraft::default();
             draft.observe(bytes);
-            assert_eq!(draft.disposition(), DraftDisposition::Unknown { reason: DraftUnknownReason::InvalidUtf8 });
+            assert_eq!(
+                draft.disposition(),
+                DraftDisposition::Unknown {
+                    reason: DraftUnknownReason::InvalidUtf8
+                }
+            );
         }
         let mut draft = HumanDraft::default();
         draft.observe(b"\xe3");
-        assert_eq!(draft.disposition(), DraftDisposition::Unknown { reason: DraftUnknownReason::IncompleteInput });
+        assert_eq!(
+            draft.disposition(),
+            DraftDisposition::Unknown {
+                reason: DraftUnknownReason::IncompleteInput
+            }
+        );
         draft.clear();
         draft.observe(b"\x1b[1;5D");
-        assert_eq!(draft.disposition(), DraftDisposition::Unknown { reason: DraftUnknownReason::UnsupportedSequence });
+        assert_eq!(
+            draft.disposition(),
+            DraftDisposition::Unknown {
+                reason: DraftUnknownReason::UnsupportedSequence
+            }
+        );
     }
 
     #[test]
     fn meta_chords_hold_injection_instead_of_clearing() {
-        let unsupported = DraftDisposition::Unknown { reason: DraftUnknownReason::UnsupportedSequence };
+        let unsupported = DraftDisposition::Unknown {
+            reason: DraftUnknownReason::UnsupportedSequence,
+        };
         let mut draft = HumanDraft::default();
         draft.observe(b"hello world");
         draft.observe(b"\x1b\x7f");
@@ -423,9 +536,14 @@ mod tests {
     fn canonical_chunks_are_bounded_without_losing_bytes() {
         let bytes = "\u{d55c}".repeat(200).into_bytes();
         let chunks = split_canonical_paste_chunks(&bytes, 240);
-        assert!(chunks.iter().all(|chunk| chunk.len() <= 240 && std::str::from_utf8(chunk).is_ok()));
+        assert!(chunks
+            .iter()
+            .all(|chunk| chunk.len() <= 240 && std::str::from_utf8(chunk).is_ok()));
         assert_eq!(chunks.concat(), bytes);
         assert!(split_canonical_paste_chunks(b"", 0).is_empty());
-        assert_eq!(split_canonical_paste_chunks(b"ab", 0), vec![b"a".as_slice(), b"b".as_slice()]);
+        assert_eq!(
+            split_canonical_paste_chunks(b"ab", 0),
+            vec![b"a".as_slice(), b"b".as_slice()]
+        );
     }
 }

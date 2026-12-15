@@ -74,8 +74,14 @@ fn data_dir() -> Option<PathBuf> {
 /// existing regular file inside `<data>/mail/AttachmentCache`. Shared by both desktop IPC and
 /// the remote owner gateway so neither ever reads or opens arbitrary host paths.
 pub fn cached_attachment(path: &str) -> Result<PathBuf, IpcError> {
-    let invalid = || IpcError::new(IpcErrorCode::InvalidArgument, "not a fetched mail attachment");
-    let dir = data_dir().ok_or_else(|| IpcError::new(IpcErrorCode::IoError, "no Ferryx data directory"))?;
+    let invalid = || {
+        IpcError::new(
+            IpcErrorCode::InvalidArgument,
+            "not a fetched mail attachment",
+        )
+    };
+    let dir = data_dir()
+        .ok_or_else(|| IpcError::new(IpcErrorCode::IoError, "no Ferryx data directory"))?;
     let cache = ferryx_mail::host::attachment_cache_dir(&dir)
         .canonicalize()
         .map_err(|_| invalid())?;
@@ -91,7 +97,10 @@ pub fn cached_attachment(path: &str) -> Result<PathBuf, IpcError> {
 /// [`open_gate`], so the create path never runs twice at once.
 fn store_key(keystore: &dyn KeyStore) -> Result<[u8; 32], IpcError> {
     let unavailable = |error: keystore::KeystoreError| {
-        IpcError::new(IpcErrorCode::Custom("MAIL_UNAVAILABLE".into()), format!("mail store key: {error}"))
+        IpcError::new(
+            IpcErrorCode::Custom("MAIL_UNAVAILABLE".into()),
+            format!("mail store key: {error}"),
+        )
     };
     if let Some(bytes) = keystore.load(KEY_ACCOUNT).map_err(unavailable)? {
         return <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
@@ -115,10 +124,16 @@ fn store_key(keystore: &dyn KeyStore) -> Result<[u8; 32], IpcError> {
     }
 }
 
-fn open_at(dir: &Path, keystore: &dyn KeyStore) -> Result<ferryx_mail::host::EventSender, IpcError> {
+fn open_at(
+    dir: &Path,
+    keystore: &dyn KeyStore,
+) -> Result<ferryx_mail::host::EventSender, IpcError> {
     let key = store_key(keystore)?;
     ferryx_mail::host::open(dir, key).map_err(|error| {
-        IpcError::new(IpcErrorCode::Custom("MAIL_UNAVAILABLE".into()), format!("mail store: {error}"))
+        IpcError::new(
+            IpcErrorCode::Custom("MAIL_UNAVAILABLE".into()),
+            format!("mail store: {error}"),
+        )
     })
 }
 
@@ -214,7 +229,10 @@ pub async fn ensure_open() -> Result<ferryx_mail::host::EventSender, IpcError> {
     }
     let opened = crate::ipc::run_blocking(|| {
         let dir = data_dir().ok_or_else(|| {
-            IpcError::new(IpcErrorCode::Custom("MAIL_UNAVAILABLE".into()), "no Ferryx data directory")
+            IpcError::new(
+                IpcErrorCode::Custom("MAIL_UNAVAILABLE".into()),
+                "no Ferryx data directory",
+            )
         })?;
         // On Windows the DPAPI-protected key file sits beside the store.
         let keystore = keystore::platform(&dir.join("mail"));
@@ -253,14 +271,18 @@ fn import_copy_path(plain_copy: &Path) -> Result<PathBuf, String> {
             plain_copy.display()
         )
     };
-    if !plain_copy.is_absolute() || plain_copy.file_name().and_then(|name| name.to_str()) != Some(IMPORT_COPY_NAME) {
+    if !plain_copy.is_absolute()
+        || plain_copy.file_name().and_then(|name| name.to_str()) != Some(IMPORT_COPY_NAME)
+    {
         return Err(refuse());
     }
     let parent = plain_copy.parent().ok_or_else(refuse)?;
     let prefixed = parent
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with(IMPORT_DIR_PREFIX) && name.len() > IMPORT_DIR_PREFIX.len());
+        .is_some_and(|name| {
+            name.starts_with(IMPORT_DIR_PREFIX) && name.len() > IMPORT_DIR_PREFIX.len()
+        });
     if !prefixed {
         return Err(refuse());
     }
@@ -280,14 +302,21 @@ fn import_copy_path(plain_copy: &Path) -> Result<PathBuf, String> {
 /// ([`import_copy_path`]); `legacy_key` is Maho's `.encryption_key` (32 bytes). The copy is
 /// removed after the import, success or not. The imported store is plaintext until the next
 /// open encrypts it in place.
-pub async fn import_legacy(plain_copy: PathBuf, legacy_key: Vec<u8>) -> Result<serde_json::Value, IpcError> {
-    let failed = |message: String| IpcError::new(IpcErrorCode::Custom("MAIL_IMPORT_FAILED".into()), message);
+pub async fn import_legacy(
+    plain_copy: PathBuf,
+    legacy_key: Vec<u8>,
+) -> Result<serde_json::Value, IpcError> {
+    let failed =
+        |message: String| IpcError::new(IpcErrorCode::Custom("MAIL_IMPORT_FAILED".into()), message);
     let plain_copy = import_copy_path(&plain_copy)
         .map_err(|message| IpcError::new(IpcErrorCode::InvalidPath, message))?;
     // Held for the whole import, so no open can create the store (or the key) meanwhile.
     let _gate = open_gate().lock().await;
     if OPENED.get().is_some() {
-        return Err(failed("the mail store is already open; import into a machine that has no Ferryx mail yet".into()));
+        return Err(failed(
+            "the mail store is already open; import into a machine that has no Ferryx mail yet"
+                .into(),
+        ));
     }
     let legacy_key: [u8; 32] = legacy_key
         .as_slice()
@@ -297,8 +326,13 @@ pub async fn import_legacy(plain_copy: PathBuf, legacy_key: Vec<u8>) -> Result<s
         let dir = data_dir().ok_or_else(|| failed("no Ferryx data directory".into()))?;
         let keystore = keystore::platform(&dir.join("mail"));
         let result = store_key(keystore.as_ref()).and_then(|key| {
-            ferryx_mail::legacy_import::import_legacy_store(&plain_copy, &ferryx_mail::host::db_path(&dir), &legacy_key, &key)
-                .map_err(|error| failed(error.to_string()))
+            ferryx_mail::legacy_import::import_legacy_store(
+                &plain_copy,
+                &ferryx_mail::host::db_path(&dir),
+                &legacy_key,
+                &key,
+            )
+            .map_err(|error| failed(error.to_string()))
         });
         let _ = std::fs::remove_file(&plain_copy);
         let report = result?;
@@ -361,13 +395,18 @@ impl ferryx_hub::inbox_mail::MailSource for HubMailSource {
             MailCursor::LegacyDate(at) => (0, Some(at.to_rfc3339())),
         };
         let rows = crate::ipc::run_blocking(move || {
-            let ctx = ferryx_mail::state::ctx().map_err(|error| IpcError::internal(error.to_string()))?;
+            let ctx =
+                ferryx_mail::state::ctx().map_err(|error| IpcError::internal(error.to_string()))?;
             ferryx_mail::read::inbox_after_seq(&ctx, after_seq, not_before.as_deref(), limit as i64)
                 .map_err(|error| IpcError::internal(error.to_string()))
         })
         .await
         .map_err(|error| hub_error(error.message))?;
-        let parse = |value: &str| DateTime::parse_from_rfc3339(value).ok().map(|at| at.with_timezone(&Utc));
+        let parse = |value: &str| {
+            DateTime::parse_from_rfc3339(value)
+                .ok()
+                .map(|at| at.with_timezone(&Utc))
+        };
         Ok(rows
             .into_iter()
             .map(|row| {
@@ -401,8 +440,10 @@ impl ferryx_hub::inbox_mail::MailSource for HubMailSource {
             return Ok(Vec::new());
         }
         crate::ipc::run_blocking(|| {
-            let ctx = ferryx_mail::state::ctx().map_err(|error| IpcError::internal(error.to_string()))?;
-            ferryx_mail::read::ai_excluded_accounts(&ctx).map_err(|error| IpcError::internal(error.to_string()))
+            let ctx =
+                ferryx_mail::state::ctx().map_err(|error| IpcError::internal(error.to_string()))?;
+            ferryx_mail::read::ai_excluded_accounts(&ctx)
+                .map_err(|error| IpcError::internal(error.to_string()))
         })
         .await
         .map_err(|error| hub_error(error.message))
@@ -414,8 +455,10 @@ impl ferryx_hub::inbox_mail::MailSource for HubMailSource {
         }
         let email_id = email_id.to_owned();
         crate::ipc::run_blocking(move || {
-            let ctx = ferryx_mail::state::ctx().map_err(|error| IpcError::internal(error.to_string()))?;
-            ferryx_mail::read::body_text(&ctx, &email_id).map_err(|error| IpcError::internal(error.to_string()))
+            let ctx =
+                ferryx_mail::state::ctx().map_err(|error| IpcError::internal(error.to_string()))?;
+            ferryx_mail::read::body_text(&ctx, &email_id)
+                .map_err(|error| IpcError::internal(error.to_string()))
         })
         .await
         .map_err(|error| hub_error(error.message))
@@ -437,7 +480,9 @@ impl ferryx_hub::inbox_mail::MailSource for HubMailSource {
             match events.recv().await {
                 Ok(ferryx_mail::host::MailEvent::NewMail { .. }) => return,
                 Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return std::future::pending().await,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    return std::future::pending().await
+                }
             }
         }
     }
@@ -564,9 +609,11 @@ where
 pub async fn call(method: &str, args: serde_json::Value) -> Result<serde_json::Value, IpcError> {
     ensure_open().await?;
     let run = |method: String, args: serde_json::Value| async move {
-        ferryx_mail::dispatch::dispatch(&method, args).await.map_err(|error| {
-            IpcError::new(IpcErrorCode::Custom(error.code().into()), error.to_string())
-        })
+        ferryx_mail::dispatch::dispatch(&method, args)
+            .await
+            .map_err(|error| {
+                IpcError::new(IpcErrorCode::Custom(error.code().into()), error.to_string())
+            })
     };
     match send_dedupe_key(method, &args) {
         Some(key) => deduplicated(key, run(method.to_owned(), args)).await,
@@ -591,7 +638,10 @@ mod tests {
             Ok(self.0.lock().unwrap().get(account).cloned())
         }
         fn store(&self, account: &str, secret: &[u8]) -> Result<(), keystore::KeystoreError> {
-            self.0.lock().unwrap().insert(account.into(), secret.to_vec());
+            self.0
+                .lock()
+                .unwrap()
+                .insert(account.into(), secret.to_vec());
             Ok(())
         }
         fn delete(&self, account: &str) -> Result<(), keystore::KeystoreError> {
@@ -632,7 +682,10 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "ferryx-mail-import-test-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let staging = root.join("ferryx-maho-import-abc123");
         std::fs::create_dir_all(&staging).unwrap();
@@ -642,18 +695,30 @@ mod tests {
 
         let elsewhere = root.join("notes.db");
         std::fs::write(&elsewhere, b"x").unwrap();
-        assert!(import_copy_path(&elsewhere).is_err(), "any other file is refused");
+        assert!(
+            import_copy_path(&elsewhere).is_err(),
+            "any other file is refused"
+        );
         let wrong_dir = root.join("plain.db");
         std::fs::write(&wrong_dir, b"x").unwrap();
-        assert!(import_copy_path(&wrong_dir).is_err(), "the private staging directory is required");
-        assert!(import_copy_path(Path::new("ferryx-maho-import-x/plain.db")).is_err(), "relative paths are refused");
+        assert!(
+            import_copy_path(&wrong_dir).is_err(),
+            "the private staging directory is required"
+        );
+        assert!(
+            import_copy_path(Path::new("ferryx-maho-import-x/plain.db")).is_err(),
+            "relative paths are refused"
+        );
         assert!(import_copy_path(&staging.join("missing").join("plain.db")).is_err());
         #[cfg(unix)]
         {
             let linked = root.join("ferryx-maho-import-link");
             std::fs::create_dir_all(&linked).unwrap();
             std::os::unix::fs::symlink(&elsewhere, linked.join("plain.db")).unwrap();
-            assert!(import_copy_path(&linked.join("plain.db")).is_err(), "a link to another file is refused");
+            assert!(
+                import_copy_path(&linked.join("plain.db")).is_err(),
+                "a link to another file is refused"
+            );
         }
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -662,13 +727,21 @@ mod tests {
     fn only_sending_methods_get_an_idempotency_key() {
         let send = serde_json::json!(["SendEmail", "{\"to\":[\"a@b\"]}"]);
         assert!(send_dedupe_key("CallBackend", &send).is_some());
-        assert!(send_dedupe_key("CallBackend", &serde_json::json!(["AgentSendEmail", "{}"])).is_some());
+        assert!(
+            send_dedupe_key("CallBackend", &serde_json::json!(["AgentSendEmail", "{}"])).is_some()
+        );
         assert!(send_dedupe_key("SendEmail", &serde_json::json!(["{}"])).is_some());
         assert!(send_dedupe_key("CallBackend", &serde_json::json!(["ListOutbox", "{}"])).is_none());
         assert!(send_dedupe_key("ListEmails", &serde_json::json!(["a", "f", 50, 0])).is_none());
-        assert_eq!(send_dedupe_key("CallBackend", &send), send_dedupe_key("CallBackend", &send.clone()));
+        assert_eq!(
+            send_dedupe_key("CallBackend", &send),
+            send_dedupe_key("CallBackend", &send.clone())
+        );
         let other = serde_json::json!(["SendEmail", "{\"to\":[\"c@d\"]}"]);
-        assert_ne!(send_dedupe_key("CallBackend", &send), send_dedupe_key("CallBackend", &other));
+        assert_ne!(
+            send_dedupe_key("CallBackend", &send),
+            send_dedupe_key("CallBackend", &other)
+        );
     }
 
     #[tokio::test]
@@ -709,7 +782,9 @@ mod tests {
         let key = [7u8; 32];
         let failed = deduplicated(key, async { Err(IpcError::internal("smtp down")) }).await;
         assert!(failed.is_err());
-        let retried = deduplicated(key, async { Ok(serde_json::json!({"status": "sent"})) }).await.unwrap();
+        let retried = deduplicated(key, async { Ok(serde_json::json!({"status": "sent"})) })
+            .await
+            .unwrap();
         assert_eq!(retried["status"], "sent");
     }
 }

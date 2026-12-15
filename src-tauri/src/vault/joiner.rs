@@ -38,9 +38,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::device_sync::{
-    build_sync_batches_with_lock, joiner_sas_code,
-    normalize_sas, open_authorized_store, DevicePubkeys, DeviceSyncError, MergeResult,
-    VaultDeviceJoinV1, VaultSyncV1,
+    build_sync_batches_with_lock, joiner_sas_code, normalize_sas, open_authorized_store,
+    DevicePubkeys, DeviceSyncError, MergeResult, VaultDeviceJoinV1, VaultSyncV1,
 };
 
 const JOIN_RECOVERY_FILE: &str = "join-recovery.json";
@@ -215,7 +214,9 @@ fn read_join_recovery(home: &Path) -> Result<Option<JoinRecoveryRecord>, JoinErr
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(JoinError::Transport),
     };
-    serde_json::from_slice(&bytes).map(Some).map_err(|_| JoinError::InvalidRecord)
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| JoinError::InvalidRecord)
 }
 
 fn write_join_recovery(home: &Path, record: &JoinRecoveryRecord) -> Result<(), JoinError> {
@@ -289,7 +290,10 @@ fn acquire_join_confirm_lock(home: &Path) -> Result<JoinConfirmGuard, JoinError>
         use std::os::unix::fs::PermissionsExt as _;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     }
-    Ok(JoinConfirmGuard { _file: file, _store: store })
+    Ok(JoinConfirmGuard {
+        _file: file,
+        _store: store,
+    })
 }
 
 impl Drop for JoinConfirmGuard {
@@ -338,10 +342,7 @@ async fn reconcile_join_recovery(
 /// # Errors
 /// Returns [`DeviceSyncError::InvalidRecord`] when `name` is empty after trimming or longer than
 /// [`MAX_JOIN_NAME_LEN`], because the host renders it inside a presence prompt.
-pub fn prepare_join(
-    identity: &Identity,
-    name: &str,
-) -> Result<VaultDeviceJoinV1, DeviceSyncError> {
+pub fn prepare_join(identity: &Identity, name: &str) -> Result<VaultDeviceJoinV1, DeviceSyncError> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > MAX_JOIN_NAME_LEN {
         return Err(DeviceSyncError::InvalidRecord);
@@ -491,7 +492,10 @@ impl JoinTransport for HttpJoinTransport {
             let response = self
                 .client
                 .post(&self.endpoint)
-                .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", self.bearer))
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    format!("Bearer {}", self.bearer),
+                )
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body)
                 .send()
@@ -566,7 +570,10 @@ impl SyncTransport for HttpSyncTransport {
             let response = self
                 .client
                 .get(format!("{}/sync/snapshot", self.base))
-                .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", self.bearer))
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    format!("Bearer {}", self.bearer),
+                )
                 .send()
                 .await
                 .map_err(|_| JoinError::Transport)?;
@@ -577,11 +584,9 @@ impl SyncTransport for HttpSyncTransport {
             if bytes.len() > SNAPSHOT_REPLY_MAX_BYTES {
                 return Err(JoinError::InvalidReply);
             }
-            let value: Value = serde_json::from_slice(&bytes).map_err(|_| JoinError::InvalidReply)?;
-            let batches = value
-                .get("batches")
-                .ok_or(JoinError::InvalidReply)?
-                .clone();
+            let value: Value =
+                serde_json::from_slice(&bytes).map_err(|_| JoinError::InvalidReply)?;
+            let batches = value.get("batches").ok_or(JoinError::InvalidReply)?.clone();
             serde_json::from_value(batches).map_err(|_| JoinError::InvalidReply)
         })
     }
@@ -595,7 +600,10 @@ impl SyncTransport for HttpSyncTransport {
             let response = self
                 .client
                 .post(format!("{}/sync/apply", self.base))
-                .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", self.bearer))
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    format!("Bearer {}", self.bearer),
+                )
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body)
                 .send()
@@ -796,20 +804,19 @@ pub async fn complete_join(
     let identity_apply = Arc::clone(identity);
     let host_apply = host_pubkeys.clone();
     let batches_apply = batches.clone();
-    let (host_device_id, pulled_items, _host_added) =
-        tokio::task::spawn_blocking(move || {
-            with_join_confirm_lock(&home_apply, |lock| {
-                apply_host_batches_blocking_with_lock(
-                    &home_apply,
-                    &identity_apply,
-                    &host_apply,
-                    &batches_apply,
-                    lock,
-                )
-            })
+    let (host_device_id, pulled_items, _host_added) = tokio::task::spawn_blocking(move || {
+        with_join_confirm_lock(&home_apply, |lock| {
+            apply_host_batches_blocking_with_lock(
+                &home_apply,
+                &identity_apply,
+                &host_apply,
+                &batches_apply,
+                lock,
+            )
         })
-        .await
-        .map_err(|_| JoinError::Transport)??;
+    })
+    .await
+    .map_err(|_| JoinError::Transport)??;
 
     // Push local batches; lock is acquired only around local DB/recovery writes.
     let pushed_batches = push_local_batches(home, identity, transport).await?;
@@ -997,9 +1004,11 @@ async fn push_pending_local_batches(
     }
     let pushed = push_local_batches(home, identity, transport).await?;
     let home = home.to_path_buf();
-    tokio::task::spawn_blocking(move || with_join_confirm_lock(&home, |_lock| clear_join_recovery(&home)))
-        .await
-        .map_err(|_| JoinError::Transport)??;
+    tokio::task::spawn_blocking(move || {
+        with_join_confirm_lock(&home, |_lock| clear_join_recovery(&home))
+    })
+    .await
+    .map_err(|_| JoinError::Transport)??;
     Ok(pushed)
 }
 
@@ -1077,8 +1086,13 @@ fn rollback_bind_mutation(
     if !prebind.same_keys || prebind.revoked_at.is_none() {
         return Ok(());
     }
-    let device_id: DeviceId = host_device_id.parse().map_err(|_| JoinError::InvalidRecord)?;
-    let Some(device) = store.get_device(device_id).map_err(|_| JoinError::Transport)? else {
+    let device_id: DeviceId = host_device_id
+        .parse()
+        .map_err(|_| JoinError::InvalidRecord)?;
+    let Some(device) = store
+        .get_device(device_id)
+        .map_err(|_| JoinError::Transport)?
+    else {
         return Ok(());
     };
     let recipient: age::x25519::Recipient = host_pubkeys
@@ -1112,7 +1126,10 @@ fn observe_prebind_state(
     let device_id: DeviceId = host_device_id
         .parse()
         .map_err(|_| JoinError::InvalidRecord)?;
-    let Some(device) = store.get_device(device_id).map_err(|_| JoinError::Transport)? else {
+    let Some(device) = store
+        .get_device(device_id)
+        .map_err(|_| JoinError::Transport)?
+    else {
         return Ok(None);
     };
     let recipient: age::x25519::Recipient = host_pubkeys
@@ -1145,7 +1162,10 @@ fn reconcile_bind_intent(
         .host_device_id
         .parse()
         .map_err(|_| JoinError::InvalidRecord)?;
-    let Some(device) = store.get_device(device_id).map_err(|_| JoinError::Transport)? else {
+    let Some(device) = store
+        .get_device(device_id)
+        .map_err(|_| JoinError::Transport)?
+    else {
         return Ok(());
     };
     let recipient: age::x25519::Recipient = host_pubkeys
@@ -1165,8 +1185,8 @@ fn reconcile_bind_intent(
     }
     match &record.prebind {
         None => {
-            let inserted_by_intent = device.revoked_at.is_none()
-                && device.added_at.value() == record.host_added_at;
+            let inserted_by_intent =
+                device.revoked_at.is_none() && device.added_at.value() == record.host_added_at;
             if inserted_by_intent {
                 revoke_device_row(store, &record.host_device_id)?;
             }
@@ -1323,8 +1343,7 @@ mod tests {
         let attacker = identity();
         let join = join_for(&joiner, 9);
         let honest = derive_join_sas(&join, &DevicePubkeys::from_identity(&real_host)).unwrap();
-        let substituted =
-            derive_join_sas(&join, &DevicePubkeys::from_identity(&attacker)).unwrap();
+        let substituted = derive_join_sas(&join, &DevicePubkeys::from_identity(&attacker)).unwrap();
         assert_ne!(honest, substituted);
     }
 
@@ -1364,7 +1383,11 @@ mod tests {
             confirm_join(&join, &host_pubkeys, "   "),
             Err(JoinError::SasNotConfirmed)
         );
-        let wrong = if code == "000-000" { "111-111" } else { "000-000" };
+        let wrong = if code == "000-000" {
+            "111-111"
+        } else {
+            "000-000"
+        };
         assert_eq!(
             confirm_join(&join, &host_pubkeys, wrong),
             Err(JoinError::SasMismatch)
@@ -1420,14 +1443,13 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let host = identity();
         let host_pubkeys = DevicePubkeys::from_identity(&host);
-        let record =
-            JoinRecoveryRecord::bind_intent(
-                host.device_id().to_string(),
-                &host_pubkeys,
-                "host".to_owned(),
-                1,
-                None,
-            );
+        let record = JoinRecoveryRecord::bind_intent(
+            host.device_id().to_string(),
+            &host_pubkeys,
+            "host".to_owned(),
+            1,
+            None,
+        );
         write_join_recovery(home.path(), &record).unwrap();
         let read = read_join_recovery(home.path()).unwrap().unwrap();
         assert_eq!(read, record);
@@ -1566,8 +1588,19 @@ mod tests {
 
         struct NoopTransport;
         impl SyncTransport for NoopTransport {
-            fn snapshot<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<Vec<VaultSyncV1>, JoinError>> + Send + 'a>> { Box::pin(async { Ok(Vec::new()) }) }
-            fn apply<'a>(&'a self, _batch: &'a VaultSyncV1) -> Pin<Box<dyn Future<Output = Result<MergeResult, JoinError>> + Send + 'a>> { Box::pin(async { Ok(MergeResult { written: 0 }) }) }
+            fn snapshot<'a>(
+                &'a self,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<VaultSyncV1>, JoinError>> + Send + 'a>>
+            {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn apply<'a>(
+                &'a self,
+                _batch: &'a VaultSyncV1,
+            ) -> Pin<Box<dyn Future<Output = Result<MergeResult, JoinError>> + Send + 'a>>
+            {
+                Box::pin(async { Ok(MergeResult { written: 0 }) })
+            }
         }
 
         reconcile_join_recovery(home.path(), &joiner, &host_pubkeys, &NoopTransport)
@@ -1575,7 +1608,10 @@ mod tests {
             .unwrap();
         let store = Store::open(home.path(), &joiner, &[joiner.recipient()]).expect("reopen");
         let row = store.get_device(host.device_id()).unwrap().expect("device");
-        assert!(row.revoked_at.is_some(), "post-intent inserted host must not remain active after recovery");
+        assert!(
+            row.revoked_at.is_some(),
+            "post-intent inserted host must not remain active after recovery"
+        );
         assert!(read_join_recovery(home.path()).unwrap().is_none());
     }
 
@@ -1630,8 +1666,19 @@ mod tests {
 
         struct NoopTransport;
         impl SyncTransport for NoopTransport {
-            fn snapshot<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<Vec<VaultSyncV1>, JoinError>> + Send + 'a>> { Box::pin(async { Ok(Vec::new()) }) }
-            fn apply<'a>(&'a self, _batch: &'a VaultSyncV1) -> Pin<Box<dyn Future<Output = Result<MergeResult, JoinError>> + Send + 'a>> { Box::pin(async { Ok(MergeResult { written: 0 }) }) }
+            fn snapshot<'a>(
+                &'a self,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<VaultSyncV1>, JoinError>> + Send + 'a>>
+            {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn apply<'a>(
+                &'a self,
+                _batch: &'a VaultSyncV1,
+            ) -> Pin<Box<dyn Future<Output = Result<MergeResult, JoinError>> + Send + 'a>>
+            {
+                Box::pin(async { Ok(MergeResult { written: 0 }) })
+            }
         }
 
         reconcile_join_recovery(home.path(), &joiner, &host_pubkeys, &NoopTransport)
@@ -1684,8 +1731,19 @@ mod tests {
 
         struct NoopTransport;
         impl SyncTransport for NoopTransport {
-            fn snapshot<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<Vec<VaultSyncV1>, JoinError>> + Send + 'a>> { Box::pin(async { Ok(Vec::new()) }) }
-            fn apply<'a>(&'a self, _batch: &'a VaultSyncV1) -> Pin<Box<dyn Future<Output = Result<MergeResult, JoinError>> + Send + 'a>> { Box::pin(async { Ok(MergeResult { written: 0 }) }) }
+            fn snapshot<'a>(
+                &'a self,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<VaultSyncV1>, JoinError>> + Send + 'a>>
+            {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn apply<'a>(
+                &'a self,
+                _batch: &'a VaultSyncV1,
+            ) -> Pin<Box<dyn Future<Output = Result<MergeResult, JoinError>> + Send + 'a>>
+            {
+                Box::pin(async { Ok(MergeResult { written: 0 }) })
+            }
         }
 
         reconcile_join_recovery(home.path(), &joiner, &host_pubkeys, &NoopTransport)
@@ -1693,7 +1751,10 @@ mod tests {
             .unwrap();
         let store = Store::open(home.path(), &joiner, &[joiner.recipient()]).expect("reopen");
         let row = store.get_device(host.device_id()).unwrap().expect("device");
-        assert!(row.revoked_at.is_some(), "recovery must not reactivate an existing same-key host row");
+        assert!(
+            row.revoked_at.is_some(),
+            "recovery must not reactivate an existing same-key host row"
+        );
         assert!(read_join_recovery(home.path()).unwrap().is_none());
     }
 
@@ -1761,8 +1822,7 @@ mod tests {
         batch.sign(&host).expect("signed by host");
         let err = apply_host_batches(home.path(), &joiner, &host_pubkeys, &[batch]).unwrap_err();
         assert_eq!(err, JoinError::InvalidRecord);
-        let store =
-            Store::open(home.path(), &joiner, &[joiner.recipient()]).expect("reopen");
+        let store = Store::open(home.path(), &joiner, &[joiner.recipient()]).expect("reopen");
         let row = store.get_device(host.device_id()).unwrap();
         assert!(
             row.is_none() || row.as_ref().and_then(|device| device.revoked_at).is_some(),
@@ -1829,12 +1889,16 @@ mod tests {
             &join,
             &host_pubkeys,
             &code,
-            &SnapshotThenFailPush { batches: vec![batch] },
+            &SnapshotThenFailPush {
+                batches: vec![batch],
+            },
         )
         .await
         .unwrap_err();
         assert_eq!(err, JoinError::Transport);
-        let recovery = read_join_recovery(home.path()).unwrap().expect("recovery record");
+        let recovery = read_join_recovery(home.path())
+            .unwrap()
+            .expect("recovery record");
         assert_eq!(recovery.phase, JoinRecoveryPhase::PushingLocalBatches);
         assert_eq!(recovery.host_device_id, host.device_id().to_string());
         assert!(recovery.matches_host(&host_pubkeys));
@@ -1874,7 +1938,10 @@ mod tests {
         let prepared = prepare_join(&joiner, "  MacBook  ").unwrap();
         assert_eq!(prepared.name, "MacBook");
         assert_eq!(prepared.device_id, joiner.device_id().to_string());
-        assert_eq!(BASE64.decode(&prepared.session_nonce_b64).unwrap().len(), JOIN_NONCE_BYTES);
+        assert_eq!(
+            BASE64.decode(&prepared.session_nonce_b64).unwrap().len(),
+            JOIN_NONCE_BYTES
+        );
     }
 
     /// A transport that records what it was asked to send, so the send path is exercised without
@@ -1937,11 +2004,11 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let host_pubkeys = DevicePubkeys::from_identity(&host);
 
-        let mut store =
-            Store::open(home.path(), &host, &[host.recipient()]).expect("host store");
+        let mut store = Store::open(home.path(), &host, &[host.recipient()]).expect("host store");
         let join = prepare_join(&joiner, "iPhone").unwrap();
-        let host_derived = request_device_join(home.path(), &mut store, join.clone(), &host_pubkeys)
-            .expect("host records the join");
+        let host_derived =
+            request_device_join(home.path(), &mut store, join.clone(), &host_pubkeys)
+                .expect("host records the join");
         let stored = pending_device_join(&store)
             .expect("pending join readable")
             .expect("a join is pending");

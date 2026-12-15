@@ -77,7 +77,9 @@ impl WaiterRegistry {
     /// was removed.
     pub fn finish_token(&self, key: &WaiterKey, token: u64) -> bool {
         let mut active = self.active.lock();
-        let owns_slot = active.get(key).is_some_and(|(current, _)| *current == token);
+        let owns_slot = active
+            .get(key)
+            .is_some_and(|(current, _)| *current == token);
         if !owns_slot {
             return false;
         }

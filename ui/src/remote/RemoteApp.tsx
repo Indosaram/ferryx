@@ -54,6 +54,8 @@ import { MobileTopBar, type MobileTopBarActivityState } from "./chat/MobileTopBa
 import { MobileSessionSwitcherSheet } from "./chat/MobileSessionSwitcherSheet";
 import { MobileOverflowSheet } from "./chat/MobileOverflowSheet";
 import { MobileSheet } from "./chat/MobileSheet";
+import { RemoteWorktreeDeleteSheet, WORKTREES_ROUTE, type WorktreeDeleteTarget, type WorktreeResponse } from "./RemoteWorktreeDeleteSheet";
+import type { RemoteSidebarTarget } from "./RemoteSidebar";
 import { PhoneAlertsSettings } from "../components/settings/NotificationsSection";
 import { useApplyAppearanceSettings } from "../lib/appearanceSettings";
 import { RemoteAppearanceButton, RemoteAppearanceSheet } from "./appearance/RemoteAppearanceSheet";
@@ -240,10 +242,6 @@ const StructuredChatPane = lazy(() =>
   import("./chat/structured/StructuredChatPane").then((m) => ({ default: m.StructuredChatPane }))
 );
 
-const RemoteMailSurface = lazy(() =>
-  import("./RemoteMailSurface").then((m) => ({ default: m.RemoteMailSurface }))
-);
-
 const REMOTE_STRUCTURED_PROVIDERS = new Set([
   "codex",
   "claude",
@@ -331,7 +329,7 @@ import {
   phoneFleetInvoke,
   usePhoneFleetAccounts,
 } from "./phoneMachineTools";
-import type { GitLandingAction } from "../components/GitLandingConfirmModal";
+import type { GitLandingAction } from "../lib/gitWriteTypes";
 import { raceNativeDirectRoute, type TunnelTransport, type TunnelWebSocket } from "./attachTunnel";
 import { getOrCreateAttachKey } from "./accountAttach";
 import {
@@ -347,6 +345,7 @@ import { userFacingError } from "./userFacingError";
 import { remoteVoicePort, type VoiceFetch } from "../lib/voiceCallPort";
 import { useVoiceConversation } from "../lib/useVoiceConversation";
 import { createRemoteMailTransport } from "./remoteMailTransport";
+import { MailUnreadBadge, RemoteMailSurface, remoteMailLabels } from "./RemoteMailSurface";
 import { getMailTransport, setMailTransport, type MailUnreadSummary } from "../mail/shellTransport";
 
 const REMOTE_MAIL_CAPABILITY = "mailV1";
@@ -4649,7 +4648,8 @@ export const RemoteHostConnection: React.FC<{
     ),
     [sidebarMachines, panelHostId, panelState],
   );
-  const sidebarSections = useRemoteSidebarModel({ machines: sidebarMachines, supervisors: sidebarSupervisors, attention: sidebarAttention });
+  const [sidebarRefreshKey, setSidebarRefreshKey] = useState(0);
+  const sidebarSections = useRemoteSidebarModel({ machines: sidebarMachines, supervisors: sidebarSupervisors, attention: sidebarAttention, refreshKey: sidebarRefreshKey });
   // The wide remote's Supervisor tab is the same panel the phone home shows: the pinned host's
   // PanelSurface, setup card included when no hub is running. No lanes list, no second surface.
   const sidebarSupervisor = isAccountMode && desktopSidebar
@@ -7086,6 +7086,42 @@ export const RemoteHostConnection: React.FC<{
     if (!model.context.workspaceId || !token) return;
     openWorktreeDialogFor({ machineId: activeMachineId, workspaceId: model.context.workspaceId });
   }, [activeMachineId, model.context.workspaceId, openWorktreeDialogFor, token]);
+  /** One request to a worktree route on `machineId`: the active link when it is that machine, then
+   * the discovery tunnel the sidebar already reads through, otherwise a fresh account connection
+   * that is closed afterwards. Null when it is unreachable. */
+  const worktreeRequest = useCallback(async (
+    machineId: string | null,
+    path: string,
+    init: { readonly method: "GET" | "POST" | "DELETE"; readonly body?: string },
+  ): Promise<WorktreeResponse | null> => {
+    const headers = (bearer: string) => ({
+      Authorization: `Bearer ${bearer}`,
+      ...(init.body === undefined ? {} : { "Content-Type": "application/json" }),
+    });
+    if (token && (!isAccountMode || !machineId || machineId === activeMachineId)) {
+      const response = await remoteFetch(transportBaseUrl, path, { method: init.method, headers: headers(token), body: init.body });
+      return { status: response.status, body: await response.text() };
+    }
+    if (!isAccountMode || !machineId) return null;
+    const send = async (link: { transport: Pick<TunnelTransport, "fetchLike">; deviceToken: string }) => {
+      const response = await link.transport.fetchLike(path, {
+        method: init.method,
+        headers: headers(link.deviceToken),
+        ...(init.body === undefined ? {} : { body: init.body }),
+      });
+      return { status: response.status, body: new TextDecoder().decode(response.body) };
+    };
+    // Borrowing the pooled tunnel keeps the sidebar's link open, so its refetch sees the change.
+    const pooled = accountDiscovery.peekConnection(machineId);
+    if (pooled) return send(pooled);
+    const connection = await accountDiscovery.acquireConnection(machineId);
+    if (!connection) return null;
+    try {
+      return await send(connection);
+    } finally {
+      try { connection.close(); } catch {}
+    }
+  }, [accountDiscovery, activeMachineId, isAccountMode, token, transportBaseUrl]);
   const submitNewWorktree = useCallback(async () => {
     const target = newWorktreeTarget ?? (model.context.workspaceId ? { machineId: activeMachineId, workspaceId: model.context.workspaceId } : null);
     const workspaceId = target?.workspaceId ?? null;
@@ -7098,54 +7134,33 @@ export const RemoteHostConnection: React.FC<{
     setNewWorktreeError(null);
     setCreationError(null);
     setNewWorktreeBusy(true);
-    let acquiredConn: Awaited<ReturnType<typeof accountDiscovery.acquireConnection>> = null;
     try {
       const targetMachineId = target?.machineId ?? null;
       const useActive = Boolean(token) && (!isAccountMode || !targetMachineId || targetMachineId === activeMachineId);
-      const payloadBody = JSON.stringify({
-        requestId: crypto.randomUUID(),
-        workspaceId,
-        worktree: { wsId: workspaceId, slug },
+      if (!useActive && !(isAccountMode && targetMachineId)) return;
+      const response = await worktreeRequest(targetMachineId, WORKTREES_ROUTE, {
+        method: "POST",
+        body: JSON.stringify({
+          requestId: crypto.randomUUID(),
+          workspaceId,
+          worktree: { wsId: workspaceId, slug },
+        }),
       });
-      let resStatus = 0;
-      let resOk = false;
-      if (useActive && token) {
-        const response = await remoteFetch(transportBaseUrl, "/api/v1/workspace/worktrees", {
-          method: "POST",
-          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-          body: payloadBody,
-        });
-        resStatus = response.status;
-        resOk = response.ok;
-      } else if (isAccountMode && targetMachineId) {
-        acquiredConn = await accountDiscovery.acquireConnection(targetMachineId);
-        if (!acquiredConn) {
-          setNewWorktreeError("Couldn't reach that computer. Check that Ferryx is running on it.");
-          return;
-        }
-        const response = await acquiredConn.transport.fetchLike("/api/v1/workspace/worktrees", {
-          method: "POST",
-          headers: { Authorization: `Bearer ${acquiredConn.deviceToken}`, "Content-Type": "application/json" },
-          body: payloadBody,
-        });
-        resStatus = response.status;
-        resOk = response.status >= 200 && response.status < 300;
-      } else {
+      if (!response) {
+        setNewWorktreeError("Couldn't reach that computer. Check that Ferryx is running on it.");
         return;
       }
-      if (!resOk) {
-        console.warn("Worktree creation refused", resStatus);
+      if (response.status < 200 || response.status >= 300) {
+        console.warn("Worktree creation refused", response.status);
         setNewWorktreeError(
-          resStatus === 409
+          response.status === 409
             ? "A worktree with that name already exists."
-            : userFacingError({ status: resStatus }, { action: "create the worktree" }),
+            : userFacingError({ status: response.status }, { action: "create the worktree" }),
         );
         return;
       }
       setNewWorktreeOpen(false);
       if (!useActive && targetMachineId) {
-        try { acquiredConn?.close(); } catch {}
-        acquiredConn = null;
         const machineMeta = accountDiscovery.machines.find((m) => m.machineId === targetMachineId);
         openPhoneSessionRef.current({
           machineId: targetMachineId,
@@ -7165,12 +7180,33 @@ export const RemoteHostConnection: React.FC<{
       console.warn("Worktree creation failed", error);
       setNewWorktreeError(userFacingError(error, { action: "create the worktree" }));
     } finally {
-      if (acquiredConn) {
-        try { acquiredConn.close(); } catch {}
-      }
       setNewWorktreeBusy(false);
     }
-  }, [accountDiscovery, activeMachineId, isAccountMode, model.context.workspaceId, newWorktreeBusy, newWorktreeName, newWorktreeTarget, phoneHome, phoneNav, selectContext, token, transportBaseUrl]);
+  }, [accountDiscovery.machines, activeMachineId, isAccountMode, model.context.workspaceId, newWorktreeBusy, newWorktreeName, newWorktreeTarget, phoneHome, phoneNav, selectContext, token, worktreeRequest]);
+
+  /* Phone worktree delete: the row's Delete opens the confirm sheet; success refetches the list. */
+  const [deleteWorktreeTarget, setDeleteWorktreeTarget] = useState<WorktreeDeleteTarget | null>(null);
+  const openDeleteWorktree = useCallback(({ machineId, node }: RemoteSidebarTarget) => {
+    if (!node.worktreeSlug) return;
+    // A managed row's lifecycle key is `w:<wsId>/<slug>`: the branch's own workspace id, which can
+    // differ from the project group that lists the row.
+    const suffix = `/${node.worktreeSlug}`;
+    const wsId = node.lifecycleKey.startsWith("w:") && node.lifecycleKey.endsWith(suffix)
+      ? node.lifecycleKey.slice(2, -suffix.length)
+      : node.workspaceId;
+    setDeleteWorktreeTarget({
+      machineId: isAccountMode ? machineId : null,
+      workspaceId: node.workspaceId,
+      wsId: wsId || node.workspaceId,
+      slug: node.worktreeSlug,
+      label: node.label,
+    });
+  }, [isAccountMode]);
+  const onWorktreeDeleted = useCallback((target: WorktreeDeleteTarget, note: string | null) => {
+    setDeleteWorktreeTarget(null);
+    setSidebarRefreshKey((key) => key + 1);
+    toast.success(`Deleted ${target.label}`, note ? { description: note } : undefined);
+  }, []);
 
   /* Phone alerts speak to the paired gateway with this device's bearer. */
   const phonePushRequest = useCallback<PushRequest>((path, init = {}) => {
@@ -7408,27 +7444,32 @@ export const RemoteHostConnection: React.FC<{
      has no route to name; a browser page through the relay is locked there. */
   const routeViaRelay = Boolean(activeTunnelConnection) || Boolean(activeHost?.relayOrigin) || pageIsRelay;
   const mailRequiresE2E = routeViaRelay || transportBaseUrl.includes("/host/");
-  const canOpenMail =
+  /* Mail is offered whenever the host advertises it. A dropped secure channel is transient: an open
+     Mail stays mounted and says it is reconnecting, and entry points stay visible but disabled. */
+  const mailSupported =
     Boolean(token && transportBaseUrl) &&
-    chatGateway?.capabilities.includes(REMOTE_MAIL_CAPABILITY) === true &&
-    (!mailRequiresE2E || e2eChannelUp);
+    chatGateway?.capabilities.includes(REMOTE_MAIL_CAPABILITY) === true;
+  const mailReconnecting = mailSupported && mailRequiresE2E && !e2eChannelUp;
+  const canOpenMail = mailSupported && !mailReconnecting;
+  const mailLabels = remoteMailLabels();
   const [mailUnreadCount, setMailUnreadCount] = useState(0);
+  const [remoteMailTransport, setRemoteMailTransport] = useState<ReturnType<typeof createRemoteMailTransport> | null>(null);
 
   useEffect(() => {
-    if (!canOpenMail && viewMode === "mail") {
+    if (!mailSupported && viewMode === "mail") {
       setViewMode("chat");
     }
-  }, [canOpenMail, setViewMode, viewMode]);
+  }, [mailSupported, setViewMode, viewMode]);
 
   useEffect(() => {
-    if (!canOpenMail && phoneHome && phoneNav.destination === "mail") {
+    if (!mailSupported && phoneHome && phoneNav.destination === "mail") {
       phoneNav.selectTab("supervisor");
     }
-  }, [canOpenMail, phoneHome, phoneNav.destination, phoneNav.selectTab]);
+  }, [mailSupported, phoneHome, phoneNav.destination, phoneNav.selectTab]);
 
   useEffect(() => {
-    if (!canOpenMail || !token || !transportBaseUrl) {
-      setMailUnreadCount(0);
+    if (!mailSupported || !token || !transportBaseUrl) {
+      setRemoteMailTransport(null);
       return;
     }
     const previousTransport = getMailTransport();
@@ -7438,6 +7479,21 @@ export const RemoteHostConnection: React.FC<{
       requireE2E: mailRequiresE2E,
     });
     setMailTransport(mailTransport);
+    setRemoteMailTransport(mailTransport);
+    return () => {
+      setRemoteMailTransport(null);
+      setMailTransport(previousTransport);
+    };
+  }, [mailSupported, mailRequiresE2E, token, transportBaseUrl]);
+
+  useEffect(() => {
+    if (!remoteMailTransport) {
+      setMailUnreadCount(0);
+      return;
+    }
+    // While reconnecting keep the last known count; the channel coming back refreshes it.
+    if (!canOpenMail) return;
+    const mailTransport = remoteMailTransport;
     let disposed = false;
 
     const refreshUnread = async () => {
@@ -7475,9 +7531,9 @@ export const RemoteHostConnection: React.FC<{
     return () => {
       disposed = true;
       unsubscribe();
-      setMailTransport(previousTransport);
     };
-  }, [canOpenMail, mailRequiresE2E, token, transportBaseUrl]);
+  }, [canOpenMail, remoteMailTransport]);
+
   if ((!token && !accountSessionToken) || magicLinkActive) {
     return (
       <AccountLoginPage
@@ -7990,6 +8046,7 @@ export const RemoteHostConnection: React.FC<{
         activeMachineId={activeMachineId}
         sidebarSections={sidebarSections}
         onRetrySection={isAccountMode ? (id) => void accountDiscovery.retryMachine(id) : undefined}
+        onDeleteWorktree={openDeleteWorktree}
         onSelectedMachineChange={setWorktreeFilterMachineId}
         canCreateTerminal={Boolean(phoneWorktreeTarget)}
         pickerStatus={accountPickerStatus}
@@ -8067,16 +8124,16 @@ export const RemoteHostConnection: React.FC<{
           worktrees={phoneWorktrees}
           fleet={<PhoneFleetView hosts={fleetHosts} call={fleetInvoke} accounts={fleetAccounts} toggleAccountOnHost={fleetAccountToggle} />}
           mail={
-            canOpenMail
-              ? renderLazy(
-                  <RemoteMailSurface
-                    host="remote-phone"
-                    visible={phoneNav.destination === "mail"}
-                  />,
-                )
-              : undefined
+            mailSupported ? (
+              <RemoteMailSurface
+                host="remote-phone"
+                visible={phoneNav.destination === "mail"}
+                reconnecting={mailReconnecting}
+              />
+            ) : undefined
           }
           mailUnreadCount={mailUnreadCount}
+          mailReconnecting={mailReconnecting}
           onRefresh={() =>
             // The Worktrees list reads account discovery, so a pull re-probes each computer.
             Promise.allSettled(accountDiscovery.machines.map((machine) => accountDiscovery.retryMachine(machine.machineId)))
@@ -8189,27 +8246,22 @@ export const RemoteHostConnection: React.FC<{
                 Browser
               </button>
             ) : null}
-            {canOpenMail ? (
+            {mailSupported ? (
               <button
                 type="button"
                 data-testid="remote-view-mode-mail"
                 aria-pressed={viewMode === "mail"}
+                disabled={mailReconnecting && viewMode !== "mail"}
+                title={mailReconnecting ? mailLabels.unavailable : undefined}
                 onClick={() => setViewMode("mail")}
-                className={`flex h-5 [@media(pointer:coarse)]:h-11 items-center gap-1 rounded px-1.5 [@media(pointer:coarse)]:px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
+                className={`flex h-5 [@media(pointer:coarse)]:h-11 items-center gap-1 rounded px-1.5 [@media(pointer:coarse)]:px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 ${
                   viewMode === "mail"
                     ? "bg-chat-surface-raised text-chat-foreground"
                     : "text-chat-foreground-secondary hover:text-chat-foreground"
                 }`}
               >
-                <span>Mail</span>
-                {mailUnreadCount > 0 ? (
-                  <span
-                    data-testid="remote-view-mode-mail-badge"
-                    className="rounded-full bg-secondary px-1 text-[10px] font-medium tabular-nums leading-tight text-foreground"
-                  >
-                    {mailUnreadCount > 99 ? "99+" : mailUnreadCount}
-                  </span>
-                ) : null}
+                <span>{mailLabels.tab}</span>
+                <MailUnreadBadge count={mailUnreadCount} testId="remote-view-mode-mail-badge" />
               </button>
             ) : null}
           </div>
@@ -8228,7 +8280,7 @@ export const RemoteHostConnection: React.FC<{
           pickerOpen={selectorOpen}
           onTogglePicker={() => setSelectorOpen((open) => !open)}
           attention={mobileAttention}
-          viewMode={viewMode === "browser" || viewMode === "mail" ? "chat" : viewMode}
+          viewMode={viewMode === "chat" || viewMode === "terminal" ? viewMode : null}
           onViewModeChange={setViewMode}
           sessionCount={terminalTabs.length >= 1 ? terminalTabs.length : undefined}
           switcherOpen={switcherOpen}
@@ -8685,8 +8737,8 @@ export const RemoteHostConnection: React.FC<{
                 </div>
               )}
             </div>
-          ) : viewMode === "mail" && canOpenMail ? renderLazy(
-            <RemoteMailSurface host={desktopSidebar ? "remote-web" : "remote-phone"} visible />
+          ) : viewMode === "mail" && mailSupported ? (
+            <RemoteMailSurface host={desktopSidebar ? "remote-web" : "remote-phone"} visible reconnecting={mailReconnecting} />
           ) : effectiveSessionId && token ? renderLazy(
             <RemoteTerminal
               key={`${effectiveSessionId}:${terminalRetry.generation}`}
@@ -8776,8 +8828,9 @@ export const RemoteHostConnection: React.FC<{
         onNewWorktree={createWorktree}
         onOpenMachines={isAccountMode ? undefined : () => setHostDrawerOpen(true)}
         onOpenBrowser={canOpenBrowser ? () => setViewMode("browser") : undefined}
-        onOpenMail={canOpenMail ? () => setViewMode("mail") : undefined}
+        onOpenMail={mailSupported ? () => setViewMode("mail") : undefined}
         mailUnreadCount={mailUnreadCount}
+        mailReconnecting={mailReconnecting}
         onOpenPhoneAlerts={token && phoneAlertsSupported ? () => setPhoneAlertsOpen(true) : undefined}
         onOpenPreview={token ? () => setPreviewOpen(true) : undefined}
         onGitAction={canRunGitActions ? setGitAction : undefined}
@@ -8884,6 +8937,14 @@ export const RemoteHostConnection: React.FC<{
           </button>
         </form>
       </MobileSheet>
+
+      <RemoteWorktreeDeleteSheet
+        target={deleteWorktreeTarget}
+        send={worktreeRequest}
+        onClose={() => setDeleteWorktreeTarget(null)}
+        onDeleted={onWorktreeDeleted}
+        onListStale={() => setSidebarRefreshKey((key) => key + 1)}
+      />
 
       {isAccountMode ? (
         <AccountSheet

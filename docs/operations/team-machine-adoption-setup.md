@@ -401,7 +401,7 @@ Gates checked before any model call: at least 4 new messages and 10 min since th
 summary, a changed transcript, one in-flight call per session, a known model price, at most
 `6,000` estimated input tokens and `300` output tokens, and room under the `$1/day` summary cap,
 reserved atomically and nested inside the Judge/owner daily caps. The turn is a fresh stateless
-call on the background small lane (`OMON_MODEL_SMALL`), never the owner's own model. Lines that
+call on mhc's default model (the hub chooses no model of its own). Lines that
 look like secret prompts (passwords, tokens, OTPs) or are flagged as secret requests are dropped
 from the prompt.
 
@@ -424,8 +424,8 @@ from the prompt.
 * Fallback chain: **empty by default**, which keeps today's behavior exactly. Automatic
   weighted round-robin applies only to hub launches and only within the owner-listed chain;
   out-of-chain switches stay refused. Manual launches on desktop and phone are never refused.
-* Model pins are untouched: owner DM and reply threads stay on the owner model, background
-  Judge and filters stay on `OMON_MODEL_SMALL`.
+* Model choice is untouched: every hub turn runs on mhc's configured default model and its
+  retry fallback chain.
 
 The desktop registers the account commands (`cmd_agent_accounts_list`, `_upsert`, `_delete`,
 `_set_chain`, `_probe_now`, `_toggle`). On the phone, the Fleet tab switches an account on a
@@ -554,8 +554,8 @@ writes the primary checkout's working tree or index. The push is
 `git push --atomic origin HEAD:refs/heads/<base>`: never `--force`, never a `+` refspec,
 never notes or checkpoint refs. A clean non-fast-forward is re-fetched and replayed at most twice.
 
-The desktop registers the PR, Land, checkpoint and custody commands (`cmd_github_pr_create`,
-`cmd_github_pr_merge`, `cmd_worktree_land`, `cmd_worktree_checkpoint_*`,
+PR creation, squash merge and Land are served only by the phone API routes; the desktop has no
+commands for them. The desktop registers the checkpoint and custody commands (`cmd_worktree_checkpoint_*`,
 `cmd_worktree_restore_retired`, `cmd_worktree_preview_purge_retired`,
 `cmd_worktree_purge_retired`). Panes take managed-worktree custody when they spawn and release
 it when they exit; at start the daemon releases custody that panes of an earlier run recorded

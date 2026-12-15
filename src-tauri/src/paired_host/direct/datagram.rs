@@ -323,9 +323,21 @@ mod tests {
     #[test]
     fn malformed_frames_are_rejected() {
         assert_eq!(decode_datagram_frame(Bytes::new()), None);
-        assert_eq!(decode_datagram_frame(Bytes::from_static(&[DATAGRAM_WIRE_VERSION])), None);
         assert_eq!(
-            decode_datagram_frame(Bytes::from_static(&[DATAGRAM_WIRE_VERSION, 1, 2, 3, 4, 5, 6, 7])),
+            decode_datagram_frame(Bytes::from_static(&[DATAGRAM_WIRE_VERSION])),
+            None
+        );
+        assert_eq!(
+            decode_datagram_frame(Bytes::from_static(&[
+                DATAGRAM_WIRE_VERSION,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7
+            ])),
             None
         );
         let mut bad_version = encode_datagram_frame(7, b"x").to_vec();
@@ -343,7 +355,11 @@ mod tests {
         assert_eq!(first_rx.recv().await, None);
 
         drop(first_guard);
-        assert_eq!(mux.len(), 1, "a stale guard must not remove the replacement");
+        assert_eq!(
+            mux.len(),
+            1,
+            "a stale guard must not remove the replacement"
+        );
         mux.dispatch(5, Bytes::from_static(b"live"));
         assert_eq!(second_rx.recv().await.as_deref(), Some(&b"live"[..]));
 
@@ -366,7 +382,10 @@ mod tests {
 
         drop(rx);
         mux.dispatch(1, Bytes::from_static(b"nobody"));
-        assert!(mux.is_empty(), "a closed receiver is unregistered on dispatch");
+        assert!(
+            mux.is_empty(),
+            "a closed receiver is unregistered on dispatch"
+        );
 
         let (mut other_rx, _other_guard) = mux.register(2);
         mux.remove(2);
@@ -386,8 +405,14 @@ mod tests {
             let (mut rx_a, _guard_a) = mux.register(0xA);
             let (mut rx_b, _guard_b) = mux.register(0xB);
 
-            let max = pair.client.max_datagram_size().expect("peer accepts datagrams");
-            assert!(max >= 1120 + DATAGRAM_HEADER_BYTES, "max datagram size {max}");
+            let max = pair
+                .client
+                .max_datagram_size()
+                .expect("peer accepts datagrams");
+            assert!(
+                max >= 1120 + DATAGRAM_HEADER_BYTES,
+                "max datagram size {max}"
+            );
 
             // Lockstep batches keep in-flight datagrams small, so the test never relies on a
             // 200-packet burst surviving loopback socket buffers.
@@ -410,7 +435,10 @@ mod tests {
                     for _ in 0..5 {
                         let payload = rx.recv().await.expect("channel open");
                         assert_eq!(payload.len(), 1120);
-                        assert!(payload[4..].iter().all(|b| *b == channel), "cross-talk on {channel:#x}");
+                        assert!(
+                            payload[4..].iter().all(|b| *b == channel),
+                            "cross-talk on {channel:#x}"
+                        );
                         let seq = u32::from_le_bytes(payload[..4].try_into().expect("4 bytes"));
                         assert_eq!(seq % 2 == 0, channel == 0xA);
                         seqs.push(seq);
@@ -509,10 +537,14 @@ mod tests {
             send.write_all(b"ping").await.expect("write");
             let (mut tcp, peer_addr) = echo.accept().await.expect("bridge dials gateway");
             let mut buf = [0u8; 4];
-            tokio::io::AsyncReadExt::read_exact(&mut tcp, &mut buf).await.expect("gateway read");
+            tokio::io::AsyncReadExt::read_exact(&mut tcp, &mut buf)
+                .await
+                .expect("gateway read");
             assert_eq!(&buf, b"ping");
             // The first byte reached the gateway, so registration (which precedes pumping) is done.
-            let peer = registry.lookup(&peer_addr).expect("loopback peer registered");
+            let peer = registry
+                .lookup(&peer_addr)
+                .expect("loopback peer registered");
             assert_eq!(registry.len(), 1);
             assert_eq!(peer.connection.stable_id(), pair.server.stable_id());
             assert!(Arc::ptr_eq(&peer.mux, &mux));
@@ -548,12 +580,20 @@ mod tests {
 
             let routes = DirectRoutes::new();
             let epoch = routes.begin_attempt("h", Instant::now()).expect("attempt");
-            assert!(routes.datagram_handle("h", epoch).is_none(), "not direct yet");
+            assert!(
+                routes.datagram_handle("h", epoch).is_none(),
+                "not direct yet"
+            );
             assert!(routes.publish("h", epoch, "http://127.0.0.1:1".into(), guard));
-            let handle = routes.datagram_handle("h", epoch).expect("direct route has datagrams");
+            let handle = routes
+                .datagram_handle("h", epoch)
+                .expect("direct route has datagrams");
             assert!(Arc::ptr_eq(&handle.mux, &mux));
             assert_eq!(handle.connection.stable_id(), pair.client.stable_id());
-            assert!(routes.datagram_handle("h", epoch + 1).is_none(), "stale epoch");
+            assert!(
+                routes.datagram_handle("h", epoch + 1).is_none(),
+                "stale epoch"
+            );
             drop(handle);
 
             routes.reset("h");

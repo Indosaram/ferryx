@@ -27,8 +27,26 @@ fn mixed_terminal() -> NativeTerminal {
 fn ghostty_search_matches_search_grid_for_eligible_queries() {
     let mut term = mixed_terminal();
     let queries = [
-        "error", "ERROR", "Error", "aa", "a", "e", "x", "tape", "done", "build", "gap   end",
-        "tab", "here", "fill-0", "error going", "-error-", "ab", "absent", "Σ-free", "wraps",
+        "error",
+        "ERROR",
+        "Error",
+        "aa",
+        "a",
+        "e",
+        "x",
+        "tape",
+        "done",
+        "build",
+        "gap   end",
+        "tab",
+        "here",
+        "fill-0",
+        "error going",
+        "-error-",
+        "ab",
+        "absent",
+        "Σ-free",
+        "wraps",
     ];
     let mut compared = 0;
     for query in queries {
@@ -52,10 +70,14 @@ fn ghostty_search_matches_search_grid_for_eligible_queries() {
 #[test]
 fn ghostty_search_skips_partial_graphemes_like_search_grid() {
     let mut term = NativeTerminal::new(20, 3).expect("create terminal");
-    term.feed_str("e\u{301} x\u{301}e").expect("feed combining marks");
+    term.feed_str("e\u{301} x\u{301}e")
+        .expect("feed combining marks");
     // Cells: 0 = e+U+0301, 1 = space, 2 = x+U+0301, 3 = e.
     assert_eq!(term.search_grid("e", false).unwrap(), vec![(0, 3, 3)]);
-    assert_eq!(term.search_with_ghostty("e", false).unwrap(), vec![(0, 3, 3)]);
+    assert_eq!(
+        term.search_with_ghostty("e", false).unwrap(),
+        vec![(0, 3, 3)]
+    );
     assert_eq!(term.search_grid("x", false).unwrap(), Vec::new());
     assert_eq!(term.search_with_ghostty("x", false).unwrap(), Vec::new());
 }

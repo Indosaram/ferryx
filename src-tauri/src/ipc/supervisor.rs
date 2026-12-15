@@ -2,12 +2,12 @@
 //! the pause a person sets on one lane. Both go to the daemon, which owns the hub.
 
 use super::error::{IpcError, IpcErrorCode};
+use crate::agent_control::AgentControlOp;
 use crate::daemon::client::DaemonClient;
 use crate::daemon::protocol::{
-    DaemonRequest, DaemonResponse, SupervisorDispatchAction, SupervisorGoalAction, SupervisorReadAction,
-    SupervisorSetupAction,
+    DaemonRequest, DaemonResponse, SupervisorDispatchAction, SupervisorGoalAction,
+    SupervisorReadAction, SupervisorSetupAction,
 };
-use crate::agent_control::AgentControlOp;
 use crate::remote::reference_chat::types::ReferencePromptAnswer;
 use std::sync::Arc;
 
@@ -26,7 +26,9 @@ fn snapshot_from(response: DaemonResponse) -> Result<serde_json::Value, IpcError
     match response {
         DaemonResponse::SupervisorSnapshotOk { snapshot } => Ok(snapshot),
         DaemonResponse::Error { message, code, .. } => Err(failure(message, code)),
-        _ => Err(IpcError::internal("Unexpected daemon supervisor snapshot response")),
+        _ => Err(IpcError::internal(
+            "Unexpected daemon supervisor snapshot response",
+        )),
     }
 }
 
@@ -34,7 +36,9 @@ fn paused_from(response: DaemonResponse) -> Result<bool, IpcError> {
     match response {
         DaemonResponse::SupervisorSetPausedOk { paused } => Ok(paused),
         DaemonResponse::Error { message, code, .. } => Err(failure(message, code)),
-        _ => Err(IpcError::internal("Unexpected daemon supervisor pause response")),
+        _ => Err(IpcError::internal(
+            "Unexpected daemon supervisor pause response",
+        )),
     }
 }
 
@@ -42,7 +46,9 @@ fn goal_from(response: DaemonResponse) -> Result<serde_json::Value, IpcError> {
     match response {
         DaemonResponse::SupervisorGoalOk { snapshot } => Ok(snapshot),
         DaemonResponse::Error { message, code, .. } => Err(failure(message, code)),
-        _ => Err(IpcError::internal("Unexpected daemon supervisor goal response")),
+        _ => Err(IpcError::internal(
+            "Unexpected daemon supervisor goal response",
+        )),
     }
 }
 
@@ -50,7 +56,9 @@ fn hand_over_goal_from(response: DaemonResponse) -> Result<String, IpcError> {
     match response {
         DaemonResponse::SupervisorHandOverOk { goal_id } => Ok(goal_id),
         DaemonResponse::Error { message, code, .. } => Err(failure(message, code)),
-        _ => Err(IpcError::internal("Unexpected daemon supervisor hand-over response")),
+        _ => Err(IpcError::internal(
+            "Unexpected daemon supervisor hand-over response",
+        )),
     }
 }
 
@@ -58,7 +66,11 @@ fn hand_over_goal_from(response: DaemonResponse) -> Result<String, IpcError> {
 pub async fn cmd_supervisor_snapshot(
     daemon_client: tauri::State<'_, Arc<DaemonClient>>,
 ) -> Result<serde_json::Value, IpcError> {
-    snapshot_from(daemon_client.send_request(DaemonRequest::SupervisorSnapshot).await?)
+    snapshot_from(
+        daemon_client
+            .send_request(DaemonRequest::SupervisorSnapshot)
+            .await?,
+    )
 }
 
 #[tauri::command]
@@ -147,11 +159,19 @@ pub async fn cmd_supervisor_request(
 /// one, none adopts every goal not adopted yet. Each goal goes to the lease holder as a
 /// `submit` keyed `archived:<supervisor>:<goal>`, so a repeated Adopt is idempotent.
 #[tauri::command]
-pub async fn cmd_supervisor_adopt_archived(goal_id: Option<String>) -> Result<serde_json::Value, IpcError> {
+pub async fn cmd_supervisor_adopt_archived(
+    goal_id: Option<String>,
+) -> Result<serde_json::Value, IpcError> {
     crate::hub_runtime::adopt_archived(goal_id)
         .await
         .map(|reports| serde_json::json!({ "adopted": reports }))
-        .map_err(|failure| failure_with_details(failure.message.clone(), failure.code.clone(), failure.to_json()))
+        .map_err(|failure| {
+            failure_with_details(
+                failure.message.clone(),
+                failure.code.clone(),
+                failure.to_json(),
+            )
+        })
 }
 
 /// The open goals of this machine's archived hub that the owner can adopt.
@@ -169,14 +189,20 @@ fn failure_with_details(message: String, code: String, details: serde_json::Valu
 fn read_from(response: DaemonResponse) -> Result<serde_json::Value, IpcError> {
     match response {
         DaemonResponse::SupervisorReadV1Ok { value } => Ok(value),
-        DaemonResponse::Error { message, code, details } => {
+        DaemonResponse::Error {
+            message,
+            code,
+            details,
+        } => {
             let mut error = failure(message, code);
             if details.is_some() {
                 error.details = details;
             }
             Err(error)
         }
-        _ => Err(IpcError::internal("Unexpected daemon supervisor read response")),
+        _ => Err(IpcError::internal(
+            "Unexpected daemon supervisor read response",
+        )),
     }
 }
 
@@ -187,7 +213,11 @@ pub async fn cmd_supervisor_read(
     daemon_client: tauri::State<'_, Arc<DaemonClient>>,
     request: SupervisorReadAction,
 ) -> Result<serde_json::Value, IpcError> {
-    read_from(daemon_client.send_request(DaemonRequest::SupervisorReadV1 { request }).await?)
+    read_from(
+        daemon_client
+            .send_request(DaemonRequest::SupervisorReadV1 { request })
+            .await?,
+    )
 }
 
 /// Reach the daemon-owned hub over the same IPC channel as the Supervisor panel.
@@ -202,8 +232,14 @@ pub async fn cmd_lane_lifecycle(
         return Ok(None);
     };
     match response {
-        DaemonResponse::LaneLifecycleOk { status, value } => Ok(Some(serde_json::json!({ "status": status, "value": value }))),
-        DaemonResponse::Error { message, code, details } => {
+        DaemonResponse::LaneLifecycleOk { status, value } => Ok(Some(
+            serde_json::json!({ "status": status, "value": value }),
+        )),
+        DaemonResponse::Error {
+            message,
+            code,
+            details,
+        } => {
             let mut error = failure(message, code);
             error.details = details;
             Err(error)
@@ -215,14 +251,20 @@ pub async fn cmd_lane_lifecycle(
 fn converse_from(response: DaemonResponse) -> Result<serde_json::Value, IpcError> {
     match response {
         DaemonResponse::SupervisorConverseV1Ok { value } => Ok(value),
-        DaemonResponse::Error { message, code, details } => {
+        DaemonResponse::Error {
+            message,
+            code,
+            details,
+        } => {
             let mut error = failure(message, code);
             if details.is_some() {
                 error.details = details;
             }
             Err(error)
         }
-        _ => Err(IpcError::internal("Unexpected daemon supervisor converse response")),
+        _ => Err(IpcError::internal(
+            "Unexpected daemon supervisor converse response",
+        )),
     }
 }
 
@@ -249,18 +291,38 @@ fn write_download_with(
 ) -> Result<std::path::PathBuf, IpcError> {
     let plain = !file_name.is_empty()
         && file_name.len() <= 128
-        && file_name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && file_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         && !file_name.starts_with('.');
     if !plain {
-        return Err(IpcError::new(IpcErrorCode::InvalidRequest, "the export file name must be a plain file name"));
+        return Err(IpcError::new(
+            IpcErrorCode::InvalidRequest,
+            "the export file name must be a plain file name",
+        ));
     }
-    let io = |error: std::io::Error| IpcError::new(IpcErrorCode::IoError, format!("the transcript was not saved: {error}"));
+    let io = |error: std::io::Error| {
+        IpcError::new(
+            IpcErrorCode::IoError,
+            format!("the transcript was not saved: {error}"),
+        )
+    };
     std::fs::create_dir_all(downloads).map_err(io)?;
-    let (stem, extension) = file_name.rsplit_once('.').map_or((file_name, String::new()), |(s, e)| (s, format!(".{e}")));
+    let (stem, extension) = file_name
+        .rsplit_once('.')
+        .map_or((file_name, String::new()), |(s, e)| (s, format!(".{e}")));
     for attempt in 0..100 {
-        let name = if attempt == 0 { file_name.to_owned() } else { format!("{stem} ({attempt}){extension}") };
+        let name = if attempt == 0 {
+            file_name.to_owned()
+        } else {
+            format!("{stem} ({attempt}){extension}")
+        };
         let path = downloads.join(name);
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
             Ok(mut file) => {
                 if let Err(error) = write(&mut file, text.as_bytes()) {
                     drop(file);
@@ -273,20 +335,34 @@ fn write_download_with(
             Err(error) => return Err(io(error)),
         }
     }
-    Err(IpcError::new(IpcErrorCode::IoError, "the transcript was not saved: too many files with that name"))
+    Err(IpcError::new(
+        IpcErrorCode::IoError,
+        "the transcript was not saved: too many files with that name",
+    ))
 }
 
 /// The panel's "Export transcript" on the desktop: the transcript text the panel read from the
 /// app transcript is saved to the Downloads folder; the reply is the saved path.
 #[tauri::command]
-pub async fn cmd_supervisor_transcript_export(file_name: String, text: String) -> Result<String, IpcError> {
+pub async fn cmd_supervisor_transcript_export(
+    file_name: String,
+    text: String,
+) -> Result<String, IpcError> {
     super::run_blocking(move || {
         let downloads = export_dir(
-            qa_isolated_home(std::env::var("FERRYX_QA_ISOLATED").ok().as_deref(), ferryx_hub::hub_env::home()),
+            qa_isolated_home(
+                std::env::var("FERRYX_QA_ISOLATED").ok().as_deref(),
+                ferryx_hub::hub_env::home(),
+            ),
             dirs::download_dir(),
             ferryx_hub::hub_env::home(),
         )
-        .ok_or_else(|| IpcError::new(IpcErrorCode::IoError, "the transcript was not saved: this account has no Downloads folder"))?;
+        .ok_or_else(|| {
+            IpcError::new(
+                IpcErrorCode::IoError,
+                "the transcript was not saved: this account has no Downloads folder",
+            )
+        })?;
         let path = write_download(&downloads, &file_name, &text)?;
         Ok(path.to_string_lossy().into_owned())
     })
@@ -295,8 +371,13 @@ pub async fn cmd_supervisor_transcript_export(file_name: String, text: String) -
 
 /// The isolated QA profile's home (`HOME`/`USERPROFILE` point into it), only in a
 /// `local-split-qa` build launched with `FERRYX_QA_ISOLATED=1`.
-fn qa_isolated_home(isolated: Option<&str>, home: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
-    (cfg!(feature = "local-split-qa") && isolated == Some("1")).then_some(home).flatten()
+fn qa_isolated_home(
+    isolated: Option<&str>,
+    home: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    (cfg!(feature = "local-split-qa") && isolated == Some("1"))
+        .then_some(home)
+        .flatten()
 }
 
 /// Where an export is saved: an isolated QA profile's `home/Downloads` first (Windows resolves
@@ -327,7 +408,12 @@ pub async fn cmd_supervisor_converse(
 ) -> Result<serde_json::Value, IpcError> {
     converse_from(
         daemon_client
-            .send_request(DaemonRequest::SupervisorConverseV1 { text, mentions, request_id, question_id })
+            .send_request(DaemonRequest::SupervisorConverseV1 {
+                text,
+                mentions,
+                request_id,
+                question_id,
+            })
             .await?,
     )
 }
@@ -335,14 +421,20 @@ pub async fn cmd_supervisor_converse(
 fn moved_from(response: DaemonResponse) -> Result<serde_json::Value, IpcError> {
     match response {
         DaemonResponse::SupervisorMoveHereOk { moved } => Ok(serde_json::json!({ "moved": moved })),
-        DaemonResponse::Error { message, code, details } => {
+        DaemonResponse::Error {
+            message,
+            code,
+            details,
+        } => {
             let mut error = failure(message, code);
             if details.is_some() {
                 error.details = details;
             }
             Err(error)
         }
-        _ => Err(IpcError::internal("Unexpected daemon supervisor move response")),
+        _ => Err(IpcError::internal(
+            "Unexpected daemon supervisor move response",
+        )),
     }
 }
 
@@ -356,14 +448,23 @@ pub async fn cmd_supervisor_move_here(
     replace_local: Option<bool>,
 ) -> Result<serde_json::Value, IpcError> {
     let replace_local = replace_local.unwrap_or(false);
-    moved_from(daemon_client.send_request(DaemonRequest::SupervisorMoveHere { force, replace_local }).await?)
+    moved_from(
+        daemon_client
+            .send_request(DaemonRequest::SupervisorMoveHere {
+                force,
+                replace_local,
+            })
+            .await?,
+    )
 }
 
 fn setup_from(response: DaemonResponse) -> Result<serde_json::Value, IpcError> {
     match response {
         DaemonResponse::SupervisorSetupOk { value } => Ok(value),
         DaemonResponse::Error { message, code, .. } => Err(failure(message, code)),
-        _ => Err(IpcError::internal("Unexpected daemon supervisor setup response")),
+        _ => Err(IpcError::internal(
+            "Unexpected daemon supervisor setup response",
+        )),
     }
 }
 
@@ -374,7 +475,9 @@ pub async fn cmd_supervisor_setup_status(
 ) -> Result<serde_json::Value, IpcError> {
     setup_from(
         daemon_client
-            .send_request(DaemonRequest::SupervisorSetup { request: SupervisorSetupAction::Status })
+            .send_request(DaemonRequest::SupervisorSetup {
+                request: SupervisorSetupAction::Status,
+            })
             .await?,
     )
 }
@@ -387,7 +490,9 @@ pub async fn cmd_supervisor_panel(
 ) -> Result<serde_json::Value, IpcError> {
     read_from(
         daemon_client
-            .send_request(DaemonRequest::SupervisorReadV1 { request: SupervisorReadAction::Panel })
+            .send_request(DaemonRequest::SupervisorReadV1 {
+                request: SupervisorReadAction::Panel,
+            })
             .await?,
     )
 }
@@ -400,7 +505,9 @@ pub async fn cmd_supervisor_prs(
 ) -> Result<serde_json::Value, IpcError> {
     read_from(
         daemon_client
-            .send_request(DaemonRequest::SupervisorReadV1 { request: SupervisorReadAction::Prs })
+            .send_request(DaemonRequest::SupervisorReadV1 {
+                request: SupervisorReadAction::Prs,
+            })
             .await?,
     )
 }
@@ -456,7 +563,11 @@ pub async fn cmd_agent_deliver(
     text: String,
     request_id: String,
 ) -> Result<serde_json::Value, IpcError> {
-    control_result(daemon_client.send_request(deliver_request(session_id, text, request_id)).await?)
+    control_result(
+        daemon_client
+            .send_request(deliver_request(session_id, text, request_id))
+            .await?,
+    )
 }
 
 /// One team-machine operation on this machine's daemon (`triage`, `inboxAnswer`,
@@ -468,7 +579,11 @@ pub async fn cmd_agent_control_team(
     op: String,
     body: serde_json::Value,
 ) -> Result<serde_json::Value, IpcError> {
-    control_result(daemon_client.send_request(team_request(&op, body, &local_host_id())?).await?)
+    control_result(
+        daemon_client
+            .send_request(team_request(&op, body, &local_host_id())?)
+            .await?,
+    )
 }
 
 /// The `AgentControl` request for one named team operation. The name must be a team operation
@@ -477,25 +592,45 @@ pub async fn cmd_agent_control_team(
 /// out of the body and names the pane's machine by the [`agent_target`] rule, so `local` or this
 /// machine's own id runs here and any other host is reached through its paired route (on a
 /// standby, through the lease holder).
-fn team_request(op_name: &str, mut body: serde_json::Value, local_host_id: &str) -> Result<DaemonRequest, IpcError> {
-    let fields = body
-        .as_object_mut()
-        .ok_or_else(|| IpcError::new(IpcErrorCode::InvalidArgument, "the team operation body is not an object"))?;
+fn team_request(
+    op_name: &str,
+    mut body: serde_json::Value,
+    local_host_id: &str,
+) -> Result<DaemonRequest, IpcError> {
+    let fields = body.as_object_mut().ok_or_else(|| {
+        IpcError::new(
+            IpcErrorCode::InvalidArgument,
+            "the team operation body is not an object",
+        )
+    })?;
     let host_id = match fields.remove("hostId") {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(host)) if !host.is_empty() => {
-            (host != ferryx_hub::agent_control::LOCAL_HOST_ID && host != local_host_id).then_some(host)
+            (host != ferryx_hub::agent_control::LOCAL_HOST_ID && host != local_host_id)
+                .then_some(host)
         }
         Some(_) => {
-            return Err(IpcError::new(IpcErrorCode::InvalidArgument, "the team operation hostId is not a host id"))
+            return Err(IpcError::new(
+                IpcErrorCode::InvalidArgument,
+                "the team operation hostId is not a host id",
+            ))
         }
     };
-    let supervisor_fence = fields.remove("supervisorFence").and_then(|value| value.as_u64());
-    let supervisor_account =
-        fields.remove("supervisorAccount").and_then(|value| value.as_str().map(str::to_string));
+    let supervisor_fence = fields
+        .remove("supervisorFence")
+        .and_then(|value| value.as_u64());
+    let supervisor_account = fields
+        .remove("supervisorAccount")
+        .and_then(|value| value.as_str().map(str::to_string));
     fields.insert("op".into(), serde_json::json!(op_name));
     let request = match serde_json::from_value::<AgentControlOp>(body) {
-        Ok(request) if request.team_machine_op().is_some_and(|team| team.op_name() == op_name) => request,
+        Ok(request)
+            if request
+                .team_machine_op()
+                .is_some_and(|team| team.op_name() == op_name) =>
+        {
+            request
+        }
         _ => {
             return Err(IpcError::new(
                 IpcErrorCode::InvalidArgument,
@@ -503,12 +638,22 @@ fn team_request(op_name: &str, mut body: serde_json::Value, local_host_id: &str)
             ))
         }
     };
-    Ok(DaemonRequest::AgentControl { request, host_id, supervisor_fence, supervisor_account })
+    Ok(DaemonRequest::AgentControl {
+        request,
+        host_id,
+        supervisor_fence,
+        supervisor_account,
+    })
 }
 
 fn deliver_request(session_id: String, text: String, request_id: String) -> DaemonRequest {
     DaemonRequest::AgentControl {
-        request: AgentControlOp::Deliver { session_id, text, request_id, observe_ms: 0 },
+        request: AgentControlOp::Deliver {
+            session_id,
+            text,
+            request_id,
+            observe_ms: 0,
+        },
         host_id: None,
         // The owner's own send: never a supervisor request, so it carries no lease fence.
         supervisor_fence: None,
@@ -526,7 +671,10 @@ pub async fn cmd_supervisor_setup_run(
     setup_from(
         daemon_client
             .send_request(DaemonRequest::SupervisorSetup {
-                request: SupervisorSetupAction::Run { import_memory, projects },
+                request: SupervisorSetupAction::Run {
+                    import_memory,
+                    projects,
+                },
             })
             .await?,
     )
@@ -540,7 +688,9 @@ pub async fn cmd_supervisor_project_memory(
 ) -> Result<serde_json::Value, IpcError> {
     setup_from(
         daemon_client
-            .send_request(DaemonRequest::SupervisorSetup { request: SupervisorSetupAction::ProjectMemory })
+            .send_request(DaemonRequest::SupervisorSetup {
+                request: SupervisorSetupAction::ProjectMemory,
+            })
             .await?,
     )
 }
@@ -555,7 +705,10 @@ pub async fn cmd_supervisor_set_project_memory(
     setup_from(
         daemon_client
             .send_request(DaemonRequest::SupervisorSetup {
-                request: SupervisorSetupAction::SetProjectMemory { repo_identity, enabled },
+                request: SupervisorSetupAction::SetProjectMemory {
+                    repo_identity,
+                    enabled,
+                },
             })
             .await?,
     )
@@ -568,15 +721,19 @@ pub async fn cmd_supervisor_adopt_all(
 ) -> Result<serde_json::Value, IpcError> {
     setup_from(
         daemon_client
-            .send_request(DaemonRequest::SupervisorSetup { request: SupervisorSetupAction::AdoptAll })
+            .send_request(DaemonRequest::SupervisorSetup {
+                request: SupervisorSetupAction::AdoptAll,
+            })
             .await?,
     )
 }
 
-
 /// A `<hostId>:<backendSessionId>` handle split for agent control: the host is `None` (this
 /// daemon) when it names this machine, else the paired host that owns the pane.
-fn agent_target(session_ref: &str, local_host_id: &str) -> Result<(Option<String>, String), IpcError> {
+fn agent_target(
+    session_ref: &str,
+    local_host_id: &str,
+) -> Result<(Option<String>, String), IpcError> {
     let parsed = ferryx_hub::supervisor::panel_contract::SessionRef::parse(session_ref)
         .map_err(|error| IpcError::new(IpcErrorCode::InvalidArgument, error.to_string()))?;
     let host = parsed.host_id();
@@ -587,14 +744,49 @@ fn agent_target(session_ref: &str, local_host_id: &str) -> Result<(Option<String
 
 /// The agent-control request that stops one session: the provider's interrupt key, straight to
 /// the daemon. No hub and no engine are on this path, so it works when either is down.
-fn stop_request(session_ref: &str, local_host_id: &str, request_id: String) -> Result<DaemonRequest, IpcError> {
+fn stop_request(
+    session_ref: &str,
+    local_host_id: &str,
+    request_id: String,
+) -> Result<DaemonRequest, IpcError> {
     let (host_id, session_id) = agent_target(session_ref, local_host_id)?;
     Ok(DaemonRequest::AgentControl {
-        request: AgentControlOp::Stop { session_id, request_id: Some(request_id) },
+        request: AgentControlOp::Stop {
+            session_id,
+            request_id: Some(request_id),
+        },
         host_id,
         // The owner's own stop: never a supervisor request, so it carries no lease fence.
         supervisor_fence: None,
         supervisor_account: None,
+    })
+}
+
+/// The request that marks one session's current attention episode read on the computer that
+/// owns it. A pane of this computer takes the same `AcknowledgeAgentOutcome` a focused pane
+/// sends; a paired computer's pane is forwarded there as agent control, because this daemon's
+/// own read store does not judge that pane and a local mark would be lost on the next read.
+fn acknowledge_request(
+    session_ref: &str,
+    local_host_id: &str,
+    expected_episode: Option<String>,
+) -> Result<DaemonRequest, IpcError> {
+    let (host_id, session_id) = agent_target(session_ref, local_host_id)?;
+    Ok(match host_id {
+        None => DaemonRequest::AcknowledgeAgentOutcome {
+            session_id,
+            expected_episode,
+        },
+        Some(host_id) => DaemonRequest::AgentControl {
+            request: AgentControlOp::Acknowledge {
+                session_id,
+                expected_episode,
+            },
+            host_id: Some(host_id),
+            // The owner's own read: never a supervisor request, so it carries no lease fence.
+            supervisor_fence: None,
+            supervisor_account: None,
+        },
     })
 }
 
@@ -614,7 +806,10 @@ fn answer_request(
             session_id,
             prompt_id,
             screen_revision,
-            answer: ReferencePromptAnswer { option_index: Some(option_index), ..Default::default() },
+            answer: ReferencePromptAnswer {
+                option_index: Some(option_index),
+                ..Default::default()
+            },
             request_id: Some(request_id),
         },
         host_id,
@@ -626,15 +821,22 @@ fn answer_request(
 
 fn control_result(response: DaemonResponse) -> Result<serde_json::Value, IpcError> {
     match response {
-        DaemonResponse::AgentControlOk { result } | DaemonResponse::SupervisorControlOk { result } => Ok(result),
-        DaemonResponse::Error { message, code, details } => {
+        DaemonResponse::AgentControlOk { result }
+        | DaemonResponse::SupervisorControlOk { result } => Ok(result),
+        DaemonResponse::Error {
+            message,
+            code,
+            details,
+        } => {
             let mut error = failure(message, code);
             if details.is_some() {
                 error.details = details;
             }
             Err(error)
         }
-        _ => Err(IpcError::internal("Unexpected daemon supervisor control response")),
+        _ => Err(IpcError::internal(
+            "Unexpected daemon supervisor control response",
+        )),
     }
 }
 
@@ -649,8 +851,29 @@ pub async fn cmd_session_stop(
     daemon_client: tauri::State<'_, Arc<DaemonClient>>,
     session_ref: String,
 ) -> Result<serde_json::Value, IpcError> {
-    let request = stop_request(&session_ref, &local_host_id(), uuid::Uuid::new_v4().to_string())?;
+    let request = stop_request(
+        &session_ref,
+        &local_host_id(),
+        uuid::Uuid::new_v4().to_string(),
+    )?;
     control_result(daemon_client.send_request(request).await?)
+}
+
+/// The owner dismissed one session's attention (an Inbox row): its current episode is marked
+/// read on the computer that owns the session, so it stays read after a reload or restart and
+/// on every other client.
+#[tauri::command]
+pub async fn cmd_session_acknowledge(
+    daemon_client: tauri::State<'_, Arc<DaemonClient>>,
+    session_ref: String,
+    expected_episode: Option<String>,
+) -> Result<(), IpcError> {
+    let request = acknowledge_request(&session_ref, &local_host_id(), expected_episode)?;
+    match daemon_client.send_request(request).await? {
+        DaemonResponse::AcknowledgeAgentOutcomeOk | DaemonResponse::AgentControlOk { .. } => Ok(()),
+        DaemonResponse::Error { message, code, .. } => Err(failure(message, code)),
+        _ => Err(IpcError::internal("Unexpected daemon acknowledge response")),
+    }
 }
 
 /// The owner taps an option on a decision card. No answer gate: it is the owner's own tap.
@@ -679,7 +902,11 @@ pub async fn cmd_supervisor_pause(
     daemon_client: tauri::State<'_, Arc<DaemonClient>>,
     paused: bool,
 ) -> Result<serde_json::Value, IpcError> {
-    control_result(daemon_client.send_request(DaemonRequest::SupervisorGlobalPause { paused }).await?)
+    control_result(
+        daemon_client
+            .send_request(DaemonRequest::SupervisorGlobalPause { paused })
+            .await?,
+    )
 }
 
 /// The persisted supervisor settings; with `enabled` set, the owner turns the supervisor on or
@@ -689,7 +916,11 @@ pub async fn cmd_supervisor_settings(
     daemon_client: tauri::State<'_, Arc<DaemonClient>>,
     enabled: Option<bool>,
 ) -> Result<serde_json::Value, IpcError> {
-    control_result(daemon_client.send_request(DaemonRequest::SupervisorSettings { enabled }).await?)
+    control_result(
+        daemon_client
+            .send_request(DaemonRequest::SupervisorSettings { enabled })
+            .await?,
+    )
 }
 
 /// Undo one action-log entry through its undo handle.
@@ -698,16 +929,26 @@ pub async fn cmd_supervisor_action_undo(
     daemon_client: tauri::State<'_, Arc<DaemonClient>>,
     id: i64,
 ) -> Result<serde_json::Value, IpcError> {
-    control_result(daemon_client.send_request(DaemonRequest::SupervisorActionUndo { id }).await?)
+    control_result(
+        daemon_client
+            .send_request(DaemonRequest::SupervisorActionUndo { id })
+            .await?,
+    )
 }
 
 /// The daemon's answer to `SupervisorHubStart`: whether this call started the hub, or `None`
 /// from an older daemon that does not know the request (an untyped error).
 fn hub_start_from(response: DaemonResponse) -> Result<Option<bool>, IpcError> {
     match response {
-        DaemonResponse::SupervisorControlOk { result } => Ok(Some(result["started"].as_bool().unwrap_or(false))),
+        DaemonResponse::SupervisorControlOk { result } => {
+            Ok(Some(result["started"].as_bool().unwrap_or(false)))
+        }
         DaemonResponse::Error { code: None, .. } => Ok(None),
-        DaemonResponse::Error { message, code, details } => {
+        DaemonResponse::Error {
+            message,
+            code,
+            details,
+        } => {
             let mut error = failure(message, code);
             if details.is_some() {
                 error.details = details;
@@ -724,15 +965,22 @@ fn hub_start_from(response: DaemonResponse) -> Result<Option<bool>, IpcError> {
 /// (Windows) the daemon starts it in process (`SupervisorHubStart`); an older daemon that does
 /// not know that request falls back to the control socket, which refuses as `UNSUPPORTED`.
 #[tauri::command]
-pub async fn cmd_supervisor_start(daemon_client: tauri::State<'_, Arc<DaemonClient>>) -> Result<bool, IpcError> {
+pub async fn cmd_supervisor_start(
+    daemon_client: tauri::State<'_, Arc<DaemonClient>>,
+) -> Result<bool, IpcError> {
     if cfg!(not(unix)) {
-        if let Some(started) = hub_start_from(daemon_client.send_request(DaemonRequest::SupervisorHubStart).await?)? {
+        if let Some(started) = hub_start_from(
+            daemon_client
+                .send_request(DaemonRequest::SupervisorHubStart)
+                .await?,
+        )? {
             return Ok(started);
         }
     }
     super::run_blocking(|| {
-        crate::hub_runtime::start_hub_over_control_socket()
-            .map_err(|error| IpcError::new(IpcErrorCode::from_code_str(error.code()), error.to_string()))
+        crate::hub_runtime::start_hub_over_control_socket().map_err(|error| {
+            IpcError::new(IpcErrorCode::from_code_str(error.code()), error.to_string())
+        })
     })
     .await
 }
@@ -806,14 +1054,20 @@ pub async fn cmd_supervisor_dispatch(
     )?;
     match daemon_client.send_request(request).await? {
         DaemonResponse::SupervisorDispatchOk { result } => Ok(result),
-        DaemonResponse::Error { message, code, details } => {
+        DaemonResponse::Error {
+            message,
+            code,
+            details,
+        } => {
             let mut error = failure(message, code);
             if details.is_some() {
                 error.details = details;
             }
             Err(error)
         }
-        _ => Err(IpcError::internal("Unexpected daemon supervisor dispatch response")),
+        _ => Err(IpcError::internal(
+            "Unexpected daemon supervisor dispatch response",
+        )),
     }
 }
 
@@ -825,26 +1079,47 @@ mod tests {
     /// the envelope never reaches the operation body.
     #[test]
     fn a_team_operation_routes_by_its_host_id_envelope() {
-        let triage = |host: serde_json::Value| {
-            serde_json::json!({ "requestId": "r1", "sessionId": "s9", "state": "done", "hostId": host })
-        };
+        let triage = |host: serde_json::Value| serde_json::json!({ "requestId": "r1", "sessionId": "s9", "state": "done", "hostId": host });
         let host_of = |request: DaemonRequest| match request {
-            DaemonRequest::AgentControl { request, host_id, .. } => {
-                assert!(matches!(request, AgentControlOp::Triage(ref payload) if payload.session_id == "s9"), "{request:?}");
+            DaemonRequest::AgentControl {
+                request, host_id, ..
+            } => {
+                assert!(
+                    matches!(request, AgentControlOp::Triage(ref payload) if payload.session_id == "s9"),
+                    "{request:?}"
+                );
                 host_id
             }
             other => panic!("{other:?}"),
         };
-        assert_eq!(host_of(team_request("triage", triage(serde_json::json!("local")), "studio").unwrap()), None);
-        assert_eq!(host_of(team_request("triage", triage(serde_json::json!("studio")), "studio").unwrap()), None);
-        assert_eq!(host_of(team_request("triage", triage(serde_json::Value::Null), "studio").unwrap()), None);
+        assert_eq!(
+            host_of(team_request("triage", triage(serde_json::json!("local")), "studio").unwrap()),
+            None
+        );
+        assert_eq!(
+            host_of(team_request("triage", triage(serde_json::json!("studio")), "studio").unwrap()),
+            None
+        );
+        assert_eq!(
+            host_of(team_request("triage", triage(serde_json::Value::Null), "studio").unwrap()),
+            None
+        );
         let pro = "https://relay.example.test/host/mach-pro";
-        assert_eq!(host_of(team_request("triage", triage(serde_json::json!(pro)), "studio").unwrap()), Some(pro.to_owned()));
+        assert_eq!(
+            host_of(team_request("triage", triage(serde_json::json!(pro)), "studio").unwrap()),
+            Some(pro.to_owned())
+        );
         let draft = serde_json::json!({ "requestId": "r2", "sessionId": "s9", "draftRequestId": "d1", "hostId": pro });
-        let DaemonRequest::AgentControl { request, host_id, .. } = team_request("clearUnknownDraft", draft, "studio").unwrap() else {
+        let DaemonRequest::AgentControl {
+            request, host_id, ..
+        } = team_request("clearUnknownDraft", draft, "studio").unwrap()
+        else {
             panic!("not agent control");
         };
-        assert!(matches!(request, AgentControlOp::ClearUnknownDraft(_)), "{request:?}");
+        assert!(
+            matches!(request, AgentControlOp::ClearUnknownDraft(_)),
+            "{request:?}"
+        );
         assert_eq!(host_id.as_deref(), Some(pro));
         for bad in [serde_json::json!(7), serde_json::json!("")] {
             let error = team_request("triage", triage(bad), "studio").unwrap_err();
@@ -860,8 +1135,14 @@ mod tests {
             details: Some(serde_json::json!({"holderLabel": "Laptop A", "checkpointAt": 900})),
         };
         let error = moved_from(refusal).unwrap_err();
-        assert_eq!(error.code, IpcErrorCode::Custom("SUPERVISOR_FORCE_REQUIRED".into()));
-        assert_eq!(error.details, Some(serde_json::json!({"holderLabel": "Laptop A", "checkpointAt": 900})));
+        assert_eq!(
+            error.code,
+            IpcErrorCode::Custom("SUPERVISOR_FORCE_REQUIRED".into())
+        );
+        assert_eq!(
+            error.details,
+            Some(serde_json::json!({"holderLabel": "Laptop A", "checkpointAt": 900}))
+        );
         assert_eq!(
             moved_from(DaemonResponse::SupervisorMoveHereOk { moved: true }).unwrap(),
             serde_json::json!({"moved": true})
@@ -871,32 +1152,67 @@ mod tests {
     #[test]
     fn a_setup_answer_is_its_value_and_an_untyped_error_is_an_older_daemon() {
         let value = serde_json::json!({"nextAction": "map_projects"});
-        assert_eq!(setup_from(DaemonResponse::SupervisorSetupOk { value: value.clone() }).unwrap(), value);
-        let older = setup_from(DaemonResponse::Error { message: "unknown".into(), code: None, details: None }).unwrap_err();
+        assert_eq!(
+            setup_from(DaemonResponse::SupervisorSetupOk {
+                value: value.clone()
+            })
+            .unwrap(),
+            value
+        );
+        let older = setup_from(DaemonResponse::Error {
+            message: "unknown".into(),
+            code: None,
+            details: None,
+        })
+        .unwrap_err();
         assert_eq!(older.code, IpcErrorCode::DaemonUpgradeRequired);
     }
 
     #[test]
     fn a_hub_start_answer_is_whether_it_started_and_an_untyped_error_is_an_older_daemon() {
-        let ok = |started| DaemonResponse::SupervisorControlOk { result: serde_json::json!({ "started": started }) };
+        let ok = |started| DaemonResponse::SupervisorControlOk {
+            result: serde_json::json!({ "started": started }),
+        };
         assert_eq!(hub_start_from(ok(true)).unwrap(), Some(true));
         assert_eq!(hub_start_from(ok(false)).unwrap(), Some(false));
-        let older = DaemonResponse::Error { message: "Malformed request: unknown variant".into(), code: None, details: None };
-        assert_eq!(hub_start_from(older).unwrap(), None, "an older daemon keeps the control-socket path");
+        let older = DaemonResponse::Error {
+            message: "Malformed request: unknown variant".into(),
+            code: None,
+            details: None,
+        };
+        assert_eq!(
+            hub_start_from(older).unwrap(),
+            None,
+            "an older daemon keeps the control-socket path"
+        );
         let standby = DaemonResponse::Error {
             message: "another machine runs the supervisor".into(),
             code: Some("SUPERVISOR_STANDBY".into()),
-            details: Some(serde_json::json!({"holderMachineId": "mach-b", "holderLabel": "Laptop B"})),
+            details: Some(
+                serde_json::json!({"holderMachineId": "mach-b", "holderLabel": "Laptop B"}),
+            ),
         };
         let error = hub_start_from(standby).unwrap_err();
-        assert_eq!(error.code, IpcErrorCode::Custom("SUPERVISOR_STANDBY".into()));
-        assert_eq!(error.details, Some(serde_json::json!({"holderMachineId": "mach-b", "holderLabel": "Laptop B"})));
+        assert_eq!(
+            error.code,
+            IpcErrorCode::Custom("SUPERVISOR_STANDBY".into())
+        );
+        assert_eq!(
+            error.details,
+            Some(serde_json::json!({"holderMachineId": "mach-b", "holderLabel": "Laptop B"}))
+        );
     }
 
     #[test]
     fn a_deliver_is_a_local_unfenced_agent_control_deliver_with_the_default_turn_start_wait() {
         let request = deliver_request("pane-1".into(), "Review notes".into(), "r1".into());
-        let DaemonRequest::AgentControl { request, host_id, supervisor_fence, supervisor_account } = request else {
+        let DaemonRequest::AgentControl {
+            request,
+            host_id,
+            supervisor_fence,
+            supervisor_account,
+        } = request
+        else {
             panic!("a deliver is an agent control request");
         };
         assert_eq!(
@@ -923,13 +1239,53 @@ mod tests {
         ));
         // A host id that is this machine's own configured id is local too.
         let own = stop_request("studio:pane-1", "studio", "r1".into()).unwrap();
-        assert!(matches!(own, DaemonRequest::AgentControl { host_id: None, .. }));
+        assert!(matches!(
+            own,
+            DaemonRequest::AgentControl { host_id: None, .. }
+        ));
         let remote = stop_request("omarchy:pane:7", "studio", "r2".into()).unwrap();
         assert!(matches!(
             remote,
             DaemonRequest::AgentControl { host_id: Some(ref host), request: AgentControlOp::Stop { ref session_id, .. }, .. }
                 if host == "omarchy" && session_id == "pane:7"
         ));
+    }
+
+    #[test]
+    fn a_local_acknowledgement_stays_on_this_daemon_and_a_paired_one_forwards_to_its_host() {
+        let local = acknowledge_request("local:pane-1", "studio", Some("done:1".into())).unwrap();
+        assert!(matches!(
+            local,
+            DaemonRequest::AcknowledgeAgentOutcome { ref session_id, expected_episode: Some(ref episode) }
+                if session_id == "pane-1" && episode == "done:1"
+        ));
+        let own = acknowledge_request("studio:pane-1", "studio", None).unwrap();
+        assert!(matches!(
+            own,
+            DaemonRequest::AcknowledgeAgentOutcome {
+                expected_episode: None,
+                ..
+            }
+        ));
+        let host = "https://relay.ferryx.dev/host/36b219b4-88e1-4612-9ac2-d41bd4830064";
+        let remote =
+            acknowledge_request(&format!("{host}:aba9777f"), "studio", Some("done:7".into()))
+                .unwrap();
+        assert!(matches!(
+            remote,
+            DaemonRequest::AgentControl {
+                host_id: Some(ref target),
+                request: AgentControlOp::Acknowledge { ref session_id, expected_episode: Some(ref episode) },
+                supervisor_fence: None,
+                ..
+            } if target == host && session_id == "aba9777f" && episode == "done:7"
+        ));
+        assert_eq!(
+            acknowledge_request("nohost", "studio", None)
+                .unwrap_err()
+                .code,
+            IpcErrorCode::InvalidArgument
+        );
     }
 
     #[test]
@@ -945,13 +1301,38 @@ mod tests {
 
     #[test]
     fn an_owner_tap_carries_the_stale_guard_and_the_chosen_option_only() {
-        let request = answer_request("local:pane-1", "local", "p1".into(), "rev-9".into(), 2, "r".into()).unwrap();
-        let DaemonRequest::AgentControl { request: AgentControlOp::Answer { prompt_id, screen_revision, answer, session_id, .. }, host_id, .. } =
-            request
+        let request = answer_request(
+            "local:pane-1",
+            "local",
+            "p1".into(),
+            "rev-9".into(),
+            2,
+            "r".into(),
+        )
+        .unwrap();
+        let DaemonRequest::AgentControl {
+            request:
+                AgentControlOp::Answer {
+                    prompt_id,
+                    screen_revision,
+                    answer,
+                    session_id,
+                    ..
+                },
+            host_id,
+            ..
+        } = request
         else {
             panic!("an answer is an agent-control answer");
         };
-        assert_eq!((prompt_id.as_str(), screen_revision.as_str(), session_id.as_str()), ("p1", "rev-9", "pane-1"));
+        assert_eq!(
+            (
+                prompt_id.as_str(),
+                screen_revision.as_str(),
+                session_id.as_str()
+            ),
+            ("p1", "rev-9", "pane-1")
+        );
         assert_eq!(host_id, None);
         assert_eq!(answer.option_index, Some(2));
         assert!(answer.is_single_choice(), "exactly one answer shape");
@@ -977,21 +1358,44 @@ mod tests {
             "m1".into(),
         )
         .unwrap();
-        let DaemonRequest::SupervisorDispatch { request: SupervisorDispatchAction::Submit { message_id, host_id, session_id, work, .. } } =
-            request
+        let DaemonRequest::SupervisorDispatch {
+            request:
+                SupervisorDispatchAction::Submit {
+                    message_id,
+                    host_id,
+                    session_id,
+                    work,
+                    ..
+                },
+        } = request
         else {
             panic!("a dispatch is a submit");
         };
         assert_eq!(message_id, "m1");
         assert_eq!(host_id.as_deref(), Some("omarchy"));
         assert_eq!(session_id, None);
-        assert_eq!(work.project_id.as_deref(), Some("proj-1"), "the explicit project, trimmed");
-        assert!(work.operations.is_empty(), "a dispatch asks for no extra operations");
+        assert_eq!(
+            work.project_id.as_deref(),
+            Some("proj-1"),
+            "the explicit project, trimmed"
+        );
+        assert!(
+            work.operations.is_empty(),
+            "a dispatch asks for no extra operations"
+        );
 
         let refused = |project: &str| {
-            dispatch_request(project, "t".into(), "i".into(), vec![requirement()], None, None, "m".into())
-                .unwrap_err()
-                .code
+            dispatch_request(
+                project,
+                "t".into(),
+                "i".into(),
+                vec![requirement()],
+                None,
+                None,
+                "m".into(),
+            )
+            .unwrap_err()
+            .code
         };
         assert_eq!(refused(""), IpcErrorCode::InvalidArgument);
         assert_eq!(refused("   "), IpcErrorCode::InvalidArgument);
@@ -999,7 +1403,11 @@ mod tests {
 
     #[test]
     fn a_dispatch_needs_a_title_an_instruction_a_requirement_and_a_host_for_a_bound_session() {
-        let build = |title: &str, instruction: &str, requirements: Vec<_>, host: Option<&str>, session: Option<&str>| {
+        let build = |title: &str,
+                     instruction: &str,
+                     requirements: Vec<_>,
+                     host: Option<&str>,
+                     session: Option<&str>| {
             dispatch_request(
                 "p",
                 title.into(),
@@ -1019,10 +1427,17 @@ mod tests {
 
     #[test]
     fn control_replies_carry_their_result_and_a_refusal_keeps_its_code_and_details() {
-        let ok = DaemonResponse::SupervisorControlOk { result: serde_json::json!({"paused": true}) };
+        let ok = DaemonResponse::SupervisorControlOk {
+            result: serde_json::json!({"paused": true}),
+        };
         assert_eq!(control_result(ok).unwrap()["paused"], true);
-        let agent = DaemonResponse::AgentControlOk { result: serde_json::json!({"receipt": {"stage": "accepted"}}) };
-        assert_eq!(control_result(agent).unwrap()["receipt"]["stage"], "accepted");
+        let agent = DaemonResponse::AgentControlOk {
+            result: serde_json::json!({"receipt": {"stage": "accepted"}}),
+        };
+        assert_eq!(
+            control_result(agent).unwrap()["receipt"]["stage"],
+            "accepted"
+        );
         let stale = DaemonResponse::Error {
             message: "the screen moved on".into(),
             code: Some("REQUEST_CONFLICT".into()),
@@ -1031,8 +1446,15 @@ mod tests {
         let error = control_result(stale).unwrap_err();
         assert_eq!(error.code, IpcErrorCode::RequestConflict);
         assert_eq!(error.details.unwrap()["status"], 409);
-        let old = DaemonResponse::Error { message: "unknown variant".into(), code: None, details: None };
-        assert_eq!(control_result(old).unwrap_err().code, IpcErrorCode::DaemonUpgradeRequired);
+        let old = DaemonResponse::Error {
+            message: "unknown variant".into(),
+            code: None,
+            details: None,
+        };
+        assert_eq!(
+            control_result(old).unwrap_err().code,
+            IpcErrorCode::DaemonUpgradeRequired
+        );
     }
 
     #[test]
@@ -1102,26 +1524,50 @@ mod tests {
 
     #[test]
     fn a_supervisor_read_reply_carries_the_view_and_a_refusal_keeps_its_code() {
-        let ok = DaemonResponse::SupervisorReadV1Ok { value: serde_json::json!({"next": 3, "messages": []}) };
+        let ok = DaemonResponse::SupervisorReadV1Ok {
+            value: serde_json::json!({"next": 3, "messages": []}),
+        };
         assert_eq!(read_from(ok).unwrap()["next"], 3);
         let memory = DaemonResponse::Error {
             message: "the hub has no native memory receipt listing yet".into(),
             code: Some("MEMORY_RECEIPTS_UNAVAILABLE".into()),
-            details: Some(serde_json::json!({"code": "MEMORY_RECEIPTS_UNAVAILABLE", "status": 503})),
+            details: Some(
+                serde_json::json!({"code": "MEMORY_RECEIPTS_UNAVAILABLE", "status": 503}),
+            ),
         };
         let error = read_from(memory).unwrap_err();
-        assert_eq!(error.code, IpcErrorCode::Custom("MEMORY_RECEIPTS_UNAVAILABLE".into()));
+        assert_eq!(
+            error.code,
+            IpcErrorCode::Custom("MEMORY_RECEIPTS_UNAVAILABLE".into())
+        );
         assert_eq!(error.details.unwrap()["status"], 503);
-        let old = DaemonResponse::Error { message: "unknown variant".into(), code: None, details: None };
-        assert_eq!(read_from(old).unwrap_err().code, IpcErrorCode::DaemonUpgradeRequired);
-        let request: SupervisorReadAction =
-            serde_json::from_value(serde_json::json!({"view": "conversation", "projectId": "p", "after": 2})).unwrap();
-        assert_eq!(request, SupervisorReadAction::Conversation { project_id: "p".into(), after: Some(2) });
+        let old = DaemonResponse::Error {
+            message: "unknown variant".into(),
+            code: None,
+            details: None,
+        };
+        assert_eq!(
+            read_from(old).unwrap_err().code,
+            IpcErrorCode::DaemonUpgradeRequired
+        );
+        let request: SupervisorReadAction = serde_json::from_value(
+            serde_json::json!({"view": "conversation", "projectId": "p", "after": 2}),
+        )
+        .unwrap();
+        assert_eq!(
+            request,
+            SupervisorReadAction::Conversation {
+                project_id: "p".into(),
+                after: Some(2)
+            }
+        );
     }
 
     #[test]
     fn a_converse_reply_carries_the_rows_and_a_refusal_keeps_its_code() {
-        let ok = DaemonResponse::SupervisorConverseV1Ok { value: serde_json::json!({"replayed": false}) };
+        let ok = DaemonResponse::SupervisorConverseV1Ok {
+            value: serde_json::json!({"replayed": false}),
+        };
         assert_eq!(converse_from(ok).unwrap()["replayed"], false);
         let refused = DaemonResponse::Error {
             message: "no mhc supervisor engine is installed in this daemon".into(),
@@ -1131,19 +1577,37 @@ mod tests {
         let error = converse_from(refused).unwrap_err();
         assert_eq!(error.code, IpcErrorCode::Custom("MHC_NOT_RUNNING".into()));
         assert_eq!(error.details.unwrap()["status"], 503);
-        let old = DaemonResponse::Error { message: "unknown variant".into(), code: None, details: None };
-        assert_eq!(converse_from(old).unwrap_err().code, IpcErrorCode::DaemonUpgradeRequired);
+        let old = DaemonResponse::Error {
+            message: "unknown variant".into(),
+            code: None,
+            details: None,
+        };
+        assert_eq!(
+            converse_from(old).unwrap_err().code,
+            IpcErrorCode::DaemonUpgradeRequired
+        );
     }
 
     #[test]
     fn an_export_is_a_new_plain_named_file_that_never_overwrites() {
         let dir = tempfile::tempdir().expect("tempdir");
         let downloads = dir.path().join("Downloads");
-        let first = write_download(&downloads, "supervisor-transcript-1.txt", "Owner prompt\nSupervisor reply\n").unwrap();
-        assert_eq!(std::fs::read_to_string(&first).unwrap(), "Owner prompt\nSupervisor reply\n");
+        let first = write_download(
+            &downloads,
+            "supervisor-transcript-1.txt",
+            "Owner prompt\nSupervisor reply\n",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&first).unwrap(),
+            "Owner prompt\nSupervisor reply\n"
+        );
         let second = write_download(&downloads, "supervisor-transcript-1.txt", "later").unwrap();
         assert_ne!(first, second);
-        assert_eq!(std::fs::read_to_string(&first).unwrap(), "Owner prompt\nSupervisor reply\n");
+        assert_eq!(
+            std::fs::read_to_string(&first).unwrap(),
+            "Owner prompt\nSupervisor reply\n"
+        );
         for bad in ["", "../escape.txt", "a/b.txt", ".hidden", "a b.txt"] {
             let refused = write_download(&downloads, bad, "x").unwrap_err();
             assert_eq!(refused.code, IpcErrorCode::InvalidRequest, "{bad:?}");
@@ -1161,7 +1625,10 @@ mod tests {
         .unwrap_err();
         assert_eq!(failing.code, IpcErrorCode::IoError);
         assert!(failing.message.contains("disk full"));
-        assert!(!dir.path().join("t.txt").exists(), "no partial file is left");
+        assert!(
+            !dir.path().join("t.txt").exists(),
+            "no partial file is left"
+        );
         let again = write_download(dir.path(), "t.txt", "text").unwrap();
         assert_eq!(again, dir.path().join("t.txt"));
     }
@@ -1173,14 +1640,26 @@ mod tests {
         let user = Some(PathBuf::from("/Users/real/Downloads"));
         let qa = qa_isolated_home(Some("1"), Some(profile_home.clone()));
         if cfg!(feature = "local-split-qa") {
-            assert_eq!(export_dir(qa, user.clone(), None), Some(profile_home.join("Downloads")));
+            assert_eq!(
+                export_dir(qa, user.clone(), None),
+                Some(profile_home.join("Downloads"))
+            );
         } else {
             assert_eq!(qa, None, "a release build never reads the QA marker");
         }
         assert_eq!(qa_isolated_home(None, Some(profile_home.clone())), None);
-        assert_eq!(qa_isolated_home(Some("0"), Some(profile_home.clone())), None);
-        assert_eq!(export_dir(None, user.clone(), Some(profile_home.clone())), user);
-        assert_eq!(export_dir(None, None, Some(profile_home.clone())), Some(profile_home.join("Downloads")));
+        assert_eq!(
+            qa_isolated_home(Some("0"), Some(profile_home.clone())),
+            None
+        );
+        assert_eq!(
+            export_dir(None, user.clone(), Some(profile_home.clone())),
+            user
+        );
+        assert_eq!(
+            export_dir(None, None, Some(profile_home.clone())),
+            Some(profile_home.join("Downloads"))
+        );
         assert_eq!(export_dir(None, None, None), None);
     }
 }

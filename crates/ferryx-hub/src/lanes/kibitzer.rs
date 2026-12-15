@@ -9,7 +9,6 @@ use sqlx::SqlitePool;
 
 use crate::error::{HubError, Result};
 
-
 const SPACING: TimeDelta = TimeDelta::minutes(30);
 
 /// Quiet hours are owner-local hours `[quiet_start, quiet_end)`.
@@ -29,14 +28,18 @@ impl Default for NudgeClock {
 }
 
 impl NudgeClock {
-    pub fn allows(self, now: DateTime<Utc>, last_nudge: Option<DateTime<Utc>>) -> bool {
+    /// Whether `now` falls in the owner-local quiet hours.
+    pub fn is_quiet(self, now: DateTime<Utc>) -> bool {
         let hour = crate::locale::current().local_hour(now);
-        let quiet = if self.quiet_start <= self.quiet_end {
+        if self.quiet_start <= self.quiet_end {
             (self.quiet_start..self.quiet_end).contains(&hour)
         } else {
             hour >= self.quiet_start || hour < self.quiet_end
-        };
-        if quiet {
+        }
+    }
+
+    pub fn allows(self, now: DateTime<Utc>, last_nudge: Option<DateTime<Utc>>) -> bool {
+        if self.is_quiet(now) {
             return false;
         }
         match last_nudge {
@@ -261,7 +264,14 @@ pub async fn evaluate_at(
     model: &dyn ModelTurn,
     now: DateTime<Utc>,
 ) -> Result<bool> {
-    evaluate_with(pool, lead, model, now, crate::owner_directives::current(pool)).await
+    evaluate_with(
+        pool,
+        lead,
+        model,
+        now,
+        crate::owner_directives::current(pool),
+    )
+    .await
 }
 
 /// [`evaluate_at`] with the owner directive load given; it is awaited only when a model turn is
@@ -335,8 +345,10 @@ async fn evaluate_with(
     }
     let state = report_state(pool, lead).await?;
     // Put the state before prose: lane dispatch bounds event bodies to 600 characters.
-    let body = format!("[report_state={state}] {}",
-        serde_json::to_string(&decision).map_err(|error| HubError::message(error.to_string()))?);
+    let body = format!(
+        "[report_state={state}] {}",
+        serde_json::to_string(&decision).map_err(|error| HubError::message(error.to_string()))?
+    );
     let start = day_start(now);
     // The event is recorded already delivered: it counts toward the daily cap, and the lane
     // dispatcher never turns it into a lead turn (the legacy kibitzer lead wake is gone).
@@ -425,11 +437,7 @@ async fn report_state(pool: &SqlitePool, lead: &str) -> Result<String> {
     Ok(crate::report_gate::state_hash(&state))
 }
 
-async fn state_document(
-    pool: &SqlitePool,
-    lead: &str,
-    directives: Option<&str>,
-) -> Result<String> {
+async fn state_document(pool: &SqlitePool, lead: &str, directives: Option<&str>) -> Result<String> {
     let lanes: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT key, status, title FROM lanes WHERE lead_session_key = ? AND status IN ('queued','working','blocked','done_claimed','not_done','verified_done') ORDER BY created_at, key",
     )
@@ -568,6 +576,33 @@ mod tests {
     }
 
     #[test]
+    fn quiet_hours_are_owner_local_and_may_wrap_midnight() {
+        let at = |rfc: &str| {
+            DateTime::parse_from_rfc3339(rfc)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let clock = NudgeClock::default();
+        // Seoul: 14:59Z is 23:59 (awake), 15:00Z is 00:00 and 22:59Z is 07:59 (quiet), 23:00Z
+        // is 08:00 (awake).
+        assert!(!clock.is_quiet(at("2026-10-21T14:59:00Z")));
+        assert!(clock.is_quiet(at("2026-10-21T15:00:00Z")));
+        assert!(clock.is_quiet(at("2026-10-21T22:59:00Z")));
+        assert!(!clock.is_quiet(at("2026-10-21T23:00:00Z")));
+        let wrapping = NudgeClock {
+            quiet_start: 22,
+            quiet_end: 6,
+        };
+        crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
+            assert!(wrapping.is_quiet(at("2026-10-21T23:00:00Z")));
+            assert!(wrapping.is_quiet(at("2026-10-21T05:59:00Z")));
+            assert!(!wrapping.is_quiet(at("2026-10-21T06:00:00Z")));
+            assert!(!wrapping.is_quiet(at("2026-10-21T21:59:00Z")));
+            assert!(!wrapping.allows(at("2026-10-21T23:00:00Z"), None));
+        });
+    }
+
+    #[test]
     fn quiet_hours_day_start_and_prompt_language_follow_the_owner_locale() {
         let clock = NudgeClock::default();
         // 16:30Z is 01:30 in Seoul (quiet) and 16:30 in UTC (awake).
@@ -663,7 +698,9 @@ mod tests {
             .execute(&pool).await.unwrap();
         assert_eq!(report_state(&pool, "meta").await.unwrap(), blocked);
         sqlx::query("UPDATE cron_problems SET status = 'resolved'")
-            .execute(&pool).await.unwrap();
+            .execute(&pool)
+            .await
+            .unwrap();
         assert_eq!(report_state(&pool, "meta").await.unwrap(), initial);
         sqlx::query("INSERT INTO lanes(key,title,lead_session_key,cwd,session_key,status,done_signals,last_activity_at) VALUES('task','Task','meta','/work','worker','blocked','[]','2026-10-30T00:00:00Z')")
             .execute(&pool).await.unwrap();
@@ -691,9 +728,7 @@ mod tests {
             expect: &[],
             reject: &[],
         };
-        assert!(evaluate_at(&pool, "meta", &model, now)
-            .await
-            .unwrap());
+        assert!(evaluate_at(&pool, "meta", &model, now).await.unwrap());
         let body: String = sqlx::query_scalar(
             "SELECT body FROM lane_events WHERE kind = 'kibitzer' AND lead_session_key = 'meta'",
         )
@@ -708,10 +743,11 @@ mod tests {
         .await
         .unwrap();
         let state = report_state(&pool, "meta").await.unwrap();
-        assert_eq!(identity, (Some("kibitzer:meta".into()), Some(state), "wake".into()));
-        assert!(!evaluate_at(&pool, "meta", &model, now)
-            .await
-            .unwrap());
+        assert_eq!(
+            identity,
+            (Some("kibitzer:meta".into()), Some(state), "wake".into())
+        );
+        assert!(!evaluate_at(&pool, "meta", &model, now).await.unwrap());
 
         sqlx::query("UPDATE kibitzer_state SET generation = generation + 1 WHERE lead = 'meta'")
             .execute(&pool)
@@ -723,9 +759,7 @@ mod tests {
             expect: &[],
             reject: &[],
         };
-        assert!(!evaluate_at(&pool, "meta", &failing, now)
-            .await
-            .unwrap());
+        assert!(!evaluate_at(&pool, "meta", &failing, now).await.unwrap());
         let (generation, consumed): (i64, i64) =
             sqlx::query_as("SELECT generation, consumed FROM kibitzer_state WHERE lead = 'meta'")
                 .fetch_one(&pool)
@@ -733,8 +767,6 @@ mod tests {
                 .unwrap();
         assert!(generation > consumed);
     }
-
-
 
     /// The legacy lead turn is gone: a wake reaches the owner as a daily-digest topic, never as
     /// an outbox notice or a pending lane event, with no intake record at all.
@@ -770,9 +802,7 @@ mod tests {
             expect: &[],
             reject: &[],
         };
-        assert!(evaluate_at(&pool, lead, &model, now)
-            .await
-            .unwrap());
+        assert!(evaluate_at(&pool, lead, &model, now).await.unwrap());
         let pending: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM lane_events WHERE kind = 'kibitzer' AND delivered_at IS NULL",
         )
@@ -792,13 +822,17 @@ mod tests {
                 .unwrap();
         assert_eq!(
             digest,
-            vec![(format!("kibitzer:open-items:{lead}"), "계약서 서명: 오늘 마감, 아직 미서명".to_owned())]
+            vec![(
+                format!("kibitzer:open-items:{lead}"),
+                "계약서 서명: 오늘 마감, 아직 미서명".to_owned()
+            )]
         );
-        let decision: (String, String) =
-            sqlx::query_as("SELECT salience, decision FROM report_suppressions WHERE source = 'kibitzer'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let decision: (String, String) = sqlx::query_as(
+            "SELECT salience, decision FROM report_suppressions WHERE source = 'kibitzer'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(decision, ("fyi".to_owned(), "digest".to_owned()));
     }
 
@@ -878,10 +912,14 @@ mod tests {
             reject: &["Old invoice", "already handled"],
         };
         // Only the projection stored above: the owner's real memory repo never reaches the test.
-        assert!(
-            evaluate_with(&pool, "meta", &model, now, crate::owner_directives::latest(&pool))
-                .await
-                .unwrap()
-        );
+        assert!(evaluate_with(
+            &pool,
+            "meta",
+            &model,
+            now,
+            crate::owner_directives::latest(&pool)
+        )
+        .await
+        .unwrap());
     }
 }

@@ -29,7 +29,10 @@ async fn exchange(server: &Arc<DaemonServer>, request: DaemonRequest) -> DaemonR
     line.push('\n');
     write_half.write_all(line.as_bytes()).await.unwrap();
     let mut answer = String::new();
-    BufReader::new(read_half).read_line(&mut answer).await.unwrap();
+    BufReader::new(read_half)
+        .read_line(&mut answer)
+        .await
+        .unwrap();
     drop(write_half);
     // Aborted and then awaited, so the served future - and the retirement guard it holds - is
     // dropped before the caller sends a request that has to drain in-flight work.
@@ -48,13 +51,20 @@ fn recorded_transaction(legacy: &Path) -> Option<HandoverTransaction> {
 /// session and a retirement action that does not exit the test process.
 fn predecessor_with_session(
     root: &Path,
-) -> (Arc<DaemonServer>, PathBuf, String, tokio::sync::mpsc::Receiver<Vec<u8>>) {
+) -> (
+    Arc<DaemonServer>,
+    PathBuf,
+    String,
+    tokio::sync::mpsc::Receiver<Vec<u8>>,
+) {
     let server = Arc::new(DaemonServer::new_with_paths(
         Some(root.join("config")),
         Some(root.join("auth")),
     ));
     let legacy = root.join("legacy.sock");
-    server.handover_manager.force_prepared_for_test(legacy.clone());
+    server
+        .handover_manager
+        .force_prepared_for_test(legacy.clone());
     server.handover_manager.set_retirement_action(|| {});
     let (session_id, output) = server
         .terminal_service
@@ -65,7 +75,10 @@ fn predecessor_with_session(
     // because `TerminalService::register_output` registers the hub session for every spawn
     // (service.rs:688). Without it the attach gate answers SESSION_NOT_FOUND for a session this
     // daemon really owns, which would test the hub's registry rather than the handover gates.
-    let _ = server.terminal_service.output_hub().register_session(&session_id);
+    let _ = server
+        .terminal_service
+        .output_hub()
+        .register_session(&session_id);
     server
         .terminal_service
         .output_hub()
@@ -111,7 +124,8 @@ fn kill_session_child(pid: Option<u32>) {
 /// write gates, and a retried handover commits.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn successor_dying_before_the_decision_leaves_the_predecessor_serving_and_a_retry_committing() {
+async fn successor_dying_before_the_decision_leaves_the_predecessor_serving_and_a_retry_committing()
+{
     let root = tempfile::tempdir().unwrap();
     let (server, legacy, session_id, mut output) = predecessor_with_session(root.path());
     // The candidate adopted the session (its reader is parked here) and then died.
@@ -123,7 +137,10 @@ async fn successor_dying_before_the_decision_leaves_the_predecessor_serving_and_
         .expect("the predecessor exports the session for the successor");
     let child = export.pid;
     server.handover_manager.note_transferred_local(&session_id);
-    assert!(recorded_transaction(&legacy).is_none(), "no decision exists while the successor is gone");
+    assert!(
+        recorded_transaction(&legacy).is_none(),
+        "no decision exists while the successor is gone"
+    );
     assert_eq!(
         server.handover_manager.status(),
         HandoverStatus::Prepared,
@@ -142,7 +159,16 @@ async fn successor_dying_before_the_decision_leaves_the_predecessor_serving_and_
     assert_eq!(server.handover_manager.status(), HandoverStatus::Active);
     assert!(server.handover_manager.accept_gate_open());
     assert!(matches!(
-        exchange(&server, DaemonRequest::Attach { session_id: session_id.clone(), after_sequence: None, control_only: false, binary_output: false }).await,
+        exchange(
+            &server,
+            DaemonRequest::Attach {
+                session_id: session_id.clone(),
+                after_sequence: None,
+                control_only: false,
+                binary_output: false
+            }
+        )
+        .await,
         DaemonResponse::AttachOk { .. }
     ));
     assert!(matches!(
@@ -170,22 +196,47 @@ async fn successor_dying_before_the_decision_leaves_the_predecessor_serving_and_
         Some(DecisionAccounting::SuccessorIdentityUnused),
         "only the successor identity is unpopulated by construction"
     );
-    assert_eq!(record.successor_pid, 0, "the predecessor never learns the candidate's pid");
-    assert!(!record.session_inventory.is_empty(), "the inventory names what the decision is about");
     assert_eq!(
-        record.session_inventory.iter().map(|entry| entry.session_id.as_str()).collect::<Vec<_>>(),
+        record.successor_pid, 0,
+        "the predecessor never learns the candidate's pid"
+    );
+    assert!(
+        !record.session_inventory.is_empty(),
+        "the inventory names what the decision is about"
+    );
+    assert_eq!(
+        record
+            .session_inventory
+            .iter()
+            .map(|entry| entry.session_id.as_str())
+            .collect::<Vec<_>>(),
         vec![session_id.as_str()]
     );
-    assert_eq!(HandoverManager::unpopulated_accounting(&record), Some("successorPid"));
+    assert_eq!(
+        HandoverManager::unpopulated_accounting(&record),
+        Some("successorPid")
+    );
 
     // The retry commits on this same predecessor.
-    server.handover_manager.force_prepared_for_test(root.path().join("legacy-retry.sock"));
+    server
+        .handover_manager
+        .force_prepared_for_test(root.path().join("legacy-retry.sock"));
     assert!(matches!(
-        exchange(&server, DaemonRequest::CommitHandover { legacy_socket_path: None }).await,
+        exchange(
+            &server,
+            DaemonRequest::CommitHandover {
+                legacy_socket_path: None
+            }
+        )
+        .await,
         DaemonResponse::CommitHandoverOk
     ));
     assert_eq!(server.handover_manager.status(), HandoverStatus::Retired);
-    server.terminal_service.close_session(&session_id).await.ok();
+    server
+        .terminal_service
+        .close_session(&session_id)
+        .await
+        .ok();
     kill_session_child(child);
 }
 
@@ -207,7 +258,13 @@ async fn successor_dying_after_the_decision_leaves_the_predecessor_unable_to_res
     server.handover_manager.note_transferred_local(&session_id);
 
     assert!(matches!(
-        exchange(&server, DaemonRequest::CommitHandover { legacy_socket_path: None }).await,
+        exchange(
+            &server,
+            DaemonRequest::CommitHandover {
+                legacy_socket_path: None
+            }
+        )
+        .await,
         DaemonResponse::CommitHandoverOk
     ));
     // The successor died after the decision: the descriptor copies it held are gone, the decision
@@ -216,47 +273,87 @@ async fn successor_dying_after_the_decision_leaves_the_predecessor_unable_to_res
 
     // The decision is durable, names the session it handed over, and declares only the successor
     // identity unpopulated.
-    assert_eq!(HandoverManager::recorded_decision(&legacy).unwrap(), Some(HandoverState::Retired));
+    assert_eq!(
+        HandoverManager::recorded_decision(&legacy).unwrap(),
+        Some(HandoverState::Retired)
+    );
     let record = recorded_transaction(&legacy).expect("a committed decision");
     assert_eq!(
         record.decision_accounting,
         Some(DecisionAccounting::SuccessorIdentityUnused),
         "only the successor identity is unpopulated by construction"
     );
-    assert!(!record.session_inventory.is_empty(), "the inventory names what the decision is about");
+    assert!(
+        !record.session_inventory.is_empty(),
+        "the inventory names what the decision is about"
+    );
     assert_eq!(
-        record.session_inventory.iter().map(|entry| entry.session_id.as_str()).collect::<Vec<_>>(),
+        record
+            .session_inventory
+            .iter()
+            .map(|entry| entry.session_id.as_str())
+            .collect::<Vec<_>>(),
         vec![session_id.as_str()]
     );
     assert_eq!(server.handover_manager.status(), HandoverStatus::Retired);
 
     // Every real gate refuses the transferred session.
     for request in [
-        DaemonRequest::Attach { session_id: session_id.clone(), after_sequence: None, control_only: false, binary_output: false },
-        DaemonRequest::Write { session_id: session_id.clone(), data: b"x".to_vec() },
+        DaemonRequest::Attach {
+            session_id: session_id.clone(),
+            after_sequence: None,
+            control_only: false,
+            binary_output: false,
+        },
+        DaemonRequest::Write {
+            session_id: session_id.clone(),
+            data: b"x".to_vec(),
+        },
     ] {
         match exchange(&server, request).await {
-            DaemonResponse::Error { code, .. } => assert_eq!(code.as_deref(), Some(SESSION_NOT_OWNED)),
-            other => panic!("a committed predecessor answered a transferred session with {other:?}"),
+            DaemonResponse::Error { code, .. } => {
+                assert_eq!(code.as_deref(), Some(SESSION_NOT_OWNED))
+            }
+            other => {
+                panic!("a committed predecessor answered a transferred session with {other:?}")
+            }
         }
     }
     // Resuming serving is refused, not merely unused: nothing is parked to resume and the registry
     // no longer holds the master the successor adopted.
-    assert_eq!(server.terminal_service.pty_manager().resume_paused_readers(), 0);
-    assert!(!server.terminal_service.pty_manager().has_session(&session_id));
+    assert_eq!(
+        server
+            .terminal_service
+            .pty_manager()
+            .resume_paused_readers(),
+        0
+    );
+    assert!(!server
+        .terminal_service
+        .pty_manager()
+        .has_session(&session_id));
     assert!(server.terminal_service.get_session(&session_id).is_none());
-    assert!(server.terminal_service.pty_manager().write_input(&session_id, b"x").is_err());
+    assert!(server
+        .terminal_service
+        .pty_manager()
+        .write_input(&session_id, b"x")
+        .is_err());
     assert!(server.handover_manager.session_not_owned(&session_id));
     // A committed transaction is never returned to prepared: the abort is refused and the durable
     // decision is unchanged.
     assert!(server.handover_manager.abort_handover().is_err());
-    assert_eq!(HandoverManager::recorded_decision(&legacy).unwrap(), Some(HandoverState::Retired));
+    assert_eq!(
+        HandoverManager::recorded_decision(&legacy).unwrap(),
+        Some(HandoverState::Retired)
+    );
     kill_session_child(child);
 }
 
 /// A real reaped process: its pid names no live process, so no start time can match it.
 fn reaped_pid() -> u32 {
-    let mut child = std::process::Command::new("/usr/bin/true").spawn().expect("spawn a throwaway process");
+    let mut child = std::process::Command::new("/usr/bin/true")
+        .spawn()
+        .expect("spawn a throwaway process");
     let pid = child.id();
     child.wait().expect("reap the throwaway process");
     pid
@@ -283,7 +380,10 @@ async fn predecessor_dying_before_the_decision_admits_no_successor_and_hands_ove
         "the decision record belongs beside the legacy socket this predecessor prepared"
     );
     drop(std::os::unix::net::UnixListener::bind(&legacy).expect("bind the predecessor's socket"));
-    assert_eq!(predecessor.handover_manager.status(), HandoverStatus::Prepared);
+    assert_eq!(
+        predecessor.handover_manager.status(),
+        HandoverStatus::Prepared
+    );
     let export = predecessor
         .terminal_service
         .pty_manager()
@@ -291,11 +391,16 @@ async fn predecessor_dying_before_the_decision_admits_no_successor_and_hands_ove
         .await
         .expect("the predecessor had exported the session before it died");
     let child = export.pid;
-    predecessor.handover_manager.note_transferred_local(&session_id);
+    predecessor
+        .handover_manager
+        .note_transferred_local(&session_id);
     drop(export);
     drop(predecessor);
     // Non-vacuity: this is the prepared legacy's own transaction path, and nothing wrote there.
-    assert_eq!(legacy.with_extension("transaction"), runtime.join("legacy.transaction"));
+    assert_eq!(
+        legacy.with_extension("transaction"),
+        runtime.join("legacy.transaction")
+    );
     assert!(
         !legacy.with_extension("transaction").exists(),
         "the predecessor died before writing any decision beside its own legacy socket"
@@ -306,7 +411,10 @@ async fn predecessor_dying_before_the_decision_admits_no_successor_and_hands_ove
         "authority stays with the dead predecessor's durable state: no decision exists"
     );
     assert_eq!(
-        crate::daemon::handover::resolve_commit(false, HandoverManager::recorded_decision(&legacy).unwrap()),
+        crate::daemon::handover::resolve_commit(
+            false,
+            HandoverManager::recorded_decision(&legacy).unwrap()
+        ),
         crate::daemon::handover::CommitResolution::Abort,
         "with no Retired decision a candidate must abort, never become the owner"
     );
@@ -329,26 +437,23 @@ async fn predecessor_dying_before_the_decision_admits_no_successor_and_hands_ove
         ),
     )
     .unwrap();
-    match take_startup_request(
-        &runtime,
-        Some(GENERATION),
-        now,
-        &|pid| crate::daemon::owner_admission::process_start_time(pid),
-    ) {
+    match take_startup_request(&runtime, Some(GENERATION), now, &|pid| {
+        crate::daemon::owner_admission::process_start_time(pid)
+    }) {
         StartupRole::Exit { reason } => assert!(
             reason.contains("no longer the process that wrote the request"),
             "a dead predecessor must be the refusal, not an unrelated one: {reason}"
         ),
         other => panic!("a dead predecessor must not admit a candidate: {other:?}"),
     }
-    assert!(!request_path(&runtime).exists(), "the request authorizes one start only");
+    assert!(
+        !request_path(&runtime).exists(),
+        "the request authorizes one start only"
+    );
     assert_eq!(
-        take_startup_request(
-            &runtime,
-            Some(GENERATION),
-            now,
-            &|pid| crate::daemon::owner_admission::process_start_time(pid),
-        ),
+        take_startup_request(&runtime, Some(GENERATION), now, &|pid| {
+            crate::daemon::owner_admission::process_start_time(pid)
+        },),
         StartupRole::Ordinary
     );
 
@@ -357,13 +462,20 @@ async fn predecessor_dying_before_the_decision_admits_no_successor_and_hands_ove
         Some(root.path().join("succ-config")),
         Some(root.path().join("succ-auth")),
     ));
-    successor.session_router.add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(
-        legacy.clone(),
-        vec![session_id.clone()],
-    )));
+    successor
+        .session_router
+        .add_legacy_peer(Arc::new(crate::daemon::proxy::LegacyPeer::new(
+            legacy.clone(),
+            vec![session_id.clone()],
+        )));
     match exchange(
         &successor,
-        DaemonRequest::Attach { session_id: session_id.clone(), after_sequence: None, control_only: false, binary_output: false },
+        DaemonRequest::Attach {
+            session_id: session_id.clone(),
+            after_sequence: None,
+            control_only: false,
+            binary_output: false,
+        },
     )
     .await
     {
@@ -373,8 +485,15 @@ async fn predecessor_dying_before_the_decision_admits_no_successor_and_hands_ove
         other => panic!("a successor must not serve a PTY it never adopted: {other:?}"),
     }
     // Not adopted: no local session, no PTY master, no ownership claim, and no decision of its own.
-    assert!(successor.terminal_service.get_session(&session_id).is_none());
-    assert!(successor.terminal_service.pty_manager().list_sessions().is_empty());
+    assert!(successor
+        .terminal_service
+        .get_session(&session_id)
+        .is_none());
+    assert!(successor
+        .terminal_service
+        .pty_manager()
+        .list_sessions()
+        .is_empty());
     assert!(successor.handover_manager.transferred_locals().is_empty());
     assert!(!successor.handover_manager.session_not_owned(&session_id));
     assert_eq!(successor.handover_manager.status(), HandoverStatus::Active);
@@ -389,10 +508,20 @@ async fn predecessor_dying_before_the_decision_admits_no_successor_and_hands_ove
 fn decision_accounting_is_declared_only_when_the_record_is_unpopulated() {
     let legacy = std::path::PathBuf::from("/tmp/ferryx-test/legacy.sock");
     let identity = legacy.to_string_lossy().into_owned();
-    let mut transaction =
-        HandoverTransaction::new_simple(&identity, &identity, std::process::id(), 0, 0, 0, &identity);
+    let mut transaction = HandoverTransaction::new_simple(
+        &identity,
+        &identity,
+        std::process::id(),
+        0,
+        0,
+        0,
+        &identity,
+    );
     assert_eq!(transaction.decision_accounting, None);
-    assert_eq!(HandoverManager::unpopulated_accounting(&transaction), Some("successorPid"));
+    assert_eq!(
+        HandoverManager::unpopulated_accounting(&transaction),
+        Some("successorPid")
+    );
     assert_eq!(
         HandoverManager::accounting_declaration(&transaction),
         Some(DecisionAccounting::SuccessorIdentityAndInventoryUnused),
@@ -400,9 +529,15 @@ fn decision_accounting_is_declared_only_when_the_record_is_unpopulated() {
     );
 
     transaction.successor_pid = 4242;
-    assert_eq!(HandoverManager::unpopulated_accounting(&transaction), Some("successorEpoch"));
+    assert_eq!(
+        HandoverManager::unpopulated_accounting(&transaction),
+        Some("successorEpoch")
+    );
     transaction.successor_epoch = 9;
-    assert_eq!(HandoverManager::unpopulated_accounting(&transaction), Some("sessionInventory"));
+    assert_eq!(
+        HandoverManager::unpopulated_accounting(&transaction),
+        Some("sessionInventory")
+    );
     assert_eq!(
         HandoverManager::accounting_declaration(&transaction),
         Some(DecisionAccounting::SessionInventoryUnused),
@@ -434,7 +569,10 @@ fn decision_accounting_is_declared_only_when_the_record_is_unpopulated() {
 
     transaction.decision_accounting = Some(DecisionAccounting::SuccessorIdentityUnused);
     let serialized = serde_json::to_value(&transaction).unwrap();
-    assert_eq!(serialized["decisionAccounting"], serde_json::json!("successor_identity_unused"));
+    assert_eq!(
+        serialized["decisionAccounting"],
+        serde_json::json!("successor_identity_unused")
+    );
     assert_eq!(
         serde_json::from_value::<HandoverTransaction>(serialized)
             .unwrap()
@@ -457,9 +595,10 @@ fn keeper_owned_sessions_survive_a_predecessor_death_that_aborts_the_handover() 
     let store = OwnershipStore::at(root.path().join("pty-ownership.json"));
     let keeper_session = "keeper-owned-session";
     let direct_session = "direct-owned-session";
-    for (session_id, owner, pid) in
-        [(keeper_session, SessionOwner::Keeper, 4242), (direct_session, SessionOwner::Daemon, 4343)]
-    {
+    for (session_id, owner, pid) in [
+        (keeper_session, SessionOwner::Keeper, 4242),
+        (direct_session, SessionOwner::Daemon, 4343),
+    ] {
         store
             .record(OwnershipRecord {
                 session_id: session_id.to_string(),
@@ -480,7 +619,11 @@ fn keeper_owned_sessions_survive_a_predecessor_death_that_aborts_the_handover() 
     assert!(
         matches!(
             store.refuse_rollback_if_keeper_sessions(),
-            Err(crate::daemon::keeper_session::OwnershipRefusal::RollbackWithKeeperSessions { count: 1 })
+            Err(
+                crate::daemon::keeper_session::OwnershipRefusal::RollbackWithKeeperSessions {
+                    count: 1
+                }
+            )
         ),
         "a keeper-owned session still blocks rollback after the predecessor dies"
     );
@@ -500,11 +643,18 @@ fn keeper_owned_sessions_survive_a_predecessor_death_that_aborts_the_handover() 
     )
     .unwrap();
     assert_eq!(
-        discovery.sessions.iter().map(|view| view.session_id.as_str()).collect::<Vec<_>>(),
+        discovery
+            .sessions
+            .iter()
+            .map(|view| view.session_id.as_str())
+            .collect::<Vec<_>>(),
         vec![keeper_session],
         "the keeper answers for the session it still holds, so it stays discoverable"
     );
-    assert!(discovery.vanished.is_empty(), "a session the keeper still holds did not vanish");
+    assert!(
+        discovery.vanished.is_empty(),
+        "a session the keeper still holds did not vanish"
+    );
 
     let table = store.load().unwrap();
     assert_eq!(
@@ -517,25 +667,31 @@ fn keeper_owned_sessions_survive_a_predecessor_death_that_aborts_the_handover() 
         Some(SessionOwner::Daemon),
         "a direct-owned session is never relabelled keeper-owned by reconciliation"
     );
-    assert!(table.sessions[keeper_session].epoch >= 8, "the adopted epoch is the keeper's");
+    assert!(
+        table.sessions[keeper_session].epoch >= 8,
+        "the adopted epoch is the keeper's"
+    );
 
-    store.record(OwnershipRecord {
-        session_id: "keeper-session-now-gone".to_string(),
-        owner: SessionOwner::Keeper,
-        epoch: 3,
-        cols: 80,
-        rows: 24,
-        pid: 4444,
-        process_start_time: Some(1_700_000_000_000),
-        generation: Some("gen-1".to_string()),
-        created_at: 1_700_000_000_000,
-        checkpoint_offset: 0,
-        vault_principal: None,
-    })
-    .unwrap();
+    store
+        .record(OwnershipRecord {
+            session_id: "keeper-session-now-gone".to_string(),
+            owner: SessionOwner::Keeper,
+            epoch: 3,
+            cols: 80,
+            rows: 24,
+            pid: 4444,
+            process_start_time: Some(1_700_000_000_000),
+            generation: Some("gen-1".to_string()),
+            created_at: 1_700_000_000_000,
+            checkpoint_offset: 0,
+            vault_principal: None,
+        })
+        .unwrap();
     let discovery = reconcile_startup(&store, Vec::new()).unwrap();
     assert!(
-        discovery.vanished.contains(&"keeper-session-now-gone".to_string()),
+        discovery
+            .vanished
+            .contains(&"keeper-session-now-gone".to_string()),
         "a keeper-owned record the keeper no longer holds is reported, never assumed alive: {:?}",
         discovery.vanished
     );
@@ -560,7 +716,9 @@ async fn transfer_exports_every_session_while_its_exports_hold_every_runtime_wor
         Some(root.path().join("config")),
         Some(root.path().join("auth")),
     ));
-    server.handover_manager.force_prepared_for_test(root.path().join("legacy.sock"));
+    server
+        .handover_manager
+        .force_prepared_for_test(root.path().join("legacy.sock"));
     server.handover_manager.set_retirement_action(|| {});
     let service = &server.terminal_service;
     let context = crate::terminal::pty::ResolvedSpawnContext {
@@ -574,9 +732,18 @@ async fn transfer_exports_every_session_while_its_exports_hold_every_runtime_wor
         command.args(["-c", &format!("printf 'READY_{index}'; exec cat")]);
         // Spawned on this runtime, so each reader and output pump runs on its single worker.
         let (session_id, _lifecycle) = service
-            .spawn_resolved_with_id(uuid::Uuid::new_v4().to_string(), command, 80, 24, context.clone())
+            .spawn_resolved_with_id(
+                uuid::Uuid::new_v4().to_string(),
+                command,
+                80,
+                24,
+                context.clone(),
+            )
             .expect("spawn a local session");
-        let (_history, mut published) = service.output_hub().subscribe(&session_id).expect("hub session");
+        let (_history, mut published) = service
+            .output_hub()
+            .subscribe(&session_id)
+            .expect("hub session");
         tokio::time::timeout(Duration::from_secs(10), published.recv())
             .await
             .expect("the pump publishes the session's first output")
@@ -617,17 +784,28 @@ async fn transfer_exports_every_session_while_its_exports_hold_every_runtime_wor
     assert!(
         matches!(
             reply,
-            DaemonResponse::TransferSessionsOk { transferred_count: SESSIONS, requested_count: SESSIONS }
+            DaemonResponse::TransferSessionsOk {
+                transferred_count: SESSIONS,
+                requested_count: SESSIONS
+            }
         ),
         "every session must survive the handover: {reply:?}"
     );
     let exports = received.expect("every exported session arrives");
     assert_eq!(exports.len(), SESSIONS);
     for export in &exports {
-        let snapshot = export.hub_snapshot.as_ref().expect("the export carries the hub snapshot");
-        assert!(snapshot.next_sequence > 0, "the snapshot holds the output the reader published");
+        let snapshot = export
+            .hub_snapshot
+            .as_ref()
+            .expect("the export carries the hub snapshot");
+        assert!(
+            snapshot.next_sequence > 0,
+            "the snapshot holds the output the reader published"
+        );
         assert_eq!(
-            service.output_hub().session_next_sequence(&export.session_id),
+            service
+                .output_hub()
+                .session_next_sequence(&export.session_id),
             Some(snapshot.next_sequence),
             "the predecessor published output the snapshot of {} does not hold",
             export.session_id

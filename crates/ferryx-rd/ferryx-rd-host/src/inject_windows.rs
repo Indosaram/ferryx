@@ -27,8 +27,7 @@ use windows::Win32::UI::{
         MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
         MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
         MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
-        VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
-        VK_RWIN,
+        VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
     },
     WindowsAndMessaging::{
         GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -36,11 +35,11 @@ use windows::Win32::UI::{
     },
 };
 
+use crate::modifier_keys::{is_modifier_key, KeyAction, ModifierKeys};
 pub use crate::windows_logic::{
     macos_keycode_to_vk, normalize_absolute_pointer, vk_to_macos_keycode, wheel_data_from_scroll,
     TargetDisplay, VirtualDesktop,
 };
-use crate::modifier_keys::{is_modifier_key, KeyAction, ModifierKeys};
 use crate::windows_logic::{macos_keycode_to_windows_key, vk_is_extended};
 
 pub struct WindowsInputInjector {
@@ -172,7 +171,13 @@ impl WindowsInputInjector {
                 // Release both sides even if untracked: a modifier pressed before
                 // this injector existed must not survive a reset.
                 for vk in [
-                    VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN,
+                    VK_LSHIFT,
+                    VK_RSHIFT,
+                    VK_LCONTROL,
+                    VK_RCONTROL,
+                    VK_LMENU,
+                    VK_RMENU,
+                    VK_LWIN,
                     VK_RWIN,
                 ] {
                     inputs.push(key_input(vk.0, true));
@@ -215,7 +220,9 @@ impl WindowsInputInjector {
                 send_inputs(&inputs)
             }
             InputEventType::FlagsChanged => {
-                let actions = self.modifiers.flags_changed(event.key_code, event.modifiers);
+                let actions = self
+                    .modifiers
+                    .flags_changed(event.key_code, event.modifiers);
                 send_inputs(&modifier_inputs(&actions))
             }
             InputEventType::UnicodeChar => {

@@ -5,17 +5,32 @@ use super::*;
 pub fn to_agent_control_op(op: &AgentOp) -> Result<AgentControlOp, String> {
     Ok(match op {
         AgentOp::List => AgentControlOp::List,
-        AgentOp::Read { session_id } => AgentControlOp::Read { session_id: session_id.clone() },
-        AgentOp::Send { session_id, text, request_id } => AgentControlOp::Send {
+        AgentOp::Read { session_id } => AgentControlOp::Read {
+            session_id: session_id.clone(),
+        },
+        AgentOp::Send {
+            session_id,
+            text,
+            request_id,
+        } => AgentControlOp::Send {
             session_id: session_id.clone(),
             text: text.clone(),
             request_id: Some(request_id.clone()),
         },
-        AgentOp::Answer { session_id, prompt_id, screen_revision, answer, request_id } => {
+        AgentOp::Answer {
+            session_id,
+            prompt_id,
+            screen_revision,
+            answer,
+            request_id,
+        } => {
             let answer: ReferencePromptAnswer = serde_json::from_value(answer.clone())
                 .map_err(|error| format!("answer: {error}"))?;
             if !answer.is_single_choice() {
-                return Err("an answer must be exactly one of optionIndex, optionIndices, or customText".into());
+                return Err(
+                    "an answer must be exactly one of optionIndex, optionIndices, or customText"
+                        .into(),
+                );
             }
             AgentControlOp::Answer {
                 session_id: session_id.clone(),
@@ -25,11 +40,21 @@ pub fn to_agent_control_op(op: &AgentOp) -> Result<AgentControlOp, String> {
                 request_id: Some(request_id.clone()),
             }
         }
-        AgentOp::Stop { session_id, request_id } => AgentControlOp::Stop {
+        AgentOp::Stop {
+            session_id,
+            request_id,
+        } => AgentControlOp::Stop {
             session_id: session_id.clone(),
             request_id: Some(request_id.clone()),
         },
-        AgentOp::Wait { session_id, until, instance, after_revision, after, timeout_ms } => AgentControlOp::Wait {
+        AgentOp::Wait {
+            session_id,
+            until,
+            instance,
+            after_revision,
+            after,
+            timeout_ms,
+        } => AgentControlOp::Wait {
             session_id: session_id.clone(),
             until: until.clone(),
             instance: instance.clone(),
@@ -37,11 +62,16 @@ pub fn to_agent_control_op(op: &AgentOp) -> Result<AgentControlOp, String> {
             after: *after,
             timeout_ms: *timeout_ms,
         },
-        AgentOp::Events { instance, after } => AgentControlOp::Events { instance: instance.clone(), after: *after },
+        AgentOp::Events { instance, after } => AgentControlOp::Events {
+            instance: instance.clone(),
+            after: *after,
+        },
         // A read; its request id only correlates the reply, so a fresh one is minted.
-        AgentOp::HostResources => AgentControlOp::HostResources(crate::agent_control::HostResourcesPayload {
-            request_id: uuid::Uuid::new_v4().to_string(),
-        }),
+        AgentOp::HostResources => {
+            AgentControlOp::HostResources(crate::agent_control::HostResourcesPayload {
+                request_id: uuid::Uuid::new_v4().to_string(),
+            })
+        }
     })
 }
 
@@ -56,11 +86,19 @@ pub(super) fn hub_resource_sample() -> Option<ferryx_hub::lanes::placement::Reso
 /// screen-revision diff in `ferryx_hub::sessions::external` instead.
 pub fn history_lines(agent: &str, transcript: &str) -> Vec<String> {
     let turns = match agent {
-        "claude" => crate::remote::reference_chat::history_claude::parse_claude_transcript(transcript).unwrap_or_default(),
+        "claude" => {
+            crate::remote::reference_chat::history_claude::parse_claude_transcript(transcript)
+                .unwrap_or_default()
+        }
         "codex" => crate::remote::reference_chat::history_parse::parse_codex_transcript(transcript),
         "omo" => {
             let mut titles = std::collections::HashMap::new();
-            crate::remote::reference_chat::history_omo::parse_omo_transcript(transcript, 40, false, &mut titles)
+            crate::remote::reference_chat::history_omo::parse_omo_transcript(
+                transcript,
+                40,
+                false,
+                &mut titles,
+            )
         }
         _ => Vec::new(),
     };
@@ -72,7 +110,9 @@ pub(super) fn lines_of(turns: &[ReferenceTurn]) -> Vec<String> {
         .iter()
         .flat_map(|turn| {
             turn.parts.iter().filter_map(|part| match part {
-                ReferencePart::Text { text, .. } | ReferencePart::Thinking { text, .. } => Some(text.clone()),
+                ReferencePart::Text { text, .. } | ReferencePart::Thinking { text, .. } => {
+                    Some(text.clone())
+                }
                 _ => None,
             })
         })
@@ -82,8 +122,15 @@ pub(super) fn lines_of(turns: &[ReferenceTurn]) -> Vec<String> {
 
 impl DaemonBridge {
     /// A bridge outside any hub generation.
-    pub(super) fn new(client: DaemonClient, gateway: Option<Arc<crate::remote::RemoteGatewayState>>) -> Self {
-        Self { client, gateway, generation: None }
+    pub(super) fn new(
+        client: DaemonClient,
+        gateway: Option<Arc<crate::remote::RemoteGatewayState>>,
+    ) -> Self {
+        Self {
+            client,
+            gateway,
+            generation: None,
+        }
     }
 
     /// This bridge for the hub generation whose supervisor state is `runtime` over `pool`.
@@ -138,12 +185,16 @@ impl DaemonBridge {
         })
         .await
         .map_err(|error| {
-            HubError::message(format!("could not register a workspace for lane {cwd}: {error}"))
+            HubError::message(format!(
+                "could not register a workspace for lane {cwd}: {error}"
+            ))
         })
     }
 }
 
-pub(super) fn hub_send_outcome(outcome: crate::agent_control::delivery::SendOutcome) -> ferryx_hub::goals::SendOutcome {
+pub(super) fn hub_send_outcome(
+    outcome: crate::agent_control::delivery::SendOutcome,
+) -> ferryx_hub::goals::SendOutcome {
     use crate::agent_control::delivery::SendOutcome as Daemon;
     use ferryx_hub::goals::SendOutcome as Hub;
     match outcome {
@@ -179,10 +230,13 @@ impl AgentControl for DaemonBridge {
             .map_err(|error| HubError::message(error.to_string()))?;
         match response {
             DaemonResponse::AgentControlOk { result } => Ok(result),
-            DaemonResponse::Error { message, code, .. } => {
-                Err(HubError::message(format!("{} {message}", code.unwrap_or_default())))
-            }
-            _ => Err(HubError::message("the daemon returned an unexpected agent-control response")),
+            DaemonResponse::Error { message, code, .. } => Err(HubError::message(format!(
+                "{} {message}",
+                code.unwrap_or_default()
+            ))),
+            _ => Err(HubError::message(
+                "the daemon returned an unexpected agent-control response",
+            )),
         }
     }
 
@@ -293,13 +347,17 @@ impl DaemonBridge {
             // one-shot: once the first byte is allowed, the ask before Enter always passes.
             // The lease fence is ratcheted on this machine's daemon before that.
             if let Err(refusal) = crate::agent_control::fence::admit_stamped(gateway).await {
-                return Delivery::from_error(Some(refusal.code()), Some(refusal.message().as_str()));
+                return Delivery::from_error(
+                    Some(refusal.code()),
+                    Some(refusal.message().as_str()),
+                );
             }
             let revocations = self.generation.as_ref().map_or_else(
                 || Arc::new(ferryx_hub::supervisor::delivery::Revocations::default()),
                 |generation| Arc::clone(&generation.revocations),
             );
-            let fence = crate::agent_control::delivery::supervisor_fence(&revocations, &send.request_id);
+            let fence =
+                crate::agent_control::delivery::supervisor_fence(&revocations, &send.request_id);
             return match crate::remote::server::agent_control_service::handle_as(
                 gateway,
                 op,
@@ -316,7 +374,10 @@ impl DaemonBridge {
             match crate::agent_control::fence::stamp_for(&op) {
                 Ok(fence) => crate::agent_control::fence::wire(fence),
                 Err(refusal) => {
-                    return Delivery::from_error(Some(refusal.code()), Some(refusal.message().as_str()))
+                    return Delivery::from_error(
+                        Some(refusal.code()),
+                        Some(refusal.message().as_str()),
+                    )
                 }
             };
         let request = DaemonRequest::AgentControl {
@@ -352,22 +413,36 @@ impl DaemonBridge {
     /// reads the refusal as a revocation and releases the claim; an unreadable one is refused
     /// as a plain pre-write refusal. `None` when the send may go (or the bridge serves no
     /// generation, which sends no supervisor dispatch).
-    pub(super) async fn paired_claim_moved(&self, request_id: &str) -> Option<ferryx_hub::agent_control::Delivery> {
+    pub(super) async fn paired_claim_moved(
+        &self,
+        request_id: &str,
+    ) -> Option<ferryx_hub::agent_control::Delivery> {
         let generation = self.generation.as_ref()?;
-        let error = match ferryx_hub::supervisor::claim_still_current(&generation.pool, request_id).await {
-            Ok(()) => return None,
-            // Not a supervisor dispatch (a lane oversight reminder, an owner send): nothing to
-            // re-check, it goes as it always did.
-            Err(ferryx_hub::supervisor::SupervisorError::NotFound { kind: "dispatch", .. }) => return None,
-            Err(error) => error,
-        };
-        if matches!(error, ferryx_hub::supervisor::SupervisorError::NotClaimable { .. }) {
+        let error =
+            match ferryx_hub::supervisor::claim_still_current(&generation.pool, request_id).await {
+                Ok(()) => return None,
+                // Not a supervisor dispatch (a lane oversight reminder, an owner send): nothing to
+                // re-check, it goes as it always did.
+                Err(ferryx_hub::supervisor::SupervisorError::NotFound {
+                    kind: "dispatch", ..
+                }) => return None,
+                Err(error) => error,
+            };
+        if matches!(
+            error,
+            ferryx_hub::supervisor::SupervisorError::NotClaimable { .. }
+        ) {
             generation.revocations.revoke([request_id]);
         }
         tracing::info!(request_id, %error, "a paired send was refused: its claim is no longer current");
         Some(ferryx_hub::agent_control::Delivery::Refused {
-            code: ferryx_hub::agent_control::RefusalCode::new(ferryx_hub::supervisor::dispatcher::BUSY_PANE_REFUSAL)
-                .with_message(Some(&format!("{}: {error}", ferryx_hub::supervisor::delivery::SEND_REVOKED))),
+            code: ferryx_hub::agent_control::RefusalCode::new(
+                ferryx_hub::supervisor::dispatcher::BUSY_PANE_REFUSAL,
+            )
+            .with_message(Some(&format!(
+                "{}: {error}",
+                ferryx_hub::supervisor::delivery::SEND_REVOKED
+            ))),
         })
     }
 }
@@ -389,7 +464,9 @@ impl DaemonBridge {
             return Ok(());
         }
         let Some(gateway) = self.gateway.as_ref() else {
-            return Err("this hub runs outside the daemon, so it cannot watch the new lane pane".to_owned());
+            return Err(
+                "this hub runs outside the daemon, so it cannot watch the new lane pane".to_owned(),
+            );
         };
         let agent_trusts = match (&lane.owned_worktree, trust_step) {
             (Some(tree), true) => lane_launch::agent_trusts_repo(agent, &tree.repo).await,
@@ -423,7 +500,9 @@ impl DaemonBridge {
             .paired_host_operation(request)
             .await
             .map(|response| response.result)
-            .map_err(|error| HubError::message(format!("{} paired host {}", error.code, host.host_id)))
+            .map_err(|error| {
+                HubError::message(format!("{} paired host {}", error.code, host.host_id))
+            })
     }
 }
 
@@ -545,7 +624,10 @@ impl TaskLauncher for DaemonBridge {
                     .and_then(Value::as_str)
                     .ok_or_else(|| HubError::message("the daemon's agent spawn named no session"))?
                     .to_owned();
-                let hold = self.settle_lane_pane(agent.id, &session_id, cwd, lane).await.err();
+                let hold = self
+                    .settle_lane_pane(agent.id, &session_id, cwd, lane)
+                    .await
+                    .err();
                 Ok(ferryx_hub::agent_control::LaunchedAgent {
                     agent: agent.id.to_owned(),
                     session_id,
@@ -598,7 +680,9 @@ impl TaskLauncher for DaemonBridge {
             .map_err(|error| HubError::message(error.to_string()))?;
         let origin = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         if !output.status.success() || origin.is_empty() {
-            return Err(HubError::message(format!("{cwd} has no origin remote to match on a paired host")));
+            return Err(HubError::message(format!(
+                "{cwd} has no origin remote to match on a paired host"
+            )));
         }
         let host = self
             .client
@@ -608,8 +692,11 @@ impl TaskLauncher for DaemonBridge {
             .into_iter()
             .find(|host| host.host_id == host_id)
             .ok_or_else(|| HubError::message(format!("no paired host is named {host_id}")))?;
-        let OperationResult::Projects(projects) = self.paired(&host, Operation::Projects).await? else {
-            return Err(HubError::message("the paired host answered projects with another result"));
+        let OperationResult::Projects(projects) = self.paired(&host, Operation::Projects).await?
+        else {
+            return Err(HubError::message(
+                "the paired host answered projects with another result",
+            ));
         };
         let wanted = remote_key(&origin);
         let workspace_id = projects
@@ -617,11 +704,20 @@ impl TaskLauncher for DaemonBridge {
             .iter()
             .find(|project| {
                 project.metadata.availability == m::Availability::Ready
-                    && project.metadata.git_remote.as_deref().is_some_and(|url| remote_key(url) == wanted)
+                    && project
+                        .metadata
+                        .git_remote
+                        .as_deref()
+                        .is_some_and(|url| remote_key(url) == wanted)
             })
             .map(|project| project.remote_workspace_id.clone())
-            .ok_or_else(|| HubError::message(format!("{host_id} has no ready project for {origin}")))?;
-        let worktree = m::WorktreeIdentity { ws_id: workspace_id.clone(), slug: format!("lane-{lane_key}") };
+            .ok_or_else(|| {
+                HubError::message(format!("{host_id} has no ready project for {origin}"))
+            })?;
+        let worktree = m::WorktreeIdentity {
+            ws_id: workspace_id.clone(),
+            slug: format!("lane-{lane_key}"),
+        };
         let created = self
             .paired(
                 &host,
@@ -660,9 +756,14 @@ impl TaskLauncher for DaemonBridge {
             )
             .await?
         else {
-            return Err(HubError::message("the paired host answered create session with another result"));
+            return Err(HubError::message(
+                "the paired host answered create session with another result",
+            ));
         };
-        Ok(ferryx_hub::agent_control::RemotePane { session_id: session.target.session_id, cwd: session.cwd })
+        Ok(ferryx_hub::agent_control::RemotePane {
+            session_id: session.target.session_id,
+            cwd: session.cwd,
+        })
     }
 
     async fn launch_pane(&self, cwd: &str, command: &[String]) -> Result<String, HubError> {
@@ -681,7 +782,11 @@ impl TaskLauncher for DaemonBridge {
         };
         // Only an owner chain switches the account; an empty one keeps the daemon's default env.
         if let Some(pane) = automatic_account_pane(command).await {
-            if let Some(services) = self.gateway.as_ref().and_then(|gateway| gateway.machine_services.as_ref()) {
+            if let Some(services) = self
+                .gateway
+                .as_ref()
+                .and_then(|gateway| gateway.machine_services.as_ref())
+            {
                 return services
                     .sessions
                     .handle_spawn_with_pane_env(
@@ -708,13 +813,18 @@ impl TaskLauncher for DaemonBridge {
 /// robin (`crate::agent_accounts::routing`) and audited in the hub database. `None` keeps the
 /// daemon's default environment: a command that is not Claude/Codex, an empty owner chain, or
 /// any routing failure (logged). Model pins are not consulted or changed here.
-pub(super) async fn automatic_account_pane(command: &[String]) -> Option<crate::daemon::session_service::PaneSpawnOptions> {
+pub(super) async fn automatic_account_pane(
+    command: &[String],
+) -> Option<crate::daemon::session_service::PaneSpawnOptions> {
     use crate::agent_accounts::{routing, AgentAccountStore};
     let provider = crate::agent_accounts::AccountProvider::from_command(command)?;
     let store = AgentAccountStore::from_env().ok()?;
     let loaded = {
         let store = store.clone();
-        crate::ipc::run_blocking(move || store.load().map_err(crate::ipc::error::IpcError::internal)).await
+        crate::ipc::run_blocking(move || {
+            store.load().map_err(crate::ipc::error::IpcError::internal)
+        })
+        .await
     };
     let file = match loaded {
         Ok(file) => file,
@@ -723,29 +833,50 @@ pub(super) async fn automatic_account_pane(command: &[String]) -> Option<crate::
             return None;
         }
     };
-    let owner_chain = file.fallback_chains.get(&provider).cloned().unwrap_or_default();
+    let owner_chain = file
+        .fallback_chains
+        .get(&provider)
+        .cloned()
+        .unwrap_or_default();
     if ferryx_hub::spend_guard::account_fallback_chain(provider.as_str(), &owner_chain).is_empty() {
         return None;
     }
     let pool = supervisor_view().map(|(hub, _)| hub.pool.clone());
     let cursor = match &pool {
-        Some(pool) => ferryx_hub::account_routing::read_cursor(pool, provider.as_str()).await.unwrap_or_else(|error| {
-            tracing::warn!(%error, "account routing cursor was not read; starting at 0");
-            0
-        }),
+        Some(pool) => ferryx_hub::account_routing::read_cursor(pool, provider.as_str())
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "account routing cursor was not read; starting at 0");
+                0
+            }),
         None => 0,
     };
     let now_ms = crate::agent_accounts::now_ms();
-    let selected = match routing::select_automatic_account(provider, &file.profiles, &owner_chain, cursor, now_ms) {
+    let selected = match routing::select_automatic_account(
+        provider,
+        &file.profiles,
+        &owner_chain,
+        cursor,
+        now_ms,
+    ) {
         Ok(Some(selected)) => selected,
         Ok(None) => return None,
         Err(error) => {
-            tracing::warn!(code = error.code(), provider = provider.as_str(), "no chain account was selected; launching on the default account");
+            tracing::warn!(
+                code = error.code(),
+                provider = provider.as_str(),
+                "no chain account was selected; launching on the default account"
+            );
             return None;
         }
     };
     let account_id = selected.account_id.clone();
-    let home = crate::ipc::run_blocking(move || store.resolve_account_home(&account_id).map_err(crate::ipc::error::IpcError::internal)).await;
+    let home = crate::ipc::run_blocking(move || {
+        store
+            .resolve_account_home(&account_id)
+            .map_err(crate::ipc::error::IpcError::internal)
+    })
+    .await;
     let home = match home {
         Ok(home) => home,
         Err(error) => {
@@ -762,7 +893,13 @@ pub(super) async fn automatic_account_pane(command: &[String]) -> Option<crate::
             reason: selected.reason,
             next_cursor: selected.next_cursor,
         };
-        if let Err(error) = ferryx_hub::account_routing::record_selection(pool, selection, i64::try_from(now_ms).unwrap_or(i64::MAX)).await {
+        if let Err(error) = ferryx_hub::account_routing::record_selection(
+            pool,
+            selection,
+            i64::try_from(now_ms).unwrap_or(i64::MAX),
+        )
+        .await
+        {
             tracing::warn!(%error, "account routing audit was not recorded");
         }
     }

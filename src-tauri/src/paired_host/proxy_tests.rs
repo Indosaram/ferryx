@@ -223,21 +223,38 @@ async fn socket_fixture(native: bool, drop_connected: bool, spontaneous: Option<
             let incarnation = terminal.paired().session_incarnation(&id).unwrap();
             let mut outcome = terminal.paired().subscribe_recovery_outcome(&id).unwrap();
             terminate_tx.send(()).unwrap();
-            let expected = if spontaneous == Some(true) { "affirmative_exit" } else { "owner_unavailable" };
-            tokio::time::timeout(Duration::from_secs(5), outcome.wait_for(|value| value.state == expected)).await.unwrap().unwrap();
+            let expected = if spontaneous == Some(true) {
+                "affirmative_exit"
+            } else {
+                "owner_unavailable"
+            };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                outcome.wait_for(|value| value.state == expected),
+            )
+            .await
+            .unwrap()
+            .unwrap();
             assert_eq!(outcome.borrow().incarnation, incarnation);
             assert_eq!(outcome.borrow().daemon_epoch, "1");
-            assert_eq!(terminal.paired().descriptor(&id).unwrap().after_sequence, Some(Epoch(11)));
+            assert_eq!(
+                terminal.paired().descriptor(&id).unwrap().after_sequence,
+                Some(Epoch(11))
+            );
             if spontaneous == Some(true) {
                 assert_eq!(outcome.borrow().exit_code, Some(0));
             } else {
                 assert!(terminal.paired().contains(&id));
                 assert!(hub.has_session(&id));
             }
-            let pending = terminal.write_input_operation(&id, 7, b"racing".to_vec()).unwrap();
+            let pending = terminal
+                .write_input_operation(&id, 7, b"racing".to_vec())
+                .unwrap();
             let completed = terminal.paired().completion_probe(&id, pending);
             terminal.paired().detach(&id).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(5), completed).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), completed)
+                .await
+                .unwrap();
         } else {
             terminal.paired().detach(&id).await.unwrap();
         }
@@ -266,11 +283,13 @@ async fn socket_fixture(native: bool, drop_connected: bool, spontaneous: Option<
         .unwrap()
         .unwrap();
     shutdown.send(()).unwrap();
+    // `axum::serve` owns the listener, so the server task finishing is what proves the port was
+    // released. Connecting to the old address cannot prove it: another test running in parallel
+    // may already have been handed the same ephemeral port, and that connect then succeeds.
     tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .unwrap()
         .unwrap();
-    assert!(tokio::net::TcpStream::connect(address).await.is_err());
     drop(service);
     root.close().unwrap();
     assert!(!path.exists());
@@ -319,9 +338,19 @@ async fn direct_stream_loss_resumes_over_relay_from_cursor() {
     use super::direct_route::{DirectGuard, GLOBAL_DIRECT_ROUTES};
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     let bound = Duration::from_secs(10);
-    let caps = || async { Json(json!({"apiVersion":1,"machineId":"a","daemonEpoch":"1","platform":"linux","accessScope":"machine","permission":"control","capabilities":["terminalCreateV1","terminalStreamV1"],"limits":{"directoryEntries":1000,"terminalSessions":64}})) };
-    let session = || async { Json(json!({"status":"running","session":{"target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"workspaceId":"w","worktree":null,"cwd":"/fixture","cols":80,"rows":24,"running":true,"providerSession":null,"startSequence":"10","endSequence":"11"}})) };
-    let attached = |generation: &str| Message::Text(json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":generation,"cols":80,"rows":24,"startSequence":"10","endSequence":"11","replayGap":null}).to_string().into());
+    let caps = || async {
+        Json(
+            json!({"apiVersion":1,"machineId":"a","daemonEpoch":"1","platform":"linux","accessScope":"machine","permission":"control","capabilities":["terminalCreateV1","terminalStreamV1"],"limits":{"directoryEntries":1000,"terminalSessions":64}}),
+        )
+    };
+    let session = || async {
+        Json(
+            json!({"status":"running","session":{"target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"workspaceId":"w","worktree":null,"cwd":"/fixture","cols":80,"rows":24,"running":true,"providerSession":null,"startSequence":"10","endSequence":"11"}}),
+        )
+    };
+    let attached = |generation: &str| {
+        Message::Text(json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":generation,"cols":80,"rows":24,"startSequence":"10","endSequence":"11","replayGap":null}).to_string().into())
+    };
 
     // Direct adapter: one stream that takes one input, emits sequence 11, then dies.
     let (direct_input_tx, direct_input_rx) = tokio::sync::oneshot::channel::<Message>();
@@ -331,21 +360,60 @@ async fn direct_stream_loss_resumes_over_relay_from_cursor() {
     let direct_router = Router::new()
         .route("/api/v1/capabilities", get(caps))
         .route("/api/v1/sessions/s", get(session))
-        .route("/api/v1/terminal/s", get(move |ws: WebSocketUpgrade| {
-            let direct_input_tx = direct_input_tx.clone();
-            async move {
-                ws.on_upgrade(move |mut socket| async move {
-                    socket.send(attached("7")).await.unwrap();
-                    socket.send(Message::Binary(encode_frame(Metadata::Replay { start: Some(10), end: Some(10), gap: None }, b"hello", false).unwrap().into())).await.unwrap();
-                    let input = socket.recv().await.unwrap().unwrap();
-                    socket.send(Message::Binary(encode_frame(Metadata::Output { sequence: 11, gap: None }, b"direct", false).unwrap().into())).await.unwrap();
-                    direct_input_tx.lock().await.take().unwrap().send(input).unwrap();
-                    // Abrupt loss: no Close frame, no exit.
-                    drop(socket);
-                })
-            }
-        }));
-    let direct = tokio::spawn(async move { axum::serve(direct_listener, direct_router).await.unwrap() });
+        .route(
+            "/api/v1/terminal/s",
+            get(move |ws: WebSocketUpgrade| {
+                let direct_input_tx = direct_input_tx.clone();
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        socket.send(attached("7")).await.unwrap();
+                        socket
+                            .send(Message::Binary(
+                                encode_frame(
+                                    Metadata::Replay {
+                                        start: Some(10),
+                                        end: Some(10),
+                                        gap: None,
+                                    },
+                                    b"hello",
+                                    false,
+                                )
+                                .unwrap()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        let input = socket.recv().await.unwrap().unwrap();
+                        socket
+                            .send(Message::Binary(
+                                encode_frame(
+                                    Metadata::Output {
+                                        sequence: 11,
+                                        gap: None,
+                                    },
+                                    b"direct",
+                                    false,
+                                )
+                                .unwrap()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        direct_input_tx
+                            .lock()
+                            .await
+                            .take()
+                            .unwrap()
+                            .send(input)
+                            .unwrap();
+                        // Abrupt loss: no Close frame, no exit.
+                        drop(socket);
+                    })
+                }
+            }),
+        );
+    let direct =
+        tokio::spawn(async move { axum::serve(direct_listener, direct_router).await.unwrap() });
 
     // Relay: must see the retained cursor, and only input written after recovery.
     let relay_attaches = Arc::new(AtomicUsize::new(0));
@@ -401,34 +469,74 @@ async fn direct_stream_loss_resumes_over_relay_from_cursor() {
     let route_epoch = GLOBAL_DIRECT_ROUTES
         .begin_attempt(&host.host_id, std::time::Instant::now())
         .unwrap();
-    assert!(GLOBAL_DIRECT_ROUTES.publish(&host.host_id, route_epoch, direct_origin, DirectGuard::default()));
+    assert!(GLOBAL_DIRECT_ROUTES.publish(
+        &host.host_id,
+        route_epoch,
+        direct_origin,
+        DirectGuard::default()
+    ));
 
     let descriptor = Descriptor {
         host_id: host.host_id.clone(),
         generation: host.generation,
-        target: m::RemoteTerminalTarget { machine_id: "a".into(), daemon_epoch: Epoch(1), session_id: "s".into() },
+        target: m::RemoteTerminalTarget {
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            session_id: "s".into(),
+        },
         after_sequence: None,
     };
     let hub = Arc::new(TerminalOutputHub::new(32));
     let mut proxy = Proxy::new(descriptor, hub.clone()).unwrap();
-    let mut output = hub.subscribe_with_sequence(proxy.id(), None).unwrap().receiver;
-    tokio::time::timeout(bound, proxy.reattach(&MachineClient::new(), &service)).await.unwrap().unwrap();
+    let mut output = hub
+        .subscribe_with_sequence(proxy.id(), None)
+        .unwrap()
+        .receiver;
+    tokio::time::timeout(bound, proxy.reattach(&MachineClient::new(), &service))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(proxy.controller(), Some(Epoch(7)));
     proxy.write(Epoch(7), b"input").await.unwrap();
-    assert_eq!(tokio::time::timeout(bound, direct_input_rx).await.unwrap().unwrap(), Message::Binary(b"input".to_vec().into()));
+    assert_eq!(
+        tokio::time::timeout(bound, direct_input_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        Message::Binary(b"input".to_vec().into())
+    );
     for _ in 0..2 {
-        tokio::time::timeout(bound, proxy.receive()).await.unwrap().unwrap();
+        tokio::time::timeout(bound, proxy.receive())
+            .await
+            .unwrap()
+            .unwrap();
     }
     assert_eq!(proxy.descriptor().after_sequence, Some(Epoch(11)));
 
-    assert_eq!(tokio::time::timeout(bound, proxy.receive()).await.unwrap().unwrap_err().code, "HOST_UNAVAILABLE");
+    assert_eq!(
+        tokio::time::timeout(bound, proxy.receive())
+            .await
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "HOST_UNAVAILABLE"
+    );
     assert_eq!(proxy.controller(), None);
     assert_eq!(proxy.descriptor().after_sequence, Some(Epoch(11)));
-    tokio::time::timeout(bound, proxy.recover()).await.unwrap().unwrap();
+    tokio::time::timeout(bound, proxy.recover())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(proxy.controller(), Some(Epoch(8)));
     assert_eq!(GLOBAL_DIRECT_ROUTES.direct_for(&host.host_id), None);
-    assert_eq!(proxy.write(Epoch(7), b"stale").await.unwrap_err().code, "STALE_GENERATION");
-    tokio::time::timeout(bound, proxy.receive()).await.unwrap().unwrap();
+    assert_eq!(
+        proxy.write(Epoch(7), b"stale").await.unwrap_err().code,
+        "STALE_GENERATION"
+    );
+    tokio::time::timeout(bound, proxy.receive())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(proxy.descriptor().after_sequence, Some(Epoch(12)));
     proxy.write(Epoch(8), b"after").await.unwrap();
     proxy.detach().await.unwrap();
@@ -436,14 +544,26 @@ async fn direct_stream_loss_resumes_over_relay_from_cursor() {
     // The hub kept one continuous stream: its cursor was not reset by the reattach.
     let mut seen = Vec::new();
     for _ in 0..3 {
-        let chunk = tokio::time::timeout(bound, output.recv()).await.unwrap().unwrap();
+        let chunk = tokio::time::timeout(bound, output.recv())
+            .await
+            .unwrap()
+            .unwrap();
         seen.push((chunk.sequence, chunk.bytes.to_vec()));
     }
     assert!(seen.windows(2).all(|pair| pair[1].0 > pair[0].0));
-    assert_eq!(seen.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(), vec![b"hello".to_vec(), b"direct".to_vec(), b"relay".to_vec()]);
+    assert_eq!(
+        seen.iter().map(|(_, b)| b.clone()).collect::<Vec<_>>(),
+        vec![b"hello".to_vec(), b"direct".to_vec(), b"relay".to_vec()]
+    );
 
-    let relay_inputs = tokio::time::timeout(bound, relay_inputs_rx).await.unwrap().unwrap();
-    assert_eq!(relay_inputs, vec![Message::Binary(b"after".to_vec().into())]);
+    let relay_inputs = tokio::time::timeout(bound, relay_inputs_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        relay_inputs,
+        vec![Message::Binary(b"after".to_vec().into())]
+    );
     assert_eq!(relay_attaches.load(SeqCst), 1);
     assert_eq!(creates.load(SeqCst), 0);
     GLOBAL_DIRECT_ROUTES.reset(&host.host_id);

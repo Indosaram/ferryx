@@ -111,7 +111,10 @@ pub(crate) fn binding_request(transaction_id: [u8; 12]) -> [u8; HEADER_SIZE] {
     request
 }
 
-pub(crate) fn parse_binding_response(data: &[u8], transaction_id: [u8; 12]) -> Result<SocketAddr, StunError> {
+pub(crate) fn parse_binding_response(
+    data: &[u8],
+    transaction_id: [u8; 12],
+) -> Result<SocketAddr, StunError> {
     if data.len() < HEADER_SIZE {
         return Err(StunError::Invalid("truncated header"));
     }

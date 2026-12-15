@@ -13,7 +13,10 @@ u8_enum!(MouseMode { Off = 0, X10 = 1, Normal = 2, Button = 3, Any = 4 });
 u8_enum!(MouseEncoding { Default = 0, Utf8 = 1, Sgr = 2, Urxvt = 3, SgrPixels = 4 });
 u8_enum!(ClipboardTarget { Clipboard = 1, Primary = 2 });
 
-record!(OperationId { host_instance_id: Uuid, op_seq: u64 });
+record!(OperationId {
+    host_instance_id: Uuid,
+    op_seq: u64
+});
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Color {
@@ -81,7 +84,13 @@ impl Cell {
 
 record!(RowData { wrapped: bool, cells: Vec<Cell> });
 
-record!(Cursor { row: u16, col: u16, style: CursorStyle, blinking: bool, visible: bool });
+record!(Cursor {
+    row: u16,
+    col: u16,
+    style: CursorStyle,
+    blinking: bool,
+    visible: bool
+});
 
 record!(Palette {
     default_fg: Color,
@@ -104,8 +113,14 @@ record!(Modes {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiEventKind {
-    ClipboardWrite { target: ClipboardTarget, text: String },
-    Notification { title: String, body: String },
+    ClipboardWrite {
+        target: ClipboardTarget,
+        text: String,
+    },
+    Notification {
+        title: String,
+        body: String,
+    },
     Bell,
 }
 
@@ -135,7 +150,10 @@ impl Codec for UiEvent {
     fn dec(r: &mut Reader<'_>) -> DResult<Self> {
         let event_id = r.u64()?;
         let kind = match r.u8()? {
-            1 => UiEventKind::ClipboardWrite { target: Codec::dec(r)?, text: r.string()? },
+            1 => UiEventKind::ClipboardWrite {
+                target: Codec::dec(r)?,
+                text: r.string()?,
+            },
             2 => {
                 let title = r.string()?;
                 let body = r.string()?;
@@ -204,7 +222,12 @@ record!(Body {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotPayload {
     Full(Body),
-    Chunk { index: u32, total: u32, total_len: u32, bytes: Bytes },
+    Chunk {
+        index: u32,
+        total: u32,
+        total_len: u32,
+        bytes: Bytes,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,7 +248,12 @@ impl Codec for SnapshotFrame {
                 0u8.enc(w);
                 b.enc(w);
             }
-            SnapshotPayload::Chunk { index, total, total_len, bytes } => {
+            SnapshotPayload::Chunk {
+                index,
+                total,
+                total_len,
+                bytes,
+            } => {
                 1u8.enc(w);
                 index.enc(w);
                 total.enc(w);
@@ -248,11 +276,21 @@ impl Codec for SnapshotFrame {
                 if total == 0 || index >= total || bytes.0.len() > total_len as usize {
                     return Err(Reason::ChunkInconsistent);
                 }
-                SnapshotPayload::Chunk { index, total, total_len, bytes }
+                SnapshotPayload::Chunk {
+                    index,
+                    total,
+                    total_len,
+                    bytes,
+                }
             }
             _ => return Err(Reason::BadTag),
         };
-        Ok(SnapshotFrame { subscription_id, session_incarnation, snapshot_id, payload })
+        Ok(SnapshotFrame {
+            subscription_id,
+            session_incarnation,
+            snapshot_id,
+            payload,
+        })
     }
 }
 

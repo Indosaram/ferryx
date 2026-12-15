@@ -223,7 +223,8 @@ impl OmpPromptCard {
             // `enter` — omp is not in the exclusion list `["claude-question", "claude-plan",
             // "codex-question", "codex-async-question", "pi-input"]` — then the text, then
             // `enter`.
-            let mut keys = navigation_keys(custom_menu_index as isize - self.selected_index as isize);
+            let mut keys =
+                navigation_keys(custom_menu_index as isize - self.selected_index as isize);
             keys.push(KEY_ENTER.to_string());
             let mut steps = key_steps(&keys);
             steps.push(ReferenceKeyStep::typed(text));
@@ -310,7 +311,9 @@ pub fn detect_omp_prompt_card(agent: &str, screen: &str) -> Option<OmpPromptCard
 
 /// Remember a card so [`reference_answer_keys`] can plan an answer for it.
 pub fn remember_omp_prompt(card: &OmpPromptCard) {
-    let mut registry = omp_prompt_cards().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut registry = omp_prompt_cards()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if registry.len() >= OMP_PROMPT_CARD_LIMIT && !registry.contains_key(&card.prompt.id) {
         if let Some(oldest) = registry.keys().next().cloned() {
             registry.remove(&oldest);
@@ -436,7 +439,11 @@ fn is_divider(line: &str) -> bool {
 
 /// `normalizeText` (`:147-150`).
 fn normalize_text(value: &str) -> String {
-    patterns().whitespace.replace_all(value, " ").trim().to_string()
+    patterns()
+        .whitespace
+        .replace_all(value, " ")
+        .trim()
+        .to_string()
 }
 
 fn strip_ansi(text: &str) -> String {
@@ -445,7 +452,9 @@ fn strip_ansi(text: &str) -> String {
 
 /// `findLastIndex` (`:151-162`).
 fn find_last_index<T>(lines: &[T], predicate: impl Fn(&T, usize) -> bool) -> Option<usize> {
-    (0..lines.len()).rev().find(|&index| predicate(&lines[index], index))
+    (0..lines.len())
+        .rev()
+        .find(|&index| predicate(&lines[index], index))
 }
 
 /// `wrapped` (`:163-166`): a line and the `span - 1` after it, as one, so a narrow pane's
@@ -477,7 +486,13 @@ fn nearest_question(lines: &[String], before_index: usize) -> Option<String> {
         {
             continue;
         }
-        return Some(patterns().selected_count.replace(&line, "").trim().to_string());
+        return Some(
+            patterns()
+                .selected_count
+                .replace(&line, "")
+                .trim()
+                .to_string(),
+        );
     }
     None
 }
@@ -485,7 +500,12 @@ fn nearest_question(lines: &[String], before_index: usize) -> Option<String> {
 /// `parseBorderMenu` (`:177-190`): the rows between two dividers, markers stripped.
 fn parse_border_menu(lines: &[String], start_divider: usize, end_divider: usize) -> Vec<MenuRow> {
     let mut rows = Vec::new();
-    for (index, line) in lines.iter().enumerate().take(end_divider).skip(start_divider + 1) {
+    for (index, line) in lines
+        .iter()
+        .enumerate()
+        .take(end_divider)
+        .skip(start_divider + 1)
+    {
         let mut text = clean_line(line);
         if text.is_empty() || is_divider(&text) {
             continue;
@@ -495,7 +515,12 @@ fn parse_border_menu(lines: &[String], start_divider: usize, end_divider: usize)
         let checked = patterns().checked_marker.is_match(&text);
         text = patterns().row_marker.replace(&text, "").trim().to_string();
         if !text.is_empty() {
-            rows.push(MenuRow { label: normalize_text(&text), selected, checked, line_index: index });
+            rows.push(MenuRow {
+                label: normalize_text(&text),
+                selected,
+                checked,
+                line_index: index,
+            });
         }
     }
     rows
@@ -579,7 +604,9 @@ fn parse_omp_question(screen: &str) -> Option<OmpPromptCard> {
     let rows = parse_border_menu(&lines, start_divider, end_divider);
     let selected_index = rows.iter().position(|row| row.selected)?;
     // The `Other (type your own)` row is required, not optional (`:280-281`).
-    let custom_index = rows.iter().position(|row| patterns.custom_row.is_match(&row.label))?;
+    let custom_index = rows
+        .iter()
+        .position(|row| patterns.custom_row.is_match(&row.label))?;
     let option_rows: Vec<&MenuRow> = rows
         .iter()
         .enumerate()
@@ -606,10 +633,18 @@ fn parse_omp_question(screen: &str) -> Option<OmpPromptCard> {
             description: None,
         })
         .collect();
-    let title = if multi_select { "Multiple choice" } else { "Question" };
+    let title = if multi_select {
+        "Multiple choice"
+    } else {
+        "Question"
+    };
     // A single-select menu's custom row is the option *after* the last option (`:283`);
     // a multiple choice takes no custom row at all.
-    let custom_option_index = if multi_select { None } else { Some(option_rows.len() as u32) };
+    let custom_option_index = if multi_select {
+        None
+    } else {
+        Some(option_rows.len() as u32)
+    };
     let id = finish_prompt_id(
         ReferencePromptKind::Question,
         title,
@@ -657,20 +692,32 @@ fn parse_omp_approval(screen: &str) -> Option<OmpPromptCard> {
     let patterns = patterns();
     let lines: Vec<String> = strip_ansi(screen).split('\n').map(str::to_string).collect();
 
-    let header_index = find_last_index(&lines, |line, _| patterns.approval_header.is_match(&clean_line(line)))?;
+    let header_index = find_last_index(&lines, |line, _| {
+        patterns.approval_header.is_match(&clean_line(line))
+    })?;
     let mut rows: Vec<MenuRow> = Vec::new();
     for (index, line) in lines.iter().enumerate().skip(header_index + 1) {
         let text = clean_line(line);
         let Some(captures) = patterns.approval_row.captures(&text) else {
             continue;
         };
-        let label = captures.get(2).map(|value| value.as_str().to_string()).unwrap_or_default();
+        let label = captures
+            .get(2)
+            .map(|value| value.as_str().to_string())
+            .unwrap_or_default();
         let selected = captures.get(1).is_some();
-        rows.push(MenuRow { label, selected, checked: false, line_index: index });
+        rows.push(MenuRow {
+            label,
+            selected,
+            checked: false,
+            line_index: index,
+        });
     }
     // The pin's two rows, or the live three, with `Deny` last and one row under the cursor
     // (`:1100`; approval.ts ends the choice list with `"Deny"`, `:757`).
-    let deny_last = rows.last().is_some_and(|row| row.label.eq_ignore_ascii_case("Deny"));
+    let deny_last = rows
+        .last()
+        .is_some_and(|row| row.label.eq_ignore_ascii_case("Deny"));
     let approves_first = rows
         .iter()
         .take(rows.len().saturating_sub(1))
@@ -697,7 +744,10 @@ fn parse_omp_approval(screen: &str) -> Option<OmpPromptCard> {
     let body = if body.is_empty() { None } else { Some(body) };
     let options: Vec<ReferencePromptOption> = rows
         .iter()
-        .map(|row| ReferencePromptOption { label: row.label.clone(), description: None })
+        .map(|row| ReferencePromptOption {
+            label: row.label.clone(),
+            description: None,
+        })
         .collect();
     let id = finish_prompt_id(
         ReferencePromptKind::Approval,
@@ -745,7 +795,10 @@ fn omp_prompt_tail_is_active(responder: OmpPromptResponder, screen: &str) -> boo
         .filter(|line| !line.is_empty() && !is_divider(line))
         .collect();
     // The live status band stays drawn under the card; it is not output that ended the card.
-    while visible.last().is_some_and(|line| patterns.status_band.is_match(line)) {
+    while visible
+        .last()
+        .is_some_and(|line| patterns.status_band.is_match(line))
+    {
         visible.pop();
     }
     match responder {
@@ -786,7 +839,9 @@ fn navigation_keys(delta: isize) -> Vec<String> {
 
 /// `keySteps` (`:1991-1993`): one named key per step.
 fn key_steps(keys: &[String]) -> Vec<ReferenceKeyStep> {
-    keys.iter().map(|key| ReferenceKeyStep::keys([key.clone()])).collect()
+    keys.iter()
+        .map(|key| ReferenceKeyStep::keys([key.clone()]))
+        .collect()
 }
 
 #[cfg(test)]
@@ -798,12 +853,15 @@ mod tests {
     use crate::scoped_contracts::ScopeErrorCode;
 
     const QUESTION_SINGLE: &str = include_str!("fixtures/omp-prompt/question-single.txt");
-    const QUESTION_SINGLE_MOVED: &str = include_str!("fixtures/omp-prompt/question-single-moved.txt");
+    const QUESTION_SINGLE_MOVED: &str =
+        include_str!("fixtures/omp-prompt/question-single-moved.txt");
     const QUESTION_MULTI: &str = include_str!("fixtures/omp-prompt/question-multi.txt");
-    const QUESTION_WRAPPED_HINT: &str = include_str!("fixtures/omp-prompt/question-wrapped-hint.txt");
+    const QUESTION_WRAPPED_HINT: &str =
+        include_str!("fixtures/omp-prompt/question-wrapped-hint.txt");
     const QUESTION_MULTI_WRAPPED_HINT: &str =
         include_str!("fixtures/omp-prompt/question-multi-wrapped-hint.txt");
-    const QUESTION_NO_CUSTOM_ROW: &str = include_str!("fixtures/omp-prompt/question-no-custom-row.txt");
+    const QUESTION_NO_CUSTOM_ROW: &str =
+        include_str!("fixtures/omp-prompt/question-no-custom-row.txt");
     const QUESTION_STALE: &str = include_str!("fixtures/omp-prompt/question-stale.txt");
     const APPROVAL: &str = include_str!("fixtures/omp-prompt/approval.txt");
     const APPROVAL_THREE_ROWS: &str = include_str!("fixtures/omp-prompt/approval-three-rows.txt");
@@ -817,7 +875,11 @@ mod tests {
     const LIVE_WORKING: &str = include_str!("fixtures/omp/prompt/working.screen");
 
     fn labels(prompt: &ReferencePrompt) -> Vec<&str> {
-        prompt.options.iter().map(|option| option.label.as_str()).collect()
+        prompt
+            .options
+            .iter()
+            .map(|option| option.label.as_str())
+            .collect()
     }
 
     fn card(screen: &str) -> OmpPromptCard {
@@ -825,15 +887,24 @@ mod tests {
     }
 
     fn pick(index: u32) -> ReferencePromptAnswer {
-        ReferencePromptAnswer { option_index: Some(index), ..Default::default() }
+        ReferencePromptAnswer {
+            option_index: Some(index),
+            ..Default::default()
+        }
     }
 
     fn pick_many(indices: &[u32]) -> ReferencePromptAnswer {
-        ReferencePromptAnswer { option_indices: Some(indices.to_vec()), ..Default::default() }
+        ReferencePromptAnswer {
+            option_indices: Some(indices.to_vec()),
+            ..Default::default()
+        }
     }
 
     fn typed(text: &str) -> ReferencePromptAnswer {
-        ReferencePromptAnswer { custom_text: Some(text.to_string()), ..Default::default() }
+        ReferencePromptAnswer {
+            custom_text: Some(text.to_string()),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -848,7 +919,10 @@ mod tests {
         assert_eq!(prompt.question, "Which file should I open?");
         assert_eq!(prompt.body, None);
         // The option list strips `(Recommended)` (`:279`); the custom row is not an option.
-        assert_eq!(labels(prompt), vec!["src/main.rs", "ui/src/App.tsx", "crates/core/src/lib.rs"]);
+        assert_eq!(
+            labels(prompt),
+            vec!["src/main.rs", "ui/src/App.tsx", "crates/core/src/lib.rs"]
+        );
         assert!(!prompt.multi_select);
         // The custom row's index is the option count, so it never names a real option.
         assert_eq!(prompt.custom_option_index, Some(3));
@@ -899,7 +973,10 @@ mod tests {
     fn omp_question_answers_from_the_row_the_cursor_is_on() {
         let single = card(QUESTION_SINGLE);
         // The cursor sits on row 0, so row 0 is the cursor's own row: no move.
-        assert_eq!(single.answer_steps(&pick(0)).unwrap(), vec![ReferenceKeyStep::keys([KEY_ENTER])]);
+        assert_eq!(
+            single.answer_steps(&pick(0)).unwrap(),
+            vec![ReferenceKeyStep::keys([KEY_ENTER])]
+        );
         // Row 2 takes two moves down.
         assert_eq!(
             single.answer_steps(&pick(2)).unwrap(),
@@ -922,7 +999,10 @@ mod tests {
                 ReferenceKeyStep::keys([KEY_ENTER]),
             ]
         );
-        assert_eq!(moved.answer_steps(&pick(2)).unwrap(), vec![ReferenceKeyStep::keys([KEY_ENTER])]);
+        assert_eq!(
+            moved.answer_steps(&pick(2)).unwrap(),
+            vec![ReferenceKeyStep::keys([KEY_ENTER])]
+        );
     }
 
     #[test]
@@ -943,7 +1023,10 @@ mod tests {
         // The pinned path trims the text before it is typed (`:2003`).
         let steps = card.answer_steps(&typed("  src/main.rs  ")).unwrap();
         assert_eq!(steps.last().unwrap(), &ReferenceKeyStep::keys([KEY_ENTER]));
-        assert_eq!(steps[steps.len() - 2], ReferenceKeyStep::typed("src/main.rs"));
+        assert_eq!(
+            steps[steps.len() - 2],
+            ReferenceKeyStep::typed("src/main.rs")
+        );
     }
 
     #[test]
@@ -952,7 +1035,10 @@ mod tests {
         let prompt = &card.prompt;
         assert_eq!(prompt.title, "Multiple choice");
         assert!(prompt.multi_select);
-        assert_eq!(prompt.custom_option_index, None, "a multiple choice takes no custom row");
+        assert_eq!(
+            prompt.custom_option_index, None,
+            "a multiple choice takes no custom row"
+        );
         assert_eq!(labels(prompt), vec!["Lint", "Unit tests", "Typecheck"]);
         assert_eq!(card.selected_index, 1);
         assert_eq!(card.checked_option_indices, vec![0, 2]);
@@ -960,7 +1046,10 @@ mod tests {
         // Everything already wanted: nothing to toggle, leave with tab, enter.
         assert_eq!(
             card.answer_steps(&pick_many(&[0, 2])).unwrap(),
-            vec![ReferenceKeyStep::keys([KEY_TAB]), ReferenceKeyStep::keys([KEY_ENTER])]
+            vec![
+                ReferenceKeyStep::keys([KEY_TAB]),
+                ReferenceKeyStep::keys([KEY_ENTER])
+            ]
         );
         // `[0]` asks for row 2 to come off: move down to it, toggle, then leave.
         assert_eq!(
@@ -990,7 +1079,10 @@ mod tests {
         // Duplicates collapse, exactly as the pinned `new Set` does (`:2027`).
         assert_eq!(
             card.answer_steps(&pick_many(&[0, 2, 2])).unwrap(),
-            vec![ReferenceKeyStep::keys([KEY_TAB]), ReferenceKeyStep::keys([KEY_ENTER])]
+            vec![
+                ReferenceKeyStep::keys([KEY_TAB]),
+                ReferenceKeyStep::keys([KEY_ENTER])
+            ]
         );
     }
 
@@ -1014,19 +1106,31 @@ mod tests {
         assert_eq!(prompt.kind, ReferencePromptKind::Approval);
         assert_eq!(prompt.title, "Allow tool: Bash");
         assert_eq!(prompt.question, "Allow tool: Bash");
-        assert_eq!(prompt.body.as_deref(), Some("Command: git push --force origin main"));
+        assert_eq!(
+            prompt.body.as_deref(),
+            Some("Command: git push --force origin main")
+        );
         assert_eq!(labels(prompt), vec!["Approve", "Deny"]);
         assert!(!prompt.multi_select);
         assert_eq!(prompt.custom_option_index, None);
         assert_eq!(card.selected_index, 0);
         assert!(card.custom_menu_index.is_none());
-        assert_eq!(card.answer_steps(&pick(1)).unwrap(), vec![
-            ReferenceKeyStep::keys([KEY_DOWN]),
-            ReferenceKeyStep::keys([KEY_ENTER]),
-        ]);
-        assert_eq!(card.answer_steps(&pick(0)).unwrap(), vec![ReferenceKeyStep::keys([KEY_ENTER])]);
+        assert_eq!(
+            card.answer_steps(&pick(1)).unwrap(),
+            vec![
+                ReferenceKeyStep::keys([KEY_DOWN]),
+                ReferenceKeyStep::keys([KEY_ENTER]),
+            ]
+        );
+        assert_eq!(
+            card.answer_steps(&pick(0)).unwrap(),
+            vec![ReferenceKeyStep::keys([KEY_ENTER])]
+        );
         // An approval's typed answer is not a custom row: refused, never typed into the pane.
-        assert_eq!(card.answer_steps(&typed("yes")).unwrap_err(), ScopeErrorCode::Unsupported);
+        assert_eq!(
+            card.answer_steps(&typed("yes")).unwrap_err(),
+            ScopeErrorCode::Unsupported
+        );
     }
 
     #[test]
@@ -1068,19 +1172,32 @@ mod tests {
     fn a_changed_menu_text_changes_the_id_and_a_moved_cursor_does_not() {
         let single = card(QUESTION_SINGLE);
         let moved = card(QUESTION_SINGLE_MOVED);
-        assert_eq!(single.prompt.id, moved.prompt.id, "cursor movement is not hashed");
+        assert_eq!(
+            single.prompt.id, moved.prompt.id,
+            "cursor movement is not hashed"
+        );
 
-        let other_text = QUESTION_SINGLE.replace("Which file should I open?", "Which test should I run?");
+        let other_text =
+            QUESTION_SINGLE.replace("Which file should I open?", "Which test should I run?");
         let other = card(&other_text);
-        assert_ne!(single.prompt.id, other.prompt.id, "a different question is a different card");
+        assert_ne!(
+            single.prompt.id, other.prompt.id,
+            "a different question is a different card"
+        );
 
         let other_option = QUESTION_SINGLE.replace("ui/src/App.tsx", "ui/src/Main.tsx");
         let other = card(&other_option);
-        assert_ne!(single.prompt.id, other.prompt.id, "a different option is a different card");
+        assert_ne!(
+            single.prompt.id, other.prompt.id,
+            "a different option is a different card"
+        );
 
         // The approval's body is part of the id, so a different command is a different card.
         let approval = card(APPROVAL);
-        let other_body = APPROVAL.replace("git push --force origin main", "git push --force upstream main");
+        let other_body = APPROVAL.replace(
+            "git push --force origin main",
+            "git push --force upstream main",
+        );
         assert_ne!(approval.prompt.id, card(&other_body).prompt.id);
     }
 
@@ -1097,11 +1214,17 @@ mod tests {
         // A prompt this lane did not detect: no internal state, no keys.
         let mut foreign = single.prompt.clone();
         foreign.id = "0123456789ab".to_string();
-        assert_eq!(reference_answer_keys(&foreign, &pick(0)).unwrap_err(), ScopeErrorCode::Unsupported);
+        assert_eq!(
+            reference_answer_keys(&foreign, &pick(0)).unwrap_err(),
+            ScopeErrorCode::Unsupported
+        );
         // A prompt whose id matches but whose text does not is not the card we hold.
         let mut edited = single.prompt.clone();
         edited.question = "Something else entirely".to_string();
-        assert_eq!(reference_answer_keys(&edited, &pick(0)).unwrap_err(), ScopeErrorCode::Unsupported);
+        assert_eq!(
+            reference_answer_keys(&edited, &pick(0)).unwrap_err(),
+            ScopeErrorCode::Unsupported
+        );
         // The card itself plans: row 0 is the cursor's own row, so a single enter.
         assert_eq!(
             reference_answer_keys(&single.prompt, &pick(0)).unwrap(),
@@ -1114,30 +1237,59 @@ mod tests {
             option_indices: Some(vec![0]),
             custom_text: None,
         };
-        assert_eq!(single.answer_steps(&ambiguous).unwrap_err(), ScopeErrorCode::InvalidRequest);
         assert_eq!(
-            single.answer_steps(&ReferencePromptAnswer::default()).unwrap_err(),
+            single.answer_steps(&ambiguous).unwrap_err(),
+            ScopeErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            single
+                .answer_steps(&ReferencePromptAnswer::default())
+                .unwrap_err(),
             ScopeErrorCode::InvalidRequest
         );
         // An index outside the displayed range (the custom row's own index is one of them).
-        assert_eq!(single.answer_steps(&pick(9)).unwrap_err(), ScopeErrorCode::InvalidRequest);
+        assert_eq!(
+            single.answer_steps(&pick(9)).unwrap_err(),
+            ScopeErrorCode::InvalidRequest
+        );
         assert_eq!(single.answer_steps(&pick(2)).unwrap().len(), 3);
         // A custom answer with only whitespace is refused, not typed.
-        assert_eq!(single.answer_steps(&typed("   ")).unwrap_err(), ScopeErrorCode::Unsupported);
+        assert_eq!(
+            single.answer_steps(&typed("   ")).unwrap_err(),
+            ScopeErrorCode::Unsupported
+        );
         // Option indices on a single-select menu, and a custom answer on a multiple choice.
-        assert_eq!(single.answer_steps(&pick_many(&[0])).unwrap_err(), ScopeErrorCode::InvalidRequest);
+        assert_eq!(
+            single.answer_steps(&pick_many(&[0])).unwrap_err(),
+            ScopeErrorCode::InvalidRequest
+        );
         let multi = card(QUESTION_MULTI);
-        assert_eq!(multi.answer_steps(&typed("lint")).unwrap_err(), ScopeErrorCode::Unsupported);
-        assert_eq!(multi.answer_steps(&pick_many(&[])).unwrap_err(), ScopeErrorCode::InvalidRequest);
-        assert_eq!(multi.answer_steps(&pick_many(&[0, 7])).unwrap_err(), ScopeErrorCode::InvalidRequest);
+        assert_eq!(
+            multi.answer_steps(&typed("lint")).unwrap_err(),
+            ScopeErrorCode::Unsupported
+        );
+        assert_eq!(
+            multi.answer_steps(&pick_many(&[])).unwrap_err(),
+            ScopeErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            multi.answer_steps(&pick_many(&[0, 7])).unwrap_err(),
+            ScopeErrorCode::InvalidRequest
+        );
         // A multiple choice's options are not single picks.
-        assert_eq!(multi.answer_steps(&pick(0)).unwrap_err(), ScopeErrorCode::InvalidRequest);
+        assert_eq!(
+            multi.answer_steps(&pick(0)).unwrap_err(),
+            ScopeErrorCode::InvalidRequest
+        );
     }
 
     #[test]
     fn a_multiple_choice_stays_multiple_when_a_narrow_pane_wraps_its_hint() {
         let card = card(QUESTION_MULTI_WRAPPED_HINT);
-        assert!(card.prompt.multi_select, "the wrapped hint is still a toggle hint");
+        assert!(
+            card.prompt.multi_select,
+            "the wrapped hint is still a toggle hint"
+        );
         assert_eq!(card.prompt.title, "Multiple choice");
         assert_eq!(card.prompt.custom_option_index, None);
     }
@@ -1151,7 +1303,10 @@ mod tests {
             reference_answer_keys(&prompt, &pick(0)).unwrap(),
             vec![ReferenceKeyStep::keys([KEY_ENTER])]
         );
-        assert_eq!(OMP_PROMPT_DETECTOR(OMP_AGENT_ID, QUESTION_SINGLE).map(|prompt| prompt.id), Some(prompt.id));
+        assert_eq!(
+            OMP_PROMPT_DETECTOR(OMP_AGENT_ID, QUESTION_SINGLE).map(|prompt| prompt.id),
+            Some(prompt.id)
+        );
     }
 
     #[test]
@@ -1160,11 +1315,20 @@ mod tests {
         assert_eq!(card.responder, OmpPromptResponder::Approval);
         assert_eq!(card.prompt.kind, ReferencePromptKind::Approval);
         assert_eq!(card.prompt.title, "Allow tool: bash");
-        assert_eq!(card.prompt.body.as_deref(), Some("Command: echo parity-approval-probe"));
-        assert_eq!(labels(&card.prompt), vec!["Approve", "Approve bash for this session", "Deny"]);
+        assert_eq!(
+            card.prompt.body.as_deref(),
+            Some("Command: echo parity-approval-probe")
+        );
+        assert_eq!(
+            labels(&card.prompt),
+            vec!["Approve", "Approve bash for this session", "Deny"]
+        );
         assert_eq!(card.selected_index, 0);
         // Measured: Enter on the highlighted Approve approved the call (remote-omp.md §3.4).
-        assert_eq!(card.answer_steps(&pick(0)).unwrap(), vec![ReferenceKeyStep::keys([KEY_ENTER])]);
+        assert_eq!(
+            card.answer_steps(&pick(0)).unwrap(),
+            vec![ReferenceKeyStep::keys([KEY_ENTER])]
+        );
         assert_eq!(
             card.answer_steps(&pick(2)).unwrap(),
             vec![
@@ -1183,7 +1347,10 @@ mod tests {
         assert_eq!(labels(&card.prompt), vec!["Red", "Blue"]);
         assert!(!card.prompt.multi_select);
         assert_eq!(card.prompt.custom_option_index, Some(2));
-        assert_eq!(card.answer_steps(&pick(0)).unwrap(), vec![ReferenceKeyStep::keys([KEY_ENTER])]);
+        assert_eq!(
+            card.answer_steps(&pick(0)).unwrap(),
+            vec![ReferenceKeyStep::keys([KEY_ENTER])]
+        );
         assert_eq!(
             card.answer_steps(&typed("green")).unwrap(),
             vec![

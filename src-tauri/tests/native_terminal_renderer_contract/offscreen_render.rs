@@ -201,14 +201,21 @@ fn test_glyph_pixels_blend_once_and_leave_uncovered_pixels_as_cell_background() 
         device_scale_factor: 1.0,
         ..Default::default()
     };
-    let glyph = font
-        .rasterize_glyph("A", metrics.width_px, metrics.height_px, false, false);
-    let bpp = if glyph.is_subpixel() || glyph.is_color() { 4 } else { 1 };
+    let glyph = font.rasterize_glyph("A", metrics.width_px, metrics.height_px, false, false);
+    let bpp = if glyph.is_subpixel() || glyph.is_color() {
+        4
+    } else {
+        1
+    };
     let mask = glyph.into_buffer();
     let mask_coverages: Vec<f32> = if bpp == 1 {
         mask.iter().map(|&b| b as f32 / 255.0).collect()
     } else {
-        mask.as_chunks::<4>().0.iter().map(|chunk| chunk[3] as f32 / 255.0).collect()
+        mask.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| chunk[3] as f32 / 255.0)
+            .collect()
     };
 
     // When: the real WGPU renderer draws that glyph.
@@ -229,7 +236,10 @@ fn test_glyph_pixels_blend_once_and_leave_uncovered_pixels_as_cell_background() 
     let mut uncovered = 0;
     let mut partial_gain = 0.0f32;
     let mut partial_count = 0;
-    for (raw, frame_pixel) in mask_coverages.into_iter().zip(frame.pixels.as_chunks::<4>().0) {
+    for (raw, frame_pixel) in mask_coverages
+        .into_iter()
+        .zip(frame.pixels.as_chunks::<4>().0)
+    {
         let coverage = raw.powf(TEXT_COVERAGE_EXPONENT);
         for channel in 0..3 {
             let expected = bg[channel] as f32 * (1.0 - coverage) + fg[channel] as f32 * coverage;
@@ -455,7 +465,13 @@ fn test_render_snapshot_offscreen_frame_with_color_emoji() {
     assert_eq!(frame.width_px, 200);
     assert_eq!(frame.height_px, 40);
 
-    let non_zero_pixels = frame.pixels.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+    let non_zero_pixels = frame
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[3] > 0)
+        .count();
     assert!(
         non_zero_pixels > 0,
         "rendered frame with emoji must produce visible pixels"
@@ -568,10 +584,14 @@ fn test_render_to_offscreen_viewport_with_attention_frame() {
 
     let frame_with_attention = renderer
         .render_to_offscreen_viewport_with_overlay_and_attention(
-            &snapshot, None,
+            &snapshot,
+            None,
             ferryx_lib::native_terminal::renderer::implementation::OffscreenViewportOptions {
-                width: surface_w, height: surface_h, viewport,
-                scrollbar_overlay: None, attention_frame: true,
+                width: surface_w,
+                height: surface_h,
+                viewport,
+                scrollbar_overlay: None,
+                attention_frame: true,
             },
         )
         .expect("render with attention frame");

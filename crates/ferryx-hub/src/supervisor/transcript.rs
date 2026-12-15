@@ -31,7 +31,9 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tokio::sync::watch;
 
-use super::panel_contract::{EvidenceRef, RuleKind, RuleScope, RuleStore, SessionRef, StandingRule};
+use super::panel_contract::{
+    EvidenceRef, RuleKind, RuleScope, RuleStore, SessionRef, StandingRule,
+};
 use super::request::{RequestContext, RequestFailure};
 use super::ChannelProvider;
 use crate::meta::mhc_fault::SupervisorFault;
@@ -155,7 +157,8 @@ fn decode(row: Row) -> Result<TranscriptMessage, RequestFailure> {
     let (id, role, text, evidence, request_id, created_at_ms) = row;
     Ok(TranscriptMessage {
         id,
-        role: Role::parse(&role).ok_or_else(|| internal(format!("transcript row {id} has role {role}")))?,
+        role: Role::parse(&role)
+            .ok_or_else(|| internal(format!("transcript row {id} has role {role}")))?,
         text,
         evidence: serde_json::from_str(&evidence)
             .map_err(|error| internal(format!("transcript row {id} evidence: {error}")))?,
@@ -244,7 +247,15 @@ pub async fn store_report(
     body: &str,
     now_ms: i64,
 ) -> Result<(TranscriptMessage, bool), RequestFailure> {
-    append(pool, Role::Supervisor, body, &[], &format!("{REPORT_PREFIX}{wake_event_id}"), now_ms).await
+    append(
+        pool,
+        Role::Supervisor,
+        body,
+        &[],
+        &format!("{REPORT_PREFIX}{wake_event_id}"),
+        now_ms,
+    )
+    .await
 }
 
 fn invalid(message: impl Into<String>) -> RequestFailure {
@@ -478,17 +489,17 @@ async fn apply_rule_change(
         .await
         .map_err(storage)?;
     let secs = stored.params["thenEverySecs"].as_u64();
-    if stored.kind != RuleKind::UpstreamRetry || stored.scope != scope || secs != Some(change.secs) {
+    if stored.kind != RuleKind::UpstreamRetry || stored.scope != scope || secs != Some(change.secs)
+    {
         return Err(internal(format!(
             "rule store returned rule {} that does not match the requested change",
             stored.id
         )));
     }
-    let target = stored
-        .scope
-        .repo
-        .as_deref()
-        .map_or_else(|| "every session".to_owned(), |repo| format!("{repo} projects"));
+    let target = stored.scope.repo.as_deref().map_or_else(
+        || "every session".to_owned(),
+        |repo| format!("{repo} projects"),
+    );
     Ok((
         format!(
             "Standing rule #{}: retry upstream errors every {} ({} s) for {target}.",
@@ -514,10 +525,7 @@ pub(crate) fn turn_message(text: &str, mentions: &[SessionRef]) -> String {
         return text.to_owned();
     }
     let refs: Vec<&str> = mentions.iter().map(SessionRef::as_str).collect();
-    format!(
-        "{text}{ADDRESSED_OPEN}{}{ADDRESSED_CLOSE}",
-        refs.join(", ")
-    )
+    format!("{text}{ADDRESSED_OPEN}{}{ADDRESSED_CLOSE}", refs.join(", "))
 }
 
 /// The sessions a message from [`turn_message`] says the owner addressed: the exact inverse of
@@ -575,7 +583,9 @@ pub async fn converse(ctx: &Converse<'_>, input: &ConverseInput) -> Outcome {
     }
     let text = input.text.trim();
     if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
-        return Err(invalid(format!("text must be 1-{MAX_TEXT_CHARS} characters")));
+        return Err(invalid(format!(
+            "text must be 1-{MAX_TEXT_CHARS} characters"
+        )));
     }
     let mentions = input
         .mentions
@@ -607,13 +617,18 @@ pub async fn converse(ctx: &Converse<'_>, input: &ConverseInput) -> Outcome {
         Ok(id) => {
             let pool = ctx.pool.clone();
             tokio::spawn(async move {
-                let notifier = std::sync::Arc::new(super::obligations::AppTranscriptNotifier(pool.clone()));
-                if let Err(error) = super::obligations::run_obligation_timer(pool, id, notifier).await {
+                let notifier =
+                    std::sync::Arc::new(super::obligations::AppTranscriptNotifier(pool.clone()));
+                if let Err(error) =
+                    super::obligations::run_obligation_timer(pool, id, notifier).await
+                {
                     tracing::error!(obligation_id = id, %error, "app answer obligation timer failed");
                 }
             });
         }
-        Err(error) => tracing::error!(%error, request_id, "app owner answer obligation was not recorded"),
+        Err(error) => {
+            tracing::error!(%error, request_id, "app owner answer obligation was not recorded")
+        }
     }
     let outcome = run(ctx, request_id, text, &mentions, change.as_ref()).await;
     lead.finish(&outcome);
@@ -647,7 +662,9 @@ async fn run(
             return Ok(json!({"owner": owner, "reply": reply, "replayed": true}));
         }
         if was_silent(pool, request_id).await? {
-            return Ok(json!({"owner": owner, "reply": Value::Null, "replayed": true, "silent": true}));
+            return Ok(
+                json!({"owner": owner, "reply": Value::Null, "replayed": true, "silent": true}),
+            );
         }
     }
     // The stored text drives the turn, so a retry with different text cannot fork the request.
@@ -669,19 +686,31 @@ async fn run(
         // it, and a retry of the same request answers from the marker instead of a new turn.
         mark_silent(pool, request_id).await?;
         (ctx.changed)();
-        if let Err(error) = crate::supervisor::obligations::mark_answered(pool, adapter, request_id).await {
+        if let Err(error) =
+            crate::supervisor::obligations::mark_answered(pool, adapter, request_id).await
+        {
             tracing::error!(%error, request_id, adapter, "owner answer obligation was not marked answered");
         }
-        let mut done = json!({"owner": owner, "reply": Value::Null, "replayed": false, "silent": true});
+        let mut done =
+            json!({"owner": owner, "reply": Value::Null, "replayed": false, "silent": true});
         if let (Some(learning), Some(fields)) = (learning, done.as_object_mut()) {
             fields.insert("learning".into(), learning);
         }
         return Ok(done);
     }
-    let (reply, _) =
-        append(pool, Role::Supervisor, &answer, &evidence, &reply_id, (ctx.now)()).await?;
+    let (reply, _) = append(
+        pool,
+        Role::Supervisor,
+        &answer,
+        &evidence,
+        &reply_id,
+        (ctx.now)(),
+    )
+    .await?;
     (ctx.changed)();
-    if let Err(error) = crate::supervisor::obligations::mark_answered(pool, adapter, request_id).await {
+    if let Err(error) =
+        crate::supervisor::obligations::mark_answered(pool, adapter, request_id).await
+    {
         tracing::error!(%error, request_id, adapter, "owner answer obligation was not marked answered");
     }
     let mut done = json!({"owner": owner, "reply": reply, "replayed": false});
@@ -698,12 +727,10 @@ fn silent_key(request_id: &str) -> String {
 
 /// Records that `request_id` was answered with silence, so its retry returns no reply.
 async fn mark_silent(pool: &SqlitePool, request_id: &str) -> Result<(), RequestFailure> {
-    sqlx::query(
-        "INSERT INTO hub_meta(key, value) VALUES(?, '1') ON CONFLICT(key) DO NOTHING",
-    )
-    .bind(silent_key(request_id))
-    .execute(pool)
-    .await?;
+    sqlx::query("INSERT INTO hub_meta(key, value) VALUES(?, '1') ON CONFLICT(key) DO NOTHING")
+        .bind(silent_key(request_id))
+        .execute(pool)
+        .await?;
     Ok(())
 }
 

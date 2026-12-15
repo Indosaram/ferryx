@@ -34,8 +34,7 @@ use super::types::{
     ReferenceComposerModelChoice, ReferenceComposerModels, ReferenceComposerOption,
     ReferenceComposerOptionApply, ReferenceFollowUpCapabilities, ReferenceHistoryAvailability,
     ReferenceHistoryPage, ReferenceKeyStep, ReferenceNativeHistoryKind, ReferenceSlashCommand,
-    ReferenceTargetRef,
-    REFERENCE_OUTCOME_UNKNOWN_CODE,
+    ReferenceTargetRef, REFERENCE_OUTCOME_UNKNOWN_CODE,
 };
 
 /// Advertised once the control route and its tests exist.
@@ -212,11 +211,17 @@ pub fn launch_maps_to_verified_cli(provider: &str, launch_program: Option<&str>)
     let Some(expected) = expected_cli_basename(provider.as_str()) else {
         return false;
     };
-    let Some(program) = launch_program.map(str::trim).filter(|value| !value.is_empty()) else {
+    let Some(program) = launch_program
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
         return true;
     };
     let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
-    let base = base.strip_suffix(".exe").or_else(|| base.strip_suffix(".EXE")).unwrap_or(base);
+    let base = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
     base.eq_ignore_ascii_case(expected) || base.eq_ignore_ascii_case(&provider)
 }
 
@@ -268,7 +273,10 @@ pub fn verified_cli_identity(
 ) -> Option<CliIdentity> {
     let provider = provider.trim().to_ascii_lowercase();
     let expected = expected_cli_basename(provider.as_str())?;
-    let candidate = match launch_program.map(str::trim).filter(|value| !value.is_empty()) {
+    let candidate = match launch_program
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         Some(program) => {
             if !launch_maps_to_verified_cli(&provider, Some(program)) {
                 return None;
@@ -296,7 +304,12 @@ pub fn verified_cli_identity(
     if !meta.is_file() {
         return None;
     }
-    let mtime_secs = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let mtime_secs = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs();
     Some(CliIdentity {
         path: candidate.to_string_lossy().into_owned(),
         mtime_secs,
@@ -367,11 +380,17 @@ impl CliIdentityLookup for SystemCliIdentity {
 pub fn follow_up_for(provider: &str) -> ReferenceFollowUpCapabilities {
     let normalized = provider.trim().to_ascii_lowercase();
     let queue = expected_cli_basename(normalized.as_str()).is_some();
-    ReferenceFollowUpCapabilities { queue, steer: false }
+    ReferenceFollowUpCapabilities {
+        queue,
+        steer: false,
+    }
 }
 
 pub fn probe_spec_for(provider: &str, cwd: Option<&str>) -> Option<ProbeSpec> {
-    let cwd = cwd.map(str::trim).filter(|value| !value.is_empty()).map(str::to_string);
+    let cwd = cwd
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
     match provider.trim().to_ascii_lowercase().as_str() {
         "claude" => Some(ProbeSpec {
             program: CLAUDE_PROBE_PROGRAM,
@@ -430,7 +449,10 @@ fn parse_probe(provider: &str, raw: ProbeRaw) -> Result<DiscoveredModels, Discov
     }
 }
 
-pub fn composer_from_models(provider: &str, models: &DiscoveredModels) -> ReferenceComposerCapabilities {
+pub fn composer_from_models(
+    provider: &str,
+    models: &DiscoveredModels,
+) -> ReferenceComposerCapabilities {
     let picker = provider == "codex";
     let model_apply = if picker {
         ReferenceComposerModelApply::AgentPicker
@@ -505,7 +527,13 @@ pub fn composer_from_models(provider: &str, models: &DiscoveredModels) -> Refere
             options.push(ReferenceComposerOption {
                 id: CONTROL_EFFORT_ID.to_string(),
                 label: "Effort".to_string(),
-                values: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into(), "max".into()],
+                values: vec![
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                    "max".into(),
+                ],
                 current: None,
                 apply: ReferenceComposerOptionApply::StartOnly,
             });
@@ -521,7 +549,13 @@ pub fn composer_from_models(provider: &str, models: &DiscoveredModels) -> Refere
             options.push(ReferenceComposerOption {
                 id: CONTROL_EFFORT_ID.to_string(),
                 label: "Thinking".to_string(),
-                values: vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()],
+                values: vec![
+                    "none".into(),
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                ],
                 current: None,
                 apply: ReferenceComposerOptionApply::StartOnly,
             });
@@ -695,7 +729,13 @@ impl ComposerHost {
         }
         probe_spec_for(&provider, cwd)?;
         let cli = self.cli.lookup(&provider, launch_program).await?;
-        let key = discovery_cache_key(&crate::remote::reference_chat::files::reference_host_id(), &provider, cwd, home, &cli);
+        let key = discovery_cache_key(
+            &crate::remote::reference_chat::files::reference_host_id(),
+            &provider,
+            cwd,
+            home,
+            &cli,
+        );
         let gate = self.probe_gate(&key);
         let _held = gate.lock().await;
         let now = clock.now_ms();
@@ -740,7 +780,13 @@ impl ComposerHost {
         now_ms: u64,
     ) -> Option<ReferenceComposerCapabilities> {
         let provider = registry_id.trim().to_ascii_lowercase();
-        let key = discovery_cache_key(&crate::remote::reference_chat::files::reference_host_id(), &provider, cwd, home, cli);
+        let key = discovery_cache_key(
+            &crate::remote::reference_chat::files::reference_host_id(),
+            &provider,
+            cwd,
+            home,
+            cli,
+        );
         self.fresh(&key, now_ms).flatten()
     }
 
@@ -772,24 +818,18 @@ impl ComposerHost {
         match self.admit(&target_key, request.request_id) {
             Admit::Replay(disposition) => ControlRouteOutcome::Settled(disposition),
             Admit::Busy => ControlRouteOutcome::Busy,
-            Admit::Wait(mut rx) => {
-                loop {
-                    if let Some(disposition) = rx.borrow().clone() {
-                        return ControlRouteOutcome::Settled(disposition);
-                    }
-                    if rx.changed().await.is_err() {
-                        return ControlRouteOutcome::Settled(ControlDisposition::Unverified {
-                            message: "the in-flight apply ended without a recorded outcome".into(),
-                        });
-                    }
+            Admit::Wait(mut rx) => loop {
+                if let Some(disposition) = rx.borrow().clone() {
+                    return ControlRouteOutcome::Settled(disposition);
                 }
-            }
+                if rx.changed().await.is_err() {
+                    return ControlRouteOutcome::Settled(ControlDisposition::Unverified {
+                        message: "the in-flight apply ended without a recorded outcome".into(),
+                    });
+                }
+            },
             Admit::Start(mut guard) => {
-                let disposition = self
-                    .execute(
-                        &request,
-                    )
-                    .await;
+                let disposition = self.execute(&request).await;
                 guard.settle(self, disposition.clone());
                 ControlRouteOutcome::Settled(disposition)
             }
@@ -811,7 +851,10 @@ impl ComposerHost {
             ..
         } = *request;
         if self.records.lock().len() >= CONTROL_LEDGER_LIMIT {
-            return rejected("UNSUPPORTED", "the control ledger is full; nothing was typed");
+            return rejected(
+                "UNSUPPORTED",
+                "the control ledger is full; nothing was typed",
+            );
         }
         let provider = registry_id.trim().to_ascii_lowercase();
         if expected_cli_basename(provider.as_str()).is_none() {
@@ -826,14 +869,18 @@ impl ComposerHost {
                 "composer controls are not currently available for this pane",
             );
         };
-        let Some(composer) = self.cached_composer(&provider, cwd, home, &cli, clock.now_ms()) else {
+        let Some(composer) = self.cached_composer(&provider, cwd, home, &cli, clock.now_ms())
+        else {
             return rejected(
                 "UNSUPPORTED",
                 "composer controls are not currently available for this pane",
             );
         };
         let Some(command) = mapped_command(&composer, control_id, value_id) else {
-            return rejected("UNSUPPORTED", "that control is not in the current capabilities");
+            return rejected(
+                "UNSUPPORTED",
+                "that control is not in the current capabilities",
+            );
         };
         let Some(line) = command.line else {
             if provider != "codex" {
@@ -842,11 +889,7 @@ impl ComposerHost {
                     "this control opens the native picker; answer it through the prompt route",
                 );
             }
-            return apply_codex_picker(
-                request,
-                &composer,
-            )
-            .await;
+            return apply_codex_picker(request, &composer).await;
         };
         let session_target = target.clone();
         queue
@@ -966,7 +1009,10 @@ fn mapped_command(
             ReferenceComposerModelApply::AgentPicker => MappedCommand { line: None },
         });
     }
-    let option = composer.options.iter().find(|option| option.id == control_id)?;
+    let option = composer
+        .options
+        .iter()
+        .find(|option| option.id == control_id)?;
     if !option.values.iter().any(|value| value == value_id) {
         return None;
     }
@@ -985,7 +1031,9 @@ fn mapped_command(
 
 fn safe_token(value: &str) -> bool {
     !value.is_empty()
-        && !value.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
 }
 
 fn rejected(code: &str, message: impl Into<String>) -> ControlDisposition {
@@ -1196,7 +1244,9 @@ fn picker_stage(parsed: &ReferenceCodexPrompt) -> Option<PickerStage> {
         return None;
     }
     let question = parsed.prompt.question.to_ascii_lowercase();
-    if question.starts_with("select reasoning level") || question.starts_with("select advanced reasoning") {
+    if question.starts_with("select reasoning level")
+        || question.starts_with("select advanced reasoning")
+    {
         Some(PickerStage::Levels)
     } else if question.starts_with("select model") {
         Some(PickerStage::Models)
@@ -1310,7 +1360,9 @@ async fn write_picker_steps(
         if bytes.is_empty() {
             continue;
         }
-        if bytes.windows(CODEX_PICKER_OPEN.len()).any(|window| window == CODEX_PICKER_OPEN)
+        if bytes
+            .windows(CODEX_PICKER_OPEN.len())
+            .any(|window| window == CODEX_PICKER_OPEN)
             || String::from_utf8_lossy(&bytes).contains("/model ")
         {
             return Err(());
@@ -1344,7 +1396,10 @@ async fn back_out_picker(
         };
     }
     match observe_codex_picker(pane, clock, deadline, true).await {
-        Observed::Closed(_) => rejected("UNSUPPORTED", "that value is not a row in the native picker"),
+        Observed::Closed(_) => rejected(
+            "UNSUPPORTED",
+            "that value is not a row in the native picker",
+        ),
         Observed::Menu(_, _) | Observed::Unreadable => ControlDisposition::Unverified {
             message: "the native picker stayed open".into(),
         },
@@ -1379,8 +1434,9 @@ fn confirm_picker_close(
             tokens.push(label);
         }
     }
-    if tokens.iter().any(|token| token_in(text, token) || (token.is_ascii() && token_in_ignore_case(text, token)))
-    {
+    if tokens.iter().any(|token| {
+        token_in(text, token) || (token.is_ascii() && token_in_ignore_case(text, token))
+    }) {
         return ControlDisposition::Applied;
     }
     ControlDisposition::Unverified {
@@ -1404,7 +1460,10 @@ fn token_in_ignore_case(text: &str, value: &str) -> bool {
             .get(after..)
             .and_then(|rest| rest.chars().next())
             .is_none_or(|ch| !is_id_char(ch));
-        before_ok && after_ok && lower_text.is_char_boundary(at) && lower_text.is_char_boundary(after)
+        before_ok
+            && after_ok
+            && lower_text.is_char_boundary(at)
+            && lower_text.is_char_boundary(after)
     })
 }
 
@@ -1451,7 +1510,9 @@ async fn run_host_probe(spec: ProbeSpec) -> ProbeRaw {
             match stdout.read(&mut chunk).await {
                 Ok(0) => break,
                 Ok(n) => {
-                    let room = DISCOVERY_STDOUT_LIMIT.saturating_add(1).saturating_sub(buf.len());
+                    let room = DISCOVERY_STDOUT_LIMIT
+                        .saturating_add(1)
+                        .saturating_sub(buf.len());
                     if room == 0 {
                         return ProbeRaw::Oversized;
                     }
@@ -1674,9 +1735,15 @@ mod tests {
     #[test]
     fn a_custom_launch_disables_discovery() {
         assert!(launch_maps_to_verified_cli("claude", None));
-        assert!(launch_maps_to_verified_cli("claude", Some("/usr/local/bin/claude")));
+        assert!(launch_maps_to_verified_cli(
+            "claude",
+            Some("/usr/local/bin/claude")
+        ));
         assert!(launch_maps_to_verified_cli("codex", Some("codex.exe")));
-        assert!(!launch_maps_to_verified_cli("claude", Some("/opt/my-claude-wrapper")));
+        assert!(!launch_maps_to_verified_cli(
+            "claude",
+            Some("/opt/my-claude-wrapper")
+        ));
         assert!(!launch_maps_to_verified_cli("pi", None));
         assert!(!launch_maps_to_verified_cli("claude", Some("node")));
     }
@@ -1696,12 +1763,21 @@ mod tests {
             Some("/work"),
             Some("/home"),
             None,
-            &ComposerDiscovery { probe: &probe, clock: &clock },
+            &ComposerDiscovery {
+                probe: &probe,
+                clock: &clock,
+            },
         )
-            .await;
+        .await;
         let composer = page.composer.expect("success publishes composer");
-        assert_eq!(composer.models.as_ref().unwrap().current.as_deref(), Some("sonnet"));
-        assert_eq!(composer.models.as_ref().unwrap().apply, ReferenceComposerModelApply::Command);
+        assert_eq!(
+            composer.models.as_ref().unwrap().current.as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(
+            composer.models.as_ref().unwrap().apply,
+            ReferenceComposerModelApply::Command
+        );
         assert_eq!(composer.options[0].id, "effort");
         assert_eq!(composer.options[0].values, ["low", "high"]);
         assert!(composer.slash_commands.is_empty());
@@ -1726,7 +1802,10 @@ mod tests {
                 Some("/work"),
                 Some("/home"),
                 None,
-                &ComposerDiscovery { probe: &probe, clock: &clock },
+                &ComposerDiscovery {
+                    probe: &probe,
+                    clock: &clock,
+                },
             )
             .await;
             assert!(page.composer.is_none(), "failure omits composer");
@@ -1740,9 +1819,12 @@ mod tests {
             Some("/work"),
             None,
             None,
-            &ComposerDiscovery { probe: &probe, clock: &clock },
+            &ComposerDiscovery {
+                probe: &probe,
+                clock: &clock,
+            },
         )
-            .await;
+        .await;
         assert!(other.composer.is_none());
         assert_eq!(probe.calls.load(Ordering::SeqCst), 1, "pi does not probe");
     }
@@ -1775,7 +1857,9 @@ mod tests {
         assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
 
         *probe.raw.lock() = ProbeRaw::Stdout("garbage".into());
-        clock.0.fetch_add(DISCOVERY_CACHE_TTL.as_millis() as usize, Ordering::SeqCst);
+        clock
+            .0
+            .fetch_add(DISCOVERY_CACHE_TTL.as_millis() as usize, Ordering::SeqCst);
         assert!(host
             .composer_for("claude", Some("/work"), Some("/home"), None, &probe, &clock)
             .await
@@ -1784,7 +1868,11 @@ mod tests {
             .composer_for("claude", Some("/work"), Some("/home"), None, &probe, &clock)
             .await
             .is_none());
-        assert_eq!(probe.calls.load(Ordering::SeqCst), 3, "absent is cached until ttl");
+        assert_eq!(
+            probe.calls.load(Ordering::SeqCst),
+            3,
+            "absent is cached until ttl"
+        );
     }
 
     #[tokio::test]
@@ -1802,7 +1890,10 @@ mod tests {
             Some("/work"),
             None,
             Some("my-claude-wrapper"),
-            &ComposerDiscovery { probe: &probe, clock: &clock },
+            &ComposerDiscovery {
+                probe: &probe,
+                clock: &clock,
+            },
         )
         .await;
         assert!(page.composer.is_none());
@@ -1832,7 +1923,15 @@ mod tests {
         (host, clock)
     }
 
-    fn pane(after: Option<&str>, fail_write: bool) -> (HoldPane, tokio::sync::mpsc::UnboundedReceiver<()>, tokio::sync::oneshot::Sender<()>, Arc<AtomicUsize>) {
+    fn pane(
+        after: Option<&str>,
+        fail_write: bool,
+    ) -> (
+        HoldPane,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+        Arc<AtomicUsize>,
+    ) {
         let (entered_tx, entered_rx) = tokio::sync::mpsc::unbounded_channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let writes = Arc::new(AtomicUsize::new(0));
@@ -1941,7 +2040,10 @@ mod tests {
                 })
                 .await
         });
-        entered.recv().await.expect("first apply entered the writer");
+        entered
+            .recv()
+            .await
+            .expect("first apply entered the writer");
         let (pane2, _entered2, release2, writes2) = self::pane(Some("/model sonnet"), false);
         let queue2 = ReferenceInputQueue::new();
         let clock2 = ManualClock(AtomicUsize::new(10));
@@ -1965,7 +2067,10 @@ mod tests {
         drop(release2);
         release.send(()).expect("release first");
         let settled = first.await.expect("first finished");
-        assert_eq!(settled, ControlRouteOutcome::Settled(ControlDisposition::Applied));
+        assert_eq!(
+            settled,
+            ControlRouteOutcome::Settled(ControlDisposition::Applied)
+        );
         assert_eq!(writes_run.load(Ordering::SeqCst), 1);
 
         let (pane3, _e3, release3, writes3) = self::pane(Some("should not type"), false);
@@ -1986,7 +2091,10 @@ mod tests {
             })
             .await;
         drop(release3);
-        assert_eq!(replay, ControlRouteOutcome::Settled(ControlDisposition::Applied));
+        assert_eq!(
+            replay,
+            ControlRouteOutcome::Settled(ControlDisposition::Applied)
+        );
         assert_eq!(writes3.load(Ordering::SeqCst), 0, "replay must not type");
         assert_eq!(writes_run.load(Ordering::SeqCst), 1);
     }
@@ -2080,7 +2188,10 @@ mod tests {
     #[test]
     fn discovery_cache_key_includes_owning_host_and_cli_identity() {
         let cli = test_cli("claude");
-        let other = CliIdentity { mtime_secs: 99, ..cli.clone() };
+        let other = CliIdentity {
+            mtime_secs: 99,
+            ..cli.clone()
+        };
         let left = discovery_cache_key("host-a", "claude", Some("/work"), None, &cli);
         let right = discovery_cache_key("host-b", "claude", Some("/work"), None, &cli);
         let moved = discovery_cache_key("host-a", "claude", Some("/work"), None, &other);
@@ -2104,10 +2215,18 @@ mod tests {
         assert_eq!(id.path, path.to_string_lossy());
         assert_eq!(id.size, b"verified".len() as u64);
         assert!(id.mtime_secs > 0);
-        let found = verified_cli_identity("claude", None, std::slice::from_ref(&dir)).expect("path search");
+        let found =
+            verified_cli_identity("claude", None, std::slice::from_ref(&dir)).expect("path search");
         assert_eq!(found.path, id.path);
-        assert!(verified_cli_identity("claude", Some("my-claude-wrapper"), std::slice::from_ref(&dir)).is_none());
-        assert!(verified_cli_identity("claude", Some("./claude"), std::slice::from_ref(&dir)).is_none());
+        assert!(verified_cli_identity(
+            "claude",
+            Some("my-claude-wrapper"),
+            std::slice::from_ref(&dir)
+        )
+        .is_none());
+        assert!(
+            verified_cli_identity("claude", Some("./claude"), std::slice::from_ref(&dir)).is_none()
+        );
         assert!(verified_cli_identity("claude", Some("/no/such/claude"), &[]).is_none());
         assert!(verified_cli_identity("pi", None, std::slice::from_ref(&dir)).is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -2124,7 +2243,10 @@ mod tests {
         let composer = composer_from_models("claude", &parsed);
         assert_eq!(composer.slash_commands[0].name, "compact");
         assert_eq!(composer.slash_commands[1].name, "review");
-        assert_eq!(composer.slash_commands[1].description.as_deref(), Some("Review"));
+        assert_eq!(
+            composer.slash_commands[1].description.as_deref(),
+            Some("Review")
+        );
         assert!(composer.follow_up.queue);
         assert!(!composer.follow_up.steer);
         let codex = composer_from_models(
@@ -2160,16 +2282,21 @@ mod tests {
             Some("/work"),
             None,
             None,
-            &ComposerDiscovery { probe: &probe, clock: &clock },
+            &ComposerDiscovery {
+                probe: &probe,
+                clock: &clock,
+            },
         )
-            .await;
+        .await;
         assert!(page.composer.is_none());
         assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn a_changed_cli_identity_does_not_reuse_the_cache() {
-        let switch = Arc::new(SwitchCli { mtime: AtomicUsize::new(1) });
+        let switch = Arc::new(SwitchCli {
+            mtime: AtomicUsize::new(1),
+        });
         let cli: Arc<dyn CliIdentityLookup> = Arc::clone(&switch) as Arc<dyn CliIdentityLookup>;
         let host = ComposerHost::with_cli(cli);
         let clock = ManualClock(AtomicUsize::new(1));
@@ -2268,7 +2395,11 @@ mod tests {
         seed_codex(&host, 10);
         let menu = include_str!("fixtures/codex/model-list.txt").to_string();
         let pane = SeqPane {
-            screens: vec![String::new(), menu, "selected GPT-6-Sol for this session".into()],
+            screens: vec![
+                String::new(),
+                menu,
+                "selected GPT-6-Sol for this session".into(),
+            ],
             writes: Mutex::new(Vec::new()),
         };
         let queue = ReferenceInputQueue::new();
@@ -2287,13 +2418,24 @@ mod tests {
                 authorize: &allow(),
             })
             .await;
-        assert_eq!(outcome, ControlRouteOutcome::Settled(ControlDisposition::Applied));
+        assert_eq!(
+            outcome,
+            ControlRouteOutcome::Settled(ControlDisposition::Applied)
+        );
         let writes = pane.writes.lock().clone();
-        assert_eq!(writes.first().map(Vec::as_slice), Some(b"/model\r".as_slice()));
+        assert_eq!(
+            writes.first().map(Vec::as_slice),
+            Some(b"/model\r".as_slice())
+        );
         let typed = joined_writes(&pane);
-        assert!(!typed.contains("/model "), "a model id is not typed as a command");
+        assert!(
+            !typed.contains("/model "),
+            "a model id is not typed as a command"
+        );
         assert!(!typed.contains("/model gpt-6-sol"));
-        assert!(writes.iter().any(|bytes| bytes == b"\x1b[B" || bytes == b"\r"));
+        assert!(writes
+            .iter()
+            .any(|bytes| bytes == b"\x1b[B" || bytes == b"\r"));
     }
 
     #[tokio::test]
@@ -2303,7 +2445,11 @@ mod tests {
         seed_codex(&host, 10);
         let levels = include_str!("fixtures/codex/model-levels.txt").to_string();
         let pane = SeqPane {
-            screens: vec![String::new(), levels, "reasoning High for this session".into()],
+            screens: vec![
+                String::new(),
+                levels,
+                "reasoning High for this session".into(),
+            ],
             writes: Mutex::new(Vec::new()),
         };
         let queue = ReferenceInputQueue::new();
@@ -2322,7 +2468,10 @@ mod tests {
                 authorize: &allow(),
             })
             .await;
-        assert_eq!(outcome, ControlRouteOutcome::Settled(ControlDisposition::Applied));
+        assert_eq!(
+            outcome,
+            ControlRouteOutcome::Settled(ControlDisposition::Applied)
+        );
         let typed = joined_writes(&pane);
         assert!(typed.starts_with("/model\r"));
         assert!(!typed.contains("/model "));
@@ -2380,7 +2529,11 @@ mod tests {
             replay,
             ControlRouteOutcome::Settled(ControlDisposition::Unverified { .. })
         ));
-        assert_eq!(pane.writes.lock().len(), 1, "an unknown apply is not typed again");
+        assert_eq!(
+            pane.writes.lock().len(),
+            1,
+            "an unknown apply is not typed again"
+        );
     }
 
     #[tokio::test]
@@ -2409,7 +2562,10 @@ mod tests {
                 })
                 .await
         });
-        entered.recv().await.expect("picker open entered the writer");
+        entered
+            .recv()
+            .await
+            .expect("picker open entered the writer");
         let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
         let queue_other = Arc::clone(&queue);
         let other = tokio::spawn(async move {
@@ -2419,18 +2575,30 @@ mod tests {
                 })
                 .await;
         });
-        assert!(started_rx.try_recv().is_err(), "the queue is held by the picker apply");
+        assert!(
+            started_rx.try_recv().is_err(),
+            "the queue is held by the picker apply"
+        );
         release.send(()).unwrap();
-        started_rx.recv().await.expect("the next step runs after the apply");
+        started_rx
+            .recv()
+            .await
+            .expect("the next step runs after the apply");
         let _ = apply_task.await;
         let _ = other.await;
     }
 
     #[test]
     fn expanded_harnesses_map_verified_clis_probes_and_follow_up() {
-        assert!(launch_maps_to_verified_cli("maho", Some("/Users/indo/.local/bin/mhc")));
+        assert!(launch_maps_to_verified_cli(
+            "maho",
+            Some("/Users/indo/.local/bin/mhc")
+        ));
         assert!(launch_maps_to_verified_cli("omo", Some("omo")));
-        assert!(launch_maps_to_verified_cli("antigravity", Some("/usr/local/bin/agy")));
+        assert!(launch_maps_to_verified_cli(
+            "antigravity",
+            Some("/usr/local/bin/agy")
+        ));
         assert!(launch_maps_to_verified_cli("opencode", Some("opencode")));
         assert!(launch_maps_to_verified_cli("cline", Some("cline")));
         assert!(launch_maps_to_verified_cli("cursor", Some("cursor-agent")));
@@ -2441,7 +2609,10 @@ mod tests {
 
         assert_eq!(probe_spec_for("maho", None).map(|s| s.program), Some("mhc"));
         assert_eq!(probe_spec_for("omo", None).map(|s| s.program), Some("omo"));
-        assert_eq!(probe_spec_for("opencode", None).map(|s| s.program), Some("opencode"));
+        assert_eq!(
+            probe_spec_for("opencode", None).map(|s| s.program),
+            Some("opencode")
+        );
         assert!(probe_spec_for("copilot", None).is_none());
 
         assert!(follow_up_for("maho").queue);
@@ -2457,11 +2628,20 @@ mod tests {
             slash_commands: Vec::new(),
         };
         let agy_caps = composer_from_models("antigravity", &empty);
-        assert!(agy_caps.options.iter().any(|o| o.id == "mode" && o.values.contains(&"plan".to_string())));
+        assert!(agy_caps
+            .options
+            .iter()
+            .any(|o| o.id == "mode" && o.values.contains(&"plan".to_string())));
         let maho_caps = composer_from_models("maho", &empty);
-        assert!(maho_caps.options.iter().any(|o| o.id == CONTROL_EFFORT_ID && o.values.len() == 7));
+        assert!(maho_caps
+            .options
+            .iter()
+            .any(|o| o.id == CONTROL_EFFORT_ID && o.values.len() == 7));
         let cline_caps = composer_from_models("cline", &empty);
-        assert!(cline_caps.options.iter().any(|o| o.id == "mode" && o.values == vec!["act", "plan"]));
+        assert!(cline_caps
+            .options
+            .iter()
+            .any(|o| o.id == "mode" && o.values == vec!["act", "plan"]));
     }
 
     #[tokio::test]
@@ -2502,13 +2682,23 @@ mod tests {
         }
 
         let caps = host
-            .composer_for("claude", Some("/work/cap"), Some("/home"), None, &probe, &clock)
+            .composer_for(
+                "claude",
+                Some("/work/cap"),
+                Some("/home"),
+                None,
+                &probe,
+                &clock,
+            )
             .await;
         assert!(caps.is_some());
         {
             let cache = host.cache.lock();
             assert_eq!(cache.len(), DISCOVERY_CACHE_MAX_ENTRIES);
-            assert!(!cache.contains_key("expired"), "expired entry must be purged");
+            assert!(
+                !cache.contains_key("expired"),
+                "expired entry must be purged"
+            );
             assert!(
                 !cache.contains_key("earliest"),
                 "earliest-expiring entry must be evicted when at capacity"
@@ -2530,8 +2720,14 @@ mod tests {
         let _new_gate = host.probe_gate("fresh-gate");
         {
             let gates = host.probe_gates.lock();
-            assert!(gates.contains_key("held-gate"), "actively held gate must be preserved");
-            assert!(gates.contains_key("fresh-gate"), "newly requested gate must be present");
+            assert!(
+                gates.contains_key("held-gate"),
+                "actively held gate must be preserved"
+            );
+            assert!(
+                gates.contains_key("fresh-gate"),
+                "newly requested gate must be present"
+            );
             assert!(
                 gates.len() <= 3,
                 "idle probe gates with strong_count == 1 must be pruned, got {}",

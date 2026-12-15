@@ -467,7 +467,11 @@ pub(crate) fn parse_ensure_started_output(
     // A server that reports every command as exit 0 turns a missing helper into an
     // apparent success; the sentinel the script also prints on stdout still says so.
     if let Some(sentinel) = stdout_sentinel(stdout_bytes) {
-        let exit_code = if sentinel == HELPER_MISSING_SENTINEL { 127 } else { 126 };
+        let exit_code = if sentinel == HELPER_MISSING_SENTINEL {
+            127
+        } else {
+            126
+        };
         return Err(map_ensure_started_error(
             IpcError::new(IpcErrorCode::IoError, sentinel).with_details(serde_json::json!({
                 "stage": "execution",
@@ -652,12 +656,14 @@ where
 pub async fn probe_ready(host: &SshHost, environment: &RemoteEnvironment) -> HelperProbeState {
     probe_ready_with(host, environment, |executor, script, timeout| async move {
         let plan = direct::ssh_plan(host, executor.command(&script), false)?;
-        direct::bounded_output(&plan, timeout).await.map_err(|mut err| {
-            let details = err.details.get_or_insert_with(|| serde_json::json!({}));
-            details["operation"] = "helper_readiness_probe".into();
-            details["executor"] = executor.program().into();
-            err
-        })
+        direct::bounded_output(&plan, timeout)
+            .await
+            .map_err(|mut err| {
+                let details = err.details.get_or_insert_with(|| serde_json::json!({}));
+                details["operation"] = "helper_readiness_probe".into();
+                details["executor"] = executor.program().into();
+                err
+            })
     })
     .await
 }
@@ -667,15 +673,21 @@ pub async fn probe_ready_at(
     environment: &RemoteEnvironment,
     location: &HelperLocation,
 ) -> HelperProbeState {
-    probe_ready_at_with(environment, location, |executor, script, timeout| async move {
-        let plan = direct::ssh_plan(host, executor.command(&script), false)?;
-        direct::bounded_output(&plan, timeout).await.map_err(|mut err| {
-            let details = err.details.get_or_insert_with(|| serde_json::json!({}));
-            details["operation"] = "helper_readiness_probe".into();
-            details["executor"] = executor.program().into();
-            err
-        })
-    })
+    probe_ready_at_with(
+        environment,
+        location,
+        |executor, script, timeout| async move {
+            let plan = direct::ssh_plan(host, executor.command(&script), false)?;
+            direct::bounded_output(&plan, timeout)
+                .await
+                .map_err(|mut err| {
+                    let details = err.details.get_or_insert_with(|| serde_json::json!({}));
+                    details["operation"] = "helper_readiness_probe".into();
+                    details["executor"] = executor.program().into();
+                    err
+                })
+        },
+    )
     .await
 }
 
@@ -956,7 +968,10 @@ pub fn qualified_location(
             } else {
                 format!("{home}/.ferryx/versions/{version_tag}/bin/ferryx-remote-helper")
             };
-            (executable, format!("{home}/.ferryx/r/{version_tag}/{digest}"))
+            (
+                executable,
+                format!("{home}/.ferryx/r/{version_tag}/{digest}"),
+            )
         }
         RemotePlatform::Windows => {
             let home = env.home.trim_end_matches(&['\\', '/'][..]);

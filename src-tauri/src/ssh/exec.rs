@@ -61,9 +61,7 @@ where
     }
 
     if let Some(prog_files) = program_files.as_deref() {
-        let prog_ssh = PathBuf::from(prog_files)
-            .join("OpenSSH")
-            .join("ssh.exe");
+        let prog_ssh = PathBuf::from(prog_files).join("OpenSSH").join("ssh.exe");
         if file_exists(&prog_ssh) {
             return Ok(prog_ssh.to_string_lossy().into_owned());
         }
@@ -95,11 +93,7 @@ pub fn jump_target(host: &SshHost) -> Result<Option<String>, IpcError> {
     // Validation trims each comma part, so the argv must carry the same trimmed parts: passing a
     // part with its interior padding through would hand ssh a different value than the one that
     // was validated.
-    let jump = jump
-        .split(',')
-        .map(str::trim)
-        .collect::<Vec<_>>()
-        .join(",");
+    let jump = jump.split(',').map(str::trim).collect::<Vec<_>>().join(",");
     // This is the last point before `-J` reaches ssh's own argument parser, so the value is
     // validated here as well as at registration. A jump host that carries option syntax would
     // otherwise change ssh's semantics (a ProxyCommand, a config file, another destination).
@@ -189,9 +183,16 @@ mod tests {
     fn a_blank_jump_host_never_becomes_a_j_argument() {
         // A saved field of spaces is not a destination: `-J "  "` fails at connect time with
         // an opaque error, so it must be dropped before the argv is built.
-        assert_eq!(jump_target(&host(None, None, Some("  "), None)).unwrap(), None);
-        assert_eq!(jump_target(&host(None, None, Some(""), None)).unwrap(), None);
-        assert!(!probe_argv(&host(None, None, Some("   "), None)).unwrap()
+        assert_eq!(
+            jump_target(&host(None, None, Some("  "), None)).unwrap(),
+            None
+        );
+        assert_eq!(
+            jump_target(&host(None, None, Some(""), None)).unwrap(),
+            None
+        );
+        assert!(!probe_argv(&host(None, None, Some("   "), None))
+            .unwrap()
             .iter()
             .any(|arg| arg == "-J"));
     }
@@ -204,7 +205,8 @@ mod tests {
                 .as_deref(),
             Some("bastion")
         );
-        assert!(probe_argv(&host(None, None, Some("bastion"), None)).unwrap()
+        assert!(probe_argv(&host(None, None, Some("bastion"), None))
+            .unwrap()
             .windows(2)
             .any(|args| args == ["-J", "bastion"]));
     }
@@ -213,13 +215,23 @@ mod tests {
     fn an_injected_jump_host_is_rejected_before_argv_building() {
         // validate_host is the gate that keeps a jump host from changing ssh's argument
         // semantics; exec only forwards what survives it.
-        for injected in ["bastion -o ProxyCommand=sh", "bastion;reboot", "-oProxyCommand=x"] {
+        for injected in [
+            "bastion -o ProxyCommand=sh",
+            "bastion;reboot",
+            "-oProxyCommand=x",
+        ] {
             assert!(
                 crate::ssh::direct::validate_host(&host(None, None, Some(injected), None)).is_err(),
                 "{injected:?} must not pass the host validator"
             );
         }
-        assert!(crate::ssh::direct::validate_host(&host(None, None, Some("user@bastion:22"), None)).is_ok());
+        assert!(crate::ssh::direct::validate_host(&host(
+            None,
+            None,
+            Some("user@bastion:22"),
+            None
+        ))
+        .is_ok());
     }
 
     /// The gate has to sit in the ARGV BUILDER, not only in the host validator: this calls the
@@ -227,7 +239,11 @@ mod tests {
     /// outright instead of quietly producing a direct connection.
     #[test]
     fn the_argv_builder_refuses_an_injected_jump_host() {
-        for injected in ["bastion -o ProxyCommand=sh", "bastion;reboot", "-oProxyCommand=x"] {
+        for injected in [
+            "bastion -o ProxyCommand=sh",
+            "bastion;reboot",
+            "-oProxyCommand=x",
+        ] {
             let mut argv = Vec::new();
             let mut host = host(None, None, Some(injected), None);
             host.jump_host = Some(injected.to_string());
@@ -249,7 +265,8 @@ mod tests {
             Some("/keys/key with space"),
             Some("jump"),
             Some("user"),
-        )).unwrap();
+        ))
+        .unwrap();
         for pair in [
             ["-p", "2200"],
             ["-i", "/keys/key with space"],
@@ -277,7 +294,8 @@ mod tests {
             ]
         );
         assert_eq!(
-            probe_argv(&host(None, None, None, Some("sook"))).unwrap()
+            probe_argv(&host(None, None, None, Some("sook")))
+                .unwrap()
                 .last()
                 .map(String::as_str),
             Some("sook@maho-win")
@@ -295,7 +313,8 @@ mod tests {
             Some("~/.ssh/id_ed25519"),
             Some("bastion"),
             Some("sook"),
-        )).unwrap();
+        ))
+        .unwrap();
         assert_eq!(
             full,
             vec![
@@ -371,14 +390,8 @@ mod tests {
             .replace('\\', "/")
             .contains("System32/OpenSSH/ssh.exe"));
 
-        let unix_res = resolve_ssh_program_platform(
-            false,
-            None,
-            None,
-            None,
-            |_| false,
-        )
-        .expect("unix always returns ssh");
+        let unix_res = resolve_ssh_program_platform(false, None, None, None, |_| false)
+            .expect("unix always returns ssh");
         assert_eq!(unix_res, "ssh");
     }
 }

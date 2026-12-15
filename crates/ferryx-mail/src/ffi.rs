@@ -20,9 +20,9 @@ pub mod crypto_api;
 pub mod data_api;
 pub mod gatekeeper_api;
 pub mod io_api;
+pub mod messages_otp_api;
 pub mod onboarding_api;
 pub mod organize_api;
-pub mod messages_otp_api;
 pub mod otp_api;
 pub mod read_api;
 pub mod write_api;
@@ -326,7 +326,16 @@ pub fn emit_accounts_changed_event(account_id: &str) {
 }
 
 pub fn emit_connection_event(account_id: &str, connected: bool) {
-    emit_event("connection", account_id, if connected { "connected" } else { "disconnected" }, "");
+    emit_event(
+        "connection",
+        account_id,
+        if connected {
+            "connected"
+        } else {
+            "disconnected"
+        },
+        "",
+    );
 }
 
 /// `state` is `queued` or `flushed`; the UI re-reads the queue on either.
@@ -339,8 +348,15 @@ pub fn emit_calendar_auto_declined_event(account_id: &str, count: u32) {
 }
 
 /// `state` is `failed` or `drained`.
-pub fn emit_rsvp_reply_event(account_id: &str, state: &str, event_id: &str, summary: &str, error: Option<&str>) {
-    let reason = serde_json::json!({ "eventId": event_id, "summary": summary, "error": error }).to_string();
+pub fn emit_rsvp_reply_event(
+    account_id: &str,
+    state: &str,
+    event_id: &str,
+    summary: &str,
+    error: Option<&str>,
+) {
+    let reason =
+        serde_json::json!({ "eventId": event_id, "summary": summary, "error": error }).to_string();
     emit_event("rsvpReply", account_id, state, &reason);
 }
 
@@ -372,7 +388,13 @@ pub fn emit_otp_detected_event(
     emit_event("otpDetected", account_id, code, &reason);
 }
 
-pub fn emit_backfill_event(account_id: &str, state: &str, completed: u32, total: u32, error: Option<&str>) {
+pub fn emit_backfill_event(
+    account_id: &str,
+    state: &str,
+    completed: u32,
+    total: u32,
+    error: Option<&str>,
+) {
     let reason = serde_json::json!({
         "completed": completed,
         "total": total,
@@ -413,7 +435,12 @@ pub fn emit_behavior_prefs_changed_event() {
     emit_event("behaviorPrefsChanged", "", "", "");
 }
 
-pub fn emit_agent_stream_event(session_id: &str, event: &str, content: Option<&str>, error: Option<&str>) {
+pub fn emit_agent_stream_event(
+    session_id: &str,
+    event: &str,
+    content: Option<&str>,
+    error: Option<&str>,
+) {
     let reason = serde_json::json!({
         "content": content,
         "error": error,

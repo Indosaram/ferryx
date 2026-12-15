@@ -132,8 +132,8 @@ fn pack_batches_stays_within_one_mib_across_multi_digit_batch_counts() {
     };
     let pair_len = |raw_len: usize| -> usize {
         serde_json::to_vec(&signed_batch(&sender, 0, 1, sample_pair(raw_len)))
-        .unwrap()
-        .len()
+            .unwrap()
+            .len()
     };
     let mut lo = 300_000_usize;
     let mut hi = 400_000_usize;
@@ -177,8 +177,8 @@ fn pack_batches_stays_within_one_mib_across_multi_digit_batch_counts() {
     ];
     assert_eq!(
         serde_json::to_vec(&signed_batch(&sender, 0, 1, exact_pair))
-        .unwrap()
-        .len(),
+            .unwrap()
+            .len(),
         MAX_SYNC_BATCH_BYTES
     );
 
@@ -199,7 +199,11 @@ fn pack_batches_stays_within_one_mib_across_multi_digit_batch_counts() {
         })
         .collect();
     let batches = pack_batches(&sender.identity, records).unwrap();
-    assert!(batches.len() >= 10, "expected >= 10 batches, got {}", batches.len());
+    assert!(
+        batches.len() >= 10,
+        "expected >= 10 batches, got {}",
+        batches.len()
+    );
     for batch in &batches {
         let wire_len = serde_json::to_vec(batch).unwrap().len();
         assert!(

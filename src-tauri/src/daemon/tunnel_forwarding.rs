@@ -11,14 +11,14 @@
 
 use crate::ipc::IpcError;
 use crate::ssh::tunnel::argv::{self, ConfigSource};
-use crate::ssh::tunnel_store::SystemClock;
 use crate::ssh::tunnel::registry::{
-    classify_ssh_stderr, ProcessSpawner, ProbeSocketFactory, Signal, SpawnedTunnel, TunnelChild,
+    classify_ssh_stderr, ProbeSocketFactory, ProcessSpawner, Signal, SpawnedTunnel, TunnelChild,
     TunnelRegistry, TunnelSpawner, TunnelTransition,
 };
 use crate::ssh::tunnel::{
     TunnelFailureCode, TunnelRuntimeId, TunnelSpec, TunnelSpecId, TunnelState, TunnelView,
 };
+use crate::ssh::tunnel_store::SystemClock;
 use crate::ssh::{SshAuthMethod, SshHost, SshHostSource};
 use std::collections::HashMap;
 use std::io;
@@ -160,7 +160,8 @@ async fn round_trip(port: u16, payload: &[u8]) -> Vec<u8> {
     })
     .await
     .unwrap_or_else(|_| panic!("forwarded round trip on 127.0.0.1:{port} exceeded its deadline"));
-    outcome.unwrap_or_else(|error| panic!("forwarded round trip on 127.0.0.1:{port} failed: {error}"))
+    outcome
+        .unwrap_or_else(|error| panic!("forwarded round trip on 127.0.0.1:{port} failed: {error}"))
 }
 
 /// 4 KiB including NUL bytes, so a text-only or truncated forward cannot pass.
@@ -478,8 +479,8 @@ impl Fixture {
             .await
             .expect("bind the loopback sshd fixture");
         let sshd_port = listener.local_addr().expect("fixture sshd address").port();
-        let host_key =
-            std::fs::read_to_string(dir.path().join("host_key.pub")).expect("read fixture host key");
+        let host_key = std::fs::read_to_string(dir.path().join("host_key.pub"))
+            .expect("read fixture host key");
         let known_hosts = dir.path().join("known_hosts");
         std::fs::write(&known_hosts, format!("[127.0.0.1]:{sshd_port} {host_key}"))
             .expect("write fixture known_hosts");
@@ -716,10 +717,7 @@ impl Daemon {
             let _ = registry.shutdown().await;
             let _ = done_tx.send(());
         });
-        Self {
-            tx: Some(tx),
-            done,
-        }
+        Self { tx: Some(tx), done }
     }
 
     fn client(&self) -> TunnelClient {
@@ -749,7 +747,11 @@ impl TunnelClient {
     async fn start(&self, host: SshHost, spec: TunnelSpec) -> TunnelView {
         let (reply, answer) = oneshot::channel();
         self.tx
-            .send(Command::Start { host: Box::new(host), spec, reply })
+            .send(Command::Start {
+                host: Box::new(host),
+                spec,
+                reply,
+            })
             .await
             .expect("daemon command channel");
         answer
@@ -764,7 +766,10 @@ impl TunnelClient {
             .send(Command::Stop { id, reply })
             .await
             .expect("daemon command channel");
-        answer.await.expect("daemon stop reply").expect("tunnel stop");
+        answer
+            .await
+            .expect("daemon stop reply")
+            .expect("tunnel stop");
     }
 
     async fn list(&self) -> Vec<TunnelView> {
@@ -773,7 +778,10 @@ impl TunnelClient {
             .send(Command::List { reply })
             .await
             .expect("daemon command channel");
-        answer.await.expect("daemon list reply").expect("tunnel list")
+        answer
+            .await
+            .expect("daemon list reply")
+            .expect("tunnel list")
     }
 }
 
@@ -867,9 +875,7 @@ async fn client_detach_keeps_runtime_and_traffic() {
     let port = free_port();
 
     let first = daemon.client();
-    let started = first
-        .start(fixture.host.clone(), fixture.spec(port))
-        .await;
+    let started = first.start(fixture.host.clone(), fixture.spec(port)).await;
     assert_eq!(
         started.state,
         TunnelState::Listening,
@@ -1279,9 +1285,11 @@ async fn network_kill_reconnects_and_restores_listener() {
     );
     let ring = registry.transitions(&id);
     assert!(
-        ring.iter().any(|entry: &TunnelTransition| entry.from == TunnelState::Listening
-            && entry.to == TunnelState::Reconnecting
-            && entry.code == Some(TunnelFailureCode::HostUnreachable)),
+        ring.iter().any(
+            |entry: &TunnelTransition| entry.from == TunnelState::Listening
+                && entry.to == TunnelState::Reconnecting
+                && entry.code == Some(TunnelFailureCode::HostUnreachable)
+        ),
         "the transport loss must be recorded as host_unreachable: {ring:?}"
     );
     let bytes = payload();

@@ -60,7 +60,6 @@ import {
 } from "../state/paneTree";
 import { BrowserPane } from "./BrowserPane";
 import { FilePreviewPane } from "./FilePreviewPane";
-import { ChangesPanel, useWorktreeTurnSources } from "./ChangesPanel";
 import { RemoteDesktopPane } from "./RemoteDesktopPane";
 import { MailPane } from "./MailPane";
 import { DagGraphView } from "./dag/DagGraphView";
@@ -289,6 +288,8 @@ type TerminalSplitViewProps = {
   activityByTabId?: Record<string, ActivitySummary | undefined>;
   activityBySessionId?: Record<string, TerminalActivity>;
   leadingSpacer?: number;
+  /** Shown before the first tab group's tabs, after `leadingSpacer`. */
+  tabStripLeading?: React.ReactNode;
   searchLeafId?: string | null;
   onCloseSearch?: () => void;
   onReconnectAgentSession?: (sessionId: string) => void;
@@ -371,6 +372,7 @@ export function TerminalSplitView({
   activityByTabId,
   activityBySessionId,
   leadingSpacer = 0,
+  tabStripLeading,
   searchLeafId,
   onCloseSearch,
   onReconnectAgentSession,
@@ -599,7 +601,7 @@ export function TerminalSplitView({
     clearDragState();
   };
 
-  const sharedGroupProps: Omit<TabGroupViewProps, "groupId" | "leadingSpacer"> = {
+  const sharedGroupProps: Omit<TabGroupViewProps, "groupId" | "leadingSpacer" | "tabStripLeading"> = {
     layout: normalizedLayout,
     groups,
     sessions,
@@ -692,6 +694,7 @@ export function TerminalSplitView({
             path=""
             firstGroupId={firstGroupId}
             leadingSpacer={leadingSpacer}
+            tabStripLeading={tabStripLeading}
             onSetGroupRatio={onSetGroupRatio}
             onEqualizeGroupRun={onEqualizeGroupRun}
             onResizeStart={handleResizeStart}
@@ -717,6 +720,7 @@ export function TerminalSplitView({
             onNewChat={onNewChat}
             defaultAgentId={defaultAgentId}
             leadingSpacer={leadingSpacer}
+            leading={tabStripLeading}
           />
         )}
       </div>
@@ -761,20 +765,22 @@ type TabGroupLayoutRendererProps = {
   path: string;
   firstGroupId: string | null;
   leadingSpacer: number;
+  tabStripLeading: React.ReactNode;
   onSetGroupRatio: (path: string, ratio: number) => void;
   onEqualizeGroupRun: (path: string) => void;
   onResizeStart: (direction: PaneDirection) => void;
   onResizeEnd: () => void;
-  groupProps: Omit<TabGroupViewProps, "groupId" | "leadingSpacer">;
+  groupProps: Omit<TabGroupViewProps, "groupId" | "leadingSpacer" | "tabStripLeading">;
 };
 
-function TabGroupLayoutRenderer({ node, path, firstGroupId, leadingSpacer, onSetGroupRatio, onEqualizeGroupRun, onResizeStart, onResizeEnd, groupProps }: TabGroupLayoutRendererProps) {
+function TabGroupLayoutRenderer({ node, path, firstGroupId, leadingSpacer, tabStripLeading, onSetGroupRatio, onEqualizeGroupRun, onResizeStart, onResizeEnd, groupProps }: TabGroupLayoutRendererProps) {
   if (node.type === "group") {
     return (
       <TabGroupView
         {...groupProps}
         groupId={node.groupId}
         leadingSpacer={node.groupId === firstGroupId ? leadingSpacer : 0}
+        tabStripLeading={node.groupId === firstGroupId ? tabStripLeading : null}
       />
     );
   }
@@ -793,6 +799,7 @@ function TabGroupLayoutRenderer({ node, path, firstGroupId, leadingSpacer, onSet
           path={path ? `${path}.first` : "first"}
           firstGroupId={firstGroupId}
           leadingSpacer={leadingSpacer}
+          tabStripLeading={tabStripLeading}
           onSetGroupRatio={onSetGroupRatio}
           onEqualizeGroupRun={onEqualizeGroupRun}
           onResizeStart={onResizeStart}
@@ -815,6 +822,7 @@ function TabGroupLayoutRenderer({ node, path, firstGroupId, leadingSpacer, onSet
           path={path ? `${path}.second` : "second"}
           firstGroupId={firstGroupId}
           leadingSpacer={leadingSpacer}
+          tabStripLeading={tabStripLeading}
           onSetGroupRatio={onSetGroupRatio}
           onEqualizeGroupRun={onEqualizeGroupRun}
           onResizeStart={onResizeStart}
@@ -835,6 +843,7 @@ type TabGroupViewProps = {
   workspaceId?: string;
   targetHostPlatform?: string | null;
   leadingSpacer: number;
+  tabStripLeading: React.ReactNode;
   onActivateTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onCloseOtherTabs?: (tabId: string) => void;
@@ -918,6 +927,7 @@ function TabGroupView({
   workspaceId,
   targetHostPlatform = null,
   leadingSpacer,
+  tabStripLeading,
   onActivateTab,
   onCloseTab,
   onCloseOtherTabs,
@@ -1156,6 +1166,7 @@ function TabGroupView({
         }
         onSplitChat={onSplitChat}
         leadingSpacer={leadingSpacer}
+        leading={tabStripLeading}
       />
 
       <TabGroupDropSurface groupId={groupId}>
@@ -1359,14 +1370,6 @@ function paneContentEqual(a: PaneContent, b: PaneContent): boolean {
       return b.kind === "mail";
     case "dag":
       return b.kind === "dag" && a.runId === b.runId && a.dag?.runId === b.dag?.runId;
-    case "changes":
-      return (
-        b.kind === "changes" &&
-        a.workspaceId === b.workspaceId &&
-        a.worktreePath === b.worktreePath &&
-        a.worktree?.wsId === b.worktree?.wsId &&
-        a.worktree?.slug === b.worktree?.slug
-      );
     case "file":
       return (
         b.kind === "file" &&
@@ -2372,15 +2375,6 @@ const PaneLeafView = React.memo(function PaneLeafView({
                   visible={tabVisible}
                 />
               );
-            case "changes":
-              return (
-                <ChangesPaneContent
-                  workspaceId={content.workspaceId}
-                  worktree={content.worktree}
-                  worktreePath={content.worktreePath}
-                  active={tabVisible && !hiddenByZoom}
-                />
-              );
             case "remoteDesktop":
               return (
                 <RemoteDesktopPane
@@ -2402,30 +2396,6 @@ const PaneLeafView = React.memo(function PaneLeafView({
     </NativeTerminalVisibilityProvider>
   );
 }, arePaneLeafPropsEqual);
-
-/** A Changes pane with the turn snapshots of every session in its worktree. */
-export function ChangesPaneContent({
-  workspaceId,
-  worktree,
-  worktreePath,
-  active,
-  loadTurnSources,
-}: Pick<React.ComponentProps<typeof ChangesPanel>, "workspaceId" | "worktree" | "worktreePath"> & {
-  active: boolean;
-  loadTurnSources?: Parameters<typeof useWorktreeTurnSources>[3];
-}) {
-  // The pane belongs to the worktree, not to one session, so every session there is a source.
-  const turnSources = useWorktreeTurnSources(worktreePath, null, active, loadTurnSources);
-  return (
-    <ChangesPanel
-      workspaceId={workspaceId}
-      worktree={worktree}
-      worktreePath={worktreePath}
-      active={active}
-      turnSources={turnSources}
-    />
-  );
-}
 
 type PaneResizeDividerProps = {
   direction: PaneDirection;

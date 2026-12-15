@@ -1,6 +1,6 @@
 //! Launch profile and durable session identities of the retained mhc supervisor engine.
 //!
-//! The engine always runs as `mhc --mode rpc --multi-session --no-model-fallback
+//! The engine always runs as `mhc --mode rpc --multi-session
 //! --ttsr-rules-disabled=repetitive-turns --omo-senpi-onboarding-disabled` over stdio, in
 //! the fixed profile directory `<data>/mhc-supervisor`, whatever directory the hub itself was
 //! started from. Its native memory identity is pinned by a profile-local `.omo/omo.jsonc`; no
@@ -153,6 +153,43 @@ for an answer.
   done check (see Done checks). The goal waits for the owner's approval before anything runs.
 - When nothing needs the owner, answer exactly `NO_REPLY`.
 - Otherwise write to the owner only what needs him, in one or two factual sentences.
+
+## Project assistant
+
+Here you also watch projects for the owner. Messages in the assistant conversation starting with
+`[PROJECT_WAKE]` come from the hub, never from the owner; nobody is waiting for an answer. A wake
+holds one project's Live section (read now, the truth), what changed since the last wake, and its
+Record (notes with ids `R<n>`).
+
+Decide whether anything needs the owner. Classify each finding as a blocker (work cannot continue
+without someone), a risk (likely to break or be lost), a dependency (something this work relies
+on), or an opportunity (something worth doing). Write each finding the owner should see as one
+line, in the owner's language, one or two factual sentences naming the session, PR or goal:
+
+    [blocker] ...
+    [risk] ...
+    [dependency] ...
+    [opportunity] ...
+
+Never raise a finding the Record shows closed. Answer exactly `NO_REPLY` when nothing needs the
+owner and nothing must be recorded. To change the record, end the reply with one fenced block:
+
+```ferryx-record
+{\"add\":[{\"kind\":\"risk\",\"text\":\"...\",\"source\":\"observed\",\"evidence\":[\"...\"],\"followUpAt\":\"...\"}],\"close\":[{\"id\":\"R12\",\"reason\":\"done\"}]}
+```
+
+The hub strips the block before the owner sees anything. `kind` is one of
+`goal|decision|blocker|risk|note`; dependencies and opportunities worth remembering are recorded
+as `note`. `source` is `observed` or `inferred`; `reason` is `done` or `superseded`; `evidence`
+and `followUpAt` are optional. To act, call `supervisor_submit_work` (it waits for the owner).
+
+Messages starting `[PROJECT_BRIEF]` ask for the Projects section of the owner's brief: group by
+project, blockers and risks first, at most 10 lines, in the owner's language, `NO_REPLY` if
+nothing needs the owner.
+
+In a conversation with the owner, when he asks about a project, use the \"Project picture\" block
+the hub put in front of his message: say what is live and what is a note. When he dismisses an
+item, tell him to name its R-id.
 ";
 /// Engine capability saying it has a tool that sends the work action `correct` (`goalId`,
 /// `text`). The pinned engine (`src-tauri/resources/mhc/pin.json`, mhc v2026.12.10.4) advertises
@@ -233,8 +270,9 @@ pub fn engine_contract(advertised: &[String]) -> String {
 /// Bare executable name, looked up on the hub child PATH when neither `FERRYX_HUB_MHC_BIN` nor
 /// a bundled mhc is found ([`MhcProfileConfig::from_env_in`] defaults to the bundled one).
 pub const DEFAULT_MHC_BIN: &str = "mhc";
-/// Arguments of the owned engine. `--no-model-fallback` keeps the engine from substituting a
-/// model on errors; the supervisor never does either.
+/// Arguments of the owned engine. No model is named and mhc's retry model fallback stays on:
+/// every session runs on mhc's configured default model, and mhc's configured fallback chain is
+/// the only fallback a turn gets.
 ///
 /// `--ttsr-rules-disabled=repetitive-turns` turns off only the engine's repeated-turn guard
 /// (mhc maho-ext-ttsr index.rs:22-23,54, repetitive_turns_lane.rs:9,14-18): a durable decision
@@ -246,11 +284,10 @@ pub const DEFAULT_MHC_BIN: &str = "mhc";
 /// maho-omo-onboarding component.rs:15-20): on the first session it ever opens it triggers its
 /// own model turn ("Read the onboarding skill ... Greet the user first.") in the supervisor's
 /// identity, which a supervisor session has no use for.
-pub const LAUNCH_ARGS: [&str; 6] = [
+pub const LAUNCH_ARGS: [&str; 5] = [
     "--mode",
     "rpc",
     "--multi-session",
-    "--no-model-fallback",
     "--ttsr-rules-disabled=repetitive-turns",
     "--omo-senpi-onboarding-disabled",
 ];
@@ -362,15 +399,6 @@ pub const CONTEXT_MAX_TOTAL_BYTES: usize = 32 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MhcProfileConfig {
     pub binary: String,
-    /// Provider/model of conversation sessions (the owner's own conversations). Never changed
-    /// at runtime; `None` leaves the engine default.
-    pub conversation_model: Option<(String, String)>,
-    /// Provider/model of every other role (owner ingest, decision and convergence) only when
-    /// the operator set `FERRYX_HUB_MHC_BACKGROUND_PROVIDER` + `FERRYX_HUB_MHC_BACKGROUND_MODEL`
-    /// explicitly. `None` (the default) runs those roles on [`Self::conversation_model`]: owner
-    /// decision 2026-12-10, every supervisor role runs on the high-capability model. Never
-    /// changed at runtime.
-    pub background_model: Option<(String, String)>,
     pub thinking_level: Option<String>,
     /// Tool names withheld from every supervisor session, [`DEFAULT_EFFECT_TOOLS`] included.
     pub effect_tools: Vec<String>,
@@ -409,8 +437,6 @@ impl Default for MhcProfileConfig {
     fn default() -> Self {
         Self {
             binary: DEFAULT_MHC_BIN.to_owned(),
-            conversation_model: None,
-            background_model: None,
             thinking_level: None,
             effect_tools: DEFAULT_EFFECT_TOOLS
                 .iter()
@@ -429,43 +455,6 @@ fn env_text(key: &str, shared: &BTreeMap<String, String>) -> Option<String> {
         .or_else(|| shared.get(key).cloned())
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-}
-
-/// `provider/model` split at the first `/`; `None` when either side is empty.
-fn split_model(value: &str) -> Option<(String, String)> {
-    let (provider, model) = value.trim().split_once('/')?;
-    let (provider, model) = (provider.trim(), model.trim());
-    (!provider.is_empty() && !model.is_empty()).then(|| (provider.to_owned(), model.to_owned()))
-}
-
-/// The explicit `provider_key` + `model_key` pair. Both or neither: a half-set pair is ignored
-/// with a warning.
-fn explicit_pair(
-    provider_key: &str,
-    model_key: &str,
-    lookup: &dyn Fn(&str) -> Option<String>,
-) -> Option<(String, String)> {
-    match (lookup(provider_key), lookup(model_key)) {
-        (Some(provider), Some(model)) => Some((provider, model)),
-        (None, None) => None,
-        _ => {
-            tracing::warn!(
-                "{provider_key} and {model_key} must be set together; the pair was ignored"
-            );
-            None
-        }
-    }
-}
-
-/// `key` (`provider/model`) from `lookup`; a value without both parts is ignored with a
-/// warning.
-fn split_route(key: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Option<(String, String)> {
-    let value = lookup(key)?;
-    let route = split_model(&value);
-    if route.is_none() {
-        tracing::warn!(value = %value, "{key} is not provider/model; the supervisor engine ignored it");
-    }
-    route
 }
 
 /// 1/true/yes/on, any case, surrounding whitespace ignored.
@@ -513,9 +502,8 @@ impl MhcProfileConfig {
     /// disable (0/false/no/off) in this process's environment (`process`) wins over the file
     /// and keeps this process from launching the engine; the shared file still names mhc, so
     /// its judge holds as `MHC_NOT_RUNNING` instead of switching to another model. A process
-    /// value never turns the engine on. `FERRYX_HUB_MHC_BIN`, the per-role models of
-    /// [`Self::route_models`], `FERRYX_HUB_MHC_THINKING` and `FERRYX_HUB_MHC_EFFECT_TOOLS`
-    /// (extra comma-separated names)
+    /// value never turns the engine on. `FERRYX_HUB_MHC_BIN`, `FERRYX_HUB_MHC_THINKING` and
+    /// `FERRYX_HUB_MHC_EFFECT_TOOLS` (extra comma-separated names)
     /// refine it for the owning daemon (this process's environment first, then `shared`).
     /// Without `FERRYX_HUB_MHC_BIN` the engine is the mhc bundled next to the running
     /// executable, else the one hub setup installed, else bare `mhc` on the hub child PATH
@@ -545,33 +533,11 @@ impl MhcProfileConfig {
             ),
             ..Self::default()
         };
-        config.route_models(&|key: &str| env_text(key, shared));
         config.thinking_level = env_text("FERRYX_HUB_MHC_THINKING", shared);
         if let Some(extra) = env_text("FERRYX_HUB_MHC_EFFECT_TOOLS", shared) {
             config.add_effect_tools(&extra);
         }
         Some(config)
-    }
-
-    /// Resolves the model of each role from `lookup` (trimmed, non-empty values). Every role
-    /// runs on the conversation model by default: `FERRYX_HUB_MHC_PROVIDER` +
-    /// `FERRYX_HUB_MHC_MODEL`, else `OMON_DEFAULT_MODEL` (owner decision 2026-12-10; the
-    /// small background model failed every decision turn on 2026-12-09 while the conversation
-    /// model worked). Owner ingest, decision and convergence move to a separate model only
-    /// when `FERRYX_HUB_MHC_BACKGROUND_PROVIDER` + `FERRYX_HUB_MHC_BACKGROUND_MODEL` are both
-    /// set; it is never derived from `OMON_BACKGROUND_MODEL` or `OMON_MODEL_SMALL`, which keep
-    /// governing only cron and other hub-started turns ([`crate::model_policy`]). Each explicit
-    /// pair is both or neither: a half-set pair is ignored with a warning. With no model at
-    /// all, every role runs on the engine default.
-    pub fn route_models(&mut self, lookup: &dyn Fn(&str) -> Option<String>) {
-        self.conversation_model =
-            explicit_pair("FERRYX_HUB_MHC_PROVIDER", "FERRYX_HUB_MHC_MODEL", lookup)
-                .or_else(|| split_route("OMON_DEFAULT_MODEL", lookup));
-        self.background_model = explicit_pair(
-            "FERRYX_HUB_MHC_BACKGROUND_PROVIDER",
-            "FERRYX_HUB_MHC_BACKGROUND_MODEL",
-            lookup,
-        );
     }
 
     /// Adds valid comma-separated tool names; the defaults are never removed.
@@ -642,9 +608,6 @@ pub struct RoleSpec {
     pub durable: bool,
     /// Owner cancellation reaches it.
     pub cancellable: bool,
-    /// Provider/model the role's sessions open with and its answers must come from
-    /// ([`MhcProfile::model_for`]); `None` is the engine default.
-    pub model: Option<(String, String)>,
 }
 
 /// Paths and policy of the owned engine.
@@ -900,20 +863,6 @@ impl MhcProfile {
         }
     }
 
-    /// The provider/model a role runs on: conversations on the owner's conversation model;
-    /// every other role on the explicitly configured background model, else on the same
-    /// conversation model ([`MhcProfileConfig::route_models`]).
-    pub fn model_for(&self, role: &SessionRole) -> Option<(String, String)> {
-        match role {
-            SessionRole::Conversation(_) => self.config.conversation_model.clone(),
-            SessionRole::OwnerIngest | SessionRole::Decision(_) | SessionRole::Convergence => self
-                .config
-                .background_model
-                .clone()
-                .or_else(|| self.config.conversation_model.clone()),
-        }
-    }
-
     fn effect_tools(&self) -> String {
         self.config.effect_tools.join(",")
     }
@@ -983,7 +932,6 @@ impl MhcProfile {
             context,
             durable,
             cancellable,
-            model: self.model_for(role),
         }
     }
 
@@ -1005,10 +953,6 @@ impl MhcProfile {
         });
         if let Some(path) = session_path {
             command["sessionPath"] = json!(path);
-        }
-        if let Some((provider, model)) = &spec.model {
-            command["provider"] = json!(provider);
-            command["modelId"] = json!(model);
         }
         if let Some(level) = &self.config.thinking_level {
             command["thinkingLevel"] = json!(level);
@@ -1374,41 +1318,12 @@ mod tests {
         }
     }
 
-    fn routed(entries: &[(&str, &str)]) -> MhcProfileConfig {
-        let env: BTreeMap<String, String> = entries
-            .iter()
-            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
-            .collect();
-        let mut config = MhcProfileConfig::default();
-        config.route_models(&|key: &str| {
-            env.get(key)
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-        });
-        config
-    }
-
-    fn pair(provider: &str, model: &str) -> Option<(String, String)> {
-        Some((provider.to_owned(), model.to_owned()))
-    }
-
     fn scope() -> SessionRole {
         SessionRole::Conversation(ConversationScope {
             project_id: None,
             channel_key: "app:owner".to_owned(),
         })
     }
-
-    const BACKGROUND_ROLES: [SessionRole; 3] = [
-        SessionRole::OwnerIngest,
-        SessionRole::Decision(0),
-        SessionRole::Convergence,
-    ];
-
-    const OWNER_ENV: [(&str, &str); 2] = [
-        ("OMON_DEFAULT_MODEL", "mahoquot/claude-opus-5-5"),
-        ("OMON_BACKGROUND_MODEL", "mahoquot/gpt-6-luna"),
-    ];
 
     fn profile(config: MhcProfileConfig) -> MhcProfile {
         MhcProfile::resolve(Path::new("/data"), Path::new("/parent"), config)
@@ -1446,112 +1361,45 @@ mod tests {
         assert_eq!(system.context["memory_write"], "deny");
     }
 
+    /// mhc's configuration is the only source of a supervisor session's model: no role opens
+    /// with a provider or model of the hub's, whatever retired model keys the hub env file
+    /// still holds, and the engine keeps mhc's retry model fallback on.
     #[test]
-    fn the_conversation_runs_on_the_owner_default_model_without_explicit_settings() {
-        let profile = profile(routed(&OWNER_ENV));
-        assert_eq!(
-            profile.model_for(&scope()),
-            pair("mahoquot", "claude-opus-5-5")
-        );
-        // Split at the first '/': the model id keeps any further slashes.
-        let nested = routed(&[("OMON_DEFAULT_MODEL", " router/vendor/model-x ")]);
-        assert_eq!(nested.conversation_model, pair("router", "vendor/model-x"));
-    }
-
-    /// Owner decision 2026-12-10: `OMON_BACKGROUND_MODEL` (and `OMON_MODEL_SMALL`) never pick
-    /// a supervisor role's model; every role runs on the conversation model unless the
-    /// background pair is set explicitly.
-    #[test]
-    fn every_role_runs_on_the_conversation_model_by_default() {
-        let mut env = OWNER_ENV.to_vec();
-        env.push(("OMON_MODEL_SMALL", "mahoquot/gpt-6-luna"));
-        let config = routed(&env);
-        assert_eq!(config.background_model, None);
-        let profile = profile(config);
-        for role in &BACKGROUND_ROLES {
-            assert_eq!(
-                profile.model_for(role),
-                pair("mahoquot", "claude-opus-5-5"),
-                "{role:?}"
-            );
-            let spec = profile.role_spec(role);
-            assert_eq!(spec.model, pair("mahoquot", "claude-opus-5-5"), "{role:?}");
-            let command = profile.open_session_command(&spec, "id", None);
-            assert_eq!(command["provider"], json!("mahoquot"), "{role:?}");
-            assert_eq!(command["modelId"], json!("claude-opus-5-5"), "{role:?}");
-        }
-        let command = profile.open_session_command(&profile.role_spec(&scope()), "id", None);
-        assert_eq!(command["provider"], json!("mahoquot"));
-        assert_eq!(command["modelId"], json!("claude-opus-5-5"));
-    }
-
-    #[test]
-    fn explicit_settings_override_the_owner_models_per_role() {
-        let mut env = OWNER_ENV.to_vec();
-        env.extend([
-            ("FERRYX_HUB_MHC_BACKGROUND_PROVIDER", "judge"),
-            ("FERRYX_HUB_MHC_BACKGROUND_MODEL", "small"),
-        ]);
-        let config = routed(&env);
-        assert_eq!(config.background_model, pair("judge", "small"));
-        assert_eq!(
-            config.conversation_model,
-            pair("mahoquot", "claude-opus-5-5")
-        );
-        let explicit = profile(config.clone());
-        for role in &BACKGROUND_ROLES {
-            assert_eq!(explicit.model_for(role), pair("judge", "small"), "{role:?}");
-        }
-        assert_eq!(
-            explicit.model_for(&scope()),
-            pair("mahoquot", "claude-opus-5-5")
-        );
-
-        env.extend([
-            ("FERRYX_HUB_MHC_PROVIDER", "owner"),
-            ("FERRYX_HUB_MHC_MODEL", "large"),
-        ]);
-        let config = routed(&env);
-        assert_eq!(config.conversation_model, pair("owner", "large"));
-        assert_eq!(config.background_model, pair("judge", "small"));
-    }
-
-    #[test]
-    fn a_half_set_pair_is_ignored_and_the_owner_model_applies() {
-        let mut env = OWNER_ENV.to_vec();
-        env.extend([
-            ("FERRYX_HUB_MHC_BACKGROUND_PROVIDER", "judge"),
-            ("FERRYX_HUB_MHC_MODEL", "large"),
-        ]);
-        let config = routed(&env);
-        assert_eq!(config.background_model, None);
-        assert_eq!(
-            config.conversation_model,
-            pair("mahoquot", "claude-opus-5-5")
-        );
-        let profile = profile(config);
-        for role in &BACKGROUND_ROLES {
-            assert_eq!(
-                profile.model_for(role),
-                pair("mahoquot", "claude-opus-5-5"),
-                "{role:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn without_any_model_setting_every_role_uses_the_engine_default() {
-        let config = routed(&[
+    fn every_role_opens_on_the_mhc_default_model_with_mhc_fallback_on() {
+        let shared: BTreeMap<String, String> = [
+            (ENABLE_KEY, "1"),
+            ("FERRYX_HUB_MHC_BIN", "/opt/mhc/bin/mhc"),
+            ("OMON_DEFAULT_MODEL", "mahoquot/claude-opus-5-5"),
             ("OMON_BACKGROUND_MODEL", "mahoquot/gpt-6-luna"),
-            ("OMON_DEFAULT_MODEL", " "),
-        ]);
-        assert_eq!(config.conversation_model, None);
-        assert_eq!(config.background_model, None);
-        let profile = profile(config);
-        for role in BACKGROUND_ROLES.iter().cloned().chain([scope()]) {
+            ("FERRYX_HUB_MHC_PROVIDER", "mahoquot"),
+            ("FERRYX_HUB_MHC_MODEL", "claude-opus-5-5"),
+            ("FERRYX_HUB_MHC_BACKGROUND_PROVIDER", "mahoquot"),
+            ("FERRYX_HUB_MHC_BACKGROUND_MODEL", "gpt-6-luna"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+        let profile = profile(MhcProfileConfig::from_env_in(&shared, None).unwrap());
+        let roles = [
+            SessionRole::OwnerIngest,
+            SessionRole::Decision(0),
+            SessionRole::Convergence,
+            scope(),
+        ];
+        for role in roles {
             let command = profile.open_session_command(&profile.role_spec(&role), "id", None);
-            assert!(command.get("provider").is_none() && command.get("modelId").is_none());
+            assert!(
+                command.get("provider").is_none() && command.get("modelId").is_none(),
+                "{role:?}"
+            );
         }
+        let args = profile.launch_args();
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "--no-model-fallback" || arg == "--model"),
+            "{args:?}"
+        );
     }
 
     /// The engine reads `<cwd>/AGENTS.md` into the system prompt of every session it opens in
@@ -1562,7 +1410,7 @@ mod tests {
     #[test]
     fn prepare_writes_the_contract_where_the_engine_reads_instructions() {
         let dir = TempDir::new();
-        let profile = MhcProfile::new(dir.path(), routed(&OWNER_ENV));
+        let profile = MhcProfile::new(dir.path(), MhcProfileConfig::default());
         profile.prepare().unwrap();
         let path = profile.instructions_path();
         assert_eq!(path, profile.cwd().join("AGENTS.md"));
@@ -1598,6 +1446,51 @@ mod tests {
             .into_iter()
             .filter(|name| name != WORK_CORRECT_CAPABILITY)
             .collect()
+    }
+
+    /// The project assistant section teaches the tokens the hub's wake and brief messages and
+    /// its record fence carry, in the written AGENTS.md the engine reads.
+    #[test]
+    fn the_contract_teaches_the_project_assistant_tokens() {
+        let dir = TempDir::new();
+        let profile = MhcProfile::new(dir.path(), routed(&OWNER_ENV));
+        profile.prepare().unwrap();
+        let path = profile.instructions_path();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let header = "## Project assistant";
+        let start = written.find(header).expect("section is written");
+        let events = written.find("## Hub events").expect("events are written");
+        assert!(start > events);
+        let rest = &written[start..];
+        let end = rest[header.len()..].find("\n## ");
+        let section = &rest[..end.map_or(rest.len(), |at| header.len() + at)];
+        for token in [
+            "[PROJECT_WAKE]",
+            "[PROJECT_BRIEF]",
+            "ferryx-record",
+            "[blocker]",
+            "[risk]",
+            "[dependency]",
+            "[opportunity]",
+        ] {
+            assert!(section.contains(token), "missing token {token}");
+        }
+        // The record block teaches the kinds the hub's record store parses, not the finding
+        // line tags: a kind the store rejects would make every taught record block invalid.
+        let kinds = ["goal", "decision", "blocker", "risk", "note"];
+        for kind in kinds {
+            assert!(
+                crate::supervisor::project_record::Kind::parse(kind).is_ok(),
+                "record store must accept taught kind {kind}"
+            );
+        }
+        let kind_list = kinds.join("|");
+        assert!(
+            section.contains(&kind_list),
+            "missing record kind list {kind_list}"
+        );
+        eprintln!("--- SECTION BEGIN ---\n{section}\n--- SECTION END ---");
+        assert!(section.lines().count() < 45, "must be under 45 lines");
     }
 
     /// The contract teaches the inline check separator admission splits a requirement on.

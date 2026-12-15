@@ -17,7 +17,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 /// Applies cookies to the profile's open system webviews; returns how many webviews took them.
-pub type WebviewApply = Box<dyn Fn(&[cookie::Cookie<'static>]) -> Result<usize, String> + Send + Sync>;
+pub type WebviewApply =
+    Box<dyn Fn(&[cookie::Cookie<'static>]) -> Result<usize, String> + Send + Sync>;
 /// Tells a running Chromium engine to apply the staged file; false when none is running.
 pub type EngineNotify = Box<dyn Fn(&std::path::Path) -> bool + Send + Sync>;
 
@@ -70,7 +71,11 @@ pub fn imported_cookie(entry: &CookieEntry, now_unix: i64) -> Option<ImportedCoo
         name: name.to_string(),
         value: entry.value.clone(),
         domain: Some(host.to_string()),
-        path: if entry.path.starts_with('/') { entry.path.clone() } else { "/".to_string() },
+        path: if entry.path.starts_with('/') {
+            entry.path.clone()
+        } else {
+            "/".to_string()
+        },
         secure: entry.is_secure,
         http_only: entry.is_httponly,
         expires_unix,
@@ -97,7 +102,11 @@ fn staged(cookie: &ImportedCookie) -> StagedCookie {
 }
 
 impl CookieSink {
-    pub fn new(cef_cache_dir: Option<PathBuf>, notify_engine: EngineNotify, apply_webviews: WebviewApply) -> Self {
+    pub fn new(
+        cef_cache_dir: Option<PathBuf>,
+        notify_engine: EngineNotify,
+        apply_webviews: WebviewApply,
+    ) -> Self {
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -125,8 +134,13 @@ impl CookieSink {
         Ok(true)
     }
 
-    fn stage_for_engine(&self, dir: &std::path::Path, cookies: &[ImportedCookie]) -> Result<PathBuf, SinkError> {
-        std::fs::create_dir_all(dir).map_err(|error| SinkError::Failed(format!("{}: {error}", dir.display())))?;
+    fn stage_for_engine(
+        &self,
+        dir: &std::path::Path,
+        cookies: &[ImportedCookie],
+    ) -> Result<PathBuf, SinkError> {
+        std::fs::create_dir_all(dir)
+            .map_err(|error| SinkError::Failed(format!("{}: {error}", dir.display())))?;
         let path = dir.join(STAGED_COOKIES_FILE);
         // Append: a file from an earlier import that the engine has not applied yet stays valid.
         let mut options = std::fs::OpenOptions::new();
@@ -143,7 +157,9 @@ impl CookieSink {
         for line in cookies.iter().filter_map(|cookie| staged(cookie).to_line()) {
             writeln!(writer, "{line}").map_err(|error| SinkError::Failed(error.to_string()))?;
         }
-        writer.flush().map_err(|error| SinkError::Failed(error.to_string()))?;
+        writer
+            .flush()
+            .map_err(|error| SinkError::Failed(error.to_string()))?;
         Ok(path)
     }
 
@@ -204,8 +220,14 @@ mod tests {
 
     #[test]
     fn expired_nameless_and_hostless_cookies_are_not_importable() {
-        assert!(imported_cookie(&entry(".a.test", "sid", 0), 100).is_some(), "session cookie");
-        assert!(imported_cookie(&entry(".a.test", "sid", 99), 100).is_none(), "expired");
+        assert!(
+            imported_cookie(&entry(".a.test", "sid", 0), 100).is_some(),
+            "session cookie"
+        );
+        assert!(
+            imported_cookie(&entry(".a.test", "sid", 99), 100).is_none(),
+            "expired"
+        );
         assert!(imported_cookie(&entry("", "sid", 0), 100).is_none());
         assert!(imported_cookie(&entry(".a.test", " ", 0), 100).is_none());
         let kept = imported_cookie(&entry(".a.test", "sid", 200), 100).unwrap();
@@ -225,10 +247,13 @@ mod tests {
                 n.lock().push(path.to_path_buf());
                 true
             }),
-            Box::new(move |cookies: &[cookie::Cookie<'static>]| -> Result<usize, String> {
-                a.lock().extend(cookies.iter().map(|c| c.name().to_string()));
-                Ok(1)
-            }),
+            Box::new(
+                move |cookies: &[cookie::Cookie<'static>]| -> Result<usize, String> {
+                    a.lock()
+                        .extend(cookies.iter().map(|c| c.name().to_string()));
+                    Ok(1)
+                },
+            ),
         );
         let far = i64::from(i32::MAX);
         assert!(sink.add(&entry(".a.test", "sid", far)).unwrap());
@@ -251,7 +276,10 @@ mod tests {
         let text = std::fs::read_to_string(staged_path).unwrap();
         let parsed: Vec<StagedCookie> = text.lines().filter_map(StagedCookie::parse).collect();
         assert_eq!(parsed.len(), 1);
-        assert_eq!((parsed[0].domain.as_str(), parsed[0].name.as_str()), (".a.test", "sid"));
+        assert_eq!(
+            (parsed[0].domain.as_str(), parsed[0].name.as_str()),
+            (".a.test", "sid")
+        );
         assert_eq!(parsed[0].same_site, SameSite::Lax);
         assert_eq!(*applied.lock(), vec!["sid".to_string()]);
     }
@@ -273,9 +301,15 @@ mod tests {
     fn a_webview_failure_after_the_engine_has_the_cookies_is_a_partial_delivery() {
         let cache = tempfile::tempdir().unwrap();
         let failing = || -> WebviewApply {
-            Box::new(|_: &[cookie::Cookie<'static>]| -> Result<usize, String> { Err("webview gone".into()) })
+            Box::new(|_: &[cookie::Cookie<'static>]| -> Result<usize, String> {
+                Err("webview gone".into())
+            })
         };
-        let sink = CookieSink::new(Some(cache.path().to_path_buf()), Box::new(|_: &std::path::Path| false), failing());
+        let sink = CookieSink::new(
+            Some(cache.path().to_path_buf()),
+            Box::new(|_: &std::path::Path| false),
+            failing(),
+        );
         sink.add(&entry("a.test", "x", 0)).unwrap();
         let delivery = sink.finish().unwrap();
         assert!(delivery.staged_for_engine);

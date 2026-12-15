@@ -14,6 +14,7 @@ import { useToast } from "../ui/Toast";
 import * as api from "../../api";
 import { formatFileSize } from "../ui/utils";
 import { openExternalUrl } from "../../utils/openExternal";
+import { useClipboard } from "../../hooks/useClipboard";
 import { MAIL_ERROR_CODES, mailErrorCode, mailErrorMessage } from "../../mail_errors";
 
 /** The first address of a `mailto:` URL, or null. */
@@ -49,7 +50,16 @@ export function EmailBodyView({
 }: EmailBodyViewProps) {
   const { t } = useI18nTranslation();
   const confirm = useConfirm();
-  const { toast } = useToast();
+  const { toast, toastAction } = useToast();
+  const { copy } = useClipboard();
+  // The iframe click handler is bound once per body; read the latest toast/copy through a ref.
+  const notifyInsecureLinkRef = useRef<(href: string) => void>(() => undefined);
+  notifyInsecureLinkRef.current = (href: string) => {
+    toastAction("info", t("email.insecureLinkBlocked"), {
+      label: t("email.copyLink"),
+      onClick: () => void copy(href),
+    }, 8000);
+  };
   const {
     blockRemoteImages,
     blockTrackers,
@@ -171,8 +181,10 @@ export function EmailBodyView({
             else openExternalUrl(url.href);
             return;
           }
-          // https only (shared Ferryx policy, lib/externalLinks): plain http is refused.
+          // https only (shared Ferryx policy, lib/externalLinks): plain http is refused, and the
+          // reader says so (with the link to copy) instead of ignoring the click.
           if (url.protocol === "https:") openExternalUrl(url.href);
+          else if (url.protocol === "http:") notifyInsecureLinkRef.current(url.href);
         };
         iframe.contentDocument.addEventListener("click", clickHandler);
         iframe.contentDocument.addEventListener("auxclick", clickHandler);
@@ -291,10 +303,10 @@ export function EmailBodyView({
                 <div className="flex items-center gap-2 px-3 py-2">
                   <Paperclip className="h-4 w-4 shrink-0 text-muted-foreground" />
                   <div className="min-w-0 flex-1">
-                    <p className="break-words text-muted-foreground font-medium leading-snug">
+                    <p className="break-words font-medium leading-snug text-foreground">
                       {att.filename ?? "attachment"}
                     </p>
-                    <p className="text-[10px] text-muted-foreground/60">
+                    <p className="text-xs text-muted-foreground">
                       ({formatFileSize(att.size)})
                     </p>
                   </div>
@@ -358,9 +370,9 @@ export function EmailBodyView({
                           att.filename ?? "attachment",
                         );
                         await api.saveAttachment(capabilityToken);
-                        toast("success", `Saved ${att.filename ?? "attachment"}`);
+                        toast("success", t("email.attachmentSaved", { filename: att.filename ?? "attachment" }));
                       } catch (err) {
-                        toast("error", err instanceof Error ? err.message : "Failed to download attachment");
+                        toast("error", mailErrorMessage(err, t("email.downloadAttachmentFailed")));
                       }
                     }}
                     className="flex h-9 pointer-coarse:h-11 flex-1 items-center justify-center gap-1.5 text-xs text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"

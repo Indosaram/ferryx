@@ -128,7 +128,10 @@ fn verify(target: &SuspensionTarget, identity: &ProcessIdentity) -> Result<(), S
     if target.pid == 0
         || target.incarnation.is_empty()
         || target.started_at_unix_ms != Some(identity.started_at_unix_ms)
-        || identity.incarnation.as_ref().is_some_and(|value| value != &target.incarnation)
+        || identity
+            .incarnation
+            .as_ref()
+            .is_some_and(|value| value != &target.incarnation)
     {
         return Err(SuspensionError::IdentityMismatch { pid: target.pid });
     }
@@ -137,7 +140,11 @@ fn verify(target: &SuspensionTarget, identity: &ProcessIdentity) -> Result<(), S
 
 #[cfg(any(unix, test))]
 impl Ownership {
-    fn stop(&mut self, target: &SuspensionTarget, process: &impl Process) -> Result<ActuationReceipt, SuspensionError> {
+    fn stop(
+        &mut self,
+        target: &SuspensionTarget,
+        process: &impl Process,
+    ) -> Result<ActuationReceipt, SuspensionError> {
         let before = process.observe()?;
         verify(target, &before.identity)?;
         if before.stopped {
@@ -154,28 +161,43 @@ impl Ownership {
                 source: std::io::Error::other("stop was not observed on the verified identity"),
             });
         }
-        let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| SuspensionError::PlatformCallFailure {
-            operation: "timestamp stop",
-            source: std::io::Error::other(error),
-        })?;
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| SuspensionError::PlatformCallFailure {
+                operation: "timestamp stop",
+                source: std::io::Error::other(error),
+            })?;
         let receipt = ActuationReceipt {
             pid: target.pid,
             incarnation: target.incarnation.clone(),
             source: SuspensionSource::FerryxOwned,
-            actuated_at_unix_ms: elapsed.as_millis().try_into().map_err(|error| SuspensionError::PlatformCallFailure {
-                operation: "timestamp stop",
-                source: std::io::Error::other(error),
+            actuated_at_unix_ms: elapsed.as_millis().try_into().map_err(|error| {
+                SuspensionError::PlatformCallFailure {
+                    operation: "timestamp stop",
+                    source: std::io::Error::other(error),
+                }
             })?,
             // `Ownership::stop` returns only after re-observing the verified identity
             // in the stopped state, so this backend always carries the stronger one.
             stop_observed: true,
             guarantee: StopGuarantee::IdentityBoundObservedStop,
         };
-        self.stops.insert(target.pid, OwnedStop { target: target.clone(), identity: after.identity, receipt: receipt.clone() });
+        self.stops.insert(
+            target.pid,
+            OwnedStop {
+                target: target.clone(),
+                identity: after.identity,
+                receipt: receipt.clone(),
+            },
+        );
         Ok(receipt)
     }
 
-    fn classify(&mut self, target: &SuspensionTarget, process: &impl Process) -> Result<SuspensionSource, SuspensionError> {
+    fn classify(
+        &mut self,
+        target: &SuspensionTarget,
+        process: &impl Process,
+    ) -> Result<SuspensionSource, SuspensionError> {
         let observed = process.observe()?;
         verify(target, &observed.identity)?;
         if !observed.stopped {
@@ -183,7 +205,9 @@ impl Ownership {
             return Ok(SuspensionSource::Unknown);
         }
         match self.stops.get(&target.pid) {
-            Some(owned) if owned.target == *target && owned.identity == observed.identity => Ok(owned.receipt.source),
+            Some(owned) if owned.target == *target && owned.identity == observed.identity => {
+                Ok(owned.receipt.source)
+            }
             _ => {
                 self.stops.remove(&target.pid);
                 Ok(SuspensionSource::External)
@@ -191,7 +215,11 @@ impl Ownership {
         }
     }
 
-    fn resume(&mut self, target: &SuspensionTarget, process: &impl Process) -> Result<(), SuspensionError> {
+    fn resume(
+        &mut self,
+        target: &SuspensionTarget,
+        process: &impl Process,
+    ) -> Result<(), SuspensionError> {
         if self.classify(target, process)? != SuspensionSource::FerryxOwned {
             return Err(SuspensionError::NotOwned { pid: target.pid });
         }
@@ -207,31 +235,62 @@ fn ownership() -> &'static parking_lot::Mutex<Ownership> {
     OWNERSHIP.get_or_init(|| parking_lot::Mutex::new(Ownership::default()))
 }
 
-pub fn stop_for_owned_suspension(target: &SuspensionTarget) -> Result<ActuationReceipt, SuspensionError> {
+pub fn stop_for_owned_suspension(
+    target: &SuspensionTarget,
+) -> Result<ActuationReceipt, SuspensionError> {
     #[cfg(unix)]
-    { ownership().lock().stop(target, &unix::open(target)?) }
+    {
+        ownership().lock().stop(target, &unix::open(target)?)
+    }
     #[cfg(windows)]
-    { windows::stop_for_owned_suspension(target) }
+    {
+        windows::stop_for_owned_suspension(target)
+    }
     #[cfg(not(any(unix, windows)))]
-    { let _ = target; Err(SuspensionError::UnsupportedPlatform("no suspension backend")) }
+    {
+        let _ = target;
+        Err(SuspensionError::UnsupportedPlatform(
+            "no suspension backend",
+        ))
+    }
 }
 
-pub fn classify_stop_source(target: &SuspensionTarget) -> Result<SuspensionSource, SuspensionError> {
+pub fn classify_stop_source(
+    target: &SuspensionTarget,
+) -> Result<SuspensionSource, SuspensionError> {
     #[cfg(unix)]
-    { ownership().lock().classify(target, &unix::open(target)?) }
+    {
+        ownership().lock().classify(target, &unix::open(target)?)
+    }
     #[cfg(windows)]
-    { windows::classify_stop_source(target) }
+    {
+        windows::classify_stop_source(target)
+    }
     #[cfg(not(any(unix, windows)))]
-    { let _ = target; Err(SuspensionError::UnsupportedPlatform("no suspension backend")) }
+    {
+        let _ = target;
+        Err(SuspensionError::UnsupportedPlatform(
+            "no suspension backend",
+        ))
+    }
 }
 
 pub fn resume_owned(target: &SuspensionTarget) -> Result<(), SuspensionError> {
     #[cfg(unix)]
-    { ownership().lock().resume(target, &unix::open(target)?) }
+    {
+        ownership().lock().resume(target, &unix::open(target)?)
+    }
     #[cfg(windows)]
-    { windows::resume_owned(target) }
+    {
+        windows::resume_owned(target)
+    }
     #[cfg(not(any(unix, windows)))]
-    { let _ = target; Err(SuspensionError::UnsupportedPlatform("no suspension backend")) }
+    {
+        let _ = target;
+        Err(SuspensionError::UnsupportedPlatform(
+            "no suspension backend",
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -248,10 +307,22 @@ mod tests {
     }
     impl Process for FakeProcess {
         fn observe(&self) -> Result<Observation, SuspensionError> {
-            Ok(Observation { identity: ProcessIdentity { started_at_unix_ms: self.start.get(), start_token: self.start.get(), incarnation: Some("pane-a".into()) }, stopped: self.stopped.get() })
+            Ok(Observation {
+                identity: ProcessIdentity {
+                    started_at_unix_ms: self.start.get(),
+                    start_token: self.start.get(),
+                    incarnation: Some("pane-a".into()),
+                },
+                stopped: self.stopped.get(),
+            })
         }
         fn stop(&self) -> Result<(), SuspensionError> {
-            if self.fail_stop { return Err(SuspensionError::PlatformCallFailure { operation: "fake stop", source: std::io::Error::from_raw_os_error(1) }); }
+            if self.fail_stop {
+                return Err(SuspensionError::PlatformCallFailure {
+                    operation: "fake stop",
+                    source: std::io::Error::from_raw_os_error(1),
+                });
+            }
             self.stopped.set(self.acknowledge);
             Ok(())
         }
@@ -261,8 +332,22 @@ mod tests {
             Ok(())
         }
     }
-    fn target() -> SuspensionTarget { SuspensionTarget { pid: 42, incarnation: "pane-a".into(), started_at_unix_ms: Some(100) } }
-    fn process() -> FakeProcess { FakeProcess { start: Cell::new(100), stopped: Cell::new(false), fail_stop: false, acknowledge: true, resumes: Cell::new(0) } }
+    fn target() -> SuspensionTarget {
+        SuspensionTarget {
+            pid: 42,
+            incarnation: "pane-a".into(),
+            started_at_unix_ms: Some(100),
+        }
+    }
+    fn process() -> FakeProcess {
+        FakeProcess {
+            start: Cell::new(100),
+            stopped: Cell::new(false),
+            fail_stop: false,
+            acknowledge: true,
+            resumes: Cell::new(0),
+        }
+    }
 
     #[test]
     fn receipt_requires_successful_acknowledged_actuation() {
@@ -280,7 +365,10 @@ mod tests {
         assert_eq!(receipt.source, SuspensionSource::FerryxOwned);
         assert!(receipt.stop_observed);
         assert_eq!(receipt.guarantee, StopGuarantee::IdentityBoundObservedStop);
-        assert_eq!(ledger.classify(&target(), &process).expect("classify"), SuspensionSource::FerryxOwned);
+        assert_eq!(
+            ledger.classify(&target(), &process).expect("classify"),
+            SuspensionSource::FerryxOwned
+        );
         ledger.resume(&target(), &process).expect("owned resume");
         assert_eq!(process.resumes.get(), 1);
     }
@@ -291,12 +379,23 @@ mod tests {
         let process = process();
         ledger.stop(&target(), &process).expect("stop");
         process.start.set(200);
-        assert!(matches!(ledger.classify(&target(), &process), Err(SuspensionError::IdentityMismatch { .. })));
+        assert!(matches!(
+            ledger.classify(&target(), &process),
+            Err(SuspensionError::IdentityMismatch { .. })
+        ));
         let mut replacement = target();
         replacement.started_at_unix_ms = Some(200);
-        assert_eq!(ledger.classify(&replacement, &process).expect("replacement"), SuspensionSource::External);
+        assert_eq!(
+            ledger
+                .classify(&replacement, &process)
+                .expect("replacement"),
+            SuspensionSource::External
+        );
         replacement.incarnation = "pane-b".into();
-        assert!(matches!(ledger.classify(&replacement, &process), Err(SuspensionError::IdentityMismatch { .. })));
+        assert!(matches!(
+            ledger.classify(&replacement, &process),
+            Err(SuspensionError::IdentityMismatch { .. })
+        ));
     }
 
     #[test]
@@ -304,9 +403,18 @@ mod tests {
         let mut ledger = Ownership::default();
         let process = process();
         process.stopped.set(true);
-        assert_eq!(ledger.classify(&target(), &process).expect("external"), SuspensionSource::External);
-        assert!(matches!(ledger.stop(&target(), &process), Err(SuspensionError::NotOwned { .. })));
-        assert!(matches!(ledger.resume(&target(), &process), Err(SuspensionError::NotOwned { .. })));
+        assert_eq!(
+            ledger.classify(&target(), &process).expect("external"),
+            SuspensionSource::External
+        );
+        assert!(matches!(
+            ledger.stop(&target(), &process),
+            Err(SuspensionError::NotOwned { .. })
+        ));
+        assert!(matches!(
+            ledger.resume(&target(), &process),
+            Err(SuspensionError::NotOwned { .. })
+        ));
         assert_eq!(process.resumes.get(), 0);
     }
 
@@ -316,7 +424,10 @@ mod tests {
         let process = process();
         ledger.stop(&target(), &process).expect("stop");
         process.start.set(200);
-        assert!(matches!(ledger.resume(&target(), &process), Err(SuspensionError::IdentityMismatch { .. })));
+        assert!(matches!(
+            ledger.resume(&target(), &process),
+            Err(SuspensionError::IdentityMismatch { .. })
+        ));
         assert_eq!(process.resumes.get(), 0);
     }
 
@@ -326,8 +437,14 @@ mod tests {
         let process = process();
         ledger.stop(&target(), &process).expect("stop");
         process.stopped.set(false);
-        assert_eq!(ledger.classify(&target(), &process).expect("running"), SuspensionSource::Unknown);
+        assert_eq!(
+            ledger.classify(&target(), &process).expect("running"),
+            SuspensionSource::Unknown
+        );
         process.stopped.set(true);
-        assert_eq!(ledger.classify(&target(), &process).expect("restopped"), SuspensionSource::External);
+        assert_eq!(
+            ledger.classify(&target(), &process).expect("restopped"),
+            SuspensionSource::External
+        );
     }
 }

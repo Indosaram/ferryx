@@ -16,7 +16,9 @@
 use regex::Regex;
 use std::sync::OnceLock;
 
-use super::prompts::{bare_screen_lines, raw_screen_lines, ReferencePromptFamily, ScreenPromptCard};
+use super::prompts::{
+    bare_screen_lines, raw_screen_lines, ReferencePromptFamily, ScreenPromptCard,
+};
 use super::types::{ReferenceKeyStep, ReferencePrompt, ReferencePromptKind};
 
 /// The registry id this family reads.
@@ -40,7 +42,10 @@ pub fn cursor_reads_agent(agent: &str) -> bool {
 
 /// The frozen detector shape.
 pub fn detect_reference_cursor_prompt(agent: &str, screen: &str) -> Option<ReferencePrompt> {
-    cursor_reads_agent(agent).then(|| parse_cursor_prompt(screen)).flatten().map(|card| card.prompt)
+    cursor_reads_agent(agent)
+        .then(|| parse_cursor_prompt(screen))
+        .flatten()
+        .map(|card| card.prompt)
 }
 
 /// The keys a row's printed key text names, or `None` for text the card has never shown.
@@ -67,7 +72,11 @@ pub fn parse_cursor_prompt(screen: &str) -> Option<ScreenPromptCard> {
         .iter()
         .filter_map(|line| {
             let captures = row_re().captures(line)?;
-            Some((captures.get(1).is_some(), captures[2].to_string(), captures[3].to_string()))
+            Some((
+                captures.get(1).is_some(),
+                captures[2].to_string(),
+                captures[3].to_string(),
+            ))
         })
         .collect();
     if rows.len() < 2 || rows.iter().filter(|row| row.0).count() != 1 {
@@ -115,7 +124,10 @@ mod tests {
     const RUNNING: &str = include_str!("fixtures/cursor/prompt/running.screen");
 
     fn pick(index: u32) -> ReferencePromptAnswer {
-        ReferencePromptAnswer { option_index: Some(index), ..Default::default() }
+        ReferencePromptAnswer {
+            option_index: Some(index),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -129,7 +141,12 @@ mod tests {
             card.prompt.body.as_deref(),
             Some("$  touch probe.txt in .\nNot in allowlist: touch")
         );
-        let labels: Vec<&str> = card.prompt.options.iter().map(|o| o.label.as_str()).collect();
+        let labels: Vec<&str> = card
+            .prompt
+            .options
+            .iter()
+            .map(|o| o.label.as_str())
+            .collect();
         assert_eq!(
             labels,
             vec![
@@ -139,14 +156,27 @@ mod tests {
                 "Skip & tell the agent what to do instead",
             ]
         );
-        assert_eq!(card.selected_index, Some(0), "the `→` row is the highlighted one");
-        assert_eq!(card.answer_steps(&pick(0)).unwrap(), vec![ReferenceKeyStep::typed("y")]);
-        assert_eq!(card.answer_steps(&pick(1)).unwrap(), vec![ReferenceKeyStep::keys(["tab"])]);
+        assert_eq!(
+            card.selected_index,
+            Some(0),
+            "the `→` row is the highlighted one"
+        );
+        assert_eq!(
+            card.answer_steps(&pick(0)).unwrap(),
+            vec![ReferenceKeyStep::typed("y")]
+        );
+        assert_eq!(
+            card.answer_steps(&pick(1)).unwrap(),
+            vec![ReferenceKeyStep::keys(["tab"])]
+        );
         assert_eq!(
             card.answer_steps(&pick(2)).unwrap(),
             vec![ReferenceKeyStep::keys(["shift+tab"])]
         );
-        assert_eq!(card.answer_steps(&pick(3)).unwrap(), vec![ReferenceKeyStep::typed("n")]);
+        assert_eq!(
+            card.answer_steps(&pick(3)).unwrap(),
+            vec![ReferenceKeyStep::typed("n")]
+        );
         assert!(card.answer_steps(&pick(4)).is_err());
     }
 
@@ -163,7 +193,10 @@ mod tests {
     #[test]
     fn cursor_card_is_reached_through_the_chain_for_both_registry_names() {
         for agent in ["cursor", "cursor-agent"] {
-            assert_eq!(ReferencePromptFamily::of_agent(agent), Some(ReferencePromptFamily::Cursor));
+            assert_eq!(
+                ReferencePromptFamily::of_agent(agent),
+                Some(ReferencePromptFamily::Cursor)
+            );
             let card = detect_reference_prompt_card_in_session(
                 agent,
                 APPROVAL,
@@ -171,10 +204,12 @@ mod tests {
             )
             .unwrap_or_else(|| panic!("{agent}: the captured card is read through the chain"));
             assert_eq!(card.family(), ReferencePromptFamily::Cursor);
-            assert!(
-                detect_reference_prompt_card_in_session(agent, IDLE, &ReferencePromptSession::default())
-                    .is_none()
-            );
+            assert!(detect_reference_prompt_card_in_session(
+                agent,
+                IDLE,
+                &ReferencePromptSession::default()
+            )
+            .is_none());
         }
     }
 }

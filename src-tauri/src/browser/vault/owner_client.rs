@@ -44,7 +44,9 @@ pub struct DaemonOwner {
 impl DaemonOwner {
     #[must_use]
     pub fn new() -> Self {
-        Self { socket: crate::daemon::client::DaemonClient::resolve_default_socket_path() }
+        Self {
+            socket: crate::daemon::client::DaemonClient::resolve_default_socket_path(),
+        }
     }
 }
 
@@ -83,8 +85,12 @@ fn owner_error(error: OwnerCallError) -> VaultError {
 /// Maps a broker or daemon wire error code to the browser vault's error.
 pub(crate) fn wire_error(code: &str, message: String) -> VaultError {
     match code {
-        "PRESENCE_DENIED" | "PRESENCE_TIMEOUT" | "PRESENCE_UNAVAILABLE" | "PRESENCE_FAILED"
-        | "DENIED" | "REJECTED" => VaultError::PresenceRefused(message),
+        "PRESENCE_DENIED"
+        | "PRESENCE_TIMEOUT"
+        | "PRESENCE_UNAVAILABLE"
+        | "PRESENCE_FAILED"
+        | "DENIED"
+        | "REJECTED" => VaultError::PresenceRefused(message),
         "BAD_REQUEST" => VaultError::InvalidArgument(message),
         "STORE_FAILED" => VaultError::Corrupted(message),
         _ => VaultError::Unavailable(format!("{code}: {message}")),
@@ -113,8 +119,9 @@ struct OwnerItem {
 /// Every live login with a browser-fillable origin. Needs no presence.
 pub(crate) fn list_logins(owner: &dyn OwnerTransport) -> Result<Vec<OwnerLogin>, VaultError> {
     let reply = owner.call("items.list", json!({}))?;
-    let items: Vec<OwnerItem> = serde_json::from_value(reply)
-        .map_err(|error| VaultError::Corrupted(format!("broker item list is malformed: {error}")))?;
+    let items: Vec<OwnerItem> = serde_json::from_value(reply).map_err(|error| {
+        VaultError::Corrupted(format!("broker item list is malformed: {error}"))
+    })?;
     Ok(items
         .into_iter()
         .filter(|item| item.kind == LOGIN_KIND)
@@ -122,17 +129,27 @@ pub(crate) fn list_logins(owner: &dyn OwnerTransport) -> Result<Vec<OwnerLogin>,
             // A login whose origin is no exact web origin (an API host, an SSH target) is a
             // vault item the browser cannot fill, not damage.
             let origin = canonicalize_origin(item.origin.as_deref()?).ok()?;
-            Some(OwnerLogin { id: item.id, origin, username: item.title, version: item.version })
+            Some(OwnerLogin {
+                id: item.id,
+                origin,
+                username: item.title,
+                version: item.version,
+            })
         })
         .collect())
 }
 
 /// The login's password, after the broker's presence confirmation.
-pub(crate) fn reveal(owner: &dyn OwnerTransport, id: &str) -> Result<Zeroizing<String>, VaultError> {
+pub(crate) fn reveal(
+    owner: &dyn OwnerTransport,
+    id: &str,
+) -> Result<Zeroizing<String>, VaultError> {
     let mut reply = owner.call("reveal", json!({ "id": id }))?;
     match reply.get_mut("secret").map(Value::take) {
         Some(Value::String(secret)) => Ok(Zeroizing::new(secret)),
-        _ => Err(VaultError::Corrupted("broker reveal reply has no secret".into())),
+        _ => Err(VaultError::Corrupted(
+            "broker reveal reply has no secret".into(),
+        )),
     }
 }
 
@@ -143,24 +160,38 @@ pub(crate) fn redeem_browser_fill(
     item_id: &str,
     origin: &str,
 ) -> Result<Zeroizing<String>, VaultError> {
-    let mut reply = owner.call("lease.redeem_browser_fill", json!({
-        "lease_id": lease_id, "item_id": item_id, "origin": origin,
-    }))?;
+    let mut reply = owner.call(
+        "lease.redeem_browser_fill",
+        json!({
+            "lease_id": lease_id, "item_id": item_id, "origin": origin,
+        }),
+    )?;
     match reply.get_mut("secret").map(Value::take) {
         Some(Value::String(secret)) => Ok(Zeroizing::new(secret)),
-        _ => Err(VaultError::Corrupted("broker redemption reply has no secret".into())),
+        _ => Err(VaultError::Corrupted(
+            "broker redemption reply has no secret".into(),
+        )),
     }
 }
 
 pub(crate) fn issue_browser_fill(
-    owner: &dyn OwnerTransport, item_id: &str, origin: &str, principal: &str,
+    owner: &dyn OwnerTransport,
+    item_id: &str,
+    origin: &str,
+    principal: &str,
 ) -> Result<String, VaultError> {
-    let reply = owner.call("lease.issue", json!({
-        "item": item_id, "principal": principal,
-        "purpose": { "kind": "browser_fill", "origin": origin },
-        "ttl_seconds": 60, "max_uses": 1,
-    }))?;
-    reply.get("lease_id").and_then(Value::as_str).map(str::to_owned)
+    let reply = owner.call(
+        "lease.issue",
+        json!({
+            "item": item_id, "principal": principal,
+            "purpose": { "kind": "browser_fill", "origin": origin },
+            "ttl_seconds": 60, "max_uses": 1,
+        }),
+    )?;
+    reply
+        .get("lease_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
         .ok_or_else(|| VaultError::Corrupted("broker lease reply has no lease id".into()))
 }
 
@@ -180,7 +211,10 @@ fn login_params(id: Option<&str>, login: NewLogin<'_>) -> Value {
 }
 
 /// Adds one login and returns its new item id.
-pub(crate) fn add_login(owner: &dyn OwnerTransport, login: NewLogin<'_>) -> Result<String, VaultError> {
+pub(crate) fn add_login(
+    owner: &dyn OwnerTransport,
+    login: NewLogin<'_>,
+) -> Result<String, VaultError> {
     let reply = owner.call("item.add", login_params(None, login))?;
     reply
         .get("id")
@@ -195,7 +229,9 @@ pub(crate) fn update_login(
     id: &str,
     login: NewLogin<'_>,
 ) -> Result<(), VaultError> {
-    owner.call("item.update", login_params(Some(id), login)).map(|_| ())
+    owner
+        .call("item.update", login_params(Some(id), login))
+        .map(|_| ())
 }
 
 pub(crate) fn delete_login(owner: &dyn OwnerTransport, id: &str) -> Result<(), VaultError> {
@@ -254,5 +290,8 @@ pub(crate) fn import_logins(
             .and_then(|value| usize::try_from(value).ok())
             .ok_or_else(|| VaultError::Corrupted(format!("broker import reply has no {field}")))
     };
-    Ok(ImportCounts { imported: count("imported")?, skipped_duplicates: count("skipped_duplicates")? })
+    Ok(ImportCounts {
+        imported: count("imported")?,
+        skipped_duplicates: count("skipped_duplicates")?,
+    })
 }

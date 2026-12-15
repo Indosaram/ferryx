@@ -4,11 +4,10 @@ use std::ffi::{c_int, c_void};
 
 use super::types::{
     GhosttyAllocator, GhosttyCell, GhosttyFormatter, GhosttyFormatterTerminalOptions,
-    GhosttyGridRef, GhosttyKeyEncoder, GhosttyKeyEvent,
-    GhosttyMouseEncoder, GhosttyMouseEvent, GhosttyMousePosition, GhosttyPoint,
-    GhosttyPointCoordinate, GhosttyRenderState, GhosttyRenderStateRowCells,
-    GhosttyRenderStateRowIterator, GhosttyRow, GhosttySelection, GhosttySelectionGesture,
-    GhosttySelectionGestureEvent, GhosttySnapshotDecoder, GhosttyTerminal,
+    GhosttyGridRef, GhosttyKeyEncoder, GhosttyKeyEvent, GhosttyMouseEncoder, GhosttyMouseEvent,
+    GhosttyMousePosition, GhosttyPoint, GhosttyPointCoordinate, GhosttyRenderState,
+    GhosttyRenderStateRowCells, GhosttyRenderStateRowIterator, GhosttyRow, GhosttySelection,
+    GhosttySelectionGesture, GhosttySelectionGestureEvent, GhosttySnapshotDecoder, GhosttyTerminal,
     GhosttyTerminalScrollViewport, GhosttyTerminalSelectLineOptions,
     GhosttyTerminalSelectWordOptions, GhosttyTerminalSelectionFormatOptions, GhosttyWriter,
 };
@@ -95,7 +94,8 @@ extern "C" {
         buf_len: usize,
         out_len: *mut usize,
     ) -> c_int;
-    pub fn ghostty_grid_ref_row(grid_ref: *const GhosttyGridRef, out_row: *mut GhosttyRow) -> c_int;
+    pub fn ghostty_grid_ref_row(grid_ref: *const GhosttyGridRef, out_row: *mut GhosttyRow)
+        -> c_int;
     pub fn ghostty_row_get(row: GhosttyRow, data: c_int, out: *mut c_void) -> c_int;
 
     pub fn ghostty_terminal_select_all(
@@ -288,10 +288,7 @@ extern "C" {
     ) -> c_int;
 
     // Snapshot encode and decode APIs matching `ghostty/vt/snapshot.h`.
-    pub fn ghostty_snapshot_encode(
-        terminal: GhosttyTerminal,
-        writer: GhosttyWriter,
-    ) -> c_int;
+    pub fn ghostty_snapshot_encode(terminal: GhosttyTerminal, writer: GhosttyWriter) -> c_int;
     pub fn ghostty_snapshot_encode_buf(
         terminal: GhosttyTerminal,
         buf: *mut u8,
@@ -325,6 +322,5 @@ extern "C" {
         data: c_int,
         out: *mut c_void,
     ) -> c_int;
-
 
 }

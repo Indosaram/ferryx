@@ -94,15 +94,21 @@ it.each(["local refresh", "Gmail refresh", "duplicate", "quick add"])(
   },
 );
 
-it.each(["d", "c", "e"])("R-9 uses current Cmd-click selection for %s", async key => {
+it.each(["Delete", "d", "c", "e"])("R-9 uses current Cmd-click selection for %s", async key => {
   const onSelectEvent = vi.fn();
   await act(async () => { render(<CalendarGrid accountId="acc" onSelectEvent={onSelectEvent} onCreateEvent={vi.fn()} />); });
   fireEvent.click(screen.getByRole("button", { name: "one" }), { metaKey: true });
   fireEvent.click(screen.getByRole("button", { name: "two" }), { metaKey: true });
   await act(async () => { fireEvent.keyDown(document.body, { key }); });
-  if (key === "d") {
+  if (key === "Delete") {
+    // Delete removes the whole selection and leaves the view alone.
+    expect(screen.queryByRole("button", { name: "one" })).toBeNull();
     expect(screen.queryByRole("button", { name: "two" })).toBeNull();
     expect(screen.getByTestId("calendar").getAttribute("data-view")).toBe("month");
+  } else if (key === "d") {
+    // D only ever switches to Day view, even with events selected.
+    expect(screen.getByRole("button", { name: "two" })).toBeInTheDocument();
+    expect(screen.getByTestId("calendar").getAttribute("data-view")).toBe("day");
   } else if (key === "c") {
     expect(api.duplicateCalendarEvent).toHaveBeenCalledWith("two");
   } else {

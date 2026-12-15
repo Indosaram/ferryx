@@ -655,10 +655,6 @@ describe("revision 3 wire contract", () => {
               kind: "taskResult",
               tasks: [{ id: "task-1", title: "audit", status: "running", result: "live", parentCallId: "call-9" }],
             },
-            {
-              kind: "diff",
-              patch: { ref: "patch-1", byteLength: 12, digest: "def", truncated: true },
-            },
           ],
         },
       ],
@@ -722,7 +718,6 @@ describe("revision 3 wire contract", () => {
       nativeBody({ turns: [{ role: "assistant", parts: [{ kind: "tool", name: "read", summary: "s", input: "i", output: "o", status: "pending" }] }] }),
       nativeBody({ turns: [{ role: "assistant", parts: [{ kind: "tool", name: "read", summary: "s", input: "i", output: "o", status: "mystery" }] }] }),
       nativeBody({ turns: [{ role: "assistant", parts: [{ kind: "taskResult", tasks: [{ id: "t", title: "t", status: "unknown", result: "x" }] }] }] }),
-      nativeBody({ turns: [{ role: "assistant", parts: [{ kind: "diff" }] }] }),
       nativeBody({ turns: [{ role: "assistant", meta: { provider: "not-a-provider" }, parts: [] }] }),
       nativeBody({ turns: [{ role: "assistant", meta: { provider: "claude", usage: { inputTokens: 1.5 } }, parts: [] }] }),
       nativeBody({ composer: { models: { current: null, choices: [], apply: "guess" }, options: [], slashCommands: [], followUp: { queue: false, steer: false } } }),

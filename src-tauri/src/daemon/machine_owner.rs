@@ -104,12 +104,15 @@ impl DaemonSessionService {
     ) -> Option<(String, Option<crate::worktree::model::WorktreeIdentity>)> {
         let catalog = self.workspace_service.catalog().ok()?;
         let real_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-        let linked_main_root =
-            crate::worktree::manager::linked_worktree_main_repo_root(&real_cwd);
-        let mut best: Option<(usize, String, Option<crate::worktree::model::WorktreeIdentity>)> = None;
+        let linked_main_root = crate::worktree::manager::linked_worktree_main_repo_root(&real_cwd);
+        let mut best: Option<(
+            usize,
+            String,
+            Option<crate::worktree::model::WorktreeIdentity>,
+        )> = None;
         for (workspace_id, row) in catalog.workspaces.iter() {
-            let root = std::fs::canonicalize(&row.repo_root)
-                .unwrap_or_else(|_| row.repo_root.clone());
+            let root =
+                std::fs::canonicalize(&row.repo_root).unwrap_or_else(|_| row.repo_root.clone());
             if linked_main_root.as_deref() == Some(root.as_path()) {
                 let verified = crate::worktree::WorktreeManager::try_new(root.clone())
                     .ok()
@@ -175,14 +178,14 @@ impl DaemonSessionService {
                         };
                         let repo_root = row.repo_root.clone();
                         drop(catalog);
-                        let actual_cwd = self
-                            .terminal_service
-                            .get_session(&session_id)
-                            .and_then(|pty| {
-                                pty.worktree_path().or_else(|| {
-                                    pty.pid().and_then(crate::ipc::terminal::process_cwd)
-                                })
-                            });
+                        let actual_cwd =
+                            self.terminal_service
+                                .get_session(&session_id)
+                                .and_then(|pty| {
+                                    pty.worktree_path().or_else(|| {
+                                        pty.pid().and_then(crate::ipc::terminal::process_cwd)
+                                    })
+                                });
                         let cwd = actual_cwd.unwrap_or_else(|| repo_root.clone());
                         let worktree =
                             Self::managed_worktree_for_path(&workspace_id, &repo_root, &cwd);
@@ -193,9 +196,9 @@ impl DaemonSessionService {
                     let Some(pty) = self.terminal_service.get_session(&session_id) else {
                         continue;
                     };
-                    let path = pty.worktree_path().or_else(|| {
-                        pty.pid().and_then(crate::ipc::terminal::process_cwd)
-                    });
+                    let path = pty
+                        .worktree_path()
+                        .or_else(|| pty.pid().and_then(crate::ipc::terminal::process_cwd));
                     let Some(path) = path else {
                         continue;
                     };
@@ -288,7 +291,8 @@ impl DaemonSessionService {
                             if sessions.iter().any(|s| s.target.session_id == session_id) {
                                 continue;
                             }
-                            match service.project_desktop_gui_session(&session_id, epoch, &catalog) {
+                            match service.project_desktop_gui_session(&session_id, epoch, &catalog)
+                            {
                                 Ok(desktop_session) => sessions.push(desktop_session),
                                 Err(err) if err == "MACHINE_SERVICE_UNAVAILABLE" => {
                                     completeness = Completeness::Partial;

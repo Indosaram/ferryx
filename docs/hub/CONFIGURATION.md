@@ -60,9 +60,17 @@ environment nor the env file sets them. Edit a setting and restart the daemon to
 
 ## Models
 
+The hub chooses no model. Every turn runs on mhc's configuration: its default model, its retry
+model fallback (`retry.modelFallback` and `fallbackChains` in `~/.omo/agent/settings.json`), and
+`--model` only for a cron job with an explicit `model_override` (also exported to its scripts as
+`FERRYX_CRON_MODEL`, which is unset otherwise). Change models with mhc (`/model`, or its
+settings file). `ferryx hub setup` asks mhc which default model it resolves and shows it with the
+fallback chain. The retired keys `OMON_DEFAULT_MODEL`, `OMON_BACKGROUND_MODEL`,
+`OMON_MODEL_SMALL`, `OMON_OMO_FALLBACK_MODEL` and `FERRYX_HUB_MHC_[BACKGROUND_]PROVIDER`/`MODEL`
+are ignored; setup lists any still in the env file, and `ferryx hub env import` skips them.
+
 | Setting | Default | When unset |
 |---|---|---|
-| `OMON_BACKGROUND_MODEL` | none | `provider/model` for every turn the hub starts by itself: cron agent jobs, lane events outside the owner DM, judge fallback and kibitzer turns, and the retry after a failed turn. Unset (or blank) means those turns run on the session's or engine's default model. No model is built in. It never picks the model of a supervisor engine role: those run on the conversation model unless `FERRYX_HUB_MHC_BACKGROUND_PROVIDER` + `FERRYX_HUB_MHC_BACKGROUND_MODEL` are set ([unified cutover](../supervisor/unified-cutover.md#per-role-models-and-the-nudge-threshold)). |
 | `FERRYX_HUB_OWNER_MEMORY_DIGEST_HOURS` | 6 | Least hours (1-168) between two owner-memory digests: the one engine turn that learns the queued owner messages ([owner-memory digest](../supervisor/unified-cutover.md#owner-messages-and-the-owner-memory-digest)). |
 | `FERRYX_HUB_OWNER_MEMORY_DIGESTS_PER_DAY` | 4 | Most owner-memory digests per UTC day (0-24); 0 turns them off. Nothing queued means no digest and no engine call. |
 | `FERRYX_HUB_MHC_DAILY_TURN_BUDGET` | none | An optional positive daily budget for supervisor engine turns. Unset means no budget. |

@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 pub const ZOOM_MIN: f64 = 0.25;
 pub const ZOOM_MAX: f64 = 5.0;
 /// The zoom steps Cmd/Ctrl +/- walk through, as Chrome does.
-pub const ZOOM_STEPS: [f64; 15] =
-    [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 3.0, 5.0];
+pub const ZOOM_STEPS: [f64; 15] = [
+    0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 3.0, 5.0,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,14 +74,18 @@ impl SiteZoomStore {
 
     /// Remembers `zoom` for the page's site; returns false when the page has no site.
     pub fn set(&mut self, url: &str, zoom: f64) -> bool {
-        let Some(key) = zoom_site_key(url) else { return false };
+        let Some(key) = zoom_site_key(url) else {
+            return false;
+        };
         let zoom = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
         if (zoom - 1.0).abs() < 1e-6 {
             self.sites.remove(&key);
         } else {
             self.sites.insert(key, zoom);
             while self.sites.len() > SITE_ZOOM_CAP {
-                let Some(first) = self.sites.keys().next().cloned() else { break };
+                let Some(first) = self.sites.keys().next().cloned() else {
+                    break;
+                };
                 self.sites.remove(&first);
             }
         }
@@ -127,8 +132,8 @@ impl SiteZoomStore {
 
 /// Device names Windows reserves in every directory, with any extension.
 const WINDOWS_RESERVED_NAMES: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1",
-    "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
 /// A file name a page suggested, reduced to one safe path component.
@@ -136,15 +141,32 @@ pub fn safe_file_name(suggested: &str) -> String {
     let base = suggested.rsplit(['/', '\\']).next().unwrap_or_default();
     let cleaned: String = base
         .chars()
-        .map(|ch| if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { ch })
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                ch
+            }
+        })
         .collect();
-    let cleaned = cleaned.trim().trim_start_matches('.').trim_end_matches(['.', ' ']).to_string();
+    let cleaned = cleaned
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(['.', ' '])
+        .to_string();
     if cleaned.is_empty() {
         return "download".to_string();
     }
     // On every OS: the file may sync to a Windows machine.
-    let stem = cleaned.split('.').next().unwrap_or_default().trim_end_matches(' ');
-    if WINDOWS_RESERVED_NAMES.iter().any(|name| stem.eq_ignore_ascii_case(name)) {
+    let stem = cleaned
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    if WINDOWS_RESERVED_NAMES
+        .iter()
+        .any(|name| stem.eq_ignore_ascii_case(name))
+    {
         format!("_{cleaned}")
     } else {
         cleaned
@@ -153,7 +175,11 @@ pub fn safe_file_name(suggested: &str) -> String {
 
 /// Where a download lands without asking: `dir/name`, or `name (1).ext`, `name (2).ext`... when
 /// taken. `exists` is injected so the rule is testable; callers pass `Path::exists`.
-pub fn unique_download_path(dir: &Path, suggested: &str, exists: impl Fn(&Path) -> bool) -> PathBuf {
+pub fn unique_download_path(
+    dir: &Path,
+    suggested: &str,
+    exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
     let name = safe_file_name(suggested);
     let candidate = dir.join(&name);
     if !exists(&candidate) {
@@ -176,7 +202,10 @@ pub fn accept_extensions(accept: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push = |ext: &str| {
         let ext = ext.trim_start_matches('.').to_ascii_lowercase();
-        if !ext.is_empty() && ext.chars().all(|ch| ch.is_ascii_alphanumeric()) && !out.contains(&ext) {
+        if !ext.is_empty()
+            && ext.chars().all(|ch| ch.is_ascii_alphanumeric())
+            && !out.contains(&ext)
+        {
             out.push(ext);
         }
     };
@@ -252,7 +281,10 @@ pub enum PageNotificationAction {
     /// Answer the shim with this permission state (`granted`/`denied`/`default`).
     Answer(ferryx_browser_engine_protocol::PagePermission),
     /// Show a Ferryx notification.
-    Show { title: String, body: String },
+    Show {
+        title: String,
+        body: String,
+    },
     Ignore,
 }
 
@@ -290,15 +322,25 @@ pub fn page_notification_action(
     };
     match message {
         // A request while undecided stays pending: the policy answers when the user does.
-        PageNotificationMessage::Request if decision == SitePermissionDecision::Ask => PageNotificationAction::Ignore,
+        PageNotificationMessage::Request if decision == SitePermissionDecision::Ask => {
+            PageNotificationAction::Ignore
+        }
         PageNotificationMessage::Request => PageNotificationAction::Answer(state),
-        PageNotificationMessage::Show { title, body, .. } if decision == SitePermissionDecision::Granted => {
-            let host = url::Url::parse(url).ok().and_then(|parsed| parsed.host_str().map(str::to_string));
+        PageNotificationMessage::Show { title, body, .. }
+            if decision == SitePermissionDecision::Granted =>
+        {
+            let host = url::Url::parse(url)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(str::to_string));
             let title = crate::notification::sanitize_text(title);
             let body = crate::notification::sanitize_text(body);
             PageNotificationAction::Show {
                 title: crate::notification::truncate_text(
-                    if title.is_empty() { host.as_deref().unwrap_or("Website") } else { &title },
+                    if title.is_empty() {
+                        host.as_deref().unwrap_or("Website")
+                    } else {
+                        &title
+                    },
                     crate::notification::MAX_TITLE_LEN,
                 ),
                 body: crate::notification::truncate_text(
@@ -350,7 +392,11 @@ mod tests {
         assert_eq!(reloaded.get("http://localhost:3000/x"), Some(0.8));
         assert_eq!(reloaded.get("http://localhost:4000/x"), None);
         assert!(reloaded.set("https://docs.test/", 1.0));
-        assert_eq!(reloaded.get("https://docs.test/"), None, "100% is not stored");
+        assert_eq!(
+            reloaded.get("https://docs.test/"),
+            None,
+            "100% is not stored"
+        );
     }
 
     #[test]
@@ -380,12 +426,18 @@ mod tests {
         assert_eq!(safe_file_name("COM10"), "COM10");
         assert_eq!(safe_file_name("aux_file"), "aux_file");
         let dir = Path::new("/d");
-        let taken = [PathBuf::from("/d/a.tar.gz"), PathBuf::from("/d/a (1).tar.gz")];
+        let taken = [
+            PathBuf::from("/d/a.tar.gz"),
+            PathBuf::from("/d/a (1).tar.gz"),
+        ];
         assert_eq!(
             unique_download_path(dir, "a.tar.gz", |path| taken.iter().any(|t| t == path)),
             PathBuf::from("/d/a (2).tar.gz")
         );
-        assert_eq!(unique_download_path(dir, "new.bin", |_| false), PathBuf::from("/d/new.bin"));
+        assert_eq!(
+            unique_download_path(dir, "new.bin", |_| false),
+            PathBuf::from("/d/new.bin")
+        );
         assert_eq!(
             unique_download_path(dir, "README", |path| path == Path::new("/d/README")),
             PathBuf::from("/d/README (1)")
@@ -394,7 +446,9 @@ mod tests {
 
     #[test]
     fn accept_lists_become_extension_filters() {
-        let accept = |items: &[&str]| accept_extensions(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let accept = |items: &[&str]| {
+            accept_extensions(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
         assert_eq!(accept(&[".PNG", "image/jpeg"]), vec!["png", "jpg", "jpeg"]);
         assert_eq!(accept(&["application/pdf", ".pdf"]), vec!["pdf"]);
         assert!(accept(&["application/x-unknown"]).is_empty());
@@ -404,12 +458,17 @@ mod tests {
 
     #[test]
     fn page_notifications_follow_the_site_decision() {
-        let show = parse_page_notification(r#"{"op":"show","title":"New mail","body":"From\nBob"}"#).unwrap();
+        let show =
+            parse_page_notification(r#"{"op":"show","title":"New mail","body":"From\nBob"}"#)
+                .unwrap();
         let request = parse_page_notification(r#"{"op":"request"}"#).unwrap();
         let url = "https://mail.test/inbox";
         let deny = |_: &str, _: PermissionKind| SitePermissionDecision::Denied;
         let grant = |origin: &str, permission: PermissionKind| {
-            assert_eq!((origin, permission), ("https://mail.test", PermissionKind::Notifications));
+            assert_eq!(
+                (origin, permission),
+                ("https://mail.test", PermissionKind::Notifications)
+            );
             SitePermissionDecision::Granted
         };
         let ask = |_: &str, _: PermissionKind| SitePermissionDecision::Ask;
@@ -417,20 +476,41 @@ mod tests {
         assert_eq!(page_permission_state(url, deny), PagePermission::Denied);
         assert_eq!(page_permission_state(url, grant), PagePermission::Granted);
         assert_eq!(page_permission_state(url, ask), PagePermission::Default);
-        assert_eq!(page_permission_state("data:text/html,x", grant), PagePermission::Denied);
-        assert_eq!(page_notification_action(url, &request, deny), PageNotificationAction::Answer(PagePermission::Denied));
-        assert_eq!(page_notification_action(url, &show, deny), PageNotificationAction::Ignore);
-        assert_eq!(page_notification_action(url, &request, grant), PageNotificationAction::Answer(PagePermission::Granted));
+        assert_eq!(
+            page_permission_state("data:text/html,x", grant),
+            PagePermission::Denied
+        );
+        assert_eq!(
+            page_notification_action(url, &request, deny),
+            PageNotificationAction::Answer(PagePermission::Denied)
+        );
+        assert_eq!(
+            page_notification_action(url, &show, deny),
+            PageNotificationAction::Ignore
+        );
+        assert_eq!(
+            page_notification_action(url, &request, grant),
+            PageNotificationAction::Answer(PagePermission::Granted)
+        );
         assert_eq!(
             page_notification_action(url, &show, grant),
-            PageNotificationAction::Show { title: "New mail".into(), body: "mail.test: From Bob".into() }
+            PageNotificationAction::Show {
+                title: "New mail".into(),
+                body: "mail.test: From Bob".into()
+            }
         );
-        assert_eq!(page_notification_action(url, &request, ask), PageNotificationAction::Ignore);
+        assert_eq!(
+            page_notification_action(url, &request, ask),
+            PageNotificationAction::Ignore
+        );
         assert_eq!(
             page_notification_action("about:blank", &request, grant),
             PageNotificationAction::Answer(PagePermission::Denied)
         );
         assert_eq!(parse_page_notification(r#"{"op":"explode"}"#), None);
-        assert_eq!(parse_page_notification(&"x".repeat(MAX_PAGE_MESSAGE_BYTES + 1)), None);
+        assert_eq!(
+            parse_page_notification(&"x".repeat(MAX_PAGE_MESSAGE_BYTES + 1)),
+            None
+        );
     }
 }

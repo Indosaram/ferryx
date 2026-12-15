@@ -15,7 +15,11 @@ use crate::remote::reference_chat::files as reference_files;
 
 fn daemon_failure(response: DaemonResponse) -> IpcError {
     match response {
-        DaemonResponse::Error { message, code: Some(code), details } => {
+        DaemonResponse::Error {
+            message,
+            code: Some(code),
+            details,
+        } => {
             let error = IpcError::new(IpcErrorCode::from_code_str(&code), message);
             match details {
                 Some(details) => error.with_details(details),
@@ -27,7 +31,9 @@ fn daemon_failure(response: DaemonResponse) -> IpcError {
     }
 }
 
-pub(crate) fn identity_from(response: DaemonResponse) -> Result<DesktopReferenceChatIdentity, IpcError> {
+pub(crate) fn identity_from(
+    response: DaemonResponse,
+) -> Result<DesktopReferenceChatIdentity, IpcError> {
     match response {
         DaemonResponse::ReferenceChatIdentityOk { identity } => Ok(identity),
         other => Err(daemon_failure(other)),
@@ -45,7 +51,11 @@ pub(crate) fn reply_from(response: DaemonResponse) -> Result<DesktopReferenceCha
 pub async fn cmd_desktop_reference_chat_identity(
     daemon: State<'_, Arc<DaemonClient>>,
 ) -> Result<DesktopReferenceChatIdentity, IpcError> {
-    identity_from(daemon.send_request_one_shot(DaemonRequest::ReferenceChatIdentity).await?)
+    identity_from(
+        daemon
+            .send_request_one_shot(DaemonRequest::ReferenceChatIdentity)
+            .await?,
+    )
 }
 
 #[tauri::command]
@@ -219,7 +229,12 @@ pub async fn cmd_desktop_reference_chat_file_stage(
     let ledger = reference_staging_ledger();
     let host_id = reference_files::reference_host_id();
     let staged = crate::ipc::run_blocking(move || {
-        Ok::<_, crate::ipc::error::IpcError>(stage_with_turn_bounds(&host_id, &worktree, &payload, ledger.as_deref()))
+        Ok::<_, crate::ipc::error::IpcError>(stage_with_turn_bounds(
+            &host_id,
+            &worktree,
+            &payload,
+            ledger.as_deref(),
+        ))
     })
     .await;
     match staged {
@@ -267,16 +282,25 @@ fn stage_with_turn_bounds(
     worktree: &std::path::Path,
     payload: &crate::remote::reference_chat::types::ReferenceFileStagePayload,
     ledger: Option<&std::path::Path>,
-) -> Result<crate::remote::reference_chat::types::ReferenceFileReceipt, crate::scoped_contracts::ScopeErrorCode> {
+) -> Result<
+    crate::remote::reference_chat::types::ReferenceFileReceipt,
+    crate::scoped_contracts::ScopeErrorCode,
+> {
     let ttl_ms = reference_files::reference_unreferenced_ttl_ms();
     let base = reference_files::reference_staging_base_dir(worktree);
     let (existing_files, existing_turn_bytes) = staged_turn_usage(&base, ttl_ms);
-    reference_files::reference_file_bounds_check(payload.size_bytes, existing_files, existing_turn_bytes)?;
+    reference_files::reference_file_bounds_check(
+        payload.size_bytes,
+        existing_files,
+        existing_turn_bytes,
+    )?;
     let receipt = reference_files::stage_reference_file_in(host_id, worktree, payload)?;
     if let Some(ledger) = ledger {
         if let Err(error) = reference_files::reference_record_staging_base(ledger, &base) {
             // A stage that succeeded must not fail because its sweep record could not be written.
-            tracing::warn!("desktop reference chat: staging base not recorded for the sweep: {error}");
+            tracing::warn!(
+                "desktop reference chat: staging base not recorded for the sweep: {error}"
+            );
         }
     }
     Ok(receipt)
@@ -398,8 +422,17 @@ mod tests {
 
     #[test]
     fn replies_map_and_untyped_errors_preserve_the_daemon_failure() {
-        let reply = DesktopReferenceChatReply { status: 200, body: serde_json::json!({"ok": true}) };
-        assert_eq!(reply_from(DaemonResponse::ReferenceChatOk { reply: reply.clone() }).unwrap(), reply);
+        let reply = DesktopReferenceChatReply {
+            status: 200,
+            body: serde_json::json!({"ok": true}),
+        };
+        assert_eq!(
+            reply_from(DaemonResponse::ReferenceChatOk {
+                reply: reply.clone()
+            })
+            .unwrap(),
+            reply
+        );
         let old = reply_from(DaemonResponse::Error {
             message: "Malformed request: unknown variant".into(),
             code: None,
@@ -414,13 +447,19 @@ mod tests {
             epoch: "7".into(),
         };
         assert_eq!(
-            identity_from(DaemonResponse::ReferenceChatIdentityOk { identity: identity.clone() }).unwrap(),
+            identity_from(DaemonResponse::ReferenceChatIdentityOk {
+                identity: identity.clone()
+            })
+            .unwrap(),
             identity
         );
     }
 
     fn wire_code(reply: &DesktopChatFileReply) -> String {
-        reply.body["error"]["code"].as_str().unwrap_or_default().to_string()
+        reply.body["error"]["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
     }
 
     #[test]
@@ -447,7 +486,11 @@ mod tests {
         }
     }
 
-    fn pane(id: &str, workspace: Option<&str>, cwd: Option<&str>) -> crate::daemon::protocol::DaemonSessionDetails {
+    fn pane(
+        id: &str,
+        workspace: Option<&str>,
+        cwd: Option<&str>,
+    ) -> crate::daemon::protocol::DaemonSessionDetails {
         let mut details = crate::daemon::protocol::DaemonSessionDetails::new(
             crate::daemon::protocol::DaemonSessionDetailsParams {
                 session_id: id.to_string(),
@@ -490,9 +533,15 @@ mod tests {
         );
         // A pane whose directory is already gone (or never set) names no place to open from.
         let missing = std::env::temp_dir().join("ferryx-g5-absent-directory");
-        let gone = pane_directory(&pane("s", Some("local"), Some(&missing.to_string_lossy()))).unwrap_err();
+        let gone = pane_directory(&pane("s", Some("local"), Some(&missing.to_string_lossy())))
+            .unwrap_err();
         assert_eq!(gone.status, 409);
-        assert_eq!(pane_directory(&pane("s", Some("local"), None)).unwrap_err().status, 409);
+        assert_eq!(
+            pane_directory(&pane("s", Some("local"), None))
+                .unwrap_err()
+                .status,
+            409
+        );
     }
 
     /// The desktop stage path applies the same per-turn bounds the HTTP route does: four files
@@ -501,11 +550,11 @@ mod tests {
     /// have been refused.
     #[test]
     fn desktop_staging_applies_the_routes_per_turn_bounds() {
-        use base64::Engine as _;
         use crate::remote::reference_chat::types::ReferenceFileStagePayload;
         use crate::scoped_contracts::{
             AttachmentMediaType, ScopeErrorCode, ATTACHMENT_MAX_FILES_PER_TURN,
         };
+        use base64::Engine as _;
 
         let root = tempfile::tempdir().expect("tempdir");
         let worktree = root.path();
@@ -518,17 +567,29 @@ mod tests {
 
         // The first four files of a turn fit; the fifth is refused with the route's own code.
         for index in 0..ATTACHMENT_MAX_FILES_PER_TURN {
-            let staged = stage_with_turn_bounds("host", worktree, &payload(&format!("f{index}.txt"), 8), None);
-            assert!(staged.is_ok(), "file {index} of the turn must stage: {staged:?}");
+            let staged = stage_with_turn_bounds(
+                "host",
+                worktree,
+                &payload(&format!("f{index}.txt"), 8),
+                None,
+            );
+            assert!(
+                staged.is_ok(),
+                "file {index} of the turn must stage: {staged:?}"
+            );
         }
-        let refused = stage_with_turn_bounds("host", worktree, &payload("fifth.txt", 8), None).unwrap_err();
+        let refused =
+            stage_with_turn_bounds("host", worktree, &payload("fifth.txt", 8), None).unwrap_err();
         assert_eq!(refused, ScopeErrorCode::PayloadTooLarge);
 
         // A file larger than the per-file cap is refused before anything is written.
         let oversized = stage_with_turn_bounds(
             "host",
             worktree,
-            &payload("huge.txt", crate::scoped_contracts::ATTACHMENT_MAX_FILE_BYTES as usize + 1),
+            &payload(
+                "huge.txt",
+                crate::scoped_contracts::ATTACHMENT_MAX_FILE_BYTES as usize + 1,
+            ),
             None,
         );
         assert_eq!(oversized.unwrap_err(), ScopeErrorCode::PayloadTooLarge);
@@ -539,13 +600,15 @@ mod tests {
     /// `server.rs`).
     #[test]
     fn desktop_staging_records_its_base_for_the_ttl_sweep() {
-        use base64::Engine as _;
         use crate::remote::reference_chat::types::ReferenceFileStagePayload;
         use crate::scoped_contracts::AttachmentMediaType;
+        use base64::Engine as _;
 
         let root = tempfile::tempdir().expect("tempdir");
         let worktree = root.path();
-        let ledger = root.path().join(reference_files::REFERENCE_STAGING_LEDGER_NAME);
+        let ledger = root
+            .path()
+            .join(reference_files::REFERENCE_STAGING_LEDGER_NAME);
         let payload = ReferenceFileStagePayload {
             name: "notes.txt".to_string(),
             media_type: AttachmentMediaType::Text,

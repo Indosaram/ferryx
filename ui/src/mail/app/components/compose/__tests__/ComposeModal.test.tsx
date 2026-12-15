@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { ComposeModal } from "../ComposeModal";
 import { TestProviders } from "../../../test/mocks";
 import type { AccountSummary } from "../../../types";
+import * as api from "../../../api";
 
 const { sendEmailMock, listTemplatesMock, listSignaturesMock } = vi.hoisted(() => ({
   sendEmailMock: vi.fn().mockResolvedValue(undefined),
@@ -122,6 +123,21 @@ describe("ComposeModal", () => {
 
     fireEvent.click(screen.getByText("Discard"));
     await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+  });
+
+  it("names the dialog by its heading", async () => {
+    render(<ComposeModal isOpen={true} onClose={vi.fn()} accountId="acc-1" accounts={mockAccounts} />, { wrapper: TestProviders });
+    expect(await screen.findByRole("dialog", { name: "New Message" })).toBeInTheDocument();
+  });
+
+  it("header Close saves an edited message as a draft instead of discarding it", async () => {
+    const onClose = vi.fn();
+    render(<ComposeModal isOpen={true} onClose={onClose} accountId="acc-1" accounts={mockAccounts} />, { wrapper: TestProviders });
+    fireEvent.change(screen.getByPlaceholderText("Subject"), { target: { value: "Keep me" } });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Close" })); });
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(vi.mocked(api.saveDraft)).toHaveBeenCalledWith(expect.objectContaining({ subject: "Keep me" }));
+    expect(screen.queryByText("Discard draft?")).not.toBeInTheDocument();
   });
 
   describe("account selection in aggregate mode", () => {
@@ -357,15 +373,11 @@ describe("ComposeModal", () => {
 
       fireEvent.click(screen.getByText("Follow up"));
 
-      await waitFor(() => {
-        expect(screen.getByText("Replace current content?")).toBeInTheDocument();
-      });
-
-      fireEvent.click(screen.getByText("Replace"));
-
+      // An untouched reply has nothing of the user's to lose, so the template applies without a prompt.
       await waitFor(() => {
         expect(subjectInput).toHaveValue("Re: Follow up on our discussion");
       });
+      expect(screen.queryByText("Replace current content?")).not.toBeInTheDocument();
     });
 
     it("replaces subject normally when no Re:/Fwd: prefix", async () => {

@@ -28,10 +28,7 @@ mod tests {
 
     #[test]
     fn the_preset_is_named_supervisor() {
-        let preset = SupervisorPanePreset::from_parts(
-            PathBuf::from("/tmp"),
-            vec!["mhc".into()],
-        );
+        let preset = SupervisorPanePreset::from_parts(PathBuf::from("/tmp"), vec!["mhc".into()]);
         assert_eq!(preset.title, "supervisor");
         assert_eq!(preset.command[0], "mhc");
     }

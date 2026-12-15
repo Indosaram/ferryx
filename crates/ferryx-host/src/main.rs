@@ -49,18 +49,30 @@ async fn main() {
         },
         None => Uuid(*uuid::Uuid::new_v4().as_bytes()),
     };
-    let endpoint = match arg("--endpoint").map(Ok).unwrap_or_else(|| default_endpoint(&instance)) {
+    let endpoint = match arg("--endpoint")
+        .map(Ok)
+        .unwrap_or_else(|| default_endpoint(&instance))
+    {
         Ok(e) => e,
         Err(e) => {
             eprintln!("ferryx-host: cannot determine endpoint: {e}");
             std::process::exit(2);
         }
     };
-    let info = Arc::new(HostInfo { supervisor: supervisor(), pid: std::process::id(), process_start_time: 0, version: env!("CARGO_PKG_VERSION").to_owned() });
+    let info = Arc::new(HostInfo {
+        supervisor: supervisor(),
+        pid: std::process::id(),
+        process_start_time: 0,
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+    });
     let host = HostShared::new(instance);
     let printed = endpoint.clone();
     let result = serve(host, info, &endpoint, move || {
-        println!("FERRYX_HOST_READY instance={} endpoint={}", uuid_hex(&instance), printed);
+        println!(
+            "FERRYX_HOST_READY instance={} endpoint={}",
+            uuid_hex(&instance),
+            printed
+        );
     })
     .await;
     if let Err(e) = result {

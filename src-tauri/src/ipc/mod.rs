@@ -1,47 +1,47 @@
 #[cfg(feature = "desktop")]
 pub mod account;
 pub mod agent_accounts;
-pub mod agent_history;
-#[cfg(feature = "desktop")]
-pub mod agent_prompt;
 #[cfg(feature = "desktop")]
 pub mod agent_control_settings;
+pub mod agent_history;
 #[cfg(feature = "desktop")]
 pub mod agent_integration;
+#[cfg(feature = "desktop")]
+pub mod agent_prompt;
 pub mod agents;
 #[cfg(feature = "desktop")]
 pub mod browser;
+pub mod browser_cli;
+#[cfg(feature = "desktop")]
+pub mod browser_engine;
+#[cfg(feature = "desktop")]
+pub mod browser_extensions;
+#[cfg(feature = "desktop")]
+pub mod browser_import;
 #[cfg(feature = "desktop")]
 pub mod browser_library;
+#[cfg(feature = "desktop")]
+pub mod browser_osr;
 #[cfg(feature = "desktop")]
 pub mod browser_sync;
 #[cfg(feature = "desktop")]
 pub mod browser_system;
 #[cfg(feature = "desktop")]
-pub mod browser_extensions;
-#[cfg(feature = "desktop")]
-pub mod browser_import;
-pub mod browser_cli;
-#[cfg(feature = "desktop")]
-pub mod browser_engine;
-#[cfg(feature = "desktop")]
-pub mod browser_osr;
-#[cfg(feature = "desktop")]
 pub mod browser_vault;
 pub mod cli_install;
 #[cfg(feature = "desktop")]
-pub mod default_browser;
+pub mod daemon_update;
 #[cfg(feature = "desktop")]
 pub mod dag;
-#[cfg(feature = "desktop")]
-pub mod display_refresh;
-#[cfg(feature = "desktop")]
-pub mod daemon_update;
 pub mod debug;
+#[cfg(feature = "desktop")]
+pub mod default_browser;
 #[cfg(feature = "desktop")]
 pub mod design_feedback;
 #[cfg(feature = "desktop")]
 pub mod diagnostics;
+#[cfg(feature = "desktop")]
+pub mod display_refresh;
 pub mod error;
 pub mod file_link;
 #[cfg(feature = "desktop")]
@@ -50,6 +50,8 @@ pub mod file_open_with;
 pub mod file_preview;
 #[cfg(feature = "desktop")]
 pub mod file_preview_contract;
+// Not gated on `desktop`: headless daemons serve the phone worktree file read with these bounds.
+pub mod file_preview_text;
 #[cfg(feature = "desktop")]
 pub mod github_issue;
 // Not gated on `desktop`: the hub's lane pull-request sync runs in the headless daemon too, and it
@@ -74,31 +76,28 @@ pub mod native_terminal_hyperlink;
 #[cfg(feature = "desktop")]
 pub mod notifications;
 pub mod paired_host;
+#[cfg(test)]
+pub mod pane_liveness_contract;
 #[cfg(feature = "desktop")]
 pub mod permissions;
-#[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-pub mod qa_barrier;
 #[cfg(feature = "desktop")]
 pub mod preferences;
 pub mod project;
 #[cfg(feature = "desktop")]
 pub mod project_remote;
-pub mod remote;
+#[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
+pub mod qa_barrier;
 #[cfg(feature = "desktop")]
 pub mod reference_chat;
-#[cfg(feature = "desktop")]
-pub mod structured_chat;
+pub mod remote;
 #[cfg(feature = "desktop")]
 pub mod remote_auto_trust;
-#[cfg(feature = "desktop")]
-pub mod remote_drop;
-pub mod remote_file;
-#[cfg(all(feature = "desktop", feature = "remote-desktop"))]
-pub mod remote_desktop_host;
 #[cfg(feature = "desktop")]
 pub mod remote_desktop;
 #[cfg(feature = "remote-desktop")]
 pub mod remote_desktop_codec;
+#[cfg(all(feature = "desktop", feature = "remote-desktop"))]
+pub mod remote_desktop_host;
 #[cfg(all(feature = "desktop", feature = "remote-desktop"))]
 pub mod remote_desktop_media;
 #[cfg(feature = "remote-desktop")]
@@ -106,9 +105,14 @@ pub mod remote_desktop_stats;
 #[cfg(all(feature = "desktop", feature = "remote-desktop"))]
 pub mod remote_desktop_surface;
 #[cfg(feature = "desktop")]
+pub mod remote_drop;
+pub mod remote_file;
+#[cfg(feature = "desktop")]
 pub mod session;
 pub mod ssh;
 pub mod ssh_tunnel;
+#[cfg(feature = "desktop")]
+pub mod structured_chat;
 pub mod summary;
 #[cfg(feature = "desktop")]
 pub mod supervisor;
@@ -119,8 +123,6 @@ pub mod terminal;
 pub mod terminal_grid;
 #[cfg(feature = "desktop")]
 pub mod theme;
-#[cfg(test)]
-pub mod pane_liveness_contract;
 #[cfg(feature = "desktop")]
 pub mod updater;
 pub mod vault_mcp;
@@ -131,11 +133,11 @@ pub mod web_login;
 #[cfg(feature = "desktop")]
 pub mod window;
 pub mod worktree;
+pub mod worktree_custody;
 #[cfg(feature = "desktop")]
 pub mod worktree_disk;
 #[cfg(all(test, feature = "desktop"))]
 mod worktree_disk_tests;
-pub mod worktree_custody;
 
 pub(crate) async fn run_blocking<T, F>(operation: F) -> Result<T, error::IpcError>
 where

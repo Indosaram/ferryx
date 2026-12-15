@@ -1,4 +1,4 @@
-use ferryx_lib::terminal::output_hub::{TerminalOutputHub, machine_output::*};
+use ferryx_lib::terminal::output_hub::{machine_output::*, TerminalOutputHub};
 use tokio::time::{timeout, Duration};
 
 #[tokio::test]
@@ -13,7 +13,10 @@ async fn pending_output_stays_within_one_mib_when_consumer_is_held() {
     }
     // Then pending output remains bounded and termination is independently visible.
     assert!(held.receiver.pending_bytes() <= MACHINE_OUTPUT_BYTES);
-    assert_eq!(*held.receiver.termination().borrow(), Some(MachineOutputError::Overflow));
+    assert_eq!(
+        *held.receiver.termination().borrow(),
+        Some(MachineOutputError::Overflow)
+    );
 }
 
 #[tokio::test]
@@ -21,10 +24,15 @@ async fn charge_survives_receive_when_frame_is_in_flight() {
     // Given unequal sizes totaling the exact available payload budget.
     let hub = TerminalOutputHub::default();
     hub.register_session("held");
-    let MachineAttachment { snapshot, mut receiver, .. } = hub.subscribe_machine("held", None).unwrap().unwrap();
+    let MachineAttachment {
+        snapshot,
+        mut receiver,
+        ..
+    } = hub.subscribe_machine("held", None).unwrap().unwrap();
     drop(snapshot);
     let first_size = 333_333;
-    let second_size = MACHINE_OUTPUT_BYTES - MACHINE_CONTROL_BYTES - 2 * MACHINE_FRAME_OVERHEAD - first_size;
+    let second_size =
+        MACHINE_OUTPUT_BYTES - MACHINE_CONTROL_BYTES - 2 * MACHINE_FRAME_OVERHEAD - first_size;
     hub.publish("held", vec![1; first_size]).unwrap();
     hub.publish("held", vec![2; second_size]).unwrap();
     let before = receiver.pending_bytes();
@@ -34,7 +42,10 @@ async fn charge_survives_receive_when_frame_is_in_flight() {
     assert_eq!(before, MACHINE_OUTPUT_BYTES);
     assert_eq!(receiver.pending_bytes(), before);
     drop(in_flight);
-    assert_eq!(receiver.pending_bytes(), before - first_size - MACHINE_FRAME_OVERHEAD);
+    assert_eq!(
+        receiver.pending_bytes(),
+        before - first_size - MACHINE_FRAME_OVERHEAD
+    );
     let second = receiver.recv().await.unwrap();
     drop(second);
     assert_eq!(receiver.pending_bytes(), MACHINE_CONTROL_BYTES);
@@ -45,15 +56,29 @@ async fn overflow_signals_when_writer_holds_an_in_flight_frame() {
     // Given a frame filling every available byte and a separately subscribed signal.
     let hub = TerminalOutputHub::default();
     hub.register_session("held");
-    let MachineAttachment { snapshot, mut receiver, .. } = hub.subscribe_machine("held", None).unwrap().unwrap();
+    let MachineAttachment {
+        snapshot,
+        mut receiver,
+        ..
+    } = hub.subscribe_machine("held", None).unwrap().unwrap();
     drop(snapshot);
-    hub.publish("held", vec![1; MACHINE_OUTPUT_BYTES - MACHINE_CONTROL_BYTES - MACHINE_FRAME_OVERHEAD]).unwrap();
+    hub.publish(
+        "held",
+        vec![1; MACHINE_OUTPUT_BYTES - MACHINE_CONTROL_BYTES - MACHINE_FRAME_OVERHEAD],
+    )
+    .unwrap();
     let frame = receiver.recv().await.unwrap();
     let mut signal = receiver.termination();
     // When one more payload byte is published while the writer cannot progress.
     hub.publish("held", vec![2]).unwrap();
     // Then the signal completes without requiring another receive or releasing the frame.
-    timeout(Duration::from_secs(2), signal.wait_for(|state| state.is_some())).await.unwrap().unwrap();
+    timeout(
+        Duration::from_secs(2),
+        signal.wait_for(|state| state.is_some()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(*signal.borrow(), Some(MachineOutputError::Overflow));
     assert_eq!(receiver.pending_bytes(), MACHINE_OUTPUT_BYTES);
     drop(frame);
@@ -68,7 +93,10 @@ async fn payload_is_released_when_subscription_is_dropped() {
     let chunk = hub.publish("held", vec![1; 4096]).unwrap();
     let payload = chunk.bytes.clone();
     drop(chunk);
-    assert!(!payload.is_unique(), "the queued frame still shares the payload");
+    assert!(
+        !payload.is_unique(),
+        "the queued frame still shares the payload"
+    );
     // When the subscription is dropped without another publish.
     drop(held);
     // Then the queued payload is released immediately.
@@ -82,9 +110,14 @@ async fn zero_byte_boundaries_are_bounded_when_consumer_is_held() {
     hub.register_session("held");
     let held = hub.subscribe_machine("held", None).unwrap().unwrap();
     // When zero-payload replay controls exceed entry capacity.
-    for _ in 0..1025 { hub.publish_gap("held").unwrap(); }
+    for _ in 0..1025 {
+        hub.publish_gap("held").unwrap();
+    }
     // Then control entries cannot grow without bound.
-    assert_eq!(*held.receiver.termination().borrow(), Some(MachineOutputError::Overflow));
+    assert_eq!(
+        *held.receiver.termination().borrow(),
+        Some(MachineOutputError::Overflow)
+    );
     assert!(held.receiver.pending_bytes() <= MACHINE_OUTPUT_BYTES);
 }
 
@@ -95,14 +128,21 @@ async fn snapshot_precedes_live_output_when_replay_has_a_gap() {
     hub.register_session("held");
     hub.publish("held", b"old!".to_vec());
     hub.publish("held", b"new!".to_vec());
-    let MachineAttachment { snapshot, mut receiver, .. } = hub.subscribe_machine("held", Some(0)).unwrap().unwrap();
+    let MachineAttachment {
+        snapshot,
+        mut receiver,
+        ..
+    } = hub.subscribe_machine("held", Some(0)).unwrap().unwrap();
     // When a publisher emits after the atomic attachment.
     let chunk = hub.publish("held", b"live".to_vec()).unwrap();
     // Then replay ends immediately before live output and payload identity survives.
     assert_eq!(snapshot.value.history, b"new!");
     assert_eq!(snapshot.value.gap.unwrap().available_from_sequence, 2);
     let received = receiver.recv().await.unwrap();
-    assert_eq!(received.value.sequence, snapshot.value.history_end_sequence.unwrap() + 1);
+    assert_eq!(
+        received.value.sequence,
+        snapshot.value.history_end_sequence.unwrap() + 1
+    );
     assert_eq!(chunk.bytes.as_ptr(), received.value.bytes.as_ptr());
 }
 

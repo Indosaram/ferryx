@@ -121,8 +121,8 @@ recovery line, a new failure of the same role is told only once 1 hour has passe
 (`REALERT_COOLDOWN`) and it still fails. What he was last told per role is kept in `hub_meta`
 under `supervisor_role_alert:<role>` (`failing:<failingSince>`, with `;healthyAt=<ms>` while
 the settle window runs, or `ok:<ms>`; a plain `ok` from an older build has no cooldown), so a
-restart neither repeats nor loses a line. This is status only: the model availability breaker that skips an unavailable model is separate
-(`model_health`).
+restart neither repeats nor loses a line. This is status only: moving off an unavailable model is
+mhc's own model fallback, configured in mhc.
 
 `ownerMemory` carries the owner-memory row counts per kind, the queued owner messages and the
 last digest (`supervisor/owner_memory.rs`).

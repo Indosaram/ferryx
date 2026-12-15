@@ -7,6 +7,7 @@
 //! the client cannot punch until it holds the answer.
 use super::server::{authenticate_machine_request, load_gateway_identity, machine_error, Refusal};
 use crate::paired_host::direct::{generate_ephemeral_cert, DirectConnectionAnswer};
+use crate::paired_host::direct_metrics::{DirectFailureReason, DirectSide};
 use crate::paired_host::direct_trust::{trusted_key, DirectTrustStore};
 use crate::paired_host::direct_wire::{
     answer_session_id, check_offer_at, unix_now_ms, DirectAnswerEnvelope, DirectOfferEnvelope,
@@ -54,7 +55,10 @@ pub struct DirectHostConfig {
 impl Default for DirectHostConfig {
     fn default() -> Self {
         Self {
-            stun_servers: vec!["stun.l.google.com:19302".into(), "stun.cloudflare.com:3478".into()],
+            stun_servers: vec![
+                "stun.l.google.com:19302".into(),
+                "stun.cloudflare.com:3478".into(),
+            ],
             stun_deadline: Duration::from_secs(3),
             connect_deadline: Duration::from_secs(3),
             max_sessions: 8,
@@ -128,7 +132,10 @@ impl DirectHostManager {
     fn claim_auto_trust(&self, source: &str, now: Instant) -> bool {
         let ttl = self.config.auto_trust_negative_ttl;
         let mut misses = self.auto_trust_misses.lock();
-        if misses.get(source).is_some_and(|at| now.duration_since(*at) < ttl) {
+        if misses
+            .get(source)
+            .is_some_and(|at| now.duration_since(*at) < ttl)
+        {
             return false;
         }
         if misses.len() >= MAX_AUTO_TRUST_MISSES {
@@ -213,14 +220,24 @@ fn local_gateway_addr(state: &RemoteGatewayState) -> Option<SocketAddr> {
 }
 
 /// Token validation may persist auth state, so it runs on a blocking worker.
-async fn authorize(state: &Arc<RemoteGatewayState>, headers: &HeaderMap) -> Result<DeviceInfo, Refusal> {
+async fn authorize(
+    state: &Arc<RemoteGatewayState>,
+    headers: &HeaderMap,
+) -> Result<DeviceInfo, Refusal> {
     let (state, headers) = (Arc::clone(state), headers.clone());
     let device = crate::ipc::run_blocking(move || {
         Ok(authenticate_machine_request(&state, &headers).map_err(|response| *response))
     })
-        .await
-        .map_err(|_| machine_error(StatusCode::SERVICE_UNAVAILABLE, "MACHINE_SERVICE_UNAVAILABLE"))??;
-    if device.access_scope != DeviceAccessScope::Machine || device.permission != DevicePermission::Control {
+    .await
+    .map_err(|_| {
+        machine_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MACHINE_SERVICE_UNAVAILABLE",
+        )
+    })??;
+    if device.access_scope != DeviceAccessScope::Machine
+        || device.permission != DevicePermission::Control
+    {
         return Err(machine_error(StatusCode::FORBIDDEN, "FORBIDDEN").into());
     }
     Ok(device)
@@ -265,6 +282,33 @@ async fn negotiate(
         Err(WireError::Expired) => return Err(forbidden("DIRECT_OFFER_EXPIRED").into()),
         Err(WireError::BadSignature) => return Err(forbidden("DIRECT_BAD_SIGNATURE").into()),
     };
+    let metrics = &crate::paired_host::direct_metrics::GLOBAL_DIRECT_METRICS;
+    metrics.record_attempt(DirectSide::Host, &source);
+    match answer_offer(state, headers, envelope, identity, source.clone(), manager).await {
+        Ok(answer) => {
+            metrics.record_success(DirectSide::Host, &source);
+            Ok(answer)
+        }
+        Err(refusal) => {
+            let response = Response::from(refusal);
+            let reason = DirectFailureReason::from_offer_status(response.status().as_u16());
+            metrics.record_failure(DirectSide::Host, &source, reason);
+            Err(response.into())
+        }
+    }
+}
+
+/// The rest of [`negotiate`] once the offer is structurally valid and names its source, so
+/// every outcome from here on is counted against that peer.
+async fn answer_offer(
+    state: Arc<RemoteGatewayState>,
+    headers: &HeaderMap,
+    envelope: DirectOfferEnvelope,
+    identity: crate::remote::auth::MachineIdentity,
+    source: String,
+    manager: &DirectHostManager,
+) -> Result<DirectAnswerEnvelope, Refusal> {
+    let forbidden = |code| machine_error(StatusCode::FORBIDDEN, code);
     // Trust comes only from the local store; nothing the relay forwards can add it.
     let unavailable = || machine_error(StatusCode::SERVICE_UNAVAILABLE, "DIRECT_UNAVAILABLE");
     let store_dir = match &state.identity_dir {
@@ -288,7 +332,10 @@ async fn negotiate(
             .await
             .ok_or_else(|| forbidden("DIRECT_UNTRUSTED"))?,
     };
-    envelope.offer.verify(&key).map_err(|_| forbidden("DIRECT_BAD_SIGNATURE"))?;
+    envelope
+        .offer
+        .verify(&key)
+        .map_err(|_| forbidden("DIRECT_BAD_SIGNATURE"))?;
 
     let gateway = local_gateway_addr(&state).ok_or_else(unavailable)?;
     let seed: [u8; 32] = STANDARD
@@ -381,7 +428,9 @@ async fn account_auto_trust(
         None => {
             let dir = store_dir.to_path_buf();
             crate::ipc::run_blocking(move || {
-                Ok(crate::remote::direct_lease::pinned_account_public_key_in(Some(&dir)))
+                Ok(crate::remote::direct_lease::pinned_account_public_key_in(
+                    Some(&dir),
+                ))
             })
             .await
             .ok()
@@ -393,12 +442,17 @@ async fn account_auto_trust(
         .host_lease
         .get_valid_lease((manager.config.now_ms)() / 1000)?;
     if !manager.claim_auto_trust(source, Instant::now()) {
-        tracing::debug!(source, "account direct trust recently failed; not retrying yet");
+        tracing::debug!(
+            source,
+            "account direct trust recently failed; not retrying yet"
+        );
         return None;
     }
     let enrollment_dir = store_dir.to_path_buf();
     let enrollment = crate::ipc::run_blocking(move || {
-        Ok(crate::remote::direct_lease::load_host_enrollment(Some(&enrollment_dir)))
+        Ok(crate::remote::direct_lease::load_host_enrollment(Some(
+            &enrollment_dir,
+        )))
     })
     .await
     .ok()

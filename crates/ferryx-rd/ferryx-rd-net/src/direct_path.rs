@@ -334,7 +334,11 @@ mod tests {
             Some(Duration::from_millis(7))
         );
         assert_eq!(
-            query_reflexive(&socket, &[silent.local_addr().unwrap()], Duration::from_millis(50)),
+            query_reflexive(
+                &socket,
+                &[silent.local_addr().unwrap()],
+                Duration::from_millis(50)
+            ),
             None,
             "no answer within the wait"
         );

@@ -5,7 +5,7 @@
 //! the daemon's mail backend and summarized by the hub's background model over its OpenAI-compatible endpoint, with
 //! no tools: the mail is untrusted text, so it must never reach an agent turn that can act.
 //! Any failure leaves the alert as it was; a brief never delays or blocks the alert itself.
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -55,7 +55,11 @@ pub async fn for_item(item_id: &str) -> Option<Brief> {
     }
     let email_id = crate::inbox_mail::email_id_of(item_id)?;
     let body = read_mail(email_id).await?;
-    let endpoint = endpoint_from_home()?;
+    let Some(spec) = crate::model_policy::default_model().await else {
+        tracing::warn!("mhc's default model was not resolved; alert goes without a brief");
+        return None;
+    };
+    let endpoint = endpoint_from_home(&spec)?;
     let reply = complete(&endpoint, &prompt_body(&body)).await?;
     let brief = parse_brief(&reply);
     if brief.is_none() {
@@ -113,13 +117,16 @@ pub fn parse_brief(reply: &str) -> Option<Brief> {
     Some(Brief {
         summary: field("summary")?,
         action: field("action").filter(|action| {
-            !matches!(action.trim_end_matches('.').to_ascii_lowercase().as_str(), "none" | "null")
+            !matches!(
+                action.trim_end_matches('.').to_ascii_lowercase().as_str(),
+                "none" | "null"
+            )
         }),
     })
 }
 
-/// The hub's background model (`OMON_BACKGROUND_MODEL`, `provider/model`) resolved against
-/// omo's `models.json` providers. Only OpenAI-compatible providers are used.
+/// mhc's default model (`provider/model`) resolved against mhc's `models.json` providers. Only
+/// OpenAI-compatible providers are used.
 pub fn endpoint_from_models(models: &Value, spec: &str) -> Option<Endpoint> {
     let (provider, model) = spec.split_once('/')?;
     let entry = models.get("providers")?.get(provider)?;
@@ -154,15 +161,10 @@ pub fn endpoint_from_models(models: &Value, spec: &str) -> Option<Endpoint> {
 }
 
 fn models_path() -> Option<PathBuf> {
-    crate::hub_env::var_os("HOME").map(|home| Path::new(&home).join(".omo/agent/models.json"))
+    crate::meta::supervisor::agent_dir().map(|dir| dir.join("models.json"))
 }
 
-fn endpoint_from_home() -> Option<Endpoint> {
-    // The background model, else the hub's default model: a brief runs on whatever is set.
-    let Some(spec) = crate::model_policy::background_model().or_else(default_model) else {
-        tracing::warn!("no background or default model is set; alert goes without a brief");
-        return None;
-    };
+fn endpoint_from_home(spec: &str) -> Option<Endpoint> {
     let path = models_path()?;
     let models: Value = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes).ok()?,
@@ -171,21 +173,11 @@ fn endpoint_from_home() -> Option<Endpoint> {
             return None;
         }
     };
-    let endpoint = endpoint_from_models(&models, &spec);
+    let endpoint = endpoint_from_models(&models, spec);
     if endpoint.is_none() {
-        tracing::warn!(model = %spec, "small model has no OpenAI-compatible endpoint; alert goes without a brief");
+        tracing::warn!(model = %spec, "mhc's default model has no OpenAI-compatible endpoint; alert goes without a brief");
     }
     endpoint
-}
-
-/// The hub's default model (`OMON_DEFAULT_MODEL`, then `DEFAULT_MODEL`), as Slack turns use it.
-fn default_model() -> Option<String> {
-    ["OMON_DEFAULT_MODEL", "DEFAULT_MODEL"].into_iter().find_map(|key| {
-        crate::hub_env::var(key)
-            .ok()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-    })
 }
 
 #[cfg(any(feature = "hub-slack", feature = "hub-discord", feature = "hub-voice"))]
@@ -277,7 +269,11 @@ mod tests {
         let fenced = fenced_email(&hostile, &a);
         assert!(fenced.starts_with(&format!("<{a}>\n")));
         assert!(fenced.ends_with(&format!("\n</{a}>")));
-        assert_eq!(fenced.matches(&format!("</{a}>")).count(), 1, "only the real closing tag");
+        assert_eq!(
+            fenced.matches(&format!("</{a}>")).count(),
+            1,
+            "only the real closing tag"
+        );
         assert!(!fenced.contains("</email>"));
     }
 

@@ -71,11 +71,16 @@ async fn windows_state_bridge_delivers_authenticated_reports() {
     let receive = tokio::time::timeout(Duration::from_secs(8), bridge.next_report("qa-session"));
     let (report, _) = tokio::join!(receive, script(&host, &environment, &command));
     bridge.close().await;
-    script(&host, &environment, &format!(
-        "try {{ $p=[Diagnostics.Process]::GetProcessById({process_id}) }} \
+    script(
+        &host,
+        &environment,
+        &format!(
+            "try {{ $p=[Diagnostics.Process]::GetProcessById({process_id}) }} \
          catch [ArgumentException] {{ exit 0 }}; \
          if (!$p.WaitForExit(5000)) {{ throw 'SSH state relay survived its connection' }}"
-    )).await;
+        ),
+    )
+    .await;
     let report: serde_json::Value = serde_json::from_str(&report.unwrap().unwrap()).unwrap();
     assert_eq!(report["state"], "working");
     assert!(report.get("token").is_none());
@@ -126,8 +131,14 @@ async fn exercise_windows(
     )
     .await?;
     let found = operations::probe(host, environment, root).await?;
-    assert_eq!(found.git_root.as_deref(), Some(root.replace('\\', "/").as_str()));
-    assert_eq!(found.git_remote.as_deref(), Some("https://example.test/qa.git"));
+    assert_eq!(
+        found.git_root.as_deref(),
+        Some(root.replace('\\', "/").as_str())
+    );
+    assert_eq!(
+        found.git_remote.as_deref(),
+        Some("https://example.test/qa.git")
+    );
 
     let state = tempfile::tempdir().unwrap();
     let store = state.path().join("ssh_hosts.json");

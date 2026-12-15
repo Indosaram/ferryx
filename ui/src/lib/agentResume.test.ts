@@ -632,14 +632,16 @@ describe("agentResume adapter module", () => {
   });
 
   describe("reconcileResumeAgentType", () => {
-    it("reconciles stale claude agent to omo/mhc when transcript lives under .omo/agent/sessions", () => {
+    it("reconciles stale claude agent to maho/mhc when transcript lives under .omo/agent/sessions", () => {
       const ref: AgentProviderSession = {
         key: "session_id",
         id: "01a25e60-4761-78c3-98b7-35d60cfd41af",
         launcher: "mhc",
         transcriptPath: "/Users/indo/.omo/agent/sessions/--repo--/2026-12-10_01a25e60.jsonl",
       };
-      expect(reconcileResumeAgentType("claude", ref)).toBe("omo");
+      expect(reconcileResumeAgentType("claude", ref)).toBe("maho");
+      // A pre-split `omo` label carrying the `mhc` witness resolves the same way.
+      expect(reconcileResumeAgentType("omo", ref)).toBe("maho");
       expect(getAgentResumeArgv("claude", ref)).toEqual(["mhc", "--session", "01a25e60-4761-78c3-98b7-35d60cfd41af"]);
     });
 

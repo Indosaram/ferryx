@@ -135,7 +135,11 @@ fn collect(command: CrashReport) -> Result<Value, String> {
     collect_with(&command, &data_dir()?, home_dir().as_deref())
 }
 
-fn collect_with(command: &CrashReport, data_dir: &Path, home: Option<&Path>) -> Result<Value, String> {
+fn collect_with(
+    command: &CrashReport,
+    data_dir: &Path,
+    home: Option<&Path>,
+) -> Result<Value, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|error| format!("system clock is before the epoch: {error}"))?
@@ -290,7 +294,12 @@ fn locate_ips_in(dir: &Path, explicit: Option<&Path>) -> Result<Option<PathBuf>,
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .map(|elapsed| elapsed.as_secs())
             .unwrap_or(0);
-        reports.push((name.to_ascii_lowercase().starts_with("ferryx"), modified, name, path));
+        reports.push((
+            name.to_ascii_lowercase().starts_with("ferryx"),
+            modified,
+            name,
+            path,
+        ));
     }
     // A ferryx report wins even when another app crashed more recently: the other one cannot
     // symbolicate this build.
@@ -511,12 +520,27 @@ mod tests {
     fn parses_crash_report_flags_and_rejects_other_shapes() {
         assert_eq!(
             parse_daemon_cli(argv(&["ferryx", "daemon", "crash-report"])),
-            Ok(CrashReport { ips: None, dsym_roots: Vec::new(), out: None, json: false })
+            Ok(CrashReport {
+                ips: None,
+                dsym_roots: Vec::new(),
+                out: None,
+                json: false
+            })
         );
         assert_eq!(
             parse_daemon_cli(argv(&[
-                "ferryx", "daemon", "crash-report", "--json", "--ips", "/tmp/a.ips", "--dsym", "/tmp/d1", "--dsym", "/tmp/d2",
-                "--out", "/tmp/bundle",
+                "ferryx",
+                "daemon",
+                "crash-report",
+                "--json",
+                "--ips",
+                "/tmp/a.ips",
+                "--dsym",
+                "/tmp/d1",
+                "--dsym",
+                "/tmp/d2",
+                "--out",
+                "/tmp/bundle",
             ])),
             Ok(CrashReport {
                 ips: Some(PathBuf::from("/tmp/a.ips")),
@@ -541,7 +565,10 @@ mod tests {
             "{\"path\":\"/Applications/Ferryx.app/Contents/MacOS/ferryx\",\"uuid\":\"883bc83eb8fb373e9a6c14c1ff47a2f6\"}]}"
         );
         // The binary is named twice; the same UUID is reported once.
-        assert_eq!(ferryx_uuids(text), vec!["883BC83E-B8FB-373E-9A6C-14C1FF47A2F6".to_string()]);
+        assert_eq!(
+            ferryx_uuids(text),
+            vec!["883BC83E-B8FB-373E-9A6C-14C1FF47A2F6".to_string()]
+        );
     }
 
     #[test]
@@ -551,7 +578,10 @@ mod tests {
             "{\"usedImages\":[",
             "{\"name\":\"ferryx\",\"uuid\":\"883bc83e-b8fb-373e-9a6c-14c1ff47a2f6\"}]}"
         );
-        assert_eq!(ferryx_uuids(text), vec!["883BC83E-B8FB-373E-9A6C-14C1FF47A2F6".to_string()]);
+        assert_eq!(
+            ferryx_uuids(text),
+            vec!["883BC83E-B8FB-373E-9A6C-14C1FF47A2F6".to_string()]
+        );
     }
 
     #[test]
@@ -562,7 +592,10 @@ mod tests {
             "       0x100000000 - 0x1009ffff +ferryx (2026.1113.2) <4a1b2c3d-0000-1111-2222-333344445555> /Applications/Ferryx.app/Contents/MacOS/ferryx\n",
             "       0x180000000 - 0x180ffffff  libsystem_kernel.dylib ( ) <99999999-0000-1111-2222-333344445555> /usr/lib/system/libsystem_kernel.dylib\n"
         );
-        assert_eq!(ferryx_uuids(text), vec!["4A1B2C3D-0000-1111-2222-333344445555".to_string()]);
+        assert_eq!(
+            ferryx_uuids(text),
+            vec!["4A1B2C3D-0000-1111-2222-333344445555".to_string()]
+        );
     }
 
     #[test]
@@ -610,7 +643,10 @@ mod tests {
         fs::create_dir_all(&logs).unwrap();
         fs::write(logs.join("daemon.log.1"), b"old-record\n").unwrap();
         fs::write(logs.join("daemon.log"), b"new-record\n").unwrap();
-        assert_eq!(daemon_log_tail(root.path(), 4096), "old-record\nnew-record\n");
+        assert_eq!(
+            daemon_log_tail(root.path(), 4096),
+            "old-record\nnew-record\n"
+        );
         assert_eq!(daemon_log_tail(root.path(), 11), "new-record\n");
         assert_eq!(daemon_log_tail(&root.path().join("absent"), 11), "");
     }
@@ -623,7 +659,10 @@ mod tests {
         fs::create_dir_all(root.path().join("logs")).unwrap();
         fs::write(root.path().join("logs/daemon.log"), b"structured\n").unwrap();
         fs::write(root.path().join("daemon.log"), b"detached-panic\n").unwrap();
-        assert_eq!(daemon_log_tail(root.path(), 4096), "structured\ndetached-panic\n");
+        assert_eq!(
+            daemon_log_tail(root.path(), 4096),
+            "structured\ndetached-panic\n"
+        );
         // Detached-only: the fallback is the whole log, so it must not read as empty.
         let detached = tempfile::tempdir().unwrap();
         fs::write(detached.path().join("daemon.log"), b"detached-only\n").unwrap();
@@ -641,7 +680,10 @@ mod tests {
         fs::write(dir.join("ferryx-2026-11-15-085037.ips"), b"{}\n{}").unwrap();
         let found = locate_ips_in(&dir, None).unwrap().unwrap();
         assert_eq!(
-            found.file_name().map(|name| name.to_string_lossy().into_owned()).as_deref(),
+            found
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .as_deref(),
             Some("ferryx-2026-11-15-085037.ips")
         );
         assert!(locate_ips_in(&dir, Some(&dir.join("absent.ips"))).is_err());
@@ -676,11 +718,20 @@ mod tests {
         let report = collect_with(&command, &data, None).unwrap();
 
         assert_eq!(report["schema"], "ferryx-crash-report/v1");
-        assert_eq!(report["reportDir"].as_str(), Some(out.to_string_lossy().as_ref()));
-        assert_eq!(report["binaryUuids"], json!(["883BC83E-B8FB-373E-9A6C-14C1FF47A2F6"]));
+        assert_eq!(
+            report["reportDir"].as_str(),
+            Some(out.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            report["binaryUuids"],
+            json!(["883BC83E-B8FB-373E-9A6C-14C1FF47A2F6"])
+        );
         let copied = out.join("ferryx-2026-11-16-101500.ips");
         assert_eq!(fs::read(&copied).unwrap(), fs::read(&crash).unwrap());
-        assert_eq!(report["crashReport"].as_str(), Some(copied.to_string_lossy().as_ref()));
+        assert_eq!(
+            report["crashReport"].as_str(),
+            Some(copied.to_string_lossy().as_ref())
+        );
         let tail = fs::read_to_string(out.join("daemon.log")).unwrap();
         assert!(tail.contains("structured-record"));
         assert!(tail.contains("detached-panic"));
@@ -688,14 +739,16 @@ mod tests {
             report["daemonLog"].as_str(),
             Some(out.join("daemon.log").to_string_lossy().as_ref())
         );
-        let written: Value = serde_json::from_str(&fs::read_to_string(out.join("report.json")).unwrap()).unwrap();
+        let written: Value =
+            serde_json::from_str(&fs::read_to_string(out.join("report.json")).unwrap()).unwrap();
         assert_eq!(written["schema"], report["schema"]);
         assert_eq!(written["binaryUuids"], report["binaryUuids"]);
     }
 
     #[test]
     fn daemon_log_tail_reads_only_the_trailing_bytes_in_order() {
-        let dir = std::env::temp_dir().join(format!("ferryx-tail-{}-{}", std::process::id(), line!()));
+        let dir =
+            std::env::temp_dir().join(format!("ferryx-tail-{}-{}", std::process::id(), line!()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("logs")).unwrap();
         fs::write(dir.join("logs").join("daemon.log.1"), "old-old-old\n").unwrap();

@@ -78,7 +78,8 @@ function isWorktreeNode(value: unknown): boolean {
   const w = objectOf(value);
   return w !== null && isString(w.key) && isString(w.workspaceId) && isString(w.path) && isNullableString(w.worktreeSlug) &&
     isString(w.label) && isNullableString(w.hostLabel) && typeof w.stale === "boolean" && isNullableString(w.listingFailure) &&
-    HOST_PLATFORMS.includes(w.hostPlatform) && HOST_CONNECTIVITY.includes(w.hostConnectivity);
+    HOST_PLATFORMS.includes(w.hostPlatform) && HOST_CONNECTIVITY.includes(w.hostConnectivity) &&
+    (w.machineKey === undefined || isString(w.machineKey)) && (w.root === undefined || typeof w.root === "boolean");
 }
 
 function isProjectNode(value: unknown): boolean {
@@ -149,6 +150,7 @@ function isSidebarModel(value: unknown): value is SidebarModel {
   return m !== null && m.schemaVersion === 1 && typeof m.revision === "number" && isString(m.generatedAt) &&
     (m.source === "desktop" || m.source === "inventory") && isStringList(m.collapsedGroupIds) &&
     typeof m.advancedFeatures === "boolean" && (m.emptyState === null || m.emptyState === "noProjects") &&
+    (m.showWorktrees === undefined || typeof m.showWorktrees === "boolean") &&
     Array.isArray(m.projects) && m.projects.every(isProjectNode) &&
     // Optional: snapshots from desktops older than this field still parse.
     (m.signals === undefined || isSessionSignals(m.signals));

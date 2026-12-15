@@ -103,8 +103,16 @@ impl Frame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decoded {
     NeedMore,
-    Frame { consumed: usize, header: Header, frame: Frame },
-    Rejected { consumed: usize, header: Header, error: PayloadError },
+    Frame {
+        consumed: usize,
+        header: Header,
+        frame: Frame,
+    },
+    Rejected {
+        consumed: usize,
+        header: Header,
+        error: PayloadError,
+    },
 }
 
 pub fn decode_frame(buf: &[u8]) -> Result<Decoded, FatalFrameError> {
@@ -121,9 +129,18 @@ pub fn decode_frame(buf: &[u8]) -> Result<Decoded, FatalFrameError> {
         Ok(message) => Decoded::Frame {
             consumed: total,
             header,
-            frame: Frame { session_id: header.session_id, request_id: header.request_id, flags: header.flags, message },
+            frame: Frame {
+                session_id: header.session_id,
+                request_id: header.request_id,
+                flags: header.flags,
+                message,
+            },
         },
-        Err(error) => Decoded::Rejected { consumed: total, header, error },
+        Err(error) => Decoded::Rejected {
+            consumed: total,
+            header,
+            error,
+        },
     })
 }
 

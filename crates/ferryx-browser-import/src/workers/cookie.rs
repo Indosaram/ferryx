@@ -96,12 +96,7 @@ impl ImportWorker for CookieWorker {
                     browser.browser_type,
                 )
                 .and_then(|(service, account)| {
-                    fetch_keychain_key_cancellable(
-                        service,
-                        account,
-                        None,
-                        Some(cancelled),
-                    )
+                    fetch_keychain_key_cancellable(service, account, None, Some(cancelled))
                 });
 
                 #[cfg(target_os = "linux")]
@@ -166,19 +161,36 @@ impl ImportWorker for CookieWorker {
                             #[cfg(target_os = "macos")]
                             {
                                 decryption_key.as_ref().and_then(|key| {
-                                    decrypt_cookie_v10(&entry.encrypted_value, key, entry.database_version, &entry.cookie.host).ok()
+                                    decrypt_cookie_v10(
+                                        &entry.encrypted_value,
+                                        key,
+                                        entry.database_version,
+                                        &entry.cookie.host,
+                                    )
+                                    .ok()
                                 })
                             }
                             #[cfg(target_os = "linux")]
                             {
                                 linux_keys.iter().find_map(|key| {
-                                    decrypt_cookie_v10(&entry.encrypted_value, key, entry.database_version, &entry.cookie.host).ok()
+                                    decrypt_cookie_v10(
+                                        &entry.encrypted_value,
+                                        key,
+                                        entry.database_version,
+                                        &entry.cookie.host,
+                                    )
+                                    .ok()
                                 })
                             }
                             #[cfg(target_os = "windows")]
                             {
                                 windows_v10.as_ref().and_then(|dec| {
-                                    dec.decrypt_bound_cookie(&entry.encrypted_value[3..], entry.database_version, &entry.cookie.host).ok()
+                                    dec.decrypt_bound_cookie(
+                                        &entry.encrypted_value[3..],
+                                        entry.database_version,
+                                        &entry.cookie.host,
+                                    )
+                                    .ok()
                                 })
                             }
                             #[cfg(not(any(
@@ -194,7 +206,12 @@ impl ImportWorker for CookieWorker {
                             #[cfg(target_os = "windows")]
                             {
                                 windows_decryptor_v20().ok().and_then(|dec| {
-                                    dec.decrypt_bound_cookie(&entry.encrypted_value[3..], entry.database_version, &entry.cookie.host).ok()
+                                    dec.decrypt_bound_cookie(
+                                        &entry.encrypted_value[3..],
+                                        entry.database_version,
+                                        &entry.cookie.host,
+                                    )
+                                    .ok()
                                 })
                             }
                             #[cfg(not(target_os = "windows"))]
@@ -442,7 +459,13 @@ mod tests {
                 v20_unapplied: 2,
             }
         );
-        let hosts: Vec<String> = dest.cookies.lock().unwrap().iter().map(|c| c.host.clone()).collect();
+        let hosts: Vec<String> = dest
+            .cookies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.host.clone())
+            .collect();
         assert_eq!(hosts, vec![".plain.test", ".v10ok.test"]);
         let msgs: Vec<_> = rx.try_iter().collect();
         assert_eq!(
@@ -462,7 +485,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_refused_app_bound_key_reports_the_v20_rows_and_still_imports_the_v10_ones() {
-        use crate::decrypt::win_app_bound::{AppBoundKeyError, COM_DECRYPT_LOCK, COM_DECRYPT_OVERRIDE};
+        use crate::decrypt::win_app_bound::{
+            AppBoundKeyError, COM_DECRYPT_LOCK, COM_DECRYPT_OVERRIDE,
+        };
         use base64::Engine as _;
 
         let _guard = COM_DECRYPT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -508,15 +533,25 @@ mod tests {
             )
             .unwrap();
         };
-        insert(".v10.test", "v10", "", &v10_cookie(&key, ".v10.test", "v10-value"));
+        insert(
+            ".v10.test",
+            "v10",
+            "",
+            &v10_cookie(&key, ".v10.test", "v10-value"),
+        );
         insert(".v20a.test", "a", "", b"v20sealed-ciphertext-a");
         insert(".v20b.test", "b", "", b"v20sealed-ciphertext-b");
         insert(".plain.test", "plain", "plain-value", b"");
         drop(conn);
 
         *COM_DECRYPT_OVERRIDE.lock().unwrap() = Some(|_browser, payload| {
-            assert_eq!(payload, b"sealed-app-bound", "the APPB prefix is stripped before COM");
-            Err(AppBoundKeyError::Refused { hresult: 0x8004_A007 })
+            assert_eq!(
+                payload, b"sealed-app-bound",
+                "the APPB prefix is stripped before COM"
+            );
+            Err(AppBoundKeyError::Refused {
+                hresult: 0x8004_A007,
+            })
         });
 
         let dest = MockDestination::new();
@@ -534,11 +569,21 @@ mod tests {
 
         let imported = outcome.expect("the worker returns its count");
         assert_eq!(imported, 2, "the v10 and plaintext rows still import");
-        let hosts: Vec<String> =
-            dest.cookies.lock().unwrap().iter().map(|c| c.host.clone()).collect();
-        assert_eq!(hosts, vec![".v10.test", ".plain.test"], "v20 rows are not applied");
+        let hosts: Vec<String> = dest
+            .cookies
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.host.clone())
+            .collect();
         assert_eq!(
-            dest.cookies.lock().unwrap()[0].value, "v10-value",
+            hosts,
+            vec![".v10.test", ".plain.test"],
+            "v20 rows are not applied"
+        );
+        assert_eq!(
+            dest.cookies.lock().unwrap()[0].value,
+            "v10-value",
             "the v10 row really decrypted"
         );
 
@@ -546,15 +591,26 @@ mod tests {
         let blocked = msgs
             .iter()
             .find_map(|m| match m {
-                ImportProgress::Blocked { code, rows, hresult, message, .. } => {
-                    Some((code.clone(), *rows, *hresult, message.clone()))
-                }
+                ImportProgress::Blocked {
+                    code,
+                    rows,
+                    hresult,
+                    message,
+                    ..
+                } => Some((code.clone(), *rows, *hresult, message.clone())),
                 _ => None,
             })
             .expect("the refusal is reported, not swallowed");
         assert_eq!(blocked.0, "app-bound-key-refused");
-        assert_eq!(blocked.1, 2, "both v20 rows are reported as seen and not applied");
-        assert_eq!(blocked.2, Some(0x8004_A007), "the measured HRESULT travels with it");
+        assert_eq!(
+            blocked.1, 2,
+            "both v20 rows are reported as seen and not applied"
+        );
+        assert_eq!(
+            blocked.2,
+            Some(0x8004_A007),
+            "the measured HRESULT travels with it"
+        );
         assert!(blocked.3.contains("0x8004A007"), "{}", blocked.3);
 
         // The synthetic-import report: what the importer saw, what it reported, what it applied.
@@ -588,7 +644,10 @@ mod tests {
             cbData: plain.len() as u32,
             pbData: plain.as_ptr() as *mut u8,
         };
-        let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+        let mut out = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
         unsafe {
             CryptProtectData(&input, None, None, None, None, 0, &mut out).unwrap();
             let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
@@ -609,7 +668,11 @@ mod tests {
         let cipher = Aes256Gcm::new_from_slice(key).unwrap();
         let mut blob = b"v10".to_vec();
         blob.extend_from_slice(&iv);
-        blob.extend(cipher.encrypt(Nonce::from_slice(&iv), plain.as_slice()).unwrap());
+        blob.extend(
+            cipher
+                .encrypt(Nonce::from_slice(&iv), plain.as_slice())
+                .unwrap(),
+        );
         blob
     }
 

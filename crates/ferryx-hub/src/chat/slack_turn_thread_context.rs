@@ -370,7 +370,6 @@ mod tests {
             omo: crate::meta::omo_client::OmoClientConfig::new(url),
             allowed_users: vec!["UOWNER".into()],
             free_channels: vec!["CT22F".into()],
-            default_model: None,
             allowed_channels: Vec::new(),
             ignored_channels: Vec::new(),
             thread_require_mention: false,
@@ -408,7 +407,6 @@ mod tests {
             reply_thread: Some("2206.000001".into()),
             status_ts: Some("2206.0000018".into()),
             text: "이거 제출해줘".into(),
-            background: false,
         };
         // A later turn of an existing session: ingress did not quote the root this time.
         super::super::save_state(
@@ -425,7 +423,6 @@ mod tests {
             reply_thread: None,
             status_ts: Some("2206.500000".into()),
             text: "[Mon 2026-12-14 03:06:00 UTC] 오늘 일정 알려줘".into(),
-            background: false,
         };
         with_test_api(base, "xoxb-test".into(), async {
             super::super::run_session_turn(&engine_config(thread_url), &pool, reply).await;
@@ -469,7 +466,6 @@ mod tests {
             reply_thread: Some("2207.000001".into()),
             status_ts: Some("2207.0000018".into()),
             text: "> [Replying to @wawabot]: BOOST 카드\n\n이거 제출해줘".into(),
-            background: false,
         };
         with_test_api(base, "xoxb-test".into(), async {
             super::super::run_session_turn(&engine_config(url), &pool, first).await;

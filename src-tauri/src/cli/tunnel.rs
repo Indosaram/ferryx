@@ -6,7 +6,7 @@ use serde_json::json;
 use crate::cli::file_cp::{connect_daemon, exchange, handshake, map_service};
 use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
 use crate::paired_host::client::{Operation, OperationRequest};
-use crate::paired_host::inventory::{AuthStatus, HostView};
+use crate::paired_host::inventory::AuthStatus;
 use crate::remote::tcp_forward::{validate_forward_target, TCP_FORWARD_CAPABILITY};
 
 const EXIT_INVALID: i32 = 2;
@@ -125,18 +125,14 @@ pub fn run_tunnel_cli(args: &[String]) -> i32 {
 
 fn report_err(json_mode: bool, code: &str, message: &str, exit_code: i32) -> i32 {
     if json_mode {
-        println!("{}", json!({ "ok": false, "code": code, "message": message }));
+        println!(
+            "{}",
+            json!({ "ok": false, "code": code, "message": message })
+        );
     } else {
         eprintln!("ferryx-cli tunnel ({code}): {message}");
     }
     exit_code
-}
-
-fn resolve_host(hosts: &[HostView], name: &str) -> Option<HostView> {
-    hosts
-        .iter()
-        .find(|h| h.host_id == name || h.display_label == name || h.machine_id == name)
-        .cloned()
 }
 
 async fn run_forwards(cmd: TunnelCliCommand) -> i32 {
@@ -144,8 +140,14 @@ async fn run_forwards(cmd: TunnelCliCommand) -> i32 {
     let stream = match connect_daemon().await {
         Ok(s) => s,
         Err((val, code)) => {
-            let msg = val.get("message").and_then(|v| v.as_str()).unwrap_or("daemon unavailable");
-            let err_code = val.get("code").and_then(|v| v.as_str()).unwrap_or("NOT_FOUND");
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("daemon unavailable");
+            let err_code = val
+                .get("code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("NOT_FOUND");
             return report_err(json_mode, err_code, msg, code);
         }
     };
@@ -158,7 +160,10 @@ async fn run_forwards(cmd: TunnelCliCommand) -> i32 {
         Ok(DaemonResponse::PairedHostListOk { hosts }) => hosts,
         Ok(DaemonResponse::PairedHostError { error }) => {
             let (val, code) = map_service(&error);
-            let msg = val.get("message").and_then(|v| v.as_str()).unwrap_or("host list failed");
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("host list failed");
             return report_err(json_mode, &error.code, msg, code);
         }
         Ok(other) => {
@@ -171,7 +176,7 @@ async fn run_forwards(cmd: TunnelCliCommand) -> i32 {
         }
         Err(msg) => return report_err(json_mode, "INTERNAL", &msg, EXIT_FAILURE),
     };
-    let Some(host) = resolve_host(&hosts, &cmd.host) else {
+    let Some(host) = crate::cli::exec::resolve_host(&hosts, &cmd.host) else {
         return report_err(
             json_mode,
             "NOT_FOUND",
@@ -271,7 +276,10 @@ async fn run_forwards(cmd: TunnelCliCommand) -> i32 {
     }
 
     if json_mode {
-        println!("{}", json!({ "ok": true, "hostId": host.host_id, "forwards": ready_rows }));
+        println!(
+            "{}",
+            json!({ "ok": true, "hostId": host.host_id, "forwards": ready_rows })
+        );
     } else {
         for row in &ready_rows {
             println!(
@@ -321,7 +329,8 @@ async fn run_forwards(cmd: TunnelCliCommand) -> i32 {
                         return;
                     }
                     let mut daemon_stream = tokio::io::join(reader.into_inner(), write_half);
-                    let _ = tokio::io::copy_bidirectional(&mut client_tcp, &mut daemon_stream).await;
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut client_tcp, &mut daemon_stream).await;
                 });
             }
         }));

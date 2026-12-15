@@ -72,7 +72,10 @@ fn provider_for(url: &Url) -> Option<SignInProvider> {
         Some(SignInProvider::Apple)
     } else if MICROSOFT_HOSTS.contains(&host.as_str()) {
         Some(SignInProvider::Microsoft)
-    } else if OKTA_HOST_SUFFIXES.iter().any(|suffix| host.ends_with(suffix)) {
+    } else if OKTA_HOST_SUFFIXES
+        .iter()
+        .any(|suffix| host.ends_with(suffix))
+    {
         Some(SignInProvider::Okta)
     } else {
         None
@@ -93,7 +96,9 @@ pub fn is_identity_provider_host(host: &str) -> bool {
         url.port().is_none()
             && url.username().is_empty()
             && url.path() == "/"
-            && url.host_str().is_some_and(|parsed| parsed.eq_ignore_ascii_case(host))
+            && url
+                .host_str()
+                .is_some_and(|parsed| parsed.eq_ignore_ascii_case(host))
             && provider_for(&url).is_some()
     })
 }
@@ -276,7 +281,11 @@ pub fn host_platform() -> HostPlatform {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum HandoffAction {
     ChromiumTab {
         url: String,
@@ -420,8 +429,7 @@ struct TrackedHandoff {
     seen_idp: bool,
 }
 
-static PENDING: LazyLock<Mutex<HashMap<String, TrackedHandoff>>> =
-    LazyLock::new(Default::default);
+static PENDING: LazyLock<Mutex<HashMap<String, TrackedHandoff>>> = LazyLock::new(Default::default);
 
 fn is_idp_host(url: &Url, idp_host: &str) -> bool {
     url.host_str()
@@ -431,8 +439,8 @@ fn is_idp_host(url: &Url, idp_host: &str) -> bool {
 /// Remembers a handoff tab until its sign-in finishes. A tab that starts on the identity
 /// provider's page counts as having seen it.
 pub fn track(handoff: PendingHandoff) {
-    let seen_idp = Url::parse(&handoff.target_url)
-        .is_ok_and(|target| is_idp_host(&target, &handoff.idp_host));
+    let seen_idp =
+        Url::parse(&handoff.target_url).is_ok_and(|target| is_idp_host(&target, &handoff.idp_host));
     PENDING.lock().insert(
         handoff.chromium_browser_id.clone(),
         TrackedHandoff { handoff, seen_idp },
@@ -473,8 +481,11 @@ mod tests {
         EngineAvailability::Unusable,
         EngineAvailability::Unsupported,
     ];
-    const PLATFORMS: [HostPlatform; 3] =
-        [HostPlatform::Macos, HostPlatform::Windows, HostPlatform::Linux];
+    const PLATFORMS: [HostPlatform; 3] = [
+        HostPlatform::Macos,
+        HostPlatform::Windows,
+        HostPlatform::Linux,
+    ];
     const PROVIDERS: [SignInProvider; 4] = [
         SignInProvider::Google,
         SignInProvider::Apple,
@@ -833,8 +844,9 @@ mod tests {
                             assert_eq!(plan.primary, primary, "{case}");
                             assert_eq!(plan.alternatives, alternatives, "{case}");
                             assert_eq!(plan.on_decline, on_decline, "{case}");
-                            let is_external =
-                                |action: &HandoffAction| matches!(action, HandoffAction::ExternalBrowser { .. });
+                            let is_external = |action: &HandoffAction| {
+                                matches!(action, HandoffAction::ExternalBrowser { .. })
+                            };
                             if !is_external(&plan.primary) {
                                 assert!(!plan.alternatives.iter().any(is_external), "{case}");
                             }
@@ -856,7 +868,10 @@ mod tests {
             Some(&flow),
             true,
         );
-        assert_eq!(plan.primary, HandoffAction::InstallEngine { url: RETRY.into() });
+        assert_eq!(
+            plan.primary,
+            HandoffAction::InstallEngine { url: RETRY.into() }
+        );
         assert_eq!(
             plan.alternatives,
             vec![HandoffAction::SystemAuthSession {
@@ -873,7 +888,10 @@ mod tests {
             Some(&flow),
             true,
         );
-        assert_eq!(plan.primary, HandoffAction::ExternalBrowser { url: RETRY.into() });
+        assert_eq!(
+            plan.primary,
+            HandoffAction::ExternalBrowser { url: RETRY.into() }
+        );
         assert!(plan.alternatives.is_empty());
         assert!(plan.on_decline.is_empty());
 
@@ -885,7 +903,10 @@ mod tests {
             None,
             false,
         );
-        assert_eq!(plan.primary, HandoffAction::InstallEngine { url: RETRY.into() });
+        assert_eq!(
+            plan.primary,
+            HandoffAction::InstallEngine { url: RETRY.into() }
+        );
         assert_eq!(
             plan.on_decline,
             vec![HandoffAction::ExternalBrowser { url: RETRY.into() }]
@@ -899,7 +920,10 @@ mod tests {
             Some(&flow),
             true,
         );
-        assert!(matches!(plan.primary, HandoffAction::SystemAuthSession { .. }));
+        assert!(matches!(
+            plan.primary,
+            HandoffAction::SystemAuthSession { .. }
+        ));
         assert!(plan.alternatives.is_empty());
         assert_eq!(
             plan.on_decline,
@@ -995,7 +1019,10 @@ mod tests {
     #[test]
     fn a_tracked_handoff_completes_once_when_it_leaves_the_identity_provider() {
         let tab = "signin:test-leaves-idp";
-        track(pending(tab, "https://accounts.google.com/v3/signin/identifier"));
+        track(pending(
+            tab,
+            "https://accounts.google.com/v3/signin/identifier",
+        ));
         assert_eq!(
             take_completed(tab, "https://accounts.google.com/v3/signin/challenge"),
             None
@@ -1003,10 +1030,16 @@ mod tests {
         assert_eq!(take_completed(tab, "about:blank"), None);
         assert_eq!(
             take_completed(tab, "https://mail.google.com/mail/"),
-            Some(pending(tab, "https://accounts.google.com/v3/signin/identifier"))
+            Some(pending(
+                tab,
+                "https://accounts.google.com/v3/signin/identifier"
+            ))
         );
         assert_eq!(take_completed(tab, "https://mail.google.com/mail/"), None);
-        assert_eq!(take_completed("signin:never-tracked", "https://a.test/"), None);
+        assert_eq!(
+            take_completed("signin:never-tracked", "https://a.test/"),
+            None
+        );
     }
 
     #[test]
@@ -1019,13 +1052,19 @@ mod tests {
             None
         );
         assert!(take_completed(tab, "https://mail.google.com/mail/u/0/").is_some());
-        assert_eq!(take_completed(tab, "https://mail.google.com/mail/u/0/"), None);
+        assert_eq!(
+            take_completed(tab, "https://mail.google.com/mail/u/0/"),
+            None
+        );
     }
 
     #[test]
     fn an_untracked_handoff_never_completes() {
         let tab = "signin:test-untracked";
-        track(pending(tab, "https://accounts.google.com/v3/signin/identifier"));
+        track(pending(
+            tab,
+            "https://accounts.google.com/v3/signin/identifier",
+        ));
         assert_eq!(
             take_completed(tab, "https://accounts.google.com/v3/signin/challenge"),
             None
@@ -1036,10 +1075,21 @@ mod tests {
 
     #[test]
     fn identity_provider_hosts_are_known_hosts_only() {
-        for host in ["accounts.google.com", "appleid.apple.com", "login.live.com", "acme.okta.com"] {
+        for host in [
+            "accounts.google.com",
+            "appleid.apple.com",
+            "login.live.com",
+            "acme.okta.com",
+        ] {
             assert!(is_identity_provider_host(host), "{host}");
         }
-        for host in ["", "evil.test", "accounts.google.com:444", "x@accounts.google.com", "accounts.google.com/x"] {
+        for host in [
+            "",
+            "evil.test",
+            "accounts.google.com:444",
+            "x@accounts.google.com",
+            "accounts.google.com/x",
+        ] {
             assert!(!is_identity_provider_host(host), "{host}");
         }
     }

@@ -125,7 +125,8 @@ pub unsafe extern "C" fn terminal_clipboard_write_deny_callback(
     // SAFETY: FFI pointer dereference invariant.
     // userdata is guaranteed by NativeTerminal to point to a valid pinned heap TerminalContext.
     let ctx = unsafe { &*(userdata as *const TerminalContext) };
-    ctx.clipboard_write_denied_count.fetch_add(1, Ordering::AcqRel);
+    ctx.clipboard_write_denied_count
+        .fetch_add(1, Ordering::AcqRel);
 }
 
 /// Safe C callback for OSC title changed events.

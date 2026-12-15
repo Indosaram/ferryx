@@ -100,13 +100,22 @@ impl ProgramStatusRecords {
             self.evict_oldest();
         }
         self.clock += 1;
-        let progress_allowed = matches!(report.state, ProgramState::Working | ProgramState::Blocked);
+        let progress_allowed =
+            matches!(report.state, ProgramState::Working | ProgramState::Blocked);
         let record = Record {
             state: report.state,
-            kind: report.kind.filter(|_| report.state == ProgramState::Blocked),
+            kind: report
+                .kind
+                .filter(|_| report.state == ProgramState::Blocked),
             app: report.app.filter(|app| !app.is_empty()),
-            title: report.title.map(|title| sanitize_title(&title)).filter(|title| !title.is_empty()),
-            message: report.message.map(|message| sanitize(&message)).filter(|message| !message.is_empty()),
+            title: report
+                .title
+                .map(|title| sanitize_title(&title))
+                .filter(|title| !title.is_empty()),
+            message: report
+                .message
+                .map(|message| sanitize(&message))
+                .filter(|message| !message.is_empty()),
             progress: report
                 .progress
                 .filter(|value| progress_allowed && (0..=100).contains(value))
@@ -159,7 +168,10 @@ impl ProgramStatusRecords {
         if self.records.contains_key("") {
             return self.record("");
         }
-        let (id, _) = self.records.iter().max_by_key(|(_, record)| record.updated)?;
+        let (id, _) = self
+            .records
+            .iter()
+            .max_by_key(|(_, record)| record.updated)?;
         self.record(id)
     }
 
@@ -215,7 +227,11 @@ impl ProgramStatusRecords {
         let mut current = id;
         loop {
             let parent = current.rfind('/').map_or("", |slash| &current[..slash]);
-            if let Some(app) = self.records.get(parent).and_then(|record| record.app.as_ref()) {
+            if let Some(app) = self
+                .records
+                .get(parent)
+                .and_then(|record| record.app.as_ref())
+            {
                 return Some(app.clone());
             }
             if parent.is_empty() {
@@ -227,7 +243,8 @@ impl ProgramStatusRecords {
 }
 
 fn is_in_subtree(key: &str, id: &str) -> bool {
-    key.strip_prefix(id).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    key.strip_prefix(id)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Strips control and invisible formatting characters and caps the result at
@@ -363,15 +380,33 @@ mod tests {
     #[test]
     fn app_is_inherited_from_nearest_ancestor() {
         let mut records = ProgramStatusRecords::new();
-        records.apply(ProgramStatusReport { app: Some("deploy".into()), ..report("", ProgramState::Working) });
-        records.apply(ProgramStatusReport { app: Some("cargo".into()), ..report("us", ProgramState::Working) });
+        records.apply(ProgramStatusReport {
+            app: Some("deploy".into()),
+            ..report("", ProgramState::Working)
+        });
+        records.apply(ProgramStatusReport {
+            app: Some("cargo".into()),
+            ..report("us", ProgramState::Working)
+        });
         records.apply(report("us/east/a", ProgramState::Working));
         records.apply(report("eu", ProgramState::Working));
-        records.apply(ProgramStatusReport { app: Some("own".into()), ..report("us/west", ProgramState::Working) });
+        records.apply(ProgramStatusReport {
+            app: Some("own".into()),
+            ..report("us/west", ProgramState::Working)
+        });
 
-        assert_eq!(records.record("us/east/a").and_then(|r| r.app).as_deref(), Some("cargo"));
-        assert_eq!(records.record("eu").and_then(|r| r.app).as_deref(), Some("deploy"));
-        assert_eq!(records.record("us/west").and_then(|r| r.app).as_deref(), Some("own"));
+        assert_eq!(
+            records.record("us/east/a").and_then(|r| r.app).as_deref(),
+            Some("cargo")
+        );
+        assert_eq!(
+            records.record("eu").and_then(|r| r.app).as_deref(),
+            Some("deploy")
+        );
+        assert_eq!(
+            records.record("us/west").and_then(|r| r.app).as_deref(),
+            Some("own")
+        );
     }
 
     #[test]
@@ -510,7 +545,10 @@ mod tests {
         let mut records = ProgramStatusRecords::new();
         records.apply(report("", ProgramState::Working));
         records.apply(report("child", ProgramState::Blocked));
-        assert_eq!(records.summary().map(|s| s.state), Some(ProgramState::Working));
+        assert_eq!(
+            records.summary().map(|s| s.state),
+            Some(ProgramState::Working)
+        );
     }
 
     #[test]
@@ -518,7 +556,10 @@ mod tests {
         let mut records = ProgramStatusRecords::new();
         records.apply(report("a", ProgramState::Working));
         records.apply(report("b", ProgramState::Blocked));
-        assert_eq!(records.summary().map(|s| s.state), Some(ProgramState::Blocked));
+        assert_eq!(
+            records.summary().map(|s| s.state),
+            Some(ProgramState::Blocked)
+        );
         records.apply(report("a", ProgramState::Done));
         assert_eq!(records.summary().map(|s| s.state), Some(ProgramState::Done));
         assert!(ProgramStatusRecords::new().summary().is_none());
@@ -527,20 +568,44 @@ mod tests {
     #[test]
     fn kind_kept_only_for_blocked() {
         let mut records = ProgramStatusRecords::new();
-        records.apply(ProgramStatusReport { kind: Some(BlockedKind::Auth), ..report("b", ProgramState::Blocked) });
-        records.apply(ProgramStatusReport { kind: Some(BlockedKind::Question), ..report("w", ProgramState::Working) });
-        assert_eq!(records.record("b").and_then(|r| r.kind), Some(BlockedKind::Auth));
+        records.apply(ProgramStatusReport {
+            kind: Some(BlockedKind::Auth),
+            ..report("b", ProgramState::Blocked)
+        });
+        records.apply(ProgramStatusReport {
+            kind: Some(BlockedKind::Question),
+            ..report("w", ProgramState::Working)
+        });
+        assert_eq!(
+            records.record("b").and_then(|r| r.kind),
+            Some(BlockedKind::Auth)
+        );
         assert_eq!(records.record("w").and_then(|r| r.kind), None);
     }
 
     #[test]
     fn progress_kept_only_for_working_or_blocked_in_range() {
         let mut records = ProgramStatusRecords::new();
-        records.apply(ProgramStatusReport { progress: Some(40), ..report("w", ProgramState::Working) });
-        records.apply(ProgramStatusReport { progress: Some(100), ..report("b", ProgramState::Blocked) });
-        records.apply(ProgramStatusReport { progress: Some(50), ..report("d", ProgramState::Done) });
-        records.apply(ProgramStatusReport { progress: Some(-1), ..report("n", ProgramState::Working) });
-        records.apply(ProgramStatusReport { progress: Some(101), ..report("o", ProgramState::Working) });
+        records.apply(ProgramStatusReport {
+            progress: Some(40),
+            ..report("w", ProgramState::Working)
+        });
+        records.apply(ProgramStatusReport {
+            progress: Some(100),
+            ..report("b", ProgramState::Blocked)
+        });
+        records.apply(ProgramStatusReport {
+            progress: Some(50),
+            ..report("d", ProgramState::Done)
+        });
+        records.apply(ProgramStatusReport {
+            progress: Some(-1),
+            ..report("n", ProgramState::Working)
+        });
+        records.apply(ProgramStatusReport {
+            progress: Some(101),
+            ..report("o", ProgramState::Working)
+        });
         assert_eq!(records.record("w").and_then(|r| r.progress), Some(40));
         assert_eq!(records.record("b").and_then(|r| r.progress), Some(100));
         assert_eq!(records.record("d").and_then(|r| r.progress), None);
@@ -563,19 +628,28 @@ mod tests {
 
     #[test]
     fn sanitize_removes_bidi_overrides_and_isolates() {
-        assert_eq!(sanitize("a\u{202A}b\u{202B}c\u{202C}d\u{202D}e\u{202E}f"), "abcdef");
+        assert_eq!(
+            sanitize("a\u{202A}b\u{202B}c\u{202C}d\u{202D}e\u{202E}f"),
+            "abcdef"
+        );
         assert_eq!(sanitize("a\u{2066}b\u{2067}c\u{2068}d\u{2069}e"), "abcde");
     }
 
     #[test]
     fn sanitize_removes_zero_width_and_bom() {
-        assert_eq!(sanitize("a\u{200B}b\u{200C}c\u{200D}d\u{200E}e\u{200F}f\u{FEFF}g\u{00AD}h"), "abcdefgh");
+        assert_eq!(
+            sanitize("a\u{200B}b\u{200C}c\u{200D}d\u{200E}e\u{200F}f\u{FEFF}g\u{00AD}h"),
+            "abcdefgh"
+        );
         assert_eq!(sanitize("tag\u{E0041}\u{E007F}"), "tag");
     }
 
     #[test]
     fn sanitize_removes_c0_and_c1_controls() {
-        assert_eq!(sanitize("a\u{0000}b\u{001B}c\n\td\u{007F}e\u{0085}f\u{009F}g"), "abcdefg");
+        assert_eq!(
+            sanitize("a\u{0000}b\u{001B}c\n\td\u{007F}e\u{0085}f\u{009F}g"),
+            "abcdefg"
+        );
     }
 
     #[test]
@@ -586,7 +660,10 @@ mod tests {
 
     #[test]
     fn sanitize_truncates_message_on_char_boundary() {
-        assert_eq!(sanitize(&"a".repeat(MAX_MESSAGE_BYTES + 10)).len(), MAX_MESSAGE_BYTES);
+        assert_eq!(
+            sanitize(&"a".repeat(MAX_MESSAGE_BYTES + 10)).len(),
+            MAX_MESSAGE_BYTES
+        );
         // 3-byte chars: 2048 is not a multiple of 3, so the cut lands on 2046.
         let cjk = "\u{4E2D}".repeat(MAX_MESSAGE_BYTES);
         let out = sanitize(&cjk);

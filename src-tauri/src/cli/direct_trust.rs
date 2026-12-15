@@ -62,7 +62,9 @@ where
         _ => return Err(DIRECT_TRUST_USAGE.into()),
     };
     if replace && !matches!(command, DirectTrustCliCommand::Provision { .. }) {
-        return Err(format!("`--replace` only applies to provision\n{DIRECT_TRUST_USAGE}"));
+        return Err(format!(
+            "`--replace` only applies to provision\n{DIRECT_TRUST_USAGE}"
+        ));
     }
     Ok(command)
 }
@@ -145,7 +147,14 @@ mod tests {
             Ok(DirectTrustCliCommand::Identity)
         );
         assert_eq!(
-            parse_direct_trust_cli(["ferryx", "direct-trust", "provision", "m-1", "KEY", "--replace"]),
+            parse_direct_trust_cli([
+                "ferryx",
+                "direct-trust",
+                "provision",
+                "m-1",
+                "KEY",
+                "--replace"
+            ]),
             Ok(DirectTrustCliCommand::Provision {
                 machine_id: "m-1".into(),
                 public_key: "KEY".into(),
@@ -154,11 +163,16 @@ mod tests {
         );
         assert_eq!(
             parse_direct_trust_cli(["ferryx", "direct-trust", "revoke", "m-1"]),
-            Ok(DirectTrustCliCommand::Revoke { machine_id: "m-1".into() })
+            Ok(DirectTrustCliCommand::Revoke {
+                machine_id: "m-1".into()
+            })
         );
         assert!(parse_direct_trust_cli(["ferryx", "direct-trust"]).is_err());
         assert!(parse_direct_trust_cli(["ferryx", "direct-trust", "provision", "m-1"]).is_err());
-        assert!(parse_direct_trust_cli(["ferryx", "direct-trust", "revoke", "m-1", "--replace"]).is_err());
+        assert!(
+            parse_direct_trust_cli(["ferryx", "direct-trust", "revoke", "m-1", "--replace"])
+                .is_err()
+        );
         assert!(parse_direct_trust_cli(["ferryx", "direct-trust", "list"]).is_err());
         assert!(parse_direct_trust_cli(["ferryx", "direct-trust", "identity", "--bogus"]).is_err());
     }
@@ -180,13 +194,31 @@ mod tests {
     fn provision_pins_conflicts_replaces_and_revokes() {
         let dir = tempfile::tempdir().unwrap();
         let (a, b) = (key_b64(1), key_b64(2));
-        run(dir.path(), &["ferryx", "direct-trust", "provision", "peer-1", &a]).unwrap();
-        let conflict = run(dir.path(), &["ferryx", "direct-trust", "provision", "peer-1", &b]);
+        run(
+            dir.path(),
+            &["ferryx", "direct-trust", "provision", "peer-1", &a],
+        )
+        .unwrap();
+        let conflict = run(
+            dir.path(),
+            &["ferryx", "direct-trust", "provision", "peer-1", &b],
+        );
         assert_eq!(
             conflict,
             Err(crate::paired_host::direct_trust::TrustError::PinConflict.to_string())
         );
-        run(dir.path(), &["ferryx", "direct-trust", "provision", "peer-1", &b, "--replace"]).unwrap();
+        run(
+            dir.path(),
+            &[
+                "ferryx",
+                "direct-trust",
+                "provision",
+                "peer-1",
+                &b,
+                "--replace",
+            ],
+        )
+        .unwrap();
         assert_eq!(
             DirectTrustStore::at(dir.path()).list().unwrap(),
             vec![("peer-1".to_string(), b.clone())]
@@ -195,21 +227,31 @@ mod tests {
         assert_eq!(revoked["revoked"], true);
         let again = run(dir.path(), &["ferryx", "direct-trust", "revoke", "peer-1"]).unwrap();
         assert_eq!(again["revoked"], false);
-        assert!(run(dir.path(), &["ferryx", "direct-trust", "provision", "peer-1", "not-a-key"]).is_err());
+        assert!(run(
+            dir.path(),
+            &["ferryx", "direct-trust", "provision", "peer-1", "not-a-key"]
+        )
+        .is_err());
     }
 
     #[test]
     fn cli_revoke_tombstones_and_manual_provision_clears_it() {
         let dir = tempfile::tempdir().unwrap();
         let store = DirectTrustStore::at(dir.path());
-        store.provision_from_account("peer-2", &key_b64(3), 1).unwrap();
+        store
+            .provision_from_account("peer-2", &key_b64(3), 1)
+            .unwrap();
         let revoked = run(dir.path(), &["ferryx", "direct-trust", "revoke", "peer-2"]).unwrap();
         assert_eq!(revoked["revoked"], true);
         assert_eq!(
             store.provision_from_account("peer-2", &key_b64(3), 2),
             Err(crate::paired_host::direct_trust::TrustError::Revoked)
         );
-        let out = run(dir.path(), &["ferryx", "direct-trust", "provision", "peer-2", &key_b64(3)]).unwrap();
+        let out = run(
+            dir.path(),
+            &["ferryx", "direct-trust", "provision", "peer-2", &key_b64(3)],
+        )
+        .unwrap();
         assert_eq!(out, serde_json::json!({ "provisioned": "peer-2" }));
         assert!(store.trusted_key("peer-2").unwrap().is_some());
     }

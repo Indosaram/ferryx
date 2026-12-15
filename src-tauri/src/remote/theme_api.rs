@@ -55,7 +55,10 @@ pub(super) async fn get_theme_background(
         return (StatusCode::BAD_REQUEST, "Invalid theme id").into_response();
     }
     let result = crate::ipc::run_blocking(move || {
-        Ok(read_theme_background_bytes_in(&default_themes_dir(), &theme_id))
+        Ok(read_theme_background_bytes_in(
+            &default_themes_dir(),
+            &theme_id,
+        ))
     })
     .await;
     match result {

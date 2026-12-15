@@ -173,7 +173,9 @@ pub async fn sweep(pool: &SqlitePool, now: &str) -> Result<SettleReport> {
             .await?;
             match applied {
                 Applied::Written(_) if reason == REASON_PR_MERGED => report.settled_pr_merged += 1,
-                Applied::Written(_) if reason == REASON_INACTIVITY => report.settled_inactivity += 1,
+                Applied::Written(_) if reason == REASON_INACTIVITY => {
+                    report.settled_inactivity += 1
+                }
                 // Unreachable today: `Trigger::Settle` only ever carries the two constants above.
                 // Counted as a refusal rather than mislabelled as one of the two reasons.
                 Applied::Written(_) => report.concurrent += 1,
@@ -225,12 +227,9 @@ fn trigger(row: &LaneLifecycle, now_at: DateTime<Utc>, activity: &[String]) -> T
 /// without updating either that column or the lifecycle row. Read both, comparing parsed instants
 /// in `trigger` rather than taking a lexicographic MAX of RFC 3339 strings with different offsets.
 async fn lane_activity(pool: &SqlitePool, row: &LaneLifecycle) -> Result<Vec<String>> {
-    let candidates = crate::lanes::pull_request::candidate_keys(
-        pool,
-        &row.worktree_key,
-        &row.worktree_path,
-    )
-    .await?;
+    let candidates =
+        crate::lanes::pull_request::candidate_keys(pool, &row.worktree_key, &row.worktree_path)
+            .await?;
     let mut activity = Vec::new();
     for key in candidates {
         let times: Vec<String> = sqlx::query_scalar(
@@ -363,7 +362,9 @@ mod tests {
             REASON_PR_MERGED
         );
         // An open PR is not a settle reason, so the assertion above is not trivially true.
-        pull_request::record(&pool, &pr("ledger", "open")).await.unwrap();
+        pull_request::record(&pool, &pr("ledger", "open"))
+            .await
+            .unwrap();
         assert!(matches!(
             trigger(&stored(&pool, "w:ferryx/ledger").await, anchor(), &[]),
             Trigger::Recent
@@ -375,7 +376,11 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         row(&pool, "p:ferryx/code/a", "/code/a", ANCHOR).await;
         let report = sweep(&pool, &day(6)).await.unwrap();
-        assert_eq!(report.settled(), 0, "six days is inside the seven-day window");
+        assert_eq!(
+            report.settled(),
+            0,
+            "six days is inside the seven-day window"
+        );
         assert_eq!(report.considered, 1);
         assert_eq!(report.skipped_recent, 1);
         let saved = stored(&pool, "p:ferryx/code/a").await;
@@ -411,7 +416,11 @@ mod tests {
             .await
             .unwrap();
         let report = sweep(&pool, &day(8)).await.unwrap();
-        assert_eq!(report.settled(), 0, "recent lane activity blocks inactivity");
+        assert_eq!(
+            report.settled(),
+            0,
+            "recent lane activity blocks inactivity"
+        );
         assert_eq!(report.skipped_recent, 1);
         let saved = stored(&pool, "w:ferryx/busy").await;
         assert_eq!(saved.state, "active");
@@ -452,9 +461,15 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         row(&pool, "p:ferryx/code/edge", "/code/edge", ANCHOR).await;
         let report = sweep(&pool, &day(7)).await.unwrap();
-        assert_eq!(report.settled_inactivity, 1, "exactly seven days idle settles");
         assert_eq!(
-            stored(&pool, "p:ferryx/code/edge").await.settle_reason.as_deref(),
+            report.settled_inactivity, 1,
+            "exactly seven days idle settles"
+        );
+        assert_eq!(
+            stored(&pool, "p:ferryx/code/edge")
+                .await
+                .settle_reason
+                .as_deref(),
             Some(REASON_INACTIVITY)
         );
     }
@@ -478,7 +493,13 @@ mod tests {
         .await
         .unwrap();
         // (b) pinned, stale, and its pull request merged: the second trigger is blocked too.
-        row(&pool, "w:ferryx/merged-pinned", "/code/merged-pinned", ANCHOR).await;
+        row(
+            &pool,
+            "w:ferryx/merged-pinned",
+            "/code/merged-pinned",
+            ANCHOR,
+        )
+        .await;
         lifecycle::apply(
             &pool,
             "w:ferryx/merged-pinned",
@@ -496,7 +517,11 @@ mod tests {
             .unwrap();
 
         let report = sweep(&pool, &day(800)).await.unwrap();
-        assert_eq!(report.settled(), 0, "a pin blocks inactivity and a merge alike");
+        assert_eq!(
+            report.settled(),
+            0,
+            "a pin blocks inactivity and a merge alike"
+        );
         assert_eq!(report.skipped_pinned, 2);
         for key in ["p:ferryx/code/pinned", "w:ferryx/merged-pinned"] {
             let saved = stored(&pool, key).await;
@@ -511,24 +536,40 @@ mod tests {
     #[tokio::test]
     async fn an_imported_plain_folder_joins_activity_and_pull_requests() {
         let pool = crate::storage::memory().await.expect("memory database");
-        let order = std::collections::BTreeMap::from([("ferryx".to_owned(), vec![
-            "sidebar-worktree:ferryx:ferryx:/code/active-folder".to_owned(),
-            "/code/idle-folder".to_owned(),
-        ])]);
-        lifecycle::import_local_order(&pool, &order, ANCHOR).await.expect("import");
+        let order = std::collections::BTreeMap::from([(
+            "ferryx".to_owned(),
+            vec![
+                "sidebar-worktree:ferryx:ferryx:/code/active-folder".to_owned(),
+                "/code/idle-folder".to_owned(),
+            ],
+        )]);
+        lifecycle::import_local_order(&pool, &order, ANCHOR)
+            .await
+            .expect("import");
         lane(&pool, "folder-lane", "/code/active-folder").await;
         sqlx::query("UPDATE lanes SET last_activity_at = ? WHERE key = 'folder-lane'")
-            .bind(day(8)).execute(&pool).await.expect("fresh activity");
-        pull_request::record(&pool, &pr("folder-lane", "open")).await.expect("record PR");
+            .bind(day(8))
+            .execute(&pool)
+            .await
+            .expect("fresh activity");
+        pull_request::record(&pool, &pr("folder-lane", "open"))
+            .await
+            .expect("record PR");
         let key = "p:ferryx/code/active-folder";
         let imported = stored(&pool, key).await;
         assert_eq!(imported.worktree_path, "/code/active-folder");
-        assert_eq!(imported.pull_request.expect("path joins PR").lane_key, "folder-lane");
+        assert_eq!(
+            imported.pull_request.expect("path joins PR").lane_key,
+            "folder-lane"
+        );
         let report = sweep(&pool, &day(8)).await.expect("sweep");
         assert_eq!(report.skipped_recent, 1);
         assert_eq!(report.settled_inactivity, 1);
         assert_eq!(stored(&pool, key).await.state, "active");
-        assert_eq!(stored(&pool, "p:ferryx/code/idle-folder").await.state, "settled");
+        assert_eq!(
+            stored(&pool, "p:ferryx/code/idle-folder").await.state,
+            "settled"
+        );
     }
 
     /// A merged pull request settles on its own, at an instant where inactivity cannot fire, and
@@ -539,7 +580,9 @@ mod tests {
         lane(&pool, "ledger", "/code/ledger").await;
         row(&pool, "w:ferryx/ledger", "/code/ledger", ANCHOR).await;
 
-        pull_request::record(&pool, &pr("ledger", "open")).await.unwrap();
+        pull_request::record(&pool, &pr("ledger", "open"))
+            .await
+            .unwrap();
         let open = sweep(&pool, &day(1)).await.unwrap();
         assert_eq!(open.settled(), 0, "an open pull request settles nothing");
         assert_eq!(open.skipped_recent, 1);
@@ -575,14 +618,19 @@ mod tests {
 
         // At day 800 the row is stale *and* its pull request merged: neither may rewrite it.
         lane(&pool, "late", "/code/b").await;
-        pull_request::record(&pool, &pr("late", "merged")).await.unwrap();
+        pull_request::record(&pool, &pr("late", "merged"))
+            .await
+            .unwrap();
         let second = sweep(&pool, &day(800)).await.unwrap();
         assert_eq!(second.settled(), 0, "a settled row is terminal");
         assert_eq!(second.skipped_terminal, 1);
 
         let after = stored(&pool, "p:ferryx/code/b").await;
         assert_eq!(after.state, "settled");
-        assert_eq!(after.settled_at, original.settled_at, "the first settle time stands");
+        assert_eq!(
+            after.settled_at, original.settled_at,
+            "the first settle time stands"
+        );
         assert_eq!(
             after.settle_reason.as_deref(),
             Some(REASON_INACTIVITY),

@@ -198,7 +198,10 @@ fn extract_mcp_args(rest: &[String]) -> Option<(Vec<String>, Option<String>)> {
 }
 
 fn run_mcp_dispatch(sub: &[String], home_flag: Option<&str>) -> ExitCode {
-    if matches!(sub.first().map(String::as_str), Some("--help" | "-h" | "help")) {
+    if matches!(
+        sub.first().map(String::as_str),
+        Some("--help" | "-h" | "help")
+    ) {
         println!("{MCP_HELP}");
         return ExitCode::SUCCESS;
     }
@@ -260,9 +263,7 @@ fn parse_status_args(rest: &[String]) -> Option<bool> {
             "--home" => index += 2,
             argument if argument.starts_with("--home=") => index += 1,
             "status" => {
-                return Some(
-                    json || rest[index + 1..].iter().any(|arg| arg == "--json"),
-                );
+                return Some(json || rest[index + 1..].iter().any(|arg| arg == "--json"));
             }
             _ => return None,
         }

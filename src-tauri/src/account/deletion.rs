@@ -22,7 +22,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use super::billing::routes::billing_now;
-use super::service::{bearer, parse_json, ApiError, AccountState};
+use super::service::{bearer, parse_json, AccountState, ApiError};
 use super::store::{normalize_email, now_secs, AccountStore, SubscriptionRecord};
 use crate::account::billing::entitlement::is_subscription_active;
 use crate::account::billing::lemonsqueezy::parse_subscription_status;
@@ -71,7 +71,10 @@ fn purge_user(store: &mut AccountStore, user_id: &str, email: &str) {
     });
     store.subscriptions.retain(|_, s| {
         s.owner_user_id != user_id
-            && !s.org_id.as_ref().is_some_and(|org| owned_orgs.contains(org))
+            && !s
+                .org_id
+                .as_ref()
+                .is_some_and(|org| owned_orgs.contains(org))
     });
     store.billing_states.remove(user_id);
     for org_id in &owned_orgs {
@@ -84,8 +87,12 @@ fn purge_user(store: &mut AccountStore, user_id: &str, email: &str) {
     store
         .org_invites
         .retain(|_, i| normalize_email(&i.email) != email && !owned_orgs.contains(&i.org_id));
-    store.login_codes.retain(|_, c| normalize_email(&c.email) != email);
-    store.device_auths.retain(|_, a| normalize_email(&a.email) != email);
+    store
+        .login_codes
+        .retain(|_, c| normalize_email(&c.email) != email);
+    store
+        .device_auths
+        .retain(|_, a| normalize_email(&a.email) != email);
     store.machine_requests.retain(|_, r| {
         r.decided_by.as_deref() != Some(user_id)
             && r.email_hint.as_deref().map(normalize_email).as_deref() != Some(email)
@@ -122,7 +129,9 @@ pub async fn delete_account(
             .collect();
         let has_active_subscription = store.subscriptions.values().any(|s| {
             (s.owner_user_id == user.user_id
-                || s.org_id.as_deref().is_some_and(|org| owned_orgs.contains(&org)))
+                || s.org_id
+                    .as_deref()
+                    .is_some_and(|org| owned_orgs.contains(&org)))
                 && is_active(s, billing_clock)
         });
         if has_active_subscription {

@@ -33,9 +33,7 @@ type OwnershipVerifier = dyn Fn(u32, &str) -> bool + Send + Sync;
 static OWNERSHIP_VERIFIER: OnceLock<Box<OwnershipVerifier>> = OnceLock::new();
 
 /// Install the daemon's ownership authority. Idempotent; the first install wins.
-pub fn install_ownership_verifier(
-    verifier: impl Fn(u32, &str) -> bool + Send + Sync + 'static,
-) {
+pub fn install_ownership_verifier(verifier: impl Fn(u32, &str) -> bool + Send + Sync + 'static) {
     let _ = OWNERSHIP_VERIFIER.set(Box::new(verifier));
 }
 
@@ -57,7 +55,9 @@ fn timestamp() -> Result<u64, SuspensionError> {
     elapsed
         .as_millis()
         .try_into()
-        .map_err(|error: std::num::TryFromIntError| platform_failure("timestamp stop", error.to_string()))
+        .map_err(|error: std::num::TryFromIntError| {
+            platform_failure("timestamp stop", error.to_string())
+        })
 }
 
 /// Identity gate. A target this daemon cannot attribute is refused, never signalled.
@@ -174,7 +174,9 @@ pub(super) fn classify_stop_source(
 }
 
 pub(super) fn resume_owned(target: &SuspensionTarget) -> Result<(), SuspensionError> {
-    ownership().lock().resume(target, verifier(), actuate_resume)
+    ownership()
+        .lock()
+        .resume(target, verifier(), actuate_resume)
 }
 
 #[cfg(test)]
@@ -202,7 +204,10 @@ mod tests {
             Ok(())
         });
         assert!(matches!(result, Err(SuspensionError::NotOwned { pid: 42 })));
-        assert!(!actuated, "an unattributable target must never be signalled");
+        assert!(
+            !actuated,
+            "an unattributable target must never be signalled"
+        );
 
         let mut foreign = target();
         foreign.incarnation = "pane-b".into();
@@ -238,7 +243,10 @@ mod tests {
         assert_eq!(receipt.incarnation, "pane-a");
         assert_eq!(receipt.source, SuspensionSource::FerryxOwned);
         assert!(!receipt.stop_observed);
-        assert_eq!(receipt.guarantee, StopGuarantee::IdentityBoundUnverifiedStop);
+        assert_eq!(
+            receipt.guarantee,
+            StopGuarantee::IdentityBoundUnverifiedStop
+        );
     }
 
     #[test]
@@ -254,7 +262,9 @@ mod tests {
         ));
         assert!(ledger.stops.is_empty());
         assert_eq!(
-            ledger.classify(&target(), Some(authority)).expect("classify"),
+            ledger
+                .classify(&target(), Some(authority))
+                .expect("classify"),
             SuspensionSource::Unknown
         );
     }
@@ -284,7 +294,9 @@ mod tests {
             .expect("owned resume");
         assert_eq!(resumed, 1);
         assert_eq!(
-            ledger.classify(&target(), Some(authority)).expect("classify"),
+            ledger
+                .classify(&target(), Some(authority))
+                .expect("classify"),
             SuspensionSource::Unknown
         );
     }
@@ -294,7 +306,9 @@ mod tests {
         let mut ledger = WindowsOwnership::default();
         let authority: &OwnershipVerifier = &accepts;
         assert_eq!(
-            ledger.classify(&target(), Some(authority)).expect("classify"),
+            ledger
+                .classify(&target(), Some(authority))
+                .expect("classify"),
             SuspensionSource::Unknown
         );
     }
@@ -308,7 +322,8 @@ mod tests {
             .expect("stop");
         let mut replacement = target();
         replacement.incarnation = "pane-b".into();
-        let accepts_replacement = |pid: u32, incarnation: &str| pid == 42 && incarnation == "pane-b";
+        let accepts_replacement =
+            |pid: u32, incarnation: &str| pid == 42 && incarnation == "pane-b";
         let authority: &OwnershipVerifier = &accepts_replacement;
         assert_eq!(
             ledger

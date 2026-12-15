@@ -155,23 +155,32 @@ impl CompanionState {
     /// Only completed receipts and resolved answers are eligible for time-based removal.
     pub fn prune(&mut self, now_ms: u64) {
         let horizon = now_ms.saturating_sub(RETENTION_MS);
-        let before = self.inbox_items.len() + self.pending_sends.len() + self.git_write_receipts.len();
+        let before =
+            self.inbox_items.len() + self.pending_sends.len() + self.git_write_receipts.len();
         self.inbox_items.retain(|_, row| {
             row.outcome_unknown || row.resolved_at_ms.is_none_or(|at| at >= horizon)
         });
         self.pending_sends.retain(|_, row| {
-            row.outcome_unknown || row.awaiting_dispatch || row.dispatch_started_at_ms.is_none()
+            row.outcome_unknown
+                || row.awaiting_dispatch
+                || row.dispatch_started_at_ms.is_none()
                 || row.completed_at_ms.is_none_or(|at| at >= horizon)
         });
         self.git_write_receipts.retain(|_, row| {
             row.outcome_unknown || row.completed_at_ms.is_none_or(|at| at >= horizon)
         });
-        if before != self.inbox_items.len() + self.pending_sends.len() + self.git_write_receipts.len() {
+        if before
+            != self.inbox_items.len() + self.pending_sends.len() + self.git_write_receipts.len()
+        {
             self.expired_before_ms = self.expired_before_ms.max(horizon);
         }
     }
 
-    pub fn check_request_id_freshness(&self, _request_id: &str, issued_at_ms: u64) -> Result<(), String> {
+    pub fn check_request_id_freshness(
+        &self,
+        _request_id: &str,
+        issued_at_ms: u64,
+    ) -> Result<(), String> {
         if issued_at_ms < self.expired_before_ms {
             return Err("REQUEST_ID_EXPIRED".into());
         }
@@ -211,14 +220,22 @@ pub struct CompanionStateStore {
 impl CompanionStateStore {
     /// Opens `<data>/team-machine-state.v1.json` without rewriting existing bytes.
     pub fn open(path: PathBuf) -> Result<Self, CompanionStateError> {
-        let store = Self { path, writer: parking_lot::Mutex::new(()) };
+        let store = Self {
+            path,
+            writer: parking_lot::Mutex::new(()),
+        };
         store.snapshot()?;
         Ok(store)
     }
 
     fn lock_file(&self) -> Result<std::fs::File, CompanionStateError> {
-        let parent = self.path.parent().filter(|path| !path.as_os_str().is_empty())
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "companion parent"))?;
+        let parent = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "companion parent")
+            })?;
         // Only ensure the directory exists here: this runs on every snapshot/update, and
         // restricting the parent ACL costs extra `icacls` processes per call on Windows.
         // `private_file` stays on the data file, temp file, and lock file themselves.
@@ -240,14 +257,18 @@ impl CompanionStateStore {
     fn read_locked(&self) -> Result<CompanionState, CompanionStateError> {
         let bytes = match std::fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(CompanionState::default()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(CompanionState::default())
+            }
             Err(error) => return Err(error.into()),
         };
-        let state: CompanionState = serde_json::from_slice(&bytes).map_err(|_| CompanionStateError::Corrupt)?;
+        let state: CompanionState =
+            serde_json::from_slice(&bytes).map_err(|_| CompanionStateError::Corrupt)?;
         if state.version != 1 || state.schema_step != SCHEMA_STEP {
             return Err(CompanionStateError::Corrupt);
         }
-        crate::ssh::helper_runtime::private_file(&self.path).map_err(CompanionStateError::Permission)?;
+        crate::ssh::helper_runtime::private_file(&self.path)
+            .map_err(CompanionStateError::Permission)?;
         Ok(state)
     }
 
@@ -275,7 +296,8 @@ impl CompanionStateStore {
         // Reuse the journal's private sibling-temp + sync_all + atomic rename implementation.
         // std::fs::rename replaces the destination on Windows too; never unlink it first.
         super::auth::write_private_json(&self.path, &candidate)?;
-        crate::ssh::helper_runtime::private_file(&self.path).map_err(CompanionStateError::Permission)?;
+        crate::ssh::helper_runtime::private_file(&self.path)
+            .map_err(CompanionStateError::Permission)?;
         #[cfg(unix)]
         if let Some(parent) = self.path.parent() {
             std::fs::File::open(parent)?.sync_all()?;
@@ -287,8 +309,13 @@ impl CompanionStateStore {
         self.update(now_ms, |_| Ok(()))
     }
 
-    pub fn check_request_id_freshness(&self, request_id: &str, issued_at_ms: u64) -> Result<(), String> {
-        self.snapshot().map_err(|error| error.to_string())?
+    pub fn check_request_id_freshness(
+        &self,
+        request_id: &str,
+        issued_at_ms: u64,
+    ) -> Result<(), String> {
+        self.snapshot()
+            .map_err(|error| error.to_string())?
             .check_request_id_freshness(request_id, issued_at_ms)
     }
 }
@@ -299,16 +326,48 @@ pub(crate) mod tests {
 
     pub(crate) fn populated() -> CompanionState {
         let mut state = CompanionState::default();
-        state.inbox_items.insert("ask".into(), InboxRecord { question: "Continue?".into(), ..Default::default() });
-        state.pending_sends.insert("send".into(), PendingSendRecord { awaiting_dispatch: true, ..Default::default() });
-        state.session_triage.insert("session".into(), SessionTriageMark::default());
-        state.replay_queue.insert("replay".into(), ReplaySafeEntry::default());
-        state.attribution_tokens.insert("token".into(), AttributionRecord::default());
-        state.session_file_edits.insert("session".into(), vec![FileEditStamp::default()]);
-        state.git_write_receipts.insert("git".into(), GitWriteReceiptRecord::default());
-        state.worktree_custody.insert("worktree".into(), CustodyRecord::default());
-        state.retirement_receipts.insert("retired".into(), RetirementReceiptRecord::default());
-        state.input_dedup.insert("session".into(), InputDedupSnapshot { active: true, ..Default::default() });
+        state.inbox_items.insert(
+            "ask".into(),
+            InboxRecord {
+                question: "Continue?".into(),
+                ..Default::default()
+            },
+        );
+        state.pending_sends.insert(
+            "send".into(),
+            PendingSendRecord {
+                awaiting_dispatch: true,
+                ..Default::default()
+            },
+        );
+        state
+            .session_triage
+            .insert("session".into(), SessionTriageMark::default());
+        state
+            .replay_queue
+            .insert("replay".into(), ReplaySafeEntry::default());
+        state
+            .attribution_tokens
+            .insert("token".into(), AttributionRecord::default());
+        state
+            .session_file_edits
+            .insert("session".into(), vec![FileEditStamp::default()]);
+        state
+            .git_write_receipts
+            .insert("git".into(), GitWriteReceiptRecord::default());
+        state
+            .worktree_custody
+            .insert("worktree".into(), CustodyRecord::default());
+        state
+            .retirement_receipts
+            .insert("retired".into(), RetirementReceiptRecord::default());
+        state.input_dedup.insert(
+            "session".into(),
+            InputDedupSnapshot {
+                active: true,
+                ..Default::default()
+            },
+        );
         state
     }
 
@@ -319,9 +378,19 @@ pub(crate) mod tests {
         let path = dir.path().join("team-machine-state.v1.json");
         let first = CompanionStateStore::open(path.clone()).unwrap();
         let second = CompanionStateStore::open(path).unwrap();
-        first.update(0, |state| { *state = populated(); Ok(()) }).unwrap();
+        first
+            .update(0, |state| {
+                *state = populated();
+                Ok(())
+            })
+            .unwrap();
         // When the second handle updates a revision.
-        second.update(0, |state| { state.session_triage.get_mut("session").unwrap().revision = 2; Ok(()) }).unwrap();
+        second
+            .update(0, |state| {
+                state.session_triage.get_mut("session").unwrap().revision = 2;
+                Ok(())
+            })
+            .unwrap();
         // Then all previously populated maps remain and either handle sees the new revision.
         let mut expected = populated();
         expected.session_triage.get_mut("session").unwrap().revision = 2;
@@ -332,21 +401,38 @@ pub(crate) mod tests {
     fn independent_writers_serialize_read_modify_write() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("team-machine-state.v1.json");
-        let writers: Vec<_> = (0..4).map(|_| CompanionStateStore::open(path.clone()).unwrap()).collect();
+        let writers: Vec<_> = (0..4)
+            .map(|_| CompanionStateStore::open(path.clone()).unwrap())
+            .collect();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
-        let threads: Vec<_> = writers.into_iter().map(|store| {
-            let barrier = barrier.clone();
-            std::thread::spawn(move || {
-                barrier.wait();
-                for _ in 0..8 {
-                    store.update(0, |state| { state.reconcile_epoch += 1; Ok(()) }).unwrap();
-                }
+        let threads: Vec<_> = writers
+            .into_iter()
+            .map(|store| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..8 {
+                        store
+                            .update(0, |state| {
+                                state.reconcile_epoch += 1;
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
+                })
             })
-        }).collect();
+            .collect();
         for thread in threads {
             thread.join().unwrap();
         }
-        assert_eq!(CompanionStateStore::open(path).unwrap().snapshot().unwrap().reconcile_epoch, 32);
+        assert_eq!(
+            CompanionStateStore::open(path)
+                .unwrap()
+                .snapshot()
+                .unwrap()
+                .reconcile_epoch,
+            32
+        );
     }
 
     #[test]
@@ -354,7 +440,12 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("team-machine-state.v1.json");
         let store = CompanionStateStore::open(path.clone()).unwrap();
-        store.update(0, |state| { *state = populated(); Ok(()) }).unwrap();
+        store
+            .update(0, |state| {
+                *state = populated();
+                Ok(())
+            })
+            .unwrap();
         let before = std::fs::read(&path).unwrap();
         let result: Result<(), _> = store.update(0, |state| {
             state.inbox_items.clear();
@@ -373,22 +464,69 @@ pub(crate) mod tests {
         let bytes = b"{corrupt companion";
         std::fs::write(&path, bytes).unwrap();
         // When a writer attempts an update.
-        assert!(matches!(store.update(0, |_| Ok(())), Err(CompanionStateError::Corrupt)));
+        assert!(matches!(
+            store.update(0, |_| Ok(())),
+            Err(CompanionStateError::Corrupt)
+        ));
         // Then the bytes remain available for recovery and opening also refuses them.
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        assert!(matches!(CompanionStateStore::open(path), Err(CompanionStateError::Corrupt)));
+        assert!(matches!(
+            CompanionStateStore::open(path),
+            Err(CompanionStateError::Corrupt)
+        ));
     }
 
     #[test]
     fn retention_preserves_active_and_unknown_rows_after_thirty_days() {
         // Given active rows and completed receipts at time 1.
         let mut state = populated();
-        state.inbox_items.insert("answered".into(), InboxRecord { resolved_at_ms: Some(1), ..Default::default() });
-        state.inbox_items.insert("unknown".into(), InboxRecord { resolved_at_ms: Some(1), outcome_unknown: true, ..Default::default() });
-        state.pending_sends.insert("completed".into(), PendingSendRecord { dispatch_started_at_ms: Some(0), completed_at_ms: Some(1), ..Default::default() });
-        state.pending_sends.insert("unknown".into(), PendingSendRecord { dispatch_started_at_ms: Some(0), completed_at_ms: Some(1), outcome_unknown: true, ..Default::default() });
-        state.git_write_receipts.insert("completed".into(), GitWriteReceiptRecord { completed_at_ms: Some(1), ..Default::default() });
-        state.git_write_receipts.insert("unknown".into(), GitWriteReceiptRecord { completed_at_ms: Some(1), outcome_unknown: true, ..Default::default() });
+        state.inbox_items.insert(
+            "answered".into(),
+            InboxRecord {
+                resolved_at_ms: Some(1),
+                ..Default::default()
+            },
+        );
+        state.inbox_items.insert(
+            "unknown".into(),
+            InboxRecord {
+                resolved_at_ms: Some(1),
+                outcome_unknown: true,
+                ..Default::default()
+            },
+        );
+        state.pending_sends.insert(
+            "completed".into(),
+            PendingSendRecord {
+                dispatch_started_at_ms: Some(0),
+                completed_at_ms: Some(1),
+                ..Default::default()
+            },
+        );
+        state.pending_sends.insert(
+            "unknown".into(),
+            PendingSendRecord {
+                dispatch_started_at_ms: Some(0),
+                completed_at_ms: Some(1),
+                outcome_unknown: true,
+                ..Default::default()
+            },
+        );
+        state.git_write_receipts.insert(
+            "completed".into(),
+            GitWriteReceiptRecord {
+                completed_at_ms: Some(1),
+                ..Default::default()
+            },
+        );
+        state.git_write_receipts.insert(
+            "unknown".into(),
+            GitWriteReceiptRecord {
+                completed_at_ms: Some(1),
+                outcome_unknown: true,
+                ..Default::default()
+            },
+        );
         // When thirty days elapse.
         state.prune(30 * 86_400_000);
         // Then only eligible completed rows disappear, while every protected map survives.
@@ -410,13 +548,22 @@ pub(crate) mod tests {
     fn freshness_rejects_only_ids_before_the_purged_horizon() {
         // Given a resolved receipt exactly on the retention boundary.
         let mut state = CompanionState::default();
-        state.inbox_items.insert("answer".into(), InboxRecord { resolved_at_ms: Some(10), ..Default::default() });
+        state.inbox_items.insert(
+            "answer".into(),
+            InboxRecord {
+                resolved_at_ms: Some(10),
+                ..Default::default()
+            },
+        );
         state.prune(RETENTION_MS + 10);
         assert!(state.inbox_items.contains_key("answer"));
         // When the next millisecond purges it.
         state.prune(RETENTION_MS + 11);
         // Then stale IDs fail but the boundary and newer IDs remain admissible.
-        assert_eq!(state.check_request_id_freshness("old", 10), Err("REQUEST_ID_EXPIRED".into()));
+        assert_eq!(
+            state.check_request_id_freshness("old", 10),
+            Err("REQUEST_ID_EXPIRED".into())
+        );
         assert_eq!(state.check_request_id_freshness("boundary", 11), Ok(()));
         assert_eq!(state.check_request_id_freshness("new", 12), Ok(()));
     }
@@ -430,6 +577,9 @@ pub(crate) mod tests {
         let store = CompanionStateStore::open(path.clone()).unwrap();
         store.prune(0).unwrap();
         store.prune(1).unwrap();
-        assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }

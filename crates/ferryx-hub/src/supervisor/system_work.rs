@@ -89,7 +89,13 @@ pub async fn submit(
     work: &SubmitWork,
 ) -> Result<SubmitOutcome, AdmissionError> {
     let owner = admission::installation_owner(pool).await?;
-    admission::submit_work(pool, rt, &SYSTEM_TURNS.actor(&owner, request_id, body), work).await
+    admission::submit_work(
+        pool,
+        rt,
+        &SYSTEM_TURNS.actor(&owner, request_id, body),
+        work,
+    )
+    .await
 }
 
 /// Source id prefix (after `system:`) of a cron goal: `system:cron-problem-<problem id>`.
@@ -148,25 +154,53 @@ pub async fn is_cron_lane(pool: &SqlitePool, lane_key: &str) -> Result<bool, sql
 }
 
 /// The supervisor project and host whose checkout contains a cron job's working directory
-/// `cwd`: the deepest checkout wins, and of one checkout mapped on several hosts this machine's
-/// (`local`) is taken, else the first by host id. `None` when no project contains it.
-pub async fn cron_project(pool: &SqlitePool, cwd: &str) -> Result<Option<(String, String)>, sqlx::Error> {
+/// `cwd`, by [`project_of`] on this machine (`local`): checkouts on this machine first, then any
+/// host's; within that set the deepest checkout wins, then host id order. `None` when no project
+/// contains it.
+pub async fn cron_project(
+    pool: &SqlitePool,
+    cwd: &str,
+) -> Result<Option<(String, String)>, sqlx::Error> {
     let hosts: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT project_id, host_id, git_common_dir FROM supervisor_project_hosts
           ORDER BY project_id, host_id",
     )
     .fetch_all(pool)
     .await?;
-    let local = crate::agent_control::LOCAL_HOST_ID;
-    Ok(hosts
-        .into_iter()
+    Ok(project_of(&hosts, crate::agent_control::LOCAL_HOST_ID, cwd)
+        .map(|(project, host)| (project.to_owned(), host.to_owned())))
+}
+
+/// The `(project_id, host_id)` whose checkout holds `cwd` on `host_id`, from
+/// `(project_id, host_id, git_common_dir)` rows. Rows on `host_id` itself come first; only when
+/// none holds `cwd` does any other host's checkout count. Within that set the deepest checkout
+/// wins, then host id order. Paths compare by [`comparable_path`].
+pub(crate) fn project_of<'a>(
+    hosts: &'a [(String, String, String)],
+    host_id: &str,
+    cwd: &str,
+) -> Option<(&'a str, &'a str)> {
+    let cwd = comparable_path(cwd);
+    hosts
+        .iter()
         .filter_map(|(project, host, git_common_dir)| {
-            let root = admission::checkout_root(&git_common_dir);
-            admission::within(&root, cwd).then(|| (root.len(), host != local, project, host))
+            let root = comparable_path(&admission::checkout_root(git_common_dir));
+            admission::within(&root, &cwd).then_some((host != host_id, root.len(), project, host))
         })
-        // Deepest checkout first, then this machine, then host id order.
-        .min_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.3.cmp(&b.3)))
-        .map(|(_, _, project, host)| (project, host)))
+        // This host first, then the deepest checkout, then host id order.
+        .min_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.3.cmp(b.3)))
+        .map(|(_, _, project, host)| (project.as_str(), host.as_str()))
+}
+
+/// `path` with `/` separators, lowercased when it is a Windows-style (drive letter) path.
+pub(crate) fn comparable_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        path.to_lowercase()
+    } else {
+        path
+    }
 }
 
 /// The engine's lane-event dispatcher: one system turn at a time, replies through the report
@@ -216,7 +250,8 @@ impl SystemTurns {
         tokio::spawn(async move {
             let _busy = busy;
             let request_id = uuid::Uuid::new_v4().to_string();
-            let turn = AppTurnGuard::begin_on(&supervisor.turns(), SYSTEM_TURNS, &request_id, &text);
+            let turn =
+                AppTurnGuard::begin_on(&supervisor.turns(), SYSTEM_TURNS, &request_id, &text);
             let reply = crate::usage::with_cause(
                 crate::usage::CallCause::new(SYSTEM_TURN_SOURCE),
                 supervisor.converse_in_turn(&system_scope(), Some(turn.token()), &text),
@@ -231,7 +266,9 @@ impl SystemTurns {
                 }
                 Err(fault) => {
                     tracing::warn!(%fault, "the system turn failed; its events go to the owner as received");
-                    if let Err(error) = report_unhandled(&pool, &key, &text, urgent, ENGINE_FAILED).await {
+                    if let Err(error) =
+                        report_unhandled(&pool, &key, &text, urgent, ENGINE_FAILED).await
+                    {
                         tracing::warn!(%error, "the events of a failed system turn were not queued");
                     }
                 }
@@ -261,7 +298,11 @@ async fn report(
         return Ok(None);
     }
     let target = key.storage_key();
-    let salience = if urgent { Salience::Action } else { Salience::Fyi };
+    let salience = if urgent {
+        Salience::Action
+    } else {
+        Salience::Fyi
+    };
     let event_hash = report_gate::state_hash(event);
     let report = Report::new(
         uuid::Uuid::new_v4().to_string(),
@@ -288,7 +329,11 @@ async fn report_unhandled(
     why: (&'static str, &'static str),
 ) -> crate::Result<Decision> {
     let target = key.storage_key();
-    let salience = if urgent { Salience::Action } else { Salience::Fyi };
+    let salience = if urgent {
+        Salience::Action
+    } else {
+        Salience::Fyi
+    };
     let event_hash = report_gate::state_hash(event);
     let line = crate::locale::text(why.0, why.1);
     // Each failed batch is its own state: `dispatch_tick` already withholds a repeated fact, and
@@ -297,14 +342,18 @@ async fn report_unhandled(
     let report = Report::new(
         id.clone(),
         SYSTEM_TURN_SOURCE,
-        format!("{SYSTEM_TURN_SOURCE}_unhandled:{target}:{}", &event_hash[..16]),
+        format!(
+            "{SYSTEM_TURN_SOURCE}_unhandled:{target}:{}",
+            &event_hash[..16]
+        ),
         salience,
         line,
     )
     .with_state(&id)
     .with_quote(event);
     let text = format!("{}\n{event}", report.body);
-    let (decision, _) = report_gate::queue_delivery(pool, &target, &report, false, &text, None).await?;
+    let (decision, _) =
+        report_gate::queue_delivery(pool, &target, &report, false, &text, None).await?;
     Ok(decision)
 }
 
@@ -400,12 +449,22 @@ pub(crate) mod tests {
     pub(crate) async fn owner_pool() -> SqlitePool {
         let pool = crate::storage::memory().await.unwrap();
         let identity = ensure_identity(&pool, OWNER).await.unwrap();
-        let project = create_project(&pool, &identity.supervisor_id, "ferryx", "github.com/example/ferryx")
-            .await
-            .unwrap();
-        bind_project_host(&pool, &project.project_id, "host-a", "/home/owner/code/ferryx/.git")
-            .await
-            .unwrap();
+        let project = create_project(
+            &pool,
+            &identity.supervisor_id,
+            "ferryx",
+            "github.com/example/ferryx",
+        )
+        .await
+        .unwrap();
+        bind_project_host(
+            &pool,
+            &project.project_id,
+            "host-a",
+            "/home/owner/code/ferryx/.git",
+        )
+        .await
+        .unwrap();
         pool
     }
 
@@ -450,6 +509,24 @@ pub(crate) mod tests {
             .collect()
     }
 
+    #[test]
+    fn project_of_prefers_the_sessions_own_host_then_the_deepest_checkout() {
+        let hosts = vec![
+            ("p1".to_owned(), "local".to_owned(), "/a/.git".to_owned()),
+            ("p2".to_owned(), "host-b".to_owned(), "/a/b/.git".to_owned()),
+        ];
+        assert_eq!(project_of(&hosts, "local", "/a/b/c"), Some(("p1", "local")));
+        assert_eq!(
+            project_of(&hosts, "host-b", "/a/b/c"),
+            Some(("p2", "host-b"))
+        );
+        assert_eq!(
+            project_of(&hosts, "host-c", "/a/b/c"),
+            Some(("p2", "host-b"))
+        );
+        assert_eq!(project_of(&hosts, "local", "/ab"), None);
+    }
+
     async fn count(pool: &SqlitePool, sql: &str) -> i64 {
         sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
     }
@@ -464,7 +541,10 @@ pub(crate) mod tests {
         turns.settled().await;
         let prompts = system_prompts(&harness);
         assert_eq!(prompts.len(), 1, "{prompts:?}");
-        assert!(prompts[0].contains("[LANE_EVENT]") && prompts[0].contains("action_loop"), "{prompts:?}");
+        assert!(
+            prompts[0].contains("[LANE_EVENT]") && prompts[0].contains("action_loop"),
+            "{prompts:?}"
+        );
         // The engine's submit is admitted for the installation owner as hub-originated work.
         let (adapter, source, principal): (String, String, String) = sqlx::query_as(
             "SELECT r.source_adapter, r.source_message_id, g.owner_principal
@@ -487,14 +567,23 @@ pub(crate) mod tests {
         // Legacy history (an omo import) once kept lane events on the legacy Slack loop. That loop
         // is gone: the engine is the one dispatcher whatever the history.
         let pool = owner_pool().await;
-        crate::supervisor::cutover::note_import(&pool).await.unwrap();
+        crate::supervisor::cutover::note_import(&pool)
+            .await
+            .unwrap();
         queue_event(&pool, &dm(), "action_loop", "item").await;
         let (harness, supervisor) = engine("system-upgraded", &pool);
         let turns = SystemTurns::new(pool.clone(), supervisor, dm());
         assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 1);
         turns.settled().await;
         assert_eq!(system_prompts(&harness).len(), 1);
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL").await, 0);
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL"
+            )
+            .await,
+            0
+        );
     }
 
     /// A hub without an engine strands no lane event: each batch reaches its session through the
@@ -507,14 +596,28 @@ pub(crate) mod tests {
         let routine = "nightly build retried";
         queue_event(&pool, &dm(), "cron_problem", urgent).await;
         queue_event(&pool, &home(), "action_loop", routine).await;
-        assert_eq!(relay_without_engine(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &dm(), chrono::Utc::now()).await.unwrap(), 2);
-        let outbox: Vec<(String, String)> = sqlx::query_as("SELECT session_key, text FROM chat_outbox")
-            .fetch_all(&pool)
+        assert_eq!(
+            relay_without_engine(
+                &pool,
+                &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                &dm(),
+                chrono::Utc::now()
+            )
             .await
-            .unwrap();
+            .unwrap(),
+            2
+        );
+        let outbox: Vec<(String, String)> =
+            sqlx::query_as("SELECT session_key, text FROM chat_outbox")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
         assert_eq!(outbox.len(), 1, "{outbox:?}");
         assert_eq!(outbox[0].0, dm());
-        assert!(outbox[0].1.contains(urgent) && outbox[0].1.contains("cron_problem"), "{outbox:?}");
+        assert!(
+            outbox[0].1.contains(urgent) && outbox[0].1.contains("cron_problem"),
+            "{outbox:?}"
+        );
         let digested: Vec<String> = sqlx::query_scalar(
             "SELECT quote FROM report_digest_pending WHERE source = 'system_turn'",
         )
@@ -523,9 +626,30 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(digested.len(), 1, "{digested:?}");
         assert!(digested[0].contains(routine), "{digested:?}");
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL").await, 0);
-        assert_eq!(relay_without_engine(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &dm(), chrono::Utc::now()).await.unwrap(), 0, "delivered once");
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM report_suppressions").await, 2);
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL"
+            )
+            .await,
+            0
+        );
+        assert_eq!(
+            relay_without_engine(
+                &pool,
+                &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                &dm(),
+                chrono::Utc::now()
+            )
+            .await
+            .unwrap(),
+            0,
+            "delivered once"
+        );
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM report_suppressions").await,
+            2
+        );
     }
 
     #[tokio::test]
@@ -553,20 +677,34 @@ pub(crate) mod tests {
         let of = |target: &str| {
             decided
                 .iter()
-                .find(|(topic, _, _)| topic.starts_with(&format!("system_turn_unhandled:{target}:")))
+                .find(|(topic, _, _)| {
+                    topic.starts_with(&format!("system_turn_unhandled:{target}:"))
+                })
                 .map(|(_, salience, decision)| (salience.clone(), decision.clone()))
         };
         // The owner-urgent batch reaches the owner DM now, its text as received.
-        assert_eq!(of(&dm()), Some(("action".into(), "sent".into())), "{decided:?}");
-        let outbox: Vec<(String, String)> = sqlx::query_as("SELECT session_key, text FROM chat_outbox")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
+        assert_eq!(
+            of(&dm()),
+            Some(("action".into(), "sent".into())),
+            "{decided:?}"
+        );
+        let outbox: Vec<(String, String)> =
+            sqlx::query_as("SELECT session_key, text FROM chat_outbox")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
         assert_eq!(outbox.len(), 1, "{outbox:?}");
         assert_eq!(outbox[0].0, dm());
-        assert!(outbox[0].1.contains(urgent) && outbox[0].1.contains("inbox_urgent"), "{outbox:?}");
+        assert!(
+            outbox[0].1.contains(urgent) && outbox[0].1.contains("inbox_urgent"),
+            "{outbox:?}"
+        );
         // The routine batch goes to the digest, its text as received.
-        assert_eq!(of(&home()), Some(("fyi".into(), "digest".into())), "{decided:?}");
+        assert_eq!(
+            of(&home()),
+            Some(("fyi".into(), "digest".into())),
+            "{decided:?}"
+        );
         let digested: Vec<String> = sqlx::query_scalar(
             "SELECT quote FROM report_digest_pending WHERE source = 'system_turn'",
         )
@@ -576,10 +714,20 @@ pub(crate) mod tests {
         assert_eq!(digested.len(), 1, "{digested:?}");
         assert!(digested[0].contains(routine), "{digested:?}");
         // Both batches were receipted at admission and are never dispatched again.
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL").await, 0);
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL"
+            )
+            .await,
+            0
+        );
         assert_eq!(turns.tick(chrono::Utc::now()).await.unwrap(), 0);
         turns.settled().await;
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM report_suppressions").await, 2);
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM report_suppressions").await,
+            2
+        );
     }
 
     #[tokio::test]
@@ -600,20 +748,34 @@ pub(crate) mod tests {
             operations: vec![OperationClass::Edit, OperationClass::Push],
             turn_limit: None,
         };
-        let outcome = submit(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "cron-nightly-1", "cron_problem: nightly failed", &work)
-            .await
-            .unwrap();
+        let outcome = submit(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            "cron-nightly-1",
+            "cron_problem: nightly failed",
+            &work,
+        )
+        .await
+        .unwrap();
         let SubmitOutcome::AwaitingOwner(held) = outcome else {
             panic!("expected awaiting_owner, got {outcome:?}");
         };
-        assert!(held.state_detail.as_deref().is_some_and(|detail| detail.contains("push")), "{held:?}");
+        assert!(
+            held.state_detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("push")),
+            "{held:?}"
+        );
         assert_eq!(held.grant, vec![OperationClass::Edit]);
         let (adapter, source): (String, String) =
             sqlx::query_as("SELECT source_adapter, source_message_id FROM supervisor_requests")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-        assert_eq!((adapter.as_str(), source.as_str()), ("system", "system:cron-nightly-1"));
+        assert_eq!(
+            (adapter.as_str(), source.as_str()),
+            ("system", "system:cron-nightly-1")
+        );
     }
 
     #[tokio::test]
@@ -626,7 +788,10 @@ pub(crate) mod tests {
         turns.settled().await;
         assert_eq!(system_prompts(&harness).len(), 1);
         assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 0);
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM report_suppressions").await, 0);
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM report_suppressions").await,
+            0
+        );
     }
 
     #[tokio::test]
@@ -654,14 +819,29 @@ pub(crate) mod tests {
                 .find(|(topic, _, _)| topic.starts_with(&format!("system_turn:{target}:")))
                 .map(|(_, salience, decision)| (salience.clone(), decision.clone()))
         };
-        assert_eq!(of(&dm()), Some(("action".into(), "sent".into())), "{decided:?}");
-        assert_eq!(of(&home()), Some(("fyi".into(), "digest".into())), "{decided:?}");
+        assert_eq!(
+            of(&dm()),
+            Some(("action".into(), "sent".into())),
+            "{decided:?}"
+        );
+        assert_eq!(
+            of(&home()),
+            Some(("fyi".into(), "digest".into())),
+            "{decided:?}"
+        );
         let outbox: Vec<String> = sqlx::query_scalar("SELECT session_key FROM chat_outbox")
             .fetch_all(&pool)
             .await
             .unwrap();
         assert_eq!(outbox, vec![dm()]);
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM report_digest_pending WHERE source = 'system_turn'").await, 1);
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM report_digest_pending WHERE source = 'system_turn'"
+            )
+            .await,
+            1
+        );
     }
 
     #[derive(Default)]
@@ -684,7 +864,13 @@ pub(crate) mod tests {
         let pool = owner_pool().await;
         let other_handler = Arc::new(OtherScope::default());
         let mut tools = WorkToolRouter::default();
-        tools.register(WorkScopeKind::System, Arc::new(SystemWorkTools::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread())));
+        tools.register(
+            WorkScopeKind::System,
+            Arc::new(SystemWorkTools::new(
+                pool.clone(),
+                crate::supervisor::SupervisorRuntime::of_test_thread(),
+            )),
+        );
         tools.register(WorkScopeKind::Slack, other_handler.clone());
         let submit = WorkToolCall::Submit {
             title: "ship it".into(),
@@ -702,15 +888,28 @@ pub(crate) mod tests {
             call: submit.clone(),
         };
         // No system turn in flight, and an app turn's token is not a system turn's.
-        let app_turn = AppTurnGuard::begin(crate::supervisor::SupervisorRuntime::of_test_thread().turns(), "app-1", "ship it");
+        let app_turn = AppTurnGuard::begin(
+            crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+            "app-1",
+            "ship it",
+        );
         for turn in [None, Some(app_turn.token())] {
-            let refused = tools.handle(request(system_scope(), turn)).await.unwrap_err();
+            let refused = tools
+                .handle(request(system_scope(), turn))
+                .await
+                .unwrap_err();
             assert_eq!(refused.code, "SUPERVISOR_WORK_SCOPE");
         }
         assert_eq!(other_handler.calls.load(Ordering::SeqCst), 0);
-        let other = ConversationScope { project_id: None, channel_key: "slack:T1:C1".into() };
+        let other = ConversationScope {
+            project_id: None,
+            channel_key: "slack:T1:C1".into(),
+        };
         tools.handle(request(other, None)).await.unwrap();
         assert_eq!(other_handler.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await, 0);
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
+            0
+        );
     }
 }

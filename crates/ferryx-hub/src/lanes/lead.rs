@@ -104,9 +104,10 @@ pub async fn resolve(pool: &SqlitePool, owner: &str, fallback: &str) -> String {
 /// (`OMON_LANE_DEFAULT_LEAD`) when set, else `fallback`. `None` when `fallback` is not a
 /// Telegram session.
 fn telegram_home_lead(fallback: &str, configured: Option<&str>) -> Option<String> {
-    SessionKey::from_storage_key(fallback)
-        .ok()
-        .filter(|key| key.platform.eq_ignore_ascii_case(crate::chat::telegram::PLATFORM))?;
+    SessionKey::from_storage_key(fallback).ok().filter(|key| {
+        key.platform
+            .eq_ignore_ascii_case(crate::chat::telegram::PLATFORM)
+    })?;
     Some(
         configured
             .map(str::trim)
@@ -164,11 +165,22 @@ mod tests {
 
     #[test]
     fn a_telegram_home_leads_with_its_own_chat_and_never_looks_for_a_slack_dm() {
-        let telegram = SessionKey::new("telegram", None::<String>, "4242", None::<String>, "4242").storage_key();
-        assert_eq!(telegram_home_lead(&telegram, None).as_deref(), Some(telegram.as_str()));
-        assert_eq!(telegram_home_lead(&telegram, Some("  ")).as_deref(), Some(telegram.as_str()));
-        assert_eq!(telegram_home_lead(&telegram, Some("lead-x")).as_deref(), Some("lead-x"));
-        let slack = SessionKey::new("slack", None::<String>, "D1", None::<String>, "U1").storage_key();
+        let telegram = SessionKey::new("telegram", None::<String>, "4242", None::<String>, "4242")
+            .storage_key();
+        assert_eq!(
+            telegram_home_lead(&telegram, None).as_deref(),
+            Some(telegram.as_str())
+        );
+        assert_eq!(
+            telegram_home_lead(&telegram, Some("  ")).as_deref(),
+            Some(telegram.as_str())
+        );
+        assert_eq!(
+            telegram_home_lead(&telegram, Some("lead-x")).as_deref(),
+            Some("lead-x")
+        );
+        let slack =
+            SessionKey::new("slack", None::<String>, "D1", None::<String>, "U1").storage_key();
         assert_eq!(telegram_home_lead(&slack, None), None);
         assert_eq!(telegram_home_lead("meta", None), None);
     }

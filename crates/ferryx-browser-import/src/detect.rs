@@ -191,8 +191,7 @@ fn detect_chromium_browsers(app_support: &Path, results: &mut Vec<DetectedBrowse
             if let Ok(entries) = std::fs::read_dir(&browser_dir) {
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().to_string();
-                    if (name == "Default" || name.starts_with("Profile "))
-                        && entry.path().is_dir()
+                    if (name == "Default" || name.starts_with("Profile ")) && entry.path().is_dir()
                     {
                         dirs.push(entry.path());
                     }

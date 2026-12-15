@@ -16,11 +16,7 @@ pub enum RdSurfaceUnavailable {
     #[error("Native composition unsupported: {0}")]
     CompositionUnsupported(String),
     #[error("Frame {width}x{height} exceeds texture dimension limit {limit}")]
-    FrameExceedsTextureLimit {
-        width: u32,
-        height: u32,
-        limit: u32,
-    },
+    FrameExceedsTextureLimit { width: u32, height: u32, limit: u32 },
     #[error("Native surface creation failed: {0}")]
     SurfaceCreationFailed(String),
 }
@@ -70,11 +66,7 @@ pub fn compute_aspect_fit_rect(
     }
 }
 
-pub fn uv_to_frame_norm(
-    rect: AspectFitRect,
-    surface_u: f32,
-    surface_v: f32,
-) -> Option<(f32, f32)> {
+pub fn uv_to_frame_norm(rect: AspectFitRect, surface_u: f32, surface_v: f32) -> Option<(f32, f32)> {
     if rect.scale_x <= 0.0 || rect.scale_y <= 0.0 {
         return None;
     }
@@ -213,11 +205,12 @@ impl RdNativeSurface {
         #[cfg(target_os = "macos")]
         let surface = unsafe {
             // SAFETY: target retains the CAMetalLayer until after the surface is dropped.
-            gpu.instance.create_surface_unsafe(
-                wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
-                    target.surface_layer_ptr().expect("macOS target owns a CAMetalLayer"),
-                ),
-            )
+            gpu.instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
+                    target
+                        .surface_layer_ptr()
+                        .expect("macOS target owns a CAMetalLayer"),
+                ))
         };
         #[cfg(not(target_os = "macos"))]
         let surface = gpu.instance.create_surface(target.surface_target());
@@ -226,14 +219,17 @@ impl RdNativeSurface {
         let capabilities = surface.get_capabilities(&gpu.adapter);
         // NV12 conversion produces encoded RGB. An sRGB attachment would encode it a
         // second time, so unsupported non-sRGB surfaces use the browser fallback.
-        let format = [wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Rgba8Unorm]
-            .into_iter()
-            .find(|format| capabilities.formats.contains(format))
-            .ok_or_else(|| {
-                RdSurfaceUnavailable::CompositionUnsupported(
-                    "Surface has no non-sRGB 8-bit BGRA/RGBA format".into(),
-                )
-            })?;
+        let format = [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ]
+        .into_iter()
+        .find(|format| capabilities.formats.contains(format))
+        .ok_or_else(|| {
+            RdSurfaceUnavailable::CompositionUnsupported(
+                "Surface has no non-sRGB 8-bit BGRA/RGBA format".into(),
+            )
+        })?;
         // Fifo blocks the decode thread in get_current_texture until vsync, and Metal never
         // offers Mailbox, so a non-blocking Immediate swapchain comes before Fifo.
         let present_mode = [
@@ -299,19 +295,22 @@ impl RdNativeSurface {
     pub fn update_bounds(&mut self, bounds: Option<LogicalBounds>, visible: bool) {
         let target = self.target.as_ref().expect("live native target");
         // Wayland uses integral logical coordinates and an integer buffer scale.
-        let resolved = bounds.and_then(|bounds| match target.presentation_geometry().resolve(bounds) {
-            Ok(bounds) => Some(bounds),
-            Err(error) => {
-                tracing::warn!(%error, "Invalid remote desktop surface bounds");
-                None
-            }
-        });
+        let resolved =
+            bounds.and_then(
+                |bounds| match target.presentation_geometry().resolve(bounds) {
+                    Ok(bounds) => Some(bounds),
+                    Err(error) => {
+                        tracing::warn!(%error, "Invalid remote desktop surface bounds");
+                        None
+                    }
+                },
+            );
         let physical = resolved
             .as_ref()
             .and_then(ChildSurfaceGeometry::from_logical_bounds);
         let max_dim = self.gpu.device.limits().max_texture_dimension_2d;
-        self.visible = visible
-            && physical.is_some_and(|size| size.width <= max_dim && size.height <= max_dim);
+        self.visible =
+            visible && physical.is_some_and(|size| size.width <= max_dim && size.height <= max_dim);
         let viewport = if self.visible { resolved } else { None };
         if self.geometry.needs_apply(viewport) {
             target.update_viewport(viewport);
@@ -369,16 +368,19 @@ impl RdNativeSurface {
             }
         };
         let resources = self.resources.as_mut().expect("live surface GPU resources");
-        if resources.textures.as_ref().map(|textures| (textures.width, textures.height))
+        if resources
+            .textures
+            .as_ref()
+            .map(|textures| (textures.width, textures.height))
             != Some(dimensions)
         {
-            resources.textures = Some(resources.create_frame_textures(
-                &self.gpu.device,
-                frame.width,
-                frame.height,
-            ));
+            resources.textures =
+                Some(resources.create_frame_textures(&self.gpu.device, frame.width, frame.height));
         }
-        let textures = resources.textures.as_ref().expect("frame textures initialized");
+        let textures = resources
+            .textures
+            .as_ref()
+            .expect("frame textures initialized");
         for (texture, plane, stride, width, height) in [
             (
                 &textures.y_tex,
@@ -442,10 +444,15 @@ impl RdNativeSurface {
         self.gpu
             .queue
             .write_buffer(&resources.uniform, 0, bytemuck::bytes_of(&uniforms));
-        let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("Remote Desktop NV12 Encoder"),
-        });
+        let view = output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Remote Desktop NV12 Encoder"),
+            });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Remote Desktop NV12 Pass"),
@@ -572,7 +579,12 @@ impl SurfaceGpuResources {
         }
     }
 
-    fn create_frame_textures(&self, device: &wgpu::Device, width: u32, height: u32) -> FrameTextures {
+    fn create_frame_textures(
+        &self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+    ) -> FrameTextures {
         let create_texture = |label, width, height, format| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -762,10 +774,7 @@ mod tests {
     fn both_color_matrices_preserve_black_white_and_neutral_gray_in_both_ranges() {
         for matrix in [ColorMatrix::Bt601, ColorMatrix::Bt709] {
             for full_range in [false, true] {
-                let color = Nv12ColorInfo {
-                    matrix,
-                    full_range,
-                };
+                let color = Nv12ColorInfo { matrix, full_range };
                 let (black, white, gray, expected_gray) = if full_range {
                     (0.0, 1.0, 128.0 / 255.0, 128.0 / 255.0)
                 } else {

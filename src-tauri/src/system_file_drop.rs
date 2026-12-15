@@ -49,11 +49,19 @@ pub(crate) fn file_drop_script(paths: &[String], point: (f64, f64)) -> String {
                 .unwrap_or_else(|| path.clone());
             let bytes = base64::engine::general_purpose::STANDARD
                 .encode(std::fs::read(path).unwrap_or_default());
-            format!("{{ name: {}, bytes: {} }}", json_string(&name), json_string(&bytes))
+            format!(
+                "{{ name: {}, bytes: {} }}",
+                json_string(&name),
+                json_string(&bytes)
+            )
         })
         .collect();
     let files = files.join(",");
-    let paths = paths.iter().map(|path| json_string(path)).collect::<Vec<_>>().join(",");
+    let paths = paths
+        .iter()
+        .map(|path| json_string(path))
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
         r#"(() => {{
   const paths = [{paths}];
@@ -75,7 +83,6 @@ pub(crate) fn file_drop_script(paths: &[String], point: (f64, f64)) -> String {
         y = point.1
     )
 }
-
 
 #[cfg(test)]
 mod tests {

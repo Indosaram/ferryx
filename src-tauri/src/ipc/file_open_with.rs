@@ -159,9 +159,9 @@ fn get_macos_open_with_apps(file_path: &Path) -> Result<OpenWithApps, IpcError> 
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::{NSString, NSURL};
 
-    let path_str = file_path.to_str().ok_or_else(|| {
-        IpcError::new(IpcErrorCode::InvalidPath, "file path is not valid UTF-8")
-    })?;
+    let path_str = file_path
+        .to_str()
+        .ok_or_else(|| IpcError::new(IpcErrorCode::InvalidPath, "file path is not valid UTF-8"))?;
     let ns_path = NSString::from_str(path_str);
     let ns_url = NSURL::fileURLWithPath(&ns_path);
     let workspace = NSWorkspace::sharedWorkspace();
@@ -328,12 +328,7 @@ fn launch_macos_open_with(file_path: &Path, app_id: &str) -> Result<(), IpcError
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
-        .map_err(|e| {
-            IpcError::new(
-                IpcErrorCode::IoError,
-                format!("failed to spawn open: {e}"),
-            )
-        })?;
+        .map_err(|e| IpcError::new(IpcErrorCode::IoError, format!("failed to spawn open: {e}")))?;
     if status.success() {
         Ok(())
     } else {
@@ -485,12 +480,14 @@ mod print_completion;
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod print_completion {
-pub async fn print<R: tauri::Runtime>(webview: tauri::Webview<R>) -> Result<bool, super::IpcError> {
-    webview
-        .print()
-        .map(|()| false)
-        .map_err(|e| super::IpcError::internal(e.to_string()))
-}
+    pub async fn print<R: tauri::Runtime>(
+        webview: tauri::Webview<R>,
+    ) -> Result<bool, super::IpcError> {
+        webview
+            .print()
+            .map(|()| false)
+            .map_err(|e| super::IpcError::internal(e.to_string()))
+    }
 }
 
 #[cfg(test)]
@@ -593,7 +590,8 @@ MimeType=text/plain;text/markdown;application/json;
         let mut temp = tempfile::NamedTempFile::new().expect("failed to create temp file");
         writeln!(temp, "test data").expect("failed to write to temp file");
         let path = temp.path();
-        let validated = validate_local_file(&path.to_string_lossy()).expect("tempfile must be accepted");
+        let validated =
+            validate_local_file(&path.to_string_lossy()).expect("tempfile must be accepted");
         assert_eq!(validated, path);
     }
 

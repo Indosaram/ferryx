@@ -111,6 +111,46 @@ pub struct AccountGrantOfferDelivered {
 /// requests on the control channel.
 pub const SUPERVISOR_LEASE_CAPABILITY: &str = "supervisorLeaseV1";
 
+/// Request header on the daemon's control upgrade listing the optional features the daemon
+/// serves. A relay that predates it ignores unknown headers.
+pub const DAEMON_CAPABILITIES_HEADER: &str = "x-ferryx-daemon-capabilities";
+
+/// Capability a daemon advertises in [`DAEMON_CAPABILITIES_HEADER`] when it can serve a
+/// browser bridge session as a raw WebSocket frame bridge ([`WsBridgeOpen`]).
+pub const DAEMON_WS_BRIDGE_CAPABILITY: &str = "wsBridgeV1";
+
+/// Version carried by every ws-bridge handshake frame.
+pub const WS_BRIDGE_VERSION: u8 = 1;
+
+/// First frame (Text) the relay sends on the data half of a `ws_bridge` session: the gateway
+/// WebSocket the daemon must open on loopback and the device token to open it with.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsBridgeOpen {
+    pub v: u8,
+    pub target: String,
+    pub authorization: String,
+}
+
+impl std::fmt::Debug for WsBridgeOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsBridgeOpen")
+            .field("v", &self.v)
+            .field("target", &self.target)
+            .field("authorization", &"<redacted>")
+            .finish()
+    }
+}
+
+/// The daemon's answer (Text) to [`WsBridgeOpen`]: `ready` once the gateway accepted the
+/// upgrade, otherwise the HTTP status that refused it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsBridgeReady {
+    pub v: u8,
+    pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+}
+
 /// Asks for the account's supervisor lease. The machine and its account come from the
 /// authenticated control socket, never from this frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +253,26 @@ pub struct SupervisorLeaseAck {
     /// field, so a daemon never reads an older relay's silence as "no peer supports leases".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_capable_machines: Option<Vec<String>>,
+    /// Set when the described row was released (not merely lapsed). `None` for a held or lapsed
+    /// row, and from a relay that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released: Option<SupervisorLeaseReleased>,
+}
+
+/// How a released lease row was released: by a move (`reservedFor` set, the releasing holder
+/// stood down and recorded its final checkpoint) or plainly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorLeaseReleased {
+    /// The move target the release reserved the row for (kept after the reservation lapsed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_for: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_for_label: Option<String>,
+    /// Seconds until only `reserved_for` may take the row no longer; 0 once the reservation
+    /// lapsed (or the relay epoch moved past it). Set with `reserved_for`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_expires_in_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -821,6 +881,7 @@ mod tests {
                 account_machine_count: None,
                 reason_code: Some("LEASE_UNSUPPORTED".into()),
                 lease_capable_machines: None,
+                released: None,
             },
             json!({"type": "SupervisorLeaseAck", "requestId": "r1", "outcome": "unavailable", "reasonCode": "LEASE_UNSUPPORTED"}),
         );
@@ -837,8 +898,32 @@ mod tests {
                 account_machine_count: Some(2),
                 reason_code: None,
                 lease_capable_machines: Some(vec!["mach-a".into()]),
+                released: None,
             },
             json!({"type": "SupervisorLeaseAck", "requestId": "q", "outcome": "released", "accountMachineCount": 2, "leaseCapableMachines": ["mach-a"]}),
+        );
+        assert_wire(
+            SupervisorLeaseAck {
+                request_id: "q".into(),
+                outcome: SupervisorLeaseOutcome::Released,
+                fence: Some(3),
+                holder_machine_id: Some("mach-a".into()),
+                holder_label: None,
+                expires_in_secs: Some(0),
+                previous_expires_in_secs: None,
+                checkpoint_id: None,
+                account_machine_count: None,
+                reason_code: None,
+                lease_capable_machines: None,
+                released: Some(SupervisorLeaseReleased {
+                    reserved_for: Some("mach-b".into()),
+                    reserved_for_label: Some("Laptop B".into()),
+                    reservation_expires_in_secs: Some(90),
+                }),
+            },
+            json!({"type": "SupervisorLeaseAck", "requestId": "q", "outcome": "released", "fence": 3,
+                "holderMachineId": "mach-a", "expiresInSecs": 0,
+                "released": {"reservedFor": "mach-b", "reservedForLabel": "Laptop B", "reservationExpiresInSecs": 90}}),
         );
     }
 
@@ -1047,8 +1132,11 @@ mod tests {
         assert!(serde_json::from_str::<MachineTerminalControl>(mirror).is_err());
         let machine = serde_json::from_str::<MachineTerminalControl>(
             r#"{"type":"acknowledgeAgentOutcome","generation":"9"}"#,
-        ).unwrap();
-        assert!(matches!(machine, MachineTerminalControl::AcknowledgeAgentOutcome { generation } if generation.0 == 9));
+        )
+        .unwrap();
+        assert!(
+            matches!(machine, MachineTerminalControl::AcknowledgeAgentOutcome { generation } if generation.0 == 9)
+        );
     }
 
     #[test]
@@ -1068,7 +1156,11 @@ mod tests {
                 payload_sha256: None,
             }
         );
-        assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy, "an older client's frame is unchanged");
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap(),
+            legacy,
+            "an older client's frame is unchanged"
+        );
 
         let sequenced = json!({
             "type": "remoteWrite", "generation": "7", "data": "a",
@@ -1078,7 +1170,11 @@ mod tests {
         let decoded: ClientControlMessage = serde_json::from_value(sequenced.clone()).unwrap();
         assert!(matches!(
             &decoded,
-            ClientControlMessage::RemoteWrite { input_epoch: Some(2), input_seq: Some(9), .. }
+            ClientControlMessage::RemoteWrite {
+                input_epoch: Some(2),
+                input_seq: Some(9),
+                ..
+            }
         ));
         assert_eq!(serde_json::to_value(&decoded).unwrap(), sequenced);
 
@@ -1098,7 +1194,10 @@ mod tests {
             "type": "inputReset", "ptyIncarnation": "inc-2", "nextEpoch": 3, "reason": "handover"
         }))
         .unwrap();
-        assert!(matches!(reset, ServerControlMessage::InputReset { next_epoch: 3, .. }));
+        assert!(matches!(
+            reset,
+            ServerControlMessage::InputReset { next_epoch: 3, .. }
+        ));
         assert!(serde_json::from_value::<ServerControlMessage>(json!({
             "type": "inputAck", "clientInstanceId": "c-1", "inputEpoch": 2
         }))

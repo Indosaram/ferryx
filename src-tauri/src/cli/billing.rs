@@ -202,14 +202,20 @@ where
     if env_set {
         return resolve_session_token_with(requested_origin, lookup);
     }
-    let stored = stored.ok_or_else(|| AccountCliError::local(ACCOUNT_SESSION_REQUIRED, SESSION_HELP))?;
+    let stored =
+        stored.ok_or_else(|| AccountCliError::local(ACCOUNT_SESSION_REQUIRED, SESSION_HELP))?;
     let saved = crate::account::origin::normalize_account_origin(&stored.account_origin);
     let requested = crate::account::origin::normalize_account_origin(requested_origin);
     match (saved, requested) {
-        (Ok(saved), Ok(requested)) if saved == requested && !stored.session_token.trim().is_empty() => {
+        (Ok(saved), Ok(requested))
+            if saved == requested && !stored.session_token.trim().is_empty() =>
+        {
             Ok(stored.session_token.trim().to_string())
         }
-        _ => Err(AccountCliError::local(ACCOUNT_SESSION_REQUIRED, SESSION_HELP)),
+        _ => Err(AccountCliError::local(
+            ACCOUNT_SESSION_REQUIRED,
+            SESSION_HELP,
+        )),
     }
 }
 
@@ -236,7 +242,10 @@ pub fn render_plan_text(entitlement: &BillingEntitlement) -> String {
     out.push_str(&row("Plan", plan_line(entitlement.plan)));
     out.push_str(&row(
         "Machines",
-        &format!("{} / {}", entitlement.machines_used, entitlement.machine_limit),
+        &format!(
+            "{} / {}",
+            entitlement.machines_used, entitlement.machine_limit
+        ),
     ));
     out.push_str(&row("Status", status_line(entitlement.status)));
     out.push_str(&row(
@@ -390,8 +399,11 @@ fn explained_error(
                  (see docs/billing-operations.md).",
             );
         }
-        "INSTALL_KEY_USED" | "INSTALL_KEY_EXPIRED" | "ENROLL_CODE_INVALID"
-        | "ENROLL_CODE_EXPIRED" | "ENROLL_CODE_MACHINE_MISMATCH" => {
+        "INSTALL_KEY_USED"
+        | "INSTALL_KEY_EXPIRED"
+        | "ENROLL_CODE_INVALID"
+        | "ENROLL_CODE_EXPIRED"
+        | "ENROLL_CODE_MACHINE_MISMATCH" => {
             text.push_str(
                 "\n  Install keys are single-use and short-lived; create a new one in the Ferryx app \
                  (Settings > Remote > Add machine) or run `ferryx-cli up` without a key to request approval.",
@@ -633,7 +645,10 @@ mod tests {
         assert!(text.contains("pro_monthly"), "{text}");
         assert!(text.contains("over_limit"), "{text}");
         assert!(text.contains("2026-11-01T00:00:00Z"), "{text}");
-        assert!(text.contains("https://ferryx.lemonsqueezy.com/billing"), "{text}");
+        assert!(
+            text.contains("https://ferryx.lemonsqueezy.com/billing"),
+            "{text}"
+        );
         assert_eq!(row_value(&text, "Machines").as_deref(), Some("12 / 10"));
     }
 
@@ -725,7 +740,11 @@ mod tests {
         let limit = billing_error("https://account.example", 402, PLAN_LIMIT_BODY);
         assert_eq!(limit.exit_code, EXIT_PLAN_BLOCKED);
         assert!(limit.plan_blocked());
-        assert!(limit.message.contains(PLAN_LIMIT_REACHED), "{}", limit.message);
+        assert!(
+            limit.message.contains(PLAN_LIMIT_REACHED),
+            "{}",
+            limit.message
+        );
         assert!(limit.message.contains(PRICING_URL), "{}", limit.message);
 
         let suspended = billing_error(
@@ -734,22 +753,54 @@ mod tests {
             r#"{"code":"REMOTE_SUSPENDED","message":"remote access is stopped","details":{"plan":"pro_monthly","status":"stopped","graceEndsAt":1793491200,"stoppedAt":1793491260}}"#,
         );
         assert_eq!(suspended.exit_code, EXIT_PLAN_BLOCKED);
-        assert!(suspended.message.contains(REMOTE_SUSPENDED), "{}", suspended.message);
-        assert!(suspended.message.contains("2026-11-01T00:00:00Z"), "{}", suspended.message);
-        assert!(suspended.message.contains(PRICING_URL), "{}", suspended.message);
+        assert!(
+            suspended.message.contains(REMOTE_SUSPENDED),
+            "{}",
+            suspended.message
+        );
+        assert!(
+            suspended.message.contains("2026-11-01T00:00:00Z"),
+            "{}",
+            suspended.message
+        );
+        assert!(
+            suspended.message.contains(PRICING_URL),
+            "{}",
+            suspended.message
+        );
 
         let bare = billing_error("https://account.example", 402, "");
         assert_eq!(bare.exit_code, EXIT_PLAN_BLOCKED);
-        assert!(bare.message.contains("ACCOUNT_HTTP_402"), "{}", bare.message);
+        assert!(
+            bare.message.contains("ACCOUNT_HTTP_402"),
+            "{}",
+            bare.message
+        );
     }
 
     #[test]
     fn non_blocking_responses_exit_one_and_keep_the_server_code() {
         for (status, body, code) in [
-            (500u16, r#"{"code":"INTERNAL_ERROR","message":"boom"}"#, "INTERNAL_ERROR"),
-            (401, r#"{"code":"UNAUTHORIZED","message":"unknown or expired session"}"#, "UNAUTHORIZED"),
-            (404, r#"{"code":"NOT_FOUND","message":"not found"}"#, "NOT_FOUND"),
-            (503, r#"{"code":"BILLING_UNCONFIGURED","message":"billing is not configured"}"#, BILLING_UNCONFIGURED),
+            (
+                500u16,
+                r#"{"code":"INTERNAL_ERROR","message":"boom"}"#,
+                "INTERNAL_ERROR",
+            ),
+            (
+                401,
+                r#"{"code":"UNAUTHORIZED","message":"unknown or expired session"}"#,
+                "UNAUTHORIZED",
+            ),
+            (
+                404,
+                r#"{"code":"NOT_FOUND","message":"not found"}"#,
+                "NOT_FOUND",
+            ),
+            (
+                503,
+                r#"{"code":"BILLING_UNCONFIGURED","message":"billing is not configured"}"#,
+                BILLING_UNCONFIGURED,
+            ),
         ] {
             let error = billing_error("https://account.example", status, body);
             assert_eq!(error.exit_code, 1, "{code}");
@@ -785,8 +836,16 @@ mod tests {
         };
         let mapped = from_enroll_error("https://account.example", &rejected);
         assert_eq!(mapped.exit_code, 1);
-        assert!(mapped.message.contains("ACCOUNT_ENROLLMENT_INVALID"), "{}", mapped.message);
-        assert!(!mapped.message.contains("Install keys"), "{}", mapped.message);
+        assert!(
+            mapped.message.contains("ACCOUNT_ENROLLMENT_INVALID"),
+            "{}",
+            mapped.message
+        );
+        assert!(
+            !mapped.message.contains("Install keys"),
+            "{}",
+            mapped.message
+        );
 
         let used = EnrollError {
             code: "INSTALL_KEY_USED".to_string(),
@@ -795,15 +854,27 @@ mod tests {
             details: None,
         };
         let mapped = from_enroll_error("https://account.example", &used);
-        assert!(mapped.message.starts_with("INSTALL_KEY_USED:"), "{}", mapped.message);
-        assert!(mapped.message.contains("Install keys are single-use"), "{}", mapped.message);
+        assert!(
+            mapped.message.starts_with("INSTALL_KEY_USED:"),
+            "{}",
+            mapped.message
+        );
+        assert!(
+            mapped.message.contains("Install keys are single-use"),
+            "{}",
+            mapped.message
+        );
     }
 
     #[test]
     fn unparseable_entitlement_is_a_bad_response_failure() {
         let error = parse_entitlement("{\"plan\":\"platinum\"}").expect_err("unknown plan");
         assert_eq!(error.exit_code, 1);
-        assert!(error.message.contains("ACCOUNT_BAD_RESPONSE"), "{}", error.message);
+        assert!(
+            error.message.contains("ACCOUNT_BAD_RESPONSE"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
@@ -841,7 +912,11 @@ mod tests {
                 "{}",
                 error.message
             );
-            assert!(!error.message.contains("session-bearer-1"), "{}", error.message);
+            assert!(
+                !error.message.contains("session-bearer-1"),
+                "{}",
+                error.message
+            );
         }
     }
 
@@ -866,7 +941,11 @@ mod tests {
             );
             assert!(error.message.contains(issuer), "{}", error.message);
             assert!(error.message.contains(requested), "{}", error.message);
-            assert!(!error.message.contains("session-bearer-1"), "{}", error.message);
+            assert!(
+                !error.message.contains("session-bearer-1"),
+                "{}",
+                error.message
+            );
         }
     }
 
@@ -927,7 +1006,11 @@ mod tests {
             .await
             .expect_err("402 response");
         assert_eq!(error.exit_code, EXIT_PLAN_BLOCKED);
-        assert!(error.message.contains(PLAN_LIMIT_REACHED), "{}", error.message);
+        assert!(
+            error.message.contains(PLAN_LIMIT_REACHED),
+            "{}",
+            error.message
+        );
         assert_eq!(recorded_paths(&log), vec![ENTITLEMENT_PATH.to_string()]);
         server.abort();
     }
@@ -965,7 +1048,11 @@ mod tests {
             .await
             .expect_err("a redirect is not followed");
         assert_eq!(error.exit_code, 1);
-        assert!(error.message.contains("ACCOUNT_HTTP_302"), "{}", error.message);
+        assert!(
+            error.message.contains("ACCOUNT_HTTP_302"),
+            "{}",
+            error.message
+        );
         assert!(!error.message.contains(SESSION), "{}", error.message);
         assert_eq!(recorded_paths(&log), vec![ENTITLEMENT_PATH.to_string()]);
         server.abort();

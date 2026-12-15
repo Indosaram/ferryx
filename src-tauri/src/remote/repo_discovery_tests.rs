@@ -1,10 +1,10 @@
 use super::*;
-use futures_util::FutureExt;
 use crate::remote::{
     auth::{DeviceAccessScope, DevicePermission},
     machine_protocol,
     server::create_remote_router,
 };
+use futures_util::FutureExt;
 use std::path::Path;
 
 fn git_dir(repo: &Path, head: &str) {
@@ -16,7 +16,9 @@ fn git_dir(repo: &Path, head: &str) {
 /// verbatim prefix (`\\?\C:\...`), which discovery strips from every path it returns.
 fn canonical(path: &Path) -> PathBuf {
     let canonical = std::fs::canonicalize(path).unwrap();
-    PathBuf::from(crate::worktree::strip_verbatim_prefix(canonical.to_str().unwrap()))
+    PathBuf::from(crate::worktree::strip_verbatim_prefix(
+        canonical.to_str().unwrap(),
+    ))
 }
 
 fn names(walk: &Walk, root: &Path) -> Vec<String> {
@@ -48,7 +50,10 @@ fn fixture() -> tempfile::TempDir {
     let root = std::fs::canonicalize(fixture.path()).unwrap();
     git_dir(&root.join("alpha"), "ref: refs/heads/main\n");
     // Nested inside alpha: descent stops at alpha's .git, so this is never listed.
-    git_dir(&root.join("alpha").join("nested"), "ref: refs/heads/inner\n");
+    git_dir(
+        &root.join("alpha").join("nested"),
+        "ref: refs/heads/inner\n",
+    );
     git_dir(
         &root.join("group").join("beta"),
         "0123456789abcdef0123456789abcdef01234567\n",
@@ -63,12 +68,26 @@ fn fixture() -> tempfile::TempDir {
         format!("gitdir: {}\n", admin.display()),
     )
     .unwrap();
-    git_dir(&root.join("node_modules").join("pkg"), "ref: refs/heads/main\n");
-    git_dir(&root.join("target").join("built"), "ref: refs/heads/main\n");
-    git_dir(&root.join(".hidden").join("secret"), "ref: refs/heads/main\n");
-    git_dir(&root.join("d1").join("d2").join("d3").join("four"), "ref: refs/heads/main\n");
     git_dir(
-        &root.join("d1").join("d2").join("d3").join("d4").join("five"),
+        &root.join("node_modules").join("pkg"),
+        "ref: refs/heads/main\n",
+    );
+    git_dir(&root.join("target").join("built"), "ref: refs/heads/main\n");
+    git_dir(
+        &root.join(".hidden").join("secret"),
+        "ref: refs/heads/main\n",
+    );
+    git_dir(
+        &root.join("d1").join("d2").join("d3").join("four"),
+        "ref: refs/heads/main\n",
+    );
+    git_dir(
+        &root
+            .join("d1")
+            .join("d2")
+            .join("d3")
+            .join("d4")
+            .join("five"),
         "ref: refs/heads/main\n",
     );
     #[cfg(unix)]
@@ -96,7 +115,10 @@ fn walk_applies_depth_ignore_symlink_and_nesting_rules() {
     let one = run(&root, 1, false, CAPS);
     assert_eq!(names(&one, &root), ["alpha", "wt"]);
     // Out-of-range depth clamps to the cap rather than walking deeper.
-    assert_eq!(names(&run(&root, 9, false, CAPS), &root), names(&result, &root));
+    assert_eq!(
+        names(&run(&root, 9, false, CAPS), &root),
+        names(&result, &root)
+    );
 }
 
 #[test]
@@ -105,7 +127,9 @@ fn hidden_repositories_need_include_hidden() {
     let root = std::fs::canonicalize(fixture.path()).unwrap();
     let result = run(&root, 2, true, CAPS);
     assert!(names(&result, &root).contains(&".hidden/secret".to_owned()));
-    assert!(!names(&result, &root).iter().any(|n| n.starts_with("node_modules")));
+    assert!(!names(&result, &root)
+        .iter()
+        .any(|n| n.starts_with("node_modules")));
 }
 
 #[test]
@@ -133,12 +157,18 @@ fn branch_and_linked_worktree_come_from_head_files() {
     assert!(wt.is_linked_worktree);
     assert_eq!(wt.branch.as_deref(), Some("feature/x"));
     assert_eq!(wt.git_common_dir.as_deref(), Some(common.as_str()));
-    assert!(result.repos.iter().all(|r| r.registered_workspace_id.is_none()));
+    assert!(result
+        .repos
+        .iter()
+        .all(|r| r.registered_workspace_id.is_none()));
 }
 
 #[test]
 fn head_parsing_accepts_only_branch_refs() {
-    assert_eq!(parse_branch("ref: refs/heads/main\n").as_deref(), Some("main"));
+    assert_eq!(
+        parse_branch("ref: refs/heads/main\n").as_deref(),
+        Some("main")
+    );
     assert_eq!(parse_branch("ref:refs/heads/a/b").as_deref(), Some("a/b"));
     assert_eq!(parse_branch("ref: refs/remotes/origin/main"), None);
     assert_eq!(parse_branch("0123456789abcdef"), None);
@@ -165,15 +195,35 @@ fn caps_truncate_without_failing() {
     let repos = run(&root, MAX_DEPTH, false, Caps { repos: 1, ..CAPS });
     assert!(repos.truncated, "repo cap sets truncated");
     assert_eq!(repos.repos.len(), 1);
-    let bytes = run(&root, MAX_DEPTH, false, Caps { json_bytes: 1, ..CAPS });
+    let bytes = run(
+        &root,
+        MAX_DEPTH,
+        false,
+        Caps {
+            json_bytes: 1,
+            ..CAPS
+        },
+    );
     assert!(bytes.truncated && bytes.repos.is_empty());
-    let late = walk(&root, MAX_DEPTH, false, CAPS, &AtomicBool::new(false), || {
-        CAPS.budget
-    })
+    let late = walk(
+        &root,
+        MAX_DEPTH,
+        false,
+        CAPS,
+        &AtomicBool::new(false),
+        || CAPS.budget,
+    )
     .unwrap();
     assert!(late.truncated, "time budget sets truncated");
     assert!(matches!(
-        walk(&root, MAX_DEPTH, false, CAPS, &AtomicBool::new(true), || Duration::ZERO),
+        walk(
+            &root,
+            MAX_DEPTH,
+            false,
+            CAPS,
+            &AtomicBool::new(true),
+            || Duration::ZERO
+        ),
         Err(FsError::Timeout)
     ));
 }
@@ -187,7 +237,10 @@ fn registrations_join_by_canonical_root() {
     let elsewhere = root.join("elsewhere");
     attach_registrations(
         &mut repos,
-        [("project-alpha", alpha.as_path()), ("project-x", elsewhere.as_path())],
+        [
+            ("project-alpha", alpha.as_path()),
+            ("project-x", elsewhere.as_path()),
+        ],
     );
     for repo in &repos {
         let expected = (Path::new(&repo.repo_root) == alpha).then_some("project-alpha");
@@ -199,13 +252,29 @@ fn registrations_join_by_canonical_root() {
 fn query_accepts_only_path_depth_and_include_hidden() {
     assert_eq!(
         query(None).unwrap(),
-        DiscoveryQuery { path: String::new(), depth: DEFAULT_DEPTH, include_hidden: false }
+        DiscoveryQuery {
+            path: String::new(),
+            depth: DEFAULT_DEPTH,
+            include_hidden: false
+        }
     );
     assert_eq!(
         query(Some("path=%7E%2Fsrc&depth=4&includeHidden=true")).unwrap(),
-        DiscoveryQuery { path: "~/src".into(), depth: 4, include_hidden: true }
+        DiscoveryQuery {
+            path: "~/src".into(),
+            depth: 4,
+            include_hidden: true
+        }
     );
-    for raw in ["depth=0", "depth=5", "depth=x", "depth=1&depth=2", "includeHidden=1", "token=t", "path"] {
+    for raw in [
+        "depth=0",
+        "depth=5",
+        "depth=x",
+        "depth=1&depth=2",
+        "includeHidden=1",
+        "token=t",
+        "path",
+    ] {
         assert!(query(Some(raw)).is_err(), "{raw}");
     }
 }
@@ -213,8 +282,14 @@ fn query_accepts_only_path_depth_and_include_hidden() {
 #[test]
 fn relay_allows_only_the_discovery_query_fields() {
     use crate::remote::relay_server::{allowed_http_route, validate_http_query};
-    assert!(allowed_http_route(&axum::http::Method::GET, "fs/repositories"));
-    assert!(!allowed_http_route(&axum::http::Method::POST, "fs/repositories"));
+    assert!(allowed_http_route(
+        &axum::http::Method::GET,
+        "fs/repositories"
+    ));
+    assert!(!allowed_http_route(
+        &axum::http::Method::POST,
+        "fs/repositories"
+    ));
     assert!(validate_http_query(
         "fs/repositories",
         Some("path=%2Fhome%2Fa&depth=3&includeHidden=false")
@@ -229,7 +304,10 @@ fn relay_allows_only_the_discovery_query_fields() {
         "workspaceId=x",
         "path=%00",
     ] {
-        assert!(validate_http_query("fs/repositories", Some(raw)).is_err(), "{raw}");
+        assert!(
+            validate_http_query("fs/repositories", Some(raw)).is_err(),
+            "{raw}"
+        );
     }
     // The directory route did not gain the new field.
     assert!(validate_http_query("fs/directories", Some("depth=3")).is_err());
@@ -258,7 +336,10 @@ async fn http_route_lists_repositories_and_capability_needs_machine_control() {
             .unwrap();
         let machine = auth.exchange_pairing_code(&pin, "discovery").unwrap().0;
         let pin = auth.create_pairing_code(DevicePermission::Control);
-        Ok((machine, auth.exchange_pairing_code(&pin, "mirror").unwrap().0))
+        Ok((
+            machine,
+            auth.exchange_pairing_code(&pin, "mirror").unwrap().0,
+        ))
     })
     .await
     .unwrap();
@@ -290,7 +371,10 @@ async fn http_route_lists_repositories_and_capability_needs_machine_control() {
                     .unwrap();
                 let value: serde_json::Value =
                     serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
-                value["capabilities"].as_array().cloned().unwrap_or_default()
+                value["capabilities"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
             }
         };
         assert!(capabilities(machine.clone())
@@ -319,7 +403,12 @@ async fn http_route_lists_repositories_and_capability_needs_machine_control() {
         let mut roots: Vec<PathBuf> = listing
             .repos
             .iter()
-            .map(|r| Path::new(&r.repo_root).strip_prefix(&home).unwrap().to_owned())
+            .map(|r| {
+                Path::new(&r.repo_root)
+                    .strip_prefix(&home)
+                    .unwrap()
+                    .to_owned()
+            })
             .collect();
         roots.sort();
         assert_eq!(
@@ -369,7 +458,13 @@ async fn http_route_lists_repositories_and_capability_needs_machine_control() {
 #[test]
 fn a_reftable_repository_reports_its_real_branch() {
     let root = tempfile::tempdir().unwrap();
-    let init = ["init", "--quiet", "--ref-format=reftable", "-b", "feat/reftable"];
+    let init = [
+        "init",
+        "--quiet",
+        "--ref-format=reftable",
+        "-b",
+        "feat/reftable",
+    ];
     if let Err(error) = crate::worktree::git::run_git(root.path(), &init) {
         println!("skipped: this git cannot create a reftable repository: {error:?}");
         return;

@@ -43,7 +43,7 @@ export function TerminalFrame({ label, decorative = false, children }: { label: 
         <i className="h-2 w-2 rounded-full bg-white/25" />
         <i className="h-2 w-2 rounded-full bg-white/25" />
         <i className="h-2 w-2 rounded-full bg-white/25" />
-        <span className="ml-1.5 font-mono text-[10px] text-white/60">{label}</span>
+        <span className="ml-1.5 font-mono text-[12px] text-white/65">{label}</span>
       </div>
       {children}
     </div>
@@ -81,7 +81,7 @@ export function SupervisorVisual() {
             <>
               <span className="min-w-0 truncate">Supervisor typed</span>
               <span className="shrink-0 text-emerald-300/80">{current.typed}</span>
-              <span className="ml-auto shrink-0 rounded bg-white/10 px-1.5 text-[11px] text-white/80">Take over</span>
+              <span className="ml-auto shrink-0 rounded bg-white/10 px-1.5 text-[12px] text-white/80">Take over</span>
             </>
           ) : (
             <>
@@ -148,8 +148,8 @@ function Pane({ title, active = false, children }: { title: string; active?: boo
     <div
       className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-md border ${active ? "border-white/20 bg-white/[0.06]" : "border-white/10 bg-white/[0.03]"}`}
     >
-      <div className="truncate border-b border-white/10 px-2 py-0.5 text-[10px] text-white/55">{title}</div>
-      <div className="flex flex-col gap-0.5 px-2 py-1 text-[11px] leading-[1.45]">{children}</div>
+      <div className="truncate border-b border-white/10 px-2 py-0.5 text-[12px] text-white/60">{title}</div>
+      <div className="flex flex-col gap-0.5 px-2 py-1 text-[12px] leading-[1.35]">{children}</div>
     </div>
   );
 }
@@ -171,15 +171,15 @@ export function SplitVisual() {
             <span className="shrink-0 text-white/85">Edit</span>
             <span className="min-w-0 truncate text-white/60">ipc/stream.rs</span>
           </div>
-          <div className="truncate pl-4 text-white/45">+12 −3 · 1 hunk</div>
+          <div className="truncate pl-4 text-white/60">+12 −3 · 1 hunk</div>
           <div className="flex items-center gap-1.5">
             <span className="shrink-0 text-emerald-300/80">✓</span>
             <span className="shrink-0 text-white/85">Bash</span>
             <span className="min-w-0 truncate text-white/60">cargo test ipc</span>
           </div>
-          <div className="truncate pl-4 text-white/45">14 passed · 0.8s</div>
+          <div className="truncate pl-4 text-white/60">14 passed · 0.8s</div>
           <div className="flex items-center gap-1.5">
-            <span className="shrink-0 text-white/40">·</span>
+            <span className="shrink-0 text-white/60">·</span>
             <span className="min-w-0 truncate text-white/60">writing summary</span>
           </div>
         </Pane>
@@ -191,10 +191,10 @@ export function SplitVisual() {
           <Pane title="changes · 2 files">
             {changes.map((change) => (
               <div key={change.file} className="flex items-center gap-1.5">
-                <span className="shrink-0 text-white/45">{change.mark}</span>
+                <span className="shrink-0 text-white/60">{change.mark}</span>
                 <span className="min-w-0 flex-1 truncate text-white/70">{change.file}</span>
                 <span className="shrink-0 text-emerald-300/80">+{change.added}</span>
-                {change.removed > 0 && <span className="shrink-0 text-white/45">−{change.removed}</span>}
+                {change.removed > 0 && <span className="shrink-0 text-white/60">−{change.removed}</span>}
               </div>
             ))}
           </Pane>
@@ -252,7 +252,7 @@ export function PersistenceVisual() {
       <div className="flex h-full flex-col justify-center gap-3 px-4 font-mono text-[13px]">
         {stages.map((stage, index) => (
           <div key={stage} className="flex items-center gap-3">
-            <span className={index <= step ? "text-emerald-300/80" : "text-white/40"}>
+            <span className={index <= step ? "text-emerald-300/80" : "text-white/60"}>
               {index <= step ? "✓" : "·"}
             </span>
             <span className={index <= step ? "text-white/75" : "text-white/45"}>{stage}</span>

@@ -1,11 +1,11 @@
+use crate::browser::bridge::TrustedBridgeKind;
 use crate::browser::model::*;
 use crate::browser::security::{validate_url, BrowserError};
-use crate::browser::bridge::TrustedBridgeKind;
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -84,7 +84,11 @@ fn browser_state(s: &ManagedBrowserSession) -> BrowserState {
         visible: s.visible,
         trusted_bridge: s.trusted_bridge,
         engine: s.engine,
-        certificate_overridden: crate::browser::certificate_overrides::covers(s.engine, &s.profile_id, &s.url),
+        certificate_overridden: crate::browser::certificate_overrides::covers(
+            s.engine,
+            &s.profile_id,
+            &s.url,
+        ),
         session_sequence: s.creation_sequence,
     }
 }
@@ -174,17 +178,34 @@ struct PopupClaim {
 
 /// Takes the native (`native`) or broker claim on `url` made within the activation window,
 /// dropping stale claims.
-fn take_popup_claim_in(claims: &mut Vec<PopupClaim>, url: &str, native: bool, now: Instant) -> Option<PopupClaimant> {
+fn take_popup_claim_in(
+    claims: &mut Vec<PopupClaim>,
+    url: &str,
+    native: bool,
+    now: Instant,
+) -> Option<PopupClaimant> {
     let window = Duration::from_millis(crate::browser::bridge::ACTIVATION_WINDOW_MS);
-    claims.retain(|claim| now.checked_duration_since(claim.at).is_none_or(|age| age <= window));
-    let index = claims
-        .iter()
-        .position(|claim| matches!(claim.claimant, PopupClaimant::Native { .. }) == native && claim.url == url)?;
+    claims.retain(|claim| {
+        now.checked_duration_since(claim.at)
+            .is_none_or(|age| age <= window)
+    });
+    let index = claims.iter().position(|claim| {
+        matches!(claim.claimant, PopupClaimant::Native { .. }) == native && claim.url == url
+    })?;
     Some(claims.remove(index).claimant)
 }
 
-fn push_popup_claim(claims: &mut Vec<PopupClaim>, claimant: PopupClaimant, url: &str, now: Instant) {
-    claims.push(PopupClaim { claimant, url: url.to_string(), at: now });
+fn push_popup_claim(
+    claims: &mut Vec<PopupClaim>,
+    claimant: PopupClaimant,
+    url: &str,
+    now: Instant,
+) {
+    claims.push(PopupClaim {
+        claimant,
+        url: url.to_string(),
+        at: now,
+    });
     if claims.len() > 2 * POPUP_RATE_CAP {
         claims.remove(0);
     }
@@ -255,7 +276,11 @@ type SharedSessions = RwLock<HashMap<String, ManagedBrowserSession>>;
 /// Ends a load that never committed: `loading` off, error code `timeout`. Only the load of
 /// `generation` is touched, so a superseded load expires as a no-op without any cancellation
 /// bookkeeping.
-fn expire_stalled_load(sessions: &SharedSessions, browser_id: &str, generation: u64) -> Option<BrowserState> {
+fn expire_stalled_load(
+    sessions: &SharedSessions,
+    browser_id: &str,
+    generation: u64,
+) -> Option<BrowserState> {
     let mut guard = sessions.write();
     let s = guard.get_mut(browser_id)?;
     if !s.loading || s.load_committed || s.generation != generation || s.load_error.is_some() {
@@ -281,7 +306,9 @@ fn run_load_watchdog(
             Some(Reverse((deadline, _, _))) => {
                 receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             }
-            None => receiver.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            None => receiver
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
         };
         match next {
             Ok(load) => armed.push(Reverse(load)),
@@ -289,13 +316,24 @@ fn run_load_watchdog(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
         let now = Instant::now();
-        while armed.peek().is_some_and(|Reverse((deadline, _, _))| *deadline <= now) {
-            let Some(Reverse((_, browser_id, generation))) = armed.pop() else { break };
-            let Some(sessions) = sessions.upgrade() else { return };
-            let Some(state) = expire_stalled_load(&sessions, &browser_id, generation) else { continue };
+        while armed
+            .peek()
+            .is_some_and(|Reverse((deadline, _, _))| *deadline <= now)
+        {
+            let Some(Reverse((_, browser_id, generation))) = armed.pop() else {
+                break;
+            };
+            let Some(sessions) = sessions.upgrade() else {
+                return;
+            };
+            let Some(state) = expire_stalled_load(&sessions, &browser_id, generation) else {
+                continue;
+            };
             drop(sessions);
             tracing::warn!(browser_id = %browser_id, "browser load got no response in time; reporting a timeout");
-            let current = listener.upgrade().and_then(|listener| listener.read().clone());
+            let current = listener
+                .upgrade()
+                .and_then(|listener| listener.read().clone());
             if let Some(listener) = current {
                 listener(&state);
             }
@@ -345,7 +383,9 @@ impl BrowserManager {
                 let _ = sender.send(load);
                 *slot = Some(sender);
             }
-            Err(error) => tracing::warn!(%error, "could not start the browser load watchdog; stalled loads keep spinning"),
+            Err(error) => {
+                tracing::warn!(%error, "could not start the browser load watchdog; stalled loads keep spinning")
+            }
         }
     }
 
@@ -412,16 +452,18 @@ impl BrowserManager {
         let asked = ask.clone();
         let answered = Arc::new(Mutex::new(Some(answered)));
         let waiter_answered = Arc::clone(&answered);
-        let spawned = std::thread::Builder::new().name("browser-challenge".into()).spawn(move || {
-            let answer = receiver
-                .recv_timeout(crate::browser::load_error::CHALLENGE_TIMEOUT)
-                .unwrap_or(BrowserChallengeAnswer::Cancel);
-            manager.take_challenge(&waiter_id);
-            manager.note_challenge_answer(&asked, &answer);
-            if let Some(answered) = waiter_answered.lock().take() {
-                answered(answer);
-            }
-        });
+        let spawned = std::thread::Builder::new()
+            .name("browser-challenge".into())
+            .spawn(move || {
+                let answer = receiver
+                    .recv_timeout(crate::browser::load_error::CHALLENGE_TIMEOUT)
+                    .unwrap_or(BrowserChallengeAnswer::Cancel);
+                manager.take_challenge(&waiter_id);
+                manager.note_challenge_answer(&asked, &answer);
+                if let Some(answered) = waiter_answered.lock().take() {
+                    answered(answer);
+                }
+            });
         if let Err(error) = spawned {
             tracing::warn!(%error, "could not wait for a browser challenge answer; cancelling it");
             self.take_challenge(&challenge_id);
@@ -445,7 +487,10 @@ impl BrowserManager {
         let s = guard
             .get_mut(browser_id)
             .ok_or_else(|| BrowserError::NotFound(browser_id.to_string()))?;
-        s.failed_url = failed_url.map(str::trim).filter(|url| !url.is_empty()).map(str::to_string);
+        s.failed_url = failed_url
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string);
         s.loading = false;
         s.load_error = Some(code.message(s.failed_url.as_deref().unwrap_or(&s.url)));
         s.load_error_code = Some(code.as_str().to_string());
@@ -471,7 +516,9 @@ impl BrowserManager {
     /// The user's answer to `ask`: a proceed past a certificate makes the tab's engine load the
     /// host past it from now on (see [`crate::browser::certificate_overrides`]).
     pub fn note_challenge_answer(&self, ask: &BrowserChallenge, answer: &BrowserChallengeAnswer) {
-        if ask.kind == BrowserChallengeKind::Certificate && *answer == BrowserChallengeAnswer::Proceed {
+        if ask.kind == BrowserChallengeKind::Certificate
+            && *answer == BrowserChallengeAnswer::Proceed
+        {
             self.accept_certificate(&ask.browser_id, &ask.host);
         }
     }
@@ -479,14 +526,26 @@ impl BrowserManager {
     /// Records that `browser_id`'s engine loads `host` past its certificate error, and reports
     /// every tab that engine store now shows that host in, so each window drops its lock.
     pub fn accept_certificate(&self, browser_id: &str, host: &str) {
-        let scope = self.sessions.read().get(browser_id).map(|s| (s.engine, s.profile_id.clone()));
-        let Some((engine, profile)) = scope else { return };
-        let Some(host) = crate::browser::certificate_overrides::record(engine, &profile, host) else { return };
+        let scope = self
+            .sessions
+            .read()
+            .get(browser_id)
+            .map(|s| (s.engine, s.profile_id.clone()));
+        let Some((engine, profile)) = scope else {
+            return;
+        };
+        let Some(host) = crate::browser::certificate_overrides::record(engine, &profile, host)
+        else {
+            return;
+        };
         let covered: Vec<BrowserState> = self
             .sessions
             .read()
             .values()
-            .filter(|s| crate::browser::certificate_overrides::host_of(&s.url).as_deref() == Some(host.as_str()))
+            .filter(|s| {
+                crate::browser::certificate_overrides::host_of(&s.url).as_deref()
+                    == Some(host.as_str())
+            })
             .map(browser_state)
             .filter(|state| state.certificate_overridden)
             .collect();
@@ -498,10 +557,9 @@ impl BrowserManager {
     /// Whether `browser_id`'s engine store already proceeded past `host`'s certificate, with
     /// `host` as the engine names it in a challenge.
     pub fn accepts_certificate(&self, browser_id: &str, host: &str) -> bool {
-        self.sessions
-            .read()
-            .get(browser_id)
-            .is_some_and(|s| crate::browser::certificate_overrides::accepts(s.engine, &s.profile_id, host))
+        self.sessions.read().get(browser_id).is_some_and(|s| {
+            crate::browser::certificate_overrides::accepts(s.engine, &s.profile_id, host)
+        })
     }
 
     /// Marks a private tab that had to share the default data store.
@@ -737,10 +795,18 @@ impl BrowserManager {
     /// kept. The queued page's first event ends the guard: another address, a load start
     /// (Chromium keeps a load running through a navigation that interrupts it), or a kept load
     /// end. The dropped load end ends it too, so at most one is lost.
-    pub fn drops_superseded_engine_event(&self, browser_id: &str, event: EngineLoadEvent<'_>) -> bool {
+    pub fn drops_superseded_engine_event(
+        &self,
+        browser_id: &str,
+        event: EngineLoadEvent<'_>,
+    ) -> bool {
         let mut guard = self.sessions.write();
-        let Some(s) = guard.get_mut(browser_id) else { return false };
-        let Some(superseded) = s.superseded_url.as_deref() else { return false };
+        let Some(s) = guard.get_mut(browser_id) else {
+            return false;
+        };
+        let Some(superseded) = s.superseded_url.as_deref() else {
+            return false;
+        };
         let drop = match event {
             EngineLoadEvent::Address(address) => address == superseded,
             EngineLoadEvent::Started => false,
@@ -769,7 +835,11 @@ impl BrowserManager {
         if s.url != url {
             return None;
         }
-        if s.history_index > 0 && s.history.get(s.history_index).is_some_and(|entry| entry == url) {
+        if s.history_index > 0
+            && s.history
+                .get(s.history_index)
+                .is_some_and(|entry| entry == url)
+        {
             s.history.remove(s.history_index);
             s.history_index -= 1;
             s.url = s.history[s.history_index].clone();
@@ -1060,13 +1130,21 @@ impl BrowserManager {
             browser_id,
             generation,
             refs.into_iter()
-                .map(|(reference, fingerprint)| BrowserAutomationTarget { reference, selector: fingerprint })
+                .map(|(reference, fingerprint)| BrowserAutomationTarget {
+                    reference,
+                    selector: fingerprint,
+                })
                 .collect(),
         )
     }
 
     /// The fingerprint the current generation's observe recorded for `reference`.
-    pub fn observed_ref(&self, browser_id: &str, generation: u64, reference: &str) -> Result<String, BrowserError> {
+    pub fn observed_ref(
+        &self,
+        browser_id: &str,
+        generation: u64,
+        reference: &str,
+    ) -> Result<String, BrowserError> {
         self.automation_target(browser_id, generation, reference)
     }
 
@@ -1084,7 +1162,10 @@ impl BrowserManager {
 
     /// The registered session's [`BrowserState::session_sequence`], if `browser_id` has one.
     pub fn session_sequence(&self, browser_id: &str) -> Option<u64> {
-        self.sessions.read().get(browser_id).map(|s| s.creation_sequence)
+        self.sessions
+            .read()
+            .get(browser_id)
+            .map(|s| s.creation_sequence)
     }
 
     pub fn get_instance_id(&self, browser_id: &str) -> Result<String, BrowserError> {
@@ -1265,7 +1346,8 @@ impl BrowserManager {
     }
 
     pub fn remove_session(&self, browser_id: &str) -> Option<ManagedBrowserSession> {
-        self.remove_session_unless_newer(browser_id, None).unwrap_or(None)
+        self.remove_session_unless_newer(browser_id, None)
+            .unwrap_or(None)
     }
 
     /// Removes `browser_id`'s session unless the one registered now is newer than `sequence`
@@ -1287,10 +1369,14 @@ impl BrowserManager {
             }
             let removed = sessions.remove(browser_id);
             if let Some(session) = removed.as_ref() {
-                let store_open =
-                    sessions.values().any(|s| s.engine == session.engine && s.profile_id == session.profile_id);
+                let store_open = sessions
+                    .values()
+                    .any(|s| s.engine == session.engine && s.profile_id == session.profile_id);
                 if !store_open {
-                    crate::browser::certificate_overrides::end_session(session.engine, &session.profile_id);
+                    crate::browser::certificate_overrides::end_session(
+                        session.engine,
+                        &session.profile_id,
+                    );
                 }
             }
             removed
@@ -1333,9 +1419,17 @@ impl BrowserManager {
     /// opened the same URL within the activation window, that claim is taken and its tab is
     /// returned: this arrival is the duplicate and only binds its handle to that tab. The check
     /// and the record share one lock, so exactly one of the two arrivals opens the click.
-    pub fn claim_broker_popup(&self, browser_id: &str, url: &str, now: Instant) -> BrokerPopupClaim {
+    pub fn claim_broker_popup(
+        &self,
+        browser_id: &str,
+        url: &str,
+        now: Instant,
+    ) -> BrokerPopupClaim {
         let mut bridge = self.bridge.lock();
-        let claims = bridge.popup_claims.entry(browser_id.to_string()).or_default();
+        let claims = bridge
+            .popup_claims
+            .entry(browser_id.to_string())
+            .or_default();
         if let Some(PopupClaimant::Native { tab }) = take_popup_claim_in(claims, url, true, now) {
             return BrokerPopupClaim::OpenedNatively { tab };
         }
@@ -1348,11 +1442,21 @@ impl BrowserManager {
     /// claim is taken and this arrival is the duplicate to drop. One lock, as above.
     pub fn claim_native_popup(&self, browser_id: &str, url: &str, tab: &str, now: Instant) -> bool {
         let mut bridge = self.bridge.lock();
-        let claims = bridge.popup_claims.entry(browser_id.to_string()).or_default();
+        let claims = bridge
+            .popup_claims
+            .entry(browser_id.to_string())
+            .or_default();
         if take_popup_claim_in(claims, url, false, now).is_some() {
             return false;
         }
-        push_popup_claim(claims, PopupClaimant::Native { tab: tab.to_string() }, url, now);
+        push_popup_claim(
+            claims,
+            PopupClaimant::Native {
+                tab: tab.to_string(),
+            },
+            url,
+            now,
+        );
         true
     }
 
@@ -1404,8 +1508,14 @@ impl BrowserManager {
     /// engine's own open (Windows), so the native new-window request that follows is scripted.
     pub fn note_scripted_open(&self, browser_id: &str, url: &str, now: Instant) {
         let mut bridge = self.bridge.lock();
-        let notes = bridge.scripted_opens.entry(browser_id.to_string()).or_default();
-        notes.retain(|(_, at)| now.checked_duration_since(*at).is_none_or(|age| age <= SCRIPTED_OPEN_TTL));
+        let notes = bridge
+            .scripted_opens
+            .entry(browser_id.to_string())
+            .or_default();
+        notes.retain(|(_, at)| {
+            now.checked_duration_since(*at)
+                .is_none_or(|age| age <= SCRIPTED_OPEN_TTL)
+        });
         notes.push((url.to_string(), now));
         if notes.len() > 2 * POPUP_RATE_CAP {
             notes.remove(0);
@@ -1417,8 +1527,13 @@ impl BrowserManager {
     /// shift-click or iframe `_blank` link finds none.
     pub fn take_scripted_open(&self, browser_id: &str, url: &str, now: Instant) -> bool {
         let mut bridge = self.bridge.lock();
-        let Some(notes) = bridge.scripted_opens.get_mut(browser_id) else { return false };
-        notes.retain(|(_, at)| now.checked_duration_since(*at).is_none_or(|age| age <= SCRIPTED_OPEN_TTL));
+        let Some(notes) = bridge.scripted_opens.get_mut(browser_id) else {
+            return false;
+        };
+        notes.retain(|(_, at)| {
+            now.checked_duration_since(*at)
+                .is_none_or(|age| age <= SCRIPTED_OPEN_TTL)
+        });
         match notes.iter().position(|(seen, _)| seen == url) {
             Some(index) => {
                 notes.remove(index);
@@ -1436,14 +1551,20 @@ impl BrowserManager {
         if bridge.pending_offers.contains_key(browser_id) {
             return false;
         }
-        bridge.pending_offers.insert(browser_id.to_string(), url.to_string());
+        bridge
+            .pending_offers
+            .insert(browser_id.to_string(), url.to_string());
         true
     }
 
     /// Takes the tab's pending offer when it is exactly `url`.
     pub fn take_new_window_offer(&self, browser_id: &str, url: &str) -> bool {
         let mut bridge = self.bridge.lock();
-        if bridge.pending_offers.get(browser_id).is_some_and(|pending| pending == url) {
+        if bridge
+            .pending_offers
+            .get(browser_id)
+            .is_some_and(|pending| pending == url)
+        {
             bridge.pending_offers.remove(browser_id);
             true
         } else {
@@ -1486,7 +1607,11 @@ impl BrowserManager {
     }
 
     pub fn armed_pick_token(&self, browser_id: &str) -> Option<String> {
-        self.bridge.lock().armed_pick_tokens.get(browser_id).cloned()
+        self.bridge
+            .lock()
+            .armed_pick_tokens
+            .get(browser_id)
+            .cloned()
     }
 
     /// Moves the armed token to consumed if it equals `token`. One arm yields one pick.
@@ -1598,10 +1723,7 @@ pub fn order_sessions_by_creation(
 ) -> Vec<BrowserSessionSummary> {
     let mut ordered = sessions;
     ordered.sort_by_key(|(sequence, _)| *sequence);
-    ordered
-        .into_iter()
-        .map(|(_, session)| session)
-        .collect()
+    ordered.into_iter().map(|(_, session)| session).collect()
 }
 
 #[cfg(test)]
@@ -1614,10 +1736,18 @@ mod tests {
     fn the_last_pushed_appearance_is_kept_for_new_tabs() {
         let manager = BrowserManager::new();
         assert_eq!(manager.appearance(), None);
-        let dark = BrowserAppearance { dark: true, system: false, background: Some("#101010".into()) };
+        let dark = BrowserAppearance {
+            dark: true,
+            system: false,
+            background: Some("#101010".into()),
+        };
         manager.set_appearance(dark.clone());
         assert_eq!(manager.appearance(), Some(dark));
-        let system = BrowserAppearance { dark: false, system: true, background: None };
+        let system = BrowserAppearance {
+            dark: false,
+            system: true,
+            background: None,
+        };
         manager.set_appearance(system.clone());
         assert_eq!(manager.appearance(), Some(system));
     }
@@ -1625,23 +1755,41 @@ mod tests {
     #[test]
     fn a_navigation_that_became_a_download_restores_the_page_url() {
         let manager = BrowserManager::new();
-        manager.register_session(create_request("download-a")).unwrap();
-        manager.update_url("download-a", "https://example.com/file.zip").unwrap();
-        let state = manager.abandon_navigation_to("download-a", "https://example.com/file.zip").unwrap();
+        manager
+            .register_session(create_request("download-a"))
+            .unwrap();
+        manager
+            .update_url("download-a", "https://example.com/file.zip")
+            .unwrap();
+        let state = manager
+            .abandon_navigation_to("download-a", "https://example.com/file.zip")
+            .unwrap();
         assert_eq!(state.url, "https://example.com/");
         assert!(!state.loading);
-        assert_eq!(manager.history_snapshot("download-a"), vec!["https://example.com/".to_string()]);
-        assert!(manager.abandon_navigation_to("download-a", "https://example.com/other.zip").is_none());
+        assert_eq!(
+            manager.history_snapshot("download-a"),
+            vec!["https://example.com/".to_string()]
+        );
+        assert!(manager
+            .abandon_navigation_to("download-a", "https://example.com/other.zip")
+            .is_none());
     }
 
     #[test]
     fn history_snapshot_lists_a_tab_addresses_oldest_first() {
         let manager = BrowserManager::new();
-        manager.register_session(create_request("history-a")).unwrap();
-        manager.update_url("history-a", "https://accounts.google.com/").unwrap();
+        manager
+            .register_session(create_request("history-a"))
+            .unwrap();
+        manager
+            .update_url("history-a", "https://accounts.google.com/")
+            .unwrap();
         assert_eq!(
             manager.history_snapshot("history-a"),
-            vec!["https://example.com/".to_string(), "https://accounts.google.com/".to_string()]
+            vec![
+                "https://example.com/".to_string(),
+                "https://accounts.google.com/".to_string()
+            ]
         );
         assert!(manager.history_snapshot("history-missing").is_empty());
     }
@@ -1649,27 +1797,59 @@ mod tests {
     #[test]
     fn a_close_for_an_older_session_keeps_the_one_created_again_under_its_id() {
         let manager = BrowserManager::new();
-        let old = manager.register_session(create_request("reborn-a")).unwrap().session_sequence;
+        let old = manager
+            .register_session(create_request("reborn-a"))
+            .unwrap()
+            .session_sequence;
         manager.remove_session("reborn-a");
-        let new = manager.register_session(create_request("reborn-a")).unwrap().session_sequence;
+        let new = manager
+            .register_session(create_request("reborn-a"))
+            .unwrap()
+            .session_sequence;
         assert!(new > old);
 
-        assert_eq!(manager.remove_session_unless_newer("reborn-a", Some(old)).err(), Some(new));
-        assert_eq!(manager.session_sequence("reborn-a"), Some(new), "the newer session is still live");
-        let removed = manager.remove_session_unless_newer("reborn-a", Some(new)).unwrap();
+        assert_eq!(
+            manager
+                .remove_session_unless_newer("reborn-a", Some(old))
+                .err(),
+            Some(new)
+        );
+        assert_eq!(
+            manager.session_sequence("reborn-a"),
+            Some(new),
+            "the newer session is still live"
+        );
+        let removed = manager
+            .remove_session_unless_newer("reborn-a", Some(new))
+            .unwrap();
         assert_eq!(removed.map(|s| s.creation_sequence), Some(new));
-        assert!(manager.remove_session_unless_newer("reborn-a", Some(new)).unwrap().is_none());
+        assert!(manager
+            .remove_session_unless_newer("reborn-a", Some(new))
+            .unwrap()
+            .is_none());
 
         // A close without a sequence (an older UI) removes whatever is registered.
-        manager.register_session(create_request("reborn-a")).unwrap();
-        assert!(manager.remove_session_unless_newer("reborn-a", None).unwrap().is_some());
+        manager
+            .register_session(create_request("reborn-a"))
+            .unwrap();
+        assert!(manager
+            .remove_session_unless_newer("reborn-a", None)
+            .unwrap()
+            .is_some());
     }
 
     #[test]
     fn identity_snapshot_reads_the_live_session_and_fails_after_close() {
         let manager = BrowserManager::new();
-        manager.register_session(create_request("identity-a")).unwrap();
-        let bounds = LogicalRect { x: 1.0, y: 2.0, width: 300.0, height: 200.0 };
+        manager
+            .register_session(create_request("identity-a"))
+            .unwrap();
+        let bounds = LogicalRect {
+            x: 1.0,
+            y: 2.0,
+            width: 300.0,
+            height: 200.0,
+        };
         manager.set_bounds("identity-a", bounds.clone()).unwrap();
         let (state, instance_id, snap_bounds, viewport_revision) =
             manager.get_identity_snapshot("identity-a").unwrap();
@@ -1688,7 +1868,9 @@ mod tests {
     #[test]
     fn shadow_history_is_capped_and_keeps_the_newest_entries() {
         let manager = BrowserManager::new();
-        manager.register_session(create_request("history-cap")).unwrap();
+        manager
+            .register_session(create_request("history-cap"))
+            .unwrap();
         for index in 0..(HISTORY_ENTRY_CAP + 25) {
             manager
                 .update_url("history-cap", &format!("https://example.com/page-{index}"))
@@ -1710,10 +1892,15 @@ mod tests {
         let manager = BrowserManager::new();
         let start = Instant::now();
         for index in 0..POPUP_RATE_CAP {
-            assert!(manager.admit_popup_open("opener-a", start), "open {index} must be admitted");
+            assert!(
+                manager.admit_popup_open("opener-a", start),
+                "open {index} must be admitted"
+            );
         }
         assert!(!manager.admit_popup_open("opener-a", start));
-        assert!(!manager.admit_popup_open("opener-a", start + std::time::Duration::from_millis(999)));
+        assert!(
+            !manager.admit_popup_open("opener-a", start + std::time::Duration::from_millis(999))
+        );
         // Another opener has its own budget.
         assert!(manager.admit_popup_open("opener-b", start));
         // Once the window has passed, opens are admitted again.
@@ -1731,19 +1918,28 @@ mod tests {
         let manager = BrowserManager::new();
         let start = Instant::now();
         let x = "https://a.test/x";
-        let native = |tab: &str| OpenedNatively { tab: tab.to_string() };
+        let native = |tab: &str| OpenedNatively {
+            tab: tab.to_string(),
+        };
         // Broker first: the native request for the same click is the duplicate.
         assert_eq!(manager.claim_broker_popup("tab-a", x, start), Claimed);
         assert!(!manager.claim_native_popup("tab-a", x, "pop-1", start));
         // That pair is spent; native first makes the broker popupOpen the duplicate, and the
         // broker learns the native tab so it can bind its handle there.
         assert!(manager.claim_native_popup("tab-a", x, "pop-2", start));
-        assert_eq!(manager.claim_broker_popup("tab-a", x, start), native("pop-2"));
+        assert_eq!(
+            manager.claim_broker_popup("tab-a", x, start),
+            native("pop-2")
+        );
         // A native request that opens nothing only takes a broker claim, never records one.
         assert!(!manager.take_broker_popup_claim("tab-a", x, start));
         assert_eq!(manager.claim_broker_popup("tab-a", x, start), Claimed);
         assert!(manager.take_broker_popup_claim("tab-a", x, start));
-        assert_eq!(manager.claim_broker_popup("tab-a", x, start), Claimed, "the take recorded a claim");
+        assert_eq!(
+            manager.claim_broker_popup("tab-a", x, start),
+            Claimed,
+            "the take recorded a claim"
+        );
         assert!(manager.take_broker_popup_claim("tab-a", x, start));
         // A released native claim no longer makes the broker bind to a tab that never opens.
         assert!(manager.claim_native_popup("tab-a", x, "pop-r", start));
@@ -1787,13 +1983,19 @@ mod tests {
         let state = manager.register_session(create_request("pick-b")).unwrap();
         assert_eq!(state.trusted_bridge, TrustedBridgeKind::Unavailable);
         let token = manager.arm_pick_token("pick-b");
-        assert_eq!(manager.armed_pick_token("pick-b").as_deref(), Some(token.as_str()));
+        assert_eq!(
+            manager.armed_pick_token("pick-b").as_deref(),
+            Some(token.as_str())
+        );
         assert!(!manager.consume_pick_token("pick-b", "guess"));
         assert!(manager.consume_pick_token("pick-b", &token));
         // Consumed: a replay finds nothing armed.
         assert!(!manager.consume_pick_token("pick-b", &token));
         assert_eq!(manager.armed_pick_token("pick-b"), None);
-        assert_eq!(manager.take_consumed_pick_token("pick-b").as_deref(), Some(token.as_str()));
+        assert_eq!(
+            manager.take_consumed_pick_token("pick-b").as_deref(),
+            Some(token.as_str())
+        );
         assert_eq!(manager.take_consumed_pick_token("pick-b"), None);
         // Re-arming replaces; removal clears everything.
         let first = manager.arm_pick_token("pick-b");
@@ -1817,7 +2019,10 @@ mod tests {
         manager.record_native_user_initiated("ring-b", "https://other.com/", now);
         let ring = manager.recent_native_user_initiated("ring-a");
         assert_eq!(ring.len(), NATIVE_USER_INITIATED_CAP);
-        assert_eq!(ring.first().map(|(url, _)| url.as_str()), Some("https://e.com/5"));
+        assert_eq!(
+            ring.first().map(|(url, _)| url.as_str()),
+            Some("https://e.com/5")
+        );
         assert_eq!(
             ring.last().map(|(url, _)| url.clone()),
             Some(format!("https://e.com/{}", NATIVE_USER_INITIATED_CAP + 4))
@@ -1833,13 +2038,18 @@ mod tests {
         assert!(!manager.has_guest_views());
         manager.register_guest_view("view-b", 0x1234);
         assert!(manager.has_guest_views());
-        assert_eq!(manager.browser_for_guest_view(0x1234).as_deref(), Some("view-b"));
+        assert_eq!(
+            manager.browser_for_guest_view(0x1234).as_deref(),
+            Some("view-b")
+        );
         assert_eq!(manager.browser_for_guest_view(0x9999), None);
         let state = manager
             .set_trusted_bridge("view-b", TrustedBridgeKind::Isolated)
             .unwrap();
         assert_eq!(state.trusted_bridge, TrustedBridgeKind::Isolated);
-        assert!(manager.set_trusted_bridge("missing", TrustedBridgeKind::Isolated).is_err());
+        assert!(manager
+            .set_trusted_bridge("missing", TrustedBridgeKind::Isolated)
+            .is_err());
         manager.remove_session("view-b");
         assert_eq!(manager.browser_for_guest_view(0x1234), None);
         assert!(!manager.has_guest_views());
@@ -1850,9 +2060,15 @@ mod tests {
         // Given a webview tab and a tab the Chromium engine draws, when the sessions are
         // listed, then each summary carries its own engine (what `ferryx browser list` prints).
         let manager = BrowserManager::new();
-        manager.register_session(create_request("engine-system")).unwrap();
-        manager.register_session(create_request("engine-chromium")).unwrap();
-        manager.set_engine("engine-chromium", BrowserEngine::Chromium).unwrap();
+        manager
+            .register_session(create_request("engine-system"))
+            .unwrap();
+        manager
+            .register_session(create_request("engine-chromium"))
+            .unwrap();
+        manager
+            .set_engine("engine-chromium", BrowserEngine::Chromium)
+            .unwrap();
         let engines: Vec<(String, BrowserEngine)> = manager
             .list_sessions()
             .into_iter()
@@ -1875,8 +2091,12 @@ mod tests {
         // Given a tab zoomed to 125%, when the sessions are listed, then the summary carries
         // the zoom and serializes it as `zoomFactor` (what `ferryx browser list` prints).
         let manager = BrowserManager::new();
-        manager.register_session(create_request("zoom-default")).unwrap();
-        manager.register_session(create_request("zoom-set")).unwrap();
+        manager
+            .register_session(create_request("zoom-default"))
+            .unwrap();
+        manager
+            .register_session(create_request("zoom-set"))
+            .unwrap();
         manager.set_zoom("zoom-set", 1.25).unwrap();
         let sessions = manager.list_sessions();
         assert_eq!(sessions[0].zoom_factor, 1.0);
@@ -1962,8 +2182,14 @@ mod tests {
             .begin_history_dispatch_with_engine_fallback("spa-history", false, true)
             .expect("begin back");
         assert!(dispatch_back, "back must be dispatched to the engine");
-        assert!(!back.loading, "a possibly no-op engine move must not leave a stuck load");
-        assert_eq!(back.url, state.url, "no shadow entry, so the URL is not guessed");
+        assert!(
+            !back.loading,
+            "a possibly no-op engine move must not leave a stuck load"
+        );
+        assert_eq!(
+            back.url, state.url,
+            "no shadow entry, so the URL is not guessed"
+        );
         assert!(back.generation > state.generation);
 
         let (forward, dispatch_forward) = manager
@@ -2095,7 +2321,9 @@ mod tests {
                 vec![("e1".to_string(), "button|Submit".to_string())],
             )
             .expect("record refs");
-        assert!(manager.observed_ref("engine-load", state.generation, "e1").is_ok());
+        assert!(manager
+            .observed_ref("engine-load", state.generation, "e1")
+            .is_ok());
 
         let loading = manager
             .begin_engine_load("engine-load", true, false)
@@ -2120,9 +2348,15 @@ mod tests {
     #[test]
     fn a_superseding_load_drops_the_replaced_page_events_until_the_new_page_reports() {
         let manager = BrowserManager::new();
-        manager.register_session(create_request("supersede")).expect("register");
+        manager
+            .register_session(create_request("supersede"))
+            .expect("register");
         let state = manager
-            .begin_superseding_load("supersede", "https://example.com/next", "https://example.com/")
+            .begin_superseding_load(
+                "supersede",
+                "https://example.com/next",
+                "https://example.com/",
+            )
             .expect("queued load");
         assert!(state.loading);
         assert_eq!(state.url, "https://example.com/next");
@@ -2134,23 +2368,38 @@ mod tests {
 
         let supersede = || {
             manager
-                .begin_superseding_load("supersede", "https://example.com/next", "https://example.com/")
+                .begin_superseding_load(
+                    "supersede",
+                    "https://example.com/next",
+                    "https://example.com/",
+                )
                 .expect("queued load");
         };
         supersede();
-        assert!(!drops(EngineLoadEvent::Started), "the queued page's load start");
-        assert!(!drops(opened_end), "a load end after a start is the queued page's");
+        assert!(
+            !drops(EngineLoadEvent::Started),
+            "the queued page's load start"
+        );
+        assert!(
+            !drops(opened_end),
+            "a load end after a start is the queued page's"
+        );
 
         supersede();
         assert!(!drops(EngineLoadEvent::Address("https://example.com/next")));
-        assert!(!drops(EngineLoadEvent::Address("https://example.com/")), "the guard ended");
+        assert!(
+            !drops(EngineLoadEvent::Address("https://example.com/")),
+            "the guard ended"
+        );
 
         // An engine that predates the URL field reports none with a load end; it counts as the old page's.
         supersede();
         assert!(drops(EngineLoadEvent::Finished(None)));
 
         supersede();
-        manager.update_url("supersede", "https://example.com/other").expect("navigate");
+        manager
+            .update_url("supersede", "https://example.com/other")
+            .expect("navigate");
         assert!(!drops(opened_end), "a later navigation clears the guard");
 
         // R6 item 2: a queued navigation the engine refused leaves the opened page's events alone.
@@ -2166,13 +2415,21 @@ mod tests {
     #[test]
     fn a_merged_queued_load_end_at_the_queued_url_is_kept() {
         let manager = BrowserManager::new();
-        manager.register_session(create_request("merged")).expect("register");
+        manager
+            .register_session(create_request("merged"))
+            .expect("register");
         manager
             .begin_superseding_load("merged", "https://example.com/next", "https://example.com/")
             .expect("queued load");
-        assert!(!manager.drops_superseded_engine_event("merged", EngineLoadEvent::Finished(Some("https://example.com/next"))));
+        assert!(!manager.drops_superseded_engine_event(
+            "merged",
+            EngineLoadEvent::Finished(Some("https://example.com/next"))
+        ));
         assert!(
-            !manager.drops_superseded_engine_event("merged", EngineLoadEvent::Address("https://example.com/")),
+            !manager.drops_superseded_engine_event(
+                "merged",
+                EngineLoadEvent::Address("https://example.com/")
+            ),
             "the kept load end ended the guard"
         );
     }
@@ -2182,35 +2439,67 @@ mod tests {
     #[test]
     fn a_reload_or_history_move_clears_the_superseding_guard() {
         let manager = BrowserManager::new();
-        manager.register_session(create_request("guard-reset")).expect("register");
+        manager
+            .register_session(create_request("guard-reset"))
+            .expect("register");
         let opened_end = EngineLoadEvent::Finished(Some("https://example.com/"));
         let supersede = || {
             manager
-                .begin_superseding_load("guard-reset", "https://example.com/next", "https://example.com/")
+                .begin_superseding_load(
+                    "guard-reset",
+                    "https://example.com/next",
+                    "https://example.com/",
+                )
                 .expect("queued load");
         };
 
         supersede();
         manager.begin_reload("guard-reset").expect("reload");
-        assert!(!manager.drops_superseded_engine_event("guard-reset", opened_end), "after a reload");
+        assert!(
+            !manager.drops_superseded_engine_event("guard-reset", opened_end),
+            "after a reload"
+        );
 
         // Shadow-vector history: /next was pushed, so Back has an entry to move to.
         supersede();
-        manager.begin_history_dispatch("guard-reset", false).expect("back");
-        assert!(!manager.drops_superseded_engine_event("guard-reset", opened_end), "after a recorded move");
+        manager
+            .begin_history_dispatch("guard-reset", false)
+            .expect("back");
+        assert!(
+            !manager.drops_superseded_engine_event("guard-reset", opened_end),
+            "after a recorded move"
+        );
 
         // An unrecorded move the engine resolves (pushState entries).
         supersede();
-        manager.begin_history_dispatch_with_engine_fallback("guard-reset", true, true).expect("forward");
-        assert!(!manager.drops_superseded_engine_event("guard-reset", opened_end), "after an engine-resolved move");
+        manager
+            .begin_history_dispatch_with_engine_fallback("guard-reset", true, true)
+            .expect("forward");
+        assert!(
+            !manager.drops_superseded_engine_event("guard-reset", opened_end),
+            "after an engine-resolved move"
+        );
 
         // Engine-owned history flags.
         manager
-            .update_navigation_state("guard-reset", None, None, None, Some(true), Some(false), None)
+            .update_navigation_state(
+                "guard-reset",
+                None,
+                None,
+                None,
+                Some(true),
+                Some(false),
+                None,
+            )
             .expect("flags");
         supersede();
-        manager.begin_history_dispatch("guard-reset", false).expect("back");
-        assert!(!manager.drops_superseded_engine_event("guard-reset", opened_end), "after an engine-owned move");
+        manager
+            .begin_history_dispatch("guard-reset", false)
+            .expect("back");
+        assert!(
+            !manager.drops_superseded_engine_event("guard-reset", opened_end),
+            "after an engine-owned move"
+        );
     }
 
     #[test]
@@ -2230,7 +2519,15 @@ mod tests {
 
         // Once that load finished, the next load start is a new document again.
         manager
-            .update_navigation_state("engine-reload", None, None, Some(false), Some(false), Some(false), None)
+            .update_navigation_state(
+                "engine-reload",
+                None,
+                None,
+                Some(false),
+                Some(false),
+                Some(false),
+                None,
+            )
             .expect("load finished");
         let next = manager
             .begin_engine_load("engine-reload", false, false)
@@ -2250,7 +2547,9 @@ mod tests {
     fn stalled_load_expires_only_for_its_generation() {
         let manager = watchdog_manager("stall");
         let old = manager.begin_reload("stall").expect("reload");
-        manager.update_url("stall", "https://example.com/next").expect("navigate");
+        manager
+            .update_url("stall", "https://example.com/next")
+            .expect("navigate");
         assert!(expire_stalled_load(&manager.sessions, "stall", old.generation).is_none());
 
         let current = manager.get_state("stall").expect("state").generation;
@@ -2266,7 +2565,9 @@ mod tests {
     #[test]
     fn native_failure_code_survives_the_trailing_load_finished_event() {
         let manager = watchdog_manager("fail");
-        manager.update_url("fail", "https://down.invalid/").expect("navigate");
+        manager
+            .update_url("fail", "https://down.invalid/")
+            .expect("navigate");
         manager
             .fail_load("fail", crate::browser::load_error::LoadErrorCode::Dns, None)
             .expect("fail");
@@ -2283,7 +2584,9 @@ mod tests {
     #[test]
     fn retry_after_a_failed_load_targets_the_failed_url_not_the_previous_page() {
         let manager = watchdog_manager("retry");
-        manager.update_url("retry", "https://ok.example/").expect("first page");
+        manager
+            .update_url("retry", "https://ok.example/")
+            .expect("first page");
         manager
             .update_navigation_state("retry", None, None, Some(true), None, None, None)
             .expect("committed");
@@ -2292,15 +2595,30 @@ mod tests {
             .expect("finished");
         assert_eq!(manager.failed_load_url("retry").expect("state"), None);
 
-        manager.update_url("retry", "http://127.0.0.1:9/").expect("navigate");
-        assert_eq!(manager.failed_load_url("retry").expect("state"), None, "a load in flight is no failure");
         manager
-            .fail_load("retry", crate::browser::load_error::LoadErrorCode::ConnectionRefused, None)
+            .update_url("retry", "http://127.0.0.1:9/")
+            .expect("navigate");
+        assert_eq!(
+            manager.failed_load_url("retry").expect("state"),
+            None,
+            "a load in flight is no failure"
+        );
+        manager
+            .fail_load(
+                "retry",
+                crate::browser::load_error::LoadErrorCode::ConnectionRefused,
+                None,
+            )
             .expect("refused");
-        assert_eq!(manager.failed_load_url("retry").expect("state").as_deref(), Some("http://127.0.0.1:9/"));
+        assert_eq!(
+            manager.failed_load_url("retry").expect("state").as_deref(),
+            Some("http://127.0.0.1:9/")
+        );
 
         // The retry's own load commits: nothing failed any more.
-        manager.update_url("retry", "http://127.0.0.1:9/").expect("retry");
+        manager
+            .update_url("retry", "http://127.0.0.1:9/")
+            .expect("retry");
         manager
             .update_navigation_state("retry", None, None, Some(true), None, None, None)
             .expect("committed");
@@ -2323,12 +2641,25 @@ mod tests {
             .expect("finished");
 
         let failed = manager
-            .fail_load("page-failed", LoadErrorCode::Dns, Some("https://down.invalid/next"))
+            .fail_load(
+                "page-failed",
+                LoadErrorCode::Dns,
+                Some("https://down.invalid/next"),
+            )
             .expect("dns");
-        assert_eq!(failed.url, "https://example.com/", "the previous document is still the tab's");
-        assert!(failed.load_error.as_deref().is_some_and(|message| message.contains("down.invalid")));
         assert_eq!(
-            manager.failed_load_url("page-failed").expect("state").as_deref(),
+            failed.url, "https://example.com/",
+            "the previous document is still the tab's"
+        );
+        assert!(failed
+            .load_error
+            .as_deref()
+            .is_some_and(|message| message.contains("down.invalid")));
+        assert_eq!(
+            manager
+                .failed_load_url("page-failed")
+                .expect("state")
+                .as_deref(),
             Some("https://down.invalid/next")
         );
 
@@ -2337,13 +2668,24 @@ mod tests {
             .update_navigation_state("page-failed", None, None, Some(false), None, None, None)
             .expect("finished");
         assert_eq!(
-            manager.failed_load_url("page-failed").expect("state").as_deref(),
+            manager
+                .failed_load_url("page-failed")
+                .expect("state")
+                .as_deref(),
             Some("https://down.invalid/next")
         );
 
         // An empty address from the engine falls back to the tab's own URL.
-        manager.fail_load("page-failed", LoadErrorCode::Dns, Some("  ")).expect("dns");
-        assert_eq!(manager.failed_load_url("page-failed").expect("state").as_deref(), Some("https://example.com/"));
+        manager
+            .fail_load("page-failed", LoadErrorCode::Dns, Some("  "))
+            .expect("dns");
+        assert_eq!(
+            manager
+                .failed_load_url("page-failed")
+                .expect("state")
+                .as_deref(),
+            Some("https://example.com/")
+        );
     }
 
     /// The failed address goes with the failure: a commit clears it, so a later failure that
@@ -2353,31 +2695,58 @@ mod tests {
         use crate::browser::load_error::LoadErrorCode;
         let manager = watchdog_manager("failed-cleared");
         manager
-            .fail_load("failed-cleared", LoadErrorCode::Timeout, Some("https://slow.invalid/"))
+            .fail_load(
+                "failed-cleared",
+                LoadErrorCode::Timeout,
+                Some("https://slow.invalid/"),
+            )
             .expect("timeout");
         manager
             .update_navigation_state("failed-cleared", None, None, Some(true), None, None, None)
             .expect("committed");
-        assert_eq!(manager.failed_load_url("failed-cleared").expect("state"), None);
+        assert_eq!(
+            manager.failed_load_url("failed-cleared").expect("state"),
+            None
+        );
         manager
             .update_navigation_state("failed-cleared", None, None, Some(false), None, None, None)
             .expect("finished");
 
-        manager.fail_load("failed-cleared", LoadErrorCode::Offline, None).expect("offline");
+        manager
+            .fail_load("failed-cleared", LoadErrorCode::Offline, None)
+            .expect("offline");
         assert_eq!(
-            manager.failed_load_url("failed-cleared").expect("state").as_deref(),
+            manager
+                .failed_load_url("failed-cleared")
+                .expect("state")
+                .as_deref(),
             Some("https://example.com/")
         );
         // Every load start clears it too.
         manager
-            .fail_load("failed-cleared", LoadErrorCode::Dns, Some("https://down.invalid/"))
+            .fail_load(
+                "failed-cleared",
+                LoadErrorCode::Dns,
+                Some("https://down.invalid/"),
+            )
             .expect("dns");
         manager.begin_reload("failed-cleared").expect("reload");
         manager
-            .update_navigation_state("failed-cleared", None, None, Some(false), None, None, Some("stopped".into()))
+            .update_navigation_state(
+                "failed-cleared",
+                None,
+                None,
+                Some(false),
+                None,
+                None,
+                Some("stopped".into()),
+            )
             .expect("stopped");
         assert_eq!(
-            manager.failed_load_url("failed-cleared").expect("state").as_deref(),
+            manager
+                .failed_load_url("failed-cleared")
+                .expect("state")
+                .as_deref(),
             Some("https://example.com/")
         );
     }
@@ -2411,7 +2780,9 @@ mod tests {
         let load = manager.begin_reload("listen").expect("reload");
         // Already past its deadline: the watchdog expires it as soon as it is armed.
         manager.arm_load_watchdog_at("listen", load.generation, Instant::now());
-        let state = receiver.recv_timeout(Duration::from_secs(5)).expect("expiry reported");
+        let state = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expiry reported");
         assert_eq!(state.browser_id, "listen");
         assert_eq!(state.load_error_code.as_deref(), Some("timeout"));
         assert!(!manager.get_state("listen").expect("state").loading);
@@ -2422,7 +2793,9 @@ mod tests {
     #[test]
     fn starting_a_navigation_cancels_only_that_tabs_challenges() {
         let manager = watchdog_manager("nav");
-        manager.register_session(create_request("nav-other")).expect("register");
+        manager
+            .register_session(create_request("nav-other"))
+            .expect("register");
         for start in ["reload", "navigate"] {
             let (mine, mine_answer) = std::sync::mpsc::channel();
             let (other, other_answer) = std::sync::mpsc::channel();
@@ -2433,11 +2806,21 @@ mod tests {
                     manager.begin_reload("nav").expect("reload");
                 }
                 _ => {
-                    manager.update_url("nav", "https://example.com/elsewhere").expect("navigate");
+                    manager
+                        .update_url("nav", "https://example.com/elsewhere")
+                        .expect("navigate");
                 }
             }
-            assert_eq!(mine_answer.try_recv(), Ok(BrowserChallengeAnswer::Cancel), "{start}");
-            assert_eq!(other_answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty), "{start}");
+            assert_eq!(
+                mine_answer.try_recv(),
+                Ok(BrowserChallengeAnswer::Cancel),
+                "{start}"
+            );
+            assert_eq!(
+                other_answer.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty),
+                "{start}"
+            );
             assert_eq!(manager.pending_challenges.lock().len(), 1, "{start}");
             manager.pending_challenges.lock().clear();
         }
@@ -2462,7 +2845,9 @@ mod tests {
             let _ = closed.send(answer);
         });
         manager.cancel_challenge(&id);
-        let answer = answered.recv_timeout(Duration::from_secs(5)).expect("the waiter closes the challenge");
+        let answer = answered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the waiter closes the challenge");
         assert_eq!(answer, BrowserChallengeAnswer::Cancel);
         assert!(manager.take_challenge(&id).is_none());
     }
@@ -2483,11 +2868,21 @@ mod tests {
     #[test]
     fn a_proceed_past_a_certificate_marks_every_tab_on_the_host() {
         let manager = watchdog_manager("cert-asker");
-        manager.register_session(create_request("cert-sibling")).expect("register");
-        manager.register_session(create_request("cert-elsewhere")).expect("register");
-        manager.update_url("cert-asker", "https://proceed.cert-manager.test/login").expect("navigate");
-        manager.update_url("cert-sibling", "https://proceed.cert-manager.test/other").expect("navigate");
-        manager.update_url("cert-elsewhere", "https://elsewhere.cert-manager.test/").expect("navigate");
+        manager
+            .register_session(create_request("cert-sibling"))
+            .expect("register");
+        manager
+            .register_session(create_request("cert-elsewhere"))
+            .expect("register");
+        manager
+            .update_url("cert-asker", "https://proceed.cert-manager.test/login")
+            .expect("navigate");
+        manager
+            .update_url("cert-sibling", "https://proceed.cert-manager.test/other")
+            .expect("navigate");
+        manager
+            .update_url("cert-elsewhere", "https://elsewhere.cert-manager.test/")
+            .expect("navigate");
         let (sender, notified) = std::sync::mpsc::channel();
         let sender = Mutex::new(sender);
         manager.set_state_listener(Arc::new(move |state: &BrowserState| {
@@ -2508,28 +2903,66 @@ mod tests {
         manager.wait_for_challenge_answer(&ask, move |answer| {
             let _ = closed.send(answer);
         });
-        manager.take_challenge(&ask.challenge_id).expect("registered").send(BrowserChallengeAnswer::Proceed).unwrap();
-        assert_eq!(answered.recv_timeout(Duration::from_secs(5)), Ok(BrowserChallengeAnswer::Proceed));
+        manager
+            .take_challenge(&ask.challenge_id)
+            .expect("registered")
+            .send(BrowserChallengeAnswer::Proceed)
+            .unwrap();
+        assert_eq!(
+            answered.recv_timeout(Duration::from_secs(5)),
+            Ok(BrowserChallengeAnswer::Proceed)
+        );
 
         let mut marked: Vec<String> = notified.try_iter().map(|state| state.browser_id).collect();
         marked.sort();
-        assert_eq!(marked, vec!["cert-asker".to_string(), "cert-sibling".to_string()]);
-        assert!(manager.get_state("cert-asker").expect("state").certificate_overridden);
-        assert!(manager.get_state("cert-sibling").expect("state").certificate_overridden);
-        assert!(!manager.get_state("cert-elsewhere").expect("state").certificate_overridden);
-        let payload = serde_json::to_value(BrowserStateChangedPayload::from(&manager.get_state("cert-sibling").unwrap())).unwrap();
+        assert_eq!(
+            marked,
+            vec!["cert-asker".to_string(), "cert-sibling".to_string()]
+        );
+        assert!(
+            manager
+                .get_state("cert-asker")
+                .expect("state")
+                .certificate_overridden
+        );
+        assert!(
+            manager
+                .get_state("cert-sibling")
+                .expect("state")
+                .certificate_overridden
+        );
+        assert!(
+            !manager
+                .get_state("cert-elsewhere")
+                .expect("state")
+                .certificate_overridden
+        );
+        let payload = serde_json::to_value(BrowserStateChangedPayload::from(
+            &manager.get_state("cert-sibling").unwrap(),
+        ))
+        .unwrap();
         assert_eq!(payload["certificateOverridden"], true);
 
         // A tab that navigates onto the host later is marked too.
-        manager.update_url("cert-elsewhere", "https://proceed.cert-manager.test/").expect("navigate");
-        assert!(manager.get_state("cert-elsewhere").expect("state").certificate_overridden);
+        manager
+            .update_url("cert-elsewhere", "https://proceed.cert-manager.test/")
+            .expect("navigate");
+        assert!(
+            manager
+                .get_state("cert-elsewhere")
+                .expect("state")
+                .certificate_overridden
+        );
         // Accepting it again reports nothing new.
         manager.accept_certificate("cert-asker", "proceed.cert-manager.test");
         assert!(notified.try_recv().is_err());
     }
 
     fn private_request(browser_id: &str) -> CreateBrowserRequest {
-        CreateBrowserRequest { profile: Some(BrowserProfileId::Private), ..create_request(browser_id) }
+        CreateBrowserRequest {
+            profile: Some(BrowserProfileId::Private),
+            ..create_request(browser_id)
+        }
     }
 
     /// A proceed in a private tab never lets a normal tab load the host silently, nor marks it,
@@ -2540,24 +2973,63 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let manager = watchdog_manager("cert-normal");
-        manager.register_session(private_request("cert-private")).expect("register");
-        manager.update_url("cert-normal", "https://split.cert-manager.test/").expect("navigate");
-        manager.update_url("cert-private", "https://split.cert-manager.test/").expect("navigate");
+        manager
+            .register_session(private_request("cert-private"))
+            .expect("register");
+        manager
+            .update_url("cert-normal", "https://split.cert-manager.test/")
+            .expect("navigate");
+        manager
+            .update_url("cert-private", "https://split.cert-manager.test/")
+            .expect("navigate");
 
         let proceed = BrowserChallengeAnswer::Proceed;
-        manager.note_challenge_answer(&certificate_ask("cert-private", "split.cert-manager.test"), &proceed);
+        manager.note_challenge_answer(
+            &certificate_ask("cert-private", "split.cert-manager.test"),
+            &proceed,
+        );
         assert!(manager.accepts_certificate("cert-private", "split.cert-manager.test"));
-        assert!(manager.get_state("cert-private").expect("state").certificate_overridden);
+        assert!(
+            manager
+                .get_state("cert-private")
+                .expect("state")
+                .certificate_overridden
+        );
         assert!(!manager.accepts_certificate("cert-normal", "split.cert-manager.test"));
-        assert!(!manager.get_state("cert-normal").expect("state").certificate_overridden);
+        assert!(
+            !manager
+                .get_state("cert-normal")
+                .expect("state")
+                .certificate_overridden
+        );
 
-        manager.update_url("cert-normal", "https://normal-first.cert-manager.test/").expect("navigate");
-        manager.update_url("cert-private", "https://normal-first.cert-manager.test/").expect("navigate");
-        manager.note_challenge_answer(&certificate_ask("cert-normal", "normal-first.cert-manager.test"), &proceed);
-        assert!(manager.get_state("cert-normal").expect("state").certificate_overridden);
+        manager
+            .update_url("cert-normal", "https://normal-first.cert-manager.test/")
+            .expect("navigate");
+        manager
+            .update_url("cert-private", "https://normal-first.cert-manager.test/")
+            .expect("navigate");
+        manager.note_challenge_answer(
+            &certificate_ask("cert-normal", "normal-first.cert-manager.test"),
+            &proceed,
+        );
+        assert!(
+            manager
+                .get_state("cert-normal")
+                .expect("state")
+                .certificate_overridden
+        );
         assert!(!manager.accepts_certificate("cert-private", "normal-first.cert-manager.test"));
-        assert!(!manager.get_state("cert-private").expect("state").certificate_overridden);
-        assert!(!manager.accepts_certificate("cert-gone", "split.cert-manager.test"), "an unknown tab accepts nothing");
+        assert!(
+            !manager
+                .get_state("cert-private")
+                .expect("state")
+                .certificate_overridden
+        );
+        assert!(
+            !manager.accepts_certificate("cert-gone", "split.cert-manager.test"),
+            "an unknown tab accepts nothing"
+        );
     }
 
     /// The private session's bridge-held exceptions end with its last tab, not before.
@@ -2567,16 +3039,25 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let manager = watchdog_manager("cert-ending-normal");
-        manager.register_session(private_request("cert-ending-a")).expect("register");
-        manager.register_session(private_request("cert-ending-b")).expect("register");
+        manager
+            .register_session(private_request("cert-ending-a"))
+            .expect("register");
+        manager
+            .register_session(private_request("cert-ending-b"))
+            .expect("register");
         manager.accept_certificate("cert-ending-a", "ending.cert-manager.test");
         manager.accept_certificate("cert-ending-normal", "ending.cert-manager.test");
 
         manager.remove_session("cert-ending-a");
-        assert!(manager.accepts_certificate("cert-ending-b", "ending.cert-manager.test"), "a private tab is still open");
+        assert!(
+            manager.accepts_certificate("cert-ending-b", "ending.cert-manager.test"),
+            "a private tab is still open"
+        );
 
         manager.remove_session("cert-ending-b");
-        manager.register_session(private_request("cert-ending-c")).expect("register");
+        manager
+            .register_session(private_request("cert-ending-c"))
+            .expect("register");
         // Only the macOS bridge answers from this record; other engines keep theirs.
         assert_eq!(
             manager.accepts_certificate("cert-ending-c", "ending.cert-manager.test"),

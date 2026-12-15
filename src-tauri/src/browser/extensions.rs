@@ -173,7 +173,11 @@ fn read_settings(profile: &Path) -> Map<String, Value> {
         for (id, entry) in settings {
             match (merged.get_mut(id), entry) {
                 (Some(Value::Object(existing)), Value::Object(fields)) => {
-                    existing.extend(fields.iter().map(|(key, value)| (key.clone(), value.clone())));
+                    existing.extend(
+                        fields
+                            .iter()
+                            .map(|(key, value)| (key.clone(), value.clone())),
+                    );
                 }
                 _ => {
                     merged.insert(id.clone(), entry.clone());
@@ -215,7 +219,10 @@ fn from_settings(extensions_root: &Path, id: &str, entry: &Value) -> Option<Inst
         .or_else(|| entry.pointer("/manifest/update_url"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let from_web_store = entry.get("from_webstore").and_then(Value::as_bool).unwrap_or(false)
+    let from_web_store = entry
+        .get("from_webstore")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
         || (location == Some(INTERNAL_LOCATION) && update_url.contains(WEB_STORE_UPDATE_HOST));
     Some(describe(
         id,
@@ -248,7 +255,10 @@ fn scan_extensions_dir(extensions_root: &Path) -> std::io::Result<Vec<InstalledE
         let Some(manifest) = read_json(&dir.join("manifest.json")) else {
             continue;
         };
-        let update_url = manifest.get("update_url").and_then(Value::as_str).unwrap_or_default();
+        let update_url = manifest
+            .get("update_url")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let from_web_store = update_url.contains(WEB_STORE_UPDATE_HOST);
         extensions.push(describe(&id, &dir, &manifest, true, from_web_store));
     }
@@ -328,7 +338,10 @@ fn describe(
 /// Resolves a `__MSG_key__` string from the default locale's messages; other text is returned
 /// as is. `None` when the message cannot be found.
 fn localize(dir: &Path, manifest: &Value, value: &str) -> Option<String> {
-    let Some(key) = value.strip_prefix("__MSG_").and_then(|rest| rest.strip_suffix("__")) else {
+    let Some(key) = value
+        .strip_prefix("__MSG_")
+        .and_then(|rest| rest.strip_suffix("__"))
+    else {
         return Some(value.to_string());
     };
     let locale = manifest.get("default_locale").and_then(Value::as_str)?;
@@ -349,13 +362,26 @@ fn icon_data_url(dir: &Path, manifest: &Value) -> Option<String> {
     let path = manifest
         .get("icons")
         .and_then(largest_icon)
-        .or_else(|| manifest.pointer("/action/default_icon").and_then(largest_icon))
-        .or_else(|| manifest.pointer("/browser_action/default_icon").and_then(largest_icon))?;
+        .or_else(|| {
+            manifest
+                .pointer("/action/default_icon")
+                .and_then(largest_icon)
+        })
+        .or_else(|| {
+            manifest
+                .pointer("/browser_action/default_icon")
+                .and_then(largest_icon)
+        })?;
     let relative = Path::new(path.trim_start_matches('/'));
     if !is_plain_relative(relative) {
         return None;
     }
-    let mime = match relative.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+    let mime = match relative
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
@@ -386,7 +412,8 @@ fn largest_icon(icons: &Value) -> Option<&str> {
 
 /// A path that stays inside the directory it is joined to.
 fn is_plain_relative(path: &Path) -> bool {
-    path.components().all(|component| matches!(component, Component::Normal(_)))
+    path.components()
+        .all(|component| matches!(component, Component::Normal(_)))
         && path.components().next().is_some()
 }
 
@@ -439,8 +466,18 @@ mod tests {
         fs::create_dir_all(store_dir.join("icons")).unwrap();
         fs::write(store_dir.join("icons/128.png"), PNG).unwrap();
         fs::write(store_dir.join("icons/16.png"), b"small").unwrap();
-        write_manifest(&extensions, DISABLED_ID, "2.0_0", &json!({ "name": "alpha", "version": "2.0" }));
-        write_manifest(&extensions, COMPONENT_ID, "1_0", &json!({ "name": "Built in", "version": "1" }));
+        write_manifest(
+            &extensions,
+            DISABLED_ID,
+            "2.0_0",
+            &json!({ "name": "alpha", "version": "2.0" }),
+        );
+        write_manifest(
+            &extensions,
+            COMPONENT_ID,
+            "1_0",
+            &json!({ "name": "Built in", "version": "1" }),
+        );
         write_json(
             &profile.join("Preferences"),
             &json!({ "extensions": { "settings": {
@@ -457,7 +494,10 @@ mod tests {
         fs::write(profile.join("Secure Preferences.bak"), b"not json").unwrap();
 
         let listed = list_installed(root.path()).unwrap();
-        let ids: Vec<&str> = listed.iter().map(|extension| extension.id.as_str()).collect();
+        let ids: Vec<&str> = listed
+            .iter()
+            .map(|extension| extension.id.as_str())
+            .collect();
         assert_eq!(ids, [DISABLED_ID, STORE_ID]);
 
         let disabled = &listed[0];
@@ -486,10 +526,30 @@ mod tests {
     fn scans_extension_dirs_without_preferences() {
         let root = tempfile::tempdir().unwrap();
         let extensions = root.path().join("Extensions");
-        write_manifest(&extensions, STORE_ID, "1.2.9_0", &json!({ "name": "Old", "version": "1.2.9" }));
-        write_manifest(&extensions, STORE_ID, "1.2.10_0", &json!({ "name": "New", "version": "1.2.10" }));
-        write_manifest(&extensions, "Temp", "1_0", &json!({ "name": "Temp", "version": "1" }));
-        write_manifest(&extensions, "not-an-id", "1_0", &json!({ "name": "Bad", "version": "1" }));
+        write_manifest(
+            &extensions,
+            STORE_ID,
+            "1.2.9_0",
+            &json!({ "name": "Old", "version": "1.2.9" }),
+        );
+        write_manifest(
+            &extensions,
+            STORE_ID,
+            "1.2.10_0",
+            &json!({ "name": "New", "version": "1.2.10" }),
+        );
+        write_manifest(
+            &extensions,
+            "Temp",
+            "1_0",
+            &json!({ "name": "Temp", "version": "1" }),
+        );
+        write_manifest(
+            &extensions,
+            "not-an-id",
+            "1_0",
+            &json!({ "name": "Bad", "version": "1" }),
+        );
 
         let listed = list_installed(root.path()).unwrap();
         assert_eq!(listed.len(), 1);
@@ -501,7 +561,9 @@ mod tests {
     #[test]
     fn missing_profile_lists_nothing() {
         let root = tempfile::tempdir().unwrap();
-        assert!(list_installed(&root.path().join("absent")).unwrap().is_empty());
+        assert!(list_installed(&root.path().join("absent"))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -517,17 +579,29 @@ mod tests {
 
     #[test]
     fn page_urls_for_each_page() {
-        assert_eq!(page_url(&ExtensionPage::Manage, None).unwrap(), "chrome://extensions/");
+        assert_eq!(
+            page_url(&ExtensionPage::Manage, None).unwrap(),
+            "chrome://extensions/"
+        );
         assert_eq!(
             page_url(&ExtensionPage::Details(STORE_ID.into()), None).unwrap(),
             format!("chrome://extensions/?id={STORE_ID}")
         );
         let own = format!("chrome-extension://{STORE_ID}/options.html");
-        assert_eq!(page_url(&ExtensionPage::Options(STORE_ID.into()), Some(&own)).unwrap(), own);
+        assert_eq!(
+            page_url(&ExtensionPage::Options(STORE_ID.into()), Some(&own)).unwrap(),
+            own
+        );
         let foreign = format!("chrome-extension://{DISABLED_ID}/options.html");
         let fallback = format!("chrome://extensions/?options={STORE_ID}");
-        assert_eq!(page_url(&ExtensionPage::Options(STORE_ID.into()), Some(&foreign)).unwrap(), fallback);
-        assert_eq!(page_url(&ExtensionPage::Options(STORE_ID.into()), None).unwrap(), fallback);
+        assert_eq!(
+            page_url(&ExtensionPage::Options(STORE_ID.into()), Some(&foreign)).unwrap(),
+            fallback
+        );
+        assert_eq!(
+            page_url(&ExtensionPage::Options(STORE_ID.into()), None).unwrap(),
+            fallback
+        );
     }
 
     #[test]
@@ -646,7 +720,10 @@ mod tests {
 
     #[test]
     fn an_oversized_engine_icon_is_dropped() {
-        let huge = format!("data:image/png;base64,{}", "A".repeat(MAX_ICON_DATA_URL_LEN));
+        let huge = format!(
+            "data:image/png;base64,{}",
+            "A".repeat(MAX_ICON_DATA_URL_LEN)
+        );
         let listed = from_engine_list(&json!([{ "id": STORE_ID, "iconDataUrl": huge }]));
         assert_eq!(listed[0].icon_data_url, None);
     }

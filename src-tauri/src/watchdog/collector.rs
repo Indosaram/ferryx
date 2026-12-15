@@ -175,7 +175,8 @@ fn capture_platform_stack(
     let strategy = "macos-sample".to_string();
     let sample_bin = Path::new("/usr/bin/sample");
     if !sample_bin.exists() {
-        let fallback_msg = format!("macOS sample binary not found at /usr/bin/sample for PID {pid}\n");
+        let fallback_msg =
+            format!("macOS sample binary not found at /usr/bin/sample for PID {pid}\n");
         return match std::fs::write(sample_file, fallback_msg) {
             Ok(()) => (
                 strategy,

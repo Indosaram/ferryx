@@ -115,9 +115,10 @@ pub(super) async fn engine_view(
         Action::Status => None,
         Action::Assess { prompt } => {
             let pool = pool.ok_or(SupervisorEngineError::Unavailable)?;
-            let judge = ferryx_hub::judge::Judge::from_config(ferryx_hub::judge::typesafe_from_env())
-                .with_fallback(Arc::new(supervisor.model()))
-                .with_pool(pool);
+            let judge =
+                ferryx_hub::judge::Judge::from_config(ferryx_hub::judge::typesafe_from_env())
+                    .with_fallback(Arc::new(supervisor.model()))
+                    .with_pool(pool);
             let reply = ferryx_hub::usage::with_cause(
                 ferryx_hub::usage::CallCause::new("owner_probe"),
                 judge.structured(ferryx_hub::judge::Purpose::GapAssess, &prompt),
@@ -135,9 +136,10 @@ pub(super) async fn engine_view(
         Action::AssessGoal { goal_id } => {
             let pool = pool.ok_or(SupervisorEngineError::Unavailable)?;
             let control = control.ok_or(SupervisorEngineError::Unavailable)?;
-            let judge = ferryx_hub::judge::Judge::from_config(ferryx_hub::judge::typesafe_from_env())
-                .with_fallback(Arc::new(supervisor.model()))
-                .with_pool(pool.clone());
+            let judge =
+                ferryx_hub::judge::Judge::from_config(ferryx_hub::judge::typesafe_from_env())
+                    .with_fallback(Arc::new(supervisor.model()))
+                    .with_pool(pool.clone());
             Some(assess_goal(&pool, &judge, control.as_ref(), &goal_id).await?)
         }
     };
@@ -158,18 +160,24 @@ pub(super) async fn assess_goal(
     goal_id: &str,
 ) -> Result<Value, SupervisorEngineError> {
     use ferryx_hub::goals::{assess, contract, evidence, prompts, turns};
-    let unknown = || SupervisorEngineError::Judge(format!("NOT_FOUND: goal {goal_id} has no lane contract"));
+    let unknown =
+        || SupervisorEngineError::Judge(format!("NOT_FOUND: goal {goal_id} has no lane contract"));
     let goal = ferryx_hub::supervisor::goal_of(pool, goal_id)
         .await
         .map_err(|error| SupervisorEngineError::Judge(error.to_string()))?
         .ok_or_else(unknown)?;
-    let contract = contract::contract_of(pool, &goal.lane_key).await?.ok_or_else(unknown)?;
+    let contract = contract::contract_of(pool, &goal.lane_key)
+        .await?
+        .ok_or_else(unknown)?;
     let bundle = evidence::collect(pool, control, &goal.lane_key).await?;
     let recent = turns::turns_of(pool, &goal.lane_key).await?;
     let prompt = prompts::gap_assess_prompt(&contract, &bundle, &recent);
     let prefix = ferryx_hub::usage::split_prompt(&prompt).map(|(prefix, _)| prefix.to_owned());
-    let cause = ferryx_hub::usage::CallCause::new("owner_assess").goal(goal_id, Some(goal.revision));
-    let assessment = ferryx_hub::usage::with_cause(cause, assess::assess(judge, &contract, &bundle, &recent)).await?;
+    let cause =
+        ferryx_hub::usage::CallCause::new("owner_assess").goal(goal_id, Some(goal.revision));
+    let assessment =
+        ferryx_hub::usage::with_cause(cause, assess::assess(judge, &contract, &bundle, &recent))
+            .await?;
     Ok(json!({
         "purpose": "gap_assess",
         "goalId": goal_id,
@@ -198,7 +206,13 @@ pub async fn supervisor_engine(
     let hub_open = pool.is_some();
     // engine_view refuses first (MHC_NOT_RUNNING) when no engine is installed, so the identity
     // rows are read only for a view that is returned.
-    let mut view = engine_view(ferryx_hub::meta::mhc_supervisor::installed(), pool.clone(), control, action).await?;
+    let mut view = engine_view(
+        ferryx_hub::meta::mhc_supervisor::installed(),
+        pool.clone(),
+        control,
+        action,
+    )
+    .await?;
     let identities = match &pool {
         Some(pool) => match ferryx_hub::supervisor::identities(pool).await {
             Ok(rows) => json!(rows),
@@ -209,7 +223,11 @@ pub async fn supervisor_engine(
         },
         None => Value::Null,
     };
-    let actions = supervisor_snapshot(state).await.get("actions").cloned().unwrap_or_else(|| json!([]));
+    let actions = supervisor_snapshot(state)
+        .await
+        .get("actions")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
     if let Some(fields) = view.as_object_mut() {
         fields.insert("actions".into(), actions);
         fields.insert("hubOpen".into(), json!(hub_open));
@@ -466,7 +484,12 @@ pub async fn supervisor_transcript(
     cursor: i64,
 ) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
     let (pool, _, _) = supervisor_service(state).await?;
-    ferryx_hub::supervisor::transcript::page(&pool, cursor, ferryx_hub::supervisor::transcript::PAGE_LIMIT).await
+    ferryx_hub::supervisor::transcript::page(
+        &pool,
+        cursor,
+        ferryx_hub::supervisor::transcript::PAGE_LIMIT,
+    )
+    .await
 }
 
 /// The owner's native memory receipts with their provenance, read from the installed mhc
@@ -606,7 +629,9 @@ pub async fn supervisor_read_local(
             supervisor_conversation(state, caller, &project_id, after.unwrap_or(0)).await
         }
         SupervisorReadAction::Memory => supervisor_memory(state, caller).await,
-        SupervisorReadAction::Transcript { cursor } => supervisor_transcript(state, cursor.unwrap_or(0)).await,
+        SupervisorReadAction::Transcript { cursor } => {
+            supervisor_transcript(state, cursor.unwrap_or(0)).await
+        }
         SupervisorReadAction::Snapshot => Ok(supervisor_snapshot(state).await),
         SupervisorReadAction::Panel => Ok(json!(supervisor_panel(state).await)),
         SupervisorReadAction::Prs => Ok(json!(supervisor_prs()
@@ -616,7 +641,9 @@ pub async fn supervisor_read_local(
                 refreshed_at_ms: 0,
             })
             .feed())),
-        SupervisorReadAction::Fleet => Ok(json!({ "sessions": panel_autonomy::fleet_sessions(state).await })),
+        SupervisorReadAction::Fleet => {
+            Ok(json!({ "sessions": panel_autonomy::fleet_sessions(state).await }))
+        }
         SupervisorReadAction::Role => Ok(supervisor_role()),
     }
 }

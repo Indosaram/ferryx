@@ -191,13 +191,31 @@ mod tests {
         let both = CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS;
         assert_eq!(detach_flags_for(false, None), both);
         assert_eq!(detach_flags_for(true, Some(0x0800)), both, "BREAKAWAY_OK");
-        assert_eq!(detach_flags_for(true, Some(0x1000)), both, "SILENT_BREAKAWAY_OK");
-        assert_eq!(detach_flags_for(true, Some(0x2000)), DETACHED_PROCESS, "KILL_ON_JOB_CLOSE only");
-        assert_eq!(detach_flags_for(true, None), DETACHED_PROCESS, "unreadable limits");
+        assert_eq!(
+            detach_flags_for(true, Some(0x1000)),
+            both,
+            "SILENT_BREAKAWAY_OK"
+        );
+        assert_eq!(
+            detach_flags_for(true, Some(0x2000)),
+            DETACHED_PROCESS,
+            "KILL_ON_JOB_CLOSE only"
+        );
+        assert_eq!(
+            detach_flags_for(true, None),
+            DETACHED_PROCESS,
+            "unreadable limits"
+        );
         assert_eq!(detach_flags_for(false, None) & CREATE_NO_WINDOW, 0);
         assert!(!detach_keeps_child_in_job(detach_flags_for(false, None)));
-        assert!(!detach_keeps_child_in_job(detach_flags_for(true, Some(0x0800))));
-        assert!(detach_keeps_child_in_job(detach_flags_for(true, Some(0x2000))));
+        assert!(!detach_keeps_child_in_job(detach_flags_for(
+            true,
+            Some(0x0800)
+        )));
+        assert!(detach_keeps_child_in_job(detach_flags_for(
+            true,
+            Some(0x2000)
+        )));
         assert!(detach_keeps_child_in_job(detach_flags_for(true, None)));
     }
 
@@ -230,14 +248,19 @@ mod tests {
         // Category: Foreign Function Interface (FFI).
         // Invariant: `getsid`/`getpgid` take a pid (0 meaning "this process") and return a value;
         // they dereference no pointers and have no side effects.
-        let (child_session, child_group, own_session) = unsafe {
-            (libc::getsid(pid), libc::getpgid(pid), libc::getsid(0))
-        };
+        let (child_session, child_group, own_session) =
+            unsafe { (libc::getsid(pid), libc::getpgid(pid), libc::getsid(0)) };
         let _ = child.kill();
         let _ = child.wait();
 
         assert_eq!(child_session, pid, "the child must lead its own session");
-        assert_eq!(child_group, pid, "the child must lead its own process group");
-        assert_ne!(child_session, own_session, "the child must not share our session");
+        assert_eq!(
+            child_group, pid,
+            "the child must lead its own process group"
+        );
+        assert_ne!(
+            child_session, own_session,
+            "the child must not share our session"
+        );
     }
 }

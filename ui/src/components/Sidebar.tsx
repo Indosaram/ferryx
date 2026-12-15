@@ -151,7 +151,6 @@ type SidebarProps = {
   onCreateWorktree: (project?: RegisteredProject) => void;
   onDeleteWorktree?: (worktree: Worktree) => void;
   onResetAgentState?: (worktree: Worktree) => void;
-  onShowChanges?: (worktree: Worktree) => void;
   onManageDisk?: (project: RegisteredProject) => void;
   onOpenHistory?: (project: RegisteredProject) => void;
   onOpenCommandPalette?: () => void;
@@ -199,6 +198,8 @@ type SidebarProps = {
    * falls back to `isMac ? 72 : 0`.
    */
   trafficLightClearancePx?: number;
+  /** The project and worktree on screen, shown under the titlebar. */
+  contextChip?: React.ReactNode;
   /** Decisions waiting on the owner, shown on the titlebar's Inbox button. */
   inboxCount?: number;
   inboxItems?: readonly UnifiedInboxItem[];
@@ -238,7 +239,6 @@ export function Sidebar({
   onCreateWorktree,
   onDeleteWorktree = noop,
   onResetAgentState,
-  onShowChanges,
   onManageDisk,
   onOpenHistory,
   onOpenSettings,
@@ -254,6 +254,7 @@ export function Sidebar({
   hideViewTabs = false,
   hideRailControls = false,
   trafficLightClearancePx,
+  contextChip,
   inboxCount = 0,
   inboxItems,
   onFocusInboxItem,
@@ -672,7 +673,6 @@ export function Sidebar({
           ...(onResetAgentState
             ? { onResetAgentState: (target: Worktree) => void handleRowResetAgentState(target, node.groupId) }
             : {}),
-          onShowChanges,
           sortableWorkspaceId: node.groupId,
           agentsByPath,
           laneState: row.lifecycle,
@@ -940,6 +940,7 @@ export function Sidebar({
             );
           })()}
           titlebarProps={{ "data-testid": "sidebar-drag-region", "data-tauri-drag-region": true }}
+          contextChip={contextChip}
           inboxOpen={inboxOpen}
           shortcuts={{
             hideSidebar: showRailControls && hide ? "sidebar.left.toggle" : undefined,

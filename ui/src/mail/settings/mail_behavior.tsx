@@ -2,20 +2,31 @@
 
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {useTranslation} from 'react-i18next';
-import {Loader2} from 'lucide-react';
+import {ArrowUpRight, Loader2} from 'lucide-react';
 import {Button} from '../common/ui/button';
 import {Switch} from '../common/ui/switch';
 import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from '../common/ui/select';
 import {PaneShell, SectionCard} from './shell';
-import {DEFAULT_BEHAVIOR_PREFS, parseBehaviorSnapshot, SYNC_INTERVAL_OPTIONS, type BehaviorPrefs} from './mail_behavior_prefs';
+import {DEFAULT_BEHAVIOR_PREFS, parseBehaviorSnapshot, type BehaviorPrefs} from './mail_behavior_prefs';
 import {classifyMailSettingsFailure, type MailSettingsState} from './mail_settings_state';
-import {MailBehaviorUpdateStatus, MailNotificationPermission} from './models';
+import {MailBehaviorUpdateStatus} from './models';
 import type {PaneDefinition} from './models';
 import type {MahoSettingsStore} from './store';
 import {AgentSendDelaySetting} from './mail_agent_send_delay';
 import {isMailLanguage, resolveMailLanguage, writeMailLanguageOverride} from '../app/i18n/language';
 
-export function MailBehaviorPane({pane, store}: {pane: PaneDefinition; store: MahoSettingsStore}) {
+/** The card a pref's row sits in, so a failed save is reported next to it. */
+type BehaviorCard = 'composition' | 'privacy';
+const PRIVACY_KEYS: ReadonlySet<keyof BehaviorPrefs> = new Set<keyof BehaviorPrefs>(['block_remote_images', 'block_trackers']);
+const cardOf = (key: keyof BehaviorPrefs): BehaviorCard => PRIVACY_KEYS.has(key) ? 'privacy' : 'composition';
+
+export function MailBehaviorPane(
+    {pane, store, onOpenPane}: {
+      pane: PaneDefinition;
+      store: MahoSettingsStore;
+      /** Shows another Mail settings pane; notifications and sync live in `mail`. */
+      onOpenPane?: (key: string) => void;
+    }) {
   const {t, i18n} = useTranslation();
   const handler = store.getHandler();
   const router = store.getCallbackRouter();
@@ -28,9 +39,7 @@ export function MailBehaviorPane({pane, store}: {pane: PaneDefinition; store: Ma
   const [modelState, setModelState] = useState<MailSettingsState<BehaviorPrefs>>(
       {status: 'loading'});
   const [error, setError] = useState('');
-
-  const [notificationPermission, setNotificationPermission] = useState(
-      MailNotificationPermission.kUnsupported);
+  const [errorCard, setErrorCard] = useState<BehaviorCard>('composition');
 
   useEffect(() => {
     // StrictMode mounts, unmounts and mounts again; a ref set false by the first cleanup must come back.
@@ -59,7 +68,6 @@ export function MailBehaviorPane({pane, store}: {pane: PaneDefinition; store: Ma
             parsed.revision < prefsRef.current.revision) return;
         prefsRef.current = parsed;
         setPrefs(parsed);
-        setNotificationPermission(snapshot.notificationPermission);
         setModelState({status: 'ready', data: parsed});
       } else {
         setModelState(classifyMailSettingsFailure(
@@ -94,6 +102,7 @@ export function MailBehaviorPane({pane, store}: {pane: PaneDefinition; store: Ma
     setPrefs(optimistic);
     setModelState({status: 'ready', data: optimistic});
     setError('');
+    setErrorCard(cardOf(key));
 
     commitChainRef.current = commitChainRef.current.then(async () => {
       try {
@@ -103,7 +112,6 @@ export function MailBehaviorPane({pane, store}: {pane: PaneDefinition; store: Ma
         const parsed = parseBehaviorSnapshot(
             result.snapshot.valueJson, Number(result.snapshot.revision));
         pendingKeysRef.current.delete(key);
-        setNotificationPermission(result.snapshot.notificationPermission);
         if (result.status === MailBehaviorUpdateStatus.kConflict) {
           const message = t('mailSettings.behavior.conflict');
           setError(message);
@@ -147,16 +155,6 @@ export function MailBehaviorPane({pane, store}: {pane: PaneDefinition; store: Ma
     });
   };
 
-  const permissionCopy = notificationPermission === MailNotificationPermission.kDenied ?
-      t('mailSettings.overview.permission.denied') :
-      notificationPermission === MailNotificationPermission.kUnsupported ?
-      t('mailSettings.overview.permission.unsupported') :
-      notificationPermission === MailNotificationPermission.kGranted ?
-      t('mailSettings.overview.permission.granted') :
-      notificationPermission === MailNotificationPermission.kPromptPending ?
-      t('mailSettings.overview.permission.pending') :
-      t('mailSettings.overview.permission.notDetermined');
-
   return (
     <PaneShell pane={pane}>
       <div data-mail-settings-state={modelState.status}>
@@ -170,7 +168,7 @@ export function MailBehaviorPane({pane, store}: {pane: PaneDefinition; store: Ma
       ) : (
         <div className="space-y-6">
           <SectionCard title={t('mailSettings.behavior.compositionTitle')}>
-            {error && <p className="p-4 text-sm text-destructive" role={modelState.status === 'conflict' ? 'alert' : undefined}>{error}</p>}
+            {error && errorCard === 'composition' && <p className="p-4 text-sm text-destructive" role={modelState.status === 'conflict' ? 'alert' : undefined}>{error}</p>}
 
             <div className="divide-y divide-border">
               <div className="flex items-center justify-between p-4">
@@ -238,6 +236,7 @@ export function MailBehaviorPane({pane, store}: {pane: PaneDefinition; store: Ma
           </SectionCard>
 
           <SectionCard title={t('mailSettings.behavior.privacyTitle')}>
+            {error && errorCard === 'privacy' && <p className="p-4 text-sm text-destructive" role={modelState.status === 'conflict' ? 'alert' : undefined}>{error}</p>}
             <div className="divide-y divide-border">
               <div className="flex items-center justify-between p-4">
                 <div>
@@ -257,70 +256,16 @@ export function MailBehaviorPane({pane, store}: {pane: PaneDefinition; store: Ma
             </div>
           </SectionCard>
 
+          {/* Notifications, the unread badge and the sync interval have one home: the Mail pane. */}
           <SectionCard title={t('mailSettings.behavior.syncTitle')}>
-            <div className="divide-y divide-border">
-              <div className="flex items-center justify-between p-4">
-                <div>
-                  <h4 className="font-semibold text-sm">{t('mailSettings.behavior.syncInterval')}</h4>
-                  <p className="text-xs text-muted-foreground">{t('mailSettings.behavior.syncIntervalDescription')}</p>
-                </div>
-                <Select disabled={pendingKeysRef.current.has('sync_interval')} value={String(prefs.sync_interval)} onValueChange={(val) => updatePref('sync_interval', Number(val))}>
-                  <SelectTrigger className="w-[180px]" aria-label={t('mailSettings.behavior.syncInterval')}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {SYNC_INTERVAL_OPTIONS.map(option => (
-                      <SelectItem key={option.value} value={String(option.value)}>{t(option.labelKey)}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="flex items-center justify-between p-4">
-                <div>
-                  <h4 className="font-semibold text-sm">{t('mailSettings.behavior.desktopNotifications')}</h4>
-                  <p className="text-xs text-muted-foreground">{t('mailSettings.behavior.desktopNotificationsDescription')}</p>
-                </div>
-                <Switch aria-label={t('mailSettings.behavior.desktopNotifications')} disabled={pendingKeysRef.current.has('desktop_notifications')} checked={prefs.desktop_notifications} onCheckedChange={(checked) => updatePref('desktop_notifications', checked)} />
-              </div>
-
-              <div className="flex items-center justify-between p-4">
-                <div>
-                  <h4 className="font-semibold text-sm">{t('mailSettings.behavior.notificationPreview')}</h4>
-                  <p className="text-xs text-muted-foreground">{t('mailSettings.overview.notificationPreviewDescription')}</p>
-                </div>
-                <Select disabled={pendingKeysRef.current.has('notification_preview')} value={prefs.notification_preview} onValueChange={(value) => updatePref('notification_preview', value)}>
-                  <SelectTrigger className="w-[180px]" aria-label={t('mailSettings.overview.notificationPreview')}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="sender_subject">{t('mailSettings.overview.preview.senderSubject')}</SelectItem>
-                    <SelectItem value="sender_only">{t('mailSettings.overview.preview.senderOnly')}</SelectItem>
-                    <SelectItem value="generic">{t('mailSettings.overview.preview.generic')}</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="flex items-center justify-between p-4">
-                <div>
-                  <h4 className="font-semibold text-sm">{t('mailSettings.behavior.unreadBadge')}</h4>
-                  <p className="text-xs text-muted-foreground">{t('mailSettings.behavior.unreadBadgeDescription')}</p>
-                </div>
-                <Switch aria-label={t('mailSettings.behavior.unreadBadge')} disabled={pendingKeysRef.current.has('unread_badge_enabled')} checked={prefs.unread_badge_enabled} onCheckedChange={(checked) => updatePref('unread_badge_enabled', checked)} />
-              </div>
-
-              <div className="flex items-center justify-between gap-4 p-4">
-                <div>
-                  <h4 className="font-semibold text-sm">{t('mailSettings.behavior.systemPermission')}</h4>
-                  <p className="text-xs text-muted-foreground" role="status">{permissionCopy}</p>
-                </div>
-                {notificationPermission === MailNotificationPermission.kNotDetermined && (
-                  <Button type="button" size="sm" variant="outline" onClick={async () => {
-                    const {permission} = await handler.mailRequestNotificationPermission();
-                    if (mountedRef.current) setNotificationPermission(permission);
-                  }}>{t('mailSettings.overview.allowNotifications')}</Button>
-                )}
-              </div>
+            <div className="flex flex-wrap items-center justify-between gap-3 p-4">
+              <p className="min-w-0 flex-1 text-xs text-muted-foreground">{t('mailSettings.behavior.syncMovedDescription')}</p>
+              {onOpenPane ? (
+                <Button type="button" size="sm" variant="outline" onClick={() => onOpenPane('mail')}>
+                  {t('mailSettings.behavior.openNotificationSettings')}
+                  <ArrowUpRight aria-hidden="true" className="size-4 shrink-0" />
+                </Button>
+              ) : null}
             </div>
           </SectionCard>
         </div>

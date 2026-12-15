@@ -10,7 +10,10 @@ pub(super) fn sample() -> std::io::Result<Vec<Process>> {
     let mut processes = Vec::new();
     let mut buffers = StatBuffers::default();
     for entry in std::fs::read_dir("/proc")? {
-        let Some(pid) = entry?.file_name().to_str().and_then(|name| name.parse::<u32>().ok())
+        let Some(pid) = entry?
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
         else {
             continue;
         };

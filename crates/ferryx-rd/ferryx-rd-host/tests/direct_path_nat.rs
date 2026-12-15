@@ -100,7 +100,11 @@ fn host_reachable_only_at_its_stun_address_gets_a_direct_path() {
         });
     }
     let rig = support::rig(|host_port| {
-        let public = host_nat(lan, SocketAddr::new(lan, host_port), Arc::clone(&through_nat));
+        let public = host_nat(
+            lan,
+            SocketAddr::new(lan, host_port),
+            Arc::clone(&through_nat),
+        );
         *host_public.lock().unwrap() = Some((host_port, public));
     });
     let (direct_events, _) = rig.stay_direct();

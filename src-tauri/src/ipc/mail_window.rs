@@ -32,12 +32,14 @@ pub fn is_mail_popout_label(label: &str) -> bool {
     if label.len() > MAX_LABEL_LEN {
         return false;
     }
-    label.strip_prefix(MAIL_POPOUT_PREFIX).is_some_and(|suffix| {
-        !suffix.is_empty()
-            && suffix
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    })
+    label
+        .strip_prefix(MAIL_POPOUT_PREFIX)
+        .is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
 }
 
 /// Validates and normalizes the query string passed to `index.html?<query>`.
@@ -186,7 +188,10 @@ pub async fn cmd_mail_popout_open<R: Runtime>(
         request.title.trim().chars().take(120).collect()
     };
 
-    let url = WebviewUrl::App(PathBuf::from(format!("index.html?{query}&window={}", request.label)));
+    let url = WebviewUrl::App(PathBuf::from(format!(
+        "index.html?{query}&window={}",
+        request.label
+    )));
     let builder = WebviewWindowBuilder::new(&app, &request.label, url)
         .title(&title)
         .inner_size(width, height)
@@ -283,14 +288,20 @@ mod tests {
     #[test]
     fn pending_compose_init_stages_takes_once_and_forgets() {
         let store = PendingMailComposeInit::default();
-        store.insert("mail-compose-1".into(), serde_json::json!({ "to": "a@b.com" }));
+        store.insert(
+            "mail-compose-1".into(),
+            serde_json::json!({ "to": "a@b.com" }),
+        );
         assert_eq!(
             store.take("mail-compose-1"),
             Some(serde_json::json!({ "to": "a@b.com" }))
         );
         assert_eq!(store.take("mail-compose-1"), None);
 
-        store.insert("mail-compose-2".into(), serde_json::json!({ "to": "c@d.com" }));
+        store.insert(
+            "mail-compose-2".into(),
+            serde_json::json!({ "to": "c@d.com" }),
+        );
         store.forget("mail-compose-2");
         assert_eq!(store.take("mail-compose-2"), None);
     }

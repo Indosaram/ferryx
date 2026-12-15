@@ -295,7 +295,11 @@ async fn full_access_after_a_narrower_launch_requires_a_relaunch() {
 
     harness
         .provider
-        .turn("escalate".into(), Vec::new(), &settings(PermissionMode::FullAccess))
+        .turn(
+            "escalate".into(),
+            Vec::new(),
+            &settings(PermissionMode::FullAccess),
+        )
         .await
         .expect("a full-access turn on a supervised session");
 
@@ -329,10 +333,18 @@ async fn a_steer_result_does_not_end_the_turn_early() {
     harness.provider.start(None).await.expect("start");
     let turn = harness
         .provider
-        .turn("first".into(), Vec::new(), &settings(PermissionMode::FullAccess))
+        .turn(
+            "first".into(),
+            Vec::new(),
+            &settings(PermissionMode::FullAccess),
+        )
         .await
         .expect("turn");
-    harness.provider.steer(&turn.turn_id, "second".into()).await.expect("steer");
+    harness
+        .provider
+        .steer(&turn.turn_id, "second".into())
+        .await
+        .expect("steer");
 
     // Segment one, then the segment the steer produced: two results, one turn, each echoing the
     // prompt it answered.
@@ -379,7 +391,11 @@ async fn a_file_change_completes_when_its_tool_result_arrives() {
     harness.provider.start(None).await.expect("start");
     harness
         .provider
-        .turn("edit".into(), Vec::new(), &settings(PermissionMode::FullAccess))
+        .turn(
+            "edit".into(),
+            Vec::new(),
+            &settings(PermissionMode::FullAccess),
+        )
         .await
         .expect("turn");
 
@@ -475,7 +491,11 @@ async fn a_line_with_invalid_utf8_does_not_end_the_session() {
     );
     provider.start(None).await.expect("start");
     provider
-        .turn("hi".into(), Vec::new(), &settings(PermissionMode::FullAccess))
+        .turn(
+            "hi".into(),
+            Vec::new(),
+            &settings(PermissionMode::FullAccess),
+        )
         .await
         .expect("turn");
 
@@ -532,10 +552,17 @@ async fn rollback_of_the_first_turn_opens_a_session_id_the_store_cannot_learn() 
 
     let turn = harness
         .provider
-        .turn("one".into(), Vec::new(), &settings(PermissionMode::FullAccess))
+        .turn(
+            "one".into(),
+            Vec::new(),
+            &settings(PermissionMode::FullAccess),
+        )
         .await
         .expect("turn");
-    harness.script(vec![assistant_frame("m1", "one", "u1"), success_result_frame()]);
+    harness.script(vec![
+        assistant_frame("m1", "one", "u1"),
+        success_result_frame(),
+    ]);
     let events = harness.collect(BUDGET).await;
     assert_eq!(completed_turns(&events).len(), 1);
 
@@ -557,7 +584,11 @@ async fn rollback_of_the_first_turn_opens_a_session_id_the_store_cannot_learn() 
 
     harness
         .provider
-        .turn("two".into(), Vec::new(), &settings(PermissionMode::FullAccess))
+        .turn(
+            "two".into(),
+            Vec::new(),
+            &settings(PermissionMode::FullAccess),
+        )
         .await
         .expect("turn after rollback");
     let frame = harness.outbound().into_iter().next().expect("a user frame");
@@ -589,7 +620,11 @@ async fn a_tool_call_arriving_in_a_later_snapshot_of_the_same_message_is_kept() 
     harness.provider.start(None).await.expect("start");
     harness
         .provider
-        .turn("edit".into(), Vec::new(), &settings(PermissionMode::FullAccess))
+        .turn(
+            "edit".into(),
+            Vec::new(),
+            &settings(PermissionMode::FullAccess),
+        )
         .await
         .expect("turn");
 
@@ -622,7 +657,10 @@ async fn a_tool_call_arriving_in_a_later_snapshot_of_the_same_message_is_kept() 
         .iter()
         .filter_map(|event| match event {
             ProviderEvent::Part(PartDraft {
-                payload: PartKind::ToolCall { id, name, status, .. },
+                payload:
+                    PartKind::ToolCall {
+                        id, name, status, ..
+                    },
                 ..
             }) => Some((id.clone(), name.clone(), status.clone())),
             _ => None,
@@ -664,7 +702,11 @@ async fn a_denied_call_finishes_the_call_it_names() {
     harness.provider.start(None).await.expect("start");
     harness
         .provider
-        .turn("run".into(), Vec::new(), &settings(PermissionMode::Supervised))
+        .turn(
+            "run".into(),
+            Vec::new(),
+            &settings(PermissionMode::Supervised),
+        )
         .await
         .expect("turn");
 
@@ -692,16 +734,17 @@ async fn a_denied_call_finishes_the_call_it_names() {
         .iter()
         .filter_map(|event| match event {
             ProviderEvent::Part(PartDraft {
-                payload: PartKind::ToolCall { id, name, status, .. },
+                payload:
+                    PartKind::ToolCall {
+                        id, name, status, ..
+                    },
                 ..
             }) => Some((id.clone(), name.clone(), status.clone())),
             _ => None,
         })
         .collect();
-    let invented: Vec<&(String, String, ToolCallStatus)> = calls
-        .iter()
-        .filter(|(id, _, _)| id != "tu9")
-        .collect();
+    let invented: Vec<&(String, String, ToolCallStatus)> =
+        calls.iter().filter(|(id, _, _)| id != "tu9").collect();
     assert!(
         invented.is_empty(),
         "the denial invented a call the model never made: {invented:?}"
@@ -733,7 +776,11 @@ async fn a_child_dying_mid_turn_fails_the_turn() {
     harness.provider.start(None).await.expect("start");
     harness
         .provider
-        .turn("die".into(), Vec::new(), &settings(PermissionMode::FullAccess))
+        .turn(
+            "die".into(),
+            Vec::new(),
+            &settings(PermissionMode::FullAccess),
+        )
         .await
         .expect("turn");
     harness.script(vec![assistant_frame("m1", "half an answer", "u1")]);
@@ -746,7 +793,15 @@ async fn a_child_dying_mid_turn_fails_the_turn() {
         .count();
     let error_parts = events
         .iter()
-        .filter(|event| matches!(event, ProviderEvent::Part(PartDraft { payload: PartKind::Error { .. }, .. })))
+        .filter(|event| {
+            matches!(
+                event,
+                ProviderEvent::Part(PartDraft {
+                    payload: PartKind::Error { .. },
+                    ..
+                })
+            )
+        })
         .count();
     assert!(
         failures + error_parts > 0,
@@ -768,7 +823,11 @@ async fn usage_sums_the_billed_fields_and_reports_the_window() {
     harness.provider.start(None).await.expect("start");
     harness
         .provider
-        .turn("count".into(), Vec::new(), &settings(PermissionMode::FullAccess))
+        .turn(
+            "count".into(),
+            Vec::new(),
+            &settings(PermissionMode::FullAccess),
+        )
         .await
         .expect("turn");
     let result = json!({
@@ -811,7 +870,10 @@ async fn usage_sums_the_billed_fields_and_reports_the_window() {
     else {
         unreachable!()
     };
-    assert_eq!((*input_tokens, *cached_input_tokens, *output_tokens), (23, 7, 13));
+    assert_eq!(
+        (*input_tokens, *cached_input_tokens, *output_tokens),
+        (23, 7, 13)
+    );
     assert_eq!(*total_tokens, 36);
     assert_eq!(*context_window, Some(200_000));
 }
@@ -824,13 +886,16 @@ async fn malformed_and_unknown_frames_do_not_kill_the_connection() {
     harness.provider.start(None).await.expect("start");
     harness
         .provider
-        .turn("junk".into(), Vec::new(), &settings(PermissionMode::FullAccess))
+        .turn(
+            "junk".into(),
+            Vec::new(),
+            &settings(PermissionMode::FullAccess),
+        )
         .await
         .expect("turn");
     harness.script(vec![
         "[1,2,3]".to_string(),
-        json!({"type": "command_lifecycle", "command_uuid": "c", "state": "cancelled"})
-            .to_string(),
+        json!({"type": "command_lifecycle", "command_uuid": "c", "state": "cancelled"}).to_string(),
         "{\"type\":\"assistant\",\"message\":{\"id\"".to_string(),
         json!({"type": "system", "subtype": "status", "status": "requesting"}).to_string(),
         assistant_frame("m1", "survived", "u1"),
@@ -855,7 +920,11 @@ async fn a_huge_single_line_assistant_frame_survives_intact() {
     harness.provider.start(None).await.expect("start");
     harness
         .provider
-        .turn("big".into(), Vec::new(), &settings(PermissionMode::FullAccess))
+        .turn(
+            "big".into(),
+            Vec::new(),
+            &settings(PermissionMode::FullAccess),
+        )
         .await
         .expect("turn");
     let big = "x".repeat(1024 * 1024);
@@ -879,17 +948,31 @@ async fn two_providers_keep_their_streams_separate() {
     second.provider.start(None).await.expect("start");
     let turn = first
         .provider
-        .turn("a".into(), Vec::new(), &settings(PermissionMode::FullAccess))
+        .turn(
+            "a".into(),
+            Vec::new(),
+            &settings(PermissionMode::FullAccess),
+        )
         .await
         .expect("turn");
     let other = second
         .provider
-        .turn("b".into(), Vec::new(), &settings(PermissionMode::FullAccess))
+        .turn(
+            "b".into(),
+            Vec::new(),
+            &settings(PermissionMode::FullAccess),
+        )
         .await
         .expect("turn");
 
-    first.script(vec![assistant_frame("m1", "from first", "u1"), success_result_frame()]);
-    second.script(vec![assistant_frame("m2", "from second", "u2"), success_result_frame()]);
+    first.script(vec![
+        assistant_frame("m1", "from first", "u1"),
+        success_result_frame(),
+    ]);
+    second.script(vec![
+        assistant_frame("m2", "from second", "u2"),
+        success_result_frame(),
+    ]);
     let first_events = first.collect(BUDGET).await;
     let second_events = second.collect(BUDGET).await;
 

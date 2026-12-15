@@ -10,17 +10,17 @@ use super::error::NativeTerminalError;
 use super::guards::{RenderPassHandles, RenderStateGuard, RowCellsGuard, RowIteratorGuard};
 use super::snapshot::{CellSnapshot, RenderSnapshot};
 use super::sys::ffi::{
-    ghostty_render_state_get, ghostty_render_state_new, ghostty_render_state_row_cells_new,
-    ghostty_render_state_row_cells_next, ghostty_render_state_row_get,
-    ghostty_render_state_row_iterator_new, ghostty_render_state_row_iterator_next,
-    ghostty_render_state_update, ghostty_render_state_clean,
+    ghostty_render_state_clean, ghostty_render_state_get, ghostty_render_state_new,
+    ghostty_render_state_row_cells_new, ghostty_render_state_row_cells_next,
+    ghostty_render_state_row_get, ghostty_render_state_row_iterator_new,
+    ghostty_render_state_row_iterator_next, ghostty_render_state_update,
 };
 use super::sys::types::{
     GhosttyRenderState, GhosttyRenderStateCursor, GhosttyRenderStateRowCells,
     GhosttyRenderStateRowIterator, GhosttyTerminal, GHOSTTY_RENDER_STATE_DATA_COLS,
-    GHOSTTY_RENDER_STATE_DATA_CURSOR, GHOSTTY_RENDER_STATE_DATA_ROWS,
-    GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
-    GHOSTTY_RENDER_STATE_DATA_DIRTY, GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY,
+    GHOSTTY_RENDER_STATE_DATA_CURSOR, GHOSTTY_RENDER_STATE_DATA_DIRTY,
+    GHOSTTY_RENDER_STATE_DATA_ROWS, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+    GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY,
 };
 
 pub(crate) struct SharedRenderSnapshot {
@@ -78,9 +78,15 @@ pub fn capture_render_snapshot(
 ) -> Result<RenderSnapshot, NativeTerminalError> {
     let snapshot = capture_shared_render_snapshot(term_ptr, handles_slot, None)?;
     Ok(RenderSnapshot {
-        cols: snapshot.cols, rows: snapshot.rows, cursor: snapshot.cursor,
+        cols: snapshot.cols,
+        rows: snapshot.rows,
+        cursor: snapshot.cursor,
         images: Vec::new(),
-        grid: snapshot.grid.into_iter().map(Arc::unwrap_or_clone).collect(),
+        grid: snapshot
+            .grid
+            .into_iter()
+            .map(Arc::unwrap_or_clone)
+            .collect(),
     })
 }
 
@@ -203,7 +209,13 @@ fn capture_render_snapshot_with_handles(
     let mut grid = Vec::with_capacity(rows as usize);
     let mut dirty: std::ffi::c_int = 2;
     // SAFETY: state_ptr is valid and the DIRTY output is a C integer.
-    let res = unsafe { ghostty_render_state_get(state_ptr, GHOSTTY_RENDER_STATE_DATA_DIRTY, &mut dirty as *mut _ as *mut c_void) };
+    let res = unsafe {
+        ghostty_render_state_get(
+            state_ptr,
+            GHOSTTY_RENDER_STATE_DATA_DIRTY,
+            &mut dirty as *mut _ as *mut c_void,
+        )
+    };
     NativeTerminalError::from_c_result(res, "ghostty_render_state_get(Dirty)")?;
 
     // SAFETY: Category: Foreign Iterator Traversal Invariant. row_iterator.0 is non-null and valid.
@@ -216,10 +228,19 @@ fn capture_render_snapshot_with_handles(
         }
 
         if dirty != 2 {
-            if let Some(row) = previous.and_then(|old| old.get(grid.len())).filter(|row| row.len() == usize::from(cols)) {
+            if let Some(row) = previous
+                .and_then(|old| old.get(grid.len()))
+                .filter(|row| row.len() == usize::from(cols))
+            {
                 let mut row_dirty = 1u8;
                 // SAFETY: the iterator is valid and DIRTY writes a C bool to row_dirty.
-                let res = unsafe { ghostty_render_state_row_get(handles.row_iterator.0.as_ptr(), GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY, &mut row_dirty as *mut _ as *mut c_void) };
+                let res = unsafe {
+                    ghostty_render_state_row_get(
+                        handles.row_iterator.0.as_ptr(),
+                        GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY,
+                        &mut row_dirty as *mut _ as *mut c_void,
+                    )
+                };
                 NativeTerminalError::from_c_result(res, "ghostty_render_state_row_get(Dirty)")?;
                 if !NativeTerminalError::decode_c_bool(row_dirty, "row.dirty")? {
                     grid.push(Arc::clone(row));

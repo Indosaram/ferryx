@@ -1,9 +1,9 @@
-use std::path::Path;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
 
-use crate::account::store::{now_secs, AccountStore};
 use super::codec::save_store_to_transaction;
 use super::json_store_path;
+use crate::account::store::{now_secs, AccountStore};
 
 pub const LEGACY_JSON_MIGRATION_KEY: &str = "legacy_json_import";
 
@@ -109,8 +109,8 @@ pub fn maybe_import_legacy_json(conn: &mut Connection, dir: &Path) -> Result<(),
         Err(err) => return Err(format!("Failed to read legacy store file: {err}")),
     };
 
-    let legacy_store: AccountStore = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("STORE_CORRUPT: {error}"))?;
+    let legacy_store: AccountStore =
+        serde_json::from_slice(&bytes).map_err(|error| format!("STORE_CORRUPT: {error}"))?;
 
     save_store_to_transaction(&tx, &legacy_store)?;
 

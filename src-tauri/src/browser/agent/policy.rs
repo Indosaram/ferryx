@@ -99,16 +99,24 @@ impl Classification {
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum Obligation {
     /// Controller holds this exact-origin grant for the tab's current document.
-    OriginGrant { scope: GrantScope },
-    VaultGrant { action: VaultAction },
+    OriginGrant {
+        scope: GrantScope,
+    },
+    VaultGrant {
+        action: VaultAction,
+    },
     /// Controller holds an interact grant for the destination origin; about:blank exempt.
-    DestinationOriginGrant { url: String },
+    DestinationOriginGrant {
+        url: String,
+    },
     /// Controller holds the per-tab local lease.
     TabLease,
     /// Remote device holds the global driver lease (existing broker semantics).
     DriverLease,
     /// One-shot file capability approved in app chrome for exactly this path.
-    FileCapability { path: Option<String> },
+    FileCapability {
+        path: Option<String>,
+    },
     /// Advertised native capability approved in app chrome.
     NativeCapability,
     /// Results are limited to tabs this controller is granted or owns.
@@ -342,10 +350,18 @@ pub fn classify_cli(request: &BrowserCliRequest) -> Result<Classification, Autho
             };
             Classification::new(tool, Target::Global)
         }
-        R::NetworkList { browser_id, .. } => Classification::new(ToolId::NetworkList, browser(browser_id)),
-        R::NetworkBody { browser_id, .. } => Classification::new(ToolId::NetworkBody, browser(browser_id)),
-        R::ViewportSet { browser_id, .. } => Classification::new(ToolId::ViewportSet, browser(browser_id)),
-        R::ViewportReset { browser_id } => Classification::new(ToolId::ViewportReset, browser(browser_id)),
+        R::NetworkList { browser_id, .. } => {
+            Classification::new(ToolId::NetworkList, browser(browser_id))
+        }
+        R::NetworkBody { browser_id, .. } => {
+            Classification::new(ToolId::NetworkBody, browser(browser_id))
+        }
+        R::ViewportSet { browser_id, .. } => {
+            Classification::new(ToolId::ViewportSet, browser(browser_id))
+        }
+        R::ViewportReset { browser_id } => {
+            Classification::new(ToolId::ViewportReset, browser(browser_id))
+        }
     };
     Ok(classification)
 }
@@ -566,13 +582,15 @@ pub fn authorize(
                     path: classification.file_path.clone(),
                 }),
                 Scope::Native => obligations.push(Obligation::NativeCapability),
-                Scope::Vault => obligations.push(Obligation::VaultGrant { action: match tool {
-                    ToolId::VaultList => VaultAction::ListForPage,
-                    ToolId::VaultRequestUse => VaultAction::RequestUse,
-                    ToolId::VaultFill => VaultAction::Fill,
-                    ToolId::VaultTotp => VaultAction::Totp,
-                    _ => return Err(forbidden(tool, "invalid vault capability")),
-                } }),
+                Scope::Vault => obligations.push(Obligation::VaultGrant {
+                    action: match tool {
+                        ToolId::VaultList => VaultAction::ListForPage,
+                        ToolId::VaultRequestUse => VaultAction::RequestUse,
+                        ToolId::VaultFill => VaultAction::Fill,
+                        ToolId::VaultTotp => VaultAction::Totp,
+                        _ => return Err(forbidden(tool, "invalid vault capability")),
+                    },
+                }),
                 Scope::Read | Scope::Interact | Scope::Eval => {}
             }
             if matches!(
@@ -622,8 +640,14 @@ pub fn authorize(
                 | ToolId::DriverClaim
                 | ToolId::DriverRelease
                 | ToolId::DriverHeartbeat => Some(DevicePermission::Control),
-                ToolId::VaultList | ToolId::VaultRequestUse | ToolId::VaultFill | ToolId::VaultTotp => {
-                    return Err(forbidden(tool, "credential use is a local, human-approved action"))
+                ToolId::VaultList
+                | ToolId::VaultRequestUse
+                | ToolId::VaultFill
+                | ToolId::VaultTotp => {
+                    return Err(forbidden(
+                        tool,
+                        "credential use is a local, human-approved action",
+                    ))
                 }
                 ToolId::Eval | ToolId::WaitFunction => {
                     return Err(forbidden(
@@ -772,23 +796,57 @@ mod tests {
         let ctx = context(&directory, Platform::Linux);
         for (action, tool, expected) in [
             (A::ListForPage, ToolId::VaultList, VaultAction::ListForPage),
-            (A::RequestUse { handle: "h".into() }, ToolId::VaultRequestUse, VaultAction::RequestUse),
-            (A::Fill { handle: "h".into(), grant: "g".into() }, ToolId::VaultFill, VaultAction::Fill),
-            (A::Totp { handle: "h".into(), grant: "g".into() }, ToolId::VaultTotp, VaultAction::Totp),
+            (
+                A::RequestUse { handle: "h".into() },
+                ToolId::VaultRequestUse,
+                VaultAction::RequestUse,
+            ),
+            (
+                A::Fill {
+                    handle: "h".into(),
+                    grant: "g".into(),
+                },
+                ToolId::VaultFill,
+                VaultAction::Fill,
+            ),
+            (
+                A::Totp {
+                    handle: "h".into(),
+                    grant: "g".into(),
+                },
+                ToolId::VaultTotp,
+                VaultAction::Totp,
+            ),
         ] {
-            let request = BrowserCliRequest::Vault { browser_id: "b1".into(), action };
+            let request = BrowserCliRequest::Vault {
+                browser_id: "b1".into(),
+                action,
+            };
             assert_eq!(classify_cli(&request).unwrap().tool, tool);
             let allowed = authorize_cli(&local, &request, &ctx).unwrap();
-            assert_eq!(allowed.obligations, vec![
-                Obligation::OriginGrant { scope: GrantScope::Interact },
-                Obligation::TabLease,
-                Obligation::VaultGrant { action: expected },
-            ]);
+            assert_eq!(
+                allowed.obligations,
+                vec![
+                    Obligation::OriginGrant {
+                        scope: GrantScope::Interact
+                    },
+                    Obligation::TabLease,
+                    Obligation::VaultGrant { action: expected },
+                ]
+            );
             for permission in [DevicePermission::View, DevicePermission::Control] {
                 let remote = Caller::Principal(remote(permission));
-                assert_eq!(authorize_cli(&remote, &request, &ctx).unwrap_err().code(), BROWSER_FORBIDDEN);
+                assert_eq!(
+                    authorize_cli(&remote, &request, &ctx).unwrap_err().code(),
+                    BROWSER_FORBIDDEN
+                );
             }
-            assert_eq!(authorize_cli(&Caller::TransportOnly, &request, &ctx).unwrap_err().code(), BROWSER_CONTROLLER_PAIRING_REQUIRED);
+            assert_eq!(
+                authorize_cli(&Caller::TransportOnly, &request, &ctx)
+                    .unwrap_err()
+                    .code(),
+                BROWSER_CONTROLLER_PAIRING_REQUIRED
+            );
         }
     }
 
@@ -822,7 +880,9 @@ mod tests {
                 ToolId::OpenFile,
             ),
             (
-                BrowserCliRequest::OpenInboundUrl { url: "https://a.test".into() },
+                BrowserCliRequest::OpenInboundUrl {
+                    url: "https://a.test".into(),
+                },
                 ToolId::OpenInboundUrl,
             ),
             (
@@ -1102,11 +1162,19 @@ mod tests {
                 ToolId::ExtensionsWrite,
             ),
             (
-                BrowserCliRequest::NetworkList { browser_id: "b1".into(), limit: Some(20), clear: None },
+                BrowserCliRequest::NetworkList {
+                    browser_id: "b1".into(),
+                    limit: Some(20),
+                    clear: None,
+                },
                 ToolId::NetworkList,
             ),
             (
-                BrowserCliRequest::NetworkBody { browser_id: "b1".into(), request_id: "1.2".into(), max_bytes: None },
+                BrowserCliRequest::NetworkBody {
+                    browser_id: "b1".into(),
+                    request_id: "1.2".into(),
+                    max_bytes: None,
+                },
                 ToolId::NetworkBody,
             ),
             (
@@ -1121,7 +1189,12 @@ mod tests {
                 },
                 ToolId::ViewportSet,
             ),
-            (BrowserCliRequest::ViewportReset { browser_id: "b1".into() }, ToolId::ViewportReset),
+            (
+                BrowserCliRequest::ViewportReset {
+                    browser_id: "b1".into(),
+                },
+                ToolId::ViewportReset,
+            ),
         ]
     }
 
@@ -1295,7 +1368,9 @@ mod tests {
             let result = authorize_cli(&Caller::TransportOnly, &request, &ctx);
             if matches!(tool, ToolId::OpenFile | ToolId::OpenInboundUrl) {
                 assert_eq!(
-                    result.expect("open-file and inbound links keep their policy").obligations,
+                    result
+                        .expect("open-file and inbound links keep their policy")
+                        .obligations,
                     vec![Obligation::NonBrowserPolicy]
                 );
             } else {

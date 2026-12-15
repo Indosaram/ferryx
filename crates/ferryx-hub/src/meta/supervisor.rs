@@ -66,9 +66,11 @@ pub fn installed_mhc_in(dir: &Path) -> Option<PathBuf> {
     let stamp = std::fs::read_to_string(dir.join(host_triple()).join("fetch.json")).ok()?;
     let stamp: serde_json::Value = serde_json::from_str(&stamp).ok()?;
     let named = |part: &str| {
-        ["tag", "asset", "sha256"]
-            .iter()
-            .all(|field| stamp[part][field].as_str().is_some_and(|value| !value.trim().is_empty()))
+        ["tag", "asset", "sha256"].iter().all(|field| {
+            stamp[part][field]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+        })
     };
     (named("mhc") && named("bun")).then_some(binary)
 }
@@ -102,12 +104,20 @@ pub fn local_mhc_bin() -> Option<String> {
 
 /// [`mhc_bin`] with its inputs explicit. An installed runtime counts only with a valid stamp
 /// ([`installed_mhc_in`]).
-pub fn resolve_mhc_bin(override_bin: Option<String>, executable: Option<&Path>, installed: Option<&Path>) -> String {
+pub fn resolve_mhc_bin(
+    override_bin: Option<String>,
+    executable: Option<&Path>,
+    installed: Option<&Path>,
+) -> String {
     find_mhc_bin(override_bin, executable, installed).unwrap_or_else(|| "mhc".into())
 }
 
 /// [`local_mhc_bin`] with its inputs explicit.
-pub fn find_mhc_bin(override_bin: Option<String>, executable: Option<&Path>, installed: Option<&Path>) -> Option<String> {
+pub fn find_mhc_bin(
+    override_bin: Option<String>,
+    executable: Option<&Path>,
+    installed: Option<&Path>,
+) -> Option<String> {
     if let Some(bin) = override_bin
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
@@ -146,7 +156,11 @@ pub fn bundled_bun_dir(binary: &Path) -> Option<PathBuf> {
 
 /// PATH for an mhc child: `prefix` dirs, then the bundled bun dir when `binary` is the bundled
 /// mhc (so its eval kernel never picks an older bun from the user's PATH), then `base`.
-pub fn mhc_child_path(binary: &Path, prefix: Vec<PathBuf>, base: &OsStr) -> std::result::Result<OsString, std::env::JoinPathsError> {
+pub fn mhc_child_path(
+    binary: &Path,
+    prefix: Vec<PathBuf>,
+    base: &OsStr,
+) -> std::result::Result<OsString, std::env::JoinPathsError> {
     let mut paths = prefix;
     paths.extend(bundled_bun_dir(binary));
     paths.extend(std::env::split_paths(base));
@@ -197,7 +211,11 @@ pub fn install_pane_launcher(state_dir: &Path, binary: &Path) -> Result<Option<P
     };
     let dir = state_dir.join("pane-bin");
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join(if cfg!(windows) { "mhc-pane.cmd" } else { "mhc-pane" });
+    let path = dir.join(if cfg!(windows) {
+        "mhc-pane.cmd"
+    } else {
+        "mhc-pane"
+    });
     let script = pane_launcher_script(binary, &bun_dir, cfg!(windows));
     if std::fs::read_to_string(&path).ok().as_deref() != Some(script.as_str()) {
         std::fs::write(&path, &script)?;
@@ -275,7 +293,8 @@ mod tests {
     struct TempDir(PathBuf);
     impl TempDir {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("ferryx-hub-{tag}-{}", uuid::Uuid::new_v4()));
+            let dir =
+                std::env::temp_dir().join(format!("ferryx-hub-{tag}-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
@@ -310,9 +329,21 @@ mod tests {
         touch(&exe);
         let installed_dir = temp.0.join("home/.ferryx/hub/runtime/mhc");
         let installed = Some(installed_dir.as_path());
-        assert_eq!(resolve_mhc_bin(None, Some(&exe), installed), "mhc", "nothing local: bare mhc on PATH");
-        assert_eq!(find_mhc_bin(None, Some(&exe), installed), None, "nothing local: setup installs one");
-        assert_eq!(resolve_mhc_bin(Some("  ".into()), Some(&exe), installed), "mhc", "a blank override is ignored");
+        assert_eq!(
+            resolve_mhc_bin(None, Some(&exe), installed),
+            "mhc",
+            "nothing local: bare mhc on PATH"
+        );
+        assert_eq!(
+            find_mhc_bin(None, Some(&exe), installed),
+            None,
+            "nothing local: setup installs one"
+        );
+        assert_eq!(
+            resolve_mhc_bin(Some("  ".into()), Some(&exe), installed),
+            "mhc",
+            "a blank override is ignored"
+        );
 
         let setup_installed = write_payload(&installed_dir, true);
         assert_eq!(
@@ -322,14 +353,21 @@ mod tests {
         );
         let stamp_path = installed_dir.join(host_triple()).join("fetch.json");
         std::fs::write(&stamp_path, r#"{"mhc":{"tag":"v1","asset":"m.tar.gz","sha256":""},"bun":{"tag":"b","asset":"b.zip","sha256":"ff"}}"#).unwrap();
-        assert_eq!(resolve_mhc_bin(None, Some(&exe), installed), "mhc", "a stamp with an empty field is not valid");
+        assert_eq!(
+            resolve_mhc_bin(None, Some(&exe), installed),
+            "mhc",
+            "a stamp with an empty field is not valid"
+        );
         std::fs::write(&stamp_path, r#"{"mhc":{"tag":"v1","asset":"m.tar.gz","sha256":"aa"},"bun":{"tag":"b","asset":"b.zip","sha256":"ff"}}"#).unwrap();
         assert_eq!(
             resolve_mhc_bin(None, Some(&exe), installed),
             setup_installed.to_string_lossy(),
             "the mhc hub setup installed beats PATH"
         );
-        assert_eq!(bundled_bun_dir(&setup_installed), Some(installed_dir.join(host_triple()).join("bun")));
+        assert_eq!(
+            bundled_bun_dir(&setup_installed),
+            Some(installed_dir.join(host_triple()).join("bun"))
+        );
 
         let bundled = write_payload(&temp.0.join("Ferryx.app/Contents/Resources/mhc"), true);
         let resolved = PathBuf::from(resolve_mhc_bin(None, Some(&exe), installed));
@@ -357,7 +395,10 @@ mod tests {
         let temp = TempDir::new("mhc-layouts");
         let layouts = [
             ("win/ferryx.exe", "win/mhc"),
-            ("Ferryx.app/Contents/MacOS/ferryx", "Ferryx.app/Contents/Resources/mhc"),
+            (
+                "Ferryx.app/Contents/MacOS/ferryx",
+                "Ferryx.app/Contents/Resources/mhc",
+            ),
             ("usr/bin/ferryx", "usr/lib/Ferryx/mhc"),
             ("target/debug/ferryx", "target/debug/mhc"),
             ("gen/Ferryx Daemon.app/Contents/MacOS/ferryx", "gen/mhc"),
@@ -366,7 +407,8 @@ mod tests {
             let exe = temp.0.join(exe);
             touch(&exe);
             write_payload(&temp.0.join(mhc_dir), false);
-            let found = bundled_mhc_dir_near(&exe).unwrap_or_else(|| panic!("no bundled mhc for {}", exe.display()));
+            let found = bundled_mhc_dir_near(&exe)
+                .unwrap_or_else(|| panic!("no bundled mhc for {}", exe.display()));
             assert_eq!(
                 std::fs::canonicalize(found).unwrap(),
                 std::fs::canonicalize(temp.0.join(mhc_dir)).unwrap(),
@@ -404,7 +446,14 @@ mod tests {
         // An mhc from PATH or an override keeps the user's PATH untouched.
         let path = mhc_child_path(Path::new("mhc"), vec![guard.clone()], &base).unwrap();
         let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
-        assert_eq!(entries, vec![guard.clone(), PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/bin")]);
+        assert_eq!(
+            entries,
+            vec![
+                guard.clone(),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/bin")
+            ]
+        );
 
         // A bundled mhc whose bun is missing adds nothing.
         let no_bun = write_payload(&temp.0.join("nobun"), false);
@@ -416,13 +465,26 @@ mod tests {
     fn the_pane_launcher_puts_the_bundled_bun_first_only_for_a_bundled_mhc() {
         let temp = TempDir::new("mhc-pane");
         let state = temp.0.join("state");
-        assert_eq!(install_pane_launcher(&state, Path::new("mhc")).unwrap(), None);
+        assert_eq!(
+            install_pane_launcher(&state, Path::new("mhc")).unwrap(),
+            None
+        );
         let no_bun = write_payload(&temp.0.join("nobun"), false);
         assert_eq!(install_pane_launcher(&state, &no_bun).unwrap(), None);
 
-        let windows = pane_launcher_script(Path::new(r"C:\Ferryx\mhc\t\mhc\mhc.exe"), Path::new(r"C:\Ferryx\mhc\t\bun"), true);
-        assert!(windows.contains("set \"PATH=C:\\Ferryx\\mhc\\t\\bun;%PATH%\""), "{windows}");
-        assert!(windows.contains("\"C:\\Ferryx\\mhc\\t\\mhc\\mhc.exe\" %*"), "{windows}");
+        let windows = pane_launcher_script(
+            Path::new(r"C:\Ferryx\mhc\t\mhc\mhc.exe"),
+            Path::new(r"C:\Ferryx\mhc\t\bun"),
+            true,
+        );
+        assert!(
+            windows.contains("set \"PATH=C:\\Ferryx\\mhc\\t\\bun;%PATH%\""),
+            "{windows}"
+        );
+        assert!(
+            windows.contains("\"C:\\Ferryx\\mhc\\t\\mhc\\mhc.exe\" %*"),
+            "{windows}"
+        );
         assert!(!windows.contains("env "), "no POSIX env wrapper on Windows");
 
         let unix = pane_launcher_script(Path::new("/A p/it's/mhc"), Path::new("/A p/bun"), false);
@@ -440,7 +502,9 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let launcher = install_pane_launcher(&temp.0.join("state"), &binary).unwrap().expect("launcher");
+        let launcher = install_pane_launcher(&temp.0.join("state"), &binary)
+            .unwrap()
+            .expect("launcher");
         assert_eq!(launcher, temp.0.join("state/pane-bin/mhc-pane"));
         let output = std::process::Command::new(&launcher)
             .args(["--mode", "x"])

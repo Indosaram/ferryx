@@ -3,9 +3,16 @@ use super::*;
 fn fixture() -> (crate::state::AppCtx, FolderSyncTarget) {
     let ctx = crate::test_support::ctx(crate::test_support::pool_with_seeded_data());
     let conn = ctx.pool.get().unwrap();
-    conn.execute("UPDATE folders SET uid_validity=1234,last_synced_uid=2 WHERE id='fold1'", []).unwrap();
-    let folder = super::super::sync_targets(&conn, "acc1").unwrap().into_iter()
-        .find(|folder| folder.id == "fold1").unwrap();
+    conn.execute(
+        "UPDATE folders SET uid_validity=1234,last_synced_uid=2 WHERE id='fold1'",
+        [],
+    )
+    .unwrap();
+    let folder = super::super::sync_targets(&conn, "acc1")
+        .unwrap()
+        .into_iter()
+        .find(|folder| folder.id == "fold1")
+        .unwrap();
     drop(conn);
     (ctx, folder)
 }
@@ -14,14 +21,48 @@ fn fixture() -> (crate::state::AppCtx, FolderSyncTarget) {
 fn review_stale_flags_cannot_undo_committed_user_action() {
     let (ctx, folder) = fixture();
     let mut conn = ctx.pool.get().unwrap();
-    let snapshot = Snapshot { selection: select(&conn, &folder).unwrap(), flags: vec![(1, false, false), (2, true, true)] };
+    let snapshot = Snapshot {
+        selection: select(&conn, &folder).unwrap(),
+        flags: vec![(1, false, false), (2, true, true)],
+    };
     ferryx_mail_core::services::email::mark_read(&conn, "em1").unwrap();
     apply(&conn, &folder, &snapshot).unwrap();
-    let env = ImapEnvelope { uid: 1, message_id: "same".into(), in_reply_to: None, subject: "same".into(), from_address: "sender@test".into(), from_name: None, to_addresses: vec![], cc_addresses: vec![], date: "2026-09-14T00:00:00Z".into(), flags: vec![], size: 1, has_attachments: false, attachments: vec![] };
+    let env = ImapEnvelope {
+        uid: 1,
+        message_id: "same".into(),
+        in_reply_to: None,
+        subject: "same".into(),
+        from_address: "sender@test".into(),
+        from_name: None,
+        to_addresses: vec![],
+        cc_addresses: vec![],
+        date: "2026-09-14T00:00:00Z".into(),
+        flags: vec![],
+        size: 1,
+        has_attachments: false,
+        attachments: vec![],
+    };
     let envs = [env];
-    super::super::sync_envelopes_with_snapshots(&mut conn, "acc1", &folder, &envs, 1234, Some(&envs), Some(&snapshot), Some(1)).unwrap();
-    let read: bool = conn.query_row("SELECT is_read FROM emails WHERE id='em1'", [], |r| r.get(0)).unwrap();
-    assert!(read, "pre-action snapshot reverted successfully committed mark-read");
+    super::super::sync_envelopes_with_snapshots(
+        &mut conn,
+        "acc1",
+        &folder,
+        &envs,
+        1234,
+        Some(&envs),
+        Some(&snapshot),
+        Some(1),
+    )
+    .unwrap();
+    let read: bool = conn
+        .query_row("SELECT is_read FROM emails WHERE id='em1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(
+        read,
+        "pre-action snapshot reverted successfully committed mark-read"
+    );
 }
 
 #[test]
@@ -30,14 +71,58 @@ fn review_pending_flags_survive_both_reconciliation_paths() {
         let (ctx, folder) = fixture();
         let mut conn = ctx.pool.get().unwrap();
         ferryx_mail_core::services::email::mark_read(&conn, "em1").unwrap();
-        ferryx_mail_core::services::offline_queue::queue_mutation(&conn, "acc1", 1, "INBOX", "mark_read", None).unwrap();
-        let snapshot = Snapshot { selection: select(&conn, &folder).unwrap(), flags: vec![(1, false, false), (2, true, true)] };
+        ferryx_mail_core::services::offline_queue::queue_mutation(
+            &conn,
+            "acc1",
+            1,
+            "INBOX",
+            "mark_read",
+            None,
+        )
+        .unwrap();
+        let snapshot = Snapshot {
+            selection: select(&conn, &folder).unwrap(),
+            flags: vec![(1, false, false), (2, true, true)],
+        };
         if envelope_page {
-            let env = ImapEnvelope { uid: 1, message_id: "same".into(), in_reply_to: None, subject: "same".into(), from_address: "sender@test".into(), from_name: None, to_addresses: vec![], cc_addresses: vec![], date: "2026-09-14T00:00:00Z".into(), flags: vec![], size: 1, has_attachments: false, attachments: vec![] };
-            super::super::sync_envelopes_with_snapshots(&mut conn, "acc1", &folder, &[], 1234, Some(&[env]), Some(&snapshot), Some(1)).unwrap();
-        } else { apply(&conn, &folder, &snapshot).unwrap(); }
-        let read: bool = conn.query_row("SELECT is_read FROM emails WHERE id='em1'", [], |r| r.get(0)).unwrap();
-        assert!(read, "provider flags overwrote pending offline intent (envelopes={envelope_page})");
+            let env = ImapEnvelope {
+                uid: 1,
+                message_id: "same".into(),
+                in_reply_to: None,
+                subject: "same".into(),
+                from_address: "sender@test".into(),
+                from_name: None,
+                to_addresses: vec![],
+                cc_addresses: vec![],
+                date: "2026-09-14T00:00:00Z".into(),
+                flags: vec![],
+                size: 1,
+                has_attachments: false,
+                attachments: vec![],
+            };
+            super::super::sync_envelopes_with_snapshots(
+                &mut conn,
+                "acc1",
+                &folder,
+                &[],
+                1234,
+                Some(&[env]),
+                Some(&snapshot),
+                Some(1),
+            )
+            .unwrap();
+        } else {
+            apply(&conn, &folder, &snapshot).unwrap();
+        }
+        let read: bool = conn
+            .query_row("SELECT is_read FROM emails WHERE id='em1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(
+            read,
+            "provider flags overwrote pending offline intent (envelopes={envelope_page})"
+        );
     }
 }
 
@@ -49,7 +134,15 @@ fn committed_cursor_is_visible_to_a_later_read_and_wraps() {
         let selection = select(&first, &folder).unwrap();
         assert_eq!(selection.uids, [1, 2]);
         let tx = first.transaction().unwrap();
-        apply(&tx, &folder, &Snapshot { selection, flags: vec![(1, true, false), (2, true, true)] }).unwrap();
+        apply(
+            &tx,
+            &folder,
+            &Snapshot {
+                selection,
+                flags: vec![(1, true, false), (2, true, true)],
+            },
+        )
+        .unwrap();
         tx.commit().unwrap();
     }
     let second = ctx.pool.get().unwrap();
@@ -62,20 +155,36 @@ fn committed_cursor_is_visible_to_a_later_read_and_wraps() {
 fn failed_checkpoint_rolls_back_remote_flag_and_delete_changes() {
     let (ctx, folder) = fixture();
     let mut conn = ctx.pool.get().unwrap();
-    conn.execute_batch("CREATE TRIGGER reject_reconciliation BEFORE UPDATE OF reconciliation_uid ON folders
-        BEGIN SELECT RAISE(FAIL,'fixture checkpoint failure'); END;").unwrap();
-    let snapshot = Snapshot { selection: select(&conn, &folder).unwrap(), flags: vec![(1, true, true)] };
+    conn.execute_batch(
+        "CREATE TRIGGER reject_reconciliation BEFORE UPDATE OF reconciliation_uid ON folders
+        BEGIN SELECT RAISE(FAIL,'fixture checkpoint failure'); END;",
+    )
+    .unwrap();
+    let snapshot = Snapshot {
+        selection: select(&conn, &folder).unwrap(),
+        flags: vec![(1, true, true)],
+    };
 
     let result = super::super::sync_envelopes_with_snapshots(
-        &mut conn, "acc1", &folder, &[], 1234, None, Some(&snapshot), None,
+        &mut conn,
+        "acc1",
+        &folder,
+        &[],
+        1234,
+        None,
+        Some(&snapshot),
+        None,
     );
 
     assert!(result.is_err());
-    let state: (i64, bool, bool, u32) = conn.query_row(
-        "SELECT (SELECT count(*) FROM emails), is_read, is_starred,
-         (SELECT reconciliation_uid FROM folders WHERE id='fold1') FROM emails WHERE id='em1'", [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    ).unwrap();
+    let state: (i64, bool, bool, u32) = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM emails), is_read, is_starred,
+         (SELECT reconciliation_uid FROM folders WHERE id='fold1') FROM emails WHERE id='em1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
     assert_eq!(state, (2, false, false, 0));
 }
 
@@ -83,12 +192,21 @@ fn failed_checkpoint_rolls_back_remote_flag_and_delete_changes() {
 fn stale_page_cannot_delete_after_another_checkpoint_advances() {
     let (ctx, folder) = fixture();
     let conn = ctx.pool.get().unwrap();
-    let snapshot = Snapshot { selection: select(&conn, &folder).unwrap(), flags: Vec::new() };
-    conn.execute("UPDATE folders SET reconciliation_uid=2 WHERE id='fold1'", []).unwrap();
+    let snapshot = Snapshot {
+        selection: select(&conn, &folder).unwrap(),
+        flags: Vec::new(),
+    };
+    conn.execute(
+        "UPDATE folders SET reconciliation_uid=2 WHERE id='fold1'",
+        [],
+    )
+    .unwrap();
 
     apply(&conn, &folder, &snapshot).unwrap();
 
-    let count: i64 = conn.query_row("SELECT count(*) FROM emails", [], |row| row.get(0)).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM emails", [], |row| row.get(0))
+        .unwrap();
     assert_eq!(count, 2);
 }
 
@@ -96,21 +214,49 @@ fn stale_page_cannot_delete_after_another_checkpoint_advances() {
 fn stale_page_cannot_apply_after_cursor_wrap() {
     let (ctx, folder) = fixture();
     let conn = ctx.pool.get().unwrap();
-    conn.execute("UPDATE folders SET reconciliation_uid=2 WHERE id='fold1'", []).unwrap();
-    let stale = Snapshot { selection: select(&conn, &folder).unwrap(), flags: Vec::new() };
-    let fresh = Snapshot { selection: select(&conn, &folder).unwrap(), flags: vec![(1, true, true), (2, true, true)] };
+    conn.execute(
+        "UPDATE folders SET reconciliation_uid=2 WHERE id='fold1'",
+        [],
+    )
+    .unwrap();
+    let stale = Snapshot {
+        selection: select(&conn, &folder).unwrap(),
+        flags: Vec::new(),
+    };
+    let fresh = Snapshot {
+        selection: select(&conn, &folder).unwrap(),
+        flags: vec![(1, true, true), (2, true, true)],
+    };
     apply(&conn, &folder, &fresh).unwrap();
     apply(&conn, &folder, &stale).unwrap();
-    let count: i64 = conn.query_row("SELECT count(*) FROM emails", [], |row| row.get(0)).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM emails", [], |row| row.get(0))
+        .unwrap();
     assert_eq!(count, 2);
 }
 
 fn envelope(uid: u32) -> ImapEnvelope {
-    ImapEnvelope { uid, message_id: format!("<{uid}@test>"), in_reply_to: None, subject: "s".into(), from_address: "sender@test".into(), from_name: None, to_addresses: vec![], cc_addresses: vec![], date: "2026-09-14T00:00:00Z".into(), flags: vec![], size: 1, has_attachments: false, attachments: vec![] }
+    ImapEnvelope {
+        uid,
+        message_id: format!("<{uid}@test>"),
+        in_reply_to: None,
+        subject: "s".into(),
+        from_address: "sender@test".into(),
+        from_name: None,
+        to_addresses: vec![],
+        cc_addresses: vec![],
+        date: "2026-09-14T00:00:00Z".into(),
+        flags: vec![],
+        size: 1,
+        has_attachments: false,
+        attachments: vec![],
+    }
 }
 
 fn cached_uids(conn: &rusqlite::Connection, folder_id: &str) -> Vec<u32> {
-    let mut statement = conn.prepare("SELECT uid FROM emails WHERE folder_id=?1 ORDER BY uid").unwrap();
+    let mut statement = conn
+        .prepare("SELECT uid FROM emails WHERE folder_id=?1 ORDER BY uid")
+        .unwrap();
     let rows = statement.query_map([folder_id], |row| row.get(0)).unwrap();
     rows.map(|row| row.unwrap()).collect()
 }
@@ -122,14 +268,34 @@ fn short_page_of_a_large_mailbox_never_deletes_older_rows() {
     // The newest page came back with one message, but the mailbox holds 1200:
     // the page proves nothing below its own minimum UID (B7).
     super::super::sync_envelopes_with_snapshots(
-        &mut conn, "acc1", &folder, &[], 1234, Some(&[envelope(2)]), None, Some(1200),
-    ).unwrap();
-    assert_eq!(cached_uids(&conn, "fold1"), [1, 2], "older cached mail was deleted on a short page");
+        &mut conn,
+        "acc1",
+        &folder,
+        &[],
+        1234,
+        Some(&[envelope(2)]),
+        None,
+        Some(1200),
+    )
+    .unwrap();
+    assert_eq!(
+        cached_uids(&conn, "fold1"),
+        [1, 2],
+        "older cached mail was deleted on a short page"
+    );
 
     // Once EXISTS says the page is the whole mailbox, absence means deletion.
     super::super::sync_envelopes_with_snapshots(
-        &mut conn, "acc1", &folder, &[], 1234, Some(&[envelope(2)]), None, Some(1),
-    ).unwrap();
+        &mut conn,
+        "acc1",
+        &folder,
+        &[],
+        1234,
+        Some(&[envelope(2)]),
+        None,
+        Some(1),
+    )
+    .unwrap();
     assert_eq!(cached_uids(&conn, "fold1"), [2]);
 }
 
@@ -138,23 +304,37 @@ fn page_shorter_than_exists_within_one_page_does_not_claim_full_coverage() {
     let (ctx, folder) = fixture();
     let mut conn = ctx.pool.get().unwrap();
     super::super::sync_envelopes_with_snapshots(
-        &mut conn, "acc1", &folder, &[], 1234, Some(&[envelope(2)]), None, Some(2),
-    ).unwrap();
+        &mut conn,
+        "acc1",
+        &folder,
+        &[],
+        1234,
+        Some(&[envelope(2)]),
+        None,
+        Some(2),
+    )
+    .unwrap();
     assert_eq!(cached_uids(&conn, "fold1"), [1, 2]);
-    assert!(!super::super::covers_whole_mailbox(1, None), "unknown EXISTS never proves coverage");
+    assert!(
+        !super::super::covers_whole_mailbox(1, None),
+        "unknown EXISTS never proves coverage"
+    );
     assert!(!super::super::covers_whole_mailbox(500, Some(501)));
     assert!(super::super::covers_whole_mailbox(500, Some(500)));
 }
 
 fn listed(paths: &[&str]) -> Vec<ferryx_mail_core::folder_normalize::FolderMetadata> {
-    paths.iter().map(|path| ferryx_mail_core::folder_normalize::FolderMetadata {
-        raw_path: path.to_string(),
-        display_name: path.to_string(),
-        attributes: vec![],
-        is_selectable: true,
-        is_canonical: true,
-        delimiter: Some("/".into()),
-    }).collect()
+    paths
+        .iter()
+        .map(|path| ferryx_mail_core::folder_normalize::FolderMetadata {
+            raw_path: path.to_string(),
+            display_name: path.to_string(),
+            attributes: vec![],
+            is_selectable: true,
+            is_canonical: true,
+            delimiter: Some("/".into()),
+        })
+        .collect()
 }
 
 fn seed_projects_folder(conn: &rusqlite::Connection) {
@@ -163,7 +343,12 @@ fn seed_projects_folder(conn: &rusqlite::Connection) {
 }
 
 fn projects_exists(conn: &rusqlite::Connection) -> bool {
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id='fold-projects')", [], |row| row.get(0)).unwrap()
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM folders WHERE id='fold-projects')",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -175,16 +360,25 @@ fn a_folder_is_deleted_only_after_consecutive_list_misses() {
     for _ in 1..super::super::FOLDER_MISSING_LISTS_BEFORE_DELETE {
         let missing = super::super::sync_folders(&mut conn, "acc1", &without).unwrap();
         assert!(missing.contains("Projects"));
-        assert!(projects_exists(&conn), "one LIST miss deleted a folder and its mail");
+        assert!(
+            projects_exists(&conn),
+            "one LIST miss deleted a folder and its mail"
+        );
     }
     // Listed again: the count starts over.
     super::super::sync_folders(&mut conn, "acc1", &listed(&["INBOX", "Sent", "Projects"])).unwrap();
     for _ in 1..super::super::FOLDER_MISSING_LISTS_BEFORE_DELETE {
         super::super::sync_folders(&mut conn, "acc1", &without).unwrap();
     }
-    assert!(projects_exists(&conn), "misses before a successful LIST were still counted");
+    assert!(
+        projects_exists(&conn),
+        "misses before a successful LIST were still counted"
+    );
     super::super::sync_folders(&mut conn, "acc1", &without).unwrap();
-    assert!(!projects_exists(&conn), "a folder gone from consecutive LISTs must be removed");
+    assert!(
+        !projects_exists(&conn),
+        "a folder gone from consecutive LISTs must be removed"
+    );
 }
 
 #[test]
@@ -196,8 +390,17 @@ fn a_truncated_list_never_deletes_folders() {
         super::super::sync_folders(&mut conn, "acc1", &listed(&[])).unwrap();
         super::super::sync_folders(&mut conn, "acc1", &listed(&["Sent"])).unwrap();
     }
-    assert!(projects_exists(&conn), "an empty or INBOX-less LIST removed a folder");
-    let inbox: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM folders WHERE id='fold1')", [], |row| row.get(0)).unwrap();
+    assert!(
+        projects_exists(&conn),
+        "an empty or INBOX-less LIST removed a folder"
+    );
+    let inbox: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM folders WHERE id='fold1')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert!(inbox);
 }
 
@@ -209,15 +412,22 @@ fn a_missing_folder_with_pending_intent_or_local_rows_is_kept() {
         seed_projects_folder(&conn);
         match local_state {
             "pending" => {
-                ferryx_mail_core::services::offline_queue::queue_mutation(&conn, "acc1", 5, "Projects", "star", None).unwrap();
+                ferryx_mail_core::services::offline_queue::queue_mutation(
+                    &conn, "acc1", 5, "Projects", "star", None,
+                )
+                .unwrap();
             }
             _ => {
-                conn.execute("UPDATE emails SET uid=-7 WHERE id='proj1'", []).unwrap();
+                conn.execute("UPDATE emails SET uid=-7 WHERE id='proj1'", [])
+                    .unwrap();
             }
         }
         for _ in 0..(super::super::FOLDER_MISSING_LISTS_BEFORE_DELETE + 1) {
             super::super::sync_folders(&mut conn, "acc1", &listed(&["INBOX", "Sent"])).unwrap();
         }
-        assert!(projects_exists(&conn), "{local_state}: a folder holding local-only state was deleted");
+        assert!(
+            projects_exists(&conn),
+            "{local_state}: a folder holding local-only state was deleted"
+        );
     }
 }

@@ -91,7 +91,11 @@ pub struct Artifact {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase", tag = "state", rename_all_fields = "camelCase")]
+#[serde(
+    rename_all = "camelCase",
+    tag = "state",
+    rename_all_fields = "camelCase"
+)]
 pub enum EngineStatus {
     /// No engine for this platform.
     Unsupported,
@@ -121,14 +125,21 @@ pub struct Inactive {
 
 impl Inactive {
     pub const fn new(reason: &'static str) -> Self {
-        Self { reason, detail: None }
+        Self {
+            reason,
+            detail: None,
+        }
     }
 }
 
 /// Why an install, rollback or removal failed. Serialized (tag `reason`) into the IPC error's
 /// `details`, so the settings page names the cause instead of parsing the message.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase", tag = "reason", rename_all_fields = "camelCase")]
+#[serde(
+    rename_all = "camelCase",
+    tag = "reason",
+    rename_all_fields = "camelCase"
+)]
 pub enum InstallError {
     #[error("no engine is published for {platform}")]
     Unsupported { platform: String },
@@ -165,9 +176,13 @@ pub enum InstallError {
 impl From<std::io::Error> for InstallError {
     fn from(error: std::io::Error) -> Self {
         if is_disk_full(&error) {
-            Self::DiskFull { detail: error.to_string() }
+            Self::DiskFull {
+                detail: error.to_string(),
+            }
         } else {
-            Self::Io { detail: error.to_string() }
+            Self::Io {
+                detail: error.to_string(),
+            }
         }
     }
 }
@@ -242,7 +257,12 @@ pub fn status(data_dir: &Path, executable: &str) -> EngineStatus {
 /// `"wayland-session"`).
 pub fn mark_inactive(status: EngineStatus, inactive: Option<Inactive>) -> EngineStatus {
     match (status, inactive) {
-        (EngineStatus::Installed { version, previous, .. }, Some(inactive)) => EngineStatus::Installed {
+        (
+            EngineStatus::Installed {
+                version, previous, ..
+            },
+            Some(inactive),
+        ) => EngineStatus::Installed {
             version,
             previous,
             inactive: Some(inactive.reason.to_string()),
@@ -253,14 +273,23 @@ pub fn mark_inactive(status: EngineStatus, inactive: Option<Inactive>) -> Engine
 }
 
 fn dir_version(dir: &Path) -> String {
-    let name = dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
     version_of(&name).to_string()
 }
 
-/// Installed engine versions that predate off-screen tabs: they ignore `--ferryx-osr`.
+/// Installed engine versions that predate off-screen tabs on this OS: they ignore
+/// `--ferryx-osr`. Linux engines paint off screen since ferryx.2 (native Wayland), macOS and
+/// Windows engines since ferryx.3 (headless).
+#[cfg(target_os = "linux")]
 const PRE_OFFSCREEN_ENGINE_VERSIONS: &[&str] = &["156.2.0-ferryx.1"];
+#[cfg(not(target_os = "linux"))]
+const PRE_OFFSCREEN_ENGINE_VERSIONS: &[&str] = &["156.2.0-ferryx.1", "156.2.0-ferryx.2"];
 
-/// Whether the engine in `engine_dir` can paint its tabs off screen (a native Wayland session).
+/// Whether the engine in `engine_dir` can paint its tabs off screen (a native Wayland session,
+/// or a headless engine on any OS).
 /// A dev engine (`FERRYX_CEF_ENGINE_DIR`, no version in its name) is taken to be current.
 pub fn supports_offscreen(engine_dir: &Path) -> bool {
     !PRE_OFFSCREEN_ENGINE_VERSIONS.contains(&dir_version(engine_dir).as_str())
@@ -268,7 +297,9 @@ pub fn supports_offscreen(engine_dir: &Path) -> bool {
 
 /// `156.2.0-ferryx.1_0123456789ab` -> `156.2.0-ferryx.1`; a pre-pointer dir is just the version.
 fn version_of(dir_name: &str) -> &str {
-    dir_name.rsplit_once('_').map_or(dir_name, |(version, _)| version)
+    dir_name
+        .rsplit_once('_')
+        .map_or(dir_name, |(version, _)| version)
 }
 
 fn is_supported_dir(name: &str) -> bool {
@@ -320,14 +351,22 @@ pub fn select_artifact(manifest: &Manifest, platform: &str) -> Result<Artifact, 
         .platforms
         .get(platform)
         .cloned()
-        .ok_or_else(|| InstallError::Unsupported { platform: platform.to_string() })
+        .ok_or_else(|| InstallError::Unsupported {
+            platform: platform.to_string(),
+        })
 }
 
 /// The keys this build trusts: the compiled-in list, plus the debug-only override.
 pub fn trusted_keys() -> Vec<VerifyingKey> {
-    let mut keys: Vec<VerifyingKey> = TRUSTED_MANIFEST_KEYS.iter().filter_map(|key| parse_public_key(key)).collect();
+    let mut keys: Vec<VerifyingKey> = TRUSTED_MANIFEST_KEYS
+        .iter()
+        .filter_map(|key| parse_public_key(key))
+        .collect();
     if cfg!(debug_assertions) {
-        if let Some(key) = std::env::var(DEBUG_PUBLIC_KEY_ENV).ok().and_then(|key| parse_public_key(&key)) {
+        if let Some(key) = std::env::var(DEBUG_PUBLIC_KEY_ENV)
+            .ok()
+            .and_then(|key| parse_public_key(&key))
+        {
             keys.push(key);
         }
     }
@@ -347,7 +386,11 @@ pub fn parse_public_key(encoded: &str) -> Option<VerifyingKey> {
 
 /// Checks the manifest's detached signature against `keys` and parses it. The signature covers
 /// the manifest bytes exactly as served.
-pub fn verify_manifest(manifest: &[u8], signature: &str, keys: &[VerifyingKey]) -> Result<Manifest, InstallError> {
+pub fn verify_manifest(
+    manifest: &[u8],
+    signature: &str,
+    keys: &[VerifyingKey],
+) -> Result<Manifest, InstallError> {
     use base64::Engine as _;
     let signature = signature.trim();
     if signature.is_empty() {
@@ -358,10 +401,15 @@ pub fn verify_manifest(manifest: &[u8], signature: &str, keys: &[VerifyingKey]) 
         .ok()
         .and_then(|bytes| Signature::from_slice(&bytes).ok())
         .ok_or(InstallError::BadSignature)?;
-    if !keys.iter().any(|key| key.verify_strict(manifest, &signature).is_ok()) {
+    if !keys
+        .iter()
+        .any(|key| key.verify_strict(manifest, &signature).is_ok())
+    {
         return Err(InstallError::BadSignature);
     }
-    serde_json::from_slice(manifest).map_err(|error| InstallError::BadManifest { detail: error.to_string() })
+    serde_json::from_slice(manifest).map_err(|error| InstallError::BadManifest {
+        detail: error.to_string(),
+    })
 }
 
 /// Checks a download as it arrives: never more bytes than the manifest says, and on `finish`
@@ -386,7 +434,9 @@ impl DownloadCheck {
     pub fn update(&mut self, chunk: &[u8]) -> Result<(), InstallError> {
         self.received += chunk.len() as u64;
         if self.received > self.expected_size {
-            return Err(InstallError::Oversized { expected: self.expected_size });
+            return Err(InstallError::Oversized {
+                expected: self.expected_size,
+            });
         }
         self.hasher.update(chunk);
         Ok(())
@@ -399,7 +449,12 @@ impl DownloadCheck {
                 received: self.received,
             });
         }
-        let hex: String = self.hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+        let hex: String = self
+            .hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         if hex == self.expected_sha256 {
             Ok(())
         } else {
@@ -450,7 +505,10 @@ where
     let mut check = DownloadCheck::new(artifact);
     while let Some(chunk) = chunks.next().await {
         let chunk = chunk.map_err(|error| {
-            tracing::warn!(received = check.received, "engine download broke off: {error}");
+            tracing::warn!(
+                received = check.received,
+                "engine download broke off: {error}"
+            );
             InstallError::Partial {
                 expected: check.expected_size,
                 received: check.received,
@@ -501,9 +559,18 @@ pub fn install_archive(
 ) -> Result<PathBuf, InstallError> {
     let root = engine_root(data_dir);
     std::fs::create_dir_all(&root)?;
-    let name = format!("{version}_{}", sha256.trim().get(..12).unwrap_or(sha256).to_ascii_lowercase());
+    let name = format!(
+        "{version}_{}",
+        sha256
+            .trim()
+            .get(..12)
+            .unwrap_or(sha256)
+            .to_ascii_lowercase()
+    );
     if !is_single_component(&name) {
-        return Err(InstallError::BadManifest { detail: format!("bad version {version}") });
+        return Err(InstallError::BadManifest {
+            detail: format!("bad version {version}"),
+        });
     }
     let target = root.join(&name);
     if !target.join(COMPLETE_MARKER).is_file() {
@@ -530,7 +597,10 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, executable: &str) -> Result<PathBuf
     std::fs::create_dir_all(&root)?;
     let archive = part_path(data_dir);
     std::fs::write(&archive, bytes)?;
-    let sha: String = Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+    let sha: String = Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let result = install_archive(&archive, data_dir, ENGINE_VERSION, &sha, executable);
     let _ = std::fs::remove_file(&archive);
     result
@@ -539,8 +609,11 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, executable: &str) -> Result<PathBuf
 /// Points `active` at `name`, keeps the engine it replaces as `previous`, removes the rest.
 fn activate(data_dir: &Path, name: &str) -> Result<(), InstallError> {
     let root = engine_root(data_dir);
-    let current = read_pointer(&root, ACTIVE_POINTER)
-        .or_else(|| root.join(ENGINE_VERSION).is_dir().then(|| ENGINE_VERSION.to_string()));
+    let current = read_pointer(&root, ACTIVE_POINTER).or_else(|| {
+        root.join(ENGINE_VERSION)
+            .is_dir()
+            .then(|| ENGINE_VERSION.to_string())
+    });
     write_pointer(&root, ACTIVE_POINTER, name)?;
     let previous = match current {
         Some(current) if current != name => {
@@ -582,7 +655,10 @@ fn rollback_target(data_dir: &Path, executable: &str) -> Option<PathBuf> {
 pub fn rollback(data_dir: &Path, executable: &str) -> Result<EngineStatus, InstallError> {
     let root = engine_root(data_dir);
     let target = rollback_target(data_dir, executable).ok_or(InstallError::NoRollback)?;
-    let name = target.file_name().map(|name| name.to_string_lossy().into_owned()).ok_or(InstallError::NoRollback)?;
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or(InstallError::NoRollback)?;
     let current = read_pointer(&root, ACTIVE_POINTER);
     write_pointer(&root, ACTIVE_POINTER, &name)?;
     match current {
@@ -601,8 +677,14 @@ pub fn remove_all(data_dir: &Path) -> Result<(), InstallError> {
     Ok(())
 }
 
-fn unpack_into(reader: impl Read + std::io::Seek, staging: &Path, executable: &str) -> Result<(), InstallError> {
-    let bad = |error: zip::result::ZipError| InstallError::BadArchive { detail: error.to_string() };
+fn unpack_into(
+    reader: impl Read + std::io::Seek,
+    staging: &Path,
+    executable: &str,
+) -> Result<(), InstallError> {
+    let bad = |error: zip::result::ZipError| InstallError::BadArchive {
+        detail: error.to_string(),
+    };
     let mut archive = zip::ZipArchive::new(reader).map_err(bad)?;
     std::fs::create_dir_all(staging)?;
     // Links are made after every other entry, so no entry is written through one.
@@ -645,7 +727,9 @@ fn unpack_into(reader: impl Read + std::io::Seek, staging: &Path, executable: &s
         restore_link(staging, &relative, &target)?;
     }
     if !staging.join(executable).is_file() {
-        return Err(InstallError::MissingExecutable { executable: executable.to_string() });
+        return Err(InstallError::MissingExecutable {
+            executable: executable.to_string(),
+        });
     }
     std::fs::File::create(staging.join(COMPLETE_MARKER))?.sync_all()?;
     // Some volumes refuse to sync a directory; the synced files and marker still stand.
@@ -687,16 +771,29 @@ fn link_stays_inside(relative: &Path, target: &str) -> bool {
 /// was checked, and one over another entry would replace it; both are refused.
 #[cfg(unix)]
 fn restore_link(staging: &Path, relative: &Path, target: &str) -> Result<(), InstallError> {
-    let is_link = |path: &Path| path.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink());
+    let is_link = |path: &Path| {
+        path.symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+    };
     let path = staging.join(relative);
-    if relative.ancestors().skip(1).any(|ancestor| is_link(&staging.join(ancestor))) {
+    if relative
+        .ancestors()
+        .skip(1)
+        .any(|ancestor| is_link(&staging.join(ancestor)))
+    {
         return Err(InstallError::BadArchive {
-            detail: format!("symlink entry {} is inside another symlink", relative.display()),
+            detail: format!(
+                "symlink entry {} is inside another symlink",
+                relative.display()
+            ),
         });
     }
     if path.symlink_metadata().is_ok() {
         return Err(InstallError::BadArchive {
-            detail: format!("symlink entry {} replaces another entry", relative.display()),
+            detail: format!(
+                "symlink entry {} replaces another entry",
+                relative.display()
+            ),
         });
     }
     if let Some(parent) = path.parent() {
@@ -709,7 +806,9 @@ fn restore_link(staging: &Path, relative: &Path, target: &str) -> Result<(), Ins
 /// Engines for this platform carry no symlinks; one would otherwise become a regular file.
 #[cfg(not(unix))]
 fn restore_link(_staging: &Path, relative: &Path, _target: &str) -> Result<(), InstallError> {
-    Err(InstallError::BadArchive { detail: format!("symlink entry {}", relative.display()) })
+    Err(InstallError::BadArchive {
+        detail: format!("symlink entry {}", relative.display()),
+    })
 }
 
 fn safe_relative(name: &str) -> Option<PathBuf> {
@@ -769,13 +868,17 @@ pub async fn download(
     let platform = platform_key().ok_or_else(|| InstallError::Unsupported {
         platform: std::env::consts::OS.to_string(),
     })?;
-    let network = |error: reqwest::Error| InstallError::Network { detail: error.to_string() };
+    let network = |error: reqwest::Error| InstallError::Network {
+        detail: error.to_string(),
+    };
     let url = manifest_url();
     let manifest = client.get(&url).send().await.map_err(network)?;
     // No manifest at the pinned release means no engine is published for this build yet; that
     // is not a connection problem, and telling the user to check the connection misleads them.
     if manifest.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(InstallError::Unsupported { platform: platform.to_string() });
+        return Err(InstallError::Unsupported {
+            platform: platform.to_string(),
+        });
     }
     let manifest = manifest
         .error_for_status()
@@ -783,11 +886,20 @@ pub async fn download(
         .bytes()
         .await
         .map_err(network)?;
-    let signature = client.get(format!("{url}.sig")).send().await.map_err(network)?;
+    let signature = client
+        .get(format!("{url}.sig"))
+        .send()
+        .await
+        .map_err(network)?;
     if signature.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(InstallError::Unsigned);
     }
-    let signature = signature.error_for_status().map_err(network)?.text().await.map_err(network)?;
+    let signature = signature
+        .error_for_status()
+        .map_err(network)?
+        .text()
+        .await
+        .map_err(network)?;
     let manifest = verify_manifest(&manifest, &signature, &trusted_keys())?;
     let artifact = select_artifact(&manifest, platform)?;
     let response = client
@@ -822,7 +934,8 @@ pub struct EngineFallbackNotice {
     pub message: String,
 }
 
-static FALLBACKS: LazyLock<Mutex<HashMap<String, EngineFallbackNotice>>> = LazyLock::new(Default::default);
+static FALLBACKS: LazyLock<Mutex<HashMap<String, EngineFallbackNotice>>> =
+    LazyLock::new(Default::default);
 
 /// Remembers that `browser_id` fell back, until its pane takes the notice.
 pub fn record_fallback(browser_id: &str, message: &str) -> EngineFallbackNotice {
@@ -830,7 +943,9 @@ pub fn record_fallback(browser_id: &str, message: &str) -> EngineFallbackNotice 
         browser_id: browser_id.to_string(),
         message: message.to_string(),
     };
-    FALLBACKS.lock().insert(browser_id.to_string(), notice.clone());
+    FALLBACKS
+        .lock()
+        .insert(browser_id.to_string(), notice.clone());
     notice
 }
 
@@ -858,7 +973,10 @@ mod tests {
     }
 
     fn sha_of(bytes: &[u8]) -> String {
-        Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
 
     fn artifact_for(bytes: &[u8]) -> Artifact {
@@ -898,7 +1016,8 @@ mod tests {
     fn a_manifest_signed_by_a_trusted_key_is_accepted() {
         let key = SigningKey::from_bytes(&[7; 32]);
         let manifest = manifest_json();
-        let parsed = verify_manifest(&manifest, &signed(&manifest, &key), &[key.verifying_key()]).expect("verified");
+        let parsed = verify_manifest(&manifest, &signed(&manifest, &key), &[key.verifying_key()])
+            .expect("verified");
         assert_eq!(parsed.version, ENGINE_VERSION);
         assert!(parsed.platforms.contains_key("macos-aarch64"));
     }
@@ -910,9 +1029,18 @@ mod tests {
         let manifest = manifest_json();
         let signature = signed(&manifest, &key);
         let trusted = [key.verifying_key()];
-        assert_eq!(verify_manifest(&manifest, "", &trusted), Err(InstallError::Unsigned));
-        assert_eq!(verify_manifest(&manifest, "  \n", &trusted), Err(InstallError::Unsigned));
-        assert_eq!(verify_manifest(&manifest, "not base64!", &trusted), Err(InstallError::BadSignature));
+        assert_eq!(
+            verify_manifest(&manifest, "", &trusted),
+            Err(InstallError::Unsigned)
+        );
+        assert_eq!(
+            verify_manifest(&manifest, "  \n", &trusted),
+            Err(InstallError::Unsigned)
+        );
+        assert_eq!(
+            verify_manifest(&manifest, "not base64!", &trusted),
+            Err(InstallError::BadSignature)
+        );
         assert_eq!(
             verify_manifest(&manifest, &signed(&manifest, &other), &trusted),
             Err(InstallError::BadSignature)
@@ -920,8 +1048,14 @@ mod tests {
         let mut tampered = manifest.clone();
         let at = tampered.len() - 3;
         tampered[at] = b'2';
-        assert_eq!(verify_manifest(&tampered, &signature, &trusted), Err(InstallError::BadSignature));
-        assert_eq!(verify_manifest(&manifest, &signature, &[]), Err(InstallError::BadSignature));
+        assert_eq!(
+            verify_manifest(&tampered, &signature, &trusted),
+            Err(InstallError::BadSignature)
+        );
+        assert_eq!(
+            verify_manifest(&manifest, &signature, &[]),
+            Err(InstallError::BadSignature)
+        );
     }
 
     #[test]
@@ -938,7 +1072,10 @@ mod tests {
     fn the_shipped_release_key_parses() {
         assert!(!TRUSTED_MANIFEST_KEYS.is_empty());
         for encoded in TRUSTED_MANIFEST_KEYS {
-            assert!(parse_public_key(encoded).is_some(), "{encoded} is not an ed25519 public key");
+            assert!(
+                parse_public_key(encoded).is_some(),
+                "{encoded} is not an ed25519 public key"
+            );
         }
     }
 
@@ -949,14 +1086,25 @@ mod tests {
         // against the compiled-in public key only.
         let manifest = include_bytes!("fixtures/engine-release/manifest.json");
         let signature = include_str!("fixtures/engine-release/manifest.json.sig");
-        let shipped: Vec<VerifyingKey> = TRUSTED_MANIFEST_KEYS.iter().filter_map(|key| parse_public_key(key)).collect();
-        let parsed = verify_manifest(manifest, signature, &shipped).expect("release signature verifies");
+        let shipped: Vec<VerifyingKey> = TRUSTED_MANIFEST_KEYS
+            .iter()
+            .filter_map(|key| parse_public_key(key))
+            .collect();
+        let parsed =
+            verify_manifest(manifest, signature, &shipped).expect("release signature verifies");
         // The fixture is a published engine's manifest; it may predate this build's engine.
-        assert!(SUPPORTED_ENGINE_VERSIONS.contains(&parsed.version.as_str()), "{}", parsed.version);
+        assert!(
+            SUPPORTED_ENGINE_VERSIONS.contains(&parsed.version.as_str()),
+            "{}",
+            parsed.version
+        );
         assert!(!parsed.platforms.is_empty());
         let mut tampered = manifest.to_vec();
         tampered.push(b'\n');
-        assert_eq!(verify_manifest(&tampered, signature, &shipped), Err(InstallError::BadSignature));
+        assert_eq!(
+            verify_manifest(&tampered, signature, &shipped),
+            Err(InstallError::BadSignature)
+        );
     }
 
     #[test]
@@ -966,11 +1114,20 @@ mod tests {
         assert_eq!(verify(&bytes, &artifact), Ok(()));
         let mut flipped = bytes.clone();
         flipped[0] ^= 1;
-        assert_eq!(verify(&flipped, &artifact), Err(InstallError::ChecksumMismatch));
-        assert!(matches!(verify(&bytes[1..], &artifact), Err(InstallError::Partial { .. })));
+        assert_eq!(
+            verify(&flipped, &artifact),
+            Err(InstallError::ChecksumMismatch)
+        );
+        assert!(matches!(
+            verify(&bytes[1..], &artifact),
+            Err(InstallError::Partial { .. })
+        ));
         let mut longer = bytes.clone();
         longer.push(0);
-        assert!(matches!(verify(&longer, &artifact), Err(InstallError::Oversized { .. })));
+        assert!(matches!(
+            verify(&longer, &artifact),
+            Err(InstallError::Oversized { .. })
+        ));
     }
 
     #[test]
@@ -982,21 +1139,43 @@ mod tests {
         assert_eq!(verify_file(&path, &artifact_for(&bytes)), Ok(()));
         let mut other = bytes.clone();
         other[150_000] = 6;
-        assert_eq!(verify_file(&path, &artifact_for(&other)), Err(InstallError::ChecksumMismatch));
+        assert_eq!(
+            verify_file(&path, &artifact_for(&other)),
+            Err(InstallError::ChecksumMismatch)
+        );
     }
 
     #[test]
-    fn only_engines_since_ferryx_2_paint_off_screen() {
-        assert!(!supports_offscreen(Path::new("/data/browser-engine/156.2.0-ferryx.1_0123456789ab")));
-        assert!(!supports_offscreen(Path::new("/data/browser-engine/156.2.0-ferryx.1")));
-        assert!(supports_offscreen(Path::new("/data/browser-engine/156.2.0-ferryx.2_0123456789ab")));
-        assert!(supports_offscreen(Path::new("/home/dev/ferryx/target/engine")));
+    fn only_engines_built_with_off_screen_tabs_paint_off_screen() {
+        assert!(!supports_offscreen(Path::new(
+            "/data/browser-engine/156.2.0-ferryx.1_0123456789ab"
+        )));
+        assert!(!supports_offscreen(Path::new(
+            "/data/browser-engine/156.2.0-ferryx.1"
+        )));
+        // ferryx.2 paints off screen on Linux only; ferryx.3 everywhere.
+        assert_eq!(
+            supports_offscreen(Path::new(
+                "/data/browser-engine/156.2.0-ferryx.2_0123456789ab"
+            )),
+            cfg!(target_os = "linux")
+        );
+        assert!(supports_offscreen(Path::new(
+            "/data/browser-engine/156.2.0-ferryx.3_0123456789ab"
+        )));
+        assert!(supports_offscreen(Path::new(
+            "/home/dev/ferryx/target/engine"
+        )));
     }
 
     #[test]
     fn an_engine_this_session_cannot_run_is_reported_inactive() {
-        let installed =
-            EngineStatus::Installed { version: ENGINE_VERSION.into(), previous: None, inactive: None, inactive_detail: None };
+        let installed = EngineStatus::Installed {
+            version: ENGINE_VERSION.into(),
+            previous: None,
+            inactive: None,
+            inactive_detail: None,
+        };
         assert_eq!(
             serde_json::to_value(&installed).expect("json"),
             serde_json::json!({ "state": "installed", "version": ENGINE_VERSION, "previous": null })
@@ -1009,7 +1188,10 @@ mod tests {
         // A typed cause rides along without changing the token the UI branches on.
         let detailed = mark_inactive(
             installed.clone(),
-            Some(Inactive { reason: "wayland-session", detail: Some("no-wp-viewporter") }),
+            Some(Inactive {
+                reason: "wayland-session",
+                detail: Some("no-wp-viewporter"),
+            }),
         );
         assert_eq!(
             serde_json::to_value(&detailed).expect("json"),
@@ -1023,7 +1205,10 @@ mod tests {
         );
         assert_eq!(mark_inactive(installed.clone(), None), installed);
         assert_eq!(
-            mark_inactive(EngineStatus::NotInstalled, Some(Inactive::new("wayland-session"))),
+            mark_inactive(
+                EngineStatus::NotInstalled,
+                Some(Inactive::new("wayland-session"))
+            ),
             EngineStatus::NotInstalled
         );
     }
@@ -1045,7 +1230,9 @@ mod tests {
         assert!(select_artifact(&current, "windows-x86_64").is_ok());
         assert_eq!(
             select_artifact(&current, "linux-x86_64"),
-            Err(InstallError::Unsupported { platform: "linux-x86_64".into() })
+            Err(InstallError::Unsupported {
+                platform: "linux-x86_64".into()
+            })
         );
     }
 
@@ -1055,7 +1242,10 @@ mod tests {
         futures_util::stream::iter(
             parts
                 .into_iter()
-                .map(|part| part.map(|text| bytes::Bytes::from_static(text.as_bytes())).map_err(str::to_string))
+                .map(|part| {
+                    part.map(|text| bytes::Bytes::from_static(text.as_bytes()))
+                        .map_err(str::to_string)
+                })
                 .collect::<Vec<_>>(),
         )
     }
@@ -1064,9 +1254,14 @@ mod tests {
     async fn a_complete_download_is_written_and_verified() {
         let artifact = artifact_for(b"hello world");
         let mut out = Vec::new();
-        copy_checked(chunks(vec![Ok("hello "), Ok("world")]), &mut out, &artifact, &mut |_, _| {})
-            .await
-            .expect("copied");
+        copy_checked(
+            chunks(vec![Ok("hello "), Ok("world")]),
+            &mut out,
+            &artifact,
+            &mut |_, _| {},
+        )
+        .await
+        .expect("copied");
         assert_eq!(out, b"hello world");
     }
 
@@ -1103,14 +1298,31 @@ mod tests {
         let artifact = artifact_for(b"hello world");
         let mut out = Vec::new();
         assert_eq!(
-            copy_checked(chunks(vec![Ok("hello "), Err("connection reset")]), &mut out, &artifact, &mut |_, _| {})
-                .await,
-            Err(InstallError::Partial { expected: 11, received: 6 })
+            copy_checked(
+                chunks(vec![Ok("hello "), Err("connection reset")]),
+                &mut out,
+                &artifact,
+                &mut |_, _| {}
+            )
+            .await,
+            Err(InstallError::Partial {
+                expected: 11,
+                received: 6
+            })
         );
         let mut out = Vec::new();
         assert_eq!(
-            copy_checked(chunks(vec![Ok("hello")]), &mut out, &artifact, &mut |_, _| {}).await,
-            Err(InstallError::Partial { expected: 11, received: 5 })
+            copy_checked(
+                chunks(vec![Ok("hello")]),
+                &mut out,
+                &artifact,
+                &mut |_, _| {}
+            )
+            .await,
+            Err(InstallError::Partial {
+                expected: 11,
+                received: 5
+            })
         );
     }
 
@@ -1119,12 +1331,24 @@ mod tests {
         let artifact = artifact_for(b"hello world");
         let mut out = Vec::new();
         assert_eq!(
-            copy_checked(chunks(vec![Ok("hello World")]), &mut out, &artifact, &mut |_, _| {}).await,
+            copy_checked(
+                chunks(vec![Ok("hello World")]),
+                &mut out,
+                &artifact,
+                &mut |_, _| {}
+            )
+            .await,
             Err(InstallError::ChecksumMismatch)
         );
         let mut out = Vec::new();
         assert_eq!(
-            copy_checked(chunks(vec![Ok("hello world"), Ok("!")]), &mut out, &artifact, &mut |_, _| {}).await,
+            copy_checked(
+                chunks(vec![Ok("hello world"), Ok("!")]),
+                &mut out,
+                &artifact,
+                &mut |_, _| {}
+            )
+            .await,
             Err(InstallError::Oversized { expected: 11 })
         );
     }
@@ -1140,10 +1364,16 @@ mod tests {
         ) -> std::task::Poll<std::io::Result<usize>> {
             std::task::Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::StorageFull)))
         }
-        fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
             std::task::Poll::Ready(Ok(()))
         }
-        fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
             std::task::Poll::Ready(Ok(()))
         }
     }
@@ -1152,20 +1382,37 @@ mod tests {
     async fn a_full_disk_is_reported_as_disk_full() {
         let artifact = artifact_for(b"hello world");
         assert!(matches!(
-            copy_checked(chunks(vec![Ok("hello world")]), &mut FullDisk, &artifact, &mut |_, _| {}).await,
+            copy_checked(
+                chunks(vec![Ok("hello world")]),
+                &mut FullDisk,
+                &artifact,
+                &mut |_, _| {}
+            )
+            .await,
             Err(InstallError::DiskFull { .. })
         ));
         #[cfg(unix)]
-        assert!(is_disk_full(&std::io::Error::from_raw_os_error(libc::ENOSPC)));
+        assert!(is_disk_full(&std::io::Error::from_raw_os_error(
+            libc::ENOSPC
+        )));
         #[cfg(windows)]
         assert!(is_disk_full(&std::io::Error::from_raw_os_error(112)));
-        assert!(!is_disk_full(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+        assert!(!is_disk_full(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
     }
 
     #[test]
     fn install_errors_serialize_with_a_reason_tag() {
-        let value = serde_json::to_value(InstallError::Partial { expected: 9, received: 3 }).expect("json");
-        assert_eq!(value, serde_json::json!({ "reason": "partial", "expected": 9, "received": 3 }));
+        let value = serde_json::to_value(InstallError::Partial {
+            expected: 9,
+            received: 3,
+        })
+        .expect("json");
+        assert_eq!(
+            value,
+            serde_json::json!({ "reason": "partial", "expected": 9, "received": 3 })
+        );
         let value = serde_json::to_value(InstallError::BadSignature).expect("json");
         assert_eq!(value, serde_json::json!({ "reason": "badSignature" }));
     }
@@ -1176,9 +1423,16 @@ mod tests {
         let bytes = zip_of(&[("engine.exe", b"bin"), ("locales/en-US.pak", b"pak")]);
         let dir = unpack(&bytes, data.path(), "engine.exe").expect("unpack");
         assert_eq!(dir, install_dir(data.path()));
-        assert_eq!(std::fs::read(dir.join("locales/en-US.pak")).expect("pak"), b"pak");
+        assert_eq!(
+            std::fs::read(dir.join("locales/en-US.pak")).expect("pak"),
+            b"pak"
+        );
         assert!(dir.join(COMPLETE_MARKER).is_file());
-        assert!(leftovers(data.path()).is_empty(), "{:?}", leftovers(data.path()));
+        assert!(
+            leftovers(data.path()).is_empty(),
+            "{:?}",
+            leftovers(data.path())
+        );
         assert_eq!(
             status_for_any_platform(data.path(), "engine.exe"),
             Some((ENGINE_VERSION.to_string(), None))
@@ -1188,7 +1442,10 @@ mod tests {
     /// `status` reports `Unsupported` on platforms without a build; tests check the install.
     fn status_for_any_platform(data: &Path, executable: &str) -> Option<(String, Option<String>)> {
         let active = active_dir(data).filter(|dir| dir.join(executable).is_file())?;
-        Some((dir_version(&active), rollback_target(data, executable).map(|dir| dir_version(&dir))))
+        Some((
+            dir_version(&active),
+            rollback_target(data, executable).map(|dir| dir_version(&dir)),
+        ))
     }
 
     #[test]
@@ -1200,9 +1457,16 @@ mod tests {
         std::fs::remove_file(dir.join(COMPLETE_MARKER)).expect("unmark");
         let again = unpack(&bytes, data.path(), "engine.exe").expect("again");
         assert_eq!(again, dir);
-        assert_eq!(std::fs::read(dir.join("locales/en-US.pak")).expect("pak"), b"pak");
+        assert_eq!(
+            std::fs::read(dir.join("locales/en-US.pak")).expect("pak"),
+            b"pak"
+        );
         assert!(dir.join(COMPLETE_MARKER).is_file());
-        assert!(leftovers(data.path()).is_empty(), "{:?}", leftovers(data.path()));
+        assert!(
+            leftovers(data.path()).is_empty(),
+            "{:?}",
+            leftovers(data.path())
+        );
     }
 
     /// A zip with `links` (name, target) first, then `files` and an `engine.exe`.
@@ -1244,9 +1508,16 @@ mod tests {
         let bytes = zip_with_links(&[("Versions/Current", "A")], &[("Versions/A/x", b"x")]);
         let dir = unpack(&bytes, data.path(), "engine.exe").expect("unpack");
         let link = dir.join("Versions/Current");
-        assert!(link.symlink_metadata().expect("link").file_type().is_symlink());
+        assert!(link
+            .symlink_metadata()
+            .expect("link")
+            .file_type()
+            .is_symlink());
         assert_eq!(std::fs::read_link(&link).expect("target"), Path::new("A"));
-        assert_eq!(std::fs::read(link.join("x")).expect("through the link"), b"x");
+        assert_eq!(
+            std::fs::read(link.join("x")).expect("through the link"),
+            b"x"
+        );
     }
 
     #[cfg(unix)]
@@ -1273,12 +1544,17 @@ mod tests {
         let bytes = zip_with_links(&[("lib", "A")], &[("A/keep", b"k"), ("lib/x", b"x")]);
         assert_eq!(
             unpack(&bytes, data.path(), "engine.exe"),
-            Err(InstallError::BadArchive { detail: "symlink entry lib replaces another entry".into() })
+            Err(InstallError::BadArchive {
+                detail: "symlink entry lib replaces another entry".into()
+            })
         );
         assert_nothing_installed(data.path());
 
         let data = tempfile::tempdir().expect("tempdir");
-        let bytes = zip_with_links(&[("Versions", "real"), ("Versions/Current", "B")], &[("real/B/x", b"x")]);
+        let bytes = zip_with_links(
+            &[("Versions", "real"), ("Versions/Current", "B")],
+            &[("real/B/x", b"x")],
+        );
         assert_eq!(
             unpack(&bytes, data.path(), "engine.exe"),
             Err(InstallError::BadArchive {
@@ -1313,16 +1589,23 @@ mod tests {
         let incomplete = zip_of(&[("readme.txt", b"x")]);
         assert_eq!(
             unpack(&incomplete, data.path(), "engine.exe"),
-            Err(InstallError::MissingExecutable { executable: "engine.exe".into() })
+            Err(InstallError::MissingExecutable {
+                executable: "engine.exe".into()
+            })
         );
         assert_eq!(active_dir(data.path()), None);
-        assert!(leftovers(data.path()).is_empty(), "{:?}", leftovers(data.path()));
+        assert!(
+            leftovers(data.path()).is_empty(),
+            "{:?}",
+            leftovers(data.path())
+        );
     }
 
     #[test]
     fn a_failed_install_keeps_the_active_engine() {
         let data = tempfile::tempdir().expect("tempdir");
-        let good = unpack(&zip_of(&[("engine.exe", b"v1")]), data.path(), "engine.exe").expect("first");
+        let good =
+            unpack(&zip_of(&[("engine.exe", b"v1")]), data.path(), "engine.exe").expect("first");
         assert!(unpack(b"not a zip", data.path(), "engine.exe").is_err());
         assert_eq!(active_dir(data.path()), Some(good.clone()));
         assert_eq!(std::fs::read(good.join("engine.exe")).expect("exe"), b"v1");
@@ -1331,34 +1614,58 @@ mod tests {
     #[test]
     fn installs_keep_one_previous_engine_and_roll_back_to_it() {
         let data = tempfile::tempdir().expect("tempdir");
-        let first = unpack(&zip_of(&[("engine.exe", b"v1")]), data.path(), "engine.exe").expect("v1");
-        let second = unpack(&zip_of(&[("engine.exe", b"v2")]), data.path(), "engine.exe").expect("v2");
+        let first =
+            unpack(&zip_of(&[("engine.exe", b"v1")]), data.path(), "engine.exe").expect("v1");
+        let second =
+            unpack(&zip_of(&[("engine.exe", b"v2")]), data.path(), "engine.exe").expect("v2");
         assert_ne!(first, second);
         assert_eq!(active_dir(data.path()), Some(second.clone()));
-        assert_eq!(rollback_target(data.path(), "engine.exe"), Some(first.clone()));
-        let third = unpack(&zip_of(&[("engine.exe", b"v3")]), data.path(), "engine.exe").expect("v3");
+        assert_eq!(
+            rollback_target(data.path(), "engine.exe"),
+            Some(first.clone())
+        );
+        let third =
+            unpack(&zip_of(&[("engine.exe", b"v3")]), data.path(), "engine.exe").expect("v3");
         assert!(!first.exists(), "the engine two installs back is removed");
         assert!(second.exists() && third.exists());
 
         rollback(data.path(), "engine.exe").expect("rollback");
         assert_eq!(active_dir(data.path()), Some(second.clone()));
-        assert_eq!(rollback_target(data.path(), "engine.exe"), Some(third.clone()));
-        assert_eq!(std::fs::read(install_dir(data.path()).join("engine.exe")).expect("exe"), b"v2");
+        assert_eq!(
+            rollback_target(data.path(), "engine.exe"),
+            Some(third.clone())
+        );
+        assert_eq!(
+            std::fs::read(install_dir(data.path()).join("engine.exe")).expect("exe"),
+            b"v2"
+        );
     }
 
     #[test]
     fn rollback_needs_a_complete_supported_earlier_engine() {
         let data = tempfile::tempdir().expect("tempdir");
-        assert_eq!(rollback(data.path(), "engine.exe"), Err(InstallError::NoRollback));
+        assert_eq!(
+            rollback(data.path(), "engine.exe"),
+            Err(InstallError::NoRollback)
+        );
         unpack(&zip_of(&[("engine.exe", b"v1")]), data.path(), "engine.exe").expect("v1");
-        assert_eq!(rollback(data.path(), "engine.exe"), Err(InstallError::NoRollback));
+        assert_eq!(
+            rollback(data.path(), "engine.exe"),
+            Err(InstallError::NoRollback)
+        );
         let root = engine_root(data.path());
         std::fs::create_dir_all(root.join("1.0.0_aaaaaaaaaaaa")).expect("old dir");
         std::fs::write(root.join("1.0.0_aaaaaaaaaaaa/engine.exe"), b"old").expect("old exe");
         std::fs::write(root.join(PREVIOUS_POINTER), "1.0.0_aaaaaaaaaaaa").expect("pointer");
-        assert_eq!(rollback(data.path(), "engine.exe"), Err(InstallError::NoRollback));
+        assert_eq!(
+            rollback(data.path(), "engine.exe"),
+            Err(InstallError::NoRollback)
+        );
         std::fs::write(root.join(PREVIOUS_POINTER), "../escape").expect("pointer");
-        assert_eq!(rollback(data.path(), "engine.exe"), Err(InstallError::NoRollback));
+        assert_eq!(
+            rollback(data.path(), "engine.exe"),
+            Err(InstallError::NoRollback)
+        );
     }
 
     #[test]
@@ -1368,7 +1675,12 @@ mod tests {
         std::fs::create_dir_all(&legacy).expect("legacy");
         std::fs::write(legacy.join("engine.exe"), b"legacy").expect("exe");
         assert_eq!(active_dir(data.path()), Some(legacy.clone()));
-        let new = unpack(&zip_of(&[("engine.exe", b"new")]), data.path(), "engine.exe").expect("new");
+        let new = unpack(
+            &zip_of(&[("engine.exe", b"new")]),
+            data.path(),
+            "engine.exe",
+        )
+        .expect("new");
         assert_eq!(active_dir(data.path()), Some(new));
         assert_eq!(rollback_target(data.path(), "engine.exe"), Some(legacy));
     }
@@ -1386,13 +1698,18 @@ mod tests {
     #[test]
     fn leftovers_of_an_interrupted_install_are_cleaned() {
         let data = tempfile::tempdir().expect("tempdir");
-        let installed = unpack(&zip_of(&[("engine.exe", b"v1")]), data.path(), "engine.exe").expect("v1");
+        let installed =
+            unpack(&zip_of(&[("engine.exe", b"v1")]), data.path(), "engine.exe").expect("v1");
         let root = engine_root(data.path());
         std::fs::write(part_path(data.path()), b"half a zip").expect("part");
         std::fs::create_dir_all(root.join(".staging-x/sub")).expect("staging");
         std::fs::write(root.join(".active-x"), b"tmp").expect("tmp pointer");
         clean_leftovers(data.path());
-        assert!(leftovers(data.path()).is_empty(), "{:?}", leftovers(data.path()));
+        assert!(
+            leftovers(data.path()).is_empty(),
+            "{:?}",
+            leftovers(data.path())
+        );
         assert_eq!(active_dir(data.path()), Some(installed));
     }
 
@@ -1407,7 +1724,9 @@ mod tests {
     /// A server that accepts, sends `head` and then neither sends more nor closes.
     async fn stalled_server(head: &'static [u8]) -> String {
         use tokio::io::AsyncWriteExt;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
         let url = format!("http://{}/engine.zip", listener.local_addr().expect("addr"));
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.expect("accept");
@@ -1419,7 +1738,8 @@ mod tests {
 
     async fn fetch_stalled(head: &'static [u8]) -> reqwest::Result<bytes::Bytes> {
         let url = stalled_server(head).await;
-        let client = http_client(Duration::from_secs(1), Duration::from_millis(300)).expect("client");
+        let client =
+            http_client(Duration::from_secs(1), Duration::from_millis(300)).expect("client");
         let fetch = async {
             match client.get(&url).send().await {
                 Ok(response) => response.bytes().await,
@@ -1447,7 +1767,10 @@ mod tests {
     #[test]
     fn a_fallback_notice_is_taken_once() {
         record_fallback("tab-fallback-test", "engine failed");
-        assert_eq!(take_fallback("tab-fallback-test").map(|notice| notice.message), Some("engine failed".into()));
+        assert_eq!(
+            take_fallback("tab-fallback-test").map(|notice| notice.message),
+            Some("engine failed".into())
+        );
         assert_eq!(take_fallback("tab-fallback-test"), None);
     }
 
@@ -1458,17 +1781,29 @@ mod tests {
         let mut out = std::io::Cursor::new(Vec::new());
         let mut writer = zip::ZipWriter::new(&mut out);
         writer
-            .start_file("engine", zip::write::SimpleFileOptions::default().unix_permissions(0o755))
+            .start_file(
+                "engine",
+                zip::write::SimpleFileOptions::default().unix_permissions(0o755),
+            )
             .expect("start entry");
         writer.write_all(b"bin").expect("write entry");
         writer
-            .start_file("data.pak", zip::write::SimpleFileOptions::default().unix_permissions(0o644))
+            .start_file(
+                "data.pak",
+                zip::write::SimpleFileOptions::default().unix_permissions(0o644),
+            )
             .expect("start entry");
         writer.write_all(b"pak").expect("write entry");
         writer.finish().expect("finish zip");
         let data = tempfile::tempdir().expect("tempdir");
         let dir = unpack(&out.into_inner(), data.path(), "engine").expect("unpack");
-        let mode = |name: &str| std::fs::metadata(dir.join(name)).expect("meta").permissions().mode() & 0o777;
+        let mode = |name: &str| {
+            std::fs::metadata(dir.join(name))
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777
+        };
         assert_eq!(mode("engine"), 0o755);
         assert_eq!(mode("data.pak"), 0o644);
     }

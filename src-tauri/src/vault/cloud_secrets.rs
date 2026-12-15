@@ -272,9 +272,16 @@ pub fn migrate_env_file(
 
     let mut wanted: BTreeMap<&'static str, Vec<(&'static str, &str)>> = BTreeMap::new();
     for key in ALLOWED_KEYS {
-        let Some(value) = parsed.get(*key) else { continue };
-        let Some(provider) = provider_for_key(key) else { continue };
-        wanted.entry(provider).or_default().push((key, value.as_str()));
+        let Some(value) = parsed.get(*key) else {
+            continue;
+        };
+        let Some(provider) = provider_for_key(key) else {
+            continue;
+        };
+        wanted
+            .entry(provider)
+            .or_default()
+            .push((key, value.as_str()));
     }
 
     let existing = broker
@@ -321,7 +328,11 @@ pub fn migrate_env_file(
                         .iter()
                         .map(|(key, value)| (key.as_str(), value.clone()))
                         .collect();
-                    merged.extend(missing.iter().map(|(key, value)| (*key, (*value).to_owned())));
+                    merged.extend(
+                        missing
+                            .iter()
+                            .map(|(key, value)| (*key, (*value).to_owned())),
+                    );
                     let payload = merged
                         .iter()
                         .map(|(key, value)| format!("{key}={value}"))
@@ -461,13 +472,44 @@ pub fn reveal_as_internal_principal(
     let home = crate::vault::vault_home();
     let identity_store =
         identity_store(&home).map_err(|error| CloudSecretsError::Identity(error.to_string()))?;
-    let device = device_id(&home).map_err(|error| CloudSecretsError::Identity(error.to_string()))?;
+    let device =
+        device_id(&home).map_err(|error| CloudSecretsError::Identity(error.to_string()))?;
     let identity = keyferryx_core::identity::load_for_broker(identity_store.as_ref(), device)
         .map_err(|error| CloudSecretsError::Identity(error.to_string()))?;
     let policy = internal_authorized_policy(broker)?;
     let values = reveal_with_presence(&home, &identity, presence, &policy)?;
     cache_install(values.clone());
     Ok(values)
+}
+
+/// The cached map, or one presence-gated [`reveal_as_internal_principal`] when nothing is cached.
+///
+/// # Errors
+/// Returns every [`reveal_as_internal_principal`] failure.
+pub fn cached_or_reveal(
+    broker: &Broker,
+    presence: &dyn Presence,
+) -> Result<BTreeMap<String, String>, CloudSecretsError> {
+    cached_or_reveal_with(|| reveal_as_internal_principal(broker, presence))
+}
+
+/// Runs `reveal` at most once at a time and only while the cache is empty.
+///
+/// Concurrent callers queue on one gate: the first prompts, the rest wait for it and answer from
+/// the map it cached. Without the gate every caller started its own confirmation, and macOS
+/// cancels a pending LocalAuthentication evaluation when the next one starts (`LAError` -4), so a
+/// burst of key reads cancelled each prompt before the owner could answer any of them.
+fn cached_or_reveal_with(
+    reveal: impl FnOnce() -> Result<BTreeMap<String, String>, CloudSecretsError>,
+) -> Result<BTreeMap<String, String>, CloudSecretsError> {
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _gate = GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(values) = cache_snapshot() {
+        return Ok(values);
+    }
+    reveal()
 }
 
 /// Provider statuses for the daemon's status verb.
@@ -491,9 +533,9 @@ pub fn provider_statuses_cached_or_reveal(
 /// Provider statuses computed from the vault, revealing values once.
 ///
 /// This is the daemon-side entry the owner dispatch calls for `cloud.provider_status` and after
-/// `cloud.migrate_secrets`. It reads with [`reveal_as_internal_principal`] and publishes the map
-/// to the cache, so a later synchronous [`crate::cloud_host::secrets::load_var`] in this process
-/// answers from the vault instead of the file.
+/// `cloud.migrate_secrets`. It reads with [`cached_or_reveal`], which publishes the map to the
+/// cache, so a later synchronous [`crate::cloud_host::secrets::load_var`] in this process answers
+/// from the vault instead of the file.
 ///
 /// # Errors
 /// Returns every [`reveal_as_internal_principal`] failure, so a denied prompt surfaces as a refusal
@@ -502,7 +544,7 @@ pub fn provider_statuses_from_vault(
     broker: &Broker,
     presence: &dyn Presence,
 ) -> Result<Vec<crate::cloud_host::secrets::ProviderStatus>, CloudSecretsError> {
-    let values = reveal_as_internal_principal(broker, presence)?;
+    let values = cached_or_reveal(broker, presence)?;
     Ok(crate::cloud_host::secrets::provider_statuses_with(|key| {
         values.get(key).cloned()
     }))
@@ -591,13 +633,18 @@ pub fn set_provider_key(
 pub fn provider_statuses_from_sources() -> Vec<crate::cloud_host::secrets::ProviderStatus> {
     let file = secrets_file_path();
     crate::cloud_host::secrets::provider_statuses_with(|key| {
-        cached(key).or_else(|| file.as_deref().and_then(|path| crate::cloud_host::secrets::load_var_from(path, key)))
+        cached(key).or_else(|| {
+            file.as_deref()
+                .and_then(|path| crate::cloud_host::secrets::load_var_from(path, key))
+        })
     })
 }
 
 /// Adds one provider's payload to the cache without dropping providers already revealed.
 pub fn merge_into_cache(payload: &BTreeMap<String, String>) {
-    let mut guard = cache().write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = cache()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let values = guard.get_or_insert_with(BTreeMap::new);
     for (key, value) in payload {
         values.insert(key.clone(), value.clone());
@@ -606,12 +653,16 @@ pub fn merge_into_cache(payload: &BTreeMap<String, String>) {
 
 /// Publishes revealed values to the synchronous `load_var` path.
 pub fn cache_install(values: BTreeMap<String, String>) {
-    *cache().write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(values);
+    *cache()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(values);
 }
 
 /// Drops the cached values, so a later read falls back to the env file.
 pub fn cache_clear() {
-    *cache().write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    *cache()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// One cached value, without touching the store or prompting.
@@ -631,6 +682,13 @@ pub fn cache_is_populated() -> bool {
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .is_some()
+}
+
+fn cache_snapshot() -> Option<BTreeMap<String, String>> {
+    cache()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 fn cache() -> &'static RwLock<Option<BTreeMap<String, String>>> {

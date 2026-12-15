@@ -43,7 +43,10 @@ pub struct ChildContext {
 impl ChildContext {
     /// The name a notice calls the child.
     fn notice_name(&self) -> &str {
-        self.name.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or("a child pane")
+        self.name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or("a child pane")
     }
 }
 
@@ -92,7 +95,9 @@ pub struct ParentWatchConfig {
 impl Default for ParentWatchConfig {
     fn default() -> Self {
         let secs = ferryx_hub::supervisor::health::DEFAULT_STALL_SECS;
-        Self { stall_after_ms: secs.saturating_mul(1000) }
+        Self {
+            stall_after_ms: secs.saturating_mul(1000),
+        }
     }
 }
 
@@ -127,7 +132,11 @@ pub struct ParentWatcher {
 
 impl ParentWatcher {
     pub fn new(config: ParentWatchConfig) -> Self {
-        Self { config, children: HashMap::new(), gone_parents: HashSet::new() }
+        Self {
+            config,
+            children: HashMap::new(),
+            gone_parents: HashSet::new(),
+        }
     }
 
     pub fn config(&self) -> ParentWatchConfig {
@@ -168,7 +177,10 @@ impl ParentWatcher {
                 .unwrap_or("waiting for your answer");
             due.push((
                 episode,
-                format!("{PARENT_NOTICE_TAG} {} needs input: {reason}", context.notice_name()),
+                format!(
+                    "{PARENT_NOTICE_TAG} {} needs input: {reason}",
+                    context.notice_name()
+                ),
             ));
         }
         if let Some(episode) = stall {
@@ -185,7 +197,10 @@ impl ParentWatcher {
         let watch = self
             .children
             .entry(reading.session_id.clone())
-            .or_insert_with(|| ChildWatch { parent: context.parent.clone(), ..ChildWatch::default() });
+            .or_insert_with(|| ChildWatch {
+                parent: context.parent.clone(),
+                ..ChildWatch::default()
+            });
         watch.parent = context.parent.clone();
         watch.name = context.name.clone();
         watch.reason = context.reason.clone();
@@ -238,7 +253,8 @@ impl ParentWatcher {
         match presence {
             ParentPresence::Gone => {
                 self.gone_parents.insert(parent_session_id.to_string());
-                self.children.retain(|_, watch| watch.parent != parent_session_id);
+                self.children
+                    .retain(|_, watch| watch.parent != parent_session_id);
                 return Vec::new();
             }
             ParentPresence::Working => return Vec::new(),
@@ -258,7 +274,10 @@ impl ParentWatcher {
                 watch.pending.clear();
             }
             while let Some(notice) = watch.pending.pop_front() {
-                due.push(ParentNotice { child_session_id: session_id.clone(), ..notice });
+                due.push(ParentNotice {
+                    child_session_id: session_id.clone(),
+                    ..notice
+                });
             }
             watch.queued_at_ms = None;
         }
@@ -303,7 +322,11 @@ pub struct ChildFacts {
 
 impl ChildFacts {
     fn context(&self) -> ChildContext {
-        ChildContext { parent: self.parent.clone(), name: self.name.clone(), reason: self.reason.clone() }
+        ChildContext {
+            parent: self.parent.clone(),
+            name: self.name.clone(),
+            reason: self.reason.clone(),
+        }
     }
 }
 
@@ -319,7 +342,10 @@ pub struct ParentWatchDriver {
 
 impl ParentWatchDriver {
     pub fn new(config: ParentWatchConfig, source: Arc<dyn WatchSource>) -> Self {
-        Self { watcher: ParentWatcher::new(config), source }
+        Self {
+            watcher: ParentWatcher::new(config),
+            source,
+        }
     }
 
     pub fn watcher(&self) -> &ParentWatcher {
@@ -406,7 +432,9 @@ mod tests {
     }
 
     fn watcher() -> ParentWatcher {
-        ParentWatcher::new(ParentWatchConfig { stall_after_ms: 300_000 })
+        ParentWatcher::new(ParentWatchConfig {
+            stall_after_ms: 300_000,
+        })
     }
 
     #[test]
@@ -418,7 +446,11 @@ mod tests {
 
         watch.observe_child(&context(), &reading, clock.now_ms);
         let due = watch.observe_parent("parent-1", ParentPresence::Idle, clock.now_ms);
-        assert_eq!(due.len(), 1, "an idle parent hears about the block on the same tick");
+        assert_eq!(
+            due.len(),
+            1,
+            "an idle parent hears about the block on the same tick"
+        );
         assert_eq!(due[0].text, "[ferryx] worker needs input: which branch?");
         assert_eq!(due[0].child_session_id, "child-1");
         assert_eq!(due[0].parent_session_id, "parent-1");
@@ -427,7 +459,9 @@ mod tests {
         for _ in 0..5 {
             let now = clock.advance_ms(5_000);
             watch.observe_child(&context(), &reading, now);
-            assert!(watch.observe_parent("parent-1", ParentPresence::Idle, now).is_empty());
+            assert!(watch
+                .observe_parent("parent-1", ParentPresence::Idle, now)
+                .is_empty());
         }
     }
 
@@ -438,7 +472,12 @@ mod tests {
         let mut reading = child_reading(AgentControlState::Blocked, AgentStateSource::Provider);
         reading.prompt_id = Some("p1".into());
         watch.observe_child(&context(), &reading, clock.now_ms);
-        assert_eq!(watch.observe_parent("parent-1", ParentPresence::Idle, clock.now_ms).len(), 1);
+        assert_eq!(
+            watch
+                .observe_parent("parent-1", ParentPresence::Idle, clock.now_ms)
+                .len(),
+            1
+        );
 
         let now = clock.advance_ms(10_000);
         reading.prompt_id = Some("p2".into());
@@ -457,7 +496,9 @@ mod tests {
         reading.prompt_id = Some("p1".into());
         reading.read = true;
         watch.observe_child(&context(), &reading, clock.now_ms);
-        assert!(watch.observe_parent("parent-1", ParentPresence::Idle, clock.now_ms).is_empty());
+        assert!(watch
+            .observe_parent("parent-1", ParentPresence::Idle, clock.now_ms)
+            .is_empty());
     }
 
     #[test]
@@ -470,17 +511,25 @@ mod tests {
         watch.observe_child(&context(), &reading, clock.now_ms);
         let working = clock.advance_ms(1_000);
         assert!(
-            watch.observe_parent("parent-1", ParentPresence::Working, working).is_empty(),
+            watch
+                .observe_parent("parent-1", ParentPresence::Working, working)
+                .is_empty(),
             "a running parent is never interrupted"
         );
         // The block persists while the parent works.
         let still = clock.advance_ms(30_000);
         watch.observe_child(&context(), &reading, still);
-        assert!(watch.observe_parent("parent-1", ParentPresence::Working, still).is_empty());
+        assert!(watch
+            .observe_parent("parent-1", ParentPresence::Working, still)
+            .is_empty());
 
         let idle = clock.advance_ms(1_000);
         let due = watch.observe_parent("parent-1", ParentPresence::Idle, idle);
-        assert_eq!(due.len(), 1, "the held notice goes out on the first idle tick");
+        assert_eq!(
+            due.len(),
+            1,
+            "the held notice goes out on the first idle tick"
+        );
         assert_eq!(due[0].text, "[ferryx] worker needs input: which branch?");
     }
 
@@ -513,7 +562,9 @@ mod tests {
 
         let late = clock.advance_ms(PARENT_NOTICE_DEADLINE_MS + 1);
         assert!(
-            watch.observe_parent("parent-1", ParentPresence::Idle, late).is_empty(),
+            watch
+                .observe_parent("parent-1", ParentPresence::Idle, late)
+                .is_empty(),
             "a notice nobody could act on any more is not typed into the pane"
         );
     }
@@ -528,14 +579,22 @@ mod tests {
         assert_eq!(watch.watched_children(), 1);
 
         let gone = clock.advance_ms(1_000);
-        assert!(watch.observe_parent("parent-1", ParentPresence::Gone, gone).is_empty());
-        assert_eq!(watch.watched_children(), 0, "a gone parent leaves no child to watch");
+        assert!(watch
+            .observe_parent("parent-1", ParentPresence::Gone, gone)
+            .is_empty());
+        assert_eq!(
+            watch.watched_children(),
+            0,
+            "a gone parent leaves no child to watch"
+        );
 
         // The child keeps blocking; nothing is delivered and no loop starts.
         for _ in 0..3 {
             let now = clock.advance_ms(10_000);
             watch.observe_child(&context(), &reading, now);
-            assert!(watch.observe_parent("parent-1", ParentPresence::Idle, now).is_empty());
+            assert!(watch
+                .observe_parent("parent-1", ParentPresence::Idle, now)
+                .is_empty());
         }
     }
 
@@ -547,18 +606,29 @@ mod tests {
 
         // Inside the threshold: silence.
         watch.observe_child(&context(), &reading, clock.now_ms);
-        assert!(watch.observe_parent("parent-1", ParentPresence::Idle, clock.now_ms).is_empty());
+        assert!(watch
+            .observe_parent("parent-1", ParentPresence::Idle, clock.now_ms)
+            .is_empty());
 
         let past = clock.advance_ms(300_000);
         watch.observe_child(&context(), &reading, past);
         let due = watch.observe_parent("parent-1", ParentPresence::Idle, past);
-        assert_eq!(due.len(), 1, "one stall line once the screen has not moved for the threshold");
-        assert_eq!(due[0].text, "[ferryx] worker looks stalled: no screen change for 300s");
+        assert_eq!(
+            due.len(),
+            1,
+            "one stall line once the screen has not moved for the threshold"
+        );
+        assert_eq!(
+            due[0].text,
+            "[ferryx] worker looks stalled: no screen change for 300s"
+        );
 
         // The same unmoved screen never notifies twice.
         let later = clock.advance_ms(60_000);
         watch.observe_child(&context(), &reading, later);
-        assert!(watch.observe_parent("parent-1", ParentPresence::Idle, later).is_empty());
+        assert!(watch
+            .observe_parent("parent-1", ParentPresence::Idle, later)
+            .is_empty());
 
         // A moved screen that stalls again is a new episode.
         let mut moved = reading.clone();
@@ -567,7 +637,12 @@ mod tests {
         watch.observe_child(&context(), &moved, later);
         let again = clock.advance_ms(300_000);
         watch.observe_child(&context(), &moved, again);
-        assert_eq!(watch.observe_parent("parent-1", ParentPresence::Idle, again).len(), 1);
+        assert_eq!(
+            watch
+                .observe_parent("parent-1", ParentPresence::Idle, again)
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -579,7 +654,9 @@ mod tests {
         let past = clock.advance_ms(3_600_000);
         watch.observe_child(&context(), &reading, past);
         assert!(
-            watch.observe_parent("parent-1", ParentPresence::Idle, past).is_empty(),
+            watch
+                .observe_parent("parent-1", ParentPresence::Idle, past)
+                .is_empty(),
             "the observer already turns a quiet screen idle"
         );
     }
@@ -590,11 +667,18 @@ mod tests {
         let mut watch = watcher();
         let mut reading = child_reading(AgentControlState::Blocked, AgentStateSource::Screen);
         reading.prompt_id = Some("p1".into());
-        let bare = ChildContext { parent: "parent-1".into(), name: None, reason: None };
+        let bare = ChildContext {
+            parent: "parent-1".into(),
+            name: None,
+            reason: None,
+        };
         watch.observe_child(&bare, &reading, clock.now_ms);
         let due = watch.observe_parent("parent-1", ParentPresence::Idle, clock.now_ms);
         assert_eq!(due.len(), 1);
-        assert_eq!(due[0].text, "[ferryx] a child pane needs input: waiting for your answer");
+        assert_eq!(
+            due[0].text,
+            "[ferryx] a child pane needs input: waiting for your answer"
+        );
     }
 
     #[test]
@@ -603,10 +687,16 @@ mod tests {
         let mut watch = watcher();
         let mut reading = child_reading(AgentControlState::Blocked, AgentStateSource::Screen);
         reading.prompt_id = Some("p1".into());
-        let self_parent = ChildContext { parent: "child-1".into(), name: None, reason: None };
+        let self_parent = ChildContext {
+            parent: "child-1".into(),
+            name: None,
+            reason: None,
+        };
         watch.observe_child(&self_parent, &reading, clock.now_ms);
         assert_eq!(watch.watched_children(), 0);
-        assert!(watch.observe_parent("child-1", ParentPresence::Idle, clock.now_ms).is_empty());
+        assert!(watch
+            .observe_parent("child-1", ParentPresence::Idle, clock.now_ms)
+            .is_empty());
     }
 
     /// One fixed set of spawn facts, so the driver tests exercise the bus without a daemon.
@@ -646,11 +736,23 @@ mod tests {
             lease_expires_at_ms: None,
             interrupted: false,
         });
-        let source = Arc::new(FixtureSource { parent: "parent-1".into(), presence: ParentPresence::Idle });
-        let mut driver = ParentWatchDriver::new(ParentWatchConfig { stall_after_ms: 300_000 }, source);
+        let source = Arc::new(FixtureSource {
+            parent: "parent-1".into(),
+            presence: ParentPresence::Idle,
+        });
+        let mut driver = ParentWatchDriver::new(
+            ParentWatchConfig {
+                stall_after_ms: 300_000,
+            },
+            source,
+        );
 
         let due = driver.tick(&bus, clock.now_ms);
-        assert_eq!(due.len(), 1, "an idle parent hears about the block on the same tick");
+        assert_eq!(
+            due.len(),
+            1,
+            "an idle parent hears about the block on the same tick"
+        );
         assert_eq!(due[0].text, "[ferryx] worker needs input: which branch?");
 
         // A repeat tick of the same episode is silent.
@@ -675,9 +777,20 @@ mod tests {
             lease_expires_at_ms: None,
             interrupted: false,
         });
-        let source = Arc::new(FixtureSource { parent: "parent-1".into(), presence: ParentPresence::Working });
-        let mut driver = ParentWatchDriver::new(ParentWatchConfig { stall_after_ms: 300_000 }, source);
-        assert!(driver.tick(&bus, clock.now_ms).is_empty(), "a busy parent is not interrupted");
+        let source = Arc::new(FixtureSource {
+            parent: "parent-1".into(),
+            presence: ParentPresence::Working,
+        });
+        let mut driver = ParentWatchDriver::new(
+            ParentWatchConfig {
+                stall_after_ms: 300_000,
+            },
+            source,
+        );
+        assert!(
+            driver.tick(&bus, clock.now_ms).is_empty(),
+            "a busy parent is not interrupted"
+        );
     }
 
     #[test]
@@ -697,9 +810,21 @@ mod tests {
             lease_expires_at_ms: None,
             interrupted: false,
         });
-        let source = Arc::new(FixtureSource { parent: "parent-1".into(), presence: ParentPresence::Gone });
-        let mut driver = ParentWatchDriver::new(ParentWatchConfig { stall_after_ms: 300_000 }, source);
+        let source = Arc::new(FixtureSource {
+            parent: "parent-1".into(),
+            presence: ParentPresence::Gone,
+        });
+        let mut driver = ParentWatchDriver::new(
+            ParentWatchConfig {
+                stall_after_ms: 300_000,
+            },
+            source,
+        );
         assert!(driver.tick(&bus, clock.now_ms).is_empty());
-        assert_eq!(driver.watcher().watched_children(), 0, "a gone parent leaves no watch behind");
+        assert_eq!(
+            driver.watcher().watched_children(),
+            0,
+            "a gone parent leaves no watch behind"
+        );
     }
 }

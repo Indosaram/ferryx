@@ -47,7 +47,10 @@ pub enum QaPresenceError {
     #[error("presence script {0} is invalid: {1}")]
     ScriptInvalid(PathBuf, String),
     #[error("presence script belongs to run {script_run:?}, not {expected:?}")]
-    RunIdMismatch { script_run: String, expected: String },
+    RunIdMismatch {
+        script_run: String,
+        expected: String,
+    },
     #[error("presence script {0} is inside the production vault root {1}")]
     ProductionPath(PathBuf, PathBuf),
     #[error("presence script {0} could not be rewritten: {1}")]
@@ -144,8 +147,9 @@ impl QaScriptedPresence {
             }
         }
         refuse_production_path(&self.path)?;
-        let text = std::fs::read_to_string(&self.path)
-            .map_err(|error| QaPresenceError::ScriptInvalid(self.path.clone(), error.to_string()))?;
+        let text = std::fs::read_to_string(&self.path).map_err(|error| {
+            QaPresenceError::ScriptInvalid(self.path.clone(), error.to_string())
+        })?;
         serde_json::from_str(&text)
             .map_err(|error| QaPresenceError::ScriptInvalid(self.path.clone(), error.to_string()))
     }
@@ -368,7 +372,9 @@ mod tests {
 
     #[test]
     fn without_a_script_the_boundary_is_the_os_one() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         clear();
         let presence = presence_from_env().expect("no script configured is not an error");
         // A zero timeout is refused by both boundaries; the point is that this call reaches a
@@ -381,7 +387,9 @@ mod tests {
 
     #[test]
     fn a_configured_but_broken_script_refuses_instead_of_falling_back() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let script = write_script("20260101t000000z", &["approve"], 0o600);
         configured(&script.path, RUN);
         // The boundary the daemon installs for a misconfigured run denies; it never reaches the OS
@@ -400,7 +408,9 @@ mod tests {
 
     #[test]
     fn outcomes_are_consumed_in_order_and_then_fail_closed() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let script = write_script(RUN, &["approve", "deny"], 0o600);
         configured(&script.path, RUN);
         let presence = QaScriptedPresence::from_env().expect("valid script");
@@ -431,7 +441,9 @@ mod tests {
 
     #[test]
     fn a_script_for_another_run_is_refused() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let script = write_script("20260101t000000z", &["approve"], 0o600);
         configured(&script.path, RUN);
         let error = QaScriptedPresence::from_env().expect_err("run id must match");
@@ -445,7 +457,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_group_or_world_readable_script_is_refused() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let script = write_script(RUN, &["approve"], 0o644);
         configured(&script.path, RUN);
         let error = QaScriptedPresence::from_env().expect_err("0644 script must be refused");
@@ -461,7 +475,9 @@ mod tests {
     fn a_symlinked_script_is_refused() {
         use std::os::unix::fs::symlink;
 
-        let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let script = write_script(RUN, &["approve"], 0o600);
         let link = script.path.with_file_name("presence-link.json");
         symlink(&script.path, &link).expect("symlink");
@@ -476,7 +492,9 @@ mod tests {
 
     #[test]
     fn a_missing_run_id_is_refused_rather_than_defaulted() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let script = write_script(RUN, &["approve"], 0o600);
         std::env::set_var(ENV_SCRIPT, &script.path);
         std::env::remove_var(ENV_RUN_ID);
@@ -487,7 +505,9 @@ mod tests {
 
     #[test]
     fn an_unknown_outcome_is_refused() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let script = write_script(RUN, &["approved"], 0o600);
         configured(&script.path, RUN);
         let error = QaScriptedPresence::from_env().expect_err("a typo must not approve");
@@ -500,7 +520,9 @@ mod tests {
 
     #[test]
     fn a_script_inside_the_production_vault_root_is_refused() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(root) = production_roots().into_iter().next() else {
             return; // no HOME in this environment; the path predicate is still covered below
         };

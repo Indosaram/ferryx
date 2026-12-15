@@ -1,12 +1,13 @@
 use super::workspace_service::DaemonWorkspaceService;
 use crate::remote::machine_protocol::{
-    validate_shared_agent_type, validate_shared_file_rel_path, validate_shared_pane_kind,
-    validate_shared_provider_session, SharedLayout, SharedPane, SharedTab,
+    drop_retired_shared_panes, validate_shared_agent_type, validate_shared_file_rel_path,
+    validate_shared_pane_kind, validate_shared_provider_session, SharedLayout, SharedPane,
+    SharedTab,
 };
-#[path = "retained_recovery.rs"]
-mod retained_recovery;
 #[path = "predecessor_retire.rs"]
 pub(crate) mod predecessor_retire;
+#[path = "retained_recovery.rs"]
+mod retained_recovery;
 use crate::daemon::agent_state::AgentStateHub;
 use crate::daemon::protocol::{
     AgentProviderSessionKey, DaemonRemoteEvent, DaemonResponse, DaemonSessionDetails,
@@ -16,6 +17,7 @@ use crate::session::{load_session_from_path, save_session_to_path};
 use crate::terminal::{PtySessionState, TerminalService};
 use crate::worktree::WorktreeIdentity;
 use parking_lot::{Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     collections::HashMap,
     fs,
@@ -23,7 +25,6 @@ use std::{
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
 pub(crate) fn normalize_process_cwd(path: &Path) -> PathBuf {
@@ -81,7 +82,9 @@ pub(crate) fn validate_layout_workspace_id(id: &str) -> bool {
         && id == id.trim()
         && id.len() <= 128
         && !id.contains("..")
-        && !id.chars().any(|ch| ch.is_control() || ch == '/' || ch == '\\')
+        && !id
+            .chars()
+            .any(|ch| ch.is_control() || ch == '/' || ch == '\\')
 }
 
 pub(crate) fn validate_layout_tabs(tabs: &[SharedTab]) -> bool {
@@ -172,6 +175,15 @@ impl LayoutBucket {
     }
 }
 
+/// What runs a local machine session's process on this daemon (see
+/// [`DaemonSessionService::machine_process`]).
+pub(crate) enum MachineProcess {
+    /// This daemon holds the PTY master, spawned here or adopted across a rolling handover.
+    Pty(Arc<crate::terminal::PtySession>),
+    /// This daemon's keeper holds the master and serves the session's I/O.
+    Keeper,
+}
+
 /// Whether a remote (SSH) transport state still names a live target.
 ///
 /// `Connected` is live, and `Reconnecting` is the same target between redials: the helper keeps
@@ -189,11 +201,11 @@ fn ssh_transport_is_live(state: Option<crate::terminal::remote::RemoteConnection
 }
 
 #[cfg(test)]
-#[path = "session_service_machine_tests.rs"]
-mod machine_tests;
-#[cfg(test)]
 #[path = "layout_store_tests.rs"]
 mod layout_store_tests;
+#[cfg(test)]
+#[path = "session_service_machine_tests.rs"]
+mod machine_tests;
 
 pub(crate) struct SpawnOptions {
     pub worktree: Option<WorktreeIdentity>,
@@ -213,7 +225,12 @@ async fn launch_account_pane(
     workspace_id: &str,
     startup: Option<&TerminalStartup>,
 ) -> Result<PaneSpawnOptions, SpawnError> {
-    let Some(TerminalStartup::AgentLaunch { command, account_id: Some(account_id), .. }) = startup else {
+    let Some(TerminalStartup::AgentLaunch {
+        command,
+        account_id: Some(account_id),
+        ..
+    }) = startup
+    else {
         return Ok(PaneSpawnOptions::default());
     };
     if crate::ssh::projects::is_remote(workspace_id) {
@@ -227,7 +244,8 @@ async fn launch_account_pane(
     let (account_id, home) = crate::ipc::run_blocking(move || {
         let store = crate::agent_accounts::AgentAccountStore::from_env()?;
         let profile = store.profile(&account_id)?;
-        if crate::agent_accounts::AccountProvider::from_command(&program) != Some(profile.provider) {
+        if crate::agent_accounts::AccountProvider::from_command(&program) != Some(profile.provider)
+        {
             return Err(crate::agent_accounts::AccountError::ProviderMismatch.into());
         }
         let home = store.resolve_account_home(&account_id)?;
@@ -235,7 +253,11 @@ async fn launch_account_pane(
     })
     .await
     .map_err(SpawnError::Structured)?;
-    Ok(PaneSpawnOptions { account_id: Some(account_id), resolved_account_home: Some(home), ..Default::default() })
+    Ok(PaneSpawnOptions {
+        account_id: Some(account_id),
+        resolved_account_home: Some(home),
+        ..Default::default()
+    })
 }
 
 /// Internal extension kept separate because wire callers construct SpawnOptions exhaustively.
@@ -276,15 +298,20 @@ pub(crate) fn pane_custody_callbacks(
     let spawn_ledger = ledger.clone();
     let on_spawn: WorktreeCustodyCallback = Arc::new(move |session_id: &str, path: &Path| {
         let now_ms = crate::agent_accounts::now_ms();
-        if let Err(error) =
-            crate::worktree::custody::acquire_for_pane(&spawn_ledger, &owner, path, session_id, now_ms)
-        {
+        if let Err(error) = crate::worktree::custody::acquire_for_pane(
+            &spawn_ledger,
+            &owner,
+            path,
+            session_id,
+            now_ms,
+        ) {
             tracing::warn!(session_id, path = %path.display(), %error, "Worktree custody was not taken; the pane runs without it");
         }
     });
     let on_exit: WorktreeCustodyCallback = Arc::new(move |session_id: &str, path: &Path| {
         let now_ms = crate::agent_accounts::now_ms();
-        if let Err(error) = crate::worktree::custody::release_for_pane(&ledger, session_id, now_ms) {
+        if let Err(error) = crate::worktree::custody::release_for_pane(&ledger, session_id, now_ms)
+        {
             tracing::warn!(session_id, path = %path.display(), %error, "Worktree custody was not released; the next start reconciles it");
         }
     });
@@ -297,13 +324,19 @@ mod pane_custody_tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn the_daemon_custody_hooks_hold_a_managed_checkout_from_spawn_to_exit_and_restart_clears_a_crash() {
+    fn the_daemon_custody_hooks_hold_a_managed_checkout_from_spawn_to_exit_and_restart_clears_a_crash(
+    ) {
         let (temp, manager) = crate::worktree::tests::setup_test_repo();
         let path = manager.worktree_path_for("ws", "hooked").unwrap();
         manager
-            .create_worktree(crate::worktree::CreateWorktreeOptions::new("ws", "hooked", &path))
+            .create_worktree(crate::worktree::CreateWorktreeOptions::new(
+                "ws", "hooked", &path,
+            ))
             .unwrap();
-        let ledger = temp.path().join("state").join(crate::worktree::custody::PANE_LEDGER_FILE);
+        let ledger = temp
+            .path()
+            .join("state")
+            .join(crate::worktree::custody::PANE_LEDGER_FILE);
         let (on_spawn, on_exit) = pane_custody_callbacks(ledger.clone(), "runtime-a".into());
         let canonical = fs::canonicalize(&path).unwrap();
         let lock = || {
@@ -326,13 +359,21 @@ mod pane_custody_tests {
         assert_eq!(lock().as_deref(), Some("ferryx:pane-crashed"));
         let candidates = crate::worktree::custody::pane_holders(&ledger, "runtime-a").unwrap();
         assert_eq!(candidates, BTreeSet::from(["pane-crashed".to_string()]));
-        crate::worktree::custody::reconcile_pane_holders(&ledger, &candidates, &BTreeSet::new(), 10).unwrap();
+        crate::worktree::custody::reconcile_pane_holders(
+            &ledger,
+            &candidates,
+            &BTreeSet::new(),
+            10,
+        )
+        .unwrap();
         assert_eq!(lock(), None);
 
         // A pane outside every managed checkout takes no custody and records nothing.
         on_spawn("pane-primary", manager.repo_root());
         on_exit("pane-primary", manager.repo_root());
-        assert!(crate::worktree::custody::pane_holders(&ledger, "runtime-a").unwrap().is_empty());
+        assert!(crate::worktree::custody::pane_holders(&ledger, "runtime-a")
+            .unwrap()
+            .is_empty());
     }
 }
 
@@ -476,23 +517,39 @@ struct SpawnClaimKeys {
 }
 
 impl SpawnClaimKeys {
-    fn new(client_request_id: &str, requested_session: Option<String>, startup: Option<&TerminalStartup>) -> Self {
+    fn new(
+        client_request_id: &str,
+        requested_session: Option<String>,
+        startup: Option<&TerminalStartup>,
+    ) -> Self {
         let conversation = match startup {
             Some(
-                TerminalStartup::AgentResume { agent_type, provider_session }
-                | TerminalStartup::AgentContinue { agent_type, provider_session, .. },
+                TerminalStartup::AgentResume {
+                    agent_type,
+                    provider_session,
+                }
+                | TerminalStartup::AgentContinue {
+                    agent_type,
+                    provider_session,
+                    ..
+                },
             ) => Some((
                 agent_type.trim().to_ascii_lowercase(),
                 provider_session.id.trim().to_string(),
             )),
             _ => None,
         };
-        Self { request: client_request_id.to_string(), requested_session, conversation }
+        Self {
+            request: client_request_id.to_string(),
+            requested_session,
+            conversation,
+        }
     }
 
     fn collides(&self, other: &Self) -> bool {
         self.request == other.request
-            || (self.requested_session.is_some() && self.requested_session == other.requested_session)
+            || (self.requested_session.is_some()
+                && self.requested_session == other.requested_session)
             || (self.conversation.is_some() && self.conversation == other.conversation)
     }
 }
@@ -630,8 +687,7 @@ pub(super) fn published_create_provider_session_for_startup(
     match startup {
         crate::remote::machine_protocol::Startup::Shell => None,
         crate::remote::machine_protocol::Startup::AgentResume {
-            provider_session,
-            ..
+            provider_session, ..
         } => published_create_provider_session(None, provider_session),
         crate::remote::machine_protocol::Startup::AgentContinue {
             provider_session,
@@ -644,7 +700,8 @@ pub(super) fn published_create_provider_session_for_startup(
 /// A spawn refused because this daemon is draining after a handover.
 const SPAWN_REFUSED_DRAINING: &str = "Daemon is in draining mode and does not accept new sessions";
 /// A spawn refused because a handover is prepared or committing.
-const SPAWN_REFUSED_HANDOVER: &str = "Daemon handover is in progress and does not accept new sessions";
+const SPAWN_REFUSED_HANDOVER: &str =
+    "Daemon handover is in progress and does not accept new sessions";
 /// The tail of a spawn refused because its client request id already names a different spawn.
 const SPAWN_REQUEST_REUSED: &str = "was reused with a different spawn request";
 
@@ -685,35 +742,65 @@ pub(crate) struct AgentSpawnRecord {
 /// so a draining daemon, a handover or a reused request id is never an invalid request.
 fn classify_spawn_failure(error: SpawnError) -> SpawnPaneFailure {
     use crate::scoped_contracts::ScopeErrorCode;
-    let failure = |code, wire, message: String| SpawnPaneFailure { code, wire, message };
+    let failure = |code, wire, message: String| SpawnPaneFailure {
+        code,
+        wire,
+        message,
+    };
     match error {
         SpawnError::Structured(error) => match error.code {
-            crate::ipc::IpcErrorCode::DaemonRetiring => {
-                failure(ScopeErrorCode::InventoryIncomplete, "DAEMON_RETIRING", error.message)
-            }
-            crate::ipc::IpcErrorCode::SessionIdConflict => {
-                failure(ScopeErrorCode::RequestConflict, "REQUEST_CONFLICT", error.message)
-            }
-            _ => failure(ScopeErrorCode::InvalidRequest, "INVALID_REQUEST", error.message),
+            crate::ipc::IpcErrorCode::DaemonRetiring => failure(
+                ScopeErrorCode::InventoryIncomplete,
+                "DAEMON_RETIRING",
+                error.message,
+            ),
+            crate::ipc::IpcErrorCode::SessionIdConflict => failure(
+                ScopeErrorCode::RequestConflict,
+                "REQUEST_CONFLICT",
+                error.message,
+            ),
+            _ => failure(
+                ScopeErrorCode::InvalidRequest,
+                "INVALID_REQUEST",
+                error.message,
+            ),
         },
-        SpawnError::AgentSessionConflict { .. } | SpawnError::ContinueConflict { .. } => {
-            failure(ScopeErrorCode::RequestConflict, "REQUEST_CONFLICT", error.to_string())
-        }
-        SpawnError::ContinueUnsupported | SpawnError::InvalidAgentResume(_) => {
-            failure(ScopeErrorCode::InvalidRequest, "INVALID_REQUEST", error.to_string())
-        }
+        SpawnError::AgentSessionConflict { .. } | SpawnError::ContinueConflict { .. } => failure(
+            ScopeErrorCode::RequestConflict,
+            "REQUEST_CONFLICT",
+            error.to_string(),
+        ),
+        SpawnError::ContinueUnsupported | SpawnError::InvalidAgentResume(_) => failure(
+            ScopeErrorCode::InvalidRequest,
+            "INVALID_REQUEST",
+            error.to_string(),
+        ),
         SpawnError::Other(message) => match message.as_str() {
             "TIMEOUT" => failure(ScopeErrorCode::Timeout, "TIMEOUT", message),
-            "MACHINE_SERVICE_UNAVAILABLE" => {
-                failure(ScopeErrorCode::InventoryIncomplete, "MACHINE_SERVICE_UNAVAILABLE", message)
+            "MACHINE_SERVICE_UNAVAILABLE" => failure(
+                ScopeErrorCode::InventoryIncomplete,
+                "MACHINE_SERVICE_UNAVAILABLE",
+                message,
+            ),
+            "WORKTREE_NOT_FOUND" | "PROJECT_NOT_FOUND" => {
+                failure(ScopeErrorCode::NotFound, "NOT_FOUND", message)
             }
-            "WORKTREE_NOT_FOUND" | "PROJECT_NOT_FOUND" => failure(ScopeErrorCode::NotFound, "NOT_FOUND", message),
             _ if message.starts_with("Workspace '") && message.ends_with("' is not registered") => {
                 failure(ScopeErrorCode::NotFound, "NOT_FOUND", message)
             }
-            "REQUEST_CONFLICT" => failure(ScopeErrorCode::RequestConflict, "REQUEST_CONFLICT", message),
-            SPAWN_REFUSED_DRAINING => failure(ScopeErrorCode::InventoryIncomplete, "DAEMON_DRAINING", message),
-            SPAWN_REFUSED_HANDOVER => failure(ScopeErrorCode::InventoryIncomplete, "HANDOVER_BUSY", message),
+            "REQUEST_CONFLICT" => {
+                failure(ScopeErrorCode::RequestConflict, "REQUEST_CONFLICT", message)
+            }
+            SPAWN_REFUSED_DRAINING => failure(
+                ScopeErrorCode::InventoryIncomplete,
+                "DAEMON_DRAINING",
+                message,
+            ),
+            SPAWN_REFUSED_HANDOVER => failure(
+                ScopeErrorCode::InventoryIncomplete,
+                "HANDOVER_BUSY",
+                message,
+            ),
             _ if message.contains(SPAWN_REQUEST_REUSED) => {
                 failure(ScopeErrorCode::RequestConflict, "REQUEST_CONFLICT", message)
             }
@@ -721,7 +808,8 @@ fn classify_spawn_failure(error: SpawnError) -> SpawnPaneFailure {
             // workspace is the caller's mistake.
             _ if message.starts_with("CWD ")
                 || message.starts_with("Cannot canonicalize CWD ")
-                || message.starts_with("clientRequestId cannot be empty") => {
+                || message.starts_with("clientRequestId cannot be empty") =>
+            {
                 failure(ScopeErrorCode::InvalidRequest, "INVALID_REQUEST", message)
             }
             // Anything else failed on this daemon (the PTY did not start, the registry could
@@ -793,14 +881,18 @@ impl RemoteSnapshotFileLock {
         let with_path = |error: std::io::Error| {
             std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
         };
-        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             std::fs::create_dir_all(parent).map_err(with_path)?;
         }
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(path).map_err(with_path)?;
+            .open(path)
+            .map_err(with_path)?;
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -820,9 +912,7 @@ impl RemoteSnapshotFileLock {
         {
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::Foundation::HANDLE;
-            use windows_sys::Win32::Storage::FileSystem::{
-                LockFileEx, LOCKFILE_EXCLUSIVE_LOCK,
-            };
+            use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
             use windows_sys::Win32::System::IO::OVERLAPPED;
 
             let handle = file.as_raw_handle() as HANDLE;
@@ -837,16 +927,8 @@ impl RemoteSnapshotFileLock {
             // Invariant: `handle` is a valid open Win32 file handle owned by `file`,
             // which remains open and valid for the duration of the LockFileEx call.
             // Without LOCKFILE_FAIL_IMMEDIATELY the call blocks until the range is free.
-            let ret = unsafe {
-                LockFileEx(
-                    handle,
-                    LOCKFILE_EXCLUSIVE_LOCK,
-                    0,
-                    1,
-                    0,
-                    &mut overlapped,
-                )
-            };
+            let ret =
+                unsafe { LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &mut overlapped) };
             if ret == 0 {
                 return Err(with_path(std::io::Error::last_os_error()));
             }
@@ -927,7 +1009,9 @@ pub(crate) fn is_terminal_report(data: &[u8]) -> bool {
         [0x1b, b']' | b'P' | b'_', ..] => true,
         [0x1b, b'[', body @ .., last] => {
             matches!(last, b'R' | b'c' | b'n' | b't' | b'y' | b'I' | b'O')
-                && body.iter().all(|b| b.is_ascii_digit() || matches!(b, b';' | b'?' | b'>' | b'$' | b'='))
+                && body
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b';' | b'?' | b'>' | b'$' | b'='))
         }
         _ => false,
     }
@@ -991,14 +1075,20 @@ struct SplitGateEntry {
 impl SplitAdmission {
     pub(crate) fn gate(&self, workspace: &str) -> SplitGate {
         let mut gates = self.gates.lock();
-        let entry = gates.entry(workspace.into()).or_insert_with(|| SplitGateEntry {
-            gate: Arc::new(tokio::sync::Mutex::new(())),
-            handles: 0,
-        });
+        let entry = gates
+            .entry(workspace.into())
+            .or_insert_with(|| SplitGateEntry {
+                gate: Arc::new(tokio::sync::Mutex::new(())),
+                handles: 0,
+            });
         entry.handles += 1;
         let gate = Arc::clone(&entry.gate);
         drop(gates);
-        SplitGate { gates: Arc::clone(&self.gates), workspace: workspace.into(), gate }
+        SplitGate {
+            gates: Arc::clone(&self.gates),
+            workspace: workspace.into(),
+            gate,
+        }
     }
 
     #[cfg(test)]
@@ -1030,7 +1120,10 @@ impl SplitGate {
     /// Waits for the gate untimed, like the global spawn lock it replaces.
     pub(crate) async fn lock_owned(self) -> OwnedSplitGuard {
         let guard = Arc::clone(&self.gate).lock_owned().await;
-        OwnedSplitGuard { _guard: guard, _gate: self }
+        OwnedSplitGuard {
+            _guard: guard,
+            _gate: self,
+        }
     }
 }
 
@@ -1106,7 +1199,8 @@ impl DaemonSessionService {
     /// Where this daemon records the worktree custody its panes hold, beside its other durable
     /// state.
     pub(crate) fn pane_custody_ledger(&self) -> PathBuf {
-        self.remote_sessions_path.with_file_name(crate::worktree::custody::PANE_LEDGER_FILE)
+        self.remote_sessions_path
+            .with_file_name(crate::worktree::custody::PANE_LEDGER_FILE)
     }
 
     #[cfg(test)]
@@ -1176,7 +1270,7 @@ impl DaemonSessionService {
                 workspace_id: workspace_id.to_owned(),
                 worktree_key: worktree_key.map(str::to_owned),
                 revision: current.revision.saturating_add(1),
-                tabs,
+                tabs: drop_retired_shared_panes(tabs),
             };
             if !layouts.contains_key(&key) && layouts.len() >= MAX_LAYOUT_BUCKETS {
                 let oldest = layouts
@@ -1304,7 +1398,10 @@ impl DaemonSessionService {
     }
 
     pub(crate) fn admission_time_unix_ms(&self) -> u64 {
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
     }
 
     pub(crate) async fn split_status(
@@ -1321,17 +1418,29 @@ impl DaemonSessionService {
             use crate::daemon::protocol::{SplitOperationResult as R, SplitUnknownReason};
             let cancellations = super::split_journal::SplitJournal::open(&root.join("cancelled"))
                 .map_err(crate::ipc::IpcError::internal)?;
-            if cancellations.load(&key).map_err(crate::ipc::IpcError::internal)?.is_some() {
+            if cancellations
+                .load(&key)
+                .map_err(crate::ipc::IpcError::internal)?
+                .is_some()
+            {
                 return Ok(R::Cancelled);
             }
             let mut reserved = false;
             if root.exists() {
                 for scope in fs::read_dir(&root).map_err(crate::ipc::IpcError::internal)? {
                     let scope = scope.map_err(crate::ipc::IpcError::internal)?;
-                    if !scope.file_type().map_err(crate::ipc::IpcError::internal)?.is_dir() { continue; }
+                    if !scope
+                        .file_type()
+                        .map_err(crate::ipc::IpcError::internal)?
+                        .is_dir()
+                    {
+                        continue;
+                    }
                     let journal = super::split_journal::SplitJournal::open(&scope.path())
                         .map_err(crate::ipc::IpcError::internal)?;
-                    if let Some(record) = journal.load(&key).map_err(crate::ipc::IpcError::internal)? {
+                    if let Some(record) =
+                        journal.load(&key).map_err(crate::ipc::IpcError::internal)?
+                    {
                         reserved = true;
                         if let Some(outcome) = record.outcome {
                             return Ok(outcome);
@@ -1340,59 +1449,95 @@ impl DaemonSessionService {
                 }
             }
             if reserved {
-                return Ok(R::Unknown { reason: SplitUnknownReason::PublicationUncertain });
+                return Ok(R::Unknown {
+                    reason: SplitUnknownReason::PublicationUncertain,
+                });
             }
             if origin_epoch != current_epoch {
-                return Ok(R::Unknown { reason: SplitUnknownReason::EpochChanged });
+                return Ok(R::Unknown {
+                    reason: SplitUnknownReason::EpochChanged,
+                });
             }
-            Ok(R::Absent { can_create: expires_at_unix_ms > now })
-        }).await?;
+            Ok(R::Absent {
+                can_create: expires_at_unix_ms > now,
+            })
+        })
+        .await?;
         if let crate::daemon::protocol::SplitOperationResult::Created {
-            session_id, session: recorded, ownership, ..
-        } = &operation {
+            session_id,
+            session: recorded,
+            ownership,
+            ..
+        } = &operation
+        {
             match self.handle_describe_session(session_id) {
                 DaemonResponse::DescribeSessionOk { session, .. }
-                    if recorded.incarnation.is_some() && recorded.incarnation == session.incarnation
-                        && recorded.workspace_id == session.workspace_id && recorded.worktree == session.worktree =>
+                    if recorded.incarnation.is_some()
+                        && recorded.incarnation == session.incarnation
+                        && recorded.workspace_id == session.workspace_id
+                        && recorded.worktree == session.worktree =>
                 {
                     let rebound = crate::daemon::protocol::SplitOperationResult::Created {
-                        session_id: session_id.clone(), daemon_epoch: current_epoch, session: Box::new(session),
+                        session_id: session_id.clone(),
+                        daemon_epoch: current_epoch,
+                        session: Box::new(session),
                         ownership: *ownership,
                     };
                     let root = self.split_root();
                     let key = Self::split_key(request_id, origin_epoch);
                     let outcome = rebound.clone();
                     let cancelled = crate::ipc::run_blocking(move || {
-                        let cancellations = super::split_journal::SplitJournal::open(&root.join("cancelled"))
-                            .map_err(crate::ipc::IpcError::internal)?;
-                        if cancellations.load(&key).map_err(crate::ipc::IpcError::internal)?.is_some() {
+                        let cancellations =
+                            super::split_journal::SplitJournal::open(&root.join("cancelled"))
+                                .map_err(crate::ipc::IpcError::internal)?;
+                        if cancellations
+                            .load(&key)
+                            .map_err(crate::ipc::IpcError::internal)?
+                            .is_some()
+                        {
                             return Ok(true);
                         }
                         for scope in fs::read_dir(root).map_err(crate::ipc::IpcError::internal)? {
                             let scope = scope.map_err(crate::ipc::IpcError::internal)?;
-                            if !scope.file_type().map_err(crate::ipc::IpcError::internal)?.is_dir() { continue; }
+                            if !scope
+                                .file_type()
+                                .map_err(crate::ipc::IpcError::internal)?
+                                .is_dir()
+                            {
+                                continue;
+                            }
                             let journal = super::split_journal::SplitJournal::open(&scope.path())
                                 .map_err(crate::ipc::IpcError::internal)?;
-                            if let Some(mut record) = journal.load(&key).map_err(crate::ipc::IpcError::internal)? {
+                            if let Some(mut record) =
+                                journal.load(&key).map_err(crate::ipc::IpcError::internal)?
+                            {
                                 record.outcome = Some(outcome.clone());
-                                journal.upsert(&record).map_err(crate::ipc::IpcError::internal)?;
+                                journal
+                                    .upsert(&record)
+                                    .map_err(crate::ipc::IpcError::internal)?;
                             }
                         }
                         Ok(false)
-                    }).await?;
-                    if cancelled { return Ok(crate::daemon::protocol::SplitOperationResult::Cancelled); }
+                    })
+                    .await?;
+                    if cancelled {
+                        return Ok(crate::daemon::protocol::SplitOperationResult::Cancelled);
+                    }
                     return Ok(rebound);
                 }
-                _ => return Ok(crate::daemon::protocol::SplitOperationResult::Unknown {
-                    reason: crate::daemon::protocol::SplitUnknownReason::PublicationUncertain,
-                }),
+                _ => {
+                    return Ok(crate::daemon::protocol::SplitOperationResult::Unknown {
+                        reason: crate::daemon::protocol::SplitUnknownReason::PublicationUncertain,
+                    })
+                }
             }
         }
         Ok(operation)
     }
 
     fn split_root(&self) -> PathBuf {
-        self.remote_sessions_path.with_file_name("local-split-operations")
+        self.remote_sessions_path
+            .with_file_name("local-split-operations")
     }
 
     fn split_key(request: &str, epoch: u64) -> String {
@@ -1402,26 +1547,48 @@ impl DaemonSessionService {
 
     fn split_workspace_dir(&self, workspace: &str) -> PathBuf {
         use sha2::{Digest, Sha256};
-        self.split_root().join(format!("{:x}", Sha256::digest(workspace.as_bytes())))
+        self.split_root()
+            .join(format!("{:x}", Sha256::digest(workspace.as_bytes())))
     }
 
     pub(crate) async fn create_split(
-        &self, request_id: &str, workspace: &str, options: SpawnOptions,
-        envelope: crate::daemon::protocol::LocalSplitEnvelope, current_epoch: u64,
+        &self,
+        request_id: &str,
+        workspace: &str,
+        options: SpawnOptions,
+        envelope: crate::daemon::protocol::LocalSplitEnvelope,
+        current_epoch: u64,
     ) -> Result<crate::daemon::protocol::SplitOperationResult, crate::ipc::IpcError> {
-        let SpawnOptions { worktree, cwd, cols, rows, shell } = options;
+        let SpawnOptions {
+            worktree,
+            cwd,
+            cols,
+            rows,
+            shell,
+        } = options;
         use crate::daemon::protocol::{SplitOperationResult as R, SplitUnknownReason};
         if envelope.origin_epoch != current_epoch {
-            return Ok(R::Unknown { reason: SplitUnknownReason::EpochChanged });
+            return Ok(R::Unknown {
+                reason: SplitUnknownReason::EpochChanged,
+            });
         }
         if crate::ssh::projects::is_remote(workspace) {
-            return Err(crate::ipc::IpcError::internal("Local split cannot target an SSH workspace"));
+            return Err(crate::ipc::IpcError::internal(
+                "Local split cannot target an SSH workspace",
+            ));
         }
         let gate = self.split_admission.gate(workspace);
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(
-            envelope.remaining_ms.min(crate::daemon::protocol::STAGE_CREATE_OR_STATUS_MAX_MS));
-        let _guard = tokio::time::timeout_at(deadline, gate.lock()).await
-            .map_err(|_| crate::ipc::IpcError::internal("Local split admission budget exhausted"))?;
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(
+                envelope
+                    .remaining_ms
+                    .min(crate::daemon::protocol::STAGE_CREATE_OR_STATUS_MAX_MS),
+            );
+        let _guard = tokio::time::timeout_at(deadline, gate.lock())
+            .await
+            .map_err(|_| {
+                crate::ipc::IpcError::internal("Local split admission budget exhausted")
+            })?;
         let fingerprint = serde_json::to_string(&(workspace, &worktree, &cwd, cols, rows, &shell))
             .map_err(crate::ipc::IpcError::internal)?;
         let request_directory = self.split_root().join("requests");
@@ -1430,37 +1597,63 @@ impl DaemonSessionService {
         crate::ipc::run_blocking(move || {
             let journal = super::split_journal::SplitJournal::open(&request_directory)
                 .map_err(crate::ipc::IpcError::internal)?;
-            if let Some(previous) = journal.load(&request_key).map_err(crate::ipc::IpcError::internal)? {
+            if let Some(previous) = journal
+                .load(&request_key)
+                .map_err(crate::ipc::IpcError::internal)?
+            {
                 if previous.fingerprint != expected_fingerprint {
                     return Err(crate::ipc::IpcError::spawn_request_conflict(
-                        "Split request identity was reused with different parameters"));
+                        "Split request identity was reused with different parameters",
+                    ));
                 }
             }
             Ok(())
-        }).await?;
-        let previous = self.split_status(request_id, envelope.origin_epoch, current_epoch,
-            envelope.expires_at_unix_ms).await?;
-        if !matches!(previous, R::Absent { can_create: true }) { return Ok(previous); }
+        })
+        .await?;
+        let previous = self
+            .split_status(
+                request_id,
+                envelope.origin_epoch,
+                current_epoch,
+                envelope.expires_at_unix_ms,
+            )
+            .await?;
+        if !matches!(previous, R::Absent { can_create: true }) {
+            return Ok(previous);
+        }
         if deadline <= tokio::time::Instant::now() {
-            return Err(crate::ipc::IpcError::internal("Local split create budget exhausted"));
+            return Err(crate::ipc::IpcError::internal(
+                "Local split create budget exhausted",
+            ));
         }
         let directory = self.split_workspace_dir(workspace);
         let key = Self::split_key(request_id, current_epoch);
         let mut entry = super::split_journal::SplitJournalEntry {
             request_id: key.clone(),
             fingerprint,
-            expires_at_unix_ms: envelope.expires_at_unix_ms, session_id: None,
-            cancel_requested: false, tombstone: false, outcome: None,
+            expires_at_unix_ms: envelope.expires_at_unix_ms,
+            session_id: None,
+            cancel_requested: false,
+            tombstone: false,
+            outcome: None,
         };
         let begin_dir = self.split_root().join("requests");
         let begin_entry = entry.clone();
         let reserved = crate::ipc::run_blocking(move || {
             super::split_journal::SplitJournal::open(&begin_dir)
-                .and_then(|journal| journal.begin(&begin_entry)).map_err(crate::ipc::IpcError::internal)
-        }).await?;
+                .and_then(|journal| journal.begin(&begin_entry))
+                .map_err(crate::ipc::IpcError::internal)
+        })
+        .await?;
         if !reserved {
-            return self.split_status(request_id, current_epoch, current_epoch,
-                envelope.expires_at_unix_ms).await;
+            return self
+                .split_status(
+                    request_id,
+                    current_epoch,
+                    current_epoch,
+                    envelope.expires_at_unix_ms,
+                )
+                .await;
         }
         let workspace_directory = directory.clone();
         let workspace_entry = entry.clone();
@@ -1468,25 +1661,48 @@ impl DaemonSessionService {
             super::split_journal::SplitJournal::open(&workspace_directory)
                 .and_then(|journal| journal.upsert(&workspace_entry))
                 .map_err(crate::ipc::IpcError::internal)
-        }).await?;
-        let result = LOCAL_SPLIT_SPAWN.scope(deadline, self.handle_spawn(
-            request_id, workspace, crate::daemon::session_service::SpawnOptions { worktree, cwd, cols, rows, shell },
-            None, #[cfg(test)] None)).await;
+        })
+        .await?;
+        let result = LOCAL_SPLIT_SPAWN
+            .scope(
+                deadline,
+                self.handle_spawn(
+                    request_id,
+                    workspace,
+                    crate::daemon::session_service::SpawnOptions {
+                        worktree,
+                        cwd,
+                        cols,
+                        rows,
+                        shell,
+                    },
+                    None,
+                    #[cfg(test)]
+                    None,
+                ),
+            )
+            .await;
         entry.outcome = Some(match result {
             Ok(session_id) => {
                 entry.session_id = Some(session_id.clone());
                 match self.handle_describe_session(&session_id) {
                     DaemonResponse::DescribeSessionOk { session, .. } => R::Created {
-                        session_id, daemon_epoch: current_epoch, session: Box::new(session),
+                        session_id,
+                        daemon_epoch: current_epoch,
+                        session: Box::new(session),
                         ownership: crate::daemon::protocol::SplitOwnership::Created,
                     },
-                    _ => R::Unknown { reason: SplitUnknownReason::PublicationUncertain },
+                    _ => R::Unknown {
+                        reason: SplitUnknownReason::PublicationUncertain,
+                    },
                 }
             }
             Err(error) => {
                 tracing::warn!(%error, "Split creation requires authoritative reconciliation");
-                R::Unknown { reason: SplitUnknownReason::PublicationUncertain }
-            },
+                R::Unknown {
+                    reason: SplitUnknownReason::PublicationUncertain,
+                }
+            }
         });
         let cancellation_root = self.split_root().join("cancelled");
         let request_root = self.split_root().join("requests");
@@ -1494,19 +1710,28 @@ impl DaemonSessionService {
         let cancelled = crate::ipc::run_blocking(move || {
             let journal = super::split_journal::SplitJournal::open(&directory)
                 .map_err(crate::ipc::IpcError::internal)?;
-            journal.upsert(&publish).map_err(crate::ipc::IpcError::internal)?;
+            journal
+                .upsert(&publish)
+                .map_err(crate::ipc::IpcError::internal)?;
             super::split_journal::SplitJournal::open(&request_root)
                 .and_then(|journal| journal.upsert(&publish))
                 .map_err(crate::ipc::IpcError::internal)?;
             let cancelled = super::split_journal::SplitJournal::open(&cancellation_root)
-                .map_err(crate::ipc::IpcError::internal)?.load(&key)
-                .map_err(crate::ipc::IpcError::internal)?.is_some();
+                .map_err(crate::ipc::IpcError::internal)?
+                .load(&key)
+                .map_err(crate::ipc::IpcError::internal)?
+                .is_some();
             Ok(cancelled)
-        }).await?;
+        })
+        .await?;
         if cancelled {
-            return self.cancel_split(request_id, current_epoch, current_epoch).await;
+            return self
+                .cancel_split(request_id, current_epoch, current_epoch)
+                .await;
         }
-        entry.outcome.ok_or_else(|| crate::ipc::IpcError::internal("Split outcome missing"))
+        entry
+            .outcome
+            .ok_or_else(|| crate::ipc::IpcError::internal("Split outcome missing"))
     }
 
     pub(crate) async fn cancel_split(
@@ -1516,10 +1741,16 @@ impl DaemonSessionService {
         current_epoch: u64,
     ) -> Result<crate::daemon::protocol::SplitOperationResult, crate::ipc::IpcError> {
         if origin_epoch != current_epoch {
-            let status = self.split_status(request_id, origin_epoch, current_epoch, 0).await?;
-            if !matches!(status, crate::daemon::protocol::SplitOperationResult::Created { .. }
-                | crate::daemon::protocol::SplitOperationResult::Cancelled)
-            { return Ok(status); }
+            let status = self
+                .split_status(request_id, origin_epoch, current_epoch, 0)
+                .await?;
+            if !matches!(
+                status,
+                crate::daemon::protocol::SplitOperationResult::Created { .. }
+                    | crate::daemon::protocol::SplitOperationResult::Cancelled
+            ) {
+                return Ok(status);
+            }
         }
         let root = self.split_root();
         let key = Self::split_key(request_id, origin_epoch);
@@ -1528,39 +1759,63 @@ impl DaemonSessionService {
         let owned = crate::ipc::run_blocking(move || {
             let cancellations = super::split_journal::SplitJournal::open(&root.join("cancelled"))
                 .map_err(crate::ipc::IpcError::internal)?;
-            cancellations.tombstone(&key, "").map_err(crate::ipc::IpcError::internal)?;
+            cancellations
+                .tombstone(&key, "")
+                .map_err(crate::ipc::IpcError::internal)?;
             let mut owned = Vec::new();
             for scope in fs::read_dir(root).map_err(crate::ipc::IpcError::internal)? {
                 let scope = scope.map_err(crate::ipc::IpcError::internal)?;
-                if !scope.file_type().map_err(crate::ipc::IpcError::internal)?.is_dir() { continue; }
+                if !scope
+                    .file_type()
+                    .map_err(crate::ipc::IpcError::internal)?
+                    .is_dir()
+                {
+                    continue;
+                }
                 let journal = super::split_journal::SplitJournal::open(&scope.path())
                     .map_err(crate::ipc::IpcError::internal)?;
                 if let Some(record) = journal.load(&key).map_err(crate::ipc::IpcError::internal)? {
-                    if let Some(session) = record.session_id { owned.push(session); }
-                    journal.tombstone(&key, &record.fingerprint).map_err(crate::ipc::IpcError::internal)?;
+                    if let Some(session) = record.session_id {
+                        owned.push(session);
+                    }
+                    journal
+                        .tombstone(&key, &record.fingerprint)
+                        .map_err(crate::ipc::IpcError::internal)?;
                 }
             }
             Ok(owned)
-        }).await?;
+        })
+        .await?;
         let mut owned = owned;
         owned.sort_unstable();
         owned.dedup();
         for session_id in owned {
-            if self.session_metadata.read().get(&session_id)
+            if self
+                .session_metadata
+                .read()
+                .get(&session_id)
                 .is_some_and(|meta| meta.client_request_id == request_id)
             {
-                self.handle_close(&session_id).await.map_err(crate::ipc::IpcError::internal)?;
+                self.handle_close(&session_id)
+                    .await
+                    .map_err(crate::ipc::IpcError::internal)?;
             }
         }
         Ok(crate::daemon::protocol::SplitOperationResult::Cancelled)
     }
 
-    pub(crate) fn subscribe_agent_states(&self, session_id: &str) -> crate::daemon::agent_state::AgentStateSubscription {
+    pub(crate) fn subscribe_agent_states(
+        &self,
+        session_id: &str,
+    ) -> crate::daemon::agent_state::AgentStateSubscription {
         self.agent_states.subscribe(session_id)
     }
 
     #[cfg(test)]
-    pub(crate) fn publish_agent_state_for_test(&self, state: crate::daemon::agent_state::AgentState) {
+    pub(crate) fn publish_agent_state_for_test(
+        &self,
+        state: crate::daemon::agent_state::AgentState,
+    ) {
         self.agent_states.publish_canonical(state);
     }
 
@@ -1588,7 +1843,10 @@ impl DaemonSessionService {
 
     /// A desktop resize applies unless a paired remote typed into the session more recently.
     pub fn desktop_drives_size(&self, session_id: &str) -> bool {
-        !matches!(self.size_drivers.lock().get(session_id), Some(SizeDriver::Remote { .. }))
+        !matches!(
+            self.size_drivers.lock().get(session_id),
+            Some(SizeDriver::Remote { .. })
+        )
     }
 
     /// Desktop input takes the size back. Returns the desktop geometry to restore when a remote held it.
@@ -1606,7 +1864,10 @@ impl DaemonSessionService {
 
     /// Remote input takes the size. True when this socket was not already the driver.
     pub fn claim_remote_size(&self, session_id: &str, device: &str, generation: u64) -> bool {
-        let next = SizeDriver::Remote { device: device.to_string(), generation };
+        let next = SizeDriver::Remote {
+            device: device.to_string(),
+            generation,
+        };
         let mut drivers = self.size_drivers.lock();
         if drivers.get(session_id) == Some(&next) {
             return false;
@@ -1620,7 +1881,10 @@ impl DaemonSessionService {
     pub fn remote_drives_size(&self, session_id: &str, device: &str, generation: u64) -> bool {
         let driver = self.size_drivers.lock().get(session_id).cloned();
         match driver {
-            Some(SizeDriver::Remote { device: d, generation: g }) => d == device && g == generation,
+            Some(SizeDriver::Remote {
+                device: d,
+                generation: g,
+            }) => d == device && g == generation,
             Some(SizeDriver::Desktop) => false,
             None => self.desktop_geometry(session_id).is_none(),
         }
@@ -1655,7 +1919,11 @@ impl DaemonSessionService {
     /// The same source order teardown restoration uses, so an inventory row can never
     /// advertise a geometry that a later restore would disagree with. The spawn
     /// fingerprint is last and may legitimately be `0x0` for an adopted session.
-    pub(crate) fn projection_geometry(&self, session_id: &str, fingerprint: (u16, u16)) -> (u16, u16) {
+    pub(crate) fn projection_geometry(
+        &self,
+        session_id: &str,
+        fingerprint: (u16, u16),
+    ) -> (u16, u16) {
         self.desktop_geometry(session_id)
             .or_else(|| self.terminal_service.output_hub().initial_size(session_id))
             .unwrap_or(fingerprint)
@@ -1705,7 +1973,9 @@ impl DaemonSessionService {
                 .is_none_or(|name| name.trim().eq_ignore_ascii_case(&agent));
             if same_id
                 && same_agent
-                && sources.iter().all(|source| source.session_id != state.session_id)
+                && sources
+                    .iter()
+                    .all(|source| source.session_id != state.session_id)
             {
                 sources.push(crate::terminal::continue_startup::ContinueSource {
                     session_id: state.session_id.clone(),
@@ -1715,7 +1985,9 @@ impl DaemonSessionService {
             }
         }
         crate::terminal::continue_startup::admit_continue(*mode, &sources).map_err(
-            |existing_session_id| SpawnError::ContinueConflict { existing_session_id },
+            |existing_session_id| SpawnError::ContinueConflict {
+                existing_session_id,
+            },
         )
     }
 
@@ -1741,7 +2013,11 @@ impl DaemonSessionService {
     /// Where a spawned pane came from: its parent pane and depth. `None` for a pane agent
     /// control did not spawn as a child (depth 0, owned by the person).
     pub fn lineage_for(&self, session_id: &str) -> Option<crate::agent_control::Lineage> {
-        self.session_metadata.read().get(session_id)?.lineage.clone()
+        self.session_metadata
+            .read()
+            .get(session_id)?
+            .lineage
+            .clone()
     }
 
     /// Subscribes to child-lineage registrations so `parent_notice` can park with zero timer
@@ -1764,14 +2040,24 @@ impl DaemonSessionService {
             .session_metadata
             .read()
             .iter()
-            .filter(|(_, meta)| meta.lineage.as_ref().is_some_and(|lineage| lineage.parent == parent))
+            .filter(|(_, meta)| {
+                meta.lineage
+                    .as_ref()
+                    .is_some_and(|lineage| lineage.parent == parent)
+            })
             .map(|(id, _)| id.clone())
             .collect();
-        children.iter().filter(|id| self.session_is_live(id)).count()
+        children
+            .iter()
+            .filter(|id| self.session_is_live(id))
+            .count()
     }
 
     /// The workspace and worktree a live local pane runs in, for a child spawned beside it.
-    pub(crate) fn spawn_parent_scope(&self, parent: &str) -> Option<(String, Option<WorktreeIdentity>)> {
+    pub(crate) fn spawn_parent_scope(
+        &self,
+        parent: &str,
+    ) -> Option<(String, Option<WorktreeIdentity>)> {
         if !self.session_is_live(parent) {
             return None;
         }
@@ -1781,7 +2067,10 @@ impl DaemonSessionService {
     }
 
     /// What the live pane an earlier spawn with this request id created was asked for, if any.
-    pub(crate) fn live_spawn_for_request(&self, client_request_id: &str) -> Option<AgentSpawnRecord> {
+    pub(crate) fn live_spawn_for_request(
+        &self,
+        client_request_id: &str,
+    ) -> Option<AgentSpawnRecord> {
         let metadata = self.session_metadata.read();
         let candidates: Vec<AgentSpawnRecord> = metadata
             .sessions_for_request(client_request_id)
@@ -1797,7 +2086,9 @@ impl DaemonSessionService {
             })
             .collect();
         drop(metadata);
-        candidates.into_iter().find(|record| self.session_is_live(&record.session_id))
+        candidates
+            .into_iter()
+            .find(|record| self.session_is_live(&record.session_id))
     }
 
     /// Spawn one agent pane for agent control, exactly as `DaemonRequest::Spawn` does with an
@@ -1821,8 +2112,18 @@ impl DaemonSessionService {
             .handle_spawn_requested(
                 client_request_id,
                 workspace_id,
-                SpawnOptions { worktree, cwd: Some(cwd), cols: 120, rows: 32, shell: None },
-                Some(TerminalStartup::AgentLaunch { command, args, account_id: None }),
+                SpawnOptions {
+                    worktree,
+                    cwd: Some(cwd),
+                    cols: 120,
+                    rows: 32,
+                    shell: None,
+                },
+                Some(TerminalStartup::AgentLaunch {
+                    command,
+                    args,
+                    account_id: None,
+                }),
                 None,
                 #[cfg(test)]
                 None,
@@ -1841,7 +2142,10 @@ impl DaemonSessionService {
     }
 
     /// The agent extension's last report for this PTY, for the agent-control surface.
-    pub fn agent_control_report(&self, session_id: &str) -> Option<crate::agent_control::ProviderReport> {
+    pub fn agent_control_report(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::agent_control::ProviderReport> {
         let current = self.agent_states.current(session_id)?;
         Some(crate::agent_control::ProviderReport {
             agent: current.agent,
@@ -1946,7 +2250,9 @@ impl DaemonSessionService {
                 .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE")?
                 .clone();
             let session = self.project_desktop_gui_session(
-                &target.session_id, target.daemon_epoch, &catalog,
+                &target.session_id,
+                target.daemon_epoch,
+                &catalog,
             )?;
             if session.target != *target {
                 return Err("STALE_EPOCH".into());
@@ -1981,30 +2287,30 @@ impl DaemonSessionService {
         {
             return Err("SESSION_OWNERSHIP_CHANGED".into());
         }
-        // A keeper-routed spawn returns before any `PtySession` exists (`terminal/pty.rs`), so the
-        // direct lookup is false for a session this daemon is in fact serving. Asking the keeper
-        // first is what keeps a machine/phone attach working for every pane the default keeper
-        // routing created. Geometry comes from the durable record the spawn wrote, which is the
-        // only source the keeper's own status does not carry.
-        if self.terminal_service.keeper_serves(&target.session_id) {
-            let mut session = session.clone();
-            if let Some((cols, rows)) = self.terminal_service.keeper_geometry(&target.session_id) {
-                (session.cols, session.rows) = (cols, rows);
-            }
-            return Ok(session);
-        }
-        let pty = self
-            .terminal_service
-            .get_session(&target.session_id)
-            .ok_or("SESSION_EXPIRED")?;
-        if !matches!(
-            pty.state(),
-            PtySessionState::Starting | PtySessionState::Running
-        ) {
-            return Err("SESSION_EXPIRED".into());
-        }
         let mut session = session.clone();
-        (session.cols, session.rows) = pty.get_size();
+        match self
+            .machine_process(&target.session_id)
+            .ok_or("SESSION_EXPIRED")?
+        {
+            // Geometry comes from the durable record the keeper spawn wrote, which is the only
+            // source the keeper's own status does not carry.
+            MachineProcess::Keeper => {
+                if let Some((cols, rows)) =
+                    self.terminal_service.keeper_geometry(&target.session_id)
+                {
+                    (session.cols, session.rows) = (cols, rows);
+                }
+            }
+            MachineProcess::Pty(pty) => {
+                if !matches!(
+                    pty.state(),
+                    PtySessionState::Starting | PtySessionState::Running
+                ) {
+                    return Err("SESSION_EXPIRED".into());
+                }
+                (session.cols, session.rows) = pty.get_size();
+            }
+        }
         Ok(session)
     }
 
@@ -2082,13 +2388,15 @@ impl DaemonSessionService {
         };
         let (cancelled, receiver) = tokio::sync::watch::channel(false);
         let disconnected = Arc::new(Mutex::new(None));
-        let resized = controllers.get(id)
+        let resized = controllers
+            .get(id)
             .map(|previous| previous.resized.clone())
             .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let entry = MachineController {
             device: device.into(),
             generation,
-            geometry_fence: controllers.get(id)
+            geometry_fence: controllers
+                .get(id)
                 .map(|previous| previous.geometry_fence.clone())
                 .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(()))),
             resized: resized.clone(),
@@ -2125,7 +2433,10 @@ impl DaemonSessionService {
         // This daemon's own durable identity, read the way the IPC and gateway paths read
         // it. A session id or an arbitrary journal record is not an identity: a machine
         // answer has to name the machine that serves it.
-        let dir = self.machine_identity_dir.as_deref().ok_or("MACHINE_SERVICE_UNAVAILABLE")?;
+        let dir = self
+            .machine_identity_dir
+            .as_deref()
+            .ok_or("MACHINE_SERVICE_UNAVAILABLE")?;
         let machine_id = crate::remote::auth::load_or_generate_machine_identity(dir)
             .map(|identity| identity.machine_id)
             .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE")?;
@@ -2134,13 +2445,12 @@ impl DaemonSessionService {
             daemon_epoch: epoch,
             session_id: session_id.to_owned(),
         };
-        let worktree =
-            meta.worktree
-                .as_ref()
-                .map(|identity| crate::remote::machine_protocol::WorktreeIdentity {
-                    ws_id: identity.ws_id.clone(),
-                    slug: identity.slug.clone(),
-                });
+        let worktree = meta.worktree.as_ref().map(|identity| {
+            crate::remote::machine_protocol::WorktreeIdentity {
+                ws_id: identity.ws_id.clone(),
+                slug: identity.slug.clone(),
+            }
+        });
         // The provider an agent reported for this PTY, when one did: the same retained state
         // session details and the inbox read.
         let (agent_type, provider_session) = match self.agent_states.current(session_id) {
@@ -2158,7 +2468,10 @@ impl DaemonSessionService {
         // Retained paired output and recovery outcomes remain readable after exit or
         // loss of control. Projection is not input authority; input has its own fence.
         if super::super::terminal::paired_runtime::Runtime::owns(session_id) {
-            let outcome = self.terminal_service.paired().recovery_outcome(session_id)
+            let outcome = self
+                .terminal_service
+                .paired()
+                .recovery_outcome(session_id)
                 .ok_or("SESSION_NOT_FOUND")?;
             let (cols, rows) = self.projection_geometry(
                 session_id,
@@ -2177,7 +2490,10 @@ impl DaemonSessionService {
                 provider_session,
                 start_sequence,
                 end_sequence,
-                pid: self.terminal_service.paired().live_state(session_id)
+                pid: self
+                    .terminal_service
+                    .paired()
+                    .live_state(session_id)
                     .and_then(|live| live.remote_pid),
             });
         }
@@ -2281,34 +2597,32 @@ impl DaemonSessionService {
             return Err("SESSION_OWNERSHIP_CHANGED".into());
         };
 
-        // A keeper-routed session has no `PtySession` on this daemon, so the direct lookup below
-        // would refuse a live session as `SESSION_EXPIRED`. The keeper's own status is the proof it
-        // is running, and the durable record the spawn wrote carries the geometry.
-        if self.terminal_service.keeper_serves(session_id) {
-            let (cols, rows) = self
-                .terminal_service
-                .keeper_geometry(session_id)
-                .unwrap_or((meta.spawn_fingerprint.cols, meta.spawn_fingerprint.rows));
-            return Ok(crate::remote::machine_protocol::Session {
-                title: None,
-                agent_type,
-                target,
-                workspace_id: meta.workspace_id.clone(),
-                worktree,
-                cwd,
-                cols,
-                rows,
-                running: true,
-                provider_session,
-                start_sequence,
-                end_sequence,
-                pid: None,
-            });
-        }
-        let pty = self
-            .terminal_service
-            .get_session(session_id)
-            .ok_or("SESSION_EXPIRED")?;
+        // The keeper's own status is the proof a keeper pane is running, and the durable record
+        // the spawn wrote carries the geometry.
+        let pty = match self.machine_process(session_id).ok_or("SESSION_EXPIRED")? {
+            MachineProcess::Pty(pty) => pty,
+            MachineProcess::Keeper => {
+                let (cols, rows) = self
+                    .terminal_service
+                    .keeper_geometry(session_id)
+                    .unwrap_or((meta.spawn_fingerprint.cols, meta.spawn_fingerprint.rows));
+                return Ok(crate::remote::machine_protocol::Session {
+                    title: None,
+                    agent_type,
+                    target,
+                    workspace_id: meta.workspace_id.clone(),
+                    worktree,
+                    cwd,
+                    cols,
+                    rows,
+                    running: true,
+                    provider_session,
+                    start_sequence,
+                    end_sequence,
+                    pid: None,
+                });
+            }
+        };
         let (cols, rows) = pty.get_size();
         let running = matches!(
             pty.state(),
@@ -2362,6 +2676,24 @@ impl DaemonSessionService {
         self.terminal_service.get_session(id)
     }
 
+    /// Whether this daemon runs a local session's process, and through what.
+    ///
+    /// The one liveness question detail, attach/read admission and close all ask, so a peer can
+    /// read and attach exactly the sessions it can close. A keeper-routed spawn returns before any
+    /// `PtySession` exists (`terminal/pty.rs`), so `get_session` alone reports every keeper pane
+    /// (the macOS default) as gone. The keeper is asked first because `close_machine_session`
+    /// routes to it first. Liveness is a process fact, never an epoch comparison: a target keeps
+    /// the epoch it was issued under, so a session adopted across a rolling handover is served by
+    /// a daemon whose epoch differs from it.
+    pub(crate) fn machine_process(&self, id: &str) -> Option<MachineProcess> {
+        if self.terminal_service.keeper_serves(id) {
+            return Some(MachineProcess::Keeper);
+        }
+        self.terminal_service
+            .get_session(id)
+            .map(MachineProcess::Pty)
+    }
+
     /// True when this daemon can drive the session even though no local `PtySession`
     /// backs it: an SSH-backed remote session, a paired daemon session, or a session whose master
     /// this daemon's keeper holds.
@@ -2379,14 +2711,26 @@ impl DaemonSessionService {
     /// SSH or paired connection happens to be current when a later keystroke arrives.
     pub(crate) fn machine_input_generation(&self, id: &str) -> u64 {
         if super::super::terminal::paired_runtime::Runtime::owns(id) {
-            return self.terminal_service.paired().recovery_outcome(id)
-                .and_then(|outcome| outcome.generation).unwrap_or(0);
+            return self
+                .terminal_service
+                .paired()
+                .recovery_outcome(id)
+                .and_then(|outcome| outcome.generation)
+                .unwrap_or(0);
         }
-        self.terminal_service.remote().settled_details(id)
-            .map(|details| details.generation).unwrap_or(0)
+        self.terminal_service
+            .remote()
+            .settled_details(id)
+            .map(|details| details.generation)
+            .unwrap_or(0)
     }
 
-    pub(crate) async fn write_machine_input(&self, id: &str, generation: u64, data: &[u8]) -> Result<(), String> {
+    pub(crate) async fn write_machine_input(
+        &self,
+        id: &str,
+        generation: u64,
+        data: &[u8],
+    ) -> Result<(), String> {
         // Zero is the paired runtime's desktop "current controller" shorthand, not
         // an admitted machine transport. Never let an unattached socket use it to
         // follow a later reconnect. Nonzero generations are fenced by the proxy.
@@ -2401,10 +2745,19 @@ impl DaemonSessionService {
             .map_err(|error| error.to_string())
     }
 
-    pub(crate) fn validate_machine_input_generation(&self, id: &str, generation: u64) -> Result<(), String> {
+    pub(crate) fn validate_machine_input_generation(
+        &self,
+        id: &str,
+        generation: u64,
+    ) -> Result<(), String> {
         if super::super::terminal::paired_runtime::Runtime::owns(id) {
-            let ready = self.terminal_service.paired().recovery_outcome(id)
-                .is_some_and(|outcome| outcome.state == "proxy_attached" && outcome.generation == Some(generation));
+            let ready = self
+                .terminal_service
+                .paired()
+                .recovery_outcome(id)
+                .is_some_and(|outcome| {
+                    outcome.state == "proxy_attached" && outcome.generation == Some(generation)
+                });
             if self.machine_input_generation(id) != generation {
                 return Err("STALE_GENERATION".into());
             }
@@ -2421,27 +2774,52 @@ impl DaemonSessionService {
         Ok(())
     }
 
-    pub(crate) fn subscribe_machine_input_recovery(&self, id: &str) -> Option<tokio::sync::watch::Receiver<crate::terminal::paired_runtime::PairedRecoveryOutcome>> {
-        self.terminal_service.paired().subscribe_recovery_outcome(id)
+    pub(crate) fn subscribe_machine_input_recovery(
+        &self,
+        id: &str,
+    ) -> Option<tokio::sync::watch::Receiver<crate::terminal::paired_runtime::PairedRecoveryOutcome>>
+    {
+        self.terminal_service
+            .paired()
+            .subscribe_recovery_outcome(id)
     }
 
-    pub(crate) async fn resize_machine_input(&self, id: &str, generation: u64, cols: u16, rows: u16) -> Result<(), String> {
+    pub(crate) async fn resize_machine_input(
+        &self,
+        id: &str,
+        generation: u64,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), String> {
         self.validate_machine_input_generation(id, generation)?;
-        self.terminal_service.resize_operation(id, generation, cols, rows)
-            .map_err(|error| error.to_string())?.await.map_err(|error| error.to_string())
+        self.terminal_service
+            .resize_operation(id, generation, cols, rows)
+            .map_err(|error| error.to_string())?
+            .await
+            .map_err(|error| error.to_string())
     }
 
-    pub(crate) async fn interrupt_machine_input(&self, id: &str, generation: u64) -> Result<(), String> {
+    pub(crate) async fn interrupt_machine_input(
+        &self,
+        id: &str,
+        generation: u64,
+    ) -> Result<(), String> {
         self.validate_machine_input_generation(id, generation)?;
         if super::super::terminal::paired_runtime::Runtime::owns(id) {
-            return self.terminal_service.paired().interrupt(id, generation)
-                .map_err(|error| error.to_string())?.await.map_err(|error| error.to_string());
+            return self
+                .terminal_service
+                .paired()
+                .interrupt(id, generation)
+                .map_err(|error| error.to_string())?
+                .await
+                .map_err(|error| error.to_string());
         }
         if self.terminal_service.remote().contains(id) {
             // The remote PTY owns ISIG; never try to signal a nonexistent local PTY.
             return self.write_machine_input(id, generation, b"\x03").await;
         }
-        self.terminal_service.signal(id, crate::terminal::TerminalSignal::Interrupt)
+        self.terminal_service
+            .signal(id, crate::terminal::TerminalSignal::Interrupt)
             .map_err(|error| error.to_string())
     }
 
@@ -2456,9 +2834,9 @@ impl DaemonSessionService {
             // Only these two states prove a process fact; `blocked` and
             // `owner_unavailable` leave it possibly alive behind lost authority.
             return match outcome.state.as_str() {
-                "affirmative_exit" => {
-                    Some(crate::terminal::PtySessionState::Exited { code: outcome.exit_code })
-                }
+                "affirmative_exit" => Some(crate::terminal::PtySessionState::Exited {
+                    code: outcome.exit_code,
+                }),
                 "proxy_attached" => Some(crate::terminal::PtySessionState::Running),
                 _ => None,
             };
@@ -2527,7 +2905,9 @@ impl DaemonSessionService {
                     )
                     .is_err()
                 {
-                    return Err(crate::terminal::continue_startup::AGENT_CONTINUE_UNSUPPORTED.into());
+                    return Err(
+                        crate::terminal::continue_startup::AGENT_CONTINUE_UNSUPPORTED.into(),
+                    );
                 }
                 Some(TerminalStartup::AgentContinue {
                     agent_type: agent_type.clone(),
@@ -2556,7 +2936,13 @@ impl DaemonSessionService {
                 self.handle_spawn(
                     &cache_key,
                     &request.workspace_id,
-                    crate::daemon::session_service::SpawnOptions { worktree, cwd: None, cols: request.cols, rows: request.rows, shell: None },
+                    crate::daemon::session_service::SpawnOptions {
+                        worktree,
+                        cwd: None,
+                        cols: request.cols,
+                        rows: request.rows,
+                        shell: None,
+                    },
                     startup,
                     #[cfg(test)]
                     None,
@@ -2639,29 +3025,33 @@ impl DaemonSessionService {
                 exit,
             });
         }
-        if record.session.target.daemon_epoch != epoch {
-            return Ok(SessionDetail::Expired {
-                target: record.session.target,
-            });
+        match self.machine_process(id) {
+            None => {
+                return Ok(SessionDetail::Expired {
+                    target: record.session.target,
+                });
+            }
+            Some(MachineProcess::Keeper) => {
+                if let Some(size) = self.terminal_service.keeper_geometry(id) {
+                    (record.session.cols, record.session.rows) = size;
+                }
+            }
+            Some(MachineProcess::Pty(pty)) => {
+                if let PtySessionState::Exited { code } = pty.state() {
+                    record.session.running = false;
+                    return Ok(SessionDetail::Exited {
+                        session: record.session,
+                        exit: crate::remote::machine_protocol::ExitMetadata { code, signal: None },
+                    });
+                }
+                if matches!(pty.state(), PtySessionState::Failed { .. }) {
+                    return Ok(SessionDetail::Expired {
+                        target: record.session.target,
+                    });
+                }
+                (record.session.cols, record.session.rows) = pty.get_size();
+            }
         }
-        let Some(pty) = self.terminal_service.get_session(id) else {
-            return Ok(SessionDetail::Expired {
-                target: record.session.target,
-            });
-        };
-        if let PtySessionState::Exited { code } = pty.state() {
-            record.session.running = false;
-            return Ok(SessionDetail::Exited {
-                session: record.session,
-                exit: crate::remote::machine_protocol::ExitMetadata { code, signal: None },
-            });
-        }
-        if matches!(pty.state(), PtySessionState::Failed { .. }) {
-            return Ok(SessionDetail::Expired {
-                target: record.session.target,
-            });
-        }
-        (record.session.cols, record.session.rows) = pty.get_size();
         let (start, end) = self
             .terminal_service
             .output_hub()
@@ -2674,12 +3064,16 @@ impl DaemonSessionService {
         })
     }
 
-    pub(crate) async fn close_machine(
-        &self,
-        close: MachineClose<'_>,
-    ) -> Result<(), String> {
+    pub(crate) async fn close_machine(&self, close: MachineClose<'_>) -> Result<(), String> {
         use crate::remote::{machine_operation_journal::Begin, machine_protocol::*};
-        let MachineClose { device, request, digest, id, expected_epoch, check } = close;
+        let MachineClose {
+            device,
+            request,
+            digest,
+            id,
+            expected_epoch,
+            check,
+        } = close;
         let _retirement = self.retain_machine_request()?;
         let _spawn = self.spawn_lock.lock().await;
         let controllers = self.machine_controllers.lock().await;
@@ -2702,13 +3096,16 @@ impl DaemonSessionService {
         if controller != device {
             return Err("CONTROL_CONFLICT".into());
         }
-        // Expiry is a process fact, not an epoch comparison: a session adopted across a handover
-        // is still this daemon's to end. A keeper-routed spawn has no `PtySession`, so `get_session`
-        // alone reports every keeper pane (the default on macOS) as gone.
-        let pty = self.terminal_service.get_session(id);
-        if record.exit.is_none() && pty.is_none() && !self.terminal_service.keeper_serves(id) {
+        // Expiry is the same process fact detail and attach admission read, so a session adopted
+        // across a handover or held by the keeper is still this daemon's to end.
+        let process = self.machine_process(id);
+        if record.exit.is_none() && process.is_none() {
             return Err("SESSION_EXPIRED".into());
         }
+        let pty = match process {
+            Some(MachineProcess::Pty(pty)) => Some(pty),
+            Some(MachineProcess::Keeper) | None => None,
+        };
         let services = self.workspace_service.clone();
         let device_owned = device.to_owned();
         let request_owned = request.to_owned();
@@ -2800,7 +3197,11 @@ impl DaemonSessionService {
         }
     }
 
-    pub(super) async fn write_session_input(&self, id: &str, data: Vec<u8>) -> Result<(), crate::ipc::IpcError> {
+    pub(super) async fn write_session_input(
+        &self,
+        id: &str,
+        data: Vec<u8>,
+    ) -> Result<(), crate::ipc::IpcError> {
         self.validate_session_ssh_target(id).await?;
         let generation = self
             .terminal_service
@@ -2892,24 +3293,20 @@ impl DaemonSessionService {
         let sidecar = path.with_extension("lock");
         let read_path = path.clone();
         let (durable_records, _file_lock) = crate::ipc::run_blocking(move || {
-            let file_lock =
-                RemoteSnapshotFileLock::acquire(&sidecar).map_err(|error| {
-                    crate::ipc::IpcError::internal(format!(
-                        "Failed to lock durable remote snapshot: {error}"
-                    ))
-                })?;
+            let file_lock = RemoteSnapshotFileLock::acquire(&sidecar).map_err(|error| {
+                crate::ipc::IpcError::internal(format!(
+                    "Failed to lock durable remote snapshot: {error}"
+                ))
+            })?;
             let records = {
                 let Some(mut persisted) = load_session_from_path(&read_path)? else {
                     return Ok((Vec::new(), file_lock));
                 };
-                let value = persisted
-                    .extra
-                    .remove("remoteSessions")
-                    .ok_or_else(|| {
-                        crate::ipc::IpcError::internal(
-                            "durable remote snapshot is missing the remoteSessions key",
-                        )
-                    })?;
+                let value = persisted.extra.remove("remoteSessions").ok_or_else(|| {
+                    crate::ipc::IpcError::internal(
+                        "durable remote snapshot is missing the remoteSessions key",
+                    )
+                })?;
                 serde_json::from_value::<Vec<DurableRemoteSession>>(value).map_err(|error| {
                     crate::ipc::IpcError::internal(format!(
                         "durable remote snapshot failed to decode: {error}"
@@ -2975,21 +3372,32 @@ impl DaemonSessionService {
             let _file_lock = RemoteSnapshotFileLock::acquire(&path.with_extension("lock"))
                 .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?;
             let mut persisted = load_session_from_path(&path)?.unwrap_or_default();
-            let value = persisted.extra.remove("remoteSessions")
+            let value = persisted
+                .extra
+                .remove("remoteSessions")
                 .unwrap_or_else(|| serde_json::json!([]));
             let mut records: Vec<DurableRemoteSession> = serde_json::from_value(value)
                 .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?;
-            if let Some(record) = records.iter_mut()
-                .find(|record| record.descriptor.backend_session_id == descriptor.backend_session_id)
-            {
+            if let Some(record) = records.iter_mut().find(|record| {
+                record.descriptor.backend_session_id == descriptor.backend_session_id
+            }) {
                 record.terminal = true;
             } else {
-                records.push(DurableRemoteSession { descriptor, metadata: None, terminal: true });
+                records.push(DurableRemoteSession {
+                    descriptor,
+                    metadata: None,
+                    terminal: true,
+                });
             }
-            persisted.extra.insert("remoteSessions".into(), serde_json::to_value(records)
-                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?);
+            persisted.extra.insert(
+                "remoteSessions".into(),
+                serde_json::to_value(records)
+                    .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?,
+            );
             save_session_to_path(&path, &persisted)
-        }).await.map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())
     }
 
     /// Targeted durable-record removal used by the session teardown path.
@@ -3004,12 +3412,11 @@ impl DaemonSessionService {
         let _guard = lock.lock().await;
         let sidecar = path.with_extension("lock");
         crate::ipc::run_blocking(move || {
-            let _file_lock =
-                RemoteSnapshotFileLock::acquire(&sidecar).map_err(|error| {
-                    crate::ipc::IpcError::internal(format!(
-                        "Failed to lock durable remote snapshot: {error}"
-                    ))
-                })?;
+            let _file_lock = RemoteSnapshotFileLock::acquire(&sidecar).map_err(|error| {
+                crate::ipc::IpcError::internal(format!(
+                    "Failed to lock durable remote snapshot: {error}"
+                ))
+            })?;
             let Some(mut persisted) = load_session_from_path(&path)? else {
                 return Ok(());
             };
@@ -3049,7 +3456,8 @@ impl DaemonSessionService {
         if let Some(dir) = path.parent().map(Path::to_path_buf) {
             // Off the restore path: a large backlog of markers must not delay session recovery.
             tokio::spawn(crate::ipc::run_blocking(move || {
-                let removed = sweep_stale_remote_requests(&dir, REMOTE_REQUEST_TTL, SystemTime::now());
+                let removed =
+                    sweep_stale_remote_requests(&dir, REMOTE_REQUEST_TTL, SystemTime::now());
                 if removed > 0 {
                     tracing::info!(removed, "swept stale remote spawn request markers");
                 }
@@ -3068,7 +3476,11 @@ impl DaemonSessionService {
         .await
         .map_err(|e| e.to_string())?;
         for mut record in records {
-            if self.terminal_service.remote().contains(&record.descriptor.backend_session_id) {
+            if self
+                .terminal_service
+                .remote()
+                .contains(&record.descriptor.backend_session_id)
+            {
                 continue;
             }
             if record.terminal {
@@ -3093,9 +3505,12 @@ impl DaemonSessionService {
                 );
                 // Cleanup may fail again; retained terminal evidence must never restore.
                 if let Err(error) = Self::remove_persisted_remote_record(
-                    path.clone(), Arc::clone(&self.remote_persistence_lock),
+                    path.clone(),
+                    Arc::clone(&self.remote_persistence_lock),
                     record.descriptor.backend_session_id,
-                ).await {
+                )
+                .await
+                {
                     tracing::warn!(%error, "Retaining terminal remote cleanup obligation");
                 }
                 continue;
@@ -3160,10 +3575,7 @@ impl DaemonSessionService {
         let _guard = self.remote_persistence_lock.lock().await;
         let legacy_dir = crate::daemon::get_runtime_dir();
         let targets = [
-            (
-                legacy_dir.join("remote_sessions.json"),
-                path.to_path_buf(),
-            ),
+            (legacy_dir.join("remote_sessions.json"), path.to_path_buf()),
             (
                 legacy_dir.join("paired_descriptors.json"),
                 path.with_file_name("paired_descriptors.json"),
@@ -3173,12 +3585,11 @@ impl DaemonSessionService {
         crate::ipc::run_blocking(move || {
             // The flock sidecar serializes against successor checkpoints that
             // publish valid snapshots concurrently (handover boot overlap).
-            let sidecar_lock =
-                RemoteSnapshotFileLock::acquire(&sidecar).map_err(|error| {
-                    crate::ipc::IpcError::internal(format!(
-                        "Failed to lock durable remote persistence for migration: {error}"
-                    ))
-                })?;
+            let sidecar_lock = RemoteSnapshotFileLock::acquire(&sidecar).map_err(|error| {
+                crate::ipc::IpcError::internal(format!(
+                    "Failed to lock durable remote persistence for migration: {error}"
+                ))
+            })?;
             for (legacy, durable) in targets {
                 if legacy == durable || !legacy.is_file() {
                     continue;
@@ -3204,10 +3615,8 @@ impl DaemonSessionService {
                 }
                 // Stage, fsync, then atomically publish, so an interrupted copy can
                 // never leave a half-written durable snapshot behind.
-                let staging = durable.with_extension(format!(
-                    "json.migrating-{}",
-                    std::process::id()
-                ));
+                let staging =
+                    durable.with_extension(format!("json.migrating-{}", std::process::id()));
                 let publish = || -> std::io::Result<()> {
                     fs::copy(&legacy, &staging)?;
                     let staged = fs::File::open(&staging)?;
@@ -3275,7 +3684,8 @@ impl DaemonSessionService {
         let mut released_locally = false;
         let mut last_checkpointed: Option<DurableRemoteSession> =
             initial_checkpointed.map(|durable| durable.checkpoint_key());
-        let mut last_sent_status: Option<crate::terminal::remote_status_key::RemoteStatusKey> = None;
+        let mut last_sent_status: Option<crate::terminal::remote_status_key::RemoteStatusKey> =
+            None;
         tokio::spawn(async move {
             loop {
                 let details = rx.borrow_and_update().clone();
@@ -3283,8 +3693,7 @@ impl DaemonSessionService {
                 // loop would never reach the teardown below without this explicit check.
                 let (expired, vanished) = match runtime.upgrade() {
                     Some(runtime) => (
-                        details.state
-                            == crate::terminal::remote::RemoteConnectionState::Expired,
+                        details.state == crate::terminal::remote::RemoteConnectionState::Expired,
                         runtime.details(cleanup_session_id.as_str()).is_none(),
                     ),
                     // The runtime itself is gone (daemon teardown): keep durable
@@ -3293,13 +3702,20 @@ impl DaemonSessionService {
                 };
                 if expired || vanished {
                     if expired {
-                        let Some(runtime) = runtime.upgrade() else { break; };
-                        let Ok(_settlement) = runtime.settlement_gate(&cleanup_session_id).await else { break; };
+                        let Some(runtime) = runtime.upgrade() else {
+                            break;
+                        };
+                        let Ok(_settlement) = runtime.settlement_gate(&cleanup_session_id).await
+                        else {
+                            break;
+                        };
                         #[cfg(test)]
-                        if let Some(barrier) = &barrier { barrier.checkpoint("before_terminal").await; }
-                        if !runtime.details(&cleanup_session_id).is_some_and(|current|
-                            current.state == crate::terminal::remote::RemoteConnectionState::Expired)
-                        {
+                        if let Some(barrier) = &barrier {
+                            barrier.checkpoint("before_terminal").await;
+                        }
+                        if !runtime.details(&cleanup_session_id).is_some_and(|current| {
+                            current.state == crate::terminal::remote::RemoteConnectionState::Expired
+                        }) {
                             // The observed Expired snapshot is not settlement authority.
                             // A late control response or close may have changed ownership.
                             // Keep claims and durable state until the current owner ends.
@@ -3308,8 +3724,8 @@ impl DaemonSessionService {
                                 if rx.changed().await.is_err() {
                                     released_locally =
                                         runtime.take_released_local(cleanup_session_id.as_str());
-                                    record_removable = !released_locally
-                                        && !runtime.contains(&cleanup_session_id);
+                                    record_removable =
+                                        !released_locally && !runtime.contains(&cleanup_session_id);
                                     break;
                                 }
                                 continue;
@@ -3321,8 +3737,12 @@ impl DaemonSessionService {
                         }
                         loop {
                             match Self::mark_remote_terminal(
-                                path.clone(), Arc::clone(&lock), details.descriptor.clone(),
-                            ).await {
+                                path.clone(),
+                                Arc::clone(&lock),
+                                details.descriptor.clone(),
+                            )
+                            .await
+                            {
                                 Ok(()) => break,
                                 Err(error) => {
                                     tracing::error!(%error, "Remote terminal evidence commit failed; retaining owner");
@@ -3336,25 +3756,37 @@ impl DaemonSessionService {
                             }
                         }
                         #[cfg(test)]
-                        if let Some(barrier) = &barrier { barrier.checkpoint("terminal_committed").await; }
+                        if let Some(barrier) = &barrier {
+                            barrier.checkpoint("terminal_committed").await;
+                        }
                         // Deliver terminal status before dropping the runtime sender. Do not clear
                         // agent_states or startup metadata: the ended pane can still resume its agent.
                         let _ = tx.send(DaemonRemoteEvent {
                             event: "terminal_remote_status".into(),
                             payload: serde_json::json!({"sessionId":cleanup_session_id,"state":details.state,"generation":details.generation,"failure":details.failure,"descriptor":details.descriptor}),
                         });
-                        claims.lock().retain(|_, owner| owner != &cleanup_session_id);
-                        spawn_cache.lock().retain(|_, entry| entry.session_id != cleanup_session_id);
+                        claims
+                            .lock()
+                            .retain(|_, owner| owner != &cleanup_session_id);
+                        spawn_cache
+                            .lock()
+                            .retain(|_, entry| entry.session_id != cleanup_session_id);
                         let _ = tx.send(DaemonRemoteEvent {
                             event: "terminal_lifecycle".into(),
                             payload: serde_json::json!({"sessionId":cleanup_session_id,"state":"exited","exitCode":null,"reason":details.failure.as_ref().map(|failure| failure.message.as_str()).unwrap_or("Remote session ended"),"incarnation":details.descriptor.client_request_id,"daemonEpoch":epoch}),
                         });
                         #[cfg(test)]
-                        if let Some(barrier) = &barrier { barrier.checkpoint("exit_published").await; }
+                        if let Some(barrier) = &barrier {
+                            barrier.checkpoint("exit_published").await;
+                        }
                         loop {
                             match Self::remove_persisted_remote_record(
-                                path.clone(), Arc::clone(&lock), cleanup_session_id.clone(),
-                            ).await {
+                                path.clone(),
+                                Arc::clone(&lock),
+                                cleanup_session_id.clone(),
+                            )
+                            .await
+                            {
                                 Ok(()) => break,
                                 Err(error) => {
                                     tracing::error!(%error, "Remote terminal cleanup pending; retaining owner");
@@ -3368,7 +3800,9 @@ impl DaemonSessionService {
                             }
                         }
                         runtime.settle_ended(&cleanup_session_id);
-                        if let (Some(manager), Some(terminals)) = (handover.upgrade(), terminals.upgrade()) {
+                        if let (Some(manager), Some(terminals)) =
+                            (handover.upgrade(), terminals.upgrade())
+                        {
                             manager.check_retirement_if_empty(&terminals);
                         }
                         break;
@@ -3411,21 +3845,30 @@ impl DaemonSessionService {
                 // `rx` wakes on every output read; the event carries no cursor, so it is sent only
                 // when its own fields changed.
                 let status_key = crate::terminal::remote_status_key::RemoteStatusKey::from_parts(
-                    &details.state, details.generation, &details.failure, &details.replay_gap,
+                    &details.state,
+                    details.generation,
+                    &details.failure,
+                    &details.replay_gap,
                     &serde_json::Value::Null,
                 );
                 if last_sent_status.as_ref() == Some(&status_key) {
-                    crate::daemon::perf_counters::increment(crate::daemon::perf_counters::Counter::RemoteEventStatusSuppressed);
+                    crate::daemon::perf_counters::increment(
+                        crate::daemon::perf_counters::Counter::RemoteEventStatusSuppressed,
+                    );
                 } else {
                     let _ = tx.send(DaemonRemoteEvent { event: "terminal_remote_status".into(), payload: serde_json::json!({"sessionId":details.descriptor.backend_session_id,"state":details.state,"generation":details.generation,"failure":details.failure,"replayGap":details.replay_gap}) });
                     last_sent_status = Some(status_key);
                 }
                 if details.state == crate::terminal::remote::RemoteConnectionState::Disconnected {
-                    if let (Some(manager), Some(terminals)) = (handover.upgrade(), terminals.upgrade()) {
+                    if let (Some(manager), Some(terminals)) =
+                        (handover.upgrade(), terminals.upgrade())
+                    {
                         manager.check_retirement_if_empty(&terminals);
                     }
                     #[cfg(test)]
-                    if let Some(barrier) = &barrier { barrier.checkpoint("disconnected_checked").await; }
+                    if let Some(barrier) = &barrier {
+                        barrier.checkpoint("disconnected_checked").await;
+                    }
                 }
                 if rx.changed().await.is_err() {
                     // The entry's sender dropped: either the session was cooperatively
@@ -3443,20 +3886,19 @@ impl DaemonSessionService {
             // The remote session ended (or its runtime was dropped): a forwarding child must
             // never outlive its session, whether or not a close/hibernate path ran.
             if record_removable {
-                if let Err(error) = Self::remove_persisted_remote_record(
-                    path,
-                    lock,
-                    cleanup_session_id.clone(),
-                )
-                .await
+                if let Err(error) =
+                    Self::remove_persisted_remote_record(path, lock, cleanup_session_id.clone())
+                        .await
                 {
                     tracing::error!(%error, "Remote session record removal failed");
                 }
-                if let (Some(manager), Some(terminals)) = (handover.upgrade(), terminals.upgrade()) {
+                if let (Some(manager), Some(terminals)) = (handover.upgrade(), terminals.upgrade())
+                {
                     manager.check_retirement_if_empty(&terminals);
                 }
             } else if released_locally {
-                if let (Some(manager), Some(terminals)) = (handover.upgrade(), terminals.upgrade()) {
+                if let (Some(manager), Some(terminals)) = (handover.upgrade(), terminals.upgrade())
+                {
                     manager.check_retirement_if_empty(&terminals);
                 }
             }
@@ -3506,14 +3948,27 @@ impl DaemonSessionService {
         #[cfg(test)] helper_home: Option<String>,
     ) -> Result<String, SpawnError> {
         let RemoteSpawnTarget { project, host } = target;
-        let SpawnOptions { worktree, cwd, cols, rows, .. } = options;
+        let SpawnOptions {
+            worktree,
+            cwd,
+            cols,
+            rows,
+            ..
+        } = options;
         let provider_claim = fingerprint.provider_claim.clone();
         self.refuse_unsafe_continue(fingerprint.startup.as_ref())?;
         if let Some(claim) = &provider_claim {
-            if let Some(existing_session_id) = self.provider_session_claims.lock().get(claim).cloned() {
-                if matches!(fingerprint.startup, Some(TerminalStartup::AgentContinue { .. })) {
+            if let Some(existing_session_id) =
+                self.provider_session_claims.lock().get(claim).cloned()
+            {
+                if matches!(
+                    fingerprint.startup,
+                    Some(TerminalStartup::AgentContinue { .. })
+                ) {
                     if self.session_is_live(&existing_session_id) {
-                        return Err(SpawnError::ContinueConflict { existing_session_id });
+                        return Err(SpawnError::ContinueConflict {
+                            existing_session_id,
+                        });
                     }
                 } else {
                     return Err(SpawnError::AgentSessionConflict {
@@ -3526,7 +3981,10 @@ impl DaemonSessionService {
             }
         }
         let resume = match &fingerprint.startup {
-            Some(TerminalStartup::AgentResume { agent_type, provider_session }) => Some(
+            Some(TerminalStartup::AgentResume {
+                agent_type,
+                provider_session,
+            }) => Some(
                 crate::terminal::shell::resolve_agent_resume_plan(agent_type, provider_session)
                     .map_err(|error| SpawnError::InvalidAgentResume(error.to_string()))?,
             ),
@@ -3535,20 +3993,25 @@ impl DaemonSessionService {
                 provider_session,
                 mode,
             }) => Some(
-                crate::terminal::shell::resolve_agent_continue_plan(agent_type, provider_session, *mode)
-                    .map_err(|error| match error {
-                        crate::terminal::shell::AgentResumeError::ContinueUnsupported(_) => {
-                            SpawnError::ContinueUnsupported
-                        }
-                        other => SpawnError::InvalidAgentResume(other.to_string()),
-                    })?,
+                crate::terminal::shell::resolve_agent_continue_plan(
+                    agent_type,
+                    provider_session,
+                    *mode,
+                )
+                .map_err(|error| match error {
+                    crate::terminal::shell::AgentResumeError::ContinueUnsupported(_) => {
+                        SpawnError::ContinueUnsupported
+                    }
+                    other => SpawnError::InvalidAgentResume(other.to_string()),
+                })?,
             ),
             _ => None,
         };
         let environment = crate::ssh::runtime::detect_for(&host, project.platform)
             .await
             .map_err(SpawnError::Structured)?;
-        let resume = resume.map(|plan| crate::terminal::shell::remote_agent_resume_plan(plan, &environment));
+        let resume =
+            resume.map(|plan| crate::terminal::shell::remote_agent_resume_plan(plan, &environment));
         // The remote platform decides what the host's shell preset means; the helper then
         // resolves that program on its own PATH, so nothing is probed from this side.
         let configured_shell = host.shell_program(Some(environment.platform));
@@ -3656,8 +4119,12 @@ impl DaemonSessionService {
                         }
                         if let Some(home) = pane_options.resolved_account_home {
                             let (key, path) = match home {
-                                crate::terminal::spawn_env::AccountHomeEnv::Claude(path) => ("CLAUDE_CONFIG_DIR", path),
-                                crate::terminal::spawn_env::AccountHomeEnv::Codex(path) => ("CODEX_HOME", path),
+                                crate::terminal::spawn_env::AccountHomeEnv::Claude(path) => {
+                                    ("CLAUDE_CONFIG_DIR", path)
+                                }
+                                crate::terminal::spawn_env::AccountHomeEnv::Codex(path) => {
+                                    ("CODEX_HOME", path)
+                                }
                             };
                             env.insert(key.into(), path.to_string_lossy().into_owned());
                         }
@@ -3674,7 +4141,9 @@ impl DaemonSessionService {
                     args: resume.map(|plan| plan.args),
                     // The user's opt-out must stop forwarding on real remote panes too.
                     agent_integration: Some(
-                        self.terminal_service.pty_manager().agent_integration_enabled(),
+                        self.terminal_service
+                            .pty_manager()
+                            .agent_integration_enabled(),
                     ),
                     ..Default::default()
                 },
@@ -3702,7 +4171,9 @@ impl DaemonSessionService {
             },
         );
         if let Some(claim) = provider_claim {
-            self.provider_session_claims.lock().insert(claim, id.clone());
+            self.provider_session_claims
+                .lock()
+                .insert(claim, id.clone());
         }
         self.session_router.register_workspace(
             &id,
@@ -3719,7 +4190,8 @@ impl DaemonSessionService {
             }
             Err(error) => Err(format!("Failed to persist remote session: {error}")),
         };
-        self.abandon_uncommitted_remote_session(&id, committed).await?;
+        self.abandon_uncommitted_remote_session(&id, committed)
+            .await?;
         Ok(id)
     }
 
@@ -3808,17 +4280,29 @@ impl DaemonSessionService {
         #[cfg(test)] helper_home: Option<String>,
     ) -> Result<String, SpawnError> {
         if let Some(id) = &requested_session_id {
-            if uuid::Uuid::parse_str(id).ok().is_none_or(|parsed| parsed.to_string() != *id) {
+            if uuid::Uuid::parse_str(id)
+                .ok()
+                .is_none_or(|parsed| parsed.to_string() != *id)
+            {
                 return Err(SpawnError::Structured(crate::ipc::IpcError::new(
                     crate::ipc::IpcErrorCode::InvalidArgument,
                     "sessionId must be a canonical lowercase UUID",
                 )));
             }
         }
-        REQUESTED_SESSION_ID.scope(requested_session_id, self.handle_spawn(
-            client_request_id, workspace_id, options, startup,
-            #[cfg(test)] helper_home,
-        )).await
+        REQUESTED_SESSION_ID
+            .scope(
+                requested_session_id,
+                self.handle_spawn(
+                    client_request_id,
+                    workspace_id,
+                    options,
+                    startup,
+                    #[cfg(test)]
+                    helper_home,
+                ),
+            )
+            .await
     }
 
     pub(super) async fn handle_spawn(
@@ -3831,9 +4315,14 @@ impl DaemonSessionService {
     ) -> Result<String, SpawnError> {
         let pane = launch_account_pane(workspace_id, startup.as_ref()).await?;
         self.handle_spawn_with_pane_env(
-            client_request_id, workspace_id, options.with_pane_env(pane), startup,
-            #[cfg(test)] helper_home,
-        ).await
+            client_request_id,
+            workspace_id,
+            options.with_pane_env(pane),
+            startup,
+            #[cfg(test)]
+            helper_home,
+        )
+        .await
     }
 
     pub(crate) async fn handle_spawn_with_pane_env(
@@ -3846,14 +4335,21 @@ impl DaemonSessionService {
     ) -> Result<String, SpawnError> {
         let (options, mut pane_options) = options;
         if pane_options.on_worktree_spawn.is_none() && pane_options.on_worktree_exit.is_none() {
-            let (on_spawn, on_exit) = pane_custody_callbacks(self.pane_custody_ledger(), pane_custody_owner());
+            let (on_spawn, on_exit) =
+                pane_custody_callbacks(self.pane_custody_ledger(), pane_custody_owner());
             pane_options.on_worktree_spawn = Some(on_spawn);
             pane_options.on_worktree_exit = Some(on_exit);
         }
         if pane_options.account_id.is_some() && pane_options.resolved_account_home.is_none() {
             return Err(SpawnError::Other("ACCOUNT_HOME_UNRESOLVED".into()));
         }
-        let SpawnOptions { worktree, cwd, cols, rows, shell } = options;
+        let SpawnOptions {
+            worktree,
+            cwd,
+            cols,
+            rows,
+            shell,
+        } = options;
         let machine = MACHINE_SPAWN.try_with(Arc::clone).ok();
         if let Some(machine) = &machine {
             (machine.check)()?;
@@ -3875,13 +4371,21 @@ impl DaemonSessionService {
             crate::ssh::projects::is_remote(workspace_id),
             startup.as_ref(),
         ) {
-            (true, Some(TerminalStartup::RemoteSsh { .. } | TerminalStartup::AgentResume { .. } | TerminalStartup::AgentContinue { .. })) => {
+            (
+                true,
+                Some(
+                    TerminalStartup::RemoteSsh { .. }
+                    | TerminalStartup::AgentResume { .. }
+                    | TerminalStartup::AgentContinue { .. },
+                ),
+            ) => {
                 if shell.is_some() {
                     return Err(SpawnError::Other(
                         "Per-spawn shell overrides are unsupported for SSH sessions; set the shell on the SSH machine instead".into(),
                     ));
                 }
-                if matches!(startup.as_ref(), Some(TerminalStartup::RemoteSsh { host_store_path }) if host_store_path != &self.ssh_store_path) {
+                if matches!(startup.as_ref(), Some(TerminalStartup::RemoteSsh { host_store_path }) if host_store_path != &self.ssh_store_path)
+                {
                     return Err(SpawnError::Other(
                         "SSH inventory path is not daemon-configured".into(),
                     ));
@@ -3922,12 +4426,14 @@ impl DaemonSessionService {
         let _spawn_guard = if local_split {
             None
         } else if let Some(machine) = &machine {
-            Some(tokio::time::timeout_at(
-                tokio::time::Instant::from_std(machine.deadline),
-                Arc::clone(&self.spawn_lock).lock_owned(),
+            Some(
+                tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(machine.deadline),
+                    Arc::clone(&self.spawn_lock).lock_owned(),
+                )
+                .await
+                .map_err(|_| SpawnError::Other("TIMEOUT".into()))?,
             )
-            .await
-            .map_err(|_| SpawnError::Other("TIMEOUT".into()))?)
         } else {
             Some(Arc::clone(&self.spawn_lock).lock_owned().await)
         };
@@ -3958,9 +4464,9 @@ impl DaemonSessionService {
                 return match record.operation {
                     crate::remote::machine_protocol::Operation::Completed { outcome, .. } => {
                         match *outcome {
-                            crate::remote::machine_protocol::OperationOutcome::Session { session } => {
-                                Ok(session.target.session_id)
-                            }
+                            crate::remote::machine_protocol::OperationOutcome::Session {
+                                session,
+                            } => Ok(session.target.session_id),
                             _ => Err("OPERATION_OUTCOME_UNKNOWN".to_string().into()),
                         }
                     }
@@ -3990,8 +4496,11 @@ impl DaemonSessionService {
         // Replay or claim, atomically under the claim table: a spawn whose request id, requested
         // session id or agent conversation is already in flight waits for that spawn to publish
         // its session (or fail) and replays again, so one request never yields two sessions.
-        let claim_keys =
-            SpawnClaimKeys::new(client_request_id, requested_session_id.clone(), startup.as_ref());
+        let claim_keys = SpawnClaimKeys::new(
+            client_request_id,
+            requested_session_id.clone(),
+            startup.as_ref(),
+        );
         // Splits and machine spawns wait within their own deadline. Every other spawn waits as
         // long as the claim holder runs, which its own budgets bound, exactly as it used to wait
         // on the global lock.
@@ -4048,7 +4557,10 @@ impl DaemonSessionService {
                         .next_id
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     inflight.push((id, claim_keys.clone()));
-                    break SpawnClaim { claims: Arc::clone(&self.spawn_claims), id };
+                    break SpawnClaim {
+                        claims: Arc::clone(&self.spawn_claims),
+                        id,
+                    };
                 }
             };
             // A local spawn does not keep the global lock while it waits for another spawn.
@@ -4116,7 +4628,13 @@ impl DaemonSessionService {
                     spawn_owner.as_ref(),
                     RemoteSpawnTarget { project, host },
                     client_request_id,
-                    SpawnOptions { worktree, cwd, cols, rows, shell: None },
+                    SpawnOptions {
+                        worktree,
+                        cwd,
+                        cols,
+                        rows,
+                        shell: None,
+                    },
                     spawn_fingerprint,
                     pane_options,
                     #[cfg(test)]
@@ -4168,7 +4686,9 @@ impl DaemonSessionService {
         let machine_lifecycles = self.machine_lifecycles.clone();
         let client_request_id = client_request_id.to_string();
         let max_machine_sessions = self.max_machine_sessions();
-        let split_deadline = LOCAL_SPLIT_SPAWN.try_with(|deadline| (*deadline).into_std()).ok();
+        let split_deadline = LOCAL_SPLIT_SPAWN
+            .try_with(|deadline| (*deadline).into_std())
+            .ok();
         #[cfg(test)]
         let test_shell_command = self.test_shell_command.lock().clone();
         #[cfg(test)]
@@ -4186,8 +4706,8 @@ impl DaemonSessionService {
         // retired. Kept separate from `workspace_id_for_capability`, which is also the pane's
         // `FERRYX_WORKSPACE_ID` and must keep its current meaning.
         let principal_workspace_id = workspace_id_owned.clone();
-        let spawned_session_id = requested_session_id
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let spawned_session_id =
+            requested_session_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let spawn_session_id = spawned_session_id.clone();
         let vault_env = if vault.is_ready() {
             let effective_session_id = machine
@@ -5088,8 +5608,9 @@ impl DaemonSessionService {
     pub(super) fn session_is_live(&self, session_id: &str) -> bool {
         if let Some(details) = self.terminal_service.remote().details(session_id) {
             return details.state != crate::terminal::remote::RemoteConnectionState::Expired
-                || details.failure.as_ref().is_some_and(|failure|
-                    failure.kind == crate::terminal::remote::RemoteFailureKind::Transport);
+                || details.failure.as_ref().is_some_and(|failure| {
+                    failure.kind == crate::terminal::remote::RemoteFailureKind::Transport
+                });
         }
         if self
             .terminal_service
@@ -5145,7 +5666,11 @@ impl DaemonSessionService {
     /// the same rule `prune_dead_spawn_ownership` applies to every session.
     fn release_if_dead(&self, session_id: &str) {
         if !self.session_is_live(session_id)
-            && self.terminal_service.paired().recovery_outcome(session_id).is_none()
+            && self
+                .terminal_service
+                .paired()
+                .recovery_outcome(session_id)
+                .is_none()
         {
             self.release_session_ownership(session_id);
         }
@@ -5185,7 +5710,9 @@ impl DaemonSessionService {
                     }
                     return Ok(Some(session_id));
                 }
-                Some(_) => cache.remove(client_request_id).map(|entry| entry.session_id),
+                Some(_) => cache
+                    .remove(client_request_id)
+                    .map(|entry| entry.session_id),
                 None => None,
             }
         };
@@ -5230,8 +5757,14 @@ impl DaemonSessionService {
             .session_metadata
             .read()
             .keys()
-            .filter(|session_id| !self.session_is_live(session_id)
-                && self.terminal_service.paired().recovery_outcome(session_id).is_none())
+            .filter(|session_id| {
+                !self.session_is_live(session_id)
+                    && self
+                        .terminal_service
+                        .paired()
+                        .recovery_outcome(session_id)
+                        .is_none()
+            })
             .cloned()
             .collect();
         for session_id in dead_sessions {
@@ -5249,7 +5782,10 @@ impl DaemonSessionService {
     #[cfg(test)]
     pub(crate) fn retain_paired_metadata_for_test(&self, source: &str, id: &str) {
         let mut metadata = self.session_metadata.write();
-        let mut meta = metadata.get(source).expect("source session metadata").clone();
+        let mut meta = metadata
+            .get(source)
+            .expect("source session metadata")
+            .clone();
         meta.machine_session = None;
         meta.provider_claim = None;
         metadata.insert(id.into(), meta);
@@ -5346,9 +5882,7 @@ impl DaemonSessionService {
                     worktree: meta.as_ref().and_then(|m| m.worktree.clone()),
                     cwd: Some(
                         meta.map(|m| m.cwd.to_string_lossy().into_owned())
-                            .filter(|cwd| {
-                                crate::ipc::terminal::is_plausible_session_cwd_text(cwd)
-                            })
+                            .filter(|cwd| crate::ipc::terminal::is_plausible_session_cwd_text(cwd))
                             .unwrap_or(d.config.project_path),
                     ),
                     cols: d.cols,
@@ -5386,12 +5920,16 @@ impl DaemonSessionService {
                     .session_sequence_range(session_id)
                     .unwrap_or((None, None));
                 let status = self.terminal_service.paired().recovery_status(session_id);
-                let (outcome, generation, exit_code, reason) = status.unwrap_or_else(|| ("owner_unavailable".into(), None, None, None));
+                let (outcome, generation, exit_code, reason) =
+                    status.unwrap_or_else(|| ("owner_unavailable".into(), None, None, None));
                 let running = outcome == "proxy_attached";
                 // The proxy actor's own lifetime incarnation. Reporting `None` here left the
                 // attach fence unable to prove identity, so every paired attach was rejected as
                 // unprovable (`Attach binding incarnation cannot be proven`, ipc/terminal.rs).
-                let incarnation = self.terminal_service.paired().session_incarnation(session_id);
+                let incarnation = self
+                    .terminal_service
+                    .paired()
+                    .session_incarnation(session_id);
                 let recovery_authority = Some(super::protocol::RecoveryAuthorityEvidence {
                     status: outcome,
                     exit_code,
@@ -5434,7 +5972,11 @@ impl DaemonSessionService {
             // this daemon really holds is never described from the keeper's coarser record.
             #[cfg(unix)]
             if let Some(keeper) = self.terminal_service.keeper() {
-                if let Some(status) = keeper.statuses().into_iter().find(|s| s.session_id == session_id) {
+                if let Some(status) = keeper
+                    .statuses()
+                    .into_iter()
+                    .find(|s| s.session_id == session_id)
+                {
                     return keeper_describe_ok(self, session_id, &status);
                 }
             }
@@ -5518,7 +6060,9 @@ impl DaemonSessionService {
                 suspended: pty_session.process_stopped()
                     || (cfg!(windows)
                         && self.terminal_service.process_state(session_id)
-                            == Some(crate::daemon::session_lifecycle::SessionProcessState::Suspended)),
+                            == Some(
+                                crate::daemon::session_lifecycle::SessionProcessState::Suspended,
+                            )),
                 // Observed from the live PTY session. The presentation-recovery verdict needs
                 // real reader/kernel facts, and this arm has the session in hand.
                 reader_paused: Some(pty_session.is_reader_paused()),
@@ -5537,8 +6081,12 @@ impl DaemonSessionService {
                     match pty_session.suspension_target().ok().and_then(|target| {
                         crate::terminal::suspension::classify_stop_source(&target).ok()
                     }) {
-                        Some(crate::terminal::suspension::SuspensionSource::FerryxOwned) => "ferryx-owned",
-                        Some(crate::terminal::suspension::SuspensionSource::External) => "external-kernel",
+                        Some(crate::terminal::suspension::SuspensionSource::FerryxOwned) => {
+                            "ferryx-owned"
+                        }
+                        Some(crate::terminal::suspension::SuspensionSource::External) => {
+                            "external-kernel"
+                        }
                         _ => "unknown",
                     }
                     .to_string(),
@@ -5647,7 +6195,9 @@ mod tests {
             let waiter = admission.gate(&workspace);
             let held = holder.lock().await;
             assert!(
-                tokio::time::timeout(Duration::ZERO, waiter.lock()).await.is_err(),
+                tokio::time::timeout(Duration::ZERO, waiter.lock())
+                    .await
+                    .is_err(),
                 "the gate admits one create at a time"
             );
             if cycle % 2 == 0 {
@@ -5692,7 +6242,11 @@ mod tests {
                     drop(plain);
                 });
             });
-            assert_eq!(admission.len(), 0, "cycle {cycle} left an empty gate behind");
+            assert_eq!(
+                admission.len(),
+                0,
+                "cycle {cycle} left an empty gate behind"
+            );
         }
     }
 
@@ -5713,24 +6267,32 @@ mod tests {
         assert!(error.to_string().contains(&path.display().to_string()));
     }
 
-
     #[tokio::test]
     async fn paired_metadata_retention_ends_on_real_close_and_never_retains_an_unbacked_id() {
-        use futures_util::FutureExt;
         use crate::remote::server::machine_input_fixture::Fixture;
+        use futures_util::FutureExt;
         let fixture = Fixture::new().await;
         let result = std::panic::AssertUnwindSafe(async {
             let source = fixture.create().await;
             let service = fixture.owner.session_service();
             let terminal = fixture.owner.terminal_service();
-            let mut proxy = Proxy::new(Descriptor {
-                host_id: "https://metadata.invalid".into(), generation: Epoch(1),
-                target: RemoteTerminalTarget {
-                    machine_id: "metadata".into(), daemon_epoch: Epoch(1),
-                    session_id: uuid::Uuid::new_v4().to_string(),
-                }, after_sequence: None,
-            }, terminal.output_hub().clone()).unwrap();
-            proxy.recovery_failed(&crate::paired_host::client::ClientError::local("PERMISSION_DENIED"));
+            let mut proxy = Proxy::new(
+                Descriptor {
+                    host_id: "https://metadata.invalid".into(),
+                    generation: Epoch(1),
+                    target: RemoteTerminalTarget {
+                        machine_id: "metadata".into(),
+                        daemon_epoch: Epoch(1),
+                        session_id: uuid::Uuid::new_v4().to_string(),
+                    },
+                    after_sequence: None,
+                },
+                terminal.output_hub().clone(),
+            )
+            .unwrap();
+            proxy.recovery_failed(&crate::paired_host::client::ClientError::local(
+                "PERMISSION_DENIED",
+            ));
             let id = terminal.paired().install(proxy).unwrap();
             let source_id = source["target"]["sessionId"].as_str().unwrap();
             service.retain_paired_metadata_for_test(source_id, &id);
@@ -5743,9 +6305,13 @@ mod tests {
             assert!(terminal.paired().recovery_outcome(&id).is_none());
             assert!(!service.session_metadata.read().contains_key(&id));
             assert!(service.desktop_geometry(&id).is_none());
-        }).catch_unwind().await;
+        })
+        .catch_unwind()
+        .await;
         fixture.cleanup().await;
-        if let Err(panic) = result { std::panic::resume_unwind(panic); }
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     #[test]
@@ -5753,20 +6319,40 @@ mod tests {
         use crate::scoped_contracts::ScopeErrorCode;
         let wire = |error| classify_spawn_failure(error);
         let draining = wire(SpawnError::Other(SPAWN_REFUSED_DRAINING.into()));
-        assert_eq!((draining.code, draining.wire), (ScopeErrorCode::InventoryIncomplete, "DAEMON_DRAINING"));
+        assert_eq!(
+            (draining.code, draining.wire),
+            (ScopeErrorCode::InventoryIncomplete, "DAEMON_DRAINING")
+        );
         let handover = wire(SpawnError::Other(SPAWN_REFUSED_HANDOVER.into()));
         assert_eq!(handover.wire, "HANDOVER_BUSY");
-        let reused = wire(SpawnError::Other(format!("clientRequestId 'r' {SPAWN_REQUEST_REUSED}")));
-        assert_eq!((reused.code, reused.wire), (ScopeErrorCode::RequestConflict, "REQUEST_CONFLICT"));
-        assert_eq!(wire(SpawnError::Other("REQUEST_CONFLICT".into())).wire, "REQUEST_CONFLICT");
+        let reused = wire(SpawnError::Other(format!(
+            "clientRequestId 'r' {SPAWN_REQUEST_REUSED}"
+        )));
+        assert_eq!(
+            (reused.code, reused.wire),
+            (ScopeErrorCode::RequestConflict, "REQUEST_CONFLICT")
+        );
+        assert_eq!(
+            wire(SpawnError::Other("REQUEST_CONFLICT".into())).wire,
+            "REQUEST_CONFLICT"
+        );
         let retiring = wire(SpawnError::Structured(crate::ipc::IpcError::new(
             crate::ipc::IpcErrorCode::DaemonRetiring,
             "retiring",
         )));
         assert_eq!(retiring.wire, "DAEMON_RETIRING");
-        assert_eq!(wire(SpawnError::Other("TIMEOUT".into())).code, ScopeErrorCode::Timeout);
-        assert_eq!(wire(SpawnError::Other("CWD does not exist: /x".into())).wire, "INVALID_REQUEST");
-        assert_eq!(wire(SpawnError::Other("the pty would not open".into())).wire, "SPAWN_FAILED");
+        assert_eq!(
+            wire(SpawnError::Other("TIMEOUT".into())).code,
+            ScopeErrorCode::Timeout
+        );
+        assert_eq!(
+            wire(SpawnError::Other("CWD does not exist: /x".into())).wire,
+            "INVALID_REQUEST"
+        );
+        assert_eq!(
+            wire(SpawnError::Other("the pty would not open".into())).wire,
+            "SPAWN_FAILED"
+        );
     }
     use crate::daemon::server::DaemonServer;
     use crate::remote::machine_protocol::RemoteTerminalTarget;
@@ -5775,7 +6361,8 @@ mod tests {
     use crate::terminal::paired_daemon::{Descriptor, Proxy};
 
     #[tokio::test]
-    async fn local_split_reliability_conflicting_fingerprint_reuse_is_rejected_without_creating_a_session() {
+    async fn local_split_reliability_conflicting_fingerprint_reuse_is_rejected_without_creating_a_session(
+    ) {
         let server = DaemonServer::new();
         let service = server.session_service();
         let request_id = "conflict-fingerprint-request";
@@ -5804,15 +6391,30 @@ mod tests {
         };
         let error = service
             .create_split(
-                request_id, "ws-conflict-fingerprint",
-                SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None },
-                envelope, epoch,
+                request_id,
+                "ws-conflict-fingerprint",
+                SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
+                envelope,
+                epoch,
             )
             .await
             .expect_err("a reused request identity with different parameters must be rejected");
 
-        assert_eq!(error.code, crate::ipc::error::IpcErrorCode::SpawnRequestConflict);
-        assert_eq!(service.split_admission.len(), 0, "a finished create must release its gate");
+        assert_eq!(
+            error.code,
+            crate::ipc::error::IpcErrorCode::SpawnRequestConflict
+        );
+        assert_eq!(
+            service.split_admission.len(),
+            0,
+            "a finished create must release its gate"
+        );
     }
 
     /// The paired describe branch must report the proxy actor's own incarnation, because the
@@ -5840,17 +6442,21 @@ mod tests {
             .install(proxy)
             .expect("install paired proxy");
 
-        let describe = |session_id: &str| match server.session_service().handle_describe_session(session_id) {
-            DaemonResponse::DescribeSessionOk { session, .. } => session,
-            other => panic!("a paired session must describe: {other:?}"),
-        };
+        let describe =
+            |session_id: &str| match server.session_service().handle_describe_session(session_id) {
+                DaemonResponse::DescribeSessionOk { session, .. } => session,
+                other => panic!("a paired session must describe: {other:?}"),
+            };
 
         let first = describe(&session_id);
         let incarnation = first
             .incarnation
             .clone()
             .expect("a paired describe must report an incarnation");
-        assert!(!incarnation.is_empty(), "an incarnation must be a real value");
+        assert!(
+            !incarnation.is_empty(),
+            "an incarnation must be a real value"
+        );
         assert_eq!(
             Some(incarnation.clone()),
             server
@@ -5885,7 +6491,10 @@ mod tests {
     async fn regression_local_pty_create_2_subdirectory_spawn_preserves_worktree_root() {
         let server = Arc::new(crate::daemon::server::DaemonServer::new());
         let repo = tempfile::tempdir().unwrap();
-        let _ = std::process::Command::new("git").args(["init"]).current_dir(repo.path()).output();
+        let _ = std::process::Command::new("git")
+            .args(["init"])
+            .current_dir(repo.path())
+            .output();
         let sub = repo.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
         server
@@ -5895,7 +6504,13 @@ mod tests {
             .handle_spawn(
                 "req-sub-cwd",
                 "default",
-                crate::daemon::session_service::SpawnOptions { worktree: None, cwd: Some(sub.to_str().unwrap().to_string()), cols: 80, rows: 24, shell: None },
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: Some(sub.to_str().unwrap().to_string()),
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
                 None,
                 None,
             )
@@ -5931,7 +6546,11 @@ mod tests {
             "cols": 80,
             "rows": 24
         })).unwrap();
-        let a = DurableRemoteSession { descriptor: descriptor.clone(), metadata: None, terminal: false };
+        let a = DurableRemoteSession {
+            descriptor: descriptor.clone(),
+            metadata: None,
+            terminal: false,
+        };
         let mut moved_cursor = a.clone();
         moved_cursor.descriptor.remote_cursor = crate::ssh::bridge::RemoteCursor(999_999);
         assert!(a.checkpoint_key() == moved_cursor.checkpoint_key());
@@ -5946,14 +6565,23 @@ mod tests {
     async fn spawn_admission_server(
         workspaces: usize,
         hook: LocalSpawnHook,
-    ) -> (Arc<crate::daemon::server::DaemonServer>, Vec<tempfile::TempDir>) {
+    ) -> (
+        Arc<crate::daemon::server::DaemonServer>,
+        Vec<tempfile::TempDir>,
+    ) {
         let server = Arc::new(crate::daemon::server::DaemonServer::new());
         let mut repos = Vec::new();
         for index in 0..workspaces {
             let repo = tempfile::tempdir().unwrap();
-            let _ = std::process::Command::new("git").arg("init").current_dir(repo.path()).output();
+            let _ = std::process::Command::new("git")
+                .arg("init")
+                .current_dir(repo.path())
+                .output();
             server
-                .handle_register_workspace(&format!("admission-{index}"), repo.path().to_str().unwrap())
+                .handle_register_workspace(
+                    &format!("admission-{index}"),
+                    repo.path().to_str().unwrap(),
+                )
                 .unwrap();
             repos.push(repo);
         }
@@ -5962,13 +6590,21 @@ mod tests {
         server.set_test_shell_command(command);
         *server.local_spawn_hook.lock() = Some(hook);
         // The login PATH is a one-time cost the daemon pays at boot, not part of a spawn.
-        crate::ipc::run_blocking(|| Ok(crate::ipc::agents::search_paths().len())).await.unwrap();
+        crate::ipc::run_blocking(|| Ok(crate::ipc::agents::search_paths().len()))
+            .await
+            .unwrap();
         (server, repos)
     }
 
     #[cfg(unix)]
     fn shell_options() -> SpawnOptions {
-        SpawnOptions { worktree: None, cwd: None, cols: 80, rows: 24, shell: None }
+        SpawnOptions {
+            worktree: None,
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            shell: None,
+        }
     }
 
     #[cfg(unix)]
@@ -5996,10 +6632,16 @@ mod tests {
             overlapped_in_workspace: bool,
             rendezvous_timed_out: bool,
         }
-        let forks = Arc::new((parking_lot::Mutex::new(Forks::default()), parking_lot::Condvar::new()));
+        let forks = Arc::new((
+            parking_lot::Mutex::new(Forks::default()),
+            parking_lot::Condvar::new(),
+        ));
         let observed = Arc::clone(&forks);
         let hook: LocalSpawnHook = Arc::new(move |request: &str| {
-            let index: usize = request.trim_start_matches("admission-request-").parse().unwrap();
+            let index: usize = request
+                .trim_start_matches("admission-request-")
+                .parse()
+                .unwrap();
             let workspace = index % 4;
             let (state, entered_all) = &*observed;
             let mut forks = state.lock();
@@ -6007,7 +6649,11 @@ mod tests {
             forks.overlapped_in_workspace |= forks.in_flight[workspace] > 1;
             forks.entered.insert(workspace);
             entered_all.notify_all();
-            let waited = entered_all.wait_while_for(&mut forks, |forks| forks.entered.len() < 4, Duration::from_secs(10));
+            let waited = entered_all.wait_while_for(
+                &mut forks,
+                |forks| forks.entered.len() < 4,
+                Duration::from_secs(10),
+            );
             forks.rendezvous_timed_out |= waited.timed_out();
             forks.in_flight[workspace] -= 1;
             Ok(())
@@ -6035,10 +6681,20 @@ mod tests {
         }
         let distinct: std::collections::HashSet<_> = sessions.iter().collect();
         assert_eq!(distinct.len(), 20, "every request gets its own session");
-        assert_eq!(server.spawn_claims.in_flight(), 0, "every claim is released");
+        assert_eq!(
+            server.spawn_claims.in_flight(),
+            0,
+            "every claim is released"
+        );
         let forks = forks.0.lock();
-        assert!(!forks.rendezvous_timed_out, "forks in different workspaces never ran at the same time");
-        assert!(!forks.overlapped_in_workspace, "one fork in flight per workspace at most");
+        assert!(
+            !forks.rendezvous_timed_out,
+            "forks in different workspaces never ran at the same time"
+        );
+        assert!(
+            !forks.overlapped_in_workspace,
+            "one fork in flight per workspace at most"
+        );
         close_all(&server, &sessions).await;
     }
 
@@ -6058,20 +6714,42 @@ mod tests {
                 let server = Arc::clone(&server);
                 tokio::spawn(async move {
                     server
-                        .handle_spawn("admission-duplicate", "admission-0", shell_options(), None, None)
+                        .handle_spawn(
+                            "admission-duplicate",
+                            "admission-0",
+                            shell_options(),
+                            None,
+                            None,
+                        )
                         .await
                 })
             })
             .collect();
         let mut sessions = Vec::new();
         for spawn in spawns {
-            sessions.push(spawn.await.unwrap().expect("a duplicate replays the first session"));
+            sessions.push(
+                spawn
+                    .await
+                    .unwrap()
+                    .expect("a duplicate replays the first session"),
+            );
         }
         sessions.dedup();
         assert_eq!(sessions.len(), 1, "50 duplicates must share one session");
-        assert_eq!(forks.load(std::sync::atomic::Ordering::SeqCst), 1, "only one PTY is forked");
+        assert_eq!(
+            forks.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "only one PTY is forked"
+        );
         assert_eq!(server.terminal_service.list_sessions().len(), 1);
-        assert_eq!(server.session_metadata.read().sessions_for_request("admission-duplicate").len(), 1);
+        assert_eq!(
+            server
+                .session_metadata
+                .read()
+                .sessions_for_request("admission-duplicate")
+                .len(),
+            1
+        );
         assert_eq!(server.spawn_claims.in_flight(), 0);
         close_all(&server, &sessions).await;
     }
@@ -6082,25 +6760,53 @@ mod tests {
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fail_once = Arc::clone(&failed);
         let hook: LocalSpawnHook = Arc::new(move |request: &str| {
-            if request == "admission-retry" && !fail_once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if request == "admission-retry"
+                && !fail_once.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
                 return Err("injected spawn failure".into());
             }
             Ok(())
         });
         let (server, _repos) = spawn_admission_server(1, hook).await;
         let error = server
-            .handle_spawn("admission-retry", "admission-0", shell_options(), None, None)
+            .handle_spawn(
+                "admission-retry",
+                "admission-0",
+                shell_options(),
+                None,
+                None,
+            )
             .await
             .expect_err("the injected failure surfaces");
-        assert!(error.to_string().contains("injected spawn failure"), "{error}");
-        assert_eq!(server.spawn_claims.in_flight(), 0, "the failed spawn released its claim");
-        assert!(server.session_metadata.read().sessions_for_request("admission-retry").is_empty());
+        assert!(
+            error.to_string().contains("injected spawn failure"),
+            "{error}"
+        );
+        assert_eq!(
+            server.spawn_claims.in_flight(),
+            0,
+            "the failed spawn released its claim"
+        );
+        assert!(server
+            .session_metadata
+            .read()
+            .sessions_for_request("admission-retry")
+            .is_empty());
         let retried = server
-            .handle_spawn("admission-retry", "admission-0", shell_options(), None, None)
+            .handle_spawn(
+                "admission-retry",
+                "admission-0",
+                shell_options(),
+                None,
+                None,
+            )
             .await
             .expect("a retry after the failure succeeds");
         assert!(failed.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(server.terminal_service.list_sessions(), vec![retried.clone()]);
+        assert_eq!(
+            server.terminal_service.list_sessions(),
+            vec![retried.clone()]
+        );
         close_all(&server, &[retried]).await;
     }
 
@@ -6129,7 +6835,13 @@ mod tests {
                 let server = Arc::clone(&server);
                 tokio::spawn(async move {
                     server
-                        .handle_spawn(&format!("restore-{index}"), "admission-0", shell_options(), None, None)
+                        .handle_spawn(
+                            &format!("restore-{index}"),
+                            "admission-0",
+                            shell_options(),
+                            None,
+                            None,
+                        )
                         .await
                 })
             })
@@ -6142,7 +6854,12 @@ mod tests {
             }
         }
         close_all(&server, &sessions).await;
-        assert!(errors.is_empty(), "{} of 48 spawns failed: {:?}", errors.len(), errors.first());
+        assert!(
+            errors.is_empty(),
+            "{} of 48 spawns failed: {:?}",
+            errors.len(),
+            errors.first()
+        );
         assert_eq!(forks.load(std::sync::atomic::Ordering::SeqCst), 48);
         assert_eq!(server.spawn_claims.in_flight(), 0);
     }
@@ -6159,7 +6876,13 @@ mod tests {
                 let server = Arc::clone(&server);
                 tokio::spawn(async move {
                     server
-                        .handle_spawn("cross-workspace", &format!("admission-{index}"), shell_options(), None, None)
+                        .handle_spawn(
+                            "cross-workspace",
+                            &format!("admission-{index}"),
+                            shell_options(),
+                            None,
+                            None,
+                        )
                         .await
                 })
             })
@@ -6172,9 +6895,18 @@ mod tests {
             }
         }
         close_all(&server, &sessions).await;
-        assert_eq!(sessions.len(), 1, "exactly one workspace gets the request: {errors:?}");
+        assert_eq!(
+            sessions.len(),
+            1,
+            "exactly one workspace gets the request: {errors:?}"
+        );
         assert_eq!(errors.len(), 3);
-        assert!(errors.iter().all(|error| error.contains(SPAWN_REQUEST_REUSED)), "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .all(|error| error.contains(SPAWN_REQUEST_REUSED)),
+            "{errors:?}"
+        );
         assert_eq!(forks.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(server.spawn_claims.in_flight(), 0);
     }
@@ -6228,24 +6960,35 @@ mod tests {
 
     #[test]
     fn spawn_claims_collide_on_request_requested_id_and_conversation() {
-        let conversation = |agent: &str, id: &str, mode: Option<crate::daemon::protocol::ContinueMode>| {
-            let provider_session = crate::daemon::protocol::AgentProviderSession {
-                launcher: None,
-                key: AgentProviderSessionKey::SessionId,
-                id: id.into(),
-                transcript_path: None,
+        let conversation =
+            |agent: &str, id: &str, mode: Option<crate::daemon::protocol::ContinueMode>| {
+                let provider_session = crate::daemon::protocol::AgentProviderSession {
+                    launcher: None,
+                    key: AgentProviderSessionKey::SessionId,
+                    id: id.into(),
+                    transcript_path: None,
+                };
+                match mode {
+                    None => TerminalStartup::AgentResume {
+                        agent_type: agent.into(),
+                        provider_session,
+                    },
+                    Some(mode) => TerminalStartup::AgentContinue {
+                        agent_type: agent.into(),
+                        provider_session,
+                        mode,
+                    },
+                }
             };
-            match mode {
-                None => TerminalStartup::AgentResume { agent_type: agent.into(), provider_session },
-                Some(mode) => TerminalStartup::AgentContinue { agent_type: agent.into(), provider_session, mode },
-            }
-        };
         let keys = |request: &str, requested: Option<&str>, startup: Option<TerminalStartup>| {
             SpawnClaimKeys::new(request, requested.map(str::to_string), startup.as_ref())
         };
         let plain = keys("r1", None, None);
         assert!(plain.collides(&keys("r1", None, None)));
-        assert!(!plain.collides(&keys("r2", None, None)), "no requested id or conversation in common");
+        assert!(
+            !plain.collides(&keys("r2", None, None)),
+            "no requested id or conversation in common"
+        );
         assert!(keys("r1", Some("s"), None).collides(&keys("r2", Some("s"), None)));
         assert!(!keys("r1", Some("s"), None).collides(&keys("r2", Some("t"), None)));
         let resume = keys("r1", None, Some(conversation("Claude", " c1 ", None)));
@@ -6253,7 +6996,11 @@ mod tests {
         assert!(resume.collides(&keys(
             "r2",
             None,
-            Some(conversation("claude", "c1", Some(crate::daemon::protocol::ContinueMode::Fork)))
+            Some(conversation(
+                "claude",
+                "c1",
+                Some(crate::daemon::protocol::ContinueMode::Fork)
+            ))
         )));
         assert!(!resume.collides(&keys("r2", None, Some(conversation("claude", "c2", None)))));
         assert!(!resume.collides(&keys("r2", None, Some(conversation("codex", "c1", None)))));
@@ -6285,11 +7032,20 @@ mod tests {
         let mut table = SessionMetaTable::default();
         table.insert("a".into(), meta("r1"));
         table.insert("b".into(), meta("r1"));
-        assert_eq!(table.sessions_for_request("r1").to_vec(), vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(
+            table.sessions_for_request("r1").to_vec(),
+            vec!["a".to_string(), "b".to_string()]
+        );
         // Replacing a record moves it to its new request id.
         table.insert("a".into(), meta("r2"));
-        assert_eq!(table.sessions_for_request("r1").to_vec(), vec!["b".to_string()]);
-        assert_eq!(table.sessions_for_request("r2").to_vec(), vec!["a".to_string()]);
+        assert_eq!(
+            table.sessions_for_request("r1").to_vec(),
+            vec!["b".to_string()]
+        );
+        assert_eq!(
+            table.sessions_for_request("r2").to_vec(),
+            vec!["a".to_string()]
+        );
         table.remove("b");
         assert!(table.sessions_for_request("r1").is_empty());
         assert_eq!(table.len(), 1);
@@ -6345,7 +7101,11 @@ fn sweep_stale_remote_requests(dir: &Path, ttl: std::time::Duration, now: System
         } else {
             continue;
         };
-        let lock = std::fs::OpenOptions::new().read(true).write(true).open(&lock_path).ok();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .ok();
         if let Some(lock) = &lock {
             if lock.try_lock().is_err() {
                 continue;
@@ -6408,9 +7168,15 @@ mod remote_request_sweep_tests {
         assert!(!at("remote-request-orphan.json.lock").exists());
         assert!(at("remote-request-young.json").exists());
         assert!(at("remote-request-young.json.lock").exists());
-        assert!(at("remote-request-held.json").exists(), "a held lock protects its marker");
+        assert!(
+            at("remote-request-held.json").exists(),
+            "a held lock protects its marker"
+        );
         assert!(at("remote-request-held.json.lock").exists());
-        assert!(at("remote-sessions.json").exists(), "other files are never touched");
+        assert!(
+            at("remote-sessions.json").exists(),
+            "other files are never touched"
+        );
         drop(holder);
     }
 }

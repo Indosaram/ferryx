@@ -153,6 +153,9 @@ pub fn status_for_code(code: &str) -> u16 {
         | "SUPERVISOR_IDENTITY_MISSING"
         | admission::SUPERVISOR_GOAL_LIVE
         | TURN_LIMIT => 409,
+        // The action does not fit the supervisor's current state (a lane goal already ended,
+        // the hub handed over): a conflict the caller can see, never a server fault.
+        "INVALID_STATE" => 409,
         "STORAGE" | "INTERNAL" => 500,
         "SUPERVISOR_UNAVAILABLE" | "JUDGE_UNAVAILABLE" | "INVENTORY_INCOMPLETE" => 503,
         // The fleet or the session tools could not be read right now.
@@ -749,7 +752,8 @@ async fn admit(
                 .fetch_optional(pool)
                 .await?;
             }
-            admission::submit_work(pool, &context.runtime, &actor(submit.request), &submit.work).await?
+            admission::submit_work(pool, &context.runtime, &actor(submit.request), &submit.work)
+                .await?
         }
         Action::Message => {
             let mut message: MessagePayload = payload(&envelope.payload)?;
@@ -758,8 +762,14 @@ async fn admit(
             }
             // Not an engine turn: a caller here sends `correct` itself, so its follow-up is
             // admitted as it asks.
-            admission::handle_message(pool, &context.runtime, &actor(message.text), message.work.as_ref(), false)
-                .await?
+            admission::handle_message(
+                pool,
+                &context.runtime,
+                &actor(message.text),
+                message.work.as_ref(),
+                false,
+            )
+            .await?
         }
         // One owner action adopts one old channel session (`sessionKey`) or one old lane
         // (`laneKey`) as one new goal contract.
@@ -925,11 +935,26 @@ async fn goal_action(
                 Some(reason) => format!("{OWNER_CANCELLED}: {reason} (by {by})"),
                 None => format!("{OWNER_CANCELLED}: by {by}"),
             };
-            let stop = cancel_goal(pool, &context.runtime, &goal, expected, &detail, context.control.as_ref()).await?;
+            let stop = cancel_goal(
+                pool,
+                &context.runtime,
+                &goal,
+                expected,
+                &detail,
+                context.control.as_ref(),
+            )
+            .await?;
             extra.insert("workerStop".into(), stop);
         }
         GoalPayload::Empty if action == Action::Resume => {
-            let restored = resume(pool, &context.runtime, &goal, expected, &format!("resumed by {by}")).await?;
+            let restored = resume(
+                pool,
+                &context.runtime,
+                &goal,
+                expected,
+                &format!("resumed by {by}"),
+            )
+            .await?;
             extra.insert("restored".into(), json!(restored));
         }
         GoalPayload::Empty => {
@@ -939,7 +964,8 @@ async fn goal_action(
             extra.insert("modeChanged".into(), json!(mode_changed));
         }
         GoalPayload::Resolve(outcome) => {
-            let resolved = resolve_delivery(pool, &context.runtime, &goal, expected, outcome, by).await?;
+            let resolved =
+                resolve_delivery(pool, &context.runtime, &goal, expected, outcome, by).await?;
             extra.insert("outcome".into(), json!(outcome.as_str()));
             extra.insert("resolvedRequestId".into(), json!(resolved.uncertain));
             extra.insert("dispatchRequestId".into(), json!(resolved.resend));
@@ -950,7 +976,9 @@ async fn goal_action(
             extra.insert("carriedOriginal".into(), json!(dispatch.carried));
         }
         GoalPayload::Depend(target) => {
-            let wait = wakes::add_dependency_at(pool, &context.runtime, goal_id, &target, Some(expected)).await?;
+            let wait =
+                wakes::add_dependency_at(pool, &context.runtime, goal_id, &target, Some(expected))
+                    .await?;
             extra.insert("waitId".into(), json!(wait.wait_id));
         }
     }
@@ -987,10 +1015,12 @@ pub async fn cancel_goal(
         Some(detail),
     )
     .await?;
-    sqlx::query("UPDATE supervisor_goals SET held_from = NULL, held_detail = NULL WHERE goal_id = ?")
-        .bind(goal_id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE supervisor_goals SET held_from = NULL, held_detail = NULL WHERE goal_id = ?",
+    )
+    .bind(goal_id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     rt.poke_wakes();
     Ok(stop_worker(control, live, goal_id, cancelled.revision).await)
@@ -1078,14 +1108,19 @@ async fn resume(
     clear_lane_pause(&mut tx, &goal.lane_key).await?;
     let now = crate::storage::now_rfc3339();
     sqlx::query("UPDATE lanes SET last_activity_at = ?, updated_at = ? WHERE key = ?")
-        .bind(&now).bind(&now).bind(&goal.lane_key).execute(&mut *tx).await?;
+        .bind(&now)
+        .bind(&now)
+        .bind(&goal.lane_key)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("INSERT INTO hub_meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
         .bind(format!("{}{}", super::hold::QUIET_KEY, goal_id))
         .bind(chrono::Utc::now().timestamp().to_string()).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM hub_meta WHERE key IN (?, ?)")
         .bind(format!("{}{}", super::ownership::NUDGE_KEY_PREFIX, goal_id))
         .bind(format!("{}{}", super::ownership::STALL_KEY_PREFIX, goal_id))
-        .execute(&mut *tx).await?;
+        .execute(&mut *tx)
+        .await?;
     // The released lane starts a fresh active stretch: a hold set again alerts its lead again.
     super::hold::clear_active_in(&mut tx, &goal.lane_key).await?;
     tx.commit().await?;
@@ -1632,7 +1667,9 @@ async fn correct_goal(
             revision,
             RunState::AwaitingOwner,
             RunState::Ready,
-            Some(&format!("{OWNER_ANSWERED}: the owner answered the worker's question")),
+            Some(&format!(
+                "{OWNER_ANSWERED}: the owner answered the worker's question"
+            )),
         )
         .await?;
     }
@@ -1888,7 +1925,10 @@ pub async fn snapshot(pool: &SqlitePool) -> Result<Value, RequestFailure> {
                 .into_iter()
                 .map(|(project_id, name)| json!({"projectId": project_id, "name": name}))
                 .collect();
-            (json!({"supervisorId": supervisor_id, "ownerPrincipal": owner}), projects)
+            (
+                json!({"supervisorId": supervisor_id, "ownerPrincipal": owner}),
+                projects,
+            )
         }
         _ => (Value::Null, Vec::new()),
     };
@@ -1983,7 +2023,11 @@ mod lesson_and_rule_operations {
             keywords: "",
             evidence_ref: "goal:1",
         };
-        lessons::record(pool, draft, |_| true).await.unwrap().unwrap().id
+        lessons::record(pool, draft, |_| true)
+            .await
+            .unwrap()
+            .unwrap()
+            .id
     }
 
     async fn rule(pool: &SqlitePool, id: &str) {
@@ -2007,15 +2051,23 @@ mod lesson_and_rule_operations {
         let (pool, project) = setup().await;
         let id = lesson(&pool, &project).await;
         lesson(&pool, "another-project").await;
-        let answer = handle(&pool, &context(OWNER), envelope("lessons_list", Some(&project), json!({})))
-            .await
-            .unwrap();
+        let answer = handle(
+            &pool,
+            &context(OWNER),
+            envelope("lessons_list", Some(&project), json!({})),
+        )
+        .await
+        .unwrap();
         let listed = answer["lessons"].as_array().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0]["id"], id.as_str());
-        let missing = handle(&pool, &context(OWNER), envelope("lessons_list", None, json!({})))
-            .await
-            .unwrap_err();
+        let missing = handle(
+            &pool,
+            &context(OWNER),
+            envelope("lessons_list", None, json!({})),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(missing.code, "INVALID_REQUEST");
         let stranger = handle(
             &pool,
@@ -2031,9 +2083,13 @@ mod lesson_and_rule_operations {
     async fn lesson_retire_retires_an_owned_lesson() {
         let (pool, project) = setup().await;
         let id = lesson(&pool, &project).await;
-        let answer = handle(&pool, &context(OWNER), envelope("lesson_retire", None, json!({"lessonId": id})))
-            .await
-            .unwrap();
+        let answer = handle(
+            &pool,
+            &context(OWNER),
+            envelope("lesson_retire", None, json!({"lessonId": id})),
+        )
+        .await
+        .unwrap();
         assert_eq!(answer["changed"], true);
         assert_eq!(answer["lesson"]["state"], "retired");
         let unknown = handle(
@@ -2050,9 +2106,13 @@ mod lesson_and_rule_operations {
     async fn lesson_pin_pins_an_owned_lesson() {
         let (pool, project) = setup().await;
         let id = lesson(&pool, &project).await;
-        let answer = handle(&pool, &context(OWNER), envelope("lesson_pin", None, json!({"lessonId": id})))
-            .await
-            .unwrap();
+        let answer = handle(
+            &pool,
+            &context(OWNER),
+            envelope("lesson_pin", None, json!({"lessonId": id})),
+        )
+        .await
+        .unwrap();
         assert_eq!(answer["changed"], true);
         assert_eq!(answer["lesson"]["pinned"], true);
         let foreign = lesson(&pool, "unknown-project").await;
@@ -2076,9 +2136,13 @@ mod lesson_and_rule_operations {
             .execute(&pool)
             .await
             .unwrap();
-        let answer = handle(&pool, &context(OWNER), envelope("report_rules_list", None, json!({})))
-            .await
-            .unwrap();
+        let answer = handle(
+            &pool,
+            &context(OWNER),
+            envelope("report_rules_list", None, json!({})),
+        )
+        .await
+        .unwrap();
         let rules = answer["rules"].as_array().unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0]["id"], "rule-open");

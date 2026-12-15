@@ -16,9 +16,9 @@
 use serde_json::Value;
 
 use super::history_parse::{
-    reference_bounded_tool_input, reference_native_patch_body,
+    reference_bounded_tool_input, reference_field_u64, reference_finalize_work_status,
     reference_timestamp, reference_tool_input, reference_tool_summary, reference_usage_counts,
-    reference_field_u64, reference_finalize_work_status, ReferenceTurnLog,
+    ReferenceTurnLog,
 };
 use super::types::{ReferenceHistoryParser, ReferenceNativeHistoryKind, ReferenceTurn};
 
@@ -43,7 +43,10 @@ const _: ReferenceHistoryParser = parse_reference_grok_history;
 pub fn grok_line_opens_turn(line: &str) -> bool {
     line.contains("user_message_chunk")
         && serde_json::from_str::<Value>(line).is_ok_and(|entry| {
-            entry.pointer("/params/update/sessionUpdate").and_then(Value::as_str) == Some("user_message_chunk")
+            entry
+                .pointer("/params/update/sessionUpdate")
+                .and_then(Value::as_str)
+                == Some("user_message_chunk")
         })
 }
 
@@ -58,7 +61,10 @@ pub fn parse_grok_updates(text: &str) -> Vec<ReferenceTurn> {
             continue;
         };
         let at = reference_timestamp(entry.get("timestamp"), 1000.0);
-        let chunk = update.pointer("/content/text").and_then(Value::as_str).unwrap_or("");
+        let chunk = update
+            .pointer("/content/text")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("user_message_chunk") => {
                 log.user_text_chunk(at, chunk);
@@ -74,7 +80,10 @@ pub fn parse_grok_updates(text: &str) -> Vec<ReferenceTurn> {
                 let Some(key) = update.get("toolCallId").and_then(Value::as_str) else {
                     continue;
                 };
-                let name = update.get("title").and_then(Value::as_str).unwrap_or("tool");
+                let name = update
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
                 let input = update.get("rawInput");
                 let payload = input.cloned().unwrap_or(Value::Null);
                 log.tool(
@@ -90,9 +99,6 @@ pub fn parse_grok_updates(text: &str) -> Vec<ReferenceTurn> {
                     .and_then(Value::as_str)
                 {
                     log.tool_status(key, raw);
-                }
-                if let Some(body) = reference_native_patch_body(name, &payload) {
-                    log.push_diff(at.as_deref(), &body);
                 }
             }
             Some("tool_call_update") => {
@@ -148,10 +154,27 @@ mod tests {
             .expect("grok reads its own store");
         assert_eq!(turns.len(), 2);
         assert_eq!(turns[0].role, ReferenceTurnRole::User);
-        assert_eq!(turns[0].parts, [ReferencePart::Text { text: "PARITY_TOOL remove a file".into(), phase: None , id: None}]);
-        assert_eq!(turns[0].started_at.as_deref(), Some("2026-10-22T07:13:00.000Z"));
+        assert_eq!(
+            turns[0].parts,
+            [ReferencePart::Text {
+                text: "PARITY_TOOL remove a file".into(),
+                phase: None,
+                id: None
+            }]
+        );
+        assert_eq!(
+            turns[0].started_at.as_deref(),
+            Some("2026-10-22T07:13:00.000Z")
+        );
         assert_eq!(turns[1].role, ReferenceTurnRole::Assistant);
-        let [ReferencePart::Tool { name, summary, input, output, .. }] = &turns[1].parts[..] else {
+        let [ReferencePart::Tool {
+            name,
+            summary,
+            input,
+            output,
+            ..
+        }] = &turns[1].parts[..]
+        else {
             panic!("one tool call: {:?}", turns[1].parts);
         };
         assert_eq!(name, "run_terminal_command");
@@ -176,16 +199,32 @@ mod tests {
         assert_eq!(
             turns[1].parts,
             [
-                ReferencePart::Thinking { text: "th".into() , id: None},
-                ReferencePart::Text { text: "Hello".into(), phase: None , id: None},
+                ReferencePart::Thinking {
+                    text: "th".into(),
+                    id: None
+                },
+                ReferencePart::Text {
+                    text: "Hello".into(),
+                    phase: None,
+                    id: None
+                },
             ]
         );
-        assert_eq!(turns[1].ended_at.as_deref(), Some("1970-01-01T00:00:03.000Z"));
+        assert_eq!(
+            turns[1].ended_at.as_deref(),
+            Some("1970-01-01T00:00:03.000Z")
+        );
     }
 
     #[test]
     fn grok_turns_open_on_prompt_chunks_only() {
-        assert_eq!(UPDATES.lines().filter(|line| grok_line_opens_turn(line)).count(), 1);
+        assert_eq!(
+            UPDATES
+                .lines()
+                .filter(|line| grok_line_opens_turn(line))
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -205,11 +244,25 @@ mod tests {
             "\n",
         );
         let turns = parse_grok_updates(text);
-        assert_eq!(turns[0].meta.as_ref().unwrap().model.as_deref(), Some("grok-2"));
+        assert_eq!(
+            turns[0].meta.as_ref().unwrap().model.as_deref(),
+            Some("grok-2")
+        );
         assert!(turns[0].meta.as_ref().unwrap().usage.is_none());
-        let ReferencePart::Tool { status, .. } = &turns[1].parts[0] else { panic!("{:?}", turns[1].parts) };
-        assert_eq!(*status, Some(crate::remote::reference_chat::types::ReferenceToolStatus::Cancelled));
-        assert!(turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })));
+        let ReferencePart::Tool { status, .. } = &turns[1].parts[0] else {
+            panic!("{:?}", turns[1].parts)
+        };
+        assert_eq!(
+            *status,
+            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Cancelled)
+        );
+        assert!(
+            !turns[1]
+                .parts
+                .iter()
+                .any(|part| matches!(part, ReferencePart::Diff { .. })),
+            "diff parts are retired"
+        );
     }
 
     fn grok_call(status: &str) -> String {
@@ -230,7 +283,9 @@ mod tests {
         )
     }
 
-    fn grok_status(text: &str) -> Option<crate::remote::reference_chat::types::ReferenceToolStatus> {
+    fn grok_status(
+        text: &str,
+    ) -> Option<crate::remote::reference_chat::types::ReferenceToolStatus> {
         let turns = parse_grok_updates(text);
         turns.into_iter().find_map(|turn| {
             turn.parts.into_iter().find_map(|part| match part {
@@ -270,8 +325,13 @@ mod tests {
         );
         let mut turns = parse_grok_updates(&text);
         reference_finalize_work_status(&mut turns, true);
-        let ReferencePart::Tool { status, .. } = &turns[0].parts[0] else { panic!("{:?}", turns) };
-        assert_eq!(*status, Some(crate::remote::reference_chat::types::ReferenceToolStatus::Running));
+        let ReferencePart::Tool { status, .. } = &turns[0].parts[0] else {
+            panic!("{:?}", turns)
+        };
+        assert_eq!(
+            *status,
+            Some(crate::remote::reference_chat::types::ReferenceToolStatus::Running)
+        );
     }
 
     #[test]

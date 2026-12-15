@@ -57,7 +57,9 @@ impl MicrosoftCalendar {
         }
         let response = self.http.send(request).await?;
         if response.status == 401 {
-            return Err(CalendarError::Auth("Microsoft refused the access token; connect again".into()));
+            return Err(CalendarError::Auth(
+                "Microsoft refused the access token; connect again".into(),
+            ));
         }
         let response = response.check()?;
         if response.body.is_empty() {
@@ -189,24 +191,38 @@ impl CalendarProvider for MicrosoftCalendar {
         } else {
             self.calendars
                 .iter()
-                .map(|id| (id.clone(), format!("{API}/me/calendars/{}/calendarView", segment(id))))
+                .map(|id| {
+                    (
+                        id.clone(),
+                        format!("{API}/me/calendars/{}/calendarView", segment(id)),
+                    )
+                })
                 .collect()
         };
         let mut out = Vec::new();
         for (calendar, base) in scopes {
-            let mut url = url::Url::parse(&base).map_err(|error| CalendarError::Invalid(error.to_string()))?;
+            let mut url = url::Url::parse(&base)
+                .map_err(|error| CalendarError::Invalid(error.to_string()))?;
             url.query_pairs_mut()
                 .append_pair("startDateTime", &window.start.to_rfc3339())
                 .append_pair("endDateTime", &window.end.to_rfc3339())
                 .append_pair("$top", "200")
-                .append_pair("$select", "id,subject,start,end,isAllDay,isCancelled,showAs,location");
+                .append_pair(
+                    "$select",
+                    "id,subject,start,end,isAllDay,isCancelled,showAs,location",
+                );
             let mut next = Some(String::from(url));
             for _ in 0..MAX_PAGES {
                 let Some(page_url) = next.take() else {
                     break;
                 };
-                let page: GraphPage = serde_json::from_value(self.call("GET", page_url, None).await?)?;
-                out.extend(page.value.iter().filter_map(|item| self.event_of(&calendar, item)));
+                let page: GraphPage =
+                    serde_json::from_value(self.call("GET", page_url, None).await?)?;
+                out.extend(
+                    page.value
+                        .iter()
+                        .filter_map(|item| self.event_of(&calendar, item)),
+                );
                 next = page.next_link;
             }
         }
@@ -216,11 +232,19 @@ impl CalendarProvider for MicrosoftCalendar {
 
     async fn create_event(&self, draft: &EventDraft) -> Result<CalendarEvent> {
         draft.validate()?;
-        let (calendar, url) = match draft.calendar_id.as_deref().or(self.calendars.first().map(String::as_str)) {
-            Some(id) => (id.to_owned(), format!("{API}/me/calendars/{}/events", segment(id))),
+        let (calendar, url) = match draft
+            .calendar_id
+            .as_deref()
+            .or(self.calendars.first().map(String::as_str))
+        {
+            Some(id) => (
+                id.to_owned(),
+                format!("{API}/me/calendars/{}/events", segment(id)),
+            ),
             None => (DEFAULT.to_owned(), format!("{API}/me/events")),
         };
-        let created: GraphEvent = serde_json::from_value(self.call("POST", url, Some(body_of(draft))).await?)?;
+        let created: GraphEvent =
+            serde_json::from_value(self.call("POST", url, Some(body_of(draft))).await?)?;
         self.event_of(&calendar, &created)
             .ok_or_else(|| CalendarError::Parse("Graph returned an event without times".into()))
     }
@@ -228,8 +252,12 @@ impl CalendarProvider for MicrosoftCalendar {
     async fn update_event(&self, event_id: &str, draft: &EventDraft) -> Result<CalendarEvent> {
         draft.validate()?;
         let url = format!("{API}/me/events/{}", segment(event_id));
-        let updated: GraphEvent = serde_json::from_value(self.call("PATCH", url, Some(body_of(draft))).await?)?;
-        let calendar = draft.calendar_id.clone().unwrap_or_else(|| DEFAULT.to_owned());
+        let updated: GraphEvent =
+            serde_json::from_value(self.call("PATCH", url, Some(body_of(draft))).await?)?;
+        let calendar = draft
+            .calendar_id
+            .clone()
+            .unwrap_or_else(|| DEFAULT.to_owned());
         self.event_of(&calendar, &updated)
             .ok_or_else(|| CalendarError::Parse("Graph returned an event without times".into()))
     }
@@ -260,7 +288,10 @@ mod tests {
             },
         };
         secrets
-            .store(&secret_account("microsoft-1"), &serde_json::to_vec(&secret).unwrap())
+            .store(
+                &secret_account("microsoft-1"),
+                &serde_json::to_vec(&secret).unwrap(),
+            )
             .unwrap();
         secrets
     }
@@ -276,8 +307,18 @@ mod tests {
     async fn reads_the_calendar_view_and_follows_next_links() {
         let http = Arc::new(
             FixtureHttp::new()
-                .on("GET", &format!("{API}/me/calendarView?"), 200, include_str!("../../tests/fixtures/ms_calendar_view.json"))
-                .on("GET", "https://graph.microsoft.com/v1.0/me/calendarView/next", 200, r#"{"value":[]}"#),
+                .on(
+                    "GET",
+                    &format!("{API}/me/calendarView?"),
+                    200,
+                    include_str!("../../tests/fixtures/ms_calendar_view.json"),
+                )
+                .on(
+                    "GET",
+                    "https://graph.microsoft.com/v1.0/me/calendarView/next",
+                    200,
+                    r#"{"value":[]}"#,
+                ),
         );
         let outlook = MicrosoftCalendar::new("microsoft-1", Vec::new(), store(), http.clone());
         let events = outlook.list_events(&day()).await.unwrap();
@@ -288,8 +329,14 @@ mod tests {
         assert!(!events[1].busy, "showAs free is not busy");
         let requests = http.requests();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].header_value("Prefer"), Some("outlook.timezone=\"UTC\""));
-        assert_eq!(requests[0].header_value("Authorization"), Some("Bearer eyJ.live"));
+        assert_eq!(
+            requests[0].header_value("Prefer"),
+            Some("outlook.timezone=\"UTC\"")
+        );
+        assert_eq!(
+            requests[0].header_value("Authorization"),
+            Some("Bearer eyJ.live")
+        );
     }
 
     #[tokio::test]

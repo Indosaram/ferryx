@@ -154,11 +154,17 @@ Ferryx implements two of the four.
 1. **Snooze/settle lifecycle shelves** (`Unsent` / `Snoozed (n)` / `Settled (n)`) — Ferryx has no snooze or
    settle state, and no shelf model, so the thread list intentionally renders no shelf headers.
 2. **Pending-task queue** (T3's pre-creation task list with `Sends on reconnect`) — no queued-prompt concept.
-3. **PR / review status** — no PR integration in the mobile client, so no PR badge.
+3. **PR / review status** — the thread list renders no PR badge or review status. The phone can create a pull
+   request and squash-merge it from the worktree git sheet (`ui/src/remote/RemoteGitConfirmSheet.tsx`,
+   `/api/v1/github/pr/create|merge`), but no thread shows PR state.
 4. **Voice input** — no transcription backend exists. The control renders but is now `disabled` with an
    accessible "Voice input is not supported" label, so it is no longer silently inert (fixed 2026-09-26).
-5. **File browser** — Ferryx mobile exposes no file tree.
-6. **Diff viewer** — no diff surface in the mobile client.
+5. **File browser** — Ferryx mobile exposes no file tree, and none is planned. A read-only single-file viewer is
+   in progress (`.omo/plans/mobile-standalone-diff-removal.md` todo 9).
+6. **Diff viewer** — no diff surface in the mobile client, by decision. Since 2026-12-15 no Ferryx client shows
+   diffs: the desktop diff view, its line notes and chat diff rendering were removed. The phone still
+   commits, pushes and lands a worktree (`/api/v1/worktrees/commit|push|land`, behind a confirmation sheet) and
+   deletes worktrees; it does so without showing the diff.
 7. **Attachment delivery** (named 2026-09-26) — the composer's `+` control accepts files and previews them, but
    the bytes are never delivered to the agent: `RemoteApp.tsx:1557` builds the send payload from **text only**
    (`const commandPayload = text.endsWith("\n") ? text : `${text}\n``), and the mapped attachments are used solely

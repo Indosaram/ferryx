@@ -45,9 +45,10 @@ async fn attach_handshake_hides_sentinel_from_relay() {
         let machine = machine.clone();
         async move {
             let ws_base = base.replace("http://", "ws://");
-            let (ws, _) = tokio_tungstenite::connect_async(format!("{ws_base}/tunnel/data/{session}"))
-                .await
-                .unwrap();
+            let (ws, _) =
+                tokio_tungstenite::connect_async(format!("{ws_base}/tunnel/data/{session}"))
+                    .await
+                    .unwrap();
             let expected = STANDARD.decode(&device_public).expect("device key");
             let transport = establish_session(
                 WebSocketByteStream::new(ws),

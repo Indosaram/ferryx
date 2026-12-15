@@ -617,7 +617,7 @@ pub(super) async fn spawn_generation(
     // Aborting the generation's tasks (hub stop, handover retirement) closes the engine's stdin
     // and kills it after a short grace; the next generation's supervise call re-enables it.
     // Upgrade path: an installation that resolves no mhc installs the pinned runtime once in
-    // the background.
+    // the background; then mhc's resolved models are recorded for the setup status.
     tasks.push(tokio::spawn(setup::ensure_runtime_on_start(
         launch.hub.pool.clone(),
     )));

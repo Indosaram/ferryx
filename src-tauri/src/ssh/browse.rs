@@ -372,7 +372,9 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         assert_eq!(
-            parse_listing(&output.stdout, "EMPTY", &env).unwrap_err().code,
+            parse_listing(&output.stdout, "EMPTY", &env)
+                .unwrap_err()
+                .code,
             IpcErrorCode::NotFound
         );
     }
@@ -447,8 +449,12 @@ mod tests {
             &env
         )
         .is_err());
-        let result =
-            parse_listing(b"banner\nFRAME\0/home/test\0/home\0END\x001\0", "FRAME", &env).unwrap();
+        let result = parse_listing(
+            b"banner\nFRAME\0/home/test\0/home\0END\x001\0",
+            "FRAME",
+            &env,
+        )
+        .unwrap();
         assert!(result.truncated);
         assert!(result.entries.is_empty());
     }
@@ -479,10 +485,15 @@ mod tests {
             .unwrap();
         std::fs::set_permissions(fixture.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(output.status.success());
-        assert_eq!(
-            parse_listing(&output.stdout, "BOUNDED", &env).unwrap_err().code,
-            IpcErrorCode::PermissionDenied
-        );
+        let unreadable = parse_listing(&output.stdout, "BOUNDED", &env);
+        if crate::test_support::file_modes_are_enforced() {
+            assert_eq!(unreadable.unwrap_err().code, IpcErrorCode::PermissionDenied);
+        } else {
+            // Root lists a 0o000 directory, so the same bounded listing comes back.
+            let listing = unreadable.expect("a process not held to file modes lists the directory");
+            assert!(listing.truncated);
+            assert!(listing.entries.len() <= 1000);
+        }
     }
 
     #[test]
@@ -568,9 +579,12 @@ mod tests {
         assert_eq!(listing.entries.len(), 1);
         assert_eq!(listing.entries[0].path, "/home/test/project");
         assert!(listing.truncated);
-        assert!(
-            parse_listing(b"UTF8\0/home/\xff\0/home\0END\x000\0", "UTF8", &environment()).is_err()
-        );
+        assert!(parse_listing(
+            b"UTF8\0/home/\xff\0/home\0END\x000\0",
+            "UTF8",
+            &environment()
+        )
+        .is_err());
         assert!(parse_listing(
             b"UTF8\0/home/test\0/home\0bad\xff\0x\0END\x000\0",
             "UTF8",
@@ -597,12 +611,17 @@ mod tests {
         let env = environment();
         let missing = fixture.path().join("does-not-exist");
         let output = std::process::Command::new("sh")
-            .args(["-c", &listing_script(&env, missing.to_str().unwrap(), "ERRM")])
+            .args([
+                "-c",
+                &listing_script(&env, missing.to_str().unwrap(), "ERRM"),
+            ])
             .output()
             .unwrap();
         assert!(output.status.success());
         assert_eq!(
-            parse_listing(&output.stdout, "ERRM", &env).unwrap_err().code,
+            parse_listing(&output.stdout, "ERRM", &env)
+                .unwrap_err()
+                .code,
             IpcErrorCode::NotFound
         );
 
@@ -614,7 +633,9 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         assert_eq!(
-            parse_listing(&output.stdout, "ERRM", &env).unwrap_err().code,
+            parse_listing(&output.stdout, "ERRM", &env)
+                .unwrap_err()
+                .code,
             IpcErrorCode::InvalidPath
         );
     }

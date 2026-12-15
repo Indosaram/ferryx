@@ -328,7 +328,10 @@ fn test_evidence_collector_isolated_seam() {
     let current_pid = std::process::id();
 
     let res = exercise_evidence_collector_seam(current_pid, temp_dir.path(), 6200);
-    assert!(res.is_ok(), "Collector seam must succeed without hanging: {res:?}");
+    assert!(
+        res.is_ok(),
+        "Collector seam must succeed without hanging: {res:?}"
+    );
     let evidence = res.unwrap();
 
     assert_eq!(evidence.pid, current_pid);
@@ -350,7 +353,9 @@ fn test_evidence_collector_isolated_seam() {
         env!("CARGO_PKG_VERSION")
     );
     assert_eq!(
-        parsed["metadataPath"].as_str().expect("metadataPath not null in on-disk json"),
+        parsed["metadataPath"]
+            .as_str()
+            .expect("metadataPath not null in on-disk json"),
         meta_path
     );
 
@@ -365,7 +370,10 @@ fn test_evidence_collector_fails_truthfully_on_invalid_dir() {
     let current_pid = std::process::id();
 
     let res = exercise_evidence_collector_seam(current_pid, &invalid_dir, 6200);
-    assert!(res.is_err(), "Collector seam must return Err when writing fails");
+    assert!(
+        res.is_err(),
+        "Collector seam must return Err when writing fails"
+    );
 }
 
 #[test]
@@ -401,13 +409,28 @@ fn test_heartbeat_cadence_follows_window_presence() {
     let active = Some(config.heartbeat_interval);
     let idle = Some(config.idle_heartbeat_interval);
 
-    assert_eq!(heartbeat_cadence(&config, &presence(true, true, None), now), active);
+    assert_eq!(
+        heartbeat_cadence(&config, &presence(true, true, None), now),
+        active
+    );
     let recent = now - Duration::from_secs(30);
-    assert_eq!(heartbeat_cadence(&config, &presence(true, false, Some(recent)), now), active);
+    assert_eq!(
+        heartbeat_cadence(&config, &presence(true, false, Some(recent)), now),
+        active
+    );
     let stale = now - Duration::from_secs(61);
-    assert_eq!(heartbeat_cadence(&config, &presence(true, false, Some(stale)), now), idle);
-    assert_eq!(heartbeat_cadence(&config, &presence(true, false, None), now), idle);
-    assert_eq!(heartbeat_cadence(&config, &presence(false, true, Some(now)), now), None);
+    assert_eq!(
+        heartbeat_cadence(&config, &presence(true, false, Some(stale)), now),
+        idle
+    );
+    assert_eq!(
+        heartbeat_cadence(&config, &presence(true, false, None), now),
+        idle
+    );
+    assert_eq!(
+        heartbeat_cadence(&config, &presence(false, true, Some(now)), now),
+        None
+    );
     assert_eq!(config.heartbeat_interval, Duration::from_secs(1));
     assert_eq!(config.idle_heartbeat_interval, Duration::from_secs(15));
     assert_eq!(config.hang_threshold, Duration::from_secs(5));
@@ -508,7 +531,13 @@ fn test_parked_loop_resumes_heartbeats_when_a_window_shows() {
     let (dispatched_tx, dispatched_rx) = std::sync::mpsc::channel();
     let thread_shared = Arc::clone(&shared);
     let thread = std::thread::spawn(move || {
-        let mut engine = WatchdogEngine::new(WatchdogConfig::default());
+        // The first tick still waits one cadence after the loop starts. At the default 1 s that
+        // wait plus thread scheduling under a loaded full-suite run outlasted the old 10 s bound,
+        // so the cadence is 1 ms here: what remains to wait for is the wake itself.
+        let mut engine = WatchdogEngine::new(WatchdogConfig {
+            heartbeat_interval: Duration::from_millis(1),
+            ..WatchdogConfig::default()
+        });
         let dispatcher = SignalingDispatcher(Mutex::new(dispatched_tx));
         run_heartbeat_loop(
             &thread_shared,
@@ -519,10 +548,11 @@ fn test_parked_loop_resumes_heartbeats_when_a_window_shows() {
         );
     });
 
-    // Hidden at start: the loop parks with no deadline, so only this wakes it.
+    // Hidden at start: the loop parks with no deadline, so only this wakes it. The bound only
+    // caps a broken wake; a working one answers within the 1 ms cadence plus scheduling.
     shared.update_presence(true, true, Instant::now());
     dispatched_rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(Duration::from_secs(60))
         .expect("a shown, focused window resumes heartbeats");
 
     handle.stop();

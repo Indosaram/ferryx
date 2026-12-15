@@ -34,9 +34,16 @@ const DEADLINE: Duration = Duration::from_secs(10);
 
 async fn owner_pool() -> SqlitePool {
     let pool = crate::storage::memory().await.unwrap();
-    provision_owner(&pool, OWNER, "qa-supervisor", "qa:qa-supervisor", PAIRED, "/work/qa/.git")
-        .await
-        .unwrap();
+    provision_owner(
+        &pool,
+        OWNER,
+        "qa-supervisor",
+        "qa:qa-supervisor",
+        PAIRED,
+        "/work/qa/.git",
+    )
+    .await
+    .unwrap();
     pool
 }
 
@@ -74,14 +81,28 @@ async fn admit_on(pool: &SqlitePool, message_id: &str, pane: &str) -> (String, S
         operations: OperationClass::BASELINE.to_vec(),
         turn_limit: None,
     };
-    match submit_work(pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), &actor, &work).await.unwrap() {
+    match submit_work(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &actor,
+        &work,
+    )
+    .await
+    .unwrap()
+    {
         SubmitOutcome::Admitted(work) => (work.receipt.goal_id, work.receipt.dispatch_request_id),
         other => panic!("expected an admitted goal, got {other:?}"),
     }
 }
 
 fn dispatcher(pool: &SqlitePool, control: Arc<RecordingControl>) -> Dispatcher {
-    Dispatcher::new(pool.clone(), crate::supervisor::SupervisorRuntime::of_test_thread(), control, Arc::new(FixedLauncher::new("never-launched")), LOCAL_HOST_ID)
+    Dispatcher::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+        control,
+        Arc::new(FixedLauncher::new("never-launched")),
+        LOCAL_HOST_ID,
+    )
 }
 
 fn sends(control: &RecordingControl) -> Vec<(Option<String>, String)> {
@@ -170,9 +191,17 @@ async fn a_stale_fence_releases_the_dispatch_and_holds_the_goal_without_completi
         ),
         "{results:?}"
     );
-    assert_eq!(dispatch_state(&pool, &request_id).await, "released", "no new dispatch state");
+    assert_eq!(
+        dispatch_state(&pool, &request_id).await,
+        "released",
+        "no new dispatch state"
+    );
     let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-    assert_eq!(goal.run_state, RunState::Paused, "held, never settled or completed");
+    assert_eq!(
+        goal.run_state,
+        RunState::Paused,
+        "held, never settled or completed"
+    );
     let (held_from, held_detail): (Option<String>, Option<String>) =
         sqlx::query_as("SELECT held_from, held_detail FROM supervisor_goals WHERE goal_id = ?")
             .bind(&goal_id)
@@ -209,7 +238,10 @@ async fn the_fence_reaches_every_daemon_before_the_first_dispatch() {
             .with_drain_probe(probe_tx)
             .run(Arc::new(Notify::new())),
     );
-    let handled = timeout(DEADLINE, probe_rx.recv()).await.expect("the first drain").unwrap();
+    let handled = timeout(DEADLINE, probe_rx.recv())
+        .await
+        .expect("the first drain")
+        .unwrap();
     task.abort();
     assert_eq!(handled, 1);
     assert_eq!(
@@ -241,11 +273,22 @@ async fn not_holding_the_lease_at_the_send_requeues_without_standing_down() {
             code: SUPERVISOR_NOT_HOLDER.into(),
         }]
     );
-    assert_eq!(dispatch_state(&pool, &request_id).await, "ready", "the same intent waits");
-    assert_eq!(goal_of(&pool, &goal_id).await.unwrap().unwrap().run_state, RunState::Ready);
+    assert_eq!(
+        dispatch_state(&pool, &request_id).await,
+        "ready",
+        "the same intent waits"
+    );
+    assert_eq!(
+        goal_of(&pool, &goal_id).await.unwrap().unwrap().run_state,
+        RunState::Ready
+    );
     assert!(sends(&control).is_empty(), "nothing was typed");
     assert!(!gate.stood_down(), "not a stale fence");
-    assert_eq!(*push.stood_down.lock().expect("stood down"), 0, "the lease is not released");
+    assert_eq!(
+        *push.stood_down.lock().expect("stood down"),
+        0,
+        "the lease is not released"
+    );
 
     // The lease is held again: the same request id goes out.
     *control.receipts.lock().expect("receipts") = Some(ReceiptScript::Echo);
@@ -267,7 +310,9 @@ struct NotHolderPush {
 #[async_trait]
 impl FencePush for NotHolderPush {
     async fn push_fence(&self, _host_id: Option<&str>) -> Result<(), String> {
-        Err(format!("{SUPERVISOR_NOT_HOLDER} this machine does not hold the supervisor lease now"))
+        Err(format!(
+            "{SUPERVISOR_NOT_HOLDER} this machine does not hold the supervisor lease now"
+        ))
     }
 
     fn stand_down(&self) {
@@ -277,14 +322,20 @@ impl FencePush for NotHolderPush {
 
 #[tokio::test]
 async fn a_not_holder_push_failure_waits_and_never_stands_down() {
-    let push = Arc::new(NotHolderPush { stood_down: Mutex::new(0) });
+    let push = Arc::new(NotHolderPush {
+        stood_down: Mutex::new(0),
+    });
     let gate = FenceGate::new(push.clone());
     gate.push_on_start().await;
     let why = gate.ensure(None).await.unwrap_err();
     assert!(why.starts_with(SUPERVISOR_NOT_HOLDER), "{why}");
     assert!(!gate.stood_down());
     assert_eq!(*push.stood_down.lock().expect("stood down"), 0);
-    assert_eq!(gate.unreachable_hosts().len(), 1, "listed and retried before the next dispatch");
+    assert_eq!(
+        gate.unreachable_hosts().len(),
+        1,
+        "listed and retried before the next dispatch"
+    );
 }
 
 #[tokio::test]
@@ -299,7 +350,10 @@ async fn a_host_that_refuses_the_fence_keeps_its_bindings_undispatched() {
 
     gate.push_on_start().await;
     assert_eq!(
-        gate.unreachable_hosts().into_iter().map(|(host, _)| host).collect::<Vec<_>>(),
+        gate.unreachable_hosts()
+            .into_iter()
+            .map(|(host, _)| host)
+            .collect::<Vec<_>>(),
         vec![Some(PAIRED.to_owned())],
         "status lists the host the fence did not reach"
     );
@@ -310,9 +364,15 @@ async fn a_host_that_refuses_the_fence_keeps_its_bindings_undispatched() {
             code: SUPERVISOR_FENCE_PENDING.into(),
         }]
     );
-    assert!(sends(&control).is_empty(), "nothing went to the unfenced host");
+    assert!(
+        sends(&control).is_empty(),
+        "nothing went to the unfenced host"
+    );
     assert_eq!(dispatch_state(&pool, &request_id).await, "ready");
-    assert_eq!(goal_of(&pool, &goal_id).await.unwrap().unwrap().run_state, RunState::Ready);
+    assert_eq!(
+        goal_of(&pool, &goal_id).await.unwrap().unwrap().run_state,
+        RunState::Ready
+    );
 
     // Once its push succeeds, its binding is dispatched.
     push.refuse_paired.store(false, Ordering::SeqCst);

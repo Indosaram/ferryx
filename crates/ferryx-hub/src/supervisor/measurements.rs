@@ -107,14 +107,12 @@ pub async fn record_wake_latency(
             "wake latency cannot be negative",
         ));
     }
-    sqlx::query(
-        "INSERT INTO supervisor_wake_latencies(day, latency_ms, created_at) VALUES(?,?,?)",
-    )
-    .bind(day)
-    .bind(latency_ms)
-    .bind(created_at)
-    .execute(pool)
-    .await?;
+    sqlx::query("INSERT INTO supervisor_wake_latencies(day, latency_ms, created_at) VALUES(?,?,?)")
+        .bind(day)
+        .bind(latency_ms)
+        .bind(created_at)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -307,10 +305,12 @@ pub async fn rollup_day(pool: &SqlitePool, day: &str) -> Result<DailyMeasurement
     .await?;
 
     from_row(
-        sqlx::query_as(&format!("SELECT {COLUMNS} FROM supervisor_daily_measurements WHERE day = ?"))
-            .bind(day)
-            .fetch_one(pool)
-            .await?,
+        sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM supervisor_daily_measurements WHERE day = ?"
+        ))
+        .bind(day)
+        .fetch_one(pool)
+        .await?,
     )
 }
 
@@ -441,7 +441,19 @@ pub fn format_health_table(days: &[DailyMeasurements]) -> String {
     let mut lines = Vec::with_capacity(days.len() + 2);
     lines.push(format!(
         "{:<10} {:>6} {:>6} {:>6} {:>6} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>9}",
-        "day", "model", "fail%", "judge", "cap%", "goal", "open", "shut", "rej", "rem", "hold", "exit", "wake p50/p95"
+        "day",
+        "model",
+        "fail%",
+        "judge",
+        "cap%",
+        "goal",
+        "open",
+        "shut",
+        "rej",
+        "rem",
+        "hold",
+        "exit",
+        "wake p50/p95"
     ));
     lines.push(format!(
         "{:<10} {:>6} {:>6} {:>6} {:>6} {:>5} {:>4} {:>4} {:>4} {:>4} {:>4} {:>4} {:>9}",
@@ -588,7 +600,11 @@ mod tests {
         let date = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").expect("day");
         // Everything that must fall outside the seeded day sits one UTC day before it, so the
         // fixture holds whatever day the caller names.
-        let other = date.pred_opt().unwrap_or(date).format("%Y-%m-%d").to_string();
+        let other = date
+            .pred_opt()
+            .unwrap_or(date)
+            .format("%Y-%m-%d")
+            .to_string();
         // Model calls: two ok, one MHC_PROTOCOL, one MHC_ENGINE_EXITED; another day's call
         // must never leak into this day's row.
         for (id, outcome, at) in [
@@ -688,12 +704,42 @@ mod tests {
         // Lanes first: lane_goal and supervisor_goals reference them (foreign keys are on).
         // One lane opened today, one closed today, one rejected today, one unrelated.
         for (key, created, updated, status) in [
-            ("l-open", format!("{day}T00:00:00+00:00"), format!("{day}T00:00:00+00:00"), "working"),
-            ("l-close", format!("{other}T00:00:00+00:00"), format!("{day}T05:00:00+00:00"), "closed"),
-            ("l-reject", format!("{other}T00:00:00+00:00"), format!("{day}T05:00:00+00:00"), "failed"),
-            ("l-other", format!("{other}T00:00:00+00:00"), format!("{other}T05:00:00+00:00"), "closed"),
-            ("k-33333333-3333-4333-8333-333333333333", format!("{other}T00:00:00+00:00"), format!("{other}T00:00:00+00:00"), "queued"),
-            ("k-44444444-4444-4444-8444-444444444444", format!("{other}T00:00:00+00:00"), format!("{other}T00:00:00+00:00"), "queued"),
+            (
+                "l-open",
+                format!("{day}T00:00:00+00:00"),
+                format!("{day}T00:00:00+00:00"),
+                "working",
+            ),
+            (
+                "l-close",
+                format!("{other}T00:00:00+00:00"),
+                format!("{day}T05:00:00+00:00"),
+                "closed",
+            ),
+            (
+                "l-reject",
+                format!("{other}T00:00:00+00:00"),
+                format!("{day}T05:00:00+00:00"),
+                "failed",
+            ),
+            (
+                "l-other",
+                format!("{other}T00:00:00+00:00"),
+                format!("{other}T05:00:00+00:00"),
+                "closed",
+            ),
+            (
+                "k-33333333-3333-4333-8333-333333333333",
+                format!("{other}T00:00:00+00:00"),
+                format!("{other}T00:00:00+00:00"),
+                "queued",
+            ),
+            (
+                "k-44444444-4444-4444-8444-444444444444",
+                format!("{other}T00:00:00+00:00"),
+                format!("{other}T00:00:00+00:00"),
+                "queued",
+            ),
         ] {
             sqlx::query(
                 "INSERT INTO lanes(key, title, lead_session_key, cwd, session_key, status, done_signals,
@@ -710,19 +756,26 @@ mod tests {
             .expect("seed lane");
         }
         // One goal admitted this day, one from a previous day.
-        for lane_key in ["k-33333333-3333-4333-8333-333333333333", "k-44444444-4444-4444-8444-444444444444"] {
-            sqlx::query(
-                "INSERT INTO lane_goal(lane_key, updated_at) VALUES(?, ?)",
-            )
-            .bind(lane_key)
-            .bind(format!("{day}T00:00:00+00:00"))
-            .execute(pool)
-            .await
-            .expect("seed lane goal");
+        for lane_key in [
+            "k-33333333-3333-4333-8333-333333333333",
+            "k-44444444-4444-4444-8444-444444444444",
+        ] {
+            sqlx::query("INSERT INTO lane_goal(lane_key, updated_at) VALUES(?, ?)")
+                .bind(lane_key)
+                .bind(format!("{day}T00:00:00+00:00"))
+                .execute(pool)
+                .await
+                .expect("seed lane goal");
         }
         for (id, created) in [
-            ("33333333-3333-4333-8333-333333333333", format!("{day}T00:00:00+00:00")),
-            ("44444444-4444-4444-8444-444444444444", format!("{other}T00:00:00+00:00")),
+            (
+                "33333333-3333-4333-8333-333333333333",
+                format!("{day}T00:00:00+00:00"),
+            ),
+            (
+                "44444444-4444-4444-8444-444444444444",
+                format!("{other}T00:00:00+00:00"),
+            ),
         ] {
             sqlx::query(
                 "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key,
@@ -754,14 +807,9 @@ mod tests {
         // Five samples with an intentional odd count: p50 is the third sample (200), p95 the
         // fifth (500).
         for latency in [10, 100, 200, 300, 500] {
-            record_wake_latency(
-                pool,
-                day,
-                latency,
-                &format!("{day}T07:00:00+00:00"),
-            )
-            .await
-            .expect("seed wake latency");
+            record_wake_latency(pool, day, latency, &format!("{day}T07:00:00+00:00"))
+                .await
+                .expect("seed wake latency");
         }
     }
 
@@ -781,10 +829,13 @@ mod tests {
         assert_eq!(measured.model_calls_total, 4);
         assert_eq!(measured.model_calls_ok, 2);
         assert_eq!(measured.model_calls_failed, 2);
-        assert_eq!(measured.model_calls_by_cause, json!({
-            "MHC_ENGINE_EXITED": 1,
-            "MHC_PROTOCOL": 1,
-        }));
+        assert_eq!(
+            measured.model_calls_by_cause,
+            json!({
+                "MHC_ENGINE_EXITED": 1,
+                "MHC_PROTOCOL": 1,
+            })
+        );
         assert_eq!(measured.judge_calls_total, 3);
         assert_eq!(measured.judge_calls_capped, 1);
         assert_eq!(measured.owner_messages_total, 4);
@@ -822,7 +873,10 @@ mod tests {
             .await
             .unwrap();
         }
-        for (text, at) in [("Prefers Bun", format!("{day}T04:00:00+00:00")), ("Kim reviews", "2026-11-26T04:00:00+00:00".to_owned())] {
+        for (text, at) in [
+            ("Prefers Bun", format!("{day}T04:00:00+00:00")),
+            ("Kim reviews", "2026-11-26T04:00:00+00:00".to_owned()),
+        ] {
             sqlx::query(
                 "INSERT INTO supervisor_owner_memory(memory_id, kind, text, source, source_ref, keywords,
                     created_at, seen_at) VALUES(?, 'fact', ?, 'digest', 'd', '', ?, ?)",
@@ -836,7 +890,10 @@ mod tests {
             .unwrap();
         }
         let measured = rollup_day(&pool, day).await.unwrap();
-        assert_eq!((measured.memory_model_calls, measured.owner_memories_stored), (2, 1));
+        assert_eq!(
+            (measured.memory_model_calls, measured.owner_memories_stored),
+            (2, 1)
+        );
         let summary = health_summary(&pool).await.unwrap();
         assert!(summary["days"][0].get("memory_model_calls").is_some());
     }
@@ -869,11 +926,14 @@ mod tests {
         let updated = rollup_day(&pool, day).await.expect("third rollup");
         assert_eq!(updated.model_calls_total, 5);
         assert_eq!(updated.model_calls_failed, 3);
-        assert_eq!(updated.model_calls_by_cause, json!({
-            "MHC_ENGINE_EXITED": 1,
-            "MHC_PROTOCOL": 1,
-            "MHC_QUOTA": 1,
-        }));
+        assert_eq!(
+            updated.model_calls_by_cause,
+            json!({
+                "MHC_ENGINE_EXITED": 1,
+                "MHC_PROTOCOL": 1,
+                "MHC_QUOTA": 1,
+            })
+        );
         let row_count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_daily_measurements WHERE day = ?")
                 .bind(day)
@@ -886,7 +946,10 @@ mod tests {
     #[tokio::test]
     async fn percentiles_cover_empty_one_even_and_odd_samples() {
         let pool = pool().await;
-        assert_eq!(percentiles(&pool, "2026-11-27").await.expect("empty"), (None, None));
+        assert_eq!(
+            percentiles(&pool, "2026-11-27").await.expect("empty"),
+            (None, None)
+        );
         record_wake_latency(&pool, "2026-11-27", 42, "2026-11-27T00:00:00+00:00")
             .await
             .expect("one sample");
@@ -906,7 +969,11 @@ mod tests {
         );
         assert_eq!(nearest_rank(&[10, 100, 200, 300, 500], 50), 200);
         assert_eq!(nearest_rank(&[10, 100, 200, 300, 500], 95), 500);
-        assert_eq!(nearest_rank(&[10, 100, 200, 300], 50), 100, "even count: lower median");
+        assert_eq!(
+            nearest_rank(&[10, 100, 200, 300], 50),
+            100,
+            "even count: lower median"
+        );
         assert_eq!(nearest_rank(&[10, 100, 200, 300], 95), 300);
     }
 

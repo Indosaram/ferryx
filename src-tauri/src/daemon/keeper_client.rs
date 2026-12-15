@@ -101,15 +101,36 @@ impl KeeperKind {
     pub fn from_u16(raw: u16) -> Option<Self> {
         use KeeperKind::*;
         Some(match raw {
-            0x0001 => Hello, 0x0002 => HelloAck, 0x0010 => Spawn, 0x0011 => SpawnAck,
-            0x0020 => Write, 0x0030 => Resize, 0x0031 => Signal, 0x0040 => Kill,
-            0x0050 => Attach, 0x0051 => AttachAck, 0x0052 => Output, 0x0053 => Head,
-            0x0054 => HeadAck, 0x0060 => Replay, 0x0061 => ReplayChunk, 0x0062 => ReplayEnd,
-            0x0063 => ReplayGapEvent, 0x0070 => OwnershipQuery, 0x0071 => OwnershipList,
-            0x0080 => CheckpointInstall, 0x0081 => CheckpointChunk, 0x0082 => CheckpointCommit,
-            0x0083 => CheckpointAck, 0x0084 => CheckpointQuery, 0x0085 => CheckpointFetch,
-            0x0086 => CheckpointFetchChunk, 0x0087 => CheckpointFetchEnd, 0x0090 => Detach,
-            0x00f0 => Error, 0x00f1 => Shutdown,
+            0x0001 => Hello,
+            0x0002 => HelloAck,
+            0x0010 => Spawn,
+            0x0011 => SpawnAck,
+            0x0020 => Write,
+            0x0030 => Resize,
+            0x0031 => Signal,
+            0x0040 => Kill,
+            0x0050 => Attach,
+            0x0051 => AttachAck,
+            0x0052 => Output,
+            0x0053 => Head,
+            0x0054 => HeadAck,
+            0x0060 => Replay,
+            0x0061 => ReplayChunk,
+            0x0062 => ReplayEnd,
+            0x0063 => ReplayGapEvent,
+            0x0070 => OwnershipQuery,
+            0x0071 => OwnershipList,
+            0x0080 => CheckpointInstall,
+            0x0081 => CheckpointChunk,
+            0x0082 => CheckpointCommit,
+            0x0083 => CheckpointAck,
+            0x0084 => CheckpointQuery,
+            0x0085 => CheckpointFetch,
+            0x0086 => CheckpointFetchChunk,
+            0x0087 => CheckpointFetchEnd,
+            0x0090 => Detach,
+            0x00f0 => Error,
+            0x00f1 => Shutdown,
             _ => return None,
         })
     }
@@ -127,7 +148,11 @@ pub enum KeeperClientError {
     Protocol(String),
     /// The keeper refused the request. `code` is the keeper's wire string verbatim, so a code this
     /// daemon does not know still reaches the log as the keeper wrote it.
-    Refused { code: String, message: String, offset: Option<u64> },
+    Refused {
+        code: String,
+        message: String,
+        offset: Option<u64>,
+    },
 }
 
 impl std::fmt::Display for KeeperClientError {
@@ -175,8 +200,11 @@ impl KeeperClientError {
     /// Only a wire offset at or ahead of the attempted checkpoint proves it is committed.
     pub fn already_committed_offset(&self, attempted: u64) -> Option<u64> {
         match self {
-            Self::Refused { code, offset: Some(offset), .. }
-                if code == "STALE_CHECKPOINT" && *offset >= attempted => Some(*offset),
+            Self::Refused {
+                code,
+                offset: Some(offset),
+                ..
+            } if code == "STALE_CHECKPOINT" && *offset >= attempted => Some(*offset),
             _ => None,
         }
     }
@@ -196,9 +224,18 @@ pub struct KeeperFrame {
 }
 
 impl KeeperFrame {
-    pub fn new(kind: KeeperKind, request_id: impl Into<String>, frame_sequence: u64, payload: Value)
-        -> Self {
-        Self { kind, request_id: request_id.into(), frame_sequence, payload }
+    pub fn new(
+        kind: KeeperKind,
+        request_id: impl Into<String>,
+        frame_sequence: u64,
+        payload: Value,
+    ) -> Self {
+        Self {
+            kind,
+            request_id: request_id.into(),
+            frame_sequence,
+            payload,
+        }
     }
 
     /// Header plus payload bytes. A request id that does not fit the fixed width becomes the
@@ -233,21 +270,31 @@ impl KeeperFrame {
         }
         let header = &bytes[..KEEPER_HEADER_BYTES];
         if header[0..4] != KEEPER_MAGIC {
-            return Err(protocol_error(format!("bad keeper magic {:02x?}", &header[0..4])));
+            return Err(protocol_error(format!(
+                "bad keeper magic {:02x?}",
+                &header[0..4]
+            )));
         }
         let version = u16::from_be_bytes([header[4], header[5]]);
         if version != KEEPER_FRAMING_VERSION {
-            return Err(protocol_error(format!("keeper framing version {version} unsupported")));
+            return Err(protocol_error(format!(
+                "keeper framing version {version} unsupported"
+            )));
         }
         let raw_kind = u16::from_be_bytes([header[6], header[7]]);
         let kind = KeeperKind::from_u16(raw_kind)
             .ok_or_else(|| protocol_error(format!("unknown keeper frame kind {raw_kind:#06x}")))?;
-        let payload_len = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
+        let payload_len =
+            u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
         if payload_len > KEEPER_MAX_PAYLOAD_BYTES as usize {
-            return Err(protocol_error(format!("keeper payload {payload_len} is over the cap")));
+            return Err(protocol_error(format!(
+                "keeper payload {payload_len} is over the cap"
+            )));
         }
         if !is_request_id(&header[12..48]) {
-            return Err(protocol_error("keeper request id is not 36 printable ASCII bytes"));
+            return Err(protocol_error(
+                "keeper request id is not 36 printable ASCII bytes",
+            ));
         }
         let request_id = String::from_utf8_lossy(&header[12..48]).into_owned();
         let mut sequence = [0u8; 8];
@@ -255,11 +302,15 @@ impl KeeperFrame {
         let frame_sequence = u64::from_be_bytes(sequence);
         let fd_count = u16::from_be_bytes([header[56], header[57]]);
         if fd_count != 0 {
-            return Err(protocol_error(format!("keeper frame declares {fd_count} descriptors")));
+            return Err(protocol_error(format!(
+                "keeper frame declares {fd_count} descriptors"
+            )));
         }
         let flags = u16::from_be_bytes([header[58], header[59]]);
         if flags != 0 {
-            return Err(protocol_error(format!("keeper reserved flags set: {flags:#06x}")));
+            return Err(protocol_error(format!(
+                "keeper reserved flags set: {flags:#06x}"
+            )));
         }
         if bytes.len() != KEEPER_HEADER_BYTES + payload_len {
             return Err(protocol_error(format!(
@@ -274,13 +325,21 @@ impl KeeperFrame {
             _ => serde_json::from_slice(&bytes[KEEPER_HEADER_BYTES..])
                 .map_err(|error| protocol_error(format!("keeper payload is not JSON: {error}")))?,
         };
-        Ok(Self { kind, request_id, frame_sequence, payload })
+        Ok(Self {
+            kind,
+            request_id,
+            frame_sequence,
+            payload,
+        })
     }
 }
 
 /// A request id occupies a fixed 36-byte field, so it must be 36 printable ASCII bytes.
 fn is_request_id(bytes: &[u8]) -> bool {
-    bytes.len() == 36 && bytes.iter().all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+    bytes.len() == 36
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
 }
 
 /// The keeper's base64 alphabet, padded, so opaque bytes travel as text its own decoder accepts.
@@ -297,7 +356,11 @@ fn decode_base64_bytes(text: &str) -> Vec<u8> {
 // Payload readers: a missing or mistyped field reads as the wire's zero value, never a panic. The
 // keeper owns payload shape, so a verb that needs a field refuses rather than guessing.
 fn str_of(payload: &Value, key: &str) -> String {
-    payload.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn opt_str_of(payload: &Value, key: &str) -> Option<String> {
@@ -326,7 +389,13 @@ fn capabilities_of(payload: &Value) -> Vec<String> {
     payload
         .get("capabilities")
         .and_then(Value::as_array)
-        .map(|entries| entries.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -378,8 +447,13 @@ impl ReplayGap {
 /// `SPAWN_ACK`: the PTY the keeper started, or the existing one a retried `requestId` named.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpawnReply {
-    pub session_id: String, pub pid: u32, pub pgid: u32, pub cols: u16, pub rows: u16,
-    pub epoch: u64, pub sequence_offset: u64,
+    pub session_id: String,
+    pub pid: u32,
+    pub pgid: u32,
+    pub cols: u16,
+    pub rows: u16,
+    pub epoch: u64,
+    pub sequence_offset: u64,
     /// The child's kernel start time, which together with `pid` is the identity that a reused pid
     /// cannot forge. Absent only when the keeper could not read it.
     pub process_start_time: Option<u64>,
@@ -387,7 +461,8 @@ pub struct SpawnReply {
 /// `ATTACH_ACK`: one page of the retained suffix plus the session head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachReply {
-    pub session_id: String, pub epoch: u64,
+    pub session_id: String,
+    pub epoch: u64,
     /// The session **head**, not the end of the bytes in this reply: the keeper copies at most one
     /// page, so a longer suffix leaves the head past what a single ack delivered.
     pub sequence_offset: u64,
@@ -431,28 +506,40 @@ pub struct ReplayReply {
     /// Where the run's own page ends, which is where the next `REPLAY` resumes. Not the session
     /// head: a page is bounded, so the head can be far past what this run delivered.
     pub end_sequence: u64,
-    pub more: bool, pub gap: Option<ReplayGap>,
+    pub more: bool,
+    pub gap: Option<ReplayGap>,
 }
 
 impl ReplayReply {
     /// A gap resets the cursor to what the keeper still retains; otherwise it is the run's own end.
     pub fn resume_offset(&self) -> u64 {
-        self.gap.map_or(self.end_sequence, |gap| gap.available_from_sequence)
+        self.gap
+            .map_or(self.end_sequence, |gap| gap.available_from_sequence)
     }
 }
 /// One session in `OWNERSHIP_LIST`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnershipEntry {
-    pub session_id: String, pub pid: u32, pub epoch: u64, pub sequence_offset: u64,
-    pub cols: u16, pub rows: u16, pub owner: String, pub focused: bool,
+    pub session_id: String,
+    pub pid: u32,
+    pub epoch: u64,
+    pub sequence_offset: u64,
+    pub cols: u16,
+    pub rows: u16,
+    pub owner: String,
+    pub focused: bool,
     pub generation: String,
 }
 
 /// `CHECKPOINT_ACK`: what the keeper stored, and for a chunked upload how far it got.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CheckpointReply {
-    pub session_id: String, pub checkpoint_id: Option<String>, pub sequence_offset: u64,
-    pub stored_bytes: u64, pub total_bytes: Option<u64>, pub complete: Option<bool>,
+    pub session_id: String,
+    pub checkpoint_id: Option<String>,
+    pub sequence_offset: u64,
+    pub stored_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub complete: Option<bool>,
 }
 
 /// The fields every `CHECKPOINT_ACK` carries, with the chunked-upload extras left optional.
@@ -467,8 +554,12 @@ fn checkpoint_reply(payload: &Value) -> CheckpointReply {
     }
 }
 
-fn check_fetched_identity(payload: &Value, checkpoint_id: &str, sequence_offset: u64,
-    expected_total: &mut Option<u64>) -> Result<(), KeeperClientError> {
+fn check_fetched_identity(
+    payload: &Value,
+    checkpoint_id: &str,
+    sequence_offset: u64,
+    expected_total: &mut Option<u64>,
+) -> Result<(), KeeperClientError> {
     let fetched_id = str_of(payload, "checkpointId");
     if fetched_id != checkpoint_id {
         return Err(protocol_error(format!(
@@ -546,10 +637,18 @@ impl KeeperClient {
         // (`EINVAL` once both `SS_CANTRCVMORE` and `SS_CANTSENDMORE` are set). A hung-up peer can
         // never block a read or a write, so the bound is moot there and the handshake below fails
         // on its own with `Closed`/`UnexpectedEof` instead of a spurious timeout-setup error.
-        arm_timeout(&stream, stream.set_read_timeout(Some(KEEPER_CONNECT_TIMEOUT)))?;
-        arm_timeout(&stream, stream.set_write_timeout(Some(KEEPER_CONNECT_TIMEOUT)))?;
+        arm_timeout(
+            &stream,
+            stream.set_read_timeout(Some(KEEPER_CONNECT_TIMEOUT)),
+        )?;
+        arm_timeout(
+            &stream,
+            stream.set_write_timeout(Some(KEEPER_CONNECT_TIMEOUT)),
+        )?;
         let mut client = Self {
-            stream, next_sequence: 0, capabilities: Vec::new(),
+            stream,
+            next_sequence: 0,
+            capabilities: Vec::new(),
         };
         let hello = json!({"protocolMajor": KEEPER_PROTOCOL_MAJOR, "protocolMinor": 0,
             "keeperVersion": env!("CARGO_PKG_VERSION")});
@@ -563,8 +662,14 @@ impl KeeperClient {
         client.capabilities = capabilities_of(&ack.payload);
         // The keeper may be gone again by now (it answers HELLO and then exits), which is the same
         // moot-bound case; the first real read on this connection reports it.
-        arm_timeout(&client.stream, client.stream.set_read_timeout(Some(KEEPER_VERB_TIMEOUT)))?;
-        arm_timeout(&client.stream, client.stream.set_write_timeout(Some(KEEPER_VERB_TIMEOUT)))?;
+        arm_timeout(
+            &client.stream,
+            client.stream.set_read_timeout(Some(KEEPER_VERB_TIMEOUT)),
+        )?;
+        arm_timeout(
+            &client.stream,
+            client.stream.set_write_timeout(Some(KEEPER_VERB_TIMEOUT)),
+        )?;
         Ok(client)
     }
 
@@ -573,7 +678,9 @@ impl KeeperClient {
     }
 
     pub fn supports(&self, capability: &str) -> bool {
-        self.capabilities.iter().any(|advertised| advertised.as_str() == capability)
+        self.capabilities
+            .iter()
+            .any(|advertised| advertised.as_str() == capability)
     }
 
     /// An epoch-fencing keeper rejects an epoch-less verb, so refuse locally with it named.
@@ -624,9 +731,12 @@ impl KeeperClient {
     fn read_frame(&mut self) -> Result<KeeperFrame, KeeperClientError> {
         let mut header = [0u8; KEEPER_HEADER_BYTES];
         self.stream.read_exact(&mut header)?;
-        let payload_len = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
+        let payload_len =
+            u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
         if payload_len > KEEPER_MAX_PAYLOAD_BYTES as usize {
-            return Err(protocol_error(format!("keeper announced {payload_len} payload bytes")));
+            return Err(protocol_error(format!(
+                "keeper announced {payload_len} payload bytes"
+            )));
         }
         let mut bytes = vec![0u8; KEEPER_HEADER_BYTES + payload_len];
         bytes[..KEEPER_HEADER_BYTES].copy_from_slice(&header);
@@ -641,7 +751,10 @@ impl KeeperClient {
         if reply.kind == kind {
             return Ok(reply);
         }
-        Err(protocol_error(format!("expected {kind:?}, keeper answered {:?}", reply.kind)))
+        Err(protocol_error(format!(
+            "expected {kind:?}, keeper answered {:?}",
+            reply.kind
+        )))
     }
 
     /// A verb with no dedicated ack: the keeper echoes the request kind with what it applied.
@@ -656,8 +769,16 @@ impl KeeperClient {
     /// retire a delayed duplicate. A retry must use
     /// [`spawn_with_request_id`](Self::spawn_with_request_id) with the id of the first attempt.
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn(&mut self, session_id: &str, argv: &[String], env: &[(String, String)],
-        cwd: Option<&Path>, cols: u16, rows: u16, epoch: u64) -> Result<SpawnReply, KeeperClientError> {
+    pub fn spawn(
+        &mut self,
+        session_id: &str,
+        argv: &[String],
+        env: &[(String, String)],
+        cwd: Option<&Path>,
+        cols: u16,
+        rows: u16,
+        epoch: u64,
+    ) -> Result<SpawnReply, KeeperClientError> {
         self.spawn_with_request_id(session_id, argv, env, cwd, cols, rows, epoch, None)
     }
 
@@ -669,9 +790,17 @@ impl KeeperClient {
     /// the live session is gone. `None` mints one and is therefore only correct for a spawn that
     /// cannot be retried.
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn_with_request_id(&mut self, session_id: &str, argv: &[String],
-        env: &[(String, String)], cwd: Option<&Path>, cols: u16, rows: u16, epoch: u64,
-        request_id: Option<&str>) -> Result<SpawnReply, KeeperClientError> {
+    pub fn spawn_with_request_id(
+        &mut self,
+        session_id: &str,
+        argv: &[String],
+        env: &[(String, String)],
+        cwd: Option<&Path>,
+        cols: u16,
+        rows: u16,
+        epoch: u64,
+        request_id: Option<&str>,
+    ) -> Result<SpawnReply, KeeperClientError> {
         let request_id = request_id
             .map(str::to_string)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -685,7 +814,8 @@ impl KeeperClient {
             "cols": cols, "rows": rows, "epoch": epoch,
             "requestId": request_id,
         });
-        let reply = Self::expect_kind(self.call(KeeperKind::Spawn, payload)?, KeeperKind::SpawnAck)?;
+        let reply =
+            Self::expect_kind(self.call(KeeperKind::Spawn, payload)?, KeeperKind::SpawnAck)?;
         Ok(SpawnReply {
             session_id: str_of(&reply.payload, "sessionId"),
             pid: u32_of(&reply.payload, "pid"),
@@ -694,28 +824,47 @@ impl KeeperClient {
             rows: u16_of(&reply.payload, "rows"),
             epoch: u64_of(&reply.payload, "epoch"),
             sequence_offset: u64_of(&reply.payload, "sequenceOffset"),
-            process_start_time: reply.payload.get("processStartTime").and_then(Value::as_u64),
+            process_start_time: reply
+                .payload
+                .get("processStartTime")
+                .and_then(Value::as_u64),
         })
     }
 
     /// Writes bytes to the session's PTY, returning how many the keeper accepted.
-    pub fn write(&mut self, session_id: &str, epoch: u64, data: &[u8]) -> Result<u64, KeeperClientError> {
-        let payload = json!({ "sessionId": session_id, "epoch": epoch, "data": base64_encode(data) });
+    pub fn write(
+        &mut self,
+        session_id: &str,
+        epoch: u64,
+        data: &[u8],
+    ) -> Result<u64, KeeperClientError> {
+        let payload =
+            json!({ "sessionId": session_id, "epoch": epoch, "data": base64_encode(data) });
         let reply = Self::expect_kind(self.call(KeeperKind::Write, payload)?, KeeperKind::Write)?;
         Ok(u64_of(&reply.payload, "written"))
     }
 
     /// Resizes the session's PTY.
-    pub fn resize(&mut self, session_id: &str, epoch: u64, cols: u16, rows: u16)
-        -> Result<(), KeeperClientError> {
-        let payload = json!({ "sessionId": session_id, "epoch": epoch, "cols": cols, "rows": rows });
+    pub fn resize(
+        &mut self,
+        session_id: &str,
+        epoch: u64,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), KeeperClientError> {
+        let payload =
+            json!({ "sessionId": session_id, "epoch": epoch, "cols": cols, "rows": rows });
         self.echo(KeeperKind::Resize, payload)
     }
 
     /// Signals the session's process; `signal` is one of `interrupt`, `terminate`, `kill`, `stop`,
     /// `continue`. Anything else is the keeper's `BAD_FRAME` refusal, not a silent no-op.
-    pub fn signal(&mut self, session_id: &str, epoch: u64, signal: &str)
-        -> Result<(), KeeperClientError> {
+    pub fn signal(
+        &mut self,
+        session_id: &str,
+        epoch: u64,
+        signal: &str,
+    ) -> Result<(), KeeperClientError> {
         let payload = json!({ "sessionId": session_id, "epoch": epoch, "signal": signal });
         self.echo(KeeperKind::Signal, payload)
     }
@@ -725,7 +874,10 @@ impl KeeperClient {
     /// `epoch` is the fence: `KILL` ends a session whose owner may have changed since the caller
     /// last held it, so the keeper acts only when the presented epoch is the newest one.
     pub fn kill(&mut self, session_id: &str, epoch: u64) -> Result<(), KeeperClientError> {
-        self.echo(KeeperKind::Kill, json!({ "sessionId": session_id, "epoch": epoch }))
+        self.echo(
+            KeeperKind::Kill,
+            json!({ "sessionId": session_id, "epoch": epoch }),
+        )
     }
 
     /// Attaches at `epoch` and takes the recovery answer with it: the ack, the retained bytes from
@@ -746,8 +898,12 @@ impl KeeperClient {
     /// keeper's `MAX_CONNECTIONS`. The connection is released back to the pool as soon as this
     /// returns, and later output is read with [`Self::replay_fenced`] from the offset last
     /// delivered.
-    pub fn attach_recovering(&mut self, session_id: &str, epoch: u64, after_sequence: u64)
-        -> Result<(AttachReply, Vec<u8>, u64), KeeperClientError> {
+    pub fn attach_recovering(
+        &mut self,
+        session_id: &str,
+        epoch: u64,
+        after_sequence: u64,
+    ) -> Result<(AttachReply, Vec<u8>, u64), KeeperClientError> {
         let payload = json!({ "sessionId": session_id, "epoch": epoch,
             "afterSequence": after_sequence, "chunked": true, "liveOutput": false });
         let request_id = self.send(KeeperKind::Attach, payload)?;
@@ -791,19 +947,32 @@ impl KeeperClient {
     /// Reads the retained log from `from_sequence`: a run of `REPLAY_CHUNK` frames ending in
     /// `REPLAY_END`, or a single gap event when the log no longer reaches that offset. A shortened
     /// answer is never passed off as complete history.
-    pub fn replay(&mut self, session_id: &str, from_sequence: u64)
-        -> Result<ReplayReply, KeeperClientError> {
+    pub fn replay(
+        &mut self,
+        session_id: &str,
+        from_sequence: u64,
+    ) -> Result<ReplayReply, KeeperClientError> {
         self.refuse_unfenced("REPLAY")?;
         self.replay_with(replay_body(session_id, None, from_sequence), from_sequence)
     }
 
-    pub fn replay_fenced(&mut self, session_id: &str, epoch: u64, from_sequence: u64)
-        -> Result<ReplayReply, KeeperClientError> {
-        self.replay_with(replay_body(session_id, Some(epoch), from_sequence), from_sequence)
+    pub fn replay_fenced(
+        &mut self,
+        session_id: &str,
+        epoch: u64,
+        from_sequence: u64,
+    ) -> Result<ReplayReply, KeeperClientError> {
+        self.replay_with(
+            replay_body(session_id, Some(epoch), from_sequence),
+            from_sequence,
+        )
     }
 
-    fn replay_with(&mut self, payload: Value, from_sequence: u64)
-        -> Result<ReplayReply, KeeperClientError> {
+    fn replay_with(
+        &mut self,
+        payload: Value,
+        from_sequence: u64,
+    ) -> Result<ReplayReply, KeeperClientError> {
         let request_id = self.send(KeeperKind::Replay, payload)?;
         let mut chunks = Vec::new();
         loop {
@@ -816,19 +985,27 @@ impl KeeperClient {
                 KeeperKind::ReplayEnd => {
                     let end_sequence = u64_of(&reply.payload, "sequenceOffset");
                     let more = opt_bool_of(&reply.payload, "more").unwrap_or(false);
-                    return Ok(ReplayReply { chunks, end_sequence, more, gap: None });
+                    return Ok(ReplayReply {
+                        chunks,
+                        end_sequence,
+                        more,
+                        gap: None,
+                    });
                 }
                 KeeperKind::ReplayGapEvent => {
                     let offset = u64_of(&reply.payload, "offset");
                     let detail = reply.payload.get("detail").and_then(ReplayGap::from_value);
                     let gap = detail.unwrap_or(ReplayGap {
-                        requested_after_sequence: from_sequence, available_from_sequence: offset,
+                        requested_after_sequence: from_sequence,
+                        available_from_sequence: offset,
                     });
                     // The gap is a hole, so partial chunks are dropped rather than passed off as
                     // complete history.
                     chunks.clear();
                     return Ok(ReplayReply {
-                        chunks, end_sequence: gap.available_from_sequence, more: false,
+                        chunks,
+                        end_sequence: gap.available_from_sequence,
+                        more: false,
                         gap: Some(gap),
                     });
                 }
@@ -852,10 +1029,7 @@ impl KeeperClient {
     }
 
     fn head_with(&mut self, payload: Value) -> Result<u64, KeeperClientError> {
-        let reply = Self::expect_kind(
-            self.call(KeeperKind::Head, payload)?,
-            KeeperKind::HeadAck,
-        )?;
+        let reply = Self::expect_kind(self.call(KeeperKind::Head, payload)?, KeeperKind::HeadAck)?;
         Ok(u64_of(&reply.payload, "sequenceOffset"))
     }
 
@@ -878,14 +1052,22 @@ impl KeeperClient {
             generation: str_of(entry, "generation"),
         };
         let sessions = reply.payload.get("sessions").and_then(Value::as_array);
-        Ok(sessions.map(|entries| entries.iter().map(entry).collect()).unwrap_or_default())
+        Ok(sessions
+            .map(|entries| entries.iter().map(entry).collect())
+            .unwrap_or_default())
     }
 
     /// Installs a checkpoint. With `data` present it commits in one frame; without, it opens a
     /// chunked upload under `checkpoint_id` for [`Self::checkpoint_chunk`] to fill.
-    pub fn checkpoint_install(&mut self, session_id: &str, epoch: u64, checkpoint_id: &str,
-        sequence_offset: u64, total_bytes: u64, data: Option<&[u8]>)
-        -> Result<CheckpointReply, KeeperClientError> {
+    pub fn checkpoint_install(
+        &mut self,
+        session_id: &str,
+        epoch: u64,
+        checkpoint_id: &str,
+        sequence_offset: u64,
+        total_bytes: u64,
+        data: Option<&[u8]>,
+    ) -> Result<CheckpointReply, KeeperClientError> {
         let mut payload = json!({ "sessionId": session_id, "epoch": epoch,
             "checkpointId": checkpoint_id, "sequenceOffset": sequence_offset,
             "totalBytes": total_bytes });
@@ -898,8 +1080,14 @@ impl KeeperClient {
     /// Installs a whole checkpoint in one frame whose data rides as a shared-memory descriptor
     /// (`checkpoint-fd-v1`), so the keeper copies the bytes once instead of decoding base64 out of
     /// JSON. Only for a keeper that advertises [`ferryx_ptykeeper::CAPABILITY_CHECKPOINT_FD`].
-    pub fn checkpoint_install_fd(&mut self, session_id: &str, epoch: u64, checkpoint_id: &str,
-        sequence_offset: u64, data: &[u8]) -> Result<CheckpointReply, KeeperClientError> {
+    pub fn checkpoint_install_fd(
+        &mut self,
+        session_id: &str,
+        epoch: u64,
+        checkpoint_id: &str,
+        sequence_offset: u64,
+        data: &[u8],
+    ) -> Result<CheckpointReply, KeeperClientError> {
         use ferryx_ptykeeper::protocol::{self as wire, Frame, Kind};
         use std::os::fd::AsRawFd as _;
         let shared = ferryx_ptykeeper::handoff::shared_copy(data)?;
@@ -918,12 +1106,20 @@ impl KeeperClient {
             other => protocol_error(other.to_string()),
         })?;
         let reply = self.receive(&request_id)?;
-        Ok(checkpoint_reply(&Self::expect_kind(reply, KeeperKind::CheckpointAck)?.payload))
+        Ok(checkpoint_reply(
+            &Self::expect_kind(reply, KeeperKind::CheckpointAck)?.payload,
+        ))
     }
 
     /// Sends one chunk of an open checkpoint upload, in `chunk_index` order.
-    pub fn checkpoint_chunk(&mut self, session_id: &str, epoch: u64, checkpoint_id: &str,
-        chunk_index: u32, data: &[u8]) -> Result<CheckpointReply, KeeperClientError> {
+    pub fn checkpoint_chunk(
+        &mut self,
+        session_id: &str,
+        epoch: u64,
+        checkpoint_id: &str,
+        chunk_index: u32,
+        data: &[u8],
+    ) -> Result<CheckpointReply, KeeperClientError> {
         let payload = json!({ "sessionId": session_id, "epoch": epoch,
             "checkpointId": checkpoint_id, "chunkIndex": chunk_index,
             "data": base64_encode(data) });
@@ -931,17 +1127,27 @@ impl KeeperClient {
     }
 
     /// Commits a fully-uploaded checkpoint at `sequence_offset`.
-    pub fn checkpoint_commit(&mut self, session_id: &str, epoch: u64, checkpoint_id: &str,
-        sequence_offset: u64)
-        -> Result<CheckpointReply, KeeperClientError> {
+    pub fn checkpoint_commit(
+        &mut self,
+        session_id: &str,
+        epoch: u64,
+        checkpoint_id: &str,
+        sequence_offset: u64,
+    ) -> Result<CheckpointReply, KeeperClientError> {
         let payload = json!({ "sessionId": session_id, "epoch": epoch,
             "checkpointId": checkpoint_id, "sequenceOffset": sequence_offset });
         self.checkpoint_call(KeeperKind::CheckpointCommit, payload)
     }
 
     /// What checkpoint the session holds, if any.
-    pub fn checkpoint_query(&mut self, session_id: &str) -> Result<CheckpointReply, KeeperClientError> {
-        self.checkpoint_call(KeeperKind::CheckpointQuery, json!({ "sessionId": session_id }))
+    pub fn checkpoint_query(
+        &mut self,
+        session_id: &str,
+    ) -> Result<CheckpointReply, KeeperClientError> {
+        self.checkpoint_call(
+            KeeperKind::CheckpointQuery,
+            json!({ "sessionId": session_id }),
+        )
     }
 
     /// Reads a committed checkpoint's bytes back in `max_bytes` pages, following `nextByte` until
@@ -950,8 +1156,14 @@ impl KeeperClient {
     /// `epoch` is the same destructive-verb fence the upload takes, and `sequence_offset` must name
     /// the checkpoint the caller means: two checkpoints of one session differ only by that offset,
     /// so a stale one returns different bytes with no other signal.
-    pub fn checkpoint_fetch(&mut self, session_id: &str, epoch: u64, checkpoint_id: &str,
-        sequence_offset: u64, max_bytes: u64) -> Result<Vec<u8>, KeeperClientError> {
+    pub fn checkpoint_fetch(
+        &mut self,
+        session_id: &str,
+        epoch: u64,
+        checkpoint_id: &str,
+        sequence_offset: u64,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, KeeperClientError> {
         let mut bytes = Vec::new();
         let mut total_bytes = None;
         loop {
@@ -967,15 +1179,22 @@ impl KeeperClient {
                 match frame.kind {
                     KeeperKind::CheckpointFetchChunk => {
                         check_fetched_identity(
-                            &frame.payload, checkpoint_id, sequence_offset, &mut total_bytes,
+                            &frame.payload,
+                            checkpoint_id,
+                            sequence_offset,
+                            &mut total_bytes,
                         )?;
-                        bytes.extend_from_slice(
-                            &decode_base64_bytes(&str_of(&frame.payload, "data")),
-                        );
+                        bytes.extend_from_slice(&decode_base64_bytes(&str_of(
+                            &frame.payload,
+                            "data",
+                        )));
                     }
                     KeeperKind::CheckpointFetchEnd => {
                         check_fetched_identity(
-                            &frame.payload, checkpoint_id, sequence_offset, &mut total_bytes,
+                            &frame.payload,
+                            checkpoint_id,
+                            sequence_offset,
+                            &mut total_bytes,
                         )?;
                         break (
                             u64_of(&frame.payload, "nextByte"),
@@ -1011,15 +1230,23 @@ impl KeeperClient {
     }
 
     /// Any checkpoint verb: one request, one `CHECKPOINT_ACK`.
-    fn checkpoint_call(&mut self, kind: KeeperKind, payload: Value)
-        -> Result<CheckpointReply, KeeperClientError> {
+    fn checkpoint_call(
+        &mut self,
+        kind: KeeperKind,
+        payload: Value,
+    ) -> Result<CheckpointReply, KeeperClientError> {
         let reply = self.call(kind, payload)?;
-        Ok(checkpoint_reply(&Self::expect_kind(reply, KeeperKind::CheckpointAck)?.payload))
+        Ok(checkpoint_reply(
+            &Self::expect_kind(reply, KeeperKind::CheckpointAck)?.payload,
+        ))
     }
 
     /// Releases the attachment but keeps the session and its PTY alive.
     pub fn detach(&mut self, session_id: &str, epoch: u64) -> Result<(), KeeperClientError> {
-        self.echo(KeeperKind::Detach, json!({ "sessionId": session_id, "epoch": epoch }))
+        self.echo(
+            KeeperKind::Detach,
+            json!({ "sessionId": session_id, "epoch": epoch }),
+        )
     }
 }
 
@@ -1093,7 +1320,10 @@ impl KeeperConnectionPool {
             runtime_dir: runtime_dir.into(),
             capacity,
             wait,
-            state: Mutex::new(PoolState { idle: Vec::new(), permits: capacity }),
+            state: Mutex::new(PoolState {
+                idle: Vec::new(),
+                permits: capacity,
+            }),
             released: Condvar::new(),
         }
     }
@@ -1152,9 +1382,7 @@ impl KeeperConnectionPool {
     fn acquire(&self) -> Result<PoolPermit<'_>, KeeperClientError> {
         let mut state = self.state.lock();
         while state.permits == 0 {
-            if self.released.wait_for(&mut state, self.wait).timed_out()
-                && state.permits == 0
-            {
+            if self.released.wait_for(&mut state, self.wait).timed_out() && state.permits == 0 {
                 return Err(KeeperClientError::Io(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!(
@@ -1466,7 +1694,11 @@ mod tests {
             matches!(refused, KeeperClientError::Io(ref error) if error.kind() == std::io::ErrorKind::TimedOut),
             "expected a timed-out admission, got {refused:?}"
         );
-        assert_eq!(live.load(Ordering::SeqCst), 1, "no second caller was ever admitted");
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            1,
+            "no second caller was ever admitted"
+        );
 
         // A returned permit is reusable with no further waiting.
         release_tx.send(()).expect("release the holder");
@@ -1627,7 +1859,11 @@ mod tests {
         let (_reply, replayed, delivered) = client
             .attach_recovering("s-1", 2, 100)
             .expect("attach is answered");
-        assert_eq!(replayed.as_slice(), &page[..], "the page's bytes are delivered as they arrived");
+        assert_eq!(
+            replayed.as_slice(),
+            &page[..],
+            "the page's bytes are delivered as they arrived"
+        );
         assert_eq!(
             delivered,
             100 + page.len() as u64,
@@ -1687,11 +1923,23 @@ mod tests {
     #[test]
     fn stale_refusal_proves_commit_only_with_an_authoritative_offset() {
         let error = |code, offset| refusal(&json!({"code": code, "offset": offset}));
-        assert_eq!(error("STALE_CHECKPOINT", 100).already_committed_offset(100), Some(100));
-        assert_eq!(error("STALE_CHECKPOINT", 120).already_committed_offset(100), Some(120));
-        assert_eq!(error("STALE_CHECKPOINT", 99).already_committed_offset(100), None);
+        assert_eq!(
+            error("STALE_CHECKPOINT", 100).already_committed_offset(100),
+            Some(100)
+        );
+        assert_eq!(
+            error("STALE_CHECKPOINT", 120).already_committed_offset(100),
+            Some(120)
+        );
+        assert_eq!(
+            error("STALE_CHECKPOINT", 99).already_committed_offset(100),
+            None
+        );
         assert_eq!(error("BUSY", 120).already_committed_offset(100), None);
-        assert_eq!(refusal(&json!({"code": "STALE_CHECKPOINT"})).already_committed_offset(100), None);
+        assert_eq!(
+            refusal(&json!({"code": "STALE_CHECKPOINT"})).already_committed_offset(100),
+            None
+        );
     }
 
     fn client_with(capabilities: &[&str]) -> KeeperClient {
@@ -1699,7 +1947,10 @@ mod tests {
         KeeperClient {
             stream,
             next_sequence: 0,
-            capabilities: capabilities.iter().map(|entry| (*entry).to_string()).collect(),
+            capabilities: capabilities
+                .iter()
+                .map(|entry| (*entry).to_string())
+                .collect(),
         }
     }
 
@@ -1708,8 +1959,12 @@ mod tests {
         let fenced = client_with(&[KEEPER_CAPABILITY_EPOCH_FENCED_CHECKPOINT]);
         assert!(fenced.supports(KEEPER_CAPABILITY_EPOCH_FENCED_CHECKPOINT));
         for error in [
-            fenced.refuse_unfenced("HEAD").expect_err("fenced keeper refuses HEAD"),
-            fenced.refuse_unfenced("REPLAY").expect_err("fenced keeper refuses REPLAY"),
+            fenced
+                .refuse_unfenced("HEAD")
+                .expect_err("fenced keeper refuses HEAD"),
+            fenced
+                .refuse_unfenced("REPLAY")
+                .expect_err("fenced keeper refuses REPLAY"),
         ] {
             assert!(!error.is_epoch_mismatch());
             assert_eq!(error.wire_code(), None);

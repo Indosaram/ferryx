@@ -331,13 +331,14 @@ pub struct ModelPreferencesBody {
     pub scoped_models: Option<Vec<String>>,
 }
 
-/// One change inside a [`PartKind::FileChange`].
+/// One change inside a [`PartKind::FileChange`]: which file and how, never the diff text. Diff
+/// rendering is retired; a journal row written before that still carries a `diff` field, which
+/// deserialization ignores, so old rows replay and re-serialize without it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileChangeEntry {
     pub path: String,
     pub kind: String,
-    pub diff: String,
 }
 
 /// A tool call's lifecycle status, as the provider reported it.
@@ -354,7 +355,11 @@ pub enum ToolCallStatus {
 /// The conversation part kinds the history and event routes return. Every part is append-only
 /// and carries the monotonic `seq` of its [`StructuredPart`] envelope.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum PartKind {
     UserMessage {
         text: String,
@@ -565,8 +570,6 @@ impl StructuredChatError {
     }
 }
 
-
-
 impl std::fmt::Display for StructuredChatError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.code(), self.message())
@@ -584,11 +587,40 @@ mod tests {
         for mode in PermissionMode::all() {
             let json = serde_json::to_value(mode).unwrap();
             assert_eq!(json, serde_json::json!(mode.as_str()));
-            assert_eq!(serde_json::from_value::<PermissionMode>(json).unwrap(), mode);
+            assert_eq!(
+                serde_json::from_value::<PermissionMode>(json).unwrap(),
+                mode
+            );
         }
         assert_eq!(
             serde_json::from_str::<PermissionMode>("\"auto-accept-edits\"").unwrap(),
             PermissionMode::AutoAcceptEdits
+        );
+    }
+
+    #[test]
+    fn an_old_file_change_row_with_a_diff_replays_without_it() {
+        let row = serde_json::json!({
+            "type": "fileChange",
+            "id": "f1",
+            "status": "completed",
+            "changes": [{"path": "a.rs", "kind": "update", "diff": "- a\n+ b"}]
+        });
+        let part: PartKind = serde_json::from_value(row).expect("an old journal row still decodes");
+        let PartKind::FileChange { changes, .. } = &part else {
+            panic!("{part:?}")
+        };
+        assert_eq!(
+            changes,
+            &vec![FileChangeEntry {
+                path: "a.rs".into(),
+                kind: "update".into()
+            }]
+        );
+        let wire = serde_json::to_value(&part).unwrap();
+        assert_eq!(
+            wire["changes"][0],
+            serde_json::json!({"path": "a.rs", "kind": "update"})
         );
     }
 
@@ -619,7 +651,8 @@ mod tests {
     #[test]
     fn error_codes_match_the_frozen_wire_names() {
         assert_eq!(
-            StructuredChatError::Unsupported("COMPACT_UNSUPPORTED: no compact method".into()).code(),
+            StructuredChatError::Unsupported("COMPACT_UNSUPPORTED: no compact method".into())
+                .code(),
             "COMPACT_UNSUPPORTED"
         );
         assert_eq!(

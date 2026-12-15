@@ -88,7 +88,11 @@ pub(crate) fn commit_legacy_revision(
     let persisted = super::super::workspace_catalog::persist(&service.catalog_path, &catalog);
     #[cfg(test)]
     if let Err(error) = &persisted {
-        note_outcome_unknown("commit_legacy_revision persist", &service.catalog_path, error);
+        note_outcome_unknown(
+            "commit_legacy_revision persist",
+            &service.catalog_path,
+            error,
+        );
     }
     if persisted.is_err() {
         *service.catalog.lock() = Err("MACHINE_SERVICE_UNAVAILABLE".into());
@@ -264,7 +268,10 @@ fn observed_rows(
 ) -> Result<(crate::scoped_contracts::Epoch, Vec<Worktree>), String> {
     let rows = rows(workspace, manager)?;
     let digest = rows_digest(&rows, manager)?;
-    Ok((service.observe_worktrees(workspace, digest, context.deadline)?, rows))
+    Ok((
+        service.observe_worktrees(workspace, digest, context.deadline)?,
+        rows,
+    ))
 }
 fn observation_digest(workspace: &str, manager: &WorktreeManager) -> Result<String, String> {
     rows_digest(&rows(workspace, manager)?, manager)
@@ -546,7 +553,10 @@ pub(crate) async fn owner_mutation(
                         .find(|row| std::path::Path::new(&row.path) == path)
                         .ok_or("WORKTREE_NOT_FOUND")?;
                     if let Some(reason) = user_lock(row.locked.as_deref()) {
-                        return Ok(typed(WorktreeError::WorktreeLocked { path, reason: reason.to_owned() }));
+                        return Ok(typed(WorktreeError::WorktreeLocked {
+                            path,
+                            reason: reason.to_owned(),
+                        }));
                     }
                     let live_session_ids = sessions(&state, &path)?;
                     if !live_session_ids.is_empty() {
@@ -1022,7 +1032,11 @@ pub async fn mutate_worktree(
                         super::super::workspace_catalog::persist(&service.catalog_path, &catalog);
                     #[cfg(test)]
                     if let Err(error) = &persisted {
-                        note_outcome_unknown("mutate_worktree persist", &service.catalog_path, error);
+                        note_outcome_unknown(
+                            "mutate_worktree persist",
+                            &service.catalog_path,
+                            error,
+                        );
                     }
                     if persisted.is_err() {
                         *service.catalog.lock() = Err("MACHINE_SERVICE_UNAVAILABLE".into());
@@ -1037,7 +1051,9 @@ pub async fn mutate_worktree(
                 if let Err(code) = &outcome {
                     if code == "OPERATION_OUTCOME_UNKNOWN" || side_effect_started {
                         note_outcome_unknown(
-                            &format!("mutate_worktree error (side_effect_started={side_effect_started})"),
+                            &format!(
+                                "mutate_worktree error (side_effect_started={side_effect_started})"
+                            ),
                             &service.catalog_path,
                             code,
                         );
@@ -1084,23 +1100,43 @@ mod publication_tests {
                 Some(root.path().join("config")),
                 Some(root.path().join("auth")),
             );
-            let workspace = server.remote_state().machine_services.as_ref().unwrap()
-                .workspaces.register_machine(path.to_str().unwrap()).unwrap();
+            let workspace = server
+                .remote_state()
+                .machine_services
+                .as_ref()
+                .unwrap()
+                .workspaces
+                .register_machine(path.to_str().unwrap())
+                .unwrap();
             let path = std::fs::canonicalize(path).unwrap();
             (root, server, workspace, path)
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         let state = server.remote_state().clone();
-        let pin = state.auth_manager.create_scoped_pairing_code(
-            DevicePermission::Control, DeviceAccessScope::Machine,
-        ).unwrap();
-        let (token, _) = state.auth_manager.exchange_pairing_code(&pin, "folder-listing").unwrap();
+        let pin = state
+            .auth_manager
+            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .unwrap();
+        let (token, _) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "folder-listing")
+            .unwrap();
         let mut headers = HeaderMap::new();
         headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
 
-        let response = read(state.clone(), headers.clone(), Some(format!("workspaceId={workspace}")), false).await;
+        let response = read(
+            state.clone(),
+            headers.clone(),
+            Some(format!("workspaceId={workspace}")),
+            false,
+        )
+        .await;
 
         assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 65536).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let listed = value["worktrees"].as_array().unwrap();
         assert_eq!(listed.len(), 1);
@@ -1110,13 +1146,23 @@ mod publication_tests {
         assert!(listed[0]["identity"].is_null());
         assert!(listed[0]["branch"].is_null());
         assert_eq!(listed[0]["head"], "");
-        let repeated = read(state.clone(), headers, Some(format!("workspaceId={workspace}")), false).await;
+        let repeated = read(
+            state.clone(),
+            headers,
+            Some(format!("workspaceId={workspace}")),
+            false,
+        )
+        .await;
         assert_eq!(repeated.status(), StatusCode::OK);
-        let repeated = axum::body::to_bytes(repeated.into_body(), 65536).await.unwrap();
+        let repeated = axum::body::to_bytes(repeated.into_body(), 65536)
+            .await
+            .unwrap();
         assert_eq!(body, repeated);
         drop(state);
         drop(server);
-        tokio::task::spawn_blocking(move || root.close().unwrap()).await.unwrap();
+        tokio::task::spawn_blocking(move || root.close().unwrap())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1331,7 +1377,10 @@ mod ancestry_tests {
         let canonical = std::fs::canonicalize(&root).unwrap();
         let upper = std::path::PathBuf::from(canonical.to_string_lossy().to_uppercase());
         assert!(path_is_within_worktree(&upper, &canonical));
-        assert!(path_is_within_worktree(&real(&canonical, "Sub"), &canonical));
+        assert!(path_is_within_worktree(
+            &real(&canonical, "Sub"),
+            &canonical
+        ));
         // Lexical fallback agrees for Windows paths that do not exist here.
         assert!(path_is_within_worktree(
             std::path::Path::new("c:\\Repo\\sub"),

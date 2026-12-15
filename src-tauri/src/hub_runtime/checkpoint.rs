@@ -3,7 +3,10 @@ use super::*;
 /// The hub directory: the directory of the hub database this daemon opens (the open hub's,
 /// else the configured one before it opened).
 pub(super) fn daemon_hub_dir() -> std::path::PathBuf {
-    hub_database_path().parent().map(std::path::Path::to_path_buf).unwrap_or_default()
+    hub_database_path()
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default()
 }
 
 /// The hub database: the open hub's, else the configured one, else the default. Blocking when
@@ -84,7 +87,10 @@ pub(super) async fn pull_until_holder_checkpoint<P, PF, K, KF>(
     let mut wait = first;
     loop {
         let holder = match &*roles.borrow_and_update() {
-            Role::Standby { holder_machine_id: Some(holder), .. } if *holder != own_machine_id => Some(holder.clone()),
+            Role::Standby {
+                holder_machine_id: Some(holder),
+                ..
+            } if *holder != own_machine_id => Some(holder.clone()),
             _ => None,
         };
         let Some(holder) = holder else {
@@ -118,7 +124,13 @@ pub(super) async fn pull_until_holder_checkpoint<P, PF, K, KF>(
 /// identity (a former holder that moved away) is left alone.
 pub(crate) async fn archive_for_holder(holder_supervisor_id: &str) {
     let dir = daemon_hub_dir();
-    match ferryx_hub::adoption::archive_for_holder(&dir, Some(holder_supervisor_id), unix_now() as i64).await {
+    match ferryx_hub::adoption::archive_for_holder(
+        &dir,
+        Some(holder_supervisor_id),
+        unix_now() as i64,
+    )
+    .await
+    {
         Ok(Some(archive)) => {
             tracing::info!(archive = %archive.display(), "standby for a holder of another supervisor identity: hub database archived; its open goals are adoptable");
         }
@@ -167,11 +179,14 @@ pub async fn adopt_archived_in_process(
     state: &RemoteGatewayState,
     device_id: &str,
     goal_id: Option<String>,
-) -> Result<Vec<ferryx_hub::adoption::AdoptReport>, ferryx_hub::supervisor::request::RequestFailure> {
+) -> Result<Vec<ferryx_hub::adoption::AdoptReport>, ferryx_hub::supervisor::request::RequestFailure>
+{
     use ferryx_hub::adoption::AdoptSelection;
     use ferryx_hub::supervisor::request::RequestFailure;
     let selection = goal_id.map_or(AdoptSelection::All, AdoptSelection::Goal);
-    let caller = SupervisorCaller::Remote { device_id: device_id.to_owned() };
+    let caller = SupervisorCaller::Remote {
+        device_id: device_id.to_owned(),
+    };
     let caller = &caller;
     ferryx_hub::adoption::adopt_archived(&adopt_hub_dir(state), &selection, move |envelope| {
         adopt_send(state, caller, envelope)
@@ -200,7 +215,10 @@ pub(super) async fn adopt_send(
 ) -> Result<Value, ferryx_hub::supervisor::request::RequestFailure> {
     if let Some(holder) = current_holder() {
         let Some(hosts) = crate::supervisor_move::installed_hosts() else {
-            return Err(ferryx_hub::holder::standby_failure(holder.machine_id.as_deref(), holder.label.as_deref()));
+            return Err(ferryx_hub::holder::standby_failure(
+                holder.machine_id.as_deref(),
+                holder.label.as_deref(),
+            ));
         };
         return holder_link::LINK
             .forward(
@@ -221,7 +239,8 @@ pub(super) async fn adopt_send(
 /// route runs inside the daemon and uses [`adopt_archived_in_process`] instead.
 pub async fn adopt_archived(
     goal_id: Option<String>,
-) -> Result<Vec<ferryx_hub::adoption::AdoptReport>, ferryx_hub::supervisor::request::RequestFailure> {
+) -> Result<Vec<ferryx_hub::adoption::AdoptReport>, ferryx_hub::supervisor::request::RequestFailure>
+{
     use ferryx_hub::adoption::AdoptSelection;
     use ferryx_hub::supervisor::request::RequestFailure;
     let selection = goal_id.map_or(AdoptSelection::All, AdoptSelection::Goal);
@@ -238,8 +257,15 @@ pub(crate) fn open_hub_dir() -> Option<std::path::PathBuf> {
 }
 
 pub(super) fn hub_dir(launch: &HubLaunch) -> std::path::PathBuf {
-    let database = launch.config.database_path.clone().unwrap_or_else(ferryx_hub::hub::default_database_path);
-    database.parent().map(std::path::Path::to_path_buf).unwrap_or_default()
+    let database = launch
+        .config
+        .database_path
+        .clone()
+        .unwrap_or_else(ferryx_hub::hub::default_database_path);
+    database
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default()
 }
 
 /// Exports the running hub as this holder's newest checkpoint and records it for the next
@@ -250,12 +276,16 @@ pub(super) async fn publish_checkpoint(launch: &HubLaunch) -> Result<String, Str
 
 /// [`publish_checkpoint`], also telling whether the published checkpoint's manifest names a
 /// supervisor identity (false while the hub has no `supervisor_identity` row yet).
-pub(super) async fn publish_checkpoint_naming(launch: &HubLaunch) -> Result<(String, bool), String> {
+pub(super) async fn publish_checkpoint_naming(
+    launch: &HubLaunch,
+) -> Result<(String, bool), String> {
     use crate::supervisor_checkpoint as cp;
     let dir = cp::checkpoint_dir().ok_or("the Ferryx data directory cannot be resolved")?;
     let machine_id = lease_machine_id().await;
     let tmp = dir.join(format!(".export-{}.partial", uuid::Uuid::new_v4().simple()));
-    tokio::fs::create_dir_all(&dir).await.map_err(|error| error.to_string())?;
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|error| error.to_string())?;
     let mut request = ferryx_hub::checkpoint::ExportRequest::new(
         hub_dir(launch),
         machine_id,
@@ -319,14 +349,26 @@ pub(crate) async fn lease_machine_id() -> String {
 /// `Released` ack from the relay hands the supervisor away; a failed export or a refused /
 /// unanswered release restarts the generation, and the lease client keeps holding (role,
 /// renewals and auto-acquire untouched). Returns the final checkpoint id.
-pub async fn release_supervisor_to(target: &str) -> Result<Option<String>, crate::supervisor_checkpoint::MoveError> {
+pub async fn release_supervisor_to(
+    target: &str,
+) -> Result<Option<String>, crate::supervisor_checkpoint::MoveError> {
     ensure_open().await;
     use crate::supervisor_checkpoint::MoveError;
-    let (Some(handle), Some(launch), Some((_, running))) = (lease_handle(), supervisor_launch(), supervisor_view()) else {
-        return Err(MoveError::new(503, "SUPERVISOR_UNAVAILABLE", "the supervisor hub is not open in this daemon"));
+    let (Some(handle), Some(launch), Some((_, running))) =
+        (lease_handle(), supervisor_launch(), supervisor_view())
+    else {
+        return Err(MoveError::new(
+            503,
+            "SUPERVISOR_UNAVAILABLE",
+            "the supervisor hub is not open in this daemon",
+        ));
     };
     if !handle.is_holder_now() {
-        return Err(MoveError::new(409, crate::supervisor_checkpoint::SUPERVISOR_STANDBY, "this machine does not run the supervisor"));
+        return Err(MoveError::new(
+            409,
+            crate::supervisor_checkpoint::SUPERVISOR_STANDBY,
+            "this machine does not run the supervisor",
+        ));
     }
     let (handle, launch) = (&handle, &launch);
     let id = release_generation_to(
@@ -373,7 +415,11 @@ where
             if release().await {
                 return Ok(id);
             }
-            MoveError::new(503, "SUPERVISOR_UNAVAILABLE", "the relay did not release the supervisor lease")
+            MoveError::new(
+                503,
+                "SUPERVISOR_UNAVAILABLE",
+                "the relay did not release the supervisor lease",
+            )
         }
         Err(error) => MoveError::new(500, "CHECKPOINT_EXPORT_FAILED", error),
     };
@@ -397,7 +443,9 @@ pub(super) const FIRST_PUBLISH_RETRY: std::time::Duration = std::time::Duration:
 /// published no checkpoint naming a supervisor identity: [`FIRST_PUBLISH_RETRY`], doubling
 /// with each further such attempt, up to `cap`.
 pub(super) fn first_publish_retry(failed: u32, cap: std::time::Duration) -> std::time::Duration {
-    let factor = 1u32.checked_shl(failed.saturating_sub(1)).unwrap_or(u32::MAX);
+    let factor = 1u32
+        .checked_shl(failed.saturating_sub(1))
+        .unwrap_or(u32::MAX);
     FIRST_PUBLISH_RETRY.saturating_mul(factor).min(cap)
 }
 
@@ -456,8 +504,9 @@ pub(super) fn spawn_checkpoint_publisher() -> tokio::task::JoinHandle<()> {
             let handle = lease_handle();
             // Subscribed before the role is read, so a grant from here on wakes the loop.
             let mut roles = handle.as_ref().map(|handle| handle.subscribe());
-            let leased_holder =
-                handle.as_ref().is_some_and(|handle| handle.current_fence() > 0 && handle.is_holder_now());
+            let leased_holder = handle
+                .as_ref()
+                .is_some_and(|handle| handle.current_fence() > 0 && handle.is_holder_now());
             if !leased_holder {
                 hold_unpublished = true;
                 unnamed_publishes = 0;
@@ -480,7 +529,10 @@ pub(super) fn spawn_checkpoint_publisher() -> tokio::task::JoinHandle<()> {
             // looks again soon (a promotion still importing, a supervisor not set up yet), and
             // a tick only wakes it: the publish at the loop top is the one export per wake.
             let first_pending = leased_holder && hold_unpublished;
-            let first_retry = first_publish_retry(unnamed_publishes, crate::supervisor_checkpoint::PUBLISH_EVERY);
+            let first_retry = first_publish_retry(
+                unnamed_publishes,
+                crate::supervisor_checkpoint::PUBLISH_EVERY,
+            );
             tokio::select! {
                 _ = ticks.tick() => {
                     if first_pending {
@@ -491,7 +543,9 @@ pub(super) fn spawn_checkpoint_publisher() -> tokio::task::JoinHandle<()> {
                 () = tokio::time::sleep(first_retry), if first_pending => continue,
             }
             let holder = lease_handle().is_some_and(|handle| handle.is_holder_now());
-            let Some(launch) = supervisor_launch() else { continue };
+            let Some(launch) = supervisor_launch() else {
+                continue;
+            };
             if holder {
                 publish_for_hold(&launch, &mut hold_unpublished, &mut unnamed_publishes).await;
             } else {

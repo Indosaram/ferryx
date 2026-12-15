@@ -30,9 +30,9 @@ pub fn evaluate_result(result: &Value) -> Result<String, BrowserError> {
             .unwrap_or("page script threw");
         return Err(BrowserError::AutomationFailed(text.to_string()));
     }
-    let remote = result
-        .get("result")
-        .ok_or_else(|| BrowserError::AutomationFailed("Runtime.evaluate returned no result".into()))?;
+    let remote = result.get("result").ok_or_else(|| {
+        BrowserError::AutomationFailed("Runtime.evaluate returned no result".into())
+    })?;
     if remote.get("type").and_then(Value::as_str) == Some("undefined") {
         return Ok("undefined".into());
     }
@@ -45,7 +45,8 @@ pub fn evaluate_result(result: &Value) -> Result<String, BrowserError> {
 
 /// Whether a DevTools failure means the evaluation context is gone (the page navigated).
 pub fn is_lost_context(message: &str) -> bool {
-    message.contains("Cannot find context with specified id") || message.contains("Execution context was destroyed")
+    message.contains("Cannot find context with specified id")
+        || message.contains("Execution context was destroyed")
 }
 
 /// The `Input.dispatchMouseEvent` calls of one trusted left click at a viewport point:
@@ -92,15 +93,27 @@ pub fn key_events(keypress: &crate::ipc::browser::ParsedKeypress) -> Vec<Value> 
         "PageUp" => (33, None),
         "PageDown" => (34, None),
         single => {
-            let upper = single.chars().next().map(|c| c.to_ascii_uppercase()).unwrap_or(' ');
-            let code = if upper.is_ascii_alphanumeric() { u32::from(upper) } else { 0 };
+            let upper = single
+                .chars()
+                .next()
+                .map(|c| c.to_ascii_uppercase())
+                .unwrap_or(' ');
+            let code = if upper.is_ascii_alphanumeric() {
+                u32::from(upper)
+            } else {
+                0
+            };
             (code, Some(single.to_string()))
         }
     };
     // A shortcut (Control/Meta held) types nothing; the page sees only the key.
     let text = text.filter(|_| !keypress.ctrl_key && !keypress.meta_key);
     let modifiers = modifiers(keypress);
-    let down_type = if text.is_some() { "keyDown" } else { "rawKeyDown" };
+    let down_type = if text.is_some() {
+        "keyDown"
+    } else {
+        "rawKeyDown"
+    };
     let mut down = json!({
         "type": down_type,
         "key": keypress.key,
@@ -128,10 +141,9 @@ pub fn screenshot_params() -> Value {
 /// Decodes a `Page.captureScreenshot` result into PNG bytes and their pixel size.
 pub fn screenshot_png(result: &Value) -> Result<(Vec<u8>, u32, u32), BrowserError> {
     use base64::Engine as _;
-    let data = result
-        .get("data")
-        .and_then(Value::as_str)
-        .ok_or_else(|| BrowserError::AutomationFailed("Page.captureScreenshot returned no data".into()))?;
+    let data = result.get("data").and_then(Value::as_str).ok_or_else(|| {
+        BrowserError::AutomationFailed("Page.captureScreenshot returned no data".into())
+    })?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data)
         .map_err(|error| BrowserError::AutomationFailed(format!("screenshot data: {error}")))?;
@@ -162,16 +174,27 @@ mod tests {
             evaluate_result(&json!({"result": {"type": "string", "value": "{\"a\":1}"}})).unwrap(),
             "\"{\\\"a\\\":1}\""
         );
-        assert_eq!(evaluate_result(&json!({"result": {"type": "boolean", "value": true}})).unwrap(), "true");
-        assert_eq!(evaluate_result(&json!({"result": {"type": "undefined"}})).unwrap(), "undefined");
-        assert_eq!(evaluate_result(&json!({"result": {"type": "object", "subtype": "node"}})).unwrap(), "null");
+        assert_eq!(
+            evaluate_result(&json!({"result": {"type": "boolean", "value": true}})).unwrap(),
+            "true"
+        );
+        assert_eq!(
+            evaluate_result(&json!({"result": {"type": "undefined"}})).unwrap(),
+            "undefined"
+        );
+        assert_eq!(
+            evaluate_result(&json!({"result": {"type": "object", "subtype": "node"}})).unwrap(),
+            "null"
+        );
         let thrown = json!({
             "result": {"type": "object"},
             "exceptionDetails": {"text": "Uncaught", "exception": {"description": "Error: element disappeared"}}
         });
         assert_eq!(
             evaluate_result(&thrown),
-            Err(BrowserError::AutomationFailed("Error: element disappeared".into()))
+            Err(BrowserError::AutomationFailed(
+                "Error: element disappeared".into()
+            ))
         );
         assert!(evaluate_result(&json!({})).is_err());
         assert_eq!(evaluate_params("1 + 1")["returnByValue"], true);
@@ -179,11 +202,27 @@ mod tests {
 
     #[test]
     fn a_click_is_a_move_then_press_and_release_and_a_lost_context_is_recognized() {
-        assert!(is_lost_context("Runtime.evaluate: Cannot find context with specified id"));
-        assert!(!is_lost_context("Runtime.evaluate timed out in the Chromium engine"));
+        assert!(is_lost_context(
+            "Runtime.evaluate: Cannot find context with specified id"
+        ));
+        assert!(!is_lost_context(
+            "Runtime.evaluate timed out in the Chromium engine"
+        ));
         let events = mouse_click_events(10.5, 20.0, 2);
-        let kinds: Vec<&str> = events.iter().map(|event| event["type"].as_str().unwrap()).collect();
-        assert_eq!(kinds, ["mouseMoved", "mousePressed", "mouseReleased", "mousePressed", "mouseReleased"]);
+        let kinds: Vec<&str> = events
+            .iter()
+            .map(|event| event["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "mouseMoved",
+                "mousePressed",
+                "mouseReleased",
+                "mousePressed",
+                "mouseReleased"
+            ]
+        );
         assert_eq!(events[3]["clickCount"], 2);
         assert_eq!(events[1]["x"], 10.5);
     }

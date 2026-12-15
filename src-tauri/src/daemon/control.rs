@@ -71,7 +71,9 @@ pub enum ControlRequest {
         confirm_live_sessions: u32,
     },
     /// An op this revision does not know; answered with UNSUPPORTED_OP.
-    Unsupported { op: String },
+    Unsupported {
+        op: String,
+    },
 }
 
 impl ControlRequest {
@@ -152,7 +154,9 @@ pub enum ControlReply {
     /// RequestUpgrade accepted: { ok: true, accepted: true }.
     UpgradeAccepted,
     /// RetireWhenIdle / Shutdown accepted: { ok: true, live }.
-    Live { live: u32 },
+    Live {
+        live: u32,
+    },
     Failed(ControlFailure),
 }
 
@@ -198,7 +202,8 @@ pub(crate) fn parse_object(line: &str) -> Result<Map<String, Value>, ControlWire
 }
 
 fn from_map<T: for<'de> Deserialize<'de>>(map: Map<String, Value>) -> Result<T, ControlWireError> {
-    serde_json::from_value(Value::Object(map)).map_err(|e| ControlWireError::BadField(e.to_string()))
+    serde_json::from_value(Value::Object(map))
+        .map_err(|e| ControlWireError::BadField(e.to_string()))
 }
 
 /// Encodes a request as one JSON object (no trailing newline).
@@ -211,10 +216,16 @@ pub fn encode_request(request: &ControlRequest) -> Value {
             staged_executable,
             generation_key,
         } => {
-            map.insert("staged_executable".into(), Value::from(staged_executable.clone()));
+            map.insert(
+                "staged_executable".into(),
+                Value::from(staged_executable.clone()),
+            );
             map.insert(
                 "generation_key".into(),
-                generation_key.clone().map(Value::from).unwrap_or(Value::Null),
+                generation_key
+                    .clone()
+                    .map(Value::from)
+                    .unwrap_or(Value::Null),
             );
         }
         ControlRequest::Shutdown {
@@ -314,7 +325,11 @@ pub fn decode_reply(op: &str, line: &str) -> Result<ControlReply, ControlWireErr
             let body: LiveBody = from_map(map)?;
             ControlReply::Live { live: body.live }
         }
-        other => return Err(ControlWireError::BadField(format!("reply to unknown op {other}"))),
+        other => {
+            return Err(ControlWireError::BadField(format!(
+                "reply to unknown op {other}"
+            )))
+        }
     })
 }
 
@@ -399,7 +414,12 @@ pub fn decide_retire_when_idle(status: OwnerStatus) -> RetireDecision {
 
 /// The retirement predicate for Retiring (and Draining): nothing live, nothing being spawned,
 /// no request in flight.
-pub fn retirement_ready(status: OwnerStatus, live: usize, spawn_owners: usize, in_flight: usize) -> bool {
+pub fn retirement_ready(
+    status: OwnerStatus,
+    live: usize,
+    spawn_owners: usize,
+    in_flight: usize,
+) -> bool {
     matches!(status, OwnerStatus::Retiring | OwnerStatus::Draining)
         && live == 0
         && spawn_owners == 0
@@ -549,7 +569,10 @@ mod tests {
             ops_seen.push(op.to_string());
         }
         for op in FROZEN_OPS {
-            assert!(ops_seen.iter().any(|seen| seen == op), "fixture covers {op}");
+            assert!(
+                ops_seen.iter().any(|seen| seen == op),
+                "fixture covers {op}"
+            );
         }
     }
 
@@ -606,7 +629,10 @@ mod tests {
             Err(ControlWireError::BadField(_))
         ));
         assert_eq!(decode_request("[1]"), Err(ControlWireError::NotAnObject));
-        assert_eq!(decode_request("not json"), Err(ControlWireError::NotAnObject));
+        assert_eq!(
+            decode_request("not json"),
+            Err(ControlWireError::NotAnObject)
+        );
         assert!(matches!(
             decode_request(r#"{"control":1,"op":"Shutdown"}"#),
             Err(ControlWireError::BadField(_))
@@ -645,7 +671,11 @@ mod tests {
 
     #[test]
     fn shutdown_and_retire_on_draining_daemon_change_nothing() {
-        for status in [OwnerStatus::Draining, OwnerStatus::Prepared, OwnerStatus::Retired] {
+        for status in [
+            OwnerStatus::Draining,
+            OwnerStatus::Prepared,
+            OwnerStatus::Retired,
+        ] {
             assert_eq!(
                 decide_shutdown(status, 0, 0, 0),
                 ShutdownDecision::Refuse(CODE_NOT_ACTIVE_OWNER)

@@ -780,7 +780,8 @@ mod vt {
     pub use objc2_video_toolbox::{
         kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
         kVTCompressionPropertyKey_DataRateLimits, kVTCompressionPropertyKey_ExpectedFrameRate,
-        kVTCompressionPropertyKey_MaxFrameDelayCount, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+        kVTCompressionPropertyKey_MaxFrameDelayCount,
+        kVTCompressionPropertyKey_MaxKeyFrameInterval,
         kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
         kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
         kVTEncodeFrameOptionKey_ForceKeyFrame, kVTProfileLevel_H264_Main_AutoLevel,
@@ -859,16 +860,15 @@ unsafe extern "C-unwind" fn compression_output(
         callback_at: now,
         encode_started_at: now,
     });
-    let result = unsafe { sample_to_avcc(state, sample) }.map(|(data, is_key_frame)| {
-        EncodedFrame {
+    let result =
+        unsafe { sample_to_avcc(state, sample) }.map(|(data, is_key_frame)| EncodedFrame {
             data,
             is_key_frame,
             capture_at: timing.captured_at,
             callback_at: timing.callback_at,
             encode_started_at: timing.encode_started_at,
             encode_completed_at: now,
-        }
-    });
+        });
     state.push(result);
 }
 
@@ -1044,7 +1044,11 @@ impl Session {
         unsafe { vt::VTSessionSetProperty(session, key, Some(value)) }
     }
 
-    fn configure(&self, config: EncoderConfig, options: &EncoderOptions) -> Result<(), EncodeError> {
+    fn configure(
+        &self,
+        config: EncoderConfig,
+        options: &EncoderOptions,
+    ) -> Result<(), EncodeError> {
         let yes: &vt::CFType = vt::CFBoolean::new(true).as_ref();
         let no: &vt::CFType = vt::CFBoolean::new(false).as_ref();
         let profile: &vt::CFString = unsafe {
@@ -1073,7 +1077,10 @@ impl Session {
         }
         // Speed hints that older encoders do not know; never fatal.
         unsafe {
-            self.set(vt::kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, yes);
+            self.set(
+                vt::kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                yes,
+            );
             self.set(vt::kVTCompressionPropertyKey_MaxFrameDelayCount, &zero);
         }
         self.set_bitrate(config.bitrate)
@@ -1084,12 +1091,7 @@ impl Session {
         let bytes = vt::CFNumber::new_i64(i64::from(bitrate / 8));
         let seconds = vt::CFNumber::new_f64(1.0);
         let limits = vt::CFArray::<vt::CFNumber>::from_retained_objects(&[bytes, seconds]);
-        let status = unsafe {
-            self.set(
-                vt::kVTCompressionPropertyKey_AverageBitRate,
-                &average,
-            )
-        };
+        let status = unsafe { self.set(vt::kVTCompressionPropertyKey_AverageBitRate, &average) };
         if status != 0 {
             return Err(EncodeError::VideoToolbox(status));
         }
@@ -1121,7 +1123,9 @@ impl Session {
                 image,
                 vt::CMTime::new(pts, fps.max(1) as i32),
                 vt::kCMTimeInvalid,
-                properties.as_deref().map(|dictionary| dictionary.as_opaque()),
+                properties
+                    .as_deref()
+                    .map(|dictionary| dictionary.as_opaque()),
                 refcon.cast(),
                 std::ptr::null_mut(),
             )
@@ -1250,7 +1254,12 @@ impl EncoderWorker {
 
     /// Routes callback wake-ups to the worker's command channel.
     fn set_wake(&self, wake: SyncSender<Command>) {
-        *self.session.state.wake.lock().expect("callback wake poisoned") = Some(wake);
+        *self
+            .session
+            .state
+            .wake
+            .lock()
+            .expect("callback wake poisoned") = Some(wake);
     }
 
     fn encode(&mut self, input: FrameInput) -> Result<Vec<EncodedFrame>, EncodeError> {
@@ -1273,7 +1282,13 @@ impl EncoderWorker {
             // failing the worker. The fresh session forces a keyframe so the
             // client receives parameter sets for the new size. Packets the old
             // session still owes go out first, in order.
-            let wake = self.session.state.wake.lock().expect("callback wake poisoned").clone();
+            let wake = self
+                .session
+                .state
+                .wake
+                .lock()
+                .expect("callback wake poisoned")
+                .clone();
             let fresh = EncoderWorker::new_waking(
                 EncoderConfig {
                     width,
@@ -1942,7 +1957,9 @@ mod tests {
         let (encoder, receiver) =
             VideoToolboxEncoder::start_with(EncoderConfig::compatibility(640, 360, 60), options)
                 .expect("surface encoder opens");
-        encode_one(&encoder, &receiver, || FrameInput::Surface(nv12_surface(640, 360)));
+        encode_one(&encoder, &receiver, || {
+            FrameInput::Surface(nv12_surface(640, 360))
+        });
         while receiver.try_recv().is_ok() {}
         // When exactly one more picture is submitted and nothing follows it,
         let submitted = Instant::now();
