@@ -101,6 +101,7 @@ const ROUTES: &[RouteEntry] = &[
     route("POST", "/api/v1/workspace/selection", Device, "Request a desktop workspace selection (alias)."),
     route("POST", "/api/v1/workspace/paste-upload", Device, "Upload pasted content to the host."),
     route("POST", "/api/v1/workspace/file-read", Device, "Read one byte range of a host file."),
+    route("POST", "/api/v1/workspace/worktree-file-read", Device, "Read one file inside a session's worktree, read-only and jailed to it."),
     route("POST", "/api/v1/workspace/file-write", Device, "Write one byte range of a host file."),
     route("POST", "/api/v1/workspace/file-list", Device, "List one page of a host directory."),
     route("POST", "/api/v1/workspace/file-mkdir", Device, "Create a host directory."),
