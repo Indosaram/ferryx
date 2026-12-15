@@ -735,20 +735,21 @@ pub async fn agent_memory_block(
     .await
 }
 
-/// How long a session start waits for each read of the project picture.
+/// How long a session start waits for the project picture, both measured from the start of
+/// the request.
 #[derive(Clone, Copy)]
 struct PictureBudget {
-    /// The fleet read, which overlaps the git identity read; past it the picture carries the
-    /// record lines only.
+    /// One deadline for the whole picture: the record gate, the git identity, the fleet and the
+    /// record read all end by it; past it there is no picture.
+    whole: std::time::Duration,
+    /// The fleet read's earlier cut-off (never later than `whole`), so a slow fleet leaves the
+    /// record read time to serve the record lines alone.
     fleet: std::time::Duration,
-    /// The git identity read (when only the picture needs it) and the record read, each; past
-    /// either there is no picture.
-    reads: std::time::Duration,
 }
 
 const PICTURE_BUDGET: PictureBudget = PictureBudget {
-    fleet: std::time::Duration::from_millis(200),
-    reads: std::time::Duration::from_millis(200),
+    whole: std::time::Duration::from_millis(200),
+    fleet: std::time::Duration::from_millis(150),
 };
 
 /// The fleet read a project picture lists the project's sessions from.
@@ -762,7 +763,8 @@ type PictureFleet<'a> = std::pin::Pin<
 
 /// [`agent_memory_block`] read from `pool`. `asking` is the session the block is for, left out
 /// of the picture's session lines. `fleet` is the running hub's fleet read, `None` for
-/// a parked hub, whose picture then carries the record only. Its reads are bounded by `budget`.
+/// a parked hub, whose picture then carries the record only. The picture's reads share one
+/// deadline, `budget.whole` from the call; the owner notes keep waiting as they always have.
 async fn memory_block_on(
     pool: &ferryx_hub::goals::SqlitePool,
     cwd: String,
@@ -771,21 +773,32 @@ async fn memory_block_on(
     budget: PictureBudget,
 ) -> Option<String> {
     use ferryx_hub::supervisor::project_memory;
+    let start = tokio::time::Instant::now();
+    let deadline = start + budget.whole;
+    let fleet_deadline = start + budget.fleet.min(budget.whole);
     let notes_on = project_memory::any_injection_enabled(pool)
         .await
         .unwrap_or(false);
     // Nothing is switched on and no project has a record entry (the default): no git call per
-    // session start.
-    if !notes_on && !project_memory::any_open_record(pool).await.unwrap_or(false) {
-        return None;
+    // session start. Only the picture needs this read, so it counts against its deadline.
+    if !notes_on {
+        match tokio::time::timeout_at(deadline, project_memory::any_open_record(pool)).await {
+            Ok(Ok(true)) => {}
+            Ok(_) => return None,
+            Err(_) => {
+                tracing::warn!("project picture record gate read timed out");
+                return None;
+            }
+        }
     }
     let identity = async {
         let read = crate::ipc::run_blocking(move || Ok(repo_identity_of_dir(&cwd)));
         if notes_on {
-            // The owner notes need the identity too and have always waited for it.
+            // The owner notes need the identity too and have always waited for it; the picture
+            // checks its deadline once the identity is in.
             return read.await.ok().flatten();
         }
-        match tokio::time::timeout(budget.reads, read).await {
+        match tokio::time::timeout_at(deadline, read).await {
             Ok(identity) => identity.ok().flatten(),
             Err(_) => {
                 tracing::warn!("project picture git identity read timed out");
@@ -795,7 +808,7 @@ async fn memory_block_on(
     };
     let fleet = async {
         let fleet = fleet?;
-        match tokio::time::timeout(budget.fleet, fleet).await {
+        match tokio::time::timeout_at(fleet_deadline, fleet).await {
             Ok(sessions) => Some(sessions),
             Err(_) => {
                 tracing::warn!("project picture fleet read timed out; record lines only");
@@ -805,7 +818,10 @@ async fn memory_block_on(
     };
     let (identity, fleet) = tokio::join!(identity, fleet);
     let identity = identity?;
-    let notes = if notes_on {
+    let notes = async {
+        if !notes_on {
+            return None;
+        }
         match project_memory::agent_memory_block(pool, &identity).await {
             Ok(block) => block,
             Err(error) => {
@@ -813,22 +829,29 @@ async fn memory_block_on(
                 None
             }
         }
-    } else {
-        None
     };
-    let picture =
-        project_memory::session_project_picture(pool, &identity, fleet.as_deref(), asking);
-    let picture = match tokio::time::timeout(budget.reads, picture).await {
-        Ok(Ok(picture)) => picture,
-        Ok(Err(error)) => {
-            tracing::warn!(code = error.code(), "project picture was not read");
-            None
+    let picture = async {
+        // A record read that starts past the deadline is not started at all, however fast it
+        // might be.
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!("project picture deadline passed before the record read");
+            return None;
         }
-        Err(_) => {
-            tracing::warn!("project picture record read timed out");
-            None
+        let read =
+            project_memory::session_project_picture(pool, &identity, fleet.as_deref(), asking);
+        match tokio::time::timeout_at(deadline, read).await {
+            Ok(Ok(picture)) => picture,
+            Ok(Err(error)) => {
+                tracing::warn!(code = error.code(), "project picture was not read");
+                None
+            }
+            Err(_) => {
+                tracing::warn!("project picture record read timed out");
+                None
+            }
         }
     };
+    let (notes, picture) = tokio::join!(notes, picture);
     match (notes, picture) {
         (Some(notes), Some(picture)) => Some(format!("{notes}\n\n{picture}")),
         (notes, picture) => notes.or(picture),
@@ -1790,8 +1813,8 @@ mod tests {
 
     /// A picture budget no test run reaches: the reads finish however loaded the host is.
     const RELAXED_PICTURE_BOUND: PictureBudget = PictureBudget {
+        whole: std::time::Duration::from_secs(60),
         fleet: std::time::Duration::from_secs(60),
-        reads: std::time::Duration::from_secs(60),
     };
 
     /// A supervised project P checked out at `repo` on this computer and at [`MAC_B_P`] on the
@@ -1943,21 +1966,26 @@ mod tests {
         eprintln!("QA-PICTURE-BEGIN\n{running}\nQA-PICTURE-END");
     }
 
-    /// A fleet read that does not finish within its budget drops only the session lines: the
-    /// session still gets the record. The read never finishes, so the outcome does not depend on
-    /// how long the budget is.
+    /// A fleet read that does not finish by its cut-off drops only the session lines: the
+    /// session still gets the record. One that holds the picture up to its whole deadline leaves
+    /// no picture at all, because the record read gets no time of its own past that deadline.
+    /// The fleet read never finishes, so neither outcome depends on how long it takes.
     #[tokio::test]
     async fn a_slow_fleet_read_still_serves_the_record_lines() {
         let temp = tempfile::tempdir().unwrap();
         let repo = git_repo_with_origin(temp.path(), "p", "https://github.com/example/p.git");
         let pool = picture_fixture(&repo, &["CI is red on main".to_owned()]).await;
+        let dir = repo.to_string_lossy().into_owned();
+        let pending = || -> PictureFleet<'static> {
+            Box::pin(std::future::pending::<
+                Vec<ferryx_hub::supervisor::panel_contract::FleetSession>,
+            >())
+        };
         let picture = memory_block_on(
             &pool,
-            repo.to_string_lossy().into_owned(),
+            dir.clone(),
             None,
-            Some(Box::pin(std::future::pending::<
-                Vec<ferryx_hub::supervisor::panel_contract::FleetSession>,
-            >())),
+            Some(pending()),
             PictureBudget {
                 fleet: std::time::Duration::ZERO,
                 ..RELAXED_PICTURE_BOUND
@@ -1970,6 +1998,25 @@ mod tests {
             !picture.contains(ferryx_hub::supervisor::project_memory::SESSION_PICTURE_SESSIONS),
             "{picture}"
         );
+
+        // The fleet runs to the whole deadline. Two seconds is far more than the gate, git and
+        // record reads above take, so a record read with a budget of its own would serve the
+        // record; the shared deadline leaves nothing.
+        let whole = std::time::Duration::from_secs(2);
+        let started = tokio::time::Instant::now();
+        let picture = memory_block_on(
+            &pool,
+            dir,
+            None,
+            Some(pending()),
+            PictureBudget {
+                whole,
+                fleet: RELAXED_PICTURE_BOUND.fleet,
+            },
+        )
+        .await;
+        assert_eq!(picture, None, "the record read is past the deadline");
+        assert!(started.elapsed() >= whole, "the fleet was cut at the deadline");
     }
 
     /// A session on this computer working in `cwd`.
