@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use super::history_parse::{
-    reference_bounded_tool_input, reference_native_model, reference_native_patch_body,
+    reference_bounded_tool_input, reference_native_model,
     reference_timestamp, reference_tool_input, reference_tool_summary, reference_usage_from_object,
     ReferenceTurnLog,
 };
@@ -175,9 +175,6 @@ pub fn parse_crush_projection(text: &str) -> Vec<ReferenceTurn> {
                             );
                             if let Some(raw) = data.get("status").and_then(Value::as_str) {
                                 log.tool_status(key, raw);
-                            }
-                            if let Some(body) = reference_native_patch_body(name, &payload) {
-                                log.push_diff(at, &body);
                             }
                         }
                         _ => {}
@@ -360,6 +357,6 @@ mod tests {
         assert!(turns[0].meta.is_none());
         let ReferencePart::Tool { status, .. } = &turns[1].parts[0] else { panic!("{:?}", turns[1].parts) };
         assert_eq!(*status, Some(crate::remote::reference_chat::types::ReferenceToolStatus::Cancelled));
-        assert!(turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })));
+        assert!(!turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })), "diff parts are retired");
     }
 }

@@ -331,13 +331,14 @@ pub struct ModelPreferencesBody {
     pub scoped_models: Option<Vec<String>>,
 }
 
-/// One change inside a [`PartKind::FileChange`].
+/// One change inside a [`PartKind::FileChange`]: which file and how, never the diff text. Diff
+/// rendering is retired; a journal row written before that still carries a `diff` field, which
+/// deserialization ignores, so old rows replay and re-serialize without it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileChangeEntry {
     pub path: String,
     pub kind: String,
-    pub diff: String,
 }
 
 /// A tool call's lifecycle status, as the provider reported it.
@@ -590,6 +591,21 @@ mod tests {
             serde_json::from_str::<PermissionMode>("\"auto-accept-edits\"").unwrap(),
             PermissionMode::AutoAcceptEdits
         );
+    }
+
+    #[test]
+    fn an_old_file_change_row_with_a_diff_replays_without_it() {
+        let row = serde_json::json!({
+            "type": "fileChange",
+            "id": "f1",
+            "status": "completed",
+            "changes": [{"path": "a.rs", "kind": "update", "diff": "- a\n+ b"}]
+        });
+        let part: PartKind = serde_json::from_value(row).expect("an old journal row still decodes");
+        let PartKind::FileChange { changes, .. } = &part else { panic!("{part:?}") };
+        assert_eq!(changes, &vec![FileChangeEntry { path: "a.rs".into(), kind: "update".into() }]);
+        let wire = serde_json::to_value(&part).unwrap();
+        assert_eq!(wire["changes"][0], serde_json::json!({"path": "a.rs", "kind": "update"}));
     }
 
     #[test]

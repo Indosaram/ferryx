@@ -58,7 +58,7 @@ use sha2::{Digest, Sha256};
 
 use super::types::{
     ReferenceHistoryParser, ReferenceImageRef, ReferenceNativeHistoryKind, ReferencePart,
-    ReferencePayloadRef, ReferenceSkillActivity, ReferenceSkillEvidence, ReferenceSkillStatus,
+    ReferenceSkillActivity, ReferenceSkillEvidence, ReferenceSkillStatus,
     ReferenceTaskStatus, ReferenceTextPhase, ReferenceTokenUsage, ReferenceToolStatus,
     ReferenceTurn, ReferenceTurnMeta,
     ReferenceTurnRole,
@@ -119,10 +119,10 @@ pub fn dispatch_reference_history(
 // Native work fields (T13). Filled only from provider records, never from prose.
 // ---------------------------------------------------------------------------------------
 
-/// A native patch body longer than this is not inlined. The diff part keeps a payload ref only.
-pub(crate) const REFERENCE_NATIVE_DIFF_LIMIT: usize = 8 * 1024;
+/// A native patch body longer than this is not inlined into the tool input.
+const REFERENCE_NATIVE_DIFF_LIMIT: usize = 8 * 1024;
 
-pub(crate) const REFERENCE_PATCH_OMITTED: &str = "[native patch omitted; see diff payload ref]";
+pub(crate) const REFERENCE_PATCH_OMITTED: &str = "[native patch omitted: too large to show]";
 
 /// Map a provider's own lifecycle word. An unknown word is omitted, never guessed.
 ///
@@ -417,7 +417,7 @@ fn reference_patch_shaped(text: &str) -> bool {
 }
 
 /// The patch body a native edit/patch tool recorded. A tool name alone is not a diff.
-pub(crate) fn reference_native_patch_body(name: &str, payload: &Value) -> Option<String> {
+fn reference_native_patch_body(name: &str, payload: &Value) -> Option<String> {
     if !reference_is_native_edit_tool(name) {
         return None;
     }
@@ -459,26 +459,8 @@ pub(crate) fn reference_native_patch_body(name: &str, payload: &Value) -> Option
     .ok()
 }
 
-pub(crate) fn reference_diff_inline_allowed(body: &str) -> bool {
+fn reference_diff_inline_allowed(body: &str) -> bool {
     body.len() <= REFERENCE_NATIVE_DIFF_LIMIT
-}
-
-fn reference_sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// A diff part whose body is never inlined. Oversized payloads set `truncated` and carry no text.
-pub(crate) fn reference_diff_part(body: &str) -> ReferencePart {
-    let digest = reference_sha256_hex(body.as_bytes());
-    ReferencePart::Diff {
-        patch: ReferencePayloadRef {
-            r#ref: format!("payload:diff:{digest}"),
-            byte_length: body.len() as u64,
-            digest,
-            truncated: !reference_diff_inline_allowed(body),
-        },
-        id: None,
-    }
 }
 
 pub(crate) fn reference_bounded_tool_input(name: &str, payload: &Value, rendered: String) -> String {
@@ -693,16 +675,6 @@ impl ReferenceTurnLog {
             return;
         };
         reference_note_turn_meta(turn, kind, model, usage);
-    }
-
-    /// A native patch body. Oversized bodies are a payload ref only; the tool input must already
-    /// have been replaced by the caller.
-    pub(crate) fn push_diff(&mut self, at: Option<&str>, body: &str) {
-        if body.is_empty() {
-            return;
-        }
-        let index = self.assistant(at);
-        self.turns[index].parts.push(reference_diff_part(body));
     }
 
     /// The assembled turns; a turn with no parts is dropped.
@@ -1729,7 +1701,6 @@ impl CodexParser {
                         .unwrap_or_else(|_| "{}".to_string())
                 };
                 let payload_value = raw.cloned().unwrap_or(Value::Null);
-                let patch_body = reference_native_patch_body(name, &payload_value);
                 let input = reference_bounded_tool_input(name, &payload_value, rendered);
                 let skill = codex_read_call(name, &args);
                 let at = self.assistant(ts);
@@ -1755,9 +1726,6 @@ impl CodexParser {
                 }
                 if !call_id.is_empty() {
                     self.tools.insert(call_id.to_string(), (at, part));
-                }
-                if let Some(body) = patch_body {
-                    self.turns[at].parts.push(reference_diff_part(&body));
                 }
                 if let Some(raw_status) = payload.get("status").and_then(Value::as_str) {
                     if let Some(part) = self.turns[at].parts.get_mut(part) {
@@ -3603,17 +3571,7 @@ mod tests {
         };
         assert_eq!(*status, Some(ReferenceToolStatus::Failed));
         assert!(input.starts_with("*** Begin Patch"));
-        let ReferencePart::Diff { patch, .. } = assistant
-            .parts
-            .iter()
-            .find(|part| matches!(part, ReferencePart::Diff { .. }))
-            .expect("diff")
-        else {
-            unreachable!()
-        };
-        assert!(!patch.truncated);
-        assert!(patch.byte_length > 0);
-        assert!(!patch.r#ref.contains('/'));
+        assert!(!assistant.parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })), "diff parts are retired");
         let ReferencePart::Tool { status, .. } = assistant
             .parts
             .iter()
@@ -3651,17 +3609,8 @@ mod tests {
         };
         assert_eq!(input, REFERENCE_PATCH_OMITTED);
         assert!(!input.contains(&huge));
-        let ReferencePart::Diff { patch, .. } = assistant
-            .parts
-            .iter()
-            .find(|part| matches!(part, ReferencePart::Diff { .. }))
-            .expect("oversized diff")
-        else {
-            unreachable!()
-        };
-        assert!(patch.truncated);
-        assert!(patch.byte_length > REFERENCE_NATIVE_DIFF_LIMIT as u64);
-        assert_eq!(patch.digest.len(), 64);
+        // Diff parts are retired: the edit stays a tool part and no diff part is emitted.
+        assert!(!assistant.parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })));
         assert!(reference_native_tool_status("nope").is_none());
         assert!(reference_native_patch_body("Bash", &serde_json::json!({"old_string":"a","new_string":"b"})).is_none());
     }

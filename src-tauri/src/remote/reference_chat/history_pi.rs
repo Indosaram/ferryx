@@ -44,8 +44,8 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use super::history_parse::{
-    reference_assign_result_status, reference_diff_part, reference_native_model,
-    reference_native_patch_body, reference_native_tool_status, reference_note_turn_meta,
+    reference_assign_result_status, reference_native_model,
+    reference_native_tool_status, reference_note_turn_meta,
     reference_push_orphan_result, reference_stamp_tool_call, reference_usage_from_object,
 };
 use super::types::{
@@ -413,7 +413,6 @@ fn parse_pi_records(text: &str) -> Vec<ReferenceTurn> {
                             Some(intent) => intent.to_string(),
                             None => tool_summary(name, &arguments),
                         };
-                        let patch_body = reference_native_patch_body(name, &arguments);
                         let part_index = turns[turn_index].parts.len();
                         turns[turn_index].parts.push(ReferencePart::Tool {
                             name: name.to_string(),
@@ -435,9 +434,6 @@ fn parse_pi_records(text: &str) -> Vec<ReferenceTurn> {
                             pending.insert(id.to_string(), (turn_index, part_index));
                         } else if let Some(part) = turns[turn_index].parts.last_mut() {
                             reference_stamp_tool_call(part, "");
-                        }
-                        if let Some(body) = patch_body {
-                            turns[turn_index].parts.push(reference_diff_part(&body));
                         }
                     }
                 }
@@ -1612,6 +1608,6 @@ Style the badge.
         assert_eq!(turns[1].meta.as_ref().unwrap().usage.as_ref().unwrap().cache_read_tokens, Some(3));
         let ReferencePart::Tool { status, .. } = turns[1].parts.iter().find(|part| matches!(part, ReferencePart::Tool { .. })).unwrap() else { unreachable!() };
         assert_eq!(*status, Some(ReferenceToolStatus::Cancelled));
-        assert!(turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })));
+        assert!(!turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })), "diff parts are retired");
     }
 }

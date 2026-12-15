@@ -15,7 +15,7 @@
 use serde_json::Value;
 
 use super::history_parse::{
-    reference_bounded_tool_input, reference_native_model, reference_native_patch_body,
+    reference_bounded_tool_input, reference_native_model,
     reference_finalize_work_status, reference_tool_input, reference_tool_summary,
     reference_usage_from_object, ReferenceTurnLog,
 };
@@ -94,9 +94,6 @@ pub fn parse_copilot_transcript(text: &str) -> Vec<ReferenceTurn> {
                     );
                     if let Some(raw) = request.get("status").and_then(Value::as_str) {
                         log.tool_status(key, raw);
-                    }
-                    if let Some(body) = reference_native_patch_body(name, &payload) {
-                        log.push_diff(at, &body);
                     }
                 }
                 log.annotate_role(

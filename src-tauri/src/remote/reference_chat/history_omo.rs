@@ -37,7 +37,7 @@ use serde_json::{json, Map, Value};
 
 use super::history_parse::{
     reference_apply_native_tool_status, reference_assign_result_status, reference_bounded_tool_input,
-    reference_diff_part, reference_native_model, reference_native_patch_body, reference_native_tool_status,
+    reference_native_model, reference_native_tool_status,
     reference_finalize_work_status, reference_native_task_status, reference_note_turn_meta,
     reference_parent_call_id, reference_push_orphan_result,
     reference_stamp_tool_call, reference_usage_from_object,
@@ -945,7 +945,6 @@ pub fn parse_omo_transcript(
                             };
                             let part_index = turns[turn_index].parts.len();
                             let rendered = serde_json::to_string_pretty(&input).unwrap_or_else(|_| input.to_string());
-                            let patch_body = reference_native_patch_body(name, &input);
                             turns[turn_index].parts.push(ReferencePart::Tool {
                                 name: name.to_string(),
                                 summary: summary.chars().take(120).collect(),
@@ -974,9 +973,6 @@ pub fn parse_omo_transcript(
                                 if let Some(raw) = block.string("status") {
                                     reference_apply_native_tool_status(part, raw);
                                 }
-                            }
-                            if let Some(body) = patch_body {
-                                turns[turn_index].parts.push(reference_diff_part(&body));
                             }
                         }
                         // unsupported transcript parts are intentionally ignored
@@ -1720,7 +1716,7 @@ mod tests {
         assert_eq!(meta.usage.as_ref().unwrap().cache_write_tokens, Some(2));
         let ReferencePart::Tool { status, .. } = turns[1].parts.iter().find(|part| matches!(part, ReferencePart::Tool { .. })).unwrap() else { unreachable!() };
         assert_eq!(*status, Some(ReferenceToolStatus::Failed));
-        assert!(turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })));
+        assert!(!turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })), "diff parts are retired");
         let ReferencePart::TaskResult { tasks, .. } = turns.iter().find_map(|turn| turn.parts.iter().find(|part| matches!(part, ReferencePart::TaskResult { .. }))).unwrap() else { unreachable!() };
         assert_eq!(tasks[0].status, ReferenceTaskStatus::Cancelled);
         assert_eq!(tasks[0].parent_call_id.as_deref(), Some("call-parent"));

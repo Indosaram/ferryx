@@ -15,7 +15,6 @@ use super::history::{
     ReferenceHistoryLocation, ReferenceHistoryStream, REFERENCE_HISTORY_MAX_LIMIT,
     ReferenceHistoryIdentity, REFERENCE_HISTORY_MAX_PI_BYTES,
 };
-use super::history_parse::reference_native_patch_body;
 use super::types::{
     ReferenceNativeHistoryKind, ReferencePart, ReferencePayloadRef, ReferenceTurn,
 };
@@ -32,7 +31,18 @@ const WALK_DEPTH: usize = 12;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PayloadKind {
     Output,
+    /// Retired: no page issues a diff ref any more. Still parsed, so a ref an older page issued
+    /// is answered with [`REFERENCE_PAYLOAD_RETIRED_CODE`] instead of an unreadable-ref error.
     Diff,
+}
+
+/// Wire code of a payload ref whose kind is retired (diff). The route answers it with 404.
+pub const REFERENCE_PAYLOAD_RETIRED_CODE: &str = "PAYLOAD_RETIRED";
+
+/// Whether `raw` is a well-formed ref of a retired kind. An unreadable ref is not retired: it
+/// keeps its own `INVALID_REQUEST` refusal.
+pub fn reference_payload_ref_is_retired(raw: &str) -> bool {
+    decode_claim(raw).is_ok_and(|claim| claim.kind == PayloadKind::Diff)
 }
 
 impl PayloadKind {
@@ -247,21 +257,6 @@ fn record_output(found: &mut Vec<FoundBody>, call_id: Option<&str>, body: String
     });
 }
 
-fn record_diff(found: &mut Vec<FoundBody>, call_id: Option<&str>, body: String) {
-    if body.is_empty() {
-        return;
-    }
-    if found.iter().any(|held| held.kind == PayloadKind::Diff && held.body == body && held.call_id.as_deref() == call_id)
-    {
-        return;
-    }
-    found.push(FoundBody {
-        kind: PayloadKind::Diff,
-        call_id: call_id.map(str::to_string),
-        body,
-    });
-}
-
 fn walk_value(value: &Value, inherited_call: Option<&str>, depth: usize, found: &mut Vec<FoundBody>) {
     if depth > WALK_DEPTH {
         return;
@@ -292,18 +287,6 @@ fn walk_value(value: &Value, inherited_call: Option<&str>, depth: usize, found: 
     } else if call.is_some() {
         if let Some(body) = object.get("output").and_then(text_of) {
             record_output(found, call, body);
-        }
-    }
-    if let Some(name) = object.get("name").and_then(Value::as_str) {
-        if let Some(body) = reference_native_patch_body(name, &Value::Object(object.clone())) {
-            record_diff(found, call, body);
-        }
-        for key in ["input", "arguments", "patch"] {
-            if let Some(payload) = object.get(key) {
-                if let Some(body) = reference_native_patch_body(name, payload) {
-                    record_diff(found, call, body);
-                }
-            }
         }
     }
     for child in object.values() {
@@ -344,7 +327,7 @@ fn unique_text<'a>(bodies: &[&'a FoundBody]) -> Option<&'a str> {
 
 fn part_id_of(part: &ReferencePart) -> Option<&str> {
     match part {
-        ReferencePart::Tool { id, .. } | ReferencePart::Diff { id, .. } => id.as_deref(),
+        ReferencePart::Tool { id, .. } => id.as_deref(),
         _ => None,
     }
 }
@@ -361,88 +344,51 @@ pub(crate) fn bind_reference_payload_refs(generation: &str, bytes: &[u8], turns:
             continue;
         };
         for part in &mut turn.parts {
-            match part {
-                ReferencePart::Tool {
-                    id,
-                    call_id,
-                    output_ref,
-                    output_payload,
-                    ..
-                } => {
-                    if output_ref.is_none() {
-                        continue;
-                    }
-                    let Some(part_id) = id.clone().filter(|id| field_is_locator_safe(id, false)) else {
-                        continue;
-                    };
-                    let call = call_id
-                        .clone()
-                        .filter(|id| field_is_locator_safe(id, false))
-                        .or_else(|| output_ref.clone().filter(|id| field_is_locator_safe(id, false)));
-                    let Some(call) = call else {
-                        continue;
-                    };
-                    let matches: Vec<&FoundBody> = found
-                        .iter()
-                        .filter(|body| body.kind == PayloadKind::Output && body.call_id.as_deref() == Some(call.as_str()))
-                        .collect();
-                    let Some(body) = unique_text(&matches) else {
-                        continue;
-                    };
-                    let digest = sha256_hex(body.as_bytes());
-                    let claim = PayloadClaim {
-                        kind: PayloadKind::Output,
-                        generation: generation.to_string(),
-                        turn_id: turn_id.clone(),
-                        part_id,
-                        call_id: call,
-                        digest: digest.clone(),
-                    };
-                    **output_payload = Some(ReferencePayloadRef {
-                        r#ref: encode_claim(&claim),
-                        byte_length: body.len() as u64,
-                        digest,
-                        truncated: true,
-                    });
-                }
-                ReferencePart::Diff { id, patch } => {
-                    let Some(part_id) = id.clone().filter(|id| field_is_locator_safe(id, false)) else {
-                        continue;
-                    };
-                    if !field_is_locator_safe(&patch.digest, false) {
-                        continue;
-                    }
-                    let matches: Vec<&FoundBody> = found
-                        .iter()
-                        .filter(|body| {
-                            body.kind == PayloadKind::Diff && sha256_hex(body.body.as_bytes()) == patch.digest
-                        })
-                        .collect();
-                    let Some(body) = unique_text(&matches) else {
-                        continue;
-                    };
-                    let call_id = matches
-                        .iter()
-                        .filter_map(|body| body.call_id.clone())
-                        .collect::<Vec<_>>();
-                    let call_id = (call_id.len() == matches.len() && call_id.iter().all(|id| id == &call_id[0]))
-                        .then(|| call_id[0].clone())
-                        .filter(|id| field_is_locator_safe(id, false))
-                        .unwrap_or_default();
-                    let claim = PayloadClaim {
-                        kind: PayloadKind::Diff,
-                        generation: generation.to_string(),
-                        turn_id: turn_id.clone(),
-                        part_id,
-                        call_id,
-                        digest: patch.digest.clone(),
-                    };
-                    patch.r#ref = encode_claim(&claim);
-                    patch.byte_length = body.len() as u64;
-                    let _ = body;
-                }
-                _ => {}
+            let ReferencePart::Tool {
+                id,
+                call_id,
+                output_ref,
+                output_payload,
+                ..
+            } = part
+            else {
+                continue;
+            };
+            if output_ref.is_none() {
+                continue;
             }
+            let Some(part_id) = id.clone().filter(|id| field_is_locator_safe(id, false)) else {
+                continue;
+            };
+            let call = call_id
+                .clone()
+                .filter(|id| field_is_locator_safe(id, false))
+                .or_else(|| output_ref.clone().filter(|id| field_is_locator_safe(id, false)));
+            let Some(call) = call else {
+                continue;
+            };
+            let matches: Vec<&FoundBody> = found
+                .iter()
+                .filter(|body| body.kind == PayloadKind::Output && body.call_id.as_deref() == Some(call.as_str()))
+                .collect();
+            let Some(body) = unique_text(&matches) else {
+                continue;
+            };
+            let digest = sha256_hex(body.as_bytes());
+            let claim = PayloadClaim {
+                kind: PayloadKind::Output,
+                generation: generation.to_string(),
+                turn_id: turn_id.clone(),
+                part_id,
+                call_id: call,
+                digest: digest.clone(),
+            };
+            **output_payload = Some(ReferencePayloadRef {
+                r#ref: encode_claim(&claim),
+                byte_length: body.len() as u64,
+                digest,
+                truncated: true,
+            });
         }
     }
 }
@@ -518,7 +464,6 @@ pub(crate) fn resolve_reference_payload_from_bytes(
                         None => false,
                     }
                 }
-                (PayloadKind::Diff, ReferencePart::Diff { patch, .. }) => patch.digest == claim.digest,
                 _ => false,
             };
             if digest_ok {
@@ -597,6 +542,15 @@ pub fn read_and_resolve_reference_payload(
     resolve_reference_payload_from_bytes(stream, identity, start, &bytes, raw_ref)
 }
 
+/// A copy of an issued ref re-stamped with the retired diff kind, as a page from before diff
+/// parts were retired would have issued it.
+#[cfg(test)]
+pub(crate) fn reference_payload_ref_as_retired_diff(raw: &str) -> String {
+    let mut claim = decode_claim(raw).expect("issued payload ref");
+    claim.kind = PayloadKind::Diff;
+    encode_claim(&claim)
+}
+
 /// A copy of an issued ref whose part id is not in the transcript. Route tests use it to prove
 /// a missing part is `NOT_FOUND` rather than a guess.
 #[cfg(test)]
@@ -652,30 +606,22 @@ mod tests {
         )
     }
 
-    fn page_refs(stream_id: &str, bytes: &str) -> (String, String, String) {
+    fn page_refs(stream_id: &str, bytes: &str) -> (String, String) {
         let owner = target();
         let page = reference_history_page_from_bytes(&stream(&owner, stream_id), &identity(&owner), bytes.as_bytes(), 50, None)
             .expect("page");
         let mut output_ref = None;
-        let mut diff_ref = None;
         for turn in &page.turns {
             for part in &turn.parts {
-                match part {
-                    ReferencePart::Tool { output_payload, .. } => {
-                        if let Some(payload) = output_payload.as_ref() {
-                            output_ref = Some(payload.r#ref.clone());
-                        }
+                assert!(!matches!(part, ReferencePart::Diff { .. }), "diff parts are retired");
+                if let ReferencePart::Tool { output_payload, .. } = part {
+                    if let Some(payload) = output_payload.as_ref() {
+                        output_ref = Some(payload.r#ref.clone());
                     }
-                    ReferencePart::Diff { patch, .. } => diff_ref = Some(patch.r#ref.clone()),
-                    _ => {}
                 }
             }
         }
-        (
-            page.generation,
-            output_ref.expect("output payload ref"),
-            diff_ref.expect("diff payload ref"),
-        )
+        (page.generation, output_ref.expect("output payload ref"))
     }
 
     #[test]
@@ -683,23 +629,10 @@ mod tests {
         let bytes = transcript("show the log", &"x".repeat(4_100));
         let owner = target();
         let stream_id = "payload-unit-bound-ref";
-        let (_generation, output_ref, diff_ref) = page_refs(stream_id, &bytes);
+        let (_generation, output_ref) = page_refs(stream_id, &bytes);
         assert!(output_ref.starts_with(REF_PREFIX), "{output_ref}");
         assert!(!output_ref.contains('/'), "{output_ref}");
-        assert!(!diff_ref.contains('/'), "{diff_ref}");
-        let loaded = resolve_reference_payload_from_bytes(
-            &stream(&owner, stream_id),
-            &identity(&owner),
-            0,
-            bytes.as_bytes(),
-            &diff_ref,
-        )
-        .expect("diff body");
-        assert_eq!(loaded.status, "loaded");
-        assert_eq!(loaded.kind, "diff");
-        assert!(loaded.body.contains("*** Begin Patch"));
-        assert!(!loaded.truncated);
-        assert!(!loaded.body.contains("/Volumes") && !loaded.body.contains("transcript"));
+        assert!(!reference_payload_ref_is_retired(&output_ref));
         let output = resolve_reference_payload_from_bytes(
             &stream(&owner, stream_id),
             &identity(&owner),
@@ -711,6 +644,27 @@ mod tests {
         assert_eq!(output.status, "loaded");
         assert_eq!(output.body, "x".repeat(4_100));
         assert_eq!(output.byte_length, 4_100);
+        assert!(!output.body.contains("/Volumes") && !output.body.contains("transcript"));
+    }
+
+    #[test]
+    fn a_diff_ref_from_an_older_page_is_retired_and_resolves_nothing() {
+        let bytes = transcript("show the log", &"d".repeat(4_100));
+        let owner = target();
+        let stream_id = "payload-unit-retired-diff";
+        let (_generation, output_ref) = page_refs(stream_id, &bytes);
+        let diff_ref = reference_payload_ref_as_retired_diff(&output_ref);
+        assert!(reference_payload_ref_is_retired(&diff_ref));
+        assert!(!reference_payload_ref_is_retired("fp1.not-a-ref"));
+        let refused = resolve_reference_payload_from_bytes(
+            &stream(&owner, stream_id),
+            &identity(&owner),
+            0,
+            bytes.as_bytes(),
+            &diff_ref,
+        )
+        .expect_err("a diff ref names no part");
+        assert_eq!(refused.code, ScopeErrorCode::NotFound);
     }
 
     #[test]
@@ -718,7 +672,7 @@ mod tests {
         let bytes = transcript("show the log", &"y".repeat(4_100));
         let owner = target();
         let stream_id = "payload-unit-stale-missing";
-        let (generation, output_ref, _) = page_refs(stream_id, &bytes);
+        let (generation, output_ref) = page_refs(stream_id, &bytes);
         let claim = decode_claim(&output_ref).expect("claim");
         assert_eq!(claim.generation, generation);
         // Missing-part is the current generation. Resolve it before the rewrite: that
@@ -756,7 +710,7 @@ mod tests {
         let bytes = transcript("show the log", &huge);
         let owner = target();
         let stream_id = "payload-unit-oversize";
-        let (_generation, output_ref, _) = page_refs(stream_id, &bytes);
+        let (_generation, output_ref) = page_refs(stream_id, &bytes);
         let truncated = resolve_reference_payload_from_bytes(
             &stream(&owner, stream_id),
             &identity(&owner),

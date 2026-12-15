@@ -34,8 +34,8 @@ use regex::Regex;
 use serde_json::{Map, Value};
 
 use super::history_parse::{
-    reference_apply_native_tool_status, reference_diff_part,
-    reference_finalize_work_status, reference_native_model, reference_native_patch_body,
+    reference_apply_native_tool_status,
+    reference_finalize_work_status, reference_native_model,
     reference_note_turn_meta, reference_push_orphan_result, reference_stamp_tool_call,
     reference_stamp_tool_result, reference_usage_from_object,
 };
@@ -425,10 +425,6 @@ pub fn parse_claude_transcript_with_limit(text: &str, max_turns: usize) -> Vec<R
                             .get(turn_index)
                             .map(|turn| turn.parts.len().saturating_sub(1))
                             .unwrap_or(0);
-                        let patch_body = reference_native_patch_body(name, &raw_input);
-                        if let Some(body) = patch_body {
-                            push_part(&mut turns, turn_index, reference_diff_part(&body));
-                        }
                         pending.push((call_key, turn_index, part_index));
                     }
                     _ => {}
@@ -1620,7 +1616,7 @@ mod tests {
         assert_eq!(meta.usage.as_ref().unwrap().cache_write_tokens, Some(1));
         let ReferencePart::Tool { status, .. } = turns[1].parts.iter().find(|part| matches!(part, ReferencePart::Tool { name, .. } if name == "Edit")).unwrap() else { unreachable!() };
         assert_eq!(*status, Some(ReferenceToolStatus::Cancelled));
-        assert!(turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { patch, .. } if !patch.truncated)));
+        assert!(!turns[1].parts.iter().any(|part| matches!(part, ReferencePart::Diff { .. })), "diff parts are retired");
     }
 
     fn claude_tool_line(status: &str) -> String {

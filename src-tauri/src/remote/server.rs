@@ -10215,6 +10215,15 @@ async fn reference_chat_payload(
             "the payload request names no ref",
         );
     };
+    // Diff payloads are retired: a ref an older page issued is answered without a transcript read.
+    if reference_payload::reference_payload_ref_is_retired(&raw_ref) {
+        return machine_error_with_details(
+            StatusCode::NOT_FOUND,
+            reference_payload::REFERENCE_PAYLOAD_RETIRED_CODE,
+            "diff payloads are retired",
+            serde_json::Map::new(),
+        );
+    }
     if let (Some(named), Some(current)) = (
         read.identity.provider_session_id(),
         read.identity.agent_session_id.as_deref(),
