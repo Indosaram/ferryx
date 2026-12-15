@@ -4060,16 +4060,16 @@ mod tests {
             .unwrap();
         let lines = logged(pool.clone()).await;
         println!("hub_log after the 10-minute sweep: {lines:?}");
-        let foreign = ["GitHub", "paused", "gone"];
-        assert!(
-            !lines.iter().any(|line| foreign.iter().any(|word| line.contains(word))),
-            "only enabled cron jobs are swept: {lines:?}"
-        );
+        for line in &lines {
+            for word in ["GitHub", "paused", "gone"] {
+                assert!(!line.contains(word), "only enabled cron jobs are swept: {lines:?}");
+            }
+        }
         const UNREPORTED: &str = "SELECT subject FROM outages WHERE reported_at IS NULL ORDER BY 1";
         let unreported: Vec<String> = sqlx::query_scalar(UNREPORTED)
             .fetch_all(&pool)
             .await
-            .unwrap();
+            .expect("unreported outages");
         assert_eq!(unreported, vec!["GitHub pull requests", "gone", "paused"]);
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(
