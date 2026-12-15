@@ -1370,7 +1370,7 @@ if [ "$1" = "--version" ]; then
 elif [ "$1" = "zigbuild" ] || [ "$1" = "build" ]; then
   printf "%s\n" "$*" >> "$CARGO_TARGET_DIR/cargo-build-args.log"
   if [ "$1" = "zigbuild" ]; then
-    triple="${3%.2.28}"
+    triple="\${3%.2.28}"
     mkdir -p "$CARGO_TARGET_DIR/$triple/release"
     printf 'ELF_MOCK_CLI_BYTES_%s' "$triple" > "$CARGO_TARGET_DIR/$triple/release/ferryx-cli"
     exit 0
