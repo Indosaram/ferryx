@@ -695,39 +695,6 @@ pub fn redact_token(message: &str) -> String {
     out
 }
 
-/// Builds before 2026.1028.1 posted one-time owner tokens to the Slack home channel and kept
-/// them in `chat_outbox` and the session transcript. Rewrites every stored copy to
-/// `--owner-token <redacted>`; runs at every hub start and changes nothing the second time.
-/// Migration 0020 invalidated the matching approval hashes.
-pub async fn redact_stored_owner_tokens(pool: &SqlitePool) -> Result<u64> {
-    let mut redacted = 0;
-    for (table, column) in [
-        ("chat_outbox", "text"),
-        ("messages", "content"),
-        ("cron_remediation_outcomes", "message"),
-    ] {
-        let rows: Vec<(i64, String)> = sqlx::query_as(&format!(
-            "SELECT rowid, {column} FROM {table} WHERE instr({column}, ?) > 0"
-        ))
-        .bind(TOKEN_FLAG)
-        .fetch_all(pool)
-        .await?;
-        for (rowid, text) in rows {
-            let clean = redact_token(&text);
-            if clean == text {
-                continue;
-            }
-            sqlx::query(&format!("UPDATE {table} SET {column} = ? WHERE rowid = ?"))
-                .bind(&clean)
-                .bind(rowid)
-                .execute(pool)
-                .await?;
-            redacted += 1;
-        }
-    }
-    Ok(redacted)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaneRequest {
     /// The cron problem the work fixes.
@@ -2732,10 +2699,12 @@ pub async fn serve(
     owner_session: Option<String>,
     home_session: Option<String>,
 ) {
-    match redact_stored_owner_tokens(&pool).await {
+    // Stored copies of earlier posts (codes, tokens, one-time `--owner-token` values; migration
+    // 0020 invalidated the leaked owner-token hashes) are masked before anything replays them.
+    match crate::outbound_redact::scrub_stored(&pool).await {
         Ok(0) => {}
-        Ok(rows) => tracing::info!(rows, "redacted leaked cron owner tokens from stored chat"),
-        Err(error) => tracing::warn!(%error, "stored cron owner tokens were not redacted"),
+        Ok(rows) => tracing::info!(rows, "redacted secrets from stored outbound chat"),
+        Err(error) => tracing::warn!(%error, "stored outbound chat was not redacted"),
     }
     match crate::schedule::reconcile_resolved_cron_failures(&pool).await {
         Ok(0) => {}
