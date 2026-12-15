@@ -186,6 +186,76 @@ pub async fn mirror_cron_delivery(
     .await
 }
 
+/// Mirrors a hub-delivered outbox message (cron remediation notices, owner alerts, hub reports)
+/// into the active conversation session for `posted_channel` so the supervisor sees what the hub
+/// posted when the owner replies or asks follow-up questions.
+pub async fn mirror_hub_delivery(
+    pool: &SqlitePool,
+    platform: &str,
+    posted_channel: &str,
+    thread_id: Option<&str>,
+    user_id: Option<&str>,
+    content: &str,
+    source_label: &str,
+) -> Result<bool> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let mut key = find_session_by_origin(
+        pool,
+        platform,
+        posted_channel,
+        thread_id,
+        user_id,
+        None,
+    )
+    .await?;
+    // When a Slack DM was addressed by user ID (`U...`) before Slack resolved it to `D...`,
+    // fall back to the owner's most recent DM session (`channel_id LIKE 'D%'`).
+    if key.is_none()
+        && platform.eq_ignore_ascii_case("slack")
+        && thread_id.is_none()
+        && posted_channel.starts_with('U')
+    {
+        let target_user = posted_channel;
+        key = sqlx::query_scalar(
+            "SELECT session_key FROM sessions
+             WHERE lower(platform) = 'slack'
+               AND channel_id LIKE 'D%'
+               AND user_id = ?
+               AND (thread_id IS NULL OR thread_id = '')
+             ORDER BY updated_at DESC
+             LIMIT 1",
+        )
+        .bind(target_user)
+        .fetch_optional(pool)
+        .await?;
+    }
+    let Some(key) = key else {
+        return Ok(false);
+    };
+    let redacted = crate::cron_remediate::redact_token(trimmed);
+    // Avoid duplicate mirroring when `mirror_cron_delivery` already recorded the exact same text.
+    let duplicate: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM messages
+            WHERE session_key = ?
+              AND content = ?
+              AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.mirror') END = 1
+              AND CASE WHEN json_valid(metadata_json) THEN COALESCE(json_extract(metadata_json, '$.mirror_injected'), 0) END = 0
+        )",
+    )
+    .bind(&key)
+    .bind(&redacted)
+    .fetch_one(pool)
+    .await?;
+    if duplicate {
+        return Ok(false);
+    }
+    mirror_to_session(pool, &key, "assistant", &redacted, Some(source_label)).await
+}
+
 /// Mirrored cron deliveries not yet handed to the agent, rendered as context, newest kept
 /// when the backlog is over [`MAX_BRIEFING_CHARS`] (the rest stay pending). Not consumed:
 /// the caller marks them once the turn carrying them succeeded.
@@ -200,8 +270,12 @@ pub async fn peek_pending_cron_briefings(
          FROM messages
          WHERE session_key = ?
            AND CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.mirror') END = 1
-           AND CASE WHEN json_valid(metadata_json)
-               THEN json_extract(metadata_json, '$.mirror_source') END LIKE 'cron:%'
+           AND (
+               CASE WHEN json_valid(metadata_json)
+                   THEN json_extract(metadata_json, '$.mirror_source') END LIKE 'cron:%'
+               OR CASE WHEN json_valid(metadata_json)
+                   THEN json_extract(metadata_json, '$.mirror_source') END LIKE 'hub:%'
+           )
            AND CASE WHEN json_valid(metadata_json)
                THEN COALESCE(json_extract(metadata_json, '$.mirror_injected'), 0) END = 0
            AND CASE WHEN json_valid(metadata_json)
@@ -221,7 +295,7 @@ pub async fn peek_pending_cron_briefings(
     let mut selected: Vec<(String, String)> = Vec::new();
     let mut truncated = false;
     for (id, content, created_at, source) in rows.iter().rev() {
-        let job = source.strip_prefix("cron:").unwrap_or(source);
+        let job = source.strip_prefix("cron:").or_else(|| source.strip_prefix("hub:")).unwrap_or(source);
         let mut entry = format!("--- {created_at} ({job})\n{}\n", content.trim());
         let mut len = entry.chars().count();
         if selected.is_empty() && used + len > MAX_BRIEFING_CHARS {
@@ -388,5 +462,60 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(last.text.contains("delivery 0 ") && !last.text.contains("truncated"));
+    }
+
+    #[tokio::test]
+    async fn hub_delivery_to_resolved_dm_channel_reaches_supervisor_briefings() {
+        let pool = crate::storage::memory().await.unwrap();
+        let dm_key = "5:slack|-|11:D0C9HNVUK5M|-|11:U04M1JNJM8T|11:U0C9ST69M8B";
+        sqlx::query(
+            "INSERT INTO sessions (session_key, platform, channel_id, thread_id, user_id, state_json) VALUES (?, 'slack', 'D0C9HNVUK5M', NULL, 'U04M1JNJM8T', '{}')",
+        )
+        .bind(dm_key)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let notice = "camping-blog-daily-publish-v1: 실행이 실패했지만 원인을 자동으로 확인하지 못했습니다";
+        assert!(
+            mirror_hub_delivery(&pool, "slack", "D0C9HNVUK5M", None, Some("U04M1JNJM8T"), notice, "hub:outbox")
+                .await
+                .unwrap()
+        );
+        // Duplicate pending notice is not inserted twice.
+        assert!(
+            !mirror_hub_delivery(&pool, "slack", "D0C9HNVUK5M", None, Some("U04M1JNJM8T"), notice, "hub:outbox")
+                .await
+                .unwrap()
+        );
+        // Fallback when only user ID (`U...`) is available still resolves the owner's DM session.
+        assert!(
+            mirror_hub_delivery(&pool, "slack", "U04M1JNJM8T", None, Some("U04M1JNJM8T"), "second hub notice", "hub:outbox")
+                .await
+                .unwrap()
+        );
+
+        // A public channel with no session must NEVER leak into the owner's DM session.
+        assert!(
+            !mirror_hub_delivery(&pool, "slack", "C_UNMATCHED", None, Some("U04M1JNJM8T"), "channel-only notice", "hub:outbox")
+                .await
+                .unwrap()
+        );
+        // Owner tokens are always redacted before mirroring.
+        assert!(
+            mirror_hub_delivery(&pool, "slack", "D0C9HNVUK5M", None, Some("U04M1JNJM8T"), "run --owner-token secret123", "hub:outbox")
+                .await
+                .unwrap()
+        );
+
+        let briefings = peek_pending_cron_briefings(&pool, dm_key)
+            .await
+            .unwrap()
+            .expect("hub deliveries should be pending for the supervisor");
+        assert!(briefings.text.contains("camping-blog-daily-publish-v1"), "{}", briefings.text);
+        assert!(briefings.text.contains("second hub notice"), "{}", briefings.text);
+        assert!(!briefings.text.contains("channel-only notice"), "{}", briefings.text);
+        assert!(!briefings.text.contains("secret123"), "{}", briefings.text);
+        assert_eq!(briefings.message_ids.len(), 3);
     }
 }

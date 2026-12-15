@@ -223,6 +223,74 @@ pub fn job_model(payload: &Value) -> Option<String> {
     model_override(payload).or_else(crate::model_policy::background_model)
 }
 
+/// Default cross-pool quota fallback when no other healthy fallback is configured.
+const DEFAULT_CRON_FALLBACK_MODEL: &str = "mahoquot/gemini-4-neon-xhigh";
+
+fn same_model(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+/// Healthy fallback candidates for `primary`, independent of Slack/Discord feature flags:
+/// `background_model`, `configured_fallback_models`, `DEFAULT_CRON_FALLBACK_MODEL`, and
+/// `default_model`, deduplicated, excluding `primary`, and filtered by [`crate::model_health`].
+fn healthy_fallback_models(primary: &str) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut push_unique = |candidate: String| {
+        let candidate = candidate.trim().to_owned();
+        if !candidate.is_empty()
+            && !same_model(&candidate, primary)
+            && !chain.iter().any(|existing: &String| same_model(existing, &candidate))
+            && crate::model_health::is_available(&candidate)
+        {
+            chain.push(candidate);
+        }
+    };
+    if let Some(bg) = crate::model_policy::background_model() {
+        push_unique(bg);
+    }
+    for model in crate::model_policy::configured_fallback_models() {
+        push_unique(model);
+    }
+    push_unique(DEFAULT_CRON_FALLBACK_MODEL.to_owned());
+    if let Some(default) = crate::model_policy::default_model() {
+        push_unique(default);
+    }
+    chain
+}
+
+/// The model a cron run should actually execute with: [`job_model`], or the first available
+/// fallback when [`job_model`] is marked unavailable by [`crate::model_health`].
+pub fn resolve_available_job_model(payload: &Value) -> Option<String> {
+    let primary = job_model(payload)?;
+    if crate::model_health::is_available(&primary) {
+        return Some(primary);
+    }
+    if let Some(fallback) = healthy_fallback_models(&primary).into_iter().next() {
+        tracing::warn!(
+            primary = %primary,
+            fallback = %fallback,
+            "cron primary model is marked unavailable; switching to healthy fallback model"
+        );
+        return Some(fallback);
+    }
+    Some(primary)
+}
+
+/// Records a model availability error in [`crate::model_health`] and returns the next healthy
+/// fallback model if the failure was caused by an exhausted, unavailable, or missing model.
+fn fallback_after_model_failure(failed_model: Option<&str>, error: &str) -> Option<String> {
+    let marked = crate::model_health::record_failure(failed_model, error);
+    let model_unavailable = error.contains(crate::model_health::MODEL_UNAVAILABLE);
+    if marked.is_none() && !model_unavailable {
+        return None;
+    }
+    let primary = failed_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .or_else(|| marked.as_ref().map(|entry| entry.model.as_str()))?;
+    healthy_fallback_models(primary).into_iter().next()
+}
+
 /// How `ferryx hub cron list` and `set_model_override` name the default model.
 pub const DEFAULT_MODEL_LABEL: &str = "default";
 
@@ -437,10 +505,29 @@ pub async fn run_payload(
         )));
     }
     let cwd = script_working_directory(pool).await;
-    let model_id = job_model(payload);
+    let mut model_id = resolve_available_job_model(payload);
+    let is_publishing = crate::schedule::publishing(job_id, payload);
     let script = script_from_payload(payload);
     let script_output = if let Some(script) = script.as_deref() {
-        Some(job_script(payload, script, cwd.as_deref(), model_id.as_deref()).await?)
+        match job_script(payload, script, cwd.as_deref(), model_id.as_deref()).await {
+            Ok(output) => Some(output),
+            Err(error) => {
+                let err_text = error.to_string();
+                let fallback = fallback_after_model_failure(model_id.as_deref(), &err_text);
+                if let Some(fallback_model) = fallback.filter(|_| !is_publishing) {
+                    tracing::warn!(
+                        job_id,
+                        failed_model = model_id.as_deref().unwrap_or("default"),
+                        fallback = %fallback_model,
+                        "cron script hit model availability error; retrying once on healthy fallback model"
+                    );
+                    model_id = Some(fallback_model);
+                    Some(job_script(payload, script, cwd.as_deref(), model_id.as_deref()).await?)
+                } else {
+                    return Err(error);
+                }
+            }
+        }
     } else {
         None
     };
@@ -547,9 +634,29 @@ pub async fn run_payload(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let output = model
+    let output = match model
         .complete_with(&task, model_id.as_deref(), &toolsets)
-        .await?;
+        .await
+    {
+        Ok(output) => output,
+        Err(error) => {
+            let err_text = error.to_string();
+            let fallback = fallback_after_model_failure(model_id.as_deref(), &err_text);
+            if let Some(fallback_model) = fallback.filter(|_| !is_publishing) {
+                tracing::warn!(
+                    job_id,
+                    failed_model = model_id.as_deref().unwrap_or("default"),
+                    fallback = %fallback_model,
+                    "cron agent turn hit model availability error; retrying once on healthy fallback model"
+                );
+                model
+                    .complete_with(&task, Some(&fallback_model), &toolsets)
+                    .await?
+            } else {
+                return Err(error);
+            }
+        }
+    };
     Ok(Executed {
         deliver: should_post(&output),
         output,
@@ -766,9 +873,8 @@ async fn job_script(
         })?;
     if run.exit_code != Some(0) {
         return Err(HubError::message(format!(
-            "cron script failed on {name} with {:?}: {}",
-            run.exit_code,
-            run.stderr.trim()
+            "cron script failed on {name} with {}",
+            script_failure(run.exit_code, &run.stderr, &run.stdout)
         )));
     }
     if let Some(line) = missing_command_line(&run.stdout).or_else(|| missing_command_line(&run.stderr)) {
@@ -777,6 +883,35 @@ async fn job_script(
         )));
     }
     Ok(run.stdout)
+}
+
+/// `exit code N: <detail>` (or `signal: <detail>`) for a failed script, where the detail is
+/// its stderr, else its stdout: a script that logs its failure to stdout or to a file used to
+/// surface as the opaque `Some(N): ` with nothing after it.
+fn script_failure(code: Option<i32>, stderr: &str, stdout: &str) -> String {
+    let detail = [stderr.trim(), stdout.trim()]
+        .into_iter()
+        .find(|text| !text.is_empty())
+        .unwrap_or("(no stderr/stdout output)");
+    match code {
+        Some(code) => format!("exit code {code}: {detail}"),
+        None => format!("signal: {detail}"),
+    }
+}
+
+/// Splits a `cron script failed [on HOST] with STATUS: DETAIL` error into its status and
+/// detail. STATUS is `exit code N` or `signal`, or the `Some(N)`/`None` that runs recorded
+/// before 2026-12; both are accepted because stored problems and run rows keep the old text.
+pub(crate) fn split_script_failure(error: &str) -> Option<(&str, &str)> {
+    let rest = error.trim_start().strip_prefix("cron script failed ")?;
+    let rest = match rest.strip_prefix("with ") {
+        Some(rest) => rest,
+        None => rest.strip_prefix("on ")?.split_once(" with ")?.1,
+    };
+    Some(match rest.split_once(':') {
+        Some((status, detail)) => (status.trim(), detail.trim()),
+        None => (rest.trim(), ""),
+    })
 }
 
 async fn run_script(
@@ -848,10 +983,10 @@ async fn run_script(
         if let Some(fault) = failed_run_fault(script, &stderr, cwd) {
             return Err(fault.error());
         }
+        let stdout = String::from_utf8_lossy(&output.stdout);
         return Err(HubError::message(format!(
-            "cron script failed with {:?}: {}",
-            output.status.code(),
-            stderr.trim()
+            "cron script failed with {}",
+            script_failure(output.status.code(), &stderr, &stdout)
         )));
     }
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1393,7 +1528,7 @@ mod tests {
         .await
         .unwrap_err()
         .to_string();
-        assert!(failed.contains("cron script failed with Some(3)"));
+        assert!(failed.contains("cron script failed with exit code 3: nope"));
         let skipped = run_payload(
             &pool,
             "empty-script",
@@ -1545,7 +1680,7 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("cron script failed on maho-mac with Some(3): no token"), "{error}");
+        assert!(error.contains("cron script failed on maho-mac with exit code 3: no token"), "{error}");
     }
 
     #[tokio::test]
@@ -1622,5 +1757,84 @@ mod tests {
             .unwrap();
         assert!(!executed.deliver);
         assert_eq!(executed.output, "SILENT");
+    }
+
+    #[tokio::test]
+    async fn resolve_available_job_model_skips_marked_unavailable_model() {
+        let (registry, _clock) = crate::model_health::testing::ManualClock::registry(0);
+        registry.mark(
+            "dead/model-x",
+            std::time::Duration::from_secs(3600),
+            "no available accounts for this model",
+        );
+        crate::model_health::TEST_REGISTRY
+            .scope(registry, async {
+                let payload = serde_json::json!({ "model_override": "dead/model-x" });
+                let resolved = resolve_available_job_model(&payload).unwrap();
+                assert_ne!(resolved, "dead/model-x");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn script_model_503_marks_model_unavailable_and_retries_once_on_fallback() {
+        let pool = crate::storage::memory().await.unwrap();
+        let (registry, _clock) = crate::model_health::testing::ManualClock::registry(0);
+        let reg_check = std::sync::Arc::clone(&registry);
+        crate::model_health::TEST_REGISTRY
+            .scope(registry, async {
+                let payload = serde_json::json!({
+                    "no_agent": true,
+                    "model_override": "dead/model-503",
+                    "script": r#"if [ "$FERRYX_CRON_MODEL" = "dead/model-503" ]; then echo '503: {"message":"no available accounts for this model"}' >&2; exit 1; fi; printf "ok:%s" "$FERRYX_CRON_MODEL""#,
+                    "timeout_secs": 30
+                });
+                let executed = run_payload(
+                    &pool,
+                    "collector-job",
+                    &payload,
+                    &StaticModel(String::new()),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(executed.output.starts_with("ok:"));
+                assert_ne!(executed.output, "ok:dead/model-503");
+                assert!(!reg_check.is_available("dead/model-503"));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn publishing_script_model_error_marks_breaker_without_in_place_retry() {
+        let pool = crate::storage::memory().await.unwrap();
+        let (registry, _clock) = crate::model_health::testing::ManualClock::registry(0);
+        let reg_check = std::sync::Arc::clone(&registry);
+        crate::model_health::TEST_REGISTRY
+            .scope(registry, async {
+                let payload = serde_json::json!({
+                    "no_agent": true,
+                    "external_effect": true,
+                    "model_override": "kimi/k2.5-free",
+                    "script": r#"echo 'Error: Model "kimi/k2.5-free" not found.' >&2; exit 1"#,
+                    "timeout_secs": 30
+                });
+                let err = run_payload(
+                    &pool,
+                    "publisher-job",
+                    &payload,
+                    &StaticModel(String::new()),
+                    None,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+                assert!(err.contains("not found"));
+                assert!(!reg_check.is_available("kimi/k2.5-free"));
+                // Next run resolves to a healthy fallback automatically.
+                let next_model = resolve_available_job_model(&payload).unwrap();
+                assert_ne!(next_model, "kimi/k2.5-free");
+            })
+            .await;
     }
 }

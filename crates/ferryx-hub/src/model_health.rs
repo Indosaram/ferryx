@@ -60,8 +60,16 @@ fn model_name_pattern() -> &'static Regex {
     })
 }
 
-/// Reads an error for an exhausted model pool. `None` when it is any other failure, including a
-/// retry delay the provider client itself waits out.
+fn model_not_found_pattern() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        Regex::new(r#"(?i)\bmodel\s+['"`]?[^\s'"`]+['"`]?\s+not\s+found\b"#)
+            .expect("model not found pattern compiles")
+    })
+}
+
+/// Reads an error for an exhausted or invalid model pool. `None` when it is any other failure,
+/// including a retry delay the provider client itself waits out.
 pub fn parse_exhaustion(error: &str) -> Option<Exhaustion> {
     let lower = error.to_ascii_lowercase();
     let delay = retry_delay_pattern().captures(error).and_then(|captures| {
@@ -75,18 +83,25 @@ pub fn parse_exhaustion(error: &str) -> Option<Exhaustion> {
     let over_max = delay.filter(|(requested, max)| requested > max);
     let daily = lower.contains("daily-exhausted") || lower.contains("daily exhausted");
     let no_accounts = lower.contains("no available accounts");
+    let not_found =
+        lower.contains("invalid model selection") || model_not_found_pattern().is_match(error);
     let reason = if let Some((requested, max)) = over_max {
         format!("provider requested {requested}s retry delay (max {max}s)")
     } else if daily {
         "every account is daily-exhausted".to_owned()
     } else if no_accounts {
         "no available accounts for this model".to_owned()
+    } else if not_found {
+        "model not found or invalid model selection".to_owned()
     } else {
         return None;
     };
-    let window = match over_max {
-        Some((requested, _)) => Duration::from_secs(requested).min(MAX_WINDOW),
-        None => DEFAULT_WINDOW,
+    let window = if let Some((requested, _)) = over_max {
+        Duration::from_secs(requested).min(MAX_WINDOW)
+    } else if not_found {
+        MAX_WINDOW
+    } else {
+        DEFAULT_WINDOW
     };
     let model = model_name_pattern()
         .captures(error)
@@ -401,6 +416,29 @@ mod tests {
         assert!(registry.is_available("mahoquot/gpt-6-astra"));
         // No requested model and none named: nothing to mark.
         assert_eq!(registry.record_failure(None, LIVE_503), None);
+    }
+
+    #[test]
+    fn model_not_found_and_invalid_selection_mark_for_max_window() {
+        let err = "Error: Model \"kimi/k2.5-free\" not found. Use --list-models to see available models.\nInvalid model selection";
+        let parsed = parse_exhaustion(err).unwrap();
+        assert_eq!(parsed.window, MAX_WINDOW);
+        assert_eq!(parsed.model.as_deref(), Some("kimi/k2.5-free"));
+
+        let bare_invalid = parse_exhaustion("Invalid model selection").unwrap();
+        assert_eq!(bare_invalid.window, MAX_WINDOW);
+        assert_eq!(bare_invalid.model, None);
+
+        // Regular file-not-found mentioning "model" in a path must not trip model_health.
+        assert_eq!(
+            parse_exhaustion("cat: /tmp/model.txt: No such file or directory"),
+            None
+        );
+
+        let (registry, _clock) = ManualClock::registry(0);
+        registry.record_failure(None, err).unwrap();
+        assert!(!registry.is_available("kimi/k2.5-free"));
+        assert!(registry.is_available("mahoquot/gemini-4-neon-xhigh"));
     }
 
     #[tokio::test]

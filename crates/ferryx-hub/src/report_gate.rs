@@ -1360,15 +1360,14 @@ pub(crate) async fn prepare_delivery_with(
         return Ok(None);
     }
     if let Some(day) = day {
-        text = digest_header(&day, kept.len());
-        for report in kept {
-            text.push_str("\n- ");
-            text.push_str(&report.body);
-            if let Some(quote) = report.quote {
-                text.push_str("\n  ");
-                text.push_str(&quote);
-            }
+        let lines = digest_lines(&mut tx, &kept).await?;
+        if lines.is_empty() {
+            sqlx::query("UPDATE chat_outbox SET cancelled_at = ? WHERE id = ?")
+                .bind(Utc::now().to_rfc3339()).bind(id).execute(&mut *tx).await?;
+            tx.commit().await?;
+            return Ok(None);
         }
+        text = digest_text_of(&day, &lines);
         sqlx::query("UPDATE chat_outbox SET text = ? WHERE id = ?")
             .bind(&text).bind(id).execute(&mut *tx).await?;
     }
@@ -1404,6 +1403,39 @@ fn digest_header(day: &str, count: usize) -> String {
     } else {
         format!("FYI digest for {day}: {count} item(s)")
     }
+}
+
+/// The digest message: its header, then one line per entry.
+fn digest_text_of(day: &str, lines: &[String]) -> String {
+    let mut text = digest_header(day, lines.len());
+    for line in lines {
+        text.push_str("\n- ");
+        text.push_str(line);
+    }
+    text
+}
+
+/// One digest line per report. An owner alert says who wrote what (its inbox item), not its
+/// generic heading, and is left out once the owner settled the item (answered, dismissed or
+/// done). A line that repeats an earlier one is said once.
+async fn digest_lines(conn: &mut sqlx::SqliteConnection, reports: &[Report]) -> Result<Vec<String>> {
+    let mut lines: Vec<String> = Vec::new();
+    for report in reports {
+        let line = match report.id.strip_prefix(crate::owner_alert::OBLIGATION_PREFIX) {
+            Some(item) => match crate::owner_alert::open_alert_line(&mut *conn, item).await? {
+                Some(line) => line,
+                None => continue,
+            },
+            None => match &report.quote {
+                Some(quote) => format!("{}\n  {quote}", report.body),
+                None => report.body.clone(),
+            },
+        };
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    Ok(lines)
 }
 
 /// The distinct topics routed to the digest on the owner's day of `at`, oldest first.
@@ -1493,19 +1525,16 @@ pub async fn queue_digest(pool: &SqlitePool, session: &str, at: DateTime<Utc>) -
                 .bind(&report.topic_key).execute(&mut *tx).await?;
         }
     }
-    if reports.is_empty() {
+    let lines = digest_lines(&mut tx, &reports).await?;
+    if lines.is_empty() {
+        for report in &reports {
+            sqlx::query("DELETE FROM report_digest_pending WHERE topic_key = ?")
+                .bind(&report.topic_key).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         return Ok(None);
     }
-    let mut body = digest_header(&day, reports.len());
-    for report in &reports {
-        body.push_str("\n- ");
-        body.push_str(&report.body);
-        if let Some(quote) = &report.quote {
-            body.push_str("\n  ");
-            body.push_str(quote);
-        }
-    }
+    let body = digest_text_of(&day, &lines);
     let now = at.to_rfc3339();
     let platform = crate::chat::session::SessionKey::from_storage_key(session)
         .map_or_else(|_| "slack".to_owned(), |key| key.platform);
@@ -2142,6 +2171,48 @@ mod tests {
         let relayed = action("mail:item-2", "확인이 필요한 메일 연락")
             .with_quote("📬 [메일] Ada — Quote for the renewal, in progress");
         assert_eq!(decide(&relayed, None, None, false), Decision::Sent);
+    }
+
+    /// 2026-11-23: the digest listed four "확인이 필요한 카톡 연락" lines, three of them only the
+    /// room name, all already answered in the room. A line names who said what, an item the
+    /// owner settled is left out, and the same line is said once.
+    #[tokio::test]
+    async fn digest_names_who_said_what_and_skips_settled_or_repeated_alerts() {
+        let pool = crate::storage::memory().await.unwrap();
+        let at = DateTime::parse_from_rfc3339("2026-11-23T09:00:00Z").unwrap().with_timezone(&Utc);
+        for (id, author, snippet, status) in [
+            ("kakao:1", "하상우", "알려줘야함?", "open"),
+            ("kakao:2", "하상우", "알려줘야함?", "open"),
+            ("kakao:3", "이철로", "인도형 확인좀", "done"),
+        ] {
+            sqlx::query("INSERT INTO inbox_items(id, source, source_ref, thread_ref, author, title, snippet, received_at, link, raw_hash, collected_at)
+                VALUES(?, 'kakao', ?, 'room', ?, '이철로, 하상우', ?, ?, NULL, 'h', ?)")
+                .bind(id).bind(id).bind(author).bind(snippet).bind(at.to_rfc3339()).bind(at.to_rfc3339())
+                .execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO inbox_decisions(item_id, class, reason, status, decided_at) VALUES(?, 'owner', 'r', ?, ?)")
+                .bind(id).bind(status).bind(at.to_rfc3339()).execute(&pool).await.unwrap();
+            let report = crate::owner_alert::alert_report(
+                &crate::owner_alert::PendingAlert {
+                    item_id: id.into(), source: "kakao".into(), source_ref: id.into(), author: Some(author.into()),
+                    title: Some("이철로, 하상우".into()), snippet: snippet.into(), ..Default::default()
+                },
+                None,
+                &crate::inbox_prefilter::PrefilterRules::default(),
+            );
+            assert_eq!(report.quote.as_deref(), Some("이철로, 하상우"));
+            sqlx::query("INSERT INTO report_digest_pending(topic_key, report_id, source, sender, body, quote, state_hash, created_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?, ?)")
+                .bind(&report.topic_key).bind(&report.id).bind(&report.source).bind(&report.sender)
+                .bind(&report.body).bind(&report.quote).bind(&report.state_hash).bind(at.to_rfc3339())
+                .execute(&pool).await.unwrap();
+        }
+        let id = queue_digest(&pool, "owner", at).await.unwrap().unwrap();
+        let text: String = sqlx::query_scalar("SELECT text FROM chat_outbox WHERE id = ?")
+            .bind(id).fetch_one(&pool).await.unwrap();
+        assert_eq!(text, "2026-11-23 참고 알림 1건\n- 📬 [카톡] 이철로, 하상우 · 하상우 — 알려줘야함?");
+        // Settled before the digest was sent: the queued digest is cancelled, not sent empty.
+        sqlx::query("UPDATE inbox_decisions SET status = 'done'").execute(&pool).await.unwrap();
+        assert_eq!(prepare_delivery_with(&pool, id, at, &DirectiveDecisions::default()).await.unwrap(), None);
     }
 
     #[tokio::test]

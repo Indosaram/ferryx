@@ -193,6 +193,8 @@ pub enum Outcome {
     Verified(String),
     /// The rerun ended but its output does not prove work; carries what is missing.
     Unverified(String),
+    /// The initial run failed and the cause could not be classified before any rerun.
+    Unclear(String),
     /// Only the owner can unblock the job; carries the one thing to do, as a verb stem.
     NeedsOwner(String),
     /// The rerun failed too; carries a one-line cause.
@@ -204,6 +206,7 @@ impl Outcome {
         match self {
             Self::Verified(_) => "verified",
             Self::Unverified(_) => "unverified",
+            Self::Unclear(_) => "unclear",
             Self::NeedsOwner(_) => "needs_owner",
             Self::Failed(_) => "failed",
         }
@@ -226,6 +229,13 @@ impl Outcome {
                     &format!("{job}: the rerun finished but its result could not be confirmed: {missing}"),
                 )
             }
+            Self::Unclear(reason) => {
+                let reason = one_line(reason);
+                text(
+                    &format!("{job}: 실행이 실패했지만 {reason}"),
+                    &format!("{job}: run failed, and {reason}"),
+                )
+            }
             Self::NeedsOwner(todo) => {
                 let todo = one_line(todo);
                 text(
@@ -241,6 +251,39 @@ impl Outcome {
                 )
             }
         }
+    }
+}
+
+/// Formats raw `cron script failed [on HOST] with ...` errors into clear, human-readable text
+/// (including legacy `Some(N): ` strings and empty-output cases).
+pub(crate) fn humanize_cron_cause(cause: &str) -> String {
+    let trimmed = cause.trim();
+    let Some((status_raw, detail_raw)) = crate::cron_exec::split_script_failure(trimmed) else {
+        return trimmed.to_string();
+    };
+    let code = status_raw
+        .strip_prefix("Some(")
+        .and_then(|s| s.strip_suffix(')'))
+        .or_else(|| status_raw.strip_prefix("exit code "))
+        .map(str::trim);
+    let no_output = detail_raw.is_empty() || detail_raw == "(no stderr/stdout output)";
+    match (code, no_output) {
+        (Some(c), true) => text(
+            &format!("스크립트가 종료 코드 {c}(으)로 실패했지만 에러 출력이 비어 있습니다 (로그 파일로 리다이렉트됐을 수 있음)"),
+            &format!("script exited with code {c} and produced no output (output may be redirected to a log file)"),
+        ),
+        (Some(c), false) => text(
+            &format!("스크립트 종료 코드 {c}: {detail_raw}"),
+            &format!("script exited with code {c}: {detail_raw}"),
+        ),
+        (None, true) => text(
+            "스크립트가 비정상 종료됐지만 에러 출력이 비어 있습니다 (로그 파일로 리다이렉트됐을 수 있음)",
+            "script terminated abnormally with no output (output may be redirected to a log file)",
+        ),
+        (None, false) => text(
+            &format!("스크립트 비정상 종료: {detail_raw}"),
+            &format!("script terminated abnormally: {detail_raw}"),
+        ),
     }
 }
 
@@ -1218,14 +1261,15 @@ impl Remediator {
                     )
                 } else {
                     text(
-                        "실패 원인을 확인하지 못했습니다",
-                        "the cause of the failure is unclear",
+                        "원인을 자동으로 확인하지 못했습니다",
+                        "the cause could not be determined automatically",
                     )
                 };
+                let cause = humanize_cron_cause(&detail.cause);
                 self.needs_owner(
                     &problem,
-                    &Outcome::Unverified(reason),
-                    Some(&text(&format!("실행 오류: {}", detail.cause), &format!("run error: {}", detail.cause))),
+                    &Outcome::Unclear(reason),
+                    Some(&text(&format!("실행 오류: {cause}"), &format!("run error: {cause}"))),
                 )
                 .await?;
             }
