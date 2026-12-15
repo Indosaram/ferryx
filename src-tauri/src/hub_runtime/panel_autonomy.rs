@@ -163,9 +163,11 @@ async fn hand_over(
         &identity.supervisor_id,
         instruction,
         title,
-        std::slice::from_ref(&session_ref),
-        Some(installed.session_tools.as_ref()),
-        false,
+        &ferryx_hub::supervisor::app_work::TurnContext {
+            mentions: std::slice::from_ref(&session_ref),
+            sessions: Some(installed.session_tools.as_ref()),
+            ..Default::default()
+        },
     )
     .await?
     else {
