@@ -62,6 +62,153 @@ pub fn disk_sample(path: &std::ffi::CStr) -> Option<(u64, u64)> {
 }
 
 // ---------------------------------------------------------------------------------------
+// Disk watermark: one alert per crossing below the low level, re-armed only above a higher one
+// ---------------------------------------------------------------------------------------
+
+/// Below this share of free space (or [`DISK_LOW_FREE_GB`]) the hub data volume is low.
+pub const DISK_LOW_FREE_PERCENT: u64 = 10;
+pub const DISK_LOW_FREE_GB: u64 = 15;
+/// A low volume re-arms its alert only once free space is above both of these.
+pub const DISK_REARM_FREE_PERCENT: u64 = 15;
+pub const DISK_REARM_FREE_GB: u64 = 25;
+/// How often [`serve_disk_watch`] samples the hub data volume.
+pub const DISK_WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+/// The `outages` subject and cause of a low hub data volume.
+pub const DISK_OUTAGE_SUBJECT: &str = "hub-data-disk";
+const DISK_OUTAGE_CAUSE: &str = "low free space";
+const DISK_GB: u64 = 1_000_000_000;
+
+/// Where a disk sample sits against the watermarks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskLevel {
+    /// Free space below [`DISK_LOW_FREE_PERCENT`] or [`DISK_LOW_FREE_GB`]: alert.
+    Low,
+    /// Between the two levels: neither alerts nor re-arms.
+    Holding,
+    /// Free space above [`DISK_REARM_FREE_PERCENT`] and [`DISK_REARM_FREE_GB`]: re-arm.
+    Clear,
+}
+
+/// The level of a `(total, free)` sample in bytes; `None` for an unreadable one.
+pub fn disk_level(total: u64, free: u64) -> Option<DiskLevel> {
+    if total == 0 || free > total {
+        return None;
+    }
+    let (total, free) = (u128::from(total), u128::from(free));
+    let below = |percent: u64, gb: u64| {
+        free * 100 < total * u128::from(percent) || free < u128::from(gb * DISK_GB)
+    };
+    let above = |percent: u64, gb: u64| {
+        free * 100 > total * u128::from(percent) && free > u128::from(gb * DISK_GB)
+    };
+    Some(if below(DISK_LOW_FREE_PERCENT, DISK_LOW_FREE_GB) {
+        DiskLevel::Low
+    } else if above(DISK_REARM_FREE_PERCENT, DISK_REARM_FREE_GB) {
+        DiskLevel::Clear
+    } else {
+        DiskLevel::Holding
+    })
+}
+
+fn disk_watch_text(state: crate::outages::OutageState, total: u64, free: u64) -> String {
+    let gb = format!("{:.1} GB", free as f64 / DISK_GB as f64);
+    let percent = u128::from(free) * 100 / u128::from(total.max(1));
+    match state {
+        crate::outages::OutageState::Active => crate::locale::text(
+            &format!(
+                "⚠️ 허브 데이터 디스크의 여유 공간이 {gb} ({percent}%)로 부족합니다. 여유 공간이 {DISK_REARM_FREE_PERCENT}%와 {DISK_REARM_FREE_GB} GB를 넘을 때까지 다시 알리지 않습니다."
+            ),
+            &format!(
+                "⚠️ The hub data disk is low on space: {gb} ({percent}%) free. I will not alert again until free space is above {DISK_REARM_FREE_PERCENT}% and {DISK_REARM_FREE_GB} GB."
+            ),
+        ),
+        crate::outages::OutageState::Recovered => crate::locale::text(
+            &format!("허브 데이터 디스크의 여유 공간이 {gb} ({percent}%)로 회복됐습니다."),
+            &format!("The hub data disk has space again: {gb} ({percent}%) free."),
+        ),
+    }
+}
+
+/// One disk sample of the hub data volume. A [`DiskLevel::Low`] sample opens the volume's outage
+/// at once and a [`DiskLevel::Clear`] one recovers it at once; a holding or unreadable sample
+/// changes nothing. [`crate::outages`] keeps it to one alert per crossing and one recovery, and a
+/// relapse inside its flap window edits the first alert instead of posting. Returns the state
+/// the owner was told, if any.
+pub async fn watch_disk(
+    pool: &sqlx::SqlitePool,
+    owner_session: &str,
+    sample: Option<(u64, u64)>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> crate::error::Result<Option<crate::outages::OutageState>> {
+    let Some((total, free)) = sample else {
+        return Ok(None);
+    };
+    let failing = match disk_level(total, free) {
+        Some(DiskLevel::Low) => true,
+        Some(DiskLevel::Clear) => false,
+        Some(DiskLevel::Holding) | None => return Ok(None),
+    };
+    let notice = crate::outages::observe_final(
+        pool,
+        DISK_OUTAGE_SUBJECT,
+        DISK_OUTAGE_CAUSE,
+        failing,
+        true,
+        now,
+    )
+    .await?;
+    let Some(notice) = notice else {
+        return Ok(None);
+    };
+    // The topic is the outage's, so a flap finds and edits this alert; the state is the crossing,
+    // so a later episode is a new line rather than a duplicate of the first.
+    let report = crate::report_gate::Report::new(
+        uuid::Uuid::new_v4().to_string(),
+        "hub",
+        crate::outages::alert_topic(DISK_OUTAGE_SUBJECT),
+        crate::report_gate::Salience::Action,
+        disk_watch_text(notice.state, total, free),
+    )
+    .with_state(&format!("{}:{}", notice.state.as_str(), now.to_rfc3339()));
+    crate::owner_alert::notify_report(pool, owner_session, &report).await?;
+    Ok(Some(notice.state))
+}
+
+/// Samples the volume of the hub database every [`DISK_WATCH_EVERY`] for the life of the hub
+/// and tells the owner of each low crossing and recovery ([`watch_disk`]).
+pub async fn serve_disk_watch(pool: sqlx::SqlitePool, owner_session: String) {
+    let database = crate::hub::default_database_path();
+    let volume = database
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."))
+        .to_path_buf();
+    let Some(volume) = volume
+        .to_str()
+        .and_then(|path| std::ffi::CString::new(path).ok())
+    else {
+        tracing::warn!(path = %volume.display(), "hub data volume path is not sampleable; disk watch is off");
+        return;
+    };
+    let mut ticks = tokio::time::interval(DISK_WATCH_EVERY);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        let path = volume.clone();
+        let sample = match tokio::task::spawn_blocking(move || disk_sample(&path)).await {
+            Ok(sample) => sample,
+            Err(error) => {
+                tracing::warn!(%error, "hub data disk sample failed");
+                None
+            }
+        };
+        if let Err(error) = watch_disk(&pool, &owner_session, sample, chrono::Utc::now()).await {
+            tracing::warn!(%error, "hub data disk watermark was not recorded");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // Liveness: pipelines that take work in and never complete it
 // ---------------------------------------------------------------------------------------
 
@@ -1012,5 +1159,75 @@ mod tests {
         );
         let _ = DISK_DEGRADED_PERCENT;
         let _ = DISK_ELEVATED_HEADROOM_MB;
+    }
+
+    const TB: u64 = 1_000 * DISK_GB;
+
+    fn at_hour(hour: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-12-14T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+            + chrono::Duration::hours(hour)
+    }
+
+    async fn disk_alert_lines(pool: &sqlx::SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT text FROM chat_outbox WHERE cancelled_at IS NULL ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn disk_levels_follow_the_percent_and_gigabyte_watermarks() {
+        assert_eq!(disk_level(TB, TB / 100 * 9), Some(DiskLevel::Low));
+        assert_eq!(disk_level(TB, TB / 100 * 12), Some(DiskLevel::Holding));
+        assert_eq!(disk_level(TB, TB / 100 * 15), Some(DiskLevel::Holding), "re-arm is above 15%");
+        assert_eq!(disk_level(TB, TB / 100 * 16), Some(DiskLevel::Clear));
+        // A small volume: the gigabyte levels decide although the share is high.
+        let small = 100 * DISK_GB;
+        assert_eq!(disk_level(small, 14 * DISK_GB), Some(DiskLevel::Low));
+        assert_eq!(disk_level(small, 20 * DISK_GB), Some(DiskLevel::Holding));
+        assert_eq!(disk_level(small, 30 * DISK_GB), Some(DiskLevel::Clear));
+        assert_eq!(disk_level(0, 0), None);
+        assert_eq!(disk_level(small, small + 1), None);
+    }
+
+    /// 9%, 9%, 12%, 16%, 9% free is two alerts: the first crossing, then the one after the
+    /// volume re-armed above 15%; the repeat and the holding sample say nothing.
+    #[tokio::test]
+    async fn a_low_disk_alerts_once_per_crossing_and_rearms_only_above_the_higher_level() {
+        use crate::outages::OutageState::{Active, Recovered};
+        let pool = crate::storage::memory().await.unwrap();
+        let mut told = Vec::new();
+        for (step, percent) in [9u64, 9, 12, 16, 9].into_iter().enumerate() {
+            let sample = Some((TB, TB / 100 * percent));
+            let hour = 2 * i64::try_from(step).unwrap();
+            told.push(watch_disk(&pool, "owner-dm", sample, at_hour(hour)).await.unwrap());
+        }
+        assert_eq!(told, vec![Some(Active), None, None, Some(Recovered), Some(Active)]);
+        let lines = disk_alert_lines(&pool).await;
+        assert_eq!(lines.iter().filter(|line| line.contains("⚠️")).count(), 2, "{lines:?}");
+        assert_eq!(lines.len(), 3, "two alerts and one recovery: {lines:?}");
+        // An unreadable sample changes nothing.
+        assert_eq!(watch_disk(&pool, "owner-dm", None, at_hour(12)).await.unwrap(), None);
+        assert_eq!(disk_alert_lines(&pool).await.len(), 3);
+    }
+
+    /// A relapse inside the outage flap window edits the first alert instead of posting again.
+    #[tokio::test]
+    async fn a_quick_disk_relapse_edits_the_first_alert() {
+        use crate::outages::OutageState::{Active, Recovered};
+        let pool = crate::storage::memory().await.unwrap();
+        let start = at_hour(0);
+        let low = Some((TB, TB / 100 * 9));
+        assert_eq!(watch_disk(&pool, "owner-dm", low, start).await.unwrap(), Some(Active));
+        let clear = Some((TB, TB / 100 * 20));
+        let later = start + chrono::Duration::minutes(10);
+        assert_eq!(watch_disk(&pool, "owner-dm", clear, later).await.unwrap(), Some(Recovered));
+        let relapse = start + chrono::Duration::minutes(20);
+        assert_eq!(watch_disk(&pool, "owner-dm", low, relapse).await.unwrap(), None);
+        let lines = disk_alert_lines(&pool).await;
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("🔁"), "the first alert carries the flap line: {lines:?}");
     }
 }

@@ -1831,6 +1831,7 @@ async fn an_adoption_during_a_legacy_launch_wins_and_the_legacy_drive_sends_noth
             mem_free_min_pct: 10,
             disk_free_min_gb: 1,
             lanes_max: 4,
+            build_lanes_max: 2,
         },
     };
     let history = timeout(DEADLINE, runner.drive("ledger"))

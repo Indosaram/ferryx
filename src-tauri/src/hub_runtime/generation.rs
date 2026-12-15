@@ -842,6 +842,11 @@ pub(super) async fn spawn_generation(
         launch.hub.pool.clone(),
         launch.hub.owner_session().storage_key(),
     )));
+    // One owner alert per low crossing of the hub data volume, and one when it has space again.
+    tasks.push(tokio::spawn(ferryx_hub::readiness::serve_disk_watch(
+        launch.hub.pool.clone(),
+        launch.hub.owner_session().storage_key(),
+    )));
     // The owner's secretary: reminders, watches, scheduled jobs, the morning brief and the away
     // digest, reading the calendars connected with `ferryx-cli calendar connect`.
     {

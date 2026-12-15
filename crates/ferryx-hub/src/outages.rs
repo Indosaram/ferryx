@@ -141,7 +141,9 @@ pub async fn observe(
 /// failure ends a running recovery streak. A failure is confirmed at [`FAIL_OBSERVATIONS`] in a
 /// row, [`CONFIRM_AFTER_MINUTES`] after the subject started failing, or at once when `last`
 /// (no later observation is coming, e.g. a one-shot job). A success (`failing == false`)
-/// counts toward the recovery of every active row of `subject`; `cause` is then ignored.
+/// counts toward the recovery of every active row of `subject`; `cause` is then ignored, and
+/// `last` reports a reported failure recovered at once (a caller that already debounced the
+/// recovery itself, e.g. the disk watermark's re-arm level).
 pub async fn observe_final(
     pool: &SqlitePool,
     subject: &str,
@@ -160,7 +162,11 @@ pub async fn observe_final(
             &mut tx,
             subject,
             &at,
-            &stamp(now - Duration::minutes(CONFIRM_AFTER_MINUTES)),
+            &if last {
+                at.clone()
+            } else {
+                stamp(now - Duration::minutes(CONFIRM_AFTER_MINUTES))
+            },
             &mut amend,
         )
         .await?
