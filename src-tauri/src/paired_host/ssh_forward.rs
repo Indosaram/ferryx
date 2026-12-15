@@ -547,6 +547,7 @@ impl AttachTunnel for ForwardTunnel {
 
 /// Finds `ferryx-cli` where the daemon probe looks for it and runs `remote ssh-grant` with this
 /// client's attach key on stdin; the key never appears in the command line.
+// TODO(rsrh todo4): share with ssh::daemon_probe
 fn ssh_grant_command(executor: RemoteExecutor) -> String {
     let script = match executor {
         RemoteExecutor::Sh => "c=; for p in \"$HOME/.ferryx/bin/ferryx-cli\" \"$(command -v ferryx-cli 2>/dev/null)\" \
@@ -702,7 +703,7 @@ where
         machine_attach_public_key: grant.machine_attach_public_key,
         enrollment_epoch: grant.enrollment_epoch,
     };
-    if !attach.is_valid() {
+    if !attach.is_valid_ssh_grant() {
         return Err(InventoryError::InvalidInput.into());
     }
     // A row already saved for this machine keeps its relay origin, so this pairing and any later

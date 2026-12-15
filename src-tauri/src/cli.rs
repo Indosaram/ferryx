@@ -4692,7 +4692,7 @@ pub fn run_remote_cli(command: RemoteCliCommand) -> Result<(), String> {
 }
 
 /// The one stdout line `remote ssh-grant` prints; the SSH client parses it.
-fn ssh_grant_line(grant: &crate::remote::auth::SshLoginGrant) -> Result<String, String> {
+pub(crate) fn ssh_grant_line(grant: &crate::remote::auth::SshLoginGrant) -> Result<String, String> {
     serde_json::to_string(grant).map_err(|error| error.to_string())
 }
 

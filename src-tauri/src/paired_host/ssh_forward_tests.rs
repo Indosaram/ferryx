@@ -548,3 +548,61 @@ async fn rejected_lease_falls_back_to_a_grant_on_the_same_row() {
     assert!(rows[0].generation.0 > seeded.generation.0);
     assert_eq!(rows[0].ssh_host_id.as_deref(), Some("ssh-stale"));
 }
+
+/// The join between the two halves: the exact line `ferryx-cli remote ssh-grant` prints, from the
+/// serializer it uses, parses into an attach this side accepts and pairs a row that reloads, for
+/// a target enrolled with an account and for one that is not (empty epoch, as its attach router
+/// binds into the prologue). Relay and account entry points stay strict about the epoch.
+#[tokio::test]
+async fn cli_ssh_grant_line_joins_the_desk_grant_parser_for_enrolled_and_empty_epochs() {
+    for (n, epoch) in ["7", ""].into_iter().enumerate() {
+        let machine_id = format!("machine-ssh-join-{n}");
+        let line = crate::cli::ssh_grant_line(&crate::remote::auth::SshLoginGrant {
+            pairing_token: "grant-token".into(),
+            machine_id: machine_id.clone(),
+            machine_attach_public_key: KEY_A.into(),
+            enrollment_epoch: epoch.into(),
+            gateway_port: 43821,
+        })
+        .unwrap();
+        let stdout = format!("{line}\n");
+
+        let grant = parse_ssh_grant(stdout.as_bytes()).expect("the CLI line parses");
+        assert_eq!(grant.pairing_token.0, "grant-token");
+        assert_eq!(grant.machine_id, machine_id);
+        assert_eq!(grant.gateway_port, 43821);
+        let attach = HostAttach {
+            machine_attach_public_key: grant.machine_attach_public_key,
+            enrollment_epoch: grant.enrollment_epoch,
+        };
+        assert_eq!(attach.enrollment_epoch, epoch);
+        assert!(attach.is_valid_ssh_grant(), "epoch {epoch:?} is a valid SSH attach");
+        assert_eq!(attach.is_valid(), !epoch.is_empty(), "relay/account stay strict");
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let service = PairedHostService::open_test_loopback(data.clone());
+        let host_id = format!("ssh-join-{n}");
+        let host = sample_host(&host_id, "join", "100.110.225.111", Some("indo"));
+        link_through(
+            &service,
+            &host,
+            &identity(&machine_id, KEY_A),
+            &FakeMachine::new(&machine_id, KEY_A),
+            stdout,
+            &SshSide::default(),
+        )
+        .await
+        .expect("the grant pairs the host");
+
+        let reloaded = crate::paired_host::inventory::Inventory::open_test_loopback(&data)
+            .expect("the paired row reloads");
+        assert_eq!(
+            reloaded.paired_machine_epochs().get(&machine_id).map(String::as_str),
+            Some(epoch)
+        );
+        let rows = reloaded.list();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ssh_host_id.as_deref(), Some(host_id.as_str()));
+    }
+}

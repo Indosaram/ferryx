@@ -124,9 +124,18 @@ pub struct HostAttach {
 impl HostAttach {
     /// Non-empty, control-free, and the key is base64 of exactly 32 bytes.
     pub fn is_valid(&self) -> bool {
+        valid_text(&self.enrollment_epoch, 256) && self.key_is_valid()
+    }
+    /// [`Self::is_valid`], except the epoch may be empty: an SSH login grant from a target that is
+    /// not enrolled with an account carries the empty epoch its attach router binds into the
+    /// handshake prologue. Only rows linked to an SSH host may hold such an attach.
+    pub fn is_valid_ssh_grant(&self) -> bool {
+        (self.enrollment_epoch.is_empty() || valid_text(&self.enrollment_epoch, 256))
+            && self.key_is_valid()
+    }
+    fn key_is_valid(&self) -> bool {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
-        valid_text(&self.enrollment_epoch, 256)
-            && valid_text(&self.machine_attach_public_key, 256)
+        valid_text(&self.machine_attach_public_key, 256)
             && STANDARD
                 .decode(&self.machine_attach_public_key)
                 .is_ok_and(|key| key.len() == 32)
@@ -430,7 +439,9 @@ fn load(path: &Path, loopback_http: bool) -> Result<Disk> {
                 return Err(InventoryError::Unavailable);
             }
         }
-        if row.attach.as_ref().is_some_and(|attach| !attach.is_valid()) {
+        if row.attach.as_ref().is_some_and(|attach| {
+            !(attach.is_valid() || (row.ssh_host_id.is_some() && attach.is_valid_ssh_grant()))
+        }) {
             return Err(InventoryError::Unavailable);
         }
         match (&row.device_token, row.auth_status, row.grant_scope) {
@@ -581,11 +592,15 @@ impl Inventory {
     ) -> Result<()> {
         self.validate_generation(id, generation)?;
         let mut candidate = self.disk.clone();
-        candidate
+        let row = candidate
             .hosts
             .get_mut(id)
-            .ok_or(InventoryError::StaleGeneration)?
-            .ssh_host_id = ssh_host_id;
+            .ok_or(InventoryError::StaleGeneration)?;
+        // An attach valid only through its SSH link cannot outlive that link.
+        if ssh_host_id.is_none() && row.attach.as_ref().is_some_and(|a| !a.is_valid()) {
+            return Err(InventoryError::InvalidInput);
+        }
+        row.ssh_host_id = ssh_host_id;
         self.write_disk(candidate)
     }
     pub fn capture(&mut self, id: &str, generation: Epoch) -> Result<CredentialLease> {
@@ -763,7 +778,7 @@ impl Inventory {
         pairing: &Pairing,
         device_id: Option<String>,
     ) -> Result<HostView> {
-        self.pair_record(pairing, device_id, None)
+        self.pair_record(pairing, device_id, None, None)
     }
     /// Like [`Self::pair_with_device`], also recording the machine attach key and epoch the
     /// pairing was verified against, so relay traffic to this host can be end-to-end encrypted.
@@ -776,13 +791,28 @@ impl Inventory {
         if !attach.is_valid() {
             return Err(InventoryError::InvalidInput);
         }
-        self.pair_record(pairing, device_id, Some(attach))
+        self.pair_record(pairing, device_id, Some(attach), None)
+    }
+    /// Like [`Self::pair_attached`] for an SSH login grant: the attach may carry an empty epoch
+    /// ([`HostAttach::is_valid_ssh_grant`]), so the row is written already linked to `ssh_host_id`.
+    pub fn pair_ssh_attached(
+        &mut self,
+        pairing: &Pairing,
+        device_id: Option<String>,
+        attach: HostAttach,
+        ssh_host_id: String,
+    ) -> Result<HostView> {
+        if !attach.is_valid_ssh_grant() {
+            return Err(InventoryError::InvalidInput);
+        }
+        self.pair_record(pairing, device_id, Some(attach), Some(ssh_host_id))
     }
     fn pair_record(
         &mut self,
         pairing: &Pairing,
         device_id: Option<String>,
         attach: Option<HostAttach>,
+        ssh_host_id: Option<String>,
     ) -> Result<HostView> {
         let (id, mut row) = pairing_record(pairing, Epoch(1), self.loopback_http)?;
         if let Some(dev_id) = &device_id {
@@ -793,6 +823,7 @@ impl Inventory {
         row.generation = self.next_generation(&id)?;
         row.device_id = device_id;
         row.attach = attach;
+        row.ssh_host_id = ssh_host_id;
         let mut candidate = self.disk.clone();
         candidate.generations.insert(id.clone(), row.generation);
         candidate.hosts.insert(id.clone(), row);
