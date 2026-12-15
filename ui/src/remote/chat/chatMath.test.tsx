@@ -1,14 +1,15 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { resetAppearanceSettings, saveAppearanceSettings } from "../../lib/appearanceSettings";
+import { loadRenderMath, PANE_CHAT_RENDER_MATH_STORAGE_KEY, saveRenderMath } from "../../lib/paneChatPreferences";
+import { ChatSection } from "../../components/settings/ChatSection";
 import { MobileChatMessage } from "./MobileChatMessage";
 
 const KATEX_SELECTOR = ".katex";
 
 afterEach(() => {
   cleanup();
-  resetAppearanceSettings();
+  window.localStorage.clear();
 });
 
 // Subscribe before rendering, rather than polling or assuming import timing.
@@ -39,6 +40,22 @@ async function renderWithMath(props: Partial<React.ComponentProps<typeof MobileC
 }
 
 describe("chat math", () => {
+  it("applies the ChatSection toggle to mounted prose and recovers corrupt storage through a storage event", async () => {
+    const { container } = await renderWithMath({ content: "Result: $x^2$." });
+    render(<ChatSection />);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Render math in chat" }));
+    expect(loadRenderMath()).toBe(false);
+    expect(container.querySelector(".katex")).toBeNull();
+    expect(container.textContent).toContain("$x^2$");
+    act(() => {
+      window.localStorage.setItem(PANE_CHAT_RENDER_MATH_STORAGE_KEY, "{broken");
+      window.dispatchEvent(new StorageEvent("storage", { key: PANE_CHAT_RENDER_MATH_STORAGE_KEY }));
+    });
+    expect(loadRenderMath()).toBe(true);
+    expect(screen.getByRole("checkbox", { name: "Render math in chat" })).toBeChecked();
+    expect(container.querySelector(".katex")).not.toBeNull();
+  });
+
   it("renders inline powers through KaTeX", async () => {
     const { container } = await renderWithMath({ content: "Result: $x^2$." });
     expect(container.querySelector(".katex .katex-html .msupsub")).not.toBeNull();
@@ -78,7 +95,7 @@ $$
     const { container } = await renderWithMath({ content });
     // A store update notifies the subscribed prose even when the message's props
     // stay identical and React.memo skips rerendering the parent message.
-    act(() => { saveAppearanceSettings({ renderMath: false }); });
+    act(() => { saveRenderMath(false); });
     expect(container.querySelector(".katex, .katex-display")).toBeNull();
     // Math off stops the math and nothing else: the body is still markdown, and the
     // formula stays readable as its own source.

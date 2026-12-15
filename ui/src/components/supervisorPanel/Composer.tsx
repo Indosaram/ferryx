@@ -7,6 +7,15 @@ import { parseMentions } from '../../lib/supervisorPanel/model';
 import type { ComposerProps, ComposerSendResult, MentionOption } from './types';
 
 const MENTION_AT_CARET = /(^|\s)@([^\s@]*)$/;
+const MAX_COMPOSER_HEIGHT_PX = 192;
+
+function resizeTextarea(el: HTMLTextAreaElement | null) {
+  if (!el) return;
+  el.style.height = 'auto';
+  if (el.scrollHeight > 0) {
+    el.style.height = `${Math.min(el.scrollHeight, MAX_COMPOSER_HEIGHT_PX)}px`;
+  }
+}
 
 function mentionLabel(option: MentionOption): string {
   return `${option.title} · ${option.computer}`;
@@ -30,6 +39,10 @@ export function Composer({ sessions, touch, onSend, seed, voiceConversation }: C
     setError(null);
     inputRef.current?.focus();
   }, [seed]);
+
+  useEffect(() => {
+    resizeTextarea(inputRef.current);
+  }, [text]);
 
   const match = MENTION_AT_CARET.exec(text.slice(0, caret));
   const query = match ? match[2].toLowerCase() : null;
@@ -87,6 +100,7 @@ export function Composer({ sessions, touch, onSend, seed, voiceConversation }: C
     setActive(0);
     setDismissed(false);
     setError(null);
+    resizeTextarea(e.currentTarget);
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -157,17 +171,18 @@ export function Composer({ sessions, touch, onSend, seed, voiceConversation }: C
           rows={1}
           value={text}
           onChange={onChange}
+          onInput={(e) => resizeTextarea(e.currentTarget)}
           onKeyDown={onKeyDown}
           onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
           placeholder="Tell the supervisor anything"
           aria-label="Tell the supervisor anything"
-          role="combobox"
-          aria-expanded={open}
+          aria-haspopup={open ? 'listbox' : undefined}
+          aria-expanded={open ? true : undefined}
           aria-controls={open ? listId : undefined}
           aria-activedescendant={open ? `${listId}-${active}` : undefined}
           aria-autocomplete="list"
           className={cn(
-            'min-w-0 flex-1 resize-none bg-transparent py-1.5 leading-snug text-foreground outline-none placeholder:text-muted-foreground',
+            'max-h-48 min-w-0 flex-1 resize-none overflow-y-auto bg-transparent py-1.5 leading-snug text-foreground outline-none placeholder:text-muted-foreground',
             touch ? 'min-h-11 text-base' : 'text-[13px]',
           )}
         />

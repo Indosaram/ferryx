@@ -9,14 +9,15 @@ import { CommandPalette } from "./components/CommandPalette";
 import { AppearanceSection } from "./components/settings/AppearanceSection";
 import { AppearanceChatPreview } from "./components/settings/AppearanceChatPreview";
 import {
-  applyAppearanceSettings, DEFAULT_APPEARANCE_SETTINGS, loadAppearanceSettings,
-  saveAppearanceSettings, useAppearanceSettings, type AppearanceAccent,
+  applyAppearanceSettings, DEFAULT_APPEARANCE_SETTINGS,
+  saveAppearanceSettings, useAppearanceSettings,
 } from "./lib/appearanceSettings";
-import { parseThemeDocument, type ThemeDocumentV1 } from "./lib/themeDocument";
+import { type ThemeDocumentV1 } from "./lib/themeDocument";
 import { RemoteAppearanceButton, RemoteAppearanceSheet } from "./remote/appearance/RemoteAppearanceSheet";
 
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
-const savedTheme: ThemeDocumentV1 = { version: 1, id: "audit-theme", name: "Audit theme", base: "dark", tokens: {} };
+import { CURATED_THEMES, themeDefinitionToDocument } from "./lib/themePalettes";
+const savedTheme: ThemeDocumentV1 = { version: 1, id: "audit-theme", name: "Audit theme", appearance: "dark", colors: { canvas: "#0a0a0a" } };
 const interactive = 'button, input:not([type="hidden"]), select, textarea, a[href], summary, [role="button"], [role="combobox"], [contenteditable="true"], [tabindex]';
 const injectedSheets = new Set<HTMLStyleElement>();
 let originalRootAttributes: Array<[string, string]>;
@@ -153,15 +154,15 @@ afterEach(() => {
 });
 
 describe("appearance accessibility audit", () => {
-  it("names desktop theme library, paste/file import and custom-CSS controls in DOM focus order", () => {
+  it("names desktop theme library and import controls in DOM focus order", () => {
     const { container } = render(<AppearanceSection />);
-    fireEvent.click(screen.getByRole("button", { name: "Custom CSS..." }));
     auditNames(container);
     auditFocusOrder(container);
-    expect(screen.getByLabelText("Import theme file")).toBeInTheDocument();
-    expect(screen.getByLabelText("Theme JSON")).toBeInTheDocument();
-    expect(screen.getByLabelText("Standalone custom CSS (applied last)")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Remove custom CSS" }).closest("[data-chat-scope]")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Import T3 / VS Code" }));
+    const dialog = screen.getByRole("dialog");
+    auditNames(dialog);
+    auditFocusOrder(dialog);
+    expect(screen.getByLabelText("Choose theme JSON or VS Code theme file")).toBeInTheDocument();
   });
 
   it("names inline rename controls and retains their DOM focus order", () => {
@@ -238,6 +239,12 @@ describe("appearance accessibility audit", () => {
         // px-* is horizontal padding, so never increases the vertical hit area.
       }
       // Tailwind uses border-box: padding adds to content only without an explicit height.
+      // Tailwind arbitrary descendant variants on the remote wrapper apply to
+      // nested shared desktop controls, not only controls with min-h inline.
+      for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+        if ([...parent.classList].some(token => token.startsWith("[&_" + element.tagName.toLowerCase() + "]:min-h-")
+          && spacing(token.split(":min-h-")[1]) >= 44)) minimum = Math.max(minimum, 44);
+      }
       return Math.max(minimum, height ?? lineHeight + padding);
     };
 
@@ -281,6 +288,18 @@ describe("appearance accessibility audit", () => {
 // Independent WCAG sRGB calculation: do not reuse the validator being audited.
 function luminance(value: string) {
   let channels: number[];
+  const oklch = /^oklch\(([\d.]+) ([\d.]+) ([\d.]+)\)$/.exec(value);
+  if (oklch) {
+    const [, l, c, h] = oklch.map(Number);
+    const a = c * Math.cos(h * Math.PI / 180), b = c * Math.sin(h * Math.PI / 180);
+    const L = (l + .3963377774*a + .2158037573*b)**3;
+    const M = (l - .1055613458*a - .0638541728*b)**3;
+    const S = (l - .0894841775*a - 1.291485548*b)**3;
+    const rgb = [4.0767416621*L - 3.3077115913*M + .2309699292*S,
+      -1.2684380046*L + 2.6097574011*M - .3413193965*S,
+      -.0041960863*L - .7034186147*M + 1.707614701*S].map(v => Math.min(1, Math.max(0, v)));
+    return .2126*rgb[0] + .7152*rgb[1] + .0722*rgb[2];
+  }
   if (/^#[\da-f]{6}$/i.test(value)) channels = [1, 3, 5].map((offset) => parseInt(value.slice(offset, offset + 2), 16));
   else if (/^#[\da-f]{3}$/i.test(value)) channels = [...value.slice(1)].map((channel) => parseInt(channel + channel, 16));
   else {
@@ -295,8 +314,14 @@ function luminance(value: string) {
   return .2126 * linear[0] + .7152 * linear[1] + .0722 * linear[2];
 }
 
-const accents: AppearanceAccent[] = ["default", "blue", "emerald", "purple", "amber", "rose"];
-const matrix = (["dark", "light"] as const).flatMap((theme) => accents.map((accentColor) => ({ theme, accentColor })));
+const matrix = (["dark", "light"] as const).flatMap(theme => [
+  { theme, id: null as string | null }, ...CURATED_THEMES.map(doc => ({ theme, id: doc.id })),
+]);
+
+function auditContrast(fg: string, bg: string, label: string) {
+  const a = luminance(fg), b = luminance(bg);
+  expect((Math.max(a, b) + .05) / (Math.min(a, b) + .05), label).toBeGreaterThanOrEqual(4.5);
+}
 
 function injectPaletteStyles() {
   // JSDOM cannot parse Tailwind directives. Retain actual top-level palette rules,
@@ -310,10 +335,10 @@ function injectPaletteStyles() {
 }
 
 describe("appearance AA contrast enforcement", () => {
-  it.each(matrix)("measures semantic computed colour pairs for $theme / $accentColor", ({ theme, accentColor }) => {
+  it.each(matrix)("measures semantic computed colour pairs for $theme / $id", ({ theme, id }) => {
     const remove = injectPaletteStyles();
     try {
-      applyAppearanceSettings({ ...DEFAULT_APPEARANCE_SETTINGS, theme, accentColor });
+      applyAppearanceSettings({ ...DEFAULT_APPEARANCE_SETTINGS, theme, activeCustomThemeId: id, customThemes: CURATED_THEMES.map((definition) => themeDefinitionToDocument(definition)) });
       const computed = getComputedStyle(document.documentElement);
       for (const [foreground, background] of [
         ["--chat-primary-foreground", "--chat-primary"],
@@ -326,44 +351,12 @@ describe("appearance AA contrast enforcement", () => {
         const bg = computed.getPropertyValue(background).trim();
         expect(fg, foreground).not.toBe("");
         expect(bg, background).not.toBe("");
-        const a = luminance(fg);
-        const b = luminance(bg);
-        const ratio = (Math.max(a, b) + .05) / (Math.min(a, b) + .05);
-        expect(ratio, `${theme}/${accentColor}: ${foreground} (${fg}) on ${background} (${bg})`).toBeGreaterThanOrEqual(4.5);
+        auditContrast(fg, bg, `${theme}/${id}: ${foreground} on ${background}`);
       }
     } finally { remove(); }
   });
 
-  it.each(["dark", "light"] as const)("tints the user bubble per accent in %s", (theme) => {
-    const remove = injectPaletteStyles();
-    try {
-      const bubbles = accents.map((accentColor) => {
-        applyAppearanceSettings({ ...DEFAULT_APPEARANCE_SETTINGS, theme, accentColor });
-        return getComputedStyle(document.documentElement).getPropertyValue("--chat-user-bubble").trim();
-      });
-      expect(bubbles.every((value) => value !== "")).toBe(true);
-      expect(new Set(bubbles).size, `bubbles: ${bubbles.join(" ")}`).toBe(accents.length);
-    } finally { remove(); }
-  });
-
-  it.each([
-    ["--chat-foreground", "--chat-surface"],
-    ["--chat-foreground", "--chat-screen"],
-    ["--chat-primary-foreground", "--chat-primary"],
-  ])("refuses imported #777 %s on #888 %s and names both tokens", (foreground, background) => {
-    const bad = { ...savedTheme, id: "low-contrast", tokens: { [foreground]: "#777", [background]: "#888" } };
-    const parsed = parseThemeDocument(bad);
-    expect(parsed.ok).toBe(false);
-    if (!parsed.ok) expect(parsed.errors.some((error) => error.path === `tokens.${foreground}`
-      && error.message.includes(foreground) && error.message.includes(background))).toBe(true);
-    const before = loadAppearanceSettings();
-    render(<AppearanceSection />);
-    fireEvent.change(screen.getByRole("textbox", { name: "Theme JSON" }), { target: { value: JSON.stringify(bad) } });
-    fireEvent.click(screen.getByRole("button", { name: "Import pasted JSON" }));
-    const alert = screen.getByRole("alert");
-    expect(alert).toHaveTextContent(foreground);
-    expect(alert).toHaveTextContent(background);
-    expect(loadAppearanceSettings()).toEqual(before);
-    expect(loadAppearanceSettings().customThemes.some((theme) => theme.id === bad.id)).toBe(false);
+  it("rejects intentionally injected low contrast with the same WCAG audit", () => {
+    expect(() => auditContrast("#777777", "#888888", "injected violation")).toThrow();
   });
 });

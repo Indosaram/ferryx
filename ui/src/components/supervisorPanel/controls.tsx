@@ -84,7 +84,7 @@ export function OverflowMenu({
           aria-label={label}
           className={cn(
             'absolute right-0 top-full z-30 mt-1 overflow-hidden border border-border bg-popover p-1 shadow-elevation-4',
-            touch ? 'min-w-[210px] rounded-[13px]' : 'min-w-[180px] rounded-[10px]',
+            touch ? 'min-w-[210px] rounded-xl' : 'min-w-[180px] rounded-lg',
           )}
         >
           {items.map((item) => (

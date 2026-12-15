@@ -93,7 +93,7 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
           aria-current={destination === "supervisor" ? "page" : undefined}
           onClick={() => onSelectTab("supervisor")}
           className={cn(
-            "relative flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            "relative flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-phone-meta font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
             destination === "supervisor" ? "text-chat-link" : "text-chat-foreground-tertiary",
           )}
         >
@@ -102,7 +102,7 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
           {badgeCount > 0 ? (
             <span
               data-testid="phone-home-nav-supervisor-badge"
-              className="absolute left-[calc(50%+6px)] top-0 grid h-[18px] min-w-[18px] place-items-center rounded-full bg-chat-danger px-1 text-[11px] font-semibold tabular-nums text-white"
+              className="absolute left-[calc(50%+6px)] top-0 grid h-5 min-w-5 place-items-center rounded-full bg-chat-danger px-1 text-phone-meta font-semibold tabular-nums text-chat-screen"
             >
               {badgeCount}
             </span>
@@ -114,7 +114,7 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
           aria-current={destination === "worktrees" ? "page" : undefined}
           onClick={() => onSelectTab("worktrees")}
           className={cn(
-            "flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            "flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-phone-meta font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
             destination === "worktrees" ? "text-chat-link" : "text-chat-foreground-tertiary",
           )}
         >
@@ -130,7 +130,7 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
             title={mailTabDisabled ? mailLabels.unavailable : undefined}
             onClick={() => onSelectTab("mail")}
             className={cn(
-              "relative flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+              "relative flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-phone-meta font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
               showMail ? "text-chat-link" : "text-chat-foreground-tertiary",
             )}
           >
@@ -147,7 +147,7 @@ export function PhoneHomeView({ panel, destination, onSelectTab, worktrees, mail
             aria-current={showFleet ? "page" : undefined}
             onClick={() => onSelectTab("fleet")}
             className={cn(
-              "flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              "flex min-h-11 min-w-[72px] flex-1 flex-col items-center justify-center gap-0.5 text-phone-meta font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
               showFleet ? "text-chat-link" : "text-chat-foreground-tertiary",
             )}
           >

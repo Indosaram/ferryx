@@ -10,6 +10,7 @@ import { buildPanelView, needsYouCount, type DecisionView } from "../../lib/supe
 import { buildPrLaneView, prChecksByNumber, type WorktreeOnBranch } from "../../lib/supervisorPanel/prLane";
 import type { SessionTriageApi, SessionTriagePort } from "../../lib/supervisorPanel/usePanelAttention";
 import { elapsedLabel } from "../../lib/supervisorPanel/timeFormat";
+import { sessionTriageChips, type SessionTriageChips } from "../../lib/supervisorPanel/triageChips";
 import type { TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
 import type { SupervisorRunState, UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
 import type { VoiceCallPort } from "../../lib/voiceCall";
@@ -27,7 +28,7 @@ import { useDesktopSecretRequest } from "./DesktopSecretRequest";
 import { LiveDecision } from "./LiveDecision";
 import { logLine } from "./PanelSurface";
 import { PrSection } from "./PrSection";
-import { triageControlsFor, triageMenuItems } from "./Rows";
+import { DeliveryPill, HeldDraftIndicator, SnoozedPill, triageControlsFor, triageMenuItems, type HeldDraftControls } from "./Rows";
 import { SetupCard } from "./SetupCard";
 import { StatusGlyph } from "./StatusGlyph";
 import { activeRuleCount, SupervisorRulesList } from "./SupervisorRulesList";
@@ -173,6 +174,8 @@ export interface DesktopSupervisorWorkspaceProps {
   readonly menuItems?: readonly MenuItem[];
   /** The view is the last one read and cannot be acted on now; the holder banner says why. */
   readonly readOnly?: boolean;
+  /** False while the workspace is hidden: its window-level shortcuts stand down. */
+  readonly visible?: boolean;
 }
 
 function useElementWidth<T extends HTMLElement>() {
@@ -219,6 +222,7 @@ export function DesktopSupervisorWorkspace({
   holder,
   menuItems = [],
   readOnly = false,
+  visible = true,
 }: DesktopSupervisorWorkspaceProps) {
   const [filter, setFilter] = useState<SessionFilter>("all");
   const [selectedRef, setSelectedRef] = useState<string | null>(null);
@@ -242,8 +246,12 @@ export function DesktopSupervisorWorkspace({
   );
   const prChecks = useMemo(() => (prLane ? prChecksByNumber(prLane) : undefined), [prLane]);
   const secretRequestFor = useDesktopSecretRequest(snapshot, secretPort);
+  const sessionByRef = useMemo(
+    () => new Map((snapshot?.sessions ?? []).map((session) => [session.sessionRef, session] as const)),
+    [snapshot],
+  );
   const triageItemsFor = (sessionRef: string) => {
-    const session = triage ? snapshot?.sessions.find((candidate) => candidate.sessionRef === sessionRef) : undefined;
+    const session = triage ? sessionByRef.get(sessionRef) : undefined;
     return triage && session ? triageMenuItems(triageControlsFor(triage, session)) : [];
   };
   const [answered, setAnswered] = useState<readonly AnsweredDecision[]>([]);
@@ -262,12 +270,33 @@ export function DesktopSupervisorWorkspace({
   });
   const dismissAnswered = (promptId: string) => setAnswered((list) => list.filter((item) => item.promptId !== promptId));
   const confirmed = view ? answered.filter((item) => !view.decisions.some((d) => d.promptId === item.promptId)) : [];
+  const chipsFor = (sessionRef: string): SessionTriageChips | null => {
+    const session = sessionByRef.get(sessionRef);
+    return session ? sessionTriageChips(session, nowMs) : null;
+  };
+  const heldDraftControlsFor = (sessionRef: string, chips: SessionTriageChips | null): HeldDraftControls | null => {
+    const held = chips?.heldDraft;
+    if (!held) return null;
+    const draftRequestId = held.draftRequestId;
+    return {
+      unknown: held.unknown,
+      onClear: triage && draftRequestId ? () => void triage.clearUnknownDraft(sessionRef, draftRequestId) : undefined,
+    };
+  };
+  const chipLine = (chips: SessionTriageChips | null) =>
+    chips && (chips.snoozedLabel || chips.delivery) ? (
+      <span className="mt-0.5 flex flex-wrap gap-1">
+        {chips.snoozedLabel ? <SnoozedPill label={chips.snoozedLabel} /> : null}
+        {chips.delivery ? <DeliveryPill delivery={chips.delivery} /> : null}
+      </span>
+    ) : null;
   const mentions = useMemo(
     () => (snapshot?.sessions ?? []).map((s) => ({ sessionRef: s.sessionRef, title: s.title, computer: s.hostLabel })),
     [snapshot],
   );
 
   useEffect(() => {
+    if (!visible) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.code !== "Backslash" || event.altKey || event.shiftKey) return;
       if (!(event.metaKey || event.ctrlKey)) return;
@@ -276,7 +305,7 @@ export function DesktopSupervisorWorkspace({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [narrow]);
+  }, [narrow, visible]);
 
   const waitingSessions = allSessions.filter((s) => s.bucket === "waiting");
   const runningSessions = allSessions.filter((s) => s.bucket === "running");
@@ -284,7 +313,13 @@ export function DesktopSupervisorWorkspace({
   const rulesOnCount = snapshot ? activeRuleCount(snapshot.rules) : 0;
   // An older hub sends no work list: the section stays out.
   const work = snapshot?.work ?? [];
+  const detailRef = useRef<HTMLElement>(null);
   const selected = selectedRef ? allSessions.find((s) => s.sessionRef === selectedRef) ?? null : null;
+  const selectedSessionRef = selected?.sessionRef ?? null;
+  useEffect(() => {
+    if (!selectedSessionRef) return;
+    detailRef.current?.focus();
+  }, [selectedSessionRef]);
   const summaryLine = supervisorSummary(view, allSessions.length);
   const status = connectionLabel(connection, nowMs);
   const ready = Boolean(snapshot && view && !snapshot.setupRequired);
@@ -294,7 +329,9 @@ export function DesktopSupervisorWorkspace({
 
   const renderListRow = (item: UnifiedSessionItem) => {
     const isSelected = item.sessionRef === selectedRef;
-    return (
+    const chips = chipsFor(item.sessionRef);
+    const heldDraft = heldDraftControlsFor(item.sessionRef, chips);
+    const button = (
       <button
         key={item.sessionRef}
         type="button"
@@ -305,7 +342,7 @@ export function DesktopSupervisorWorkspace({
         onClick={() => setSelectedRef(isSelected ? null : item.sessionRef)}
         onDoubleClick={() => actions.openSession(item.sessionRef)}
         className={cn(
-          "flex min-h-9 w-full items-center gap-2 rounded-[7px] px-2.5 py-1 text-left transition-colors hover:bg-white/[0.06] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          "flex min-h-9 w-full items-center gap-2 rounded-md px-2.5 py-1 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
           isSelected && "bg-worktree-sidebar-accent",
         )}
       >
@@ -313,6 +350,7 @@ export function DesktopSupervisorWorkspace({
         <span className="min-w-0 flex-1">
           <span className={cn("block truncate font-medium text-foreground", PRIMARY)}>{item.title}</span>
           <span className={cn("block truncate text-muted-foreground", SECONDARY)}>{item.detail}</span>
+          {chipLine(chips)}
         </span>
         {item.statusLabel ? (
           <span className={cn("shrink-0 font-medium", SECONDARY, item.retrying ? "text-status-working" : "text-status-warning")}>
@@ -320,6 +358,13 @@ export function DesktopSupervisorWorkspace({
           </span>
         ) : null}
       </button>
+    );
+    if (!heldDraft) return button;
+    return (
+      <div key={item.sessionRef} className="flex flex-col gap-1">
+        {button}
+        <HeldDraftIndicator heldDraft={heldDraft} />
+      </div>
     );
   };
 
@@ -340,23 +385,13 @@ export function DesktopSupervisorWorkspace({
   const sideSections =
     snapshot && view ? (
       <>
-        {view.log.total === 0 ? (
-          <section aria-label={SUPERVISOR_COPY.doneToday} className="flex flex-col gap-2">
-            <div className={SECTION_HEADING}>
-              <span>{SUPERVISOR_COPY.doneToday}</span>
-              <span className="tabular-nums">0</span>
-            </div>
-            <p className="rounded-[9px] bg-card px-3 py-3 text-xs text-muted-foreground">{SUPERVISOR_COPY.doneTodayEmpty}</p>
-          </section>
-        ) : (
-            <ActionLog
-              entries={view.log.all.map((entry) => logLine(entry, nowMs))}
-              onUndo={(id) => {
-                const entry = view.log.all.find((line) => line.id === id);
-                void feedback.report(actions.undo(id), entry ? undoneNotice(entry.summary) : undefined);
-              }}
-            />
-        )}
+        <ActionLog
+          entries={view.log.all.map((entry) => logLine(entry, nowMs))}
+          onUndo={(id) => {
+            const entry = view.log.all.find((line) => line.id === id);
+            void feedback.report(actions.undo(id), entry ? undoneNotice(entry.summary) : undefined);
+          }}
+        />
 
         {transcript && transcript.messages.length > 0 ? (
           <TranscriptSection messages={transcript.messages} onExport={transcript.exportFile} />
@@ -570,9 +605,12 @@ export function DesktopSupervisorWorkspace({
 
                 {selected ? (
                   <section
-                    aria-label={`Session ${selected.title}`}
+                    ref={detailRef}
+                    role="region"
+                    aria-label="Selected session"
+                    tabIndex={-1}
                     data-testid="supervisor-session-detail"
-                    className="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5"
+                    className="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
                     <div className="flex items-start gap-2.5">
                       <StatusGlyph state={selected.glyph} className="mt-0.5" />
@@ -652,7 +690,10 @@ export function DesktopSupervisorWorkspace({
                   ))}
                   {view.sessions
                     .filter((row) => row.glyph === "needsYou" || row.glyph === "failed")
-                    .map((row) => (
+                    .map((row) => {
+                      const chips = chipsFor(row.sessionRef);
+                      const heldDraft = heldDraftControlsFor(row.sessionRef, chips);
+                      return (
                       <article
                         key={row.sessionRef}
                         data-testid="waiting-row"
@@ -667,6 +708,8 @@ export function DesktopSupervisorWorkspace({
                           </p>
                           {row.age ? <span className={cn("shrink-0 tabular-nums text-muted-foreground", SECONDARY)}>{row.age}</span> : null}
                         </div>
+                        {chipLine(chips)}
+                        {heldDraft ? <HeldDraftIndicator heldDraft={heldDraft} /> : null}
                         {(row.reason ?? row.why) ? (
                           <p className={cn("leading-snug text-foreground", PRIMARY)}>{row.reason ?? row.why}</p>
                         ) : null}
@@ -688,7 +731,8 @@ export function DesktopSupervisorWorkspace({
                           />
                         </div>
                       </article>
-                    ))}
+                      );
+                    })}
                   {needsYouCount(view) === 0 && confirmed.length === 0 ? (
                     <div className="flex flex-col items-center gap-1.5 rounded-xl border border-border bg-card px-5 py-7 text-center">
                       <StatusGlyph state="done" className="size-6" />
@@ -709,7 +753,7 @@ export function DesktopSupervisorWorkspace({
                         key={item.goalId}
                         data-testid="work-row"
                         data-origin={item.origin}
-                        className="flex items-start gap-2.5 rounded-[10px] border border-border bg-card px-3 py-2.5"
+                        className="flex items-start gap-2.5 rounded-lg border border-border bg-card px-3 py-2.5"
                       >
                         <StatusGlyph state={WORK_GLYPH[item.runState] ?? "idle"} className="mt-0.5" />
                         <div className="min-w-0 flex-1">
@@ -751,7 +795,7 @@ export function DesktopSupervisorWorkspace({
                         <div
                           key={entry.id}
                           data-testid="handling-row"
-                          className="flex items-center gap-2.5 rounded-[10px] border border-border bg-card px-3 py-2.5"
+                          className="flex items-center gap-2.5 rounded-lg border border-border bg-card px-3 py-2.5"
                         >
                           <StatusGlyph state="working" />
                           <button

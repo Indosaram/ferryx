@@ -13,8 +13,7 @@ import {
 } from "../../lib/shortcuts";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
-import { Label } from "../ui/label";
-import { SettingsHeading } from "./primitives";
+import { AlertText, FieldLabel, MicroButton, SettingsHeading } from "./primitives";
 import type { ShortcutsSectionProps } from "./types";
 
 const GROUPS = ["all", "Tabs", "Workspaces", "Terminal Panes", "Global", "View"] as const;
@@ -167,9 +166,9 @@ export function ShortcutsSection({
 
       {!isMac && onChangePreset ? (
         <div className="mb-3">
-          <Label htmlFor="shortcut-preset" className="mb-1.5 block text-[11px] font-medium">
+          <FieldLabel htmlFor="shortcut-preset" className="mb-1.5 block">
             Shortcut preset
-          </Label>
+          </FieldLabel>
           <select
             id="shortcut-preset"
             value={preset}
@@ -222,20 +221,19 @@ export function ShortcutsSection({
           {GROUPS.map((group) => {
             const isSelected = selectedGroup === group;
             return (
-              <Button
+              <MicroButton
                 key={group}
                 type="button"
-                size="sm"
                 variant={isSelected ? "default" : "secondary"}
                 onClick={() => setSelectedGroup(group)}
-                className={`h-6 rounded px-2 text-[11px] font-medium shadow-none ${
+                className={`rounded font-medium shadow-none ${
                   isSelected
                     ? "bg-primary text-primary-foreground"
                     : "bg-muted/60 text-muted-foreground hover:bg-muted hover:text-foreground"
                 }`}
               >
                 {group === "all" ? "All" : group}
-              </Button>
+              </MicroButton>
             );
           })}
         </div>
@@ -274,7 +272,7 @@ export function ShortcutsSection({
                         placeholder="Press a chord, Esc to cancel"
                         onKeyDown={(event) => handleRecorderKeyDown(shortcut.id, event)}
                         onBlur={() => setRecordingId(null)}
-                        className="h-6 w-44 bg-background px-2 text-[11px]"
+                        className="h-7 w-44 bg-background px-2 text-[11px]"
                       />
                     ) : label ? (
                       <>
@@ -293,19 +291,16 @@ export function ShortcutsSection({
                     ) : (
                       <span className="text-[11px] italic text-muted-foreground">Unbound</span>
                     )}
-                    <Button
+                    <MicroButton
                       type="button"
-                      size="sm"
                       variant="ghost"
                       aria-label={`Edit shortcut for ${shortcut.title}`}
                       onClick={() => startRecording(shortcut.id)}
-                      className="h-6 px-1.5 text-[11px]"
                     >
                       Edit
-                    </Button>
-                    <Button
+                    </MicroButton>
+                    <MicroButton
                       type="button"
-                      size="sm"
                       variant="ghost"
                       aria-label={`Unbind shortcut for ${shortcut.title}`}
                       disabled={!label}
@@ -314,13 +309,11 @@ export function ShortcutsSection({
                         setNotice(null);
                         onChangeOverride(shortcut.id, null);
                       }}
-                      className="h-6 px-1.5 text-[11px]"
                     >
                       Unbind
-                    </Button>
-                    <Button
+                    </MicroButton>
+                    <MicroButton
                       type="button"
-                      size="sm"
                       variant="ghost"
                       aria-label={`Reset shortcut for ${shortcut.title}`}
                       disabled={!overridden}
@@ -329,19 +322,19 @@ export function ShortcutsSection({
                         setNotice(null);
                         onChangeOverride(shortcut.id, undefined);
                       }}
-                      className="h-6 px-1.5 text-[11px]"
                     >
                       Reset
-                    </Button>
+                    </MicroButton>
                   </div>
                 </div>
                 {rowNotice ? (
-                  <div
-                    role={rowNotice.kind === "conflict" ? "alert" : "status"}
-                    className={`pb-2 text-[11px] ${rowNotice.kind === "conflict" ? "text-destructive" : "text-muted-foreground"}`}
-                  >
-                    {rowNotice.message}
-                  </div>
+                  rowNotice.kind === "conflict" ? (
+                    <AlertText className="pb-2">{rowNotice.message}</AlertText>
+                  ) : (
+                    <div role="status" className="pb-2 text-[11px] text-muted-foreground">
+                      {rowNotice.message}
+                    </div>
+                  )
                 ) : null}
               </div>
             );

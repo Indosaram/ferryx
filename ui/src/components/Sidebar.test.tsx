@@ -7,6 +7,7 @@ import type { Worktree } from "../lib/types";
 import { selectUnifiedInboxItems } from "../lib/attentionProjection";
 import { panelSnapshotFixture } from "../lib/supervisorPanel/fixtures";
 import { resetSessionStatusStoreForTests } from "../lib/sessionStatusStore";
+import { contrastRatio, type ThemeRgbColor } from "../lib/themePalettes";
 import { clearWorkspaceSnapshot, getWorkspaceSnapshot, setWorkspaceSnapshot } from "../state/workspaceSnapshotCache";
 import type { WorkspaceState } from "../state/workspaceStore";
 import { SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, SIDEBAR_WIDTH_STORAGE_KEY, Sidebar } from "./Sidebar";
@@ -532,13 +533,75 @@ describe("Sidebar navigation", () => {
     // The button is the last control in the titlebar, after the sidebar's own actions.
     const controls = within(titlebar).getAllByRole("button");
     expect(controls[controls.length - 1]).toBe(inboxButton);
-    expect(within(inboxButton).getByTestId("inbox-badge")).toHaveTextContent("2");
+    const badge = within(inboxButton).getByTestId("inbox-badge");
+    expect(badge).toHaveTextContent("2");
+    expect(badge).toHaveClass("text-[10px]", "text-background");
+    expect(badge).not.toHaveClass("text-[9px]", "text-black");
 
     // The popup is not mounted until the button asks for it.
     expect(screen.queryByTestId("inbox-popover")).toBeNull();
     fireEvent.click(inboxButton);
     expect(await screen.findByTestId("inbox-popover")).toBeInTheDocument();
     expect(screen.getByRole("dialog", { name: "Inbox" })).toBeInTheDocument();
+  });
+
+  it("keeps inbox badge contrast >= 4.5 for text-background on bg-status-warning in dark and light themes", () => {
+    const parseHex = (hex: string): ThemeRgbColor => {
+      const match = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex.trim());
+      if (!match) throw new Error(`Expected 6-digit hex color, got ${hex}`);
+      return {
+        r: Number.parseInt(match[1]!, 16),
+        g: Number.parseInt(match[2]!, 16),
+        b: Number.parseInt(match[3]!, 16),
+      };
+    };
+    const readBlock = (css: string, selector: string): string => {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const match = new RegExp(`${escaped}\\s*\\{([^}]*)\\}`).exec(css);
+      if (!match) throw new Error(`Missing CSS block for ${selector}`);
+      return match[1]!;
+    };
+    const readVar = (block: string, name: string): string | null => {
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const match = new RegExp(`${escaped}\\s*:\\s*(#[0-9a-f]{6})\\s*;`, "i").exec(block);
+      return match ? match[1]! : null;
+    };
+
+    const indexCss = readFileSync(resolve(__dirname, "../index.css"), "utf-8");
+    const runtimeCss = readFileSync(resolve(__dirname, "../settings-runtime.css"), "utf-8");
+    const rootBlock = readBlock(indexCss, ":root");
+    const darkBlock = readBlock(runtimeCss, ':root[data-theme="dark"]');
+    const lightBlock = readBlock(runtimeCss, ':root[data-theme="light"]');
+
+    const rootWarning = readVar(rootBlock, "--status-warning");
+    expect(rootWarning).not.toBeNull();
+
+    const themes = [
+      {
+        name: "charcoal",
+        background: readVar(rootBlock, "--background"),
+        statusWarning: rootWarning,
+      },
+      {
+        name: "dark",
+        background: readVar(darkBlock, "--background"),
+        statusWarning: readVar(darkBlock, "--status-warning") ?? rootWarning,
+      },
+      {
+        name: "light",
+        background: readVar(lightBlock, "--background"),
+        statusWarning: readVar(lightBlock, "--status-warning"),
+      },
+    ];
+
+    for (const theme of themes) {
+      expect(theme.background, `${theme.name} --background`).not.toBeNull();
+      expect(theme.statusWarning, `${theme.name} --status-warning`).not.toBeNull();
+      expect(
+        contrastRatio(parseHex(theme.background!), parseHex(theme.statusWarning!)),
+        `${theme.name}: ${theme.background} on ${theme.statusWarning}`,
+      ).toBeGreaterThanOrEqual(4.5);
+    }
   });
 
   it("passes unified Inbox items and focus and dismissal handlers to the popup", async () => {
@@ -865,6 +928,7 @@ describe("Sidebar navigation", () => {
 
     const separator = screen.getByRole("separator", { name: "Resize sidebar" });
     expect(separator).toBeInTheDocument();
+    expect(separator).toHaveClass("group");
     expect(separator.querySelector(".bg-worktree-sidebar-border")).toBeInTheDocument();
   });
 

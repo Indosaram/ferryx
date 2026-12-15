@@ -18,12 +18,12 @@ import { filterPartsForVisibility } from "./toolCallVisibility";
 import { ProposedPlanCard } from "./planCard";
 import { HtmlRenderFrame } from "./htmlRenderFrame";
 import { ApprovalMoreOptionsMenu } from "./approvalMoreOptions";
-import { resetAppearanceSettings, saveAppearanceSettings } from "../../../lib/appearanceSettings";
+import { saveRenderMath } from "../../../lib/paneChatPreferences";
 import type { ReferencePart } from "../referenceTypes";
 
 afterEach(() => {
   cleanup();
-  resetAppearanceSettings();
+  window.localStorage.clear();
 });
 
 const tool = (id: string, status: "running" | "completed" | "failed"): ReferencePart => ({
@@ -386,7 +386,7 @@ describe("F9 approval extras", () => {
 describe("F10 math off", () => {
   it("still renders markdown when math rendering is disabled", () => {
     act(() => {
-      saveAppearanceSettings({ renderMath: false });
+      saveRenderMath(false);
     });
     const { container } = render(<ChatProseMarkdown text={"**bold** and $x$"} assistant />);
     expect(container.querySelector("strong")).not.toBeNull();
@@ -395,7 +395,7 @@ describe("F10 math off", () => {
 
   it("still draws a code block in a message that also mentions a dollar sign", () => {
     act(() => {
-      saveAppearanceSettings({ renderMath: false });
+      saveRenderMath(false);
     });
     render(
       <MobileChatMessage id="m" role="assistant" content={"Cost is $5\n\n```ts\nconst a = 1;\n```"} />,

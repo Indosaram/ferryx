@@ -117,13 +117,17 @@ function LogLine({ line, touch, onUndo }: { line: ActionLogLine; touch?: boolean
 
 export function ActionLog({ entries, touch, onUndo }: ActionLogProps) {
   const [all, setAll] = useState(false);
+  const headingId = useId();
   const shown = all ? entries : entries.slice(0, 2);
   return (
-    <section aria-labelledby="supervisor-log-heading" className="flex flex-col gap-2.5">
+    <section aria-labelledby={headingId} className="flex flex-col gap-2.5">
       <div className="flex items-center gap-1.5">
-        <h2 id="supervisor-log-heading" className={cn('flex-1 font-medium text-muted-foreground', touch ? 'text-sm' : 'text-xs')}>
+        <h2 id={headingId} className={cn('flex-1 font-medium text-muted-foreground', touch ? 'text-sm' : 'text-xs')}>
           {SUPERVISOR_COPY.doneToday}
         </h2>
+        <span className={cn('tabular-nums text-muted-foreground', touch ? 'text-sm' : 'text-xs')}>
+          {entries.length}
+        </span>
         {entries.length > 2 ? (
           <button
             type="button"
@@ -135,11 +139,17 @@ export function ActionLog({ entries, touch, onUndo }: ActionLogProps) {
           </button>
         ) : null}
       </div>
-      <ol className="flex flex-col">
-        {shown.map((line) => (
-          <LogLine key={line.id} line={line} touch={touch} onUndo={onUndo} />
-        ))}
-      </ol>
+      {entries.length === 0 ? (
+        <p className={cn('rounded-lg bg-card px-3 py-3 text-muted-foreground', touch ? 'text-sm' : 'text-xs')}>
+          {SUPERVISOR_COPY.doneTodayEmpty}
+        </p>
+      ) : (
+        <ol className="flex flex-col">
+          {shown.map((line) => (
+            <LogLine key={line.id} line={line} touch={touch} onUndo={onUndo} />
+          ))}
+        </ol>
+      )}
     </section>
   );
 }

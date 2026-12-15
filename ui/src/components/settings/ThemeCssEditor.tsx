@@ -3,7 +3,7 @@ import { AlertTriangle, BookOpen } from "lucide-react";
 
 import { THEME_CSS_HOOKS, themeCssLoadsRemoteFiles } from "../../lib/themeCss";
 import { THEME_CSS_MAX_LENGTH } from "../../lib/themePalettes";
-import { Button } from "../ui/button";
+import { AlertText, MicroButton } from "./primitives";
 
 export type ThemeCssEditorProps = {
   value: string;
@@ -115,9 +115,9 @@ export function ThemeCssEditor({ value, onChange }: ThemeCssEditorProps) {
       ) : null}
 
       {overLimit ? (
-        <p role="alert" className="text-[11px] text-destructive">
+        <AlertText>
           Theme CSS exceeds {THEME_CSS_MAX_LENGTH.toLocaleString()} characters.
-        </p>
+        </AlertText>
       ) : null}
 
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -127,29 +127,26 @@ export function ThemeCssEditor({ value, onChange }: ThemeCssEditorProps) {
             : "Tab moves to the next control."}
         </p>
         <div className="flex items-center gap-1.5">
-          <Button
+          <MicroButton
             type="button"
-            size="sm"
             variant="ghost"
             onClick={() => setShowHooks((prev) => !prev)}
-            className="h-7 gap-1 px-2 text-[11px]"
+            className="gap-1"
           >
             <BookOpen className="size-3" aria-hidden="true" />
             {showHooks ? "Hide selectors" : "Stable selectors"}
-          </Button>
-          <Button
+          </MicroButton>
+          <MicroButton
             type="button"
-            size="sm"
             variant="ghost"
             disabled={!value}
             onClick={() => {
               onChange("");
               setPosition({ line: 1, column: 1 });
             }}
-            className="h-7 px-2 text-[11px]"
           >
             Clear CSS
-          </Button>
+          </MicroButton>
         </div>
       </div>
 

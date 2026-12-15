@@ -76,6 +76,7 @@ const SelectContent = React.forwardRef<
   <SelectPrimitive.Portal container={container}>
     <SelectPrimitive.Content
       ref={ref}
+      data-slot="popover-popup"
       className={cn(
         "relative z-50 max-h-96 min-w-[8rem] origin-[var(--radix-select-content-transform-origin)] overflow-hidden rounded-md border border-border bg-popover text-popover-foreground shadow-elevation-2 ease-out-expo data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=open]:duration-base data-[state=closed]:duration-quick data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-[0.97] data-[state=open]:zoom-in-[0.97] data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 motion-reduce:animate-none",
         position === "popper" &&

@@ -98,6 +98,7 @@ import {
 } from "../lib/structuredChatRemote";
 import { imageActionHandlers } from "./chat/messages/imageActions";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
+import { saveRenderMath } from "../lib/paneChatPreferences";
 import {
   ReferenceFileError,
   cancelReferenceChatFile,
@@ -287,7 +288,7 @@ import {
 import { canRestoreStoredTarget, resolveAccountContinuity, resolveWaitingLastTarget, continuityRestoreMessages, continuityRestoreFailureFor } from "./accountContinuityRestore";
 import { createPhoneContinuityPublisher, type PhoneContinuityPublication } from "./phoneContinuityPublication";
 import { PlanLimitNotice } from "./PlanLimitNotice";
-import { deleteAccount } from "./accountSession";
+import { clearCarPlayCredentials, deleteAccount, writeCarPlayCredentials } from "./accountSession";
 import { paneSupervision } from "../lib/supervisorModel";
 import { toast } from "sonner";
 import { AccountSheet, getStoredAccountEmail, storeAccountEmail } from "./home/AccountSheet";
@@ -2048,6 +2049,7 @@ export const RemoteHostConnection: React.FC<{
   const [menuOpen, setMenuOpen] = useState(false);
   const [phoneAlertsOpen, setPhoneAlertsOpen] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const [chatPreferencesOpen, setChatPreferencesOpen] = useState(false);
   const [creationError, setCreationError] = useState<string | null>(null);
   const [signedOutNotice, setSignedOutNotice] = useState<string | null>(null);
   /** When the shell's events socket last went down; null while it is up. */
@@ -2244,6 +2246,14 @@ export const RemoteHostConnection: React.FC<{
     ? `${relayUrl}/host/${encodeURIComponent(activeTunnelConnection.machine.machineId)}`
     : null;
   const transportBaseUrl = accountHostBaseUrl ?? hostTransportUrl(activeHost, transport.url);
+  // CarPlay reads the host it may answer from a file the phone writes. Only a direct-paired
+  // host speaks plain HTTPS to /api/v1/supervisor/*; an account tunnel is Noise IK end to end,
+  // so the car gets no credentials then and says "Sign in to Ferryx on your phone".
+  const carPlayBaseUrl = accountHostBaseUrl === null && activeHost ? transportBaseUrl : null;
+  useEffect(() => {
+    if (carPlayBaseUrl && token) writeCarPlayCredentials(carPlayBaseUrl, token);
+    else clearCarPlayCredentials();
+  }, [carPlayBaseUrl, token]);
   const chatGateway =
     chatGatewayAnswer !== null && token && chatGatewayAnswer.scope === chatGatewayScope(token, transportBaseUrl)
       ? chatGatewayAnswer.identity
@@ -8136,6 +8146,7 @@ export const RemoteHostConnection: React.FC<{
       {desktopSidebar ? (
       <header className="flex h-7 min-h-11 [@media(pointer:coarse)]:h-14 shrink-0 items-center justify-between border-b border-chat-border bg-chat-surface px-2.5">
         <RemoteAppearanceButton open={appearanceOpen} onOpen={() => setAppearanceOpen(true)} />
+        <button type="button" onClick={() => setChatPreferencesOpen(true)} className="min-h-11 shrink-0 rounded px-2 text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">Chat preferences</button>
         <button
           type="button"
           aria-label="Change workspace context"
@@ -8284,6 +8295,7 @@ export const RemoteHostConnection: React.FC<{
         />
           </div>
           <RemoteAppearanceButton open={appearanceOpen} onOpen={() => setAppearanceOpen(true)} />
+        <button type="button" onClick={() => setChatPreferencesOpen(true)} className="min-h-11 shrink-0 rounded px-2 text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">Chat preferences</button>
         </div>
       )}
       {phoneHome && sessionSupervision && activeMachineId ? (
@@ -8869,6 +8881,13 @@ export const RemoteHostConnection: React.FC<{
         }}
         onClose={() => setSearchOpen(false)}
       />
+
+      <MobileSheet open={chatPreferencesOpen} onOpenChange={setChatPreferencesOpen} title="Chat preferences" ariaLabel="Chat preferences" testId="remote-chat-preferences-sheet">
+        <label className="flex min-h-11 cursor-pointer items-center justify-between gap-3 px-3 text-sm text-chat-foreground">
+          Render math in chat
+          <input type="checkbox" aria-label="Render math in chat" className="size-4" checked={paneChatPreferences.renderMath} onChange={(event) => saveRenderMath(event.target.checked)} />
+        </label>
+      </MobileSheet>
 
       {token ? (
         <MobileSheet

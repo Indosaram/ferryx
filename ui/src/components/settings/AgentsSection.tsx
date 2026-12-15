@@ -31,12 +31,16 @@ import {
 import { useModalDialog } from "../useModalDialog";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Badge } from "../ui/badge";
-import { Button } from "../ui/button";
 import { Input } from "../ui/input";
-import { Label } from "../ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
+import { Select, SelectContent, SelectItem, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
-import { SettingRow, SettingsHeading } from "./primitives";
+import {
+  FieldLabel,
+  FieldSelectTrigger,
+  MicroButton,
+  SettingRow,
+  SettingsHeading,
+} from "./primitives";
 
 const DEFAULT_AGENT_AUTO = "__auto__";
 const AGENT_DEFAULT_MODE = "__agent_default__";
@@ -75,16 +79,16 @@ function LaunchModeSelect<T extends string>({
 }: LaunchModeSelectProps<T>) {
   return (
     <div>
-      <Label htmlFor={id} className="block text-[11px] font-medium text-muted-foreground mb-1">
+      <FieldLabel htmlFor={id} className="mb-1 block">
         {label}
-      </Label>
+      </FieldLabel>
       <Select
         value={value ?? AGENT_DEFAULT_MODE}
         onValueChange={(next) => onChange(next === AGENT_DEFAULT_MODE ? undefined : (next as T))}
       >
-        <SelectTrigger id={id} aria-label={label} className="no-drag h-8 w-[220px] text-[11px]">
+        <FieldSelectTrigger id={id} aria-label={label} className="no-drag w-[220px]">
           <SelectValue placeholder="Agent default" />
-        </SelectTrigger>
+        </FieldSelectTrigger>
         <SelectContent>
           <SelectItem value={AGENT_DEFAULT_MODE}>Agent default</SelectItem>
           {options.map((option) => (
@@ -174,7 +178,7 @@ function RemoveAgentIntegrationDialog({
   const { dialogRef } = useModalDialog({ onEscape: onCancel, dismissible: !busy });
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-4 backdrop-blur-sm"
       onMouseDown={(event) => {
         event.stopPropagation();
         if (!busy) onCancel();
@@ -413,13 +417,13 @@ export function AgentsSection() {
               setDefaultAgent(value === DEFAULT_AGENT_AUTO ? null : value)
             }
           >
-            <SelectTrigger
+            <FieldSelectTrigger
               id="settings-default-agent"
               aria-label="Default Agent"
-              className="no-drag h-8 w-[180px] text-[11px]"
+              className="no-drag"
             >
               <SelectValue placeholder="Default Agent" />
-            </SelectTrigger>
+            </FieldSelectTrigger>
             <SelectContent>
               <SelectItem value={DEFAULT_AGENT_AUTO}>Auto</SelectItem>
               <SelectItem value="none">None</SelectItem>
@@ -466,18 +470,17 @@ export function AgentsSection() {
               disabled={integrationBusy}
               onCheckedChange={(checked) => void toggleIntegration(checked)}
             />
-            <Button
+            <MicroButton
               type="button"
               variant="outline"
-              size="sm"
               onClick={() => {
                 setRemoveError(null);
                 setRemoveDialogOpen(true);
               }}
-              className="no-drag h-7 px-2.5 text-[11px] text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
+              className="no-drag text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
             >
               Remove from this computer
-            </Button>
+            </MicroButton>
           </div>
         </SettingRow>
       </div>
@@ -502,17 +505,16 @@ export function AgentsSection() {
               {availableAgents.length} detected
             </Badge>
           </div>
-          <Button
+          <MicroButton
             type="button"
             variant="outline"
-            size="sm"
             onClick={() => void runDetection(targetKey.split("\u0000"), true)}
             disabled={refreshing}
-            className="no-drag h-7 gap-1.5 px-2.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
+            className="no-drag gap-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:opacity-50"
           >
             <RotateCw className={`size-3 ${refreshing ? "animate-spin" : ""}`} />
             Refresh
-          </Button>
+          </MicroButton>
         </div>
 
         {detectionError ? (
@@ -588,26 +590,24 @@ export function AgentsSection() {
                   <div className="flex items-center gap-3">
                     {agent.custom ? (
                       <>
-                        <Button
+                        <MicroButton
                           type="button"
                           variant="outline"
-                          size="sm"
                           onClick={() => startEditDraft(agent.name)}
                           aria-label={`Edit ${displayName}`}
-                          className="no-drag h-7 px-2.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                          className="no-drag text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                         >
                           Edit
-                        </Button>
-                        <Button
+                        </MicroButton>
+                        <MicroButton
                           type="button"
                           variant="outline"
-                          size="sm"
                           onClick={() => deleteCustomAgent(agent.name)}
                           aria-label={`Remove ${displayName}`}
-                          className="no-drag h-7 px-2 text-[11px] text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
+                          className="no-drag text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
                         >
                           <Trash2 className="size-3" />
-                        </Button>
+                        </MicroButton>
                       </>
                     ) : null}
                     <label
@@ -639,12 +639,12 @@ export function AgentsSection() {
                 {isExpanded ? (
                   <div className="mt-3 pl-5 space-y-3 rounded-md bg-muted/30 p-3 border border-border">
                     <div>
-                      <Label
+                      <FieldLabel
                         htmlFor={`agent-cmd-${agent.name}`}
-                        className="block text-[11px] font-medium text-muted-foreground mb-1"
+                        className="mb-1 block"
                       >
                         Command
-                      </Label>
+                      </FieldLabel>
                       <Input
                         id={`agent-cmd-${agent.name}`}
                         type="text"
@@ -658,12 +658,12 @@ export function AgentsSection() {
                       />
                     </div>
                     <div>
-                      <Label
+                      <FieldLabel
                         htmlFor={`agent-args-${agent.name}`}
-                        className="block text-[11px] font-medium text-muted-foreground mb-1"
+                        className="mb-1 block"
                       >
                         Arguments
-                      </Label>
+                      </FieldLabel>
                       <Input
                         id={`agent-args-${agent.name}`}
                         type="text"
@@ -717,17 +717,16 @@ export function AgentsSection() {
               {customAgents.length} registered
             </Badge>
           </div>
-          <Button
+          <MicroButton
             type="button"
             variant="outline"
-            size="sm"
             onClick={startAddDraft}
             aria-label="Add custom agent"
-            className="no-drag h-7 gap-1.5 px-2.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            className="no-drag gap-1.5 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
           >
             <Plus className="size-3" />
             Add Agent
-          </Button>
+          </MicroButton>
         </div>
 
         <p className="mb-3 text-[11px] leading-normal text-muted-foreground">
@@ -745,12 +744,12 @@ export function AgentsSection() {
             className="space-y-3 rounded-md border border-border bg-muted/30 p-3"
           >
             <div>
-              <Label
+              <FieldLabel
                 htmlFor="custom-agent-name"
-                className="mb-1 block text-[11px] font-medium text-muted-foreground"
+                className="mb-1 block"
               >
                 Name
-              </Label>
+              </FieldLabel>
               <Input
                 id="custom-agent-name"
                 type="text"
@@ -762,12 +761,12 @@ export function AgentsSection() {
               />
             </div>
             <div>
-              <Label
+              <FieldLabel
                 htmlFor="custom-agent-command"
-                className="mb-1 block text-[11px] font-medium text-muted-foreground"
+                className="mb-1 block"
               >
                 Command
-              </Label>
+              </FieldLabel>
               <Input
                 id="custom-agent-command"
                 type="text"
@@ -779,12 +778,12 @@ export function AgentsSection() {
               />
             </div>
             <div>
-              <Label
+              <FieldLabel
                 htmlFor="custom-agent-args"
-                className="mb-1 block text-[11px] font-medium text-muted-foreground"
+                className="mb-1 block"
               >
                 Arguments
-              </Label>
+              </FieldLabel>
               <Input
                 id="custom-agent-args"
                 type="text"
@@ -813,22 +812,20 @@ export function AgentsSection() {
                 {normalizeCustomAgentName(draft.name) || "—"}
               </span>
               <div className="flex items-center gap-2">
-                <Button
+                <MicroButton
                   type="button"
                   variant="outline"
-                  size="sm"
                   onClick={cancelDraft}
-                  className="no-drag h-7 px-2.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  className="no-drag text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
                 >
                   Cancel
-                </Button>
-                <Button
+                </MicroButton>
+                <MicroButton
                   type="submit"
-                  size="sm"
-                  className="no-drag h-7 px-2.5 text-[11px] font-medium"
+                  className="no-drag font-medium"
                 >
                   {editingName ? "Save Agent" : "Add Agent"}
-                </Button>
+                </MicroButton>
               </div>
             </div>
           </form>

@@ -125,7 +125,28 @@ describe('PrSection', () => {
     const rows = screen.getAllByTestId(/^pr-row-/);
     expect(rows.map((row) => row.getAttribute('data-testid'))).toEqual(['pr-row-1', 'pr-row-2']);
     expect(screen.getByTestId('pr-checks-1')).toHaveTextContent('Checks passing');
+    expect(screen.getByTestId('pr-checks-1')).toHaveClass('text-status-success');
     expect(screen.getByTestId('pr-checks-2')).toHaveTextContent('Checks failing');
+    expect(screen.getByTestId('pr-checks-2')).toHaveClass('text-status-warning');
+  });
+
+  it('distinguishes passing, pending, and failing check badges by tone', () => {
+    render(
+      <PrSection
+        view={buildPrLaneView(
+          lane([
+            pr({ number: 1, lane: 'waits_on_owner', checks: 'success', url: 'u1', title: 'Passing' }),
+            pr({ number: 2, lane: 'pending', checks: 'pending', url: 'u2', title: 'Pending' }),
+            pr({ number: 3, lane: 'failing', checks: 'failure', url: 'u3', title: 'Failing' }),
+          ]),
+          WORKTREES,
+        )}
+        actions={actions(vi.fn())}
+      />,
+    );
+    expect(screen.getByTestId('pr-checks-1')).toHaveClass('text-status-success');
+    expect(screen.getByTestId('pr-checks-2')).toHaveClass('text-muted-foreground');
+    expect(screen.getByTestId('pr-checks-3')).toHaveClass('text-status-warning');
   });
 
   it('hands a PR to an agent in the worktree on its branch, with the exact prompt', async () => {
