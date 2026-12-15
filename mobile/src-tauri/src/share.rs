@@ -1,7 +1,13 @@
-//! The one place the mobile shell hands a file to the user: `share_text_file` stages text as a
-//! file and opens the iOS share sheet (Save to Files, AirDrop, Mail). The shell has no browser
-//! download handler, so this is the supervisor transcript's export route on the iPhone.
-//! Resolves `true` only when the user completed a share or save; a dismissed sheet is `false`.
+//! The one place the mobile shell hands a file to the user, `share_text_file`, the supervisor
+//! transcript's export route (the shell has no browser download handler):
+//! - iOS stages the text as a file and opens the share sheet (Save to Files, AirDrop, Mail);
+//! - Android opens the system save dialog (`ACTION_CREATE_DOCUMENT`) through
+//!   `com.ferryx.mobile.TranscriptExportBridge` (`mobile/android-templates/TranscriptExportBridge.kt`,
+//!   copied into the generated project by `mobile/scripts/init-android.mjs`) and writes the text to
+//!   the document the user created.
+//!
+//! Resolves `true` only when the user completed a share or save; a dismissed sheet or a cancelled
+//! dialog is `false`.
 use std::path::{Path, PathBuf};
 
 /// A plain file name: no path parts, no leading dot, short, ASCII-safe.
@@ -14,6 +20,7 @@ pub fn plain_file_name(name: &str) -> bool {
 
 /// Writes `text` to `<dir>/<file_name>` for the share sheet. The directory is private to this
 /// call; the caller removes it afterwards. A failed write leaves nothing behind.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub fn stage(dir: &Path, file_name: &str, text: &str) -> Result<PathBuf, String> {
     if !plain_file_name(file_name) {
         return Err("the export file name must be a plain file name".into());
@@ -74,6 +81,7 @@ fn present(window: &tauri::WebviewWindow, path: PathBuf) -> Result<tauri::async_
 
 /// Stages the text as a file and opens the share sheet over the app. `true`: shared or saved;
 /// `false`: the sheet was dismissed, nothing was exported.
+#[cfg(not(target_os = "android"))]
 #[tauri::command]
 pub async fn share_text_file(
     window: tauri::WebviewWindow,
@@ -93,9 +101,90 @@ async fn share_staged(window: &tauri::WebviewWindow, path: PathBuf) -> Result<bo
     Ok(receiver.recv().await.unwrap_or(false))
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 async fn share_staged(_window: &tauri::WebviewWindow, _path: PathBuf) -> Result<bool, String> {
     Err("the share sheet is available only on iPhone and iPad".into())
+}
+
+/// The Kotlin bridge's refusal codes and what the user is told for each.
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+const ANDROID_EXPORT_FAILURES: [(&str, &str); 3] = [
+    ("EXPORT_BUSY", "another export is already waiting for the save dialog"),
+    ("EXPORT_UNAVAILABLE", "the save dialog is not available"),
+    ("EXPORT_WRITE_FAILED", "the transcript was not saved: the chosen file could not be written"),
+];
+
+#[cfg_attr(not(any(test, target_os = "android")), allow(dead_code))]
+fn android_export_failure(code: Option<&str>) -> String {
+    ANDROID_EXPORT_FAILURES
+        .iter()
+        .find(|(known, _)| Some(*known) == code)
+        .map_or("the transcript was not saved", |(_, message)| message)
+        .to_string()
+}
+
+/// Opens the system save dialog for `file_name` and writes the text to the document the user
+/// created. `true`: saved; `false`: the dialog was cancelled, nothing was written.
+#[cfg(target_os = "android")]
+#[tauri::command]
+pub async fn share_text_file(file_name: String, text: String) -> Result<bool, String> {
+    if !plain_file_name(&file_name) {
+        return Err("the export file name must be a plain file name".into());
+    }
+    // The bridge blocks its thread until the dialog on the main thread settles.
+    tauri::async_runtime::spawn_blocking(move || save_through_dialog(&file_name, &text))
+        .await
+        .map_err(|error| format!("the save dialog did not open: {error}"))?
+}
+
+#[cfg(target_os = "android")]
+fn save_through_dialog(file_name: &str, text: &str) -> Result<bool, String> {
+    use jni::objects::{JClass, JObject, JString, JValue};
+    use jni::{JNIEnv, JavaVM};
+
+    const BRIDGE_CLASS: &str = "com.ferryx.mobile.TranscriptExportBridge";
+    let context = ndk_context::android_context();
+    // SAFETY: ndk-context hands out the process JavaVM and the application context global
+    // reference that Tauri's activity registered; both outlive this call.
+    let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }.map_err(|_| android_export_failure(Some("EXPORT_UNAVAILABLE")))?;
+    let app_context = unsafe { JObject::from_raw(context.context().cast()) };
+    let mut guard = vm.attach_current_thread().map_err(|_| android_export_failure(Some("EXPORT_UNAVAILABLE")))?;
+    let env: &mut JNIEnv = &mut guard;
+    let outcome = (|| {
+        // A native worker thread sees only the system class loader; app classes come from the
+        // context's loader.
+        let loader = env.call_method(&app_context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
+        let name = env.new_string(BRIDGE_CLASS)?;
+        let class = env
+            .call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?
+            .l()?;
+        let file_name = env.new_string(file_name)?;
+        let text = env.new_string(text)?;
+        env.call_static_method(
+            &JClass::from(class),
+            "saveText",
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z",
+            &[JValue::Object(&app_context), JValue::Object(&file_name), JValue::Object(&text)],
+        )?
+        .z()
+    })();
+    match outcome {
+        Ok(saved) => Ok(saved),
+        Err(jni::errors::Error::JavaException) => {
+            let Ok(throwable) = env.exception_occurred() else {
+                return Err(android_export_failure(None));
+            };
+            let _ = env.exception_clear();
+            let code = env
+                .call_method(&throwable, "getMessage", "()Ljava/lang/String;", &[])
+                .and_then(|value| value.l())
+                .ok()
+                .filter(|object| !object.is_null())
+                .and_then(|object| env.get_string(&JString::from(object)).ok().map(String::from));
+            Err(android_export_failure(code.as_deref()))
+        }
+        Err(_) => Err(android_export_failure(None)),
+    }
 }
 
 #[cfg(test)]
@@ -111,6 +200,18 @@ mod tests {
             assert!(stage(&dir, bad, "x").is_err(), "{bad:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_android_refusal_code_is_one_the_kotlin_bridge_throws() {
+        let bridge = include_str!("../../android-templates/TranscriptExportBridge.kt");
+        assert!(bridge.contains("fun saveText(context: Context, fileName: String, text: String): Boolean"));
+        for (code, message) in ANDROID_EXPORT_FAILURES {
+            assert!(bridge.contains(&format!("\"{code}\"")), "{code}");
+            assert_eq!(android_export_failure(Some(code)), message);
+        }
+        assert_eq!(android_export_failure(Some("SOMETHING_ELSE")), "the transcript was not saved");
+        assert_eq!(android_export_failure(None), "the transcript was not saved");
     }
 
     fn tempdir() -> PathBuf {

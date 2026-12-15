@@ -3,7 +3,7 @@ import { cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import {
-  MAIN_ACTIVITY, NDK_VERSION, installBiometricBridge, installNetworkSecurityConfig, installNotificationTapBridge, patchAgp,
+  MAIN_ACTIVITY, NDK_VERSION, installBiometricBridge, installNetworkSecurityConfig, installNotificationTapBridge, installTranscriptExportBridge, patchAgp,
   patchAppGradle, patchBuildTask, patchColors, patchGradleProperties, patchGradleWrapper, patchManifestNetworkSecurity, patchTheme,
 } from "./android-patches.mjs";
 
@@ -37,6 +37,8 @@ patch("app/src/main/java/com/ferryx/mobile/MainActivity.kt", () => MAIN_ACTIVITY
 installBiometricBridge(mobile, gen);
 // MainActivity forwards launch/resume intents to this bridge; it calls android_notify.rs over JNI.
 installNotificationTapBridge(mobile, gen);
+// MainActivity registers this bridge's save dialog; the Rust transcript export calls it over JNI.
+installTranscriptExportBridge(mobile, gen);
 // Cleartext is allowed only to the loopback preview listener (debug builds also reach the dev server).
 installNetworkSecurityConfig(mobile, gen);
 patch("app/src/main/AndroidManifest.xml", patchManifestNetworkSecurity);
@@ -44,4 +46,4 @@ patch("buildSrc/src/main/java/com/ferryx/mobile/kotlin/BuildTask.kt", s => patch
 
 // Committed launcher icons (mipmaps + adaptive XML + background colour) from `bun scripts/icons.mjs`.
 cpSync(path.join(mobile, "src-tauri/icons/android"), path.join(gen, "app/src/main/res"), { recursive: true });
-console.log("android project patched: SDK 36, AGP/Gradle pinned, release signing, icons, dark splash, biometric secret bridge, notification tap bridge, loopback-only cleartext.");
+console.log("android project patched: SDK 36, AGP/Gradle pinned, release signing, icons, dark splash, biometric secret bridge, notification tap bridge, transcript export bridge, loopback-only cleartext.");

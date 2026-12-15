@@ -829,9 +829,11 @@ export async function saveSupervisorTranscriptFile(fileName: string, text: strin
 }
 
 /**
- * The native iPhone/iPad companion: stages the transcript as a file and opens the system share
- * sheet (`share_text_file` in `mobile/src-tauri`). Resolves true when the user completed a share
- * or save, false when the sheet was dismissed; rejects when the file could not be staged.
+ * The native mobile companion's export (`share_text_file` in `mobile/src-tauri`): on iPhone/iPad it
+ * stages the transcript as a file and opens the system share sheet; on Android it opens the system
+ * save dialog and writes the file where the user chose. Resolves true when the user completed a
+ * share or save, false when the sheet was dismissed or the dialog cancelled; rejects when the file
+ * could not be staged or written.
  */
 export async function shareSupervisorTranscriptFile(fileName: string, text: string): Promise<boolean> {
   return invokeCommand<boolean>("share_text_file", { fileName, text });

@@ -144,7 +144,7 @@ describe("transcript export", () => {
     expect(tauri.save).not.toHaveBeenCalled();
   });
 
-  it("a dismissed share sheet, a failed stage and the Android companion are never reported as saved", async () => {
+  it("a dismissed share sheet and a failed stage are never reported as saved", async () => {
     tauri.desktop = true;
     tauri.mobile = true;
     tauri.ios = true;
@@ -152,10 +152,31 @@ describe("transcript export", () => {
     expect(await exportTranscriptFile(PAIR, 0)).toEqual({ ok: false, message: "Export cancelled. Nothing was saved." });
     tauri.share.mockRejectedValueOnce(new Error("the export file was not staged: disk full"));
     expect(await exportTranscriptFile(PAIR, 0)).toEqual({ ok: false, message: "the export file was not staged: disk full" });
-    tauri.ios = false;
-    const android = await exportTranscriptFile(PAIR, 0);
-    expect(android.ok).toBe(false);
     expect(tauri.share).toHaveBeenCalledTimes(2);
+    expect(tauri.save).not.toHaveBeenCalled();
+  });
+
+  it("the Android companion saves through the native save dialog and a cancelled dialog saves nothing", async () => {
+    tauri.desktop = true;
+    tauri.mobile = true;
+    tauri.ios = false;
+    const create = vi.fn(() => "blob:never");
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, writable: true, value: create });
+    expect(await exportTranscriptFile(PAIR, Date.UTC(2026, 10, 3, 9, 30, 0))).toEqual({
+      ok: true,
+      summary: "Saved the transcript where you chose",
+    });
+    expect(tauri.share.mock.calls[0][0]).toBe("supervisor-transcript-2026-11-03T09-30-00-000Z.txt");
+    expect(tauri.share.mock.calls[0][1]).toBe(formatTranscript(PAIR));
+    tauri.share.mockResolvedValueOnce(false);
+    expect(await exportTranscriptFile(PAIR, 0)).toEqual({ ok: false, message: "Export cancelled. Nothing was saved." });
+    tauri.share.mockRejectedValueOnce(new Error("the transcript was not saved: the chosen file could not be written"));
+    expect(await exportTranscriptFile(PAIR, 0)).toEqual({
+      ok: false,
+      message: "the transcript was not saved: the chosen file could not be written",
+    });
+    expect(tauri.share).toHaveBeenCalledTimes(3);
+    expect(create).not.toHaveBeenCalled();
     expect(tauri.save).not.toHaveBeenCalled();
   });
 });
