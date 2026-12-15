@@ -246,15 +246,20 @@ pub fn filter_reasoning(text: &str) -> String {
 
 pub use crate::chat::reply::is_explicit_silence;
 
-/// What a chat posts when the turn completes: nothing for a silence token; the text; a line
-/// saying the work ran but no answer was written when tools ran and the user has seen nothing
+/// What a chat posts when the turn completes: nothing for a silence token or a reply that was
+/// only agent scaffolding (see [`crate::outbound_redact::strip_scaffolding`]); the text without
+/// its scaffolding; a line saying the work ran but no answer was written when tools ran and the user has seen nothing
 /// (a bare "✅ Done." told the owner nothing about what happened); an error for a turn that
 /// produced no text, no tool call and no interim message.
 pub fn final_reply(outcome: &TurnOutcome) -> Result<Option<String>> {
     if is_explicit_silence(&outcome.text) {
         return Ok(None);
     }
-    if outcome.text.trim().is_empty() {
+    let text = crate::outbound_redact::strip_scaffolding(&outcome.text);
+    if text.trim().is_empty() {
+        if !outcome.text.trim().is_empty() {
+            return Ok(None);
+        }
         if outcome.tool_calls == 0 && outcome.messages_delivered == 0 {
             return Err(HubError::message(
                 "omo turn ended with no content (likely upstream LLM failure)",
@@ -270,7 +275,7 @@ pub fn final_reply(outcome: &TurnOutcome) -> Result<Option<String>> {
             format!("⚠️ The work ran ({tools} tool calls), but no final answer was written.")
         }));
     }
-    Ok(Some(outcome.text.clone()))
+    Ok(Some(text))
 }
 
 /// Compatibility constant for consumers; this transport never submits a hidden follow-up.
@@ -3220,6 +3225,26 @@ mod lifecycle_tests {
         assert!(retry.text.starts_with(RETRY_PREAMBLE));
         assert!(retry.text.ends_with("배포 상태 알려줘"));
         assert_eq!(retry.thread_id.as_deref(), Some("/sessions/s0.jsonl"));
+    }
+
+    #[test]
+    fn strip_scaffolding_applies_to_the_final_reply() {
+        let reply = final_reply(&outcome(
+            "ULTRAWORK MODE ENABLED!\n\nAsk: x - wanted: y. For you: 배포했어요. Now: a. Next: b.",
+            1,
+            0,
+        ))
+        .unwrap();
+        assert_eq!(reply.as_deref(), Some("배포했어요."));
+        // Scaffolding only: nothing is posted, the same as a silence token.
+        let silent = final_reply(&outcome(
+            "I read this as a check.\nNow: wait.\nNext: report.",
+            2,
+            0,
+        ));
+        assert_eq!(silent.unwrap(), None);
+        let plain = "Next week the invoice is due.";
+        assert_eq!(final_reply(&outcome(plain, 0, 0)).unwrap().as_deref(), Some(plain));
     }
 
     #[test]
