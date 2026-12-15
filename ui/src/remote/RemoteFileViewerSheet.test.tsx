@@ -153,6 +153,8 @@ describe("RemoteFileViewerSheet", () => {
     const send = vi.fn<FileReadSend>(async () => ok({ relPath: "a.ts", text: "a\n", language: "ts", line: null }));
     render(<Harness initial={{ sessionId: SESSION, path: "a.ts" }} send={send} edgeSwipe />);
     const line = await screen.findByText("a");
+    // The gesture is installed by an effect; let React finish the commit before swiping.
+    await act(async () => {});
     line.dispatchEvent(pointer("pointerdown", 10));
     for (let x = 30; x <= 150; x += 20) line.dispatchEvent(pointer("pointermove", x));
     line.dispatchEvent(pointer("pointerup", 150));
@@ -163,6 +165,8 @@ describe("RemoteFileViewerSheet", () => {
     const send = vi.fn<FileReadSend>(async () => ok({ relPath: "a.ts", text: "a\n", language: "ts", line: null }));
     render(<Harness initial={{ sessionId: SESSION, path: "a.ts" }} send={send} />);
     const line = await screen.findByText("a");
+    // The gesture is installed by an effect; let React finish the commit before swiping.
+    await act(async () => {});
     line.dispatchEvent(pointer("pointerdown", 10));
     for (let x = 30; x <= 150; x += 20) line.dispatchEvent(pointer("pointermove", x));
     line.dispatchEvent(pointer("pointerup", 150));

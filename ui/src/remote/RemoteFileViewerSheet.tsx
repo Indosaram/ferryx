@@ -2,7 +2,7 @@
 // read through POST /api/v1/workspace/worktree-file-read, scrolled to the linked line. It shows a
 // single file only; there is no tree and no editing.
 import { Check, Copy } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { copyTextToClipboard } from "../lib/clipboard";
 import { cn } from "../lib/cn";
@@ -116,8 +116,9 @@ function FileLines({ file }: { file: FileRead }) {
   const targetRef = useRef<HTMLDivElement | null>(null);
   const gutter = `${String(lines.length).length + 1}ch`;
 
-  // Jump once per opened file; the grammar arriving later keeps every row's height.
-  useEffect(() => {
+  // Jump once per opened file, before the first paint; the grammar arriving later keeps every
+  // row's height.
+  useLayoutEffect(() => {
     targetRef.current?.scrollIntoView({ block: "center" });
   }, [file]);
 
