@@ -9768,10 +9768,7 @@ mod tests {
 
         // A claim carrying a superseded generation must be refused outright.
         assert_eq!(
-            state
-                .open_session_channel_at(machine, Some(4))
-                .await
-                .err(),
+            state.open_session_channel_at(machine, Some(4)).await.err(),
             Some(StatusCode::GONE),
             "dispatch must refuse a generation the current control channel never held"
         );
