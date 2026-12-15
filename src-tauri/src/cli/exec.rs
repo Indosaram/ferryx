@@ -127,7 +127,10 @@ pub fn run_exec_cli(args: &[String]) -> i32 {
     }
 }
 
-fn resolve_host(hosts: &[HostView], name: &str) -> Option<HostView> {
+/// The one rule for turning a host token into a paired host: host id, display label or
+/// machine id, first match in inventory order. The daemon's capability and browser
+/// forwarding use it too, so every `ferryx <host> ...` command accepts the same names.
+pub(crate) fn resolve_host(hosts: &[HostView], name: &str) -> Option<HostView> {
     hosts
         .iter()
         .find(|h| h.host_id == name || h.display_label == name || h.machine_id == name)

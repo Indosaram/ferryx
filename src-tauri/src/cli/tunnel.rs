@@ -6,7 +6,7 @@ use serde_json::json;
 use crate::cli::file_cp::{connect_daemon, exchange, handshake, map_service};
 use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
 use crate::paired_host::client::{Operation, OperationRequest};
-use crate::paired_host::inventory::{AuthStatus, HostView};
+use crate::paired_host::inventory::AuthStatus;
 use crate::remote::tcp_forward::{validate_forward_target, TCP_FORWARD_CAPABILITY};
 
 const EXIT_INVALID: i32 = 2;
@@ -132,13 +132,6 @@ fn report_err(json_mode: bool, code: &str, message: &str, exit_code: i32) -> i32
     exit_code
 }
 
-fn resolve_host(hosts: &[HostView], name: &str) -> Option<HostView> {
-    hosts
-        .iter()
-        .find(|h| h.host_id == name || h.display_label == name || h.machine_id == name)
-        .cloned()
-}
-
 async fn run_forwards(cmd: TunnelCliCommand) -> i32 {
     let json_mode = cmd.json;
     let stream = match connect_daemon().await {
@@ -171,7 +164,7 @@ async fn run_forwards(cmd: TunnelCliCommand) -> i32 {
         }
         Err(msg) => return report_err(json_mode, "INTERNAL", &msg, EXIT_FAILURE),
     };
-    let Some(host) = resolve_host(&hosts, &cmd.host) else {
+    let Some(host) = crate::cli::exec::resolve_host(&hosts, &cmd.host) else {
         return report_err(
             json_mode,
             "NOT_FOUND",
