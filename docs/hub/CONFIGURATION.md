@@ -73,7 +73,9 @@ environment nor the env file sets them. Edit a setting and restart the daemon to
 |---|---|---|
 | `TYPESAFE_API_KEY`, `TYPESAFE_URL`, `TYPESAFE_MODEL` | none | Passed to the `typesafe-judge` binary (on `PATH` or `~/.cargo/bin`). Without them the judge fails and the hub falls back to one small-model JSON turn, up to `OMON_JUDGE_FALLBACK_DAILY_CAP` per day. After that it gives the conservative answer. The values come from the environment or env file, never from `~/.zshenv`. |
 | `OMON_JEV_ENABLED` | on | Only `0`/`false`/`no` turn the judge off. |
-| `OMON_JEV_DAILY_CAP` | `300` | Judge calls per owner-local day. |
+| `FERRYX_HUB_JUDGE_OWNER_DAILY` | `OMON_JEV_DAILY_CAP`, else `300` | Judge calls per owner-local day for owner triage: inbox, KakaoTalk and mail classification and reading owner messages. When it is spent those items get conservative answers until midnight and the owner gets one Action alert that day. |
+| `FERRYX_HUB_JUDGE_INTERNAL_DAILY` | `150` | Judge calls per owner-local day for the hub's internal checks (directive delivery, commitments, lessons, goal and cron checks). Spending it never stops owner triage; cron remediation keeps a reserved slice past it. |
+| `OMON_JEV_DAILY_CAP` | `300` | Legacy owner triage cap, read only when `FERRYX_HUB_JUDGE_OWNER_DAILY` is unset. |
 | `OMON_JUDGE_FALLBACK_DAILY_CAP` | `50` | Fallback model turns per owner-local day. |
 
 ## Inbox and integrations
