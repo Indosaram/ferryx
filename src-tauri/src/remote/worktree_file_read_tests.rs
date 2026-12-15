@@ -19,11 +19,13 @@ const ROUTE: &str = "/api/v1/workspace/worktree-file-read";
 
 /// `local` and `shared` run in `root`; `remote` is the same session projected into an SSH
 /// workspace; `feat` runs in the managed worktree `ws1/feat`; `stray` belongs to `ws-local`
-/// but its agent has moved to a directory outside it.
+/// but its agent has moved to a directory outside it; `machine` and `machine-stray` belong to
+/// the workspace named in `machine_workspace`, which only the daemon's machine catalog knows.
 struct Sessions {
     root: PathBuf,
     worktree: PathBuf,
     outside: PathBuf,
+    machine_workspace: Arc<parking_lot::Mutex<Option<String>>>,
 }
 
 impl RemoteSessionBackend for Sessions {
@@ -39,17 +41,20 @@ impl RemoteSessionBackend for Sessions {
             self.worktree.clone(),
             self.outside.clone(),
         );
+        let machine_workspace = self.machine_workspace.lock().clone();
         Box::pin(async move {
             let (workspace_id, root) = match session_id {
-                "local" | "shared" => ("ws-local", root),
-                "remote" => ("ssh:build-box", root),
-                "feat" => ("ws1", worktree),
-                "stray" => ("ws-local", outside),
+                "local" | "shared" => ("ws-local".to_string(), root),
+                "remote" => ("ssh:build-box".to_string(), root),
+                "feat" => ("ws1".to_string(), worktree),
+                "stray" => ("ws-local".to_string(), outside),
+                "machine" => (machine_workspace.ok_or("unknown session")?, root),
+                "machine-stray" => (machine_workspace.ok_or("unknown session")?, outside),
                 _ => return Err("unknown session".into()),
             };
             Ok(RemoteSessionDetails {
                 session_id: session_id.into(),
-                workspace_id: Some(workspace_id.into()),
+                workspace_id: Some(workspace_id),
                 worktree_label: None,
                 worktree_path: Some(root),
                 running: true,
@@ -140,6 +145,7 @@ fn tree() -> Tree {
 
 struct Fixture {
     tree: Tree,
+    machine_workspace: Arc<parking_lot::Mutex<Option<String>>>,
     daemon: Option<(tempfile::TempDir, crate::daemon::server::DaemonServer)>,
     state: Arc<RemoteGatewayState>,
     base: String,
@@ -170,11 +176,13 @@ async fn fixture_with(
     daemon: Option<(tempfile::TempDir, crate::daemon::server::DaemonServer)>,
 ) -> Fixture {
     let tree = crate::ipc::run_blocking(|| Ok(tree())).await.unwrap();
+    let machine_workspace = Arc::new(parking_lot::Mutex::new(None));
     let mut state = Arc::new(RemoteGatewayState::new_with_paths_backend(
         Arc::new(Sessions {
             root: tree.root.clone(),
             worktree: tree.worktree.clone(),
             outside: tree.outside.clone(),
+            machine_workspace: Arc::clone(&machine_workspace),
         }),
         tree.registry.clone(),
         Some(tree.dir.path().join("gateway/config.json")),
@@ -199,6 +207,7 @@ async fn fixture_with(
     });
     Fixture {
         tree,
+        machine_workspace,
         daemon,
         state,
         base,
@@ -472,6 +481,40 @@ async fn a_session_whose_cwd_left_its_workspace_has_no_root() {
             )
             .await;
     }
+    fixture.close().await;
+}
+
+/// A daemon with no desktop app knows its workspaces only from the machine catalog: a session
+/// in a workspace `register_machine` added reads inside it, and still has no root once its cwd
+/// leaves it.
+#[tokio::test]
+async fn a_machine_catalog_workspace_jails_its_session_reads() {
+    let fixture = fixture_with_machine_services().await;
+    let workspaces = Arc::clone(&fixture.state.machine_services.as_ref().unwrap().workspaces);
+    // The session root becomes the machine workspace's own root.
+    let root = host_path(&fixture.tree.root);
+    let workspace_id = crate::ipc::run_blocking(move || {
+        Ok(workspaces.register_machine(&root).unwrap())
+    })
+    .await
+    .unwrap();
+    assert!(
+        fixture.state.workspace_registry.manager(&workspace_id).is_err(),
+        "the workspace must come from the machine catalog, not the mirror registry"
+    );
+    *fixture.machine_workspace.lock() = Some(workspace_id);
+    let (status, body) = fixture
+        .read(json!({ "sessionId": "machine", "path": "src/a.rs" }))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["relPath"], "src/a.rs");
+    fixture
+        .refused(
+            json!({ "sessionId": "machine-stray", "path": "secret.txt" }),
+            404,
+            "WORKTREE_NOT_FOUND",
+        )
+        .await;
     fixture.close().await;
 }
 

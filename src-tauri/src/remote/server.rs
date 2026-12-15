@@ -7368,14 +7368,10 @@ async fn worktree_file_read_boundary(
                 return Err(E::UnsupportedRemote.into());
             }
             let cwd = details.worktree_path.ok_or(E::WorktreeNotFound)?;
-            let registry = state.workspace_registry.clone();
+            let roots = SessionRoots::of(&state);
             let workspace_id = details.workspace_id;
             crate::ipc::run_blocking(move || {
-                Ok(registered_session_root(
-                    &registry,
-                    workspace_id.as_deref(),
-                    &cwd,
-                ))
+                Ok(roots.registered_session_root(workspace_id.as_deref(), &cwd))
             })
             .await
             .map_err(|_| E::Unavailable)?
@@ -7424,28 +7420,54 @@ async fn worktree_file_read_boundary(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(file)).into_response())
 }
 
-/// The canonical directory a session's files may be read from: its bound cwd, but only when that
-/// lies inside the repository root or a registered worktree of the workspace the session belongs
-/// to. A machine session's cwd follows the agent's live process cwd, which can leave every
+/// Resolves the canonical directory a session's files may be read from: its bound cwd, but only
+/// when that lies inside the repository root or a registered worktree of the workspace the
+/// session belongs to. A machine session's cwd follows the agent's live process cwd, which can leave every
 /// workspace (`$HOME`, `/`), and a session with no registered workspace has no jail at all;
 /// both answer `None`. Blocks on the filesystem and `git worktree list`.
-fn registered_session_root(
-    registry: &crate::worktree::WorkspaceRegistry,
-    workspace_id: Option<&str>,
-    cwd: &Path,
-) -> Option<PathBuf> {
-    let manager = registry.manager(workspace_id?).ok()?;
-    if let Ok(inside_repo) = manager.canonical_allowed_path(cwd) {
-        return Some(inside_repo);
+///
+/// The workspace is looked up in the mirror registry first, then in the daemon's machine catalog
+/// (`registerProject`, `register_machine`, hub lanes), which a daemon without a desktop app is
+/// the only source of; the same fallback the terminal spawn path uses.
+#[derive(Clone)]
+struct SessionRoots {
+    registry: crate::worktree::WorkspaceRegistry,
+    machine: Option<Arc<crate::daemon::workspace_service::DaemonWorkspaceService>>,
+}
+
+impl SessionRoots {
+    fn of(state: &RemoteGatewayState) -> Self {
+        Self {
+            registry: state.workspace_registry.clone(),
+            machine: state
+                .machine_services
+                .as_ref()
+                .map(|services| Arc::clone(&services.workspaces)),
+        }
     }
-    // An external worktree of the same repository lives outside `repo_root`.
-    manager.resolve_registered_worktree_ancestor(cwd)?;
-    std::fs::canonicalize(cwd).ok()
+
+    fn registered_session_root(&self, workspace_id: Option<&str>, cwd: &Path) -> Option<PathBuf> {
+        let workspace_id = workspace_id?;
+        let manager = match self.registry.manager(workspace_id) {
+            Ok(manager) => manager,
+            Err(_) => self
+                .machine
+                .as_ref()?
+                .worktree_manager(workspace_id, false)
+                .ok()?,
+        };
+        if let Ok(inside_repo) = manager.canonical_allowed_path(cwd) {
+            return Some(inside_repo);
+        }
+        // An external worktree of the same repository lives outside `repo_root`.
+        manager.resolve_registered_worktree_ancestor(cwd)?;
+        std::fs::canonicalize(cwd).ok()
+    }
 }
 
 /// Whether some session `device` can see runs in the worktree at `root` on this host, the
 /// Mirror gate of the worktree root of `worktree_file_read_boundary`. A session counts only
-/// through its [`registered_session_root`], the same jail its own file reads use.
+/// through its [`SessionRoots::registered_session_root`], the same jail its own file reads use.
 async fn worktree_has_visible_session(
     state: &RemoteGatewayState,
     device: &DeviceInfo,
@@ -7474,7 +7496,7 @@ async fn worktree_has_visible_session(
         return false;
     }
     let root = root.to_path_buf();
-    let registry = state.workspace_registry.clone();
+    let roots = SessionRoots::of(state);
     let Ok(inside) = crate::ipc::run_blocking(move || {
         let Ok(root) = std::fs::canonicalize(&root) else {
             return Ok(Vec::new());
@@ -7482,7 +7504,8 @@ async fn worktree_has_visible_session(
         Ok(candidates
             .into_iter()
             .filter(|(_, workspace_id, cwd)| {
-                registered_session_root(&registry, workspace_id.as_deref(), cwd)
+                roots
+                    .registered_session_root(workspace_id.as_deref(), cwd)
                     .is_some_and(|session_root| session_root.starts_with(&root))
             })
             .map(|(id, _, _)| id)
