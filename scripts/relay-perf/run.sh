@@ -142,7 +142,7 @@ if [ -n "$harness_host" ]; then
 else
   unsuitable=()
   for _ in 1 2 3 4 5 6 7 8; do
-    rc=0; h=$(FERRYX_BUILD_OWNER_PID=$$ "$PICK" 2>>"$out/run.log") || rc=$?
+    rc=0; h=$(FERRYX_BUILD_OS=linux FERRYX_BUILD_NO_CLOUD=1 FERRYX_BUILD_OWNER_PID=$ "$PICK" 2>>"$out/run.log") || rc=$?
     [ "$rc" = 0 ] || break
     picked+=("$h")
     t=$(roster_target "$h")
