@@ -670,6 +670,9 @@ async fn webrtc_offer_refused_when_lease_revoked_during_gathering() {
     assert_eq!(*host.state.webrtc_direct.subscribe_live().borrow(), 0);
     stun_task.abort();
 }
+
+#[tokio::test]
+async fn webrtc_offer_refused_when_disabled() {
     let (host, _gateway) = host_watching(loopback_config()).await;
     let device = device(&host.state, "phone");
     let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 40_000));
