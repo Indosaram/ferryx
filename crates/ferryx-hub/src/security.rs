@@ -121,7 +121,8 @@ fn scan_token(token: &str) -> String {
 
 /// `token` is `word`, or a path to the program `word` (`/usr/bin/pkill`).
 fn named(token: &str, word: &str) -> bool {
-    token == word || token.strip_suffix(word).is_some_and(|dir| dir.ends_with('/'))
+    let dir = token.strip_suffix(word);
+    token == word || dir.is_some_and(|dir| dir.ends_with('/'))
 }
 
 fn scan_tokens(tokens: &[String]) -> Option<&'static str> {
@@ -131,7 +132,8 @@ fn scan_tokens(tokens: &[String]) -> Option<&'static str> {
         return Some(KILL_MANY);
     }
     if let Some(kill) = after("kill") {
-        let pids = tokens[kill + 1..].iter().take_while(|token| is_pid_like(token));
+        let rest = &tokens[kill + 1..];
+        let pids = rest.iter().take_while(|token| is_pid_like(token));
         let pids: Vec<String> = pids.cloned().collect();
         // `xargs kill` and `find -exec kill {} +` kill whatever the input names.
         let fed = tokens[..kill]
@@ -150,14 +152,16 @@ fn scan_tokens(tokens: &[String]) -> Option<&'static str> {
         return Some(why);
     }
     if let Some(gh) = after("gh") {
-        if tokens[gh..].windows(2).any(|w| w[0] == "repo" && w[1] == "delete") {
+        let deletes = |w: &[String]| w[0] == "repo" && w[1] == "delete";
+        if tokens[gh..].windows(2).any(deletes) {
             return Some(ACCOUNT);
         }
     }
     if has("vercel") && has("--prod") {
         return Some(PUBLIC);
     }
-    let client = ["curl", "http", "https", "xh", "wget", "gh"].iter().any(|c| has(c));
+    const CLIENTS: &[&str] = &["curl", "http", "https", "xh", "wget", "gh"];
+    let client = CLIENTS.iter().any(|c| has(c));
     if client && deletes_resource(tokens) {
         return Some(ACCOUNT);
     }
