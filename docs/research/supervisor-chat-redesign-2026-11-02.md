@@ -1,5 +1,8 @@
 # Supervisor chat-first redesign: research report
 
+> Superseded 2026-12-15: Ferryx removed the desktop Changes tab, its diff view and diff line notes, the desktop git write buttons (stage, unstage, commit, push) and diff rendering in chat (`.omo/plans/mobile-standalone-diff-removal.md`). The phone keeps worktree commit, push, land, pull request creation and squash merge over the remote gateway, plus worktree delete. Statements below about those desktop features describe the state on the date of this document.
+
+
 Date: 2026-11-02. Scope: Ferryx Supervisor on desktop (Tauri) and phone (remote web client and iOS shell).
 Question from the owner: rebuild the Supervisor screens from scratch so one chat-style surface manages every session.
 Method: six research lanes (two codebase readers, three web lanes, one skeptic) plus a Lazyweb screen sweep. Journal, sources ledger (184 entries) and claim graph: `.omo/ulw-research/20261102T135705-supervisor-chat/`. Every URL below was fetched by a lane in this run. Lines marked [inferred] are our own reading.

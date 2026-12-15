@@ -1,6 +1,6 @@
 ---
 title: "Ferryx vs Orca: Agent IDE or Daemon-Backed Terminal Workspace"
-description: Orca is an Electron agent IDE with an editor, diff review and design mode. Compare it with Ferryx on architecture, sessions, worktrees and footprint.
+description: Orca is an Electron agent IDE with an editor, diff annotation and design mode. Compare it with Ferryx on architecture, sessions, worktrees and footprint.
 draft: false
 ---
 
@@ -21,7 +21,7 @@ Facts as of 2026-10: checked on 2026-10-24 against the Orca [README](https://git
 
 ## Where the two actually differ
 
-**How much IDE.** Orca is closer to an IDE than a terminal. Its README lists a built-in editor with autosave, rich previews of Markdown, PDFs and images, diff annotation that ships comments back to the agent, native GitHub and Linear boards, account switching with Claude and Codex usage tracking, and Computer Use. Ferryx is a terminal workspace: panes, splits, native WebView browser tabs and worktrees, with files opening as read-only previews. If you edit in your own editor, that's a feature; if you want one window for everything, it's a gap.
+**How much IDE.** Orca is closer to an IDE than a terminal. Its README lists a built-in editor with autosave, rich previews of Markdown, PDFs and images, diff annotation that ships comments back to the agent, native GitHub and Linear boards, account switching with Claude and Codex usage tracking, and Computer Use. Ferryx is a terminal workspace: panes, splits, native WebView browser tabs and worktrees, with files opening as read-only previews and no diff view or commit buttons; you review and commit an agent's work in your own editor or with `git`. If you edit in your own editor, that's a feature; if you want one window for everything, it's a gap.
 
 **Architecture and footprint.** Orca is an Electron app, which means a bundled Chromium; Ferryx uses the operating system's webview for its UI and renders terminals with WGPU on a native child surface, parsed by libghostty-vt. Orca users have filed battery and memory complaints, including [battery usage that's too high](https://github.com/stablyai/orca/issues/7919) and a report of [140 GB of application memory with six agents](https://github.com/stablyai/orca/issues/7017), both since closed as completed. Ferryx publishes no comparative resource numbers, because none have been measured under a shared methodology.
 
@@ -31,7 +31,7 @@ Facts as of 2026-10: checked on 2026-10-24 against the Orca [README](https://git
 
 ## What Orca does better
 
-Orca's design mode is the standout: click any element in a real Chromium window and its HTML, CSS and a cropped screenshot go straight into the agent's prompt ([docs](https://www.onorca.dev/docs/browser/design-mode)). Its diff review lets you drop comments on any diff line and send them back to the agent, then edit and commit without leaving the app ([docs](https://www.onorca.dev/docs/review/annotate-ai-diff)). It has a real editor, SSH worktrees with auto-reconnect and port forwarding, native mobile apps on both stores, and an `orca` CLI that lets agents drive the app. Ferryx has none of the editor, diff-annotation or issue-tracker features. Orca's editor still has gaps users point out, such as the open request for [Vim and Emacs keybinding presets](https://github.com/stablyai/orca/issues/9699), but it exists and Ferryx's doesn't.
+Orca's design mode is the standout: click any element in a real Chromium window and its HTML, CSS and a cropped screenshot go straight into the agent's prompt ([docs](https://www.onorca.dev/docs/browser/design-mode)). Its diff annotation lets you drop comments on any diff line and send them back to the agent, then edit and commit without leaving the app ([docs](https://www.onorca.dev/docs/review/annotate-ai-diff)). It has a real editor, SSH worktrees with auto-reconnect and port forwarding, native mobile apps on both stores, and an `orca` CLI that lets agents drive the app. Ferryx has none of the editor, diff-annotation or issue-tracker features. Orca's editor still has gaps users point out, such as the open request for [Vim and Emacs keybinding presets](https://github.com/stablyai/orca/issues/9699), but it exists and Ferryx's doesn't.
 
 ## When Orca is the better choice
 
