@@ -685,9 +685,14 @@ pub fn uncertain_publish(job_id: &str, payload: &Value, error: Option<&str>, out
 
 /// The normalized signature of a failed run, equal for the same failure whatever its
 /// timestamps, run ids, counts or durations ([`problem_signature`] with every number,
-/// including long hex-looking ones, collapsed).
+/// including long hex-looking ones, collapsed). The cause is first normalized through
+/// [`humanize_cron_cause`](crate::cron_remediate::humanize_cron_cause) in a fixed locale, so the
+/// legacy `Some(N)` and the current `exit code N` script failures sign alike.
 pub fn failure_signature(error: Option<&str>) -> String {
-    problem_signature("failed", error.unwrap_or("cron run failed")).replace("<hex>", "#")
+    let cause = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
+        crate::cron_remediate::humanize_cron_cause(error.unwrap_or("cron run failed"))
+    });
+    problem_signature("failed", &cause).replace("<hex>", "#")
 }
 
 /// Why the breaker paused the job described by `payload`, if it did.
@@ -5487,6 +5492,30 @@ mod tests {
         assert_ne!(
             failure_signature(Some("disk full")),
             failure_signature(Some("network unreachable"))
+        );
+    }
+
+    #[test]
+    fn a_failure_signature_ignores_the_exit_code_format() {
+        assert_eq!(
+            failure_signature(Some(
+                "cron script failed with Some(3): GUARD_BLOCK: MIN_GAP"
+            )),
+            failure_signature(Some(
+                "cron script failed with exit code 3: GUARD_BLOCK: MIN_GAP"
+            ))
+        );
+        assert_eq!(
+            failure_signature(Some("cron script failed with Some(1): ")),
+            failure_signature(Some(
+                "cron script failed with exit code 1: (no stderr/stdout output)"
+            ))
+        );
+        assert_ne!(
+            failure_signature(Some(
+                "cron script failed with exit code 3: GUARD_BLOCK: MIN_GAP"
+            )),
+            failure_signature(Some("cron script failed with exit code 3: disk full"))
         );
     }
 
