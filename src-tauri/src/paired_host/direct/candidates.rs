@@ -5,7 +5,7 @@
 use super::cert::EphemeralCert;
 use super::punch::{canonical_addr, execute_nonce_punch_any};
 use super::quic::create_quic_endpoint;
-use super::stun::{discover_public_endpoint_v6, probe_nat_mapping, NatClass};
+use super::stun::{discover_public_endpoint_v6, probe_nat_mapping, resolve_stun_names, NatClass};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -136,13 +136,7 @@ pub async fn gather_candidates(
     stun_servers: &[String],
     budget: Duration,
 ) -> GatheredCandidates {
-    let lookups = stun_servers.iter().map(|name| async move {
-        match tokio::time::timeout(budget, tokio::net::lookup_host(name.as_str())).await {
-            Ok(Ok(addrs)) => addrs.collect::<Vec<_>>(),
-            _ => Vec::new(),
-        }
-    });
-    let resolved = futures_util::future::join_all(lookups).await;
+    let resolved = resolve_stun_names(stun_servers, tokio::time::Instant::now() + budget).await;
     // One server address per name and family, as `diagnose_nat` does, so two answers compare
     // two different servers.
     let v4_servers: Vec<SocketAddr> = resolved
@@ -166,21 +160,7 @@ pub async fn gather_candidates(
             _ => None,
         }
     };
-    let interfaces = async {
-        let listed = crate::ipc::run_blocking(|| {
-            Ok(if_addrs::get_if_addrs()
-                .map(|interfaces| interfaces.iter().map(if_addrs::Interface::ip).collect())
-                .unwrap_or_else(|error| {
-                    tracing::debug!("direct: interface enumeration failed: {error}");
-                    Vec::new()
-                }))
-        });
-        tokio::time::timeout(budget, listed)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default()
-    };
+    let interfaces = list_interface_ips(tokio::time::Instant::now() + budget);
     let (mapped_v4, reflexive_v6, interface_ips): (_, _, Vec<IpAddr>) =
         tokio::join!(mapped_v4, reflexive_v6, interfaces);
 
@@ -198,6 +178,24 @@ pub async fn gather_candidates(
         reflexive_v4,
         nat_class,
     }
+}
+
+/// This machine's interface addresses, listed on a blocking worker; empty when the listing fails
+/// or misses `deadline`. Unfiltered: callers keep what [`is_host_candidate_ip`] accepts.
+pub async fn list_interface_ips(deadline: tokio::time::Instant) -> Vec<IpAddr> {
+    let listed = crate::ipc::run_blocking(|| {
+        Ok(if_addrs::get_if_addrs()
+            .map(|interfaces| interfaces.iter().map(if_addrs::Interface::ip).collect())
+            .unwrap_or_else(|error| {
+                tracing::debug!("direct: interface enumeration failed: {error}");
+                Vec::new()
+            }))
+    });
+    tokio::time::timeout_at(deadline, listed)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
 }
 
 /// Which end of the pinned QUIC handshake this side runs.

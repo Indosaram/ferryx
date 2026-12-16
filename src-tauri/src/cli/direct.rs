@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::ipc::{IpcError, IpcErrorCode};
 use crate::paired_host::direct_connect::{connect_once, diagnose_nat, DirectAttempt};
-use crate::paired_host::direct_metrics::{percentiles, DirectPathStatusResponse};
+use crate::paired_host::direct_metrics::percentiles;
 use crate::paired_host::inventory::{CredentialLease, HostView};
 use crate::paired_host::secure_http::{SecureHttpSession, CLIENT_BUILD, CLIENT_BUILD_HEADER};
 
@@ -289,12 +289,25 @@ pub(crate) async fn probe_direct(
     let (origin, guard) = connect_once(http, &attempt)
         .await
         .map_err(|(reason, message)| failure(ProbeRoute::Direct, reason.as_str(), message))?;
-    let url = format!("{origin}{PROBE_PATH}");
+    let measured = sample_direct(http, &format!("{origin}{PROBE_PATH}"), bearer, samples).await;
+    // The probe exits right after this returns: close and flush now, or the host keeps this
+    // session's slot until the QUIC idle timeout and the next probe gets 429.
+    guard.shutdown().await;
+    ProbeReport::from_samples(ProbeRoute::Direct, &measured?)
+        .ok_or_else(|| failure(ProbeRoute::Direct, "no_samples", "no sample was taken"))
+}
+
+async fn sample_direct(
+    http: &reqwest::Client,
+    url: &str,
+    bearer: &str,
+    samples: usize,
+) -> Result<Vec<f64>, ProbeFailure> {
     let mut rtts = Vec::with_capacity(samples);
     for _ in 0..samples {
         let started = Instant::now();
         let response = http
-            .get(&url)
+            .get(url)
             .bearer_auth(bearer)
             .header(CLIENT_BUILD_HEADER, CLIENT_BUILD)
             .send()
@@ -314,9 +327,7 @@ pub(crate) async fn probe_direct(
         }
         rtts.push(elapsed_ms(started));
     }
-    drop(guard);
-    ProbeReport::from_samples(ProbeRoute::Direct, &rtts)
-        .ok_or_else(|| failure(ProbeRoute::Direct, "no_samples", "no sample was taken"))
+    Ok(rtts)
 }
 
 async fn probe(
@@ -417,7 +428,9 @@ pub fn run_direct_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::paired_host::direct_metrics::{DirectPeerStatus, DirectSide};
+    use crate::paired_host::direct_metrics::{
+        DirectPathStatusResponse, DirectPeerStatus, DirectSide,
+    };
 
     fn argv(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_owned()).collect()
