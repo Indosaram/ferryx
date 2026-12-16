@@ -429,7 +429,8 @@ async fn live_route_installs_ferryx_and_opens_a_session() {
     // link's stored lease works again without a new grant (route/link is not called again).
     let restart = tokio::process::Command::new("ssh")
         .arg(&host.hostname)
-        .arg("pkill -f 'ferryx-cli --daemon'; for i in $(seq 50); do pgrep -f 'ferryx-cli --daemon' >/dev/null || break; sleep 0.1; done; ~/.ferryx/bin/ferryx-cli service install >/dev/null 2>&1; echo rc=$?")
+        // `[f]` keeps pkill/pgrep from matching this very shell's command line.
+        .arg("old=$(pgrep -f '[f]erryx-cli --daemon' | tr '\\n' ' '); pkill -f '[f]erryx-cli --daemon'; for i in $(seq 50); do pgrep -f '[f]erryx-cli --daemon' >/dev/null || break; sleep 0.1; done; ~/.ferryx/bin/ferryx-cli service install >/dev/null 2>&1; rc=$?; for i in $(seq 100); do ss -ltn | grep -q '127.0.0.1:43821 ' && break; sleep 0.1; done; echo \"rc=$rc loopback_listen=$(ss -ltn | grep -c '127.0.0.1:43821 ') any_listen=$(ss -ltn | grep -c ':43821 ') old_pid=$old new_pid=$(pgrep -f '[f]erryx-cli --daemon' | tr '\\n' ' ')\"")
         .output()
         .await
         .expect("ssh restart");
