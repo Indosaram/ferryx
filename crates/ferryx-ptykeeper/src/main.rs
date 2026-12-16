@@ -184,21 +184,7 @@ fn main() -> std::process::ExitCode {
 
     let budget = Arc::new(std::sync::Mutex::new(MemoryBudget::default()));
     let keeper = Arc::new(Keeper::new(env!("CARGO_PKG_VERSION"), budget));
-    // An accepted `RETIRE` means every session moved into the daemon: the keeper removes its socket
-    // so no client connects to a process that is leaving, then exits 0, which launchd's
-    // `KeepAlive { SuccessfulExit = false }` leaves alone.
-    let retire_socket = socket_override.as_deref().map(PathBuf::from);
-    let retire_endpoint = endpoint.clone();
-    let state = Arc::new(ServerState::new(keeper, uid).with_retire_hook(move || {
-        match &retire_socket {
-            Some(path) => {
-                let _ = fs::remove_file(path);
-            }
-            None => retire_endpoint.clear_socket(),
-        }
-        eprintln!("ferryx-ptykeeper: retired with no sessions left; exiting");
-        std::process::exit(0);
-    }));
+    let state = Arc::new(ServerState::new(keeper, uid));
 
     let outcome = server::serve(listener, state, endpoint.clone());
     // The socket goes before the lock so a successor can bind. An overridden socket is removed by
