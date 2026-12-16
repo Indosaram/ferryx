@@ -44,7 +44,10 @@ async fn serve(router: Router) -> String {
 #[test]
 fn offer_url_keeps_relay_host_prefix() {
     let url = offer_url("https://relay.example.com/host/abc").unwrap();
-    assert_eq!(url.as_str(), "https://relay.example.com/host/abc/api/v1/direct/offer");
+    assert_eq!(
+        url.as_str(),
+        "https://relay.example.com/host/abc/api/v1/direct/offer"
+    );
     let trailing = offer_url("https://relay.example.com/host/abc/").unwrap();
     assert_eq!(trailing.path(), "/host/abc/api/v1/direct/offer");
 }
