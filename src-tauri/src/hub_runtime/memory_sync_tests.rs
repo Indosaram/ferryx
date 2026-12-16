@@ -574,7 +574,10 @@ async fn the_snapshot_reports_an_outdated_holder_and_the_sync_peers() {
         memory_sync["peers"][0]["lastError"],
         "SUPERVISOR_HOLDER_OUTDATED: old"
     );
-    assert_eq!(snapshot_of(SyncStatus::default(), None).await["peers"], json!([]));
+    assert_eq!(
+        snapshot_of(SyncStatus::default(), None).await["peers"],
+        json!([])
+    );
 
     let hub = super::super::panel::snapshot_hub(
         json!({ "available": true }),
