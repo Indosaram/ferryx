@@ -275,7 +275,7 @@ async fn order(State(state): State<HttpState>, Json(body): Json<OrderBody>) -> R
 /// that: a stored row whose `worktree_path` is this identifier's path wins over the derived key,
 /// because it is the row that already carries the owner's state and order.
 ///
-/// An identifier with two readings ([`lifecycle::identifier_readings`], an ambiguous drive letter)
+/// An identifier with two readings ([`lifecycle::section_readings`], an ambiguous drive letter)
 /// resolves to the first reading that names a stored row, so a one-letter workspace's POSIX path
 /// and a Windows drive path each find the row they name; with none, the preferred reading's key.
 async fn resolve_identifier(
@@ -292,7 +292,7 @@ async fn resolve_identifier(
     if lifecycle::valid_key(trimmed) {
         return Ok(Some(trimmed.to_owned()));
     }
-    for reading in lifecycle::identifier_readings(trimmed) {
+    for reading in lifecycle::section_readings(workspace_id, trimmed) {
         if let Some(key) = stored_for_reading(pool, workspace_id, reading).await? {
             return Ok(Some(key));
         }
@@ -901,6 +901,83 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{model}");
         assert_eq!(rows_in(&model, "x"), [key]);
         assert_eq!(row_count(&pool).await, 1, "no ghost row at x:/Users/me/x");
+    }
+
+    async fn applied(app: &Router, key: &str, workspace_id: &str, path: &str) {
+        let body = json!({
+            "worktreeKey": key, "workspaceId": workspace_id, "path": path, "action": "activate",
+        });
+        let (status, answer) = call(app, "POST", "/apply", &body.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    /// D-3a-2: a format-2 Windows id has no POSIX reading, so with the Windows row absent its
+    /// order mints that row instead of landing on the group machine's Mac row at the
+    /// drive-stripped path; the 2-part form under the qualified section does the same.
+    #[tokio::test]
+    async fn a_qualified_drive_id_never_lands_on_a_row_at_the_stripped_path() {
+        let pool = crate::storage::memory().await.unwrap();
+        let app = mounted(pool.clone());
+        let group = "mach-air~ferryx";
+        applied(
+            &app,
+            "p:mach-air~ferryx/Users/me/code/ferryx",
+            group,
+            "/Users/me/code/ferryx",
+        )
+        .await;
+        let body = json!({
+            "workspaceId": group,
+            "identifiers": ["sidebar-worktree:mach-air~ferryx:mach-win~ferryx:C:/Users/me/code/ferryx"],
+        });
+        let (status, model) = call(&app, "POST", "/order", &body.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{model}");
+        let windows = "p:mach-win~ferryx/C:/Users/me/code/ferryx".to_owned();
+        assert!(rows_in(&model, group).contains(&windows), "{model}");
+        assert_eq!(row_count(&pool).await, 2);
+
+        applied(&app, "p:mach-air~ferryx/code/pro", group, "/code/pro").await;
+        let body = json!({
+            "workspaceId": group,
+            "identifiers": ["sidebar-worktree:mach-air~ferryx:C:/code/pro"],
+        });
+        let (status, model) = call(&app, "POST", "/order", &body.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{model}");
+        let drive = "p:mach-air~ferryx/C:/code/pro".to_owned();
+        assert!(rows_in(&model, group).contains(&drive), "{model}");
+        assert_eq!(row_count(&pool).await, 4, "the /code/pro row was not reused");
+    }
+
+    /// D-3a-3: a legacy forward-slash Windows id in a plain section whose Mac row shares the
+    /// drive-stripped path. Its POSIX reading has group `ferryx:ferryx`, not the section, so only
+    /// the drive reading counts and each identifier orders its own row.
+    #[tokio::test]
+    async fn a_legacy_windows_id_orders_its_own_row_beside_a_mac_row_at_the_same_path() {
+        let pool = crate::storage::memory().await.unwrap();
+        let app = mounted(pool.clone());
+        let mac = "p:ferryx/Users/me/code/ferryx";
+        let win = "p:ferryx/C:/Users/me/code/ferryx";
+        applied(&app, mac, "ferryx", "/Users/me/code/ferryx").await;
+        applied(&app, win, "ferryx", "C:/Users/me/code/ferryx").await;
+        let body = json!({
+            "workspaceId": "ferryx",
+            "identifiers": [
+                "sidebar-worktree:ferryx:ferryx:C:/Users/me/code/ferryx",
+                "/Users/me/code/ferryx",
+            ],
+        });
+        let (status, model) = call(&app, "POST", "/order", &body.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{model}");
+        let position = |key: &str| {
+            model["sections"][0]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["worktreeKey"] == key)
+                .map(|row| row["position"].as_i64().unwrap())
+        };
+        assert_eq!((position(win), position(mac)), (Some(0), Some(1)), "{model}");
+        assert_eq!(row_count(&pool).await, 2);
     }
 
     /// A row already in a group section, dragged there again by a 2-part sortable id or a bare
