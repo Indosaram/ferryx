@@ -1,0 +1,878 @@
+//! Pluggable BYOK + BYO harness/agent registry and per-run [`RuntimeStamp`] log.
+//!
+//! Security invariant (matching GOAT 2): provider credentials stay on the executing machine.
+//! Profiles store only an optional local environment variable name (`byok_env_var`), never raw
+//! API keys or tokens; HTTP views expose only `{ provider, envVar, configured: bool }`.
+
+pub mod api;
+
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+use crate::error::{HubError, Result};
+use crate::lanes::kibitzer::ModelTurn;
+use crate::storage::{now_rfc3339, WriteTx};
+use crate::supervisor::memory_import::looks_like_secret;
+
+/// Default timeout for a single BYO CLI harness turn.
+pub const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Supported supervisor/worker harness kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessKind {
+    Mhc,
+    ClaudeCode,
+    Codex,
+    OpenCode,
+    Cursor,
+    Acp,
+    Custom,
+}
+
+impl HarnessKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mhc => "mhc",
+            Self::ClaudeCode => "claude_code",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+            Self::Cursor => "cursor",
+            Self::Acp => "acp",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mhc" => Ok(Self::Mhc),
+            "claude_code" | "claude-code" | "claude" => Ok(Self::ClaudeCode),
+            "codex" => Ok(Self::Codex),
+            "opencode" | "open_code" => Ok(Self::OpenCode),
+            "cursor" => Ok(Self::Cursor),
+            "acp" => Ok(Self::Acp),
+            "custom" => Ok(Self::Custom),
+            other => Err(HubError::message(format!("unsupported harness kind: {other}"))),
+        }
+    }
+
+    pub fn default_byok_env_var(self) -> Option<&'static str> {
+        match self {
+            Self::ClaudeCode => Some("ANTHROPIC_API_KEY"),
+            Self::Codex => Some("OPENAI_API_KEY"),
+            Self::Cursor => Some("CURSOR_API_KEY"),
+            Self::Mhc | Self::OpenCode | Self::Acp | Self::Custom => None,
+        }
+    }
+}
+
+/// Execution permission mode recorded on every [`RuntimeStamp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    #[default]
+    Supervised,
+    Auto,
+    Plan,
+    FullAccess,
+}
+
+impl PermissionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Supervised => "supervised",
+            Self::Auto => "auto",
+            Self::Plan => "plan",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "supervised" => Ok(Self::Supervised),
+            "auto" => Ok(Self::Auto),
+            "plan" => Ok(Self::Plan),
+            "full_access" | "full-access" => Ok(Self::FullAccess),
+            other => Err(HubError::message(format!("unsupported permission mode: {other}"))),
+        }
+    }
+}
+
+/// Redacted BYOK status surfaced over HTTP and runtime stamps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ByokStatus {
+    pub provider: Option<String>,
+    pub env_var: Option<String>,
+    pub configured: bool,
+}
+
+/// Stored harness/agent profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessProfile {
+    pub id: String,
+    pub name: String,
+    pub kind: HarnessKind,
+    pub command: String,
+    pub args: Vec<String>,
+    pub default_model: Option<String>,
+    pub byok_provider: Option<String>,
+    pub byok_env_var: Option<String>,
+    pub permission_mode: PermissionMode,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Public API view of a harness profile with local-only BYOK readiness and binary availability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessView {
+    pub id: String,
+    pub name: String,
+    pub kind: HarnessKind,
+    pub command: String,
+    pub args: Vec<String>,
+    pub default_model: Option<String>,
+    pub byok: ByokStatus,
+    pub permission_mode: PermissionMode,
+    pub enabled: bool,
+    pub available: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl HarnessProfile {
+    pub fn to_view(&self) -> HarnessView {
+        let env_var = self
+            .byok_env_var
+            .clone()
+            .or_else(|| self.kind.default_byok_env_var().map(str::to_owned));
+        let configured = env_var
+            .as_deref()
+            .is_some_and(|var| std::env::var(var).ok().is_some_and(|v| !v.trim().is_empty()));
+        HarnessView {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            kind: self.kind,
+            command: self.command.clone(),
+            args: self.args.clone(),
+            default_model: self.default_model.clone(),
+            byok: ByokStatus {
+                provider: self.byok_provider.clone(),
+                env_var,
+                configured,
+            },
+            permission_mode: self.permission_mode,
+            enabled: self.enabled,
+            available: command_exists(&self.command),
+            created_at: self.created_at.clone(),
+            updated_at: self.updated_at.clone(),
+        }
+    }
+}
+
+/// Input payload to register or update a BYO harness profile.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessUpsert {
+    pub id: Option<String>,
+    pub name: String,
+    pub kind: HarnessKind,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub default_model: Option<String>,
+    pub byok_provider: Option<String>,
+    pub byok_env_var: Option<String>,
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Immutable execution stamp persisted for every supervisor/worker turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeStamp {
+    pub stamp_id: String,
+    pub thread_id: String,
+    pub turn_id: String,
+    pub harness_id: String,
+    pub harness_kind: HarnessKind,
+    pub cli_binary: String,
+    pub cli_version: Option<String>,
+    pub model: Option<String>,
+    pub host_id: String,
+    pub byok: ByokStatus,
+    pub permission_mode: PermissionMode,
+    pub workspace_path: Option<String>,
+    pub created_at: String,
+}
+
+/// Request to execute one turn through a registered BYO harness.
+#[derive(Debug, Clone)]
+pub struct HarnessTurnRequest {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub prompt: String,
+    pub system_context: Option<String>,
+    pub model_override: Option<String>,
+    pub permission_override: Option<PermissionMode>,
+    pub workspace_path: Option<String>,
+    pub host_id: String,
+    pub timeout: Duration,
+}
+
+/// Result of executing one turn through a BYO harness.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessTurnOutput {
+    pub reply: String,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub stamp: RuntimeStamp,
+}
+
+/// Validates that `env_var` is a clean POSIX env variable identifier and never a raw secret.
+pub fn validate_byok_env_var(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(HubError::message("byok_env_var must not be empty"));
+    }
+    if looks_like_secret(trimmed) {
+        return Err(HubError::message(
+            "byok_env_var must be an environment variable name, not a raw secret",
+        ));
+    }
+    let mut chars = trimmed.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase() || c == '_');
+    let rest_ok = chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    if !first_ok || !rest_ok || trimmed.len() > 128 {
+        return Err(HubError::message(format!(
+            "invalid byok_env_var '{trimmed}': expected uppercase POSIX identifier (e.g. ANTHROPIC_API_KEY)"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn command_exists(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let path = Path::new(trimmed);
+    if path.components().count() > 1 {
+        return path.is_file();
+    }
+    let Some(path_env) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_env).any(|dir| dir.join(trimmed).is_file())
+}
+
+type HarnessRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    i64,
+    String,
+    String,
+);
+
+fn row_to_profile(row: HarnessRow) -> Result<HarnessProfile> {
+    let args: Vec<String> = serde_json::from_str(&row.4).unwrap_or_default();
+    Ok(HarnessProfile {
+        id: row.0,
+        name: row.1,
+        kind: HarnessKind::parse(&row.2)?,
+        command: row.3,
+        args,
+        default_model: row.5,
+        byok_provider: row.6,
+        byok_env_var: row.7,
+        permission_mode: PermissionMode::parse(&row.8)?,
+        enabled: row.9 != 0,
+        created_at: row.10,
+        updated_at: row.11,
+    })
+}
+
+/// Inserts or updates a BYO harness profile.
+pub async fn upsert_harness(pool: &SqlitePool, input: HarnessUpsert) -> Result<HarnessProfile> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(HubError::message("harness name must not be empty"));
+    }
+    let command = input.command.trim();
+    if command.is_empty() {
+        return Err(HubError::message("harness command must not be empty"));
+    }
+    let byok_env_var = match input.byok_env_var.as_deref().map(str::trim) {
+        Some(v) if !v.is_empty() => Some(validate_byok_env_var(v)?),
+        _ => None,
+    };
+    let byok_provider = input
+        .byok_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    if let Some(provider) = byok_provider.as_deref() {
+        if looks_like_secret(provider) {
+            return Err(HubError::message(
+                "byok_provider must be a provider name, not a secret",
+            ));
+        }
+    }
+    let id = input
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("harness-{}", uuid::Uuid::new_v4()));
+    let args_json = serde_json::to_string(&input.args)
+        .map_err(|e| HubError::message(format!("serialize args: {e}")))?;
+    let default_model = input
+        .default_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    let now = now_rfc3339();
+    let mut tx = pool.begin_write().await?;
+    sqlx::query(
+        "INSERT INTO supervisor_harnesses
+            (id, name, kind, command, args_json, default_model, byok_provider, byok_env_var,
+             permission_mode, enabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            kind = excluded.kind,
+            command = excluded.command,
+            args_json = excluded.args_json,
+            default_model = excluded.default_model,
+            byok_provider = excluded.byok_provider,
+            byok_env_var = excluded.byok_env_var,
+            permission_mode = excluded.permission_mode,
+            enabled = excluded.enabled,
+            updated_at = excluded.updated_at",
+    )
+    .bind(&id)
+    .bind(name)
+    .bind(input.kind.as_str())
+    .bind(command)
+    .bind(args_json)
+    .bind(default_model)
+    .bind(byok_provider)
+    .bind(byok_env_var)
+    .bind(input.permission_mode.as_str())
+    .bind(if input.enabled { 1_i64 } else { 0_i64 })
+    .bind(&now)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    get_harness(pool, &id)
+        .await?
+        .ok_or_else(|| HubError::message("saved harness could not be read back"))
+}
+
+pub async fn get_harness(pool: &SqlitePool, id: &str) -> Result<Option<HarnessProfile>> {
+    let row: Option<HarnessRow> = sqlx::query_as(
+        "SELECT id, name, kind, command, args_json, default_model, byok_provider, byok_env_var,
+                permission_mode, enabled, created_at, updated_at
+           FROM supervisor_harnesses
+          WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    row.map(row_to_profile).transpose()
+}
+
+pub async fn list_harnesses(pool: &SqlitePool) -> Result<Vec<HarnessProfile>> {
+    let rows: Vec<HarnessRow> = sqlx::query_as(
+        "SELECT id, name, kind, command, args_json, default_model, byok_provider, byok_env_var,
+                permission_mode, enabled, created_at, updated_at
+           FROM supervisor_harnesses
+          ORDER BY created_at ASC, id ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter().map(row_to_profile).collect()
+}
+
+pub async fn delete_harness(pool: &SqlitePool, id: &str) -> Result<bool> {
+    let mut tx = pool.begin_write().await?;
+    let res = sqlx::query("DELETE FROM supervisor_harnesses WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Persists an immutable [`RuntimeStamp`].
+pub async fn record_runtime_stamp(pool: &SqlitePool, stamp: &RuntimeStamp) -> Result<()> {
+    let mut tx = pool.begin_write().await?;
+    sqlx::query(
+        "INSERT INTO supervisor_runtime_stamps
+            (stamp_id, thread_id, turn_id, harness_id, harness_kind, cli_binary, cli_version,
+             model, host_id, byok_provider, byok_env_var, byok_configured, permission_mode,
+             workspace_path, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&stamp.stamp_id)
+    .bind(&stamp.thread_id)
+    .bind(&stamp.turn_id)
+    .bind(&stamp.harness_id)
+    .bind(stamp.harness_kind.as_str())
+    .bind(&stamp.cli_binary)
+    .bind(&stamp.cli_version)
+    .bind(&stamp.model)
+    .bind(&stamp.host_id)
+    .bind(&stamp.byok.provider)
+    .bind(&stamp.byok.env_var)
+    .bind(if stamp.byok.configured { 1_i64 } else { 0_i64 })
+    .bind(stamp.permission_mode.as_str())
+    .bind(&stamp.workspace_path)
+    .bind(&stamp.created_at)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+type StampRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    i64,
+    String,
+    Option<String>,
+    String,
+);
+
+/// Lists recent runtime stamps, optionally filtered by `thread_id`.
+pub async fn list_runtime_stamps(
+    pool: &SqlitePool,
+    thread_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<RuntimeStamp>> {
+    let limit = limit.clamp(1, 200) as i64;
+    let rows: Vec<StampRow> = match thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tid) => {
+            sqlx::query_as(
+                "SELECT stamp_id, thread_id, turn_id, harness_id, harness_kind, cli_binary,
+                        cli_version, model, host_id, byok_provider, byok_env_var, byok_configured,
+                        permission_mode, workspace_path, created_at
+                   FROM supervisor_runtime_stamps
+                  WHERE thread_id = ?
+                  ORDER BY created_at DESC, rowid DESC
+                  LIMIT ?",
+            )
+            .bind(tid)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
+        }
+        None => {
+            sqlx::query_as(
+                "SELECT stamp_id, thread_id, turn_id, harness_id, harness_kind, cli_binary,
+                        cli_version, model, host_id, byok_provider, byok_env_var, byok_configured,
+                        permission_mode, workspace_path, created_at
+                   FROM supervisor_runtime_stamps
+                  ORDER BY created_at DESC, rowid DESC
+                  LIMIT ?",
+            )
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
+        }
+    };
+    rows.into_iter()
+        .map(|row| {
+            Ok(RuntimeStamp {
+                stamp_id: row.0,
+                thread_id: row.1,
+                turn_id: row.2,
+                harness_id: row.3,
+                harness_kind: HarnessKind::parse(&row.4)?,
+                cli_binary: row.5,
+                cli_version: row.6,
+                model: row.7,
+                host_id: row.8,
+                byok: ByokStatus {
+                    provider: row.9,
+                    env_var: row.10,
+                    configured: row.11 != 0,
+                },
+                permission_mode: PermissionMode::parse(&row.12)?,
+                workspace_path: row.13,
+                created_at: row.14,
+            })
+        })
+        .collect()
+}
+
+/// Executes one supervisor/worker turn through the selected BYO harness profile, recording an
+/// immutable [`RuntimeStamp`] in SQLite.
+pub async fn execute_turn(
+    pool: &SqlitePool,
+    harness_id: &str,
+    req: HarnessTurnRequest,
+) -> Result<HarnessTurnOutput> {
+    let profile = get_harness(pool, harness_id)
+        .await?
+        .ok_or_else(|| HubError::message(format!("harness not found: {harness_id}")))?;
+    if !profile.enabled {
+        return Err(HubError::message(format!(
+            "harness '{harness_id}' is disabled"
+        )));
+    }
+    let view = profile.to_view();
+    let effective_model = req
+        .model_override
+        .clone()
+        .or_else(|| profile.default_model.clone());
+    let effective_permission = req.permission_override.unwrap_or(profile.permission_mode);
+    let stamp = RuntimeStamp {
+        stamp_id: format!("stamp-{}", uuid::Uuid::new_v4()),
+        thread_id: req.thread_id.clone(),
+        turn_id: req.turn_id.clone(),
+        harness_id: profile.id.clone(),
+        harness_kind: profile.kind,
+        cli_binary: profile.command.clone(),
+        cli_version: None,
+        model: effective_model.clone(),
+        host_id: req.host_id.clone(),
+        byok: view.byok.clone(),
+        permission_mode: effective_permission,
+        workspace_path: req.workspace_path.clone(),
+        created_at: now_rfc3339(),
+    };
+    record_runtime_stamp(pool, &stamp).await?;
+
+    let started = Instant::now();
+    let (reply, exit_code) = match profile.kind {
+        HarnessKind::Mhc => {
+            let model_client = crate::meta::backend::RpcModel::new(&profile.command);
+            let combined_prompt = match req.system_context.as_deref() {
+                Some(ctx) if !ctx.trim().is_empty() => format!("{ctx}\n\n{}", req.prompt),
+                _ => req.prompt.clone(),
+            };
+            let reply = model_client
+                .complete_with(&combined_prompt, effective_model.as_deref(), &[])
+                .await?;
+            (reply, 0)
+        }
+        _ => {
+            execute_cli_subprocess(
+                &profile,
+                &req,
+                effective_model.as_deref(),
+                effective_permission,
+                view.byok.env_var.as_deref(),
+            )
+            .await?
+        }
+    };
+    let duration_ms = started.elapsed().as_millis() as u64;
+    Ok(HarnessTurnOutput {
+        reply,
+        exit_code,
+        duration_ms,
+        stamp,
+    })
+}
+
+async fn execute_cli_subprocess(
+    profile: &HarnessProfile,
+    req: &HarnessTurnRequest,
+    model: Option<&str>,
+    permission: PermissionMode,
+    byok_env_var: Option<&str>,
+) -> Result<(String, i32)> {
+    let mut uses_prompt_placeholder = false;
+    let resolved_args: Vec<String> = profile
+        .args
+        .iter()
+        .map(|arg| {
+            let mut out = arg.clone();
+            if out.contains("{prompt}") {
+                uses_prompt_placeholder = true;
+                out = out.replace("{prompt}", &req.prompt);
+            }
+            if out.contains("{model}") {
+                out = out.replace("{model}", model.unwrap_or("default"));
+            }
+            if out.contains("{workspace}") {
+                out = out.replace(
+                    "{workspace}",
+                    req.workspace_path.as_deref().unwrap_or("."),
+                );
+            }
+            out
+        })
+        .collect();
+
+    let mut cmd = Command::new(&profile.command);
+    cmd.args(&resolved_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("FERRYX_SUPERVISOR_THREAD_ID", &req.thread_id)
+        .env("FERRYX_SUPERVISOR_TURN_ID", &req.turn_id)
+        .env("FERRYX_SUPERVISOR_PERMISSION_MODE", permission.as_str());
+    if let Some(m) = model {
+        cmd.env("FERRYX_SUPERVISOR_MODEL", m);
+    }
+    if let Some(ctx) = req.system_context.as_deref() {
+        cmd.env("FERRYX_SUPERVISOR_SYSTEM_CONTEXT", ctx);
+    }
+    if let Some(ws) = req.workspace_path.as_deref() {
+        let ws_path = Path::new(ws);
+        if ws_path.is_dir() {
+            cmd.current_dir(ws_path);
+        }
+    }
+    // Local-only BYOK pass-through: reads from the executing host's env and never persists/echoes.
+    if let Some(env_name) = byok_env_var {
+        if let Ok(secret) = std::env::var(env_name) {
+            if !secret.trim().is_empty() {
+                cmd.env(env_name, secret);
+            }
+        }
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        HubError::message(format!("spawn harness '{}': {e}", profile.command))
+    })?;
+
+    if !uses_prompt_placeholder {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(req.prompt.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+    } else {
+        drop(child.stdin.take());
+    }
+
+    let output = tokio::time::timeout(req.timeout, child.wait_with_output())
+        .await
+        .map_err(|_| {
+            HubError::message(format!(
+                "harness '{}' timed out after {}s",
+                profile.id,
+                req.timeout.as_secs()
+            ))
+        })?
+        .map_err(|e| HubError::message(format!("wait harness '{}': {e}", profile.id)))?;
+
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if !output.status.success() {
+        return Err(HubError::message(format!(
+            "harness '{}' exited with {code}: {}",
+            profile.id,
+            if stderr.is_empty() { stdout } else { stderr }
+        )));
+    }
+    Ok((stdout, code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn harness_crud_redacts_byok_and_rejects_raw_secrets() {
+        let pool = crate::storage::memory().await.unwrap();
+
+        // Raw secret in byok_env_var must be rejected.
+        let bad = upsert_harness(
+            &pool,
+            HarnessUpsert {
+                id: Some("bad".into()),
+                name: "Bad".into(),
+                kind: HarnessKind::ClaudeCode,
+                command: "claude".into(),
+                args: vec![],
+                default_model: None,
+                byok_provider: Some("anthropic".into()),
+                byok_env_var: Some("sk-ant-api03-secretvalue1234567890".into()),
+                permission_mode: PermissionMode::Supervised,
+                enabled: true,
+            },
+        )
+        .await;
+        assert!(bad.is_err(), "raw secret must be rejected");
+
+        // Valid BYO harness + BYOK env var reference succeeds and never serializes secret values.
+        let saved = upsert_harness(
+            &pool,
+            HarnessUpsert {
+                id: Some("codex-local".into()),
+                name: "Codex Local".into(),
+                kind: HarnessKind::Codex,
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), "cat".into()],
+                default_model: Some("gpt-5.3-codex".into()),
+                byok_provider: Some("openai".into()),
+                byok_env_var: Some("FERRYX_TEST_BYOK_KEY".into()),
+                permission_mode: PermissionMode::Auto,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.id, "codex-local");
+        let view = saved.to_view();
+        assert_eq!(view.byok.env_var.as_deref(), Some("FERRYX_TEST_BYOK_KEY"));
+        assert!(view.available);
+
+        let all = list_harnesses(&pool).await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert!(delete_harness(&pool, "codex-local").await.unwrap());
+        assert!(list_harnesses(&pool).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn execute_turn_runs_cli_harness_and_records_runtime_stamp() {
+        let pool = crate::storage::memory().await.unwrap();
+        upsert_harness(
+            &pool,
+            HarnessUpsert {
+                id: Some("echo-harness".into()),
+                name: "Echo CLI".into(),
+                kind: HarnessKind::Custom,
+                command: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "printf 'model=%s mode=%s body=' \"$FERRYX_SUPERVISOR_MODEL\" \"$FERRYX_SUPERVISOR_PERMISSION_MODE\"; cat".into(),
+                ],
+                default_model: Some("claude-opus-4-6".into()),
+                byok_provider: Some("anthropic".into()),
+                byok_env_var: Some("ANTHROPIC_API_KEY".into()),
+                permission_mode: PermissionMode::Supervised,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        let out = execute_turn(
+            &pool,
+            "echo-harness",
+            HarnessTurnRequest {
+                thread_id: "thread-1".into(),
+                turn_id: "turn-1".into(),
+                prompt: "hello supervisor".into(),
+                system_context: Some("ctx".into()),
+                model_override: None,
+                permission_override: Some(PermissionMode::Auto),
+                workspace_path: None,
+                host_id: "mac-studio".into(),
+                timeout: Duration::from_secs(10),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.reply, "model=claude-opus-4-6 mode=auto body=hello supervisor");
+        assert_eq!(out.stamp.harness_id, "echo-harness");
+        assert_eq!(out.stamp.host_id, "mac-studio");
+        assert_eq!(out.stamp.permission_mode, PermissionMode::Auto);
+
+        let stamps = list_runtime_stamps(&pool, Some("thread-1"), 10).await.unwrap();
+        assert_eq!(stamps.len(), 1);
+        assert_eq!(stamps[0].stamp_id, out.stamp.stamp_id);
+    }
+
+    #[tokio::test]
+    async fn http_api_manages_harnesses_and_stamps() {
+        let pool = crate::storage::memory().await.unwrap();
+        let app = crate::http::router(pool, std::path::PathBuf::from("/nonexistent"));
+
+        let create_req = Request::builder()
+            .method("POST")
+            .uri("/api/supervisor/harnesses")
+            .header("host", "127.0.0.1:7777")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "id": "sh-custom",
+                    "name": "Shell Custom",
+                    "kind": "custom",
+                    "command": "/bin/sh",
+                    "args": ["-c", "cat"],
+                    "defaultModel": "custom-1",
+                    "byokProvider": "openai",
+                    "byokEnvVar": "OPENAI_API_KEY",
+                    "permissionMode": "auto"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(create_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let list_req = Request::builder()
+            .method("GET")
+            .uri("/api/supervisor/harnesses")
+            .header("host", "127.0.0.1:7777")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(list_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["harnesses"].as_array().unwrap().len(), 1);
+        assert_eq!(json["harnesses"][0]["id"], "sh-custom");
+
+        let stamps_req = Request::builder()
+            .method("GET")
+            .uri("/api/supervisor/runtime-stamps")
+            .header("host", "127.0.0.1:7777")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(stamps_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+}
