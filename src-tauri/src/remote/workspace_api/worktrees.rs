@@ -180,6 +180,11 @@ fn rows(workspace: &str, manager: &WorktreeManager) -> Result<Vec<Worktree>, Str
     }
     listed
         .into_iter()
+        // A deleted or archived checkout stays in `git worktree list` until it is pruned; like
+        // `WorktreeManager::list_worktrees`, it is never listed as a row.
+        .filter(|row| {
+            !crate::worktree::naming::is_retired_checkout(manager.repo_root(), &row.path)
+        })
         .map(|row| {
             let info = row.orca_info();
             let identity = info
@@ -1386,5 +1391,65 @@ mod ancestry_tests {
             std::path::Path::new("c:\\Repo\\sub"),
             std::path::Path::new("C:\\REPO")
         ));
+    }
+}
+
+#[cfg(test)]
+mod retired_rows_tests {
+    use super::*;
+    use crate::worktree::{naming, run_git};
+
+    /// F3 step 8: a phone delete retires the checkout into `.trash`, where `git worktree list`
+    /// still shows it on its managed branch until it is pruned. The machine listing must drop it
+    /// (and an archived one), exactly like `WorktreeManager::list_worktrees`.
+    #[test]
+    fn rows_skip_trashed_and_archived_checkouts() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run_git(&repo, &["init", "--quiet"]).unwrap();
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        )
+        .unwrap();
+        let manager = WorktreeManager::new(&repo)
+            .with_settings_path(Some(temp.path().join("worktree-settings.json")));
+        let managed = manager.repo_root().join(naming::WORKTREE_DIR);
+        let live = managed.join("ws").join("live");
+        let trashed = naming::trash_dir_for(&managed, "ws", "gone", 1);
+        let archived = naming::archive_dir_for(&managed, "ws", "old", 2);
+        for (path, branch) in [
+            (&live, "ferryx/ws/live"),
+            (&trashed, "ferryx/ws/gone"),
+            (&archived, "ferryx/ws/old"),
+        ] {
+            run_git(
+                manager.repo_root(),
+                &["worktree", "add", "--quiet", "-b", branch, path.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        let listed = run_git(manager.repo_root(), &["worktree", "list", "--porcelain"]).unwrap();
+        assert!(listed.contains("refs/heads/ferryx/ws/gone"), "{listed}");
+        assert!(listed.contains("refs/heads/ferryx/ws/old"), "{listed}");
+
+        let rows = rows("ws", &manager).unwrap();
+        let branches: Vec<_> = rows.iter().map(|row| row.branch.as_deref()).collect();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(branches.contains(&Some("refs/heads/ferryx/ws/live")), "{rows:?}");
+        for row in &rows {
+            let path = std::path::Path::new(&row.path);
+            assert!(!naming::is_retired_checkout(manager.repo_root(), path), "{row:?}");
+        }
     }
 }
