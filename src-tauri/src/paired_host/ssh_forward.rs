@@ -712,10 +712,14 @@ where
         return Ok(view);
     }
 
-    let client_key = tokio::task::spawn_blocking(super::secure_http::client_attach_public_key)
-        .await
-        .map_err(|_| ServiceError::unavailable())?
-        .map_err(|error| ServiceError::new(error.code, "client attach identity unavailable"))?;
+    let client_key =
+        crate::ipc::run_blocking(|| Ok(super::secure_http::client_attach_public_key()))
+            .await
+            .map_err(|error| {
+                ServiceError::new(error.code.to_string(), error.message)
+                    .with_details(error.details)
+            })?
+            .map_err(|error| ServiceError::new(error.code, "client attach identity unavailable"))?;
     let mut input = client_key.into_bytes();
     input.push(b'\n');
     let output = exec(
