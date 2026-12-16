@@ -52,7 +52,7 @@ function sha256(bytes) {
 // Builds a sandbox: PATH shims for uname and curl, and a fixture dir served via file:// URLs.
 // The curl shim maps every requested URL to file://<fixtures>/<basename>, so the relay and the
 // GitHub release resolve to the same fixture bytes.
-function sandbox({ arch, binary, sums, os = "Linux" }) {
+function sandbox({ arch, binary, sums, os = "Linux", artifact = ARTIFACT }) {
   const root = mkdtempSync(join(tmpdir(), "ferryx-install-test-"));
   sandboxes.push(root);
   const bin = join(root, "shim");
@@ -87,7 +87,7 @@ function sandbox({ arch, binary, sums, os = "Linux" }) {
   chmodSync(join(bin, "uname"), 0o755);
   chmodSync(join(bin, "curl"), 0o755);
 
-  if (binary) writeFileSync(join(fixtures, ARTIFACT), binary);
+  if (binary) writeFileSync(join(fixtures, artifact), binary);
   if (sums !== undefined) writeFileSync(join(fixtures, "SHA256SUMS"), sums);
 
   return { root, bin, installDir };
@@ -113,24 +113,47 @@ async function runInstaller({ bin, installDir, version }) {
   return { code, stdout, stderr };
 }
 
-for (const arch of ["aarch64", "arm64"]) {
-  test(`Linux ${arch} exits 2 and points to the source build`, async () => {
-    const box = sandbox({ arch });
-    const result = await runInstaller(box);
-    expect(result.code).toBe(2);
-    expect(result.stderr).toContain(
-      "Linux arm64 has no prebuilt ferryx-cli yet; build from source: https://github.com/Indosaram/ferryx/blob/main/CONTRIBUTING.md#build-prerequisites",
-    );
-    expect(existsSync(join(box.installDir, "ferryx-cli"))).toBe(false);
-  });
-}
-
-test("macOS Intel exits before attempting to install an arm64 binary", async () => {
-  const box = sandbox({ arch: "x86_64", os: "Darwin" });
+test("an architecture with no prebuilt ferryx-cli exits 2 and points to the source build", async () => {
+  const box = sandbox({ arch: "riscv64" });
   const result = await runInstaller(box);
   expect(result.code).toBe(2);
+  expect(result.stderr).toContain(
+    "Linux riscv64 has no prebuilt ferryx-cli; build from source: https://github.com/Indosaram/ferryx/blob/main/CONTRIBUTING.md#build-prerequisites",
+  );
   expect(existsSync(join(box.installDir, "ferryx-cli"))).toBe(false);
 });
+
+// The first 20 bytes the installer's header gate reads: a 64-bit little-endian ELF executable with
+// the given e_machine, or a thin 64-bit Mach-O executable with the given cputype.
+const elfHeader = (machine) =>
+  Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x00, machine, 0x00]);
+const machoHeader = (cputype) =>
+  Buffer.from([0xcf, 0xfa, 0xed, 0xfe, cputype, 0, 0, 0x01, 0x03, 0, 0, 0, 0x02, 0, 0, 0, 0, 0, 0, 0]);
+
+// These hosts cannot run the target binary, so the cases stop at what the installer decides before
+// executing it: which asset it asks for, and whether that asset's header is this platform's.
+for (const { os, archs, artifact, native, foreign, platform } of [
+  { os: "Linux", archs: ["aarch64", "arm64"], artifact: "ferryx-cli-linux-arm64", native: elfHeader(0xb7), foreign: elfHeader(0x3e), platform: "linux/arm64" },
+  { os: "Darwin", archs: ["x86_64"], artifact: "ferryx-cli-darwin-amd64", native: machoHeader(0x07), foreign: machoHeader(0x0c), platform: "darwin/amd64" },
+]) {
+  for (const arch of archs) {
+    test(`${os} ${arch} downloads ${artifact} and accepts its header`, async () => {
+      const box = sandbox({ os, arch, artifact, binary: native, sums: `${sha256(native)}  ${artifact}\n` });
+      const result = await runInstaller(box);
+      expect(result.stdout).toContain(`SHA256 verified: ${sha256(native)}`);
+      const requests = readFileSync(join(box.root, "requests"), "utf8").trim().split("\n");
+      expect(requests).toContain(`https://relay.ferryx.dev/download/${artifact}`);
+    });
+
+    test(`${os} ${arch} refuses a ${artifact} built for another architecture`, async () => {
+      const box = sandbox({ os, arch, artifact, binary: foreign, sums: `${sha256(foreign)}  ${artifact}\n` });
+      const result = await runInstaller(box);
+      expect(result.code).toBe(1);
+      expect(result.stdout).toContain(`Skipping: artifact is not a ${platform} executable`);
+      expect(existsSync(join(box.installDir, "ferryx-cli"))).toBe(false);
+    });
+  }
+}
 
 test("Linux x86_64 with a matching checksum installs the binary", async () => {
   const binary = fakeLinuxAmd64Binary();
