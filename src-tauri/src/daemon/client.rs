@@ -8776,8 +8776,11 @@ mod tests {
         };
         let paired = tunnel_capability_exchange(Arc::clone(&server), true, requests.clone()).await;
         assert_eq!(error_code(&paired).as_deref(), Some("SSH_GRANT_LOCAL_ONLY"));
-        // The owner socket reaches the grant itself; with no gateway listening there is nothing
-        // to forward to, so it is refused before any capability is written.
+        // The owner socket reaches the grant itself. An `Off` gateway would start its loopback
+        // listener for the grant, so a configured mode whose gateway is down is used: there is
+        // nothing to forward to, and it is refused before any capability is written.
+        server.remote_state().config.write().mode =
+            crate::remote::state::RemoteNetworkMode::LocalNetwork;
         let local = tunnel_capability_exchange(Arc::clone(&server), false, requests).await;
         assert_eq!(error_code(&local).as_deref(), Some("REMOTE_GATEWAY_OFF"));
         assert!(!server
