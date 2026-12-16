@@ -50,7 +50,7 @@ Object.defineProperty(globalThis.navigator, "userAgent", {
 const { readFileSync } = await import("node:fs");
 const { resolve } = await import("node:path");
 
-const { act, cleanup, fireEvent, render, screen, waitFor, within } = await import("@testing-library/react");
+const { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } = await import("@testing-library/react");
 const { afterAll, afterEach, beforeEach, describe, expect, it, vi } = await import("vitest");
 await import("./test/setup");
 // Both are inherited accessors with no own property, so absence must restore by deletion.
@@ -63,7 +63,7 @@ afterAll(() => {
     else Reflect.deleteProperty(globalThis.navigator, key);
   }
 });
-import type { LayoutState, TabPaneLayout, Worktree } from "./lib/types";
+import type { LayoutState, PersistedWorkspaceSession, RegisteredProject, TabPaneLayout, Worktree } from "./lib/types";
 import type { TerminalActivity } from "./lib/activity";
 import { createLayoutState } from "./state/layout";
 import { clearWorkspaceSnapshot, setWorkspaceSnapshot } from "./state/workspaceSnapshotCache";
@@ -88,6 +88,8 @@ const native = {
   listWorktrees: vi.fn().mockResolvedValue([]),
   registerProject: vi.fn(),
   syncDesktopLocalProjects: vi.fn().mockResolvedValue(undefined),
+  closeProjectSessions: vi.fn(async (_request: { workspaceId: string }) => undefined),
+  projectCloseSessionsSupported: vi.fn(async () => true),
   syncDesktopSidebar: vi.fn().mockResolvedValue(1),
   signalTerminal: vi.fn(),
   saveSession: vi.fn().mockResolvedValue(undefined),
@@ -250,6 +252,8 @@ vi.mock("./lib/tauri", () => ({
   deleteWorktree: vi.fn(),
   deleteWorktreeDestructive: vi.fn(),
   unregisterProject: vi.fn(async () => undefined),
+  closeProjectSessions: native.closeProjectSessions,
+  projectCloseSessionsSupported: native.projectCloseSessionsSupported,
   getInitialProject: native.getInitialProject,
   getSystemPermissionsStatus: native.getSystemPermissionsStatus,
   getCliLauncherStatus: native.getCliLauncherStatus,
@@ -339,6 +343,7 @@ vi.mock("./lib/updater", async (importOriginal) => {
 });
 
 const parkedRemoteRecovery = vi.hoisted(() => ({ start: vi.fn((_options: unknown) => vi.fn()) }));
+const sidebarProbe = vi.hoisted(() => ({ reorder: null as null | ((orderedWorkspaceIds: string[]) => void) }));
 vi.mock("./lib/browserSync", () => ({ startBrowserSyncBridge: vi.fn(() => () => {}) }));
 
 vi.mock("./lib/parkedRemoteRecovery", () => ({
@@ -346,6 +351,8 @@ vi.mock("./lib/parkedRemoteRecovery", () => ({
 }));
 
 const workspaceStoreModule = await import("./state/workspaceStore");
+// Captured before any test spies on it: the account tests spawn through the real store.
+const realUseWorkspaceStore = workspaceStoreModule.useWorkspaceStore;
 const { workspaceActivityDouble } = await import("./test/workspaceActivityDouble");
 const { AUTO_RESUME_STAGGER_INTERVAL_MS, MAX_AUTO_RESUME_CANDIDATES } = await import("./lib/agentAutoResume");
 let storeSpy: any;
@@ -358,13 +365,16 @@ vi.mock("./state/workspaceRuntime", () => ({
   }),
 }));
 
-vi.mock("./components/Sidebar", () => ({
+vi.mock("./components/Sidebar", async () => {
+  const { sidebarSyncText } = await import("./components/sidebar/sidebarSyncStatus");
+  return {
   SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY: "ferryx.sidebar.collapsedProjects",
   Sidebar: ({
     open = true,
     onAddProject,
     onCreateWorktree,
     onRemoveProject,
+    onReorderProjects,
     onSelectProject,
     onSelectWorktree,
     onDeleteWorktree,
@@ -376,11 +386,13 @@ vi.mock("./components/Sidebar", () => ({
     inactiveProjectWorktrees: _inactiveProjectWorktrees,
     emptyWorkspaceIds,
     activeProjectId,
+    syncStatus,
   }: {
     open?: boolean;
     onAddProject?: () => void;
     onCreateWorktree: (project?: { workspaceId: string }) => void;
     onRemoveProject?: (project: { workspaceId: string }) => void;
+    onReorderProjects?: (orderedWorkspaceIds: string[]) => void;
     onSelectProject?: (project: { workspaceId: string }) => void;
     onSelectWorktree?: (worktree: { path: string }) => void;
     onDeleteWorktree?: (worktree: { path: string }) => void;
@@ -392,8 +404,13 @@ vi.mock("./components/Sidebar", () => ({
     inactiveProjectWorktrees?: Record<string, Array<{ path: string }>>;
     emptyWorkspaceIds?: readonly string[];
     activeProjectId?: string;
-  }) => (
+    syncStatus?: import("./components/sidebar/sidebarSyncStatus").SidebarSyncStatus;
+  }) => {
+    // The real sidebar sends a drag as the project groups' ids in their new order.
+    sidebarProbe.reorder = onReorderProjects ?? null;
+    return (
     <div data-testid="mock-sidebar" data-open={open} data-empty-workspaces={JSON.stringify(emptyWorkspaceIds)}>
+      {syncStatus ? <p data-testid="sidebar-sync-status">{sidebarSyncText(syncStatus)}</p> : null}
       {onToggle ? (
         <button type="button" onClick={onToggle}>
           {open ? "Hide sidebar" : "Show sidebar"}
@@ -445,8 +462,10 @@ vi.mock("./components/Sidebar", () => ({
         </>
       ) : null}
     </div>
-  ),
-}));
+    );
+  },
+  };
+});
 
 vi.mock("./components/CommandPalette", () => ({
   CommandPalette: ({ open }: { open: boolean }) =>
@@ -587,6 +606,11 @@ function seedSidebarBrowserTab(workspaceId: string) {
 
 const { App, ensureLocalProjectsRegistered, createDesktopLocalProjectSync } = await import("./App");
 const { resetWorkspaceRestore } = await import("./state/workspaceRestore");
+const { clearStoredAccountSessionToken, getStoredAccount, storeAccountSessionToken } = await import("./remote/accountSession");
+const { createAccountSidebarSync, SIDEBAR_RECONNECT_MAX_MS } = await import("./lib/accountSidebarSync");
+const { desktopAccountProjectIdentityDependencies } = await import("./lib/accountProjectIdentity");
+const { accountSidebarDocStorageKey, accountSidebarPendingKeyPrefix, accountSidebarRejectedStorageKey } = await import("./lib/storageKeys");
+const { remoteHostStore } = await import("./state/remoteHostStore");
 
 afterEach(() => {
   cleanup();
@@ -6805,6 +6829,676 @@ describe("App project workspace flow", () => {
       expect(screen.getByText("Ferryx can't reach its background service")).toBeInTheDocument();
       expect(screen.getByText("HOST_UNAVAILABLE")).toBeInTheDocument();
       expect(screen.getByTestId("daemon-connection-retry")).toBeInTheDocument();
+    });
+  });
+
+  describe("account sidebar document across two machines", () => {
+    const ORIGIN = "https://account.test";
+    const ACCOUNT_1 = { token: "token-1", accountId: "acct-1" };
+    const ACCOUNT_2 = { token: "token-2", accountId: "acct-2" };
+    const REMOTE = "git@github.com:acme/app.git";
+    const alpha: RegisteredProject = { workspaceId: "alpha", repoRoot: "/repo/alpha", gitRoot: "/repo/alpha", gitRemote: REMOTE };
+    const apex: RegisteredProject = { workspaceId: "apex", repoRoot: "/repo/apex", gitRoot: "/repo/apex" };
+    const beta: RegisteredProject = { workspaceId: "beta", repoRoot: "/work/beta", gitRoot: "/work/beta" };
+    // Same remote as alpha on the other machine, so the two form one sidebar group.
+    const gamma: RegisteredProject = { workspaceId: "gamma", repoRoot: "/work/gamma", gitRoot: "/work/gamma", gitRemote: REMOTE };
+    const PAIRED_HOST_ID = "https://relay.test/host/m-a";
+    /** What this desktop's daemon names a paired project of machine m-a. */
+    const pairedWorkspaceId = (remoteWorkspaceId: string) => `daemon:${(remoteWorkspaceId === "alpha" ? "a" : "e").repeat(64)}`;
+    const PAIRED_ALPHA = pairedWorkspaceId("alpha");
+    const pairedAlpha: RegisteredProject = {
+      workspaceId: PAIRED_ALPHA, repoRoot: "/repo/alpha", gitRoot: "/repo/alpha",
+      target: { kind: "pairedDaemon", hostId: PAIRED_HOST_ID }, remoteWorkspaceId: "alpha",
+    };
+
+    type SidebarDoc = import("./remote/accountSession").AccountSidebarDocument;
+    type Machine = { id: string; projects: RegisteredProject[]; storage: Map<string, string> };
+
+    function reply(status: number, body: unknown): Response {
+      return { ok: status >= 200 && status < 300, status, json: async () => JSON.parse(JSON.stringify(body)) } as unknown as Response;
+    }
+
+    /** The account server's sidebar route, one document per session token, behind a mocked `fetch`. */
+    function createAccountServer() {
+      const accounts = new Map<string, { revision: number; document: SidebarDoc | null }>();
+      const parked = new Set<() => void>();
+      const server = {
+        offline: false,
+        failStatus: null as number | null,
+        /** Refuses every PUT with this status (400 or 413) while GETs still answer. */
+        putRefusal: null as 400 | 413 | null,
+        requests: 0,
+        puts: [] as unknown[],
+        state(token: string) {
+          let state = accounts.get(token);
+          if (!state) {
+            state = { revision: 0, document: null };
+            accounts.set(token, state);
+          }
+          return state;
+        },
+        keys(token: string): string[] {
+          return server.state(token).document?.projects.map((project) => project.key) ?? [];
+        },
+        /** A write from a machine that is not running here. */
+        edit(token: string, change: (document: SidebarDoc) => SidebarDoc) {
+          const state = server.state(token);
+          state.revision += 1;
+          state.document = change(state.document!);
+          for (const wake of [...parked]) wake();
+        },
+      };
+      vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        if (url.pathname !== "/api/account/v1/sidebar") return reply(404, { code: "NOT_FOUND", message: "not served here" });
+        server.requests += 1;
+        if (server.offline) throw new TypeError("Failed to fetch");
+        if (server.failStatus !== null) return reply(server.failStatus, { code: "INTERNAL", message: "account server failed" });
+        const token = String((init?.headers as Record<string, string>).Authorization).replace(/^Bearer /, "");
+        const state = server.state(token);
+        if (init?.method === "PUT") {
+          const body = JSON.parse(String(init.body));
+          server.puts.push(body);
+          if (server.putRefusal !== null) {
+            return reply(server.putRefusal, { code: server.putRefusal === 413 ? "SIDEBAR_TOO_LARGE" : "INVALID_SIDEBAR", message: "refused" });
+          }
+          if (body.expectedRevision !== state.revision) {
+            return reply(409, { code: "SIDEBAR_CONFLICT", message: "newer document", details: { current: { revision: state.revision, document: state.document } } });
+          }
+          state.revision += 1;
+          state.document = body.document;
+          for (const wake of [...parked]) wake();
+          return reply(200, { revision: state.revision, document: state.document });
+        }
+        const after = url.searchParams.get("afterRevision");
+        if (after === null || Number(after) !== state.revision) return reply(200, { revision: state.revision, document: state.document });
+        // A long-poll parks until a write or until the client aborts it.
+        return new Promise<Response>((resolve, reject) => {
+          const signal = init?.signal ?? null;
+          const wake = () => {
+            parked.delete(wake);
+            signal?.removeEventListener("abort", abort);
+            resolve(reply(200, { revision: state.revision, document: state.document }));
+          };
+          const abort = () => {
+            parked.delete(wake);
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          };
+          parked.add(wake);
+          signal?.addEventListener("abort", abort, { once: true });
+        });
+      }));
+      return server;
+    }
+
+    let server: ReturnType<typeof createAccountServer>;
+    let selfMachine: string | null = null;
+    let running: { machine: Machine; view: ReturnType<typeof render> } | null = null;
+    const hostProjects = vi.fn(async () => [] as Awaited<ReturnType<typeof desktopAccountProjectIdentityDependencies.hostProjects>>);
+    const catalogProjects = vi.fn(async () => [] as { workspaceId: string; repoRoot: string }[]);
+
+    function machine(id: string, projects: RegisteredProject[]): Machine {
+      return {
+        id,
+        projects,
+        storage: new Map([
+          [PROJECTS_STORAGE_KEY, JSON.stringify(projects)],
+          [ACTIVE_PROJECT_STORAGE_KEY, projects[0].workspaceId],
+          ["ferryx.account.origin", ORIGIN],
+        ]),
+      };
+    }
+
+    /** Starts `target` as the only desktop running: its own storage, machine id and daemon. */
+    async function boot(target: Machine) {
+      expect(running).toBeNull();
+      localStorage.clear();
+      for (const [key, value] of target.storage) localStorage.setItem(key, value);
+      selfMachine = target.id;
+      native.getInitialProject.mockResolvedValue(target.projects[0]);
+      let view!: ReturnType<typeof render>;
+      await act(async () => { view = render(<App />); });
+      running = { machine: target, view };
+    }
+
+    function shutdown() {
+      if (!running) return;
+      running.view.unmount();
+      const saved = new Map<string, string>();
+      for (let index = 0; index < localStorage.length; index += 1) {
+        const key = localStorage.key(index)!;
+        saved.set(key, localStorage.getItem(key)!);
+      }
+      running.machine.storage = saved;
+      running = null;
+    }
+
+    async function signIn(account: { token: string; accountId: string }) {
+      await act(async () => { storeAccountSessionToken(account.token, ORIGIN, account.accountId); });
+    }
+
+    function shown(): string[] {
+      return screen.queryAllByRole("button", { name: /^Project / }).map((button) => button.textContent!.replace(/^Project /, ""));
+    }
+
+    function pairedHostState(): import("./state/remoteHostStore").RemoteHostState {
+      return {
+        hosts: {
+          [PAIRED_HOST_ID]: {
+            hostId: PAIRED_HOST_ID, machineId: "m-a", name: "Studio", address: "https://relay.test", transport: "relay",
+            authStatus: "paired", online: true, generation: "1", grantScope: "machine",
+          },
+        },
+        activeHostId: null, discovering: false, nativeStatus: "ready", machineFeaturesEnabled: true,
+      };
+    }
+
+    /** A's alpha and apex as A's daemon lists them to a paired desktop. */
+    const HOST_A_PROJECTS = [
+      { remoteWorkspaceId: "alpha", repoRoot: "/repo/alpha", gitRoot: "/repo/alpha", gitRemote: REMOTE, gitCommonDir: null, gitBranch: "main", gitHead: "abc" },
+      { remoteWorkspaceId: "apex", repoRoot: "/repo/apex", gitRoot: "/repo/apex", gitRemote: null, gitCommonDir: null, gitBranch: "main", gitHead: "def" },
+    ] as never;
+
+    function storedProjectIds(target: Machine): string[] {
+      return (JSON.parse(target.storage.get(PROJECTS_STORAGE_KEY) ?? "[]") as RegisteredProject[]).map((project) => project.workspaceId);
+    }
+
+    const settled = { timeout: 3_000 };
+
+    /** A signs in first, then B: the document holds both machines' projects, A's first. */
+    async function syncBothMachines() {
+      const a = machine("m-a", [alpha, apex]);
+      const b = machine("m-b", [beta, gamma]);
+      await boot(a);
+      await signIn(ACCOUNT_1);
+      await waitFor(() => expect(server.keys(ACCOUNT_1.token)).toEqual(["m-a/alpha", "m-a/apex"]), settled);
+      shutdown();
+      await boot(b);
+      await signIn(ACCOUNT_1);
+      await waitFor(() => expect(server.keys(ACCOUNT_1.token)).toEqual(["m-a/alpha", "m-a/apex", "m-b/beta", "m-b/gamma"]), settled);
+      shutdown();
+      return { a, b };
+    }
+
+    let identitySpies: { mockRestore(): void }[] = [];
+
+    beforeEach(() => {
+      server = createAccountServer();
+      selfMachine = null;
+      running = null;
+      hostProjects.mockReset().mockResolvedValue([]);
+      catalogProjects.mockReset().mockResolvedValue([]);
+      identitySpies = [
+        vi.spyOn(desktopAccountProjectIdentityDependencies, "remoteStatus").mockImplementation(async () => ({ machineId: selfMachine })),
+        vi.spyOn(desktopAccountProjectIdentityDependencies, "hostProjects").mockImplementation(hostProjects),
+        vi.spyOn(desktopAccountProjectIdentityDependencies, "catalogProjects").mockImplementation(catalogProjects),
+        vi.spyOn(desktopAccountProjectIdentityDependencies, "pairedDesktopWorkspaceId")
+          .mockImplementation(async (_hostId, remoteWorkspaceId) => pairedWorkspaceId(remoteWorkspaceId)),
+      ];
+      const fixtures = new Map([alpha, apex, beta, gamma].map((project) => [project.workspaceId, project]));
+      native.registerProject.mockImplementation(async ({ workspaceId, repoPath }: { workspaceId: string; repoPath: string }) =>
+        fixtures.get(workspaceId) ?? { workspaceId, repoRoot: repoPath, gitRoot: repoPath });
+      native.syncDesktopLocalProjects.mockReset().mockResolvedValue(undefined);
+      native.closeProjectSessions.mockReset().mockResolvedValue(undefined);
+      native.projectCloseSessionsSupported.mockReset().mockResolvedValue(true);
+    });
+
+    afterEach(() => {
+      shutdown();
+      remoteHostStore.reset();
+      vi.unstubAllGlobals();
+      for (const spy of identitySpies) spy.mockRestore();
+      native.loadSession.mockResolvedValue(null);
+    });
+
+    it("the first import keeps every pre-existing local project", async () => {
+      const a = machine("m-a", [alpha, apex]);
+      await boot(a);
+      await signIn(ACCOUNT_1);
+      await waitFor(() => expect(server.keys(ACCOUNT_1.token)).toEqual(["m-a/alpha", "m-a/apex"]), settled);
+      shutdown();
+      const b = machine("m-b", [beta, gamma]);
+      await boot(b);
+      await waitFor(() => expect(shown()).toEqual(["beta", "gamma"]), settled);
+      await signIn(ACCOUNT_1);
+
+      await waitFor(() => expect(server.keys(ACCOUNT_1.token)).toEqual(["m-a/alpha", "m-a/apex", "m-b/beta", "m-b/gamma"]), settled);
+      await waitFor(() => expect(shown()).toEqual(["account:m-a/alpha", "account:m-a/apex", "beta", "gamma"]), settled);
+      expect(server.state(ACCOUNT_1.token).document?.importedMachines).toEqual(["m-a", "m-b"]);
+      expect(native.closeProjectSessions).not.toHaveBeenCalled();
+      shutdown();
+      expect(storedProjectIds(b)).toEqual(["beta", "gamma"]);
+    });
+
+    it("an add on A appears on B", async () => {
+      const { a, b } = await syncBothMachines();
+      await boot(a);
+      await waitFor(() => expect(shown()).toContain("account:m-b/beta"), settled);
+
+      fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+      fireEvent.click(screen.getByTestId("project-type-local"));
+      fireEvent.change(screen.getByRole("textbox", { name: "Workspace id" }), { target: { value: "delta" } });
+      fireEvent.change(screen.getByRole("textbox", { name: "Repository path" }), { target: { value: "/repo/delta" } });
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Add Project" })); });
+
+      await waitFor(() => expect(server.keys(ACCOUNT_1.token)).toContain("m-a/delta"), settled);
+      await waitFor(() => expect(shown()).toContain("delta"), settled);
+      shutdown();
+      // This machine's own project also stays in its signed-out list.
+      expect(storedProjectIds(a)).toEqual(["alpha", "apex", "delta"]);
+
+      await boot(b);
+      await waitFor(() => expect(shown()).toContain("account:m-a/delta"), settled);
+      shutdown();
+      expect(storedProjectIds(b)).toEqual(["beta", "gamma"]);
+    });
+
+    it("a reorder on B appears on A", async () => {
+      const { a, b } = await syncBothMachines();
+      await boot(b);
+      await waitFor(() => expect(shown()).toEqual(["account:m-a/alpha", "account:m-a/apex", "beta", "gamma"]), settled);
+
+      // B's groups: {alpha, gamma} (one remote) headed by gamma, apex, beta. Beta goes first.
+      await act(async () => { sidebarProbe.reorder!(["beta", "gamma", "account:m-a/apex"]); });
+
+      await waitFor(() => expect(server.keys(ACCOUNT_1.token)).toEqual(["m-b/beta", "m-a/alpha", "m-b/gamma", "m-a/apex"]), settled);
+      shutdown();
+      await boot(a);
+      await waitFor(() => expect(shown()).toEqual(["account:m-b/beta", "alpha", "account:m-b/gamma", "apex"]), settled);
+    });
+
+    it("dragging a group whose other-machine member comes earlier in the document moves the whole group on both machines", async () => {
+      const { a, b } = await syncBothMachines();
+      await boot(b);
+      await waitFor(() => expect(shown()).toEqual(["account:m-a/alpha", "account:m-a/apex", "beta", "gamma"]), settled);
+
+      // The group is headed by B's gamma, but A's alpha holds its place in the document.
+      await act(async () => { sidebarProbe.reorder!(["account:m-a/apex", "beta", "gamma"]); });
+
+      await waitFor(() => expect(server.keys(ACCOUNT_1.token)).toEqual(["m-a/apex", "m-b/beta", "m-a/alpha", "m-b/gamma"]), settled);
+      await waitFor(() => expect(shown()).toEqual(["account:m-a/apex", "beta", "account:m-a/alpha", "gamma"]), settled);
+      shutdown();
+      await boot(a);
+      await waitFor(() => expect(shown()).toEqual(["apex", "account:m-b/beta", "alpha", "account:m-b/gamma"]), settled);
+    });
+
+    it("a remove on A removes on B and is not restored by B's persisted session", async () => {
+      const { a, b } = await syncBothMachines();
+      await boot(a);
+      await waitFor(() => expect(shown()).toContain("account:m-b/beta"), settled);
+
+      fireEvent.click(screen.getByRole("button", { name: "Remove project alpha" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Remove Project" }));
+
+      await waitFor(() => expect(server.keys(ACCOUNT_1.token)).toEqual(["m-a/apex", "m-b/beta", "m-b/gamma"]), settled);
+      await waitFor(() => expect(shown()).not.toContain("alpha"), settled);
+      shutdown();
+
+      // B once opened A's alpha as a paired project, so its saved session still holds it.
+      const persisted = {
+        version: 2,
+        timestamp: Date.now(),
+        activeWorkspaceId: PAIRED_ALPHA,
+        workspaces: {
+          [PAIRED_ALPHA]: {
+            activeWorktreePath: pairedAlpha.repoRoot, workspaceId: PAIRED_ALPHA, repoRoot: pairedAlpha.repoRoot,
+            target: pairedAlpha.target, remoteWorkspaceId: "alpha",
+            worktrees: [{ path: pairedAlpha.repoRoot, branch: "main", head: "HEAD", isMain: true, isLocked: false }],
+            terminalSessions: {},
+            layout: { splitMode: "none", primaryTabId: null, secondaryTabId: null, activeTabId: null, tabs: [] },
+          },
+        },
+      } as unknown as PersistedWorkspaceSession;
+      native.loadSession.mockResolvedValue(persisted);
+      // B also kept the paired alpha in its own list; its host is not listed until the inventory loads.
+      b.storage.set(PROJECTS_STORAGE_KEY, JSON.stringify([beta, gamma, pairedAlpha]));
+      native.registerProject.mockClear();
+      await boot(b);
+      await waitFor(() => expect(shown()).toEqual(["account:m-a/apex", "beta", "gamma"]), settled);
+      await waitFor(() => expect(native.registerProject).toHaveBeenCalled(), settled);
+      expect(shown()).toEqual(["account:m-a/apex", "beta", "gamma"]);
+      hostProjects.mockResolvedValue(HOST_A_PROJECTS);
+      await act(async () => { remoteHostStore.setState(pairedHostState); });
+      await waitFor(() => expect(shown()).toEqual([pairedWorkspaceId("apex"), "beta", "gamma"]), settled);
+      shutdown();
+      expect(storedProjectIds(b)).toEqual(["beta", "gamma", PAIRED_ALPHA]);
+      expect(server.keys(ACCOUNT_1.token)).toEqual(["m-a/apex", "m-b/beta", "m-b/gamma"]);
+    });
+
+    it("a remove ends the project's sessions on the machine that owns it and keeps its catalog row", async () => {
+      const { a } = await syncBothMachines();
+      const { unregisterProject } = await import("./lib/tauri");
+      await boot(a);
+      await waitFor(() => expect(shown()).toContain("account:m-b/beta"), settled);
+      vi.mocked(unregisterProject).mockClear();
+
+      fireEvent.click(screen.getByRole("button", { name: "Remove project alpha" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Remove Project" }));
+      await waitFor(() => expect(native.closeProjectSessions).toHaveBeenCalledWith({ workspaceId: "alpha" }), settled);
+      await waitFor(() => expect(server.keys(ACCOUNT_1.token)).toEqual(["m-a/apex", "m-b/beta", "m-b/gamma"]), settled);
+
+      // Another machine removes A's apex and B's beta: A ends only its own project's sessions.
+      await act(async () => {
+        server.edit(ACCOUNT_1.token, (document) => ({
+          ...document,
+          projects: document.projects.filter((project) => project.key !== "m-a/apex" && project.key !== "m-b/beta"),
+        }));
+      });
+      await waitFor(() => expect(native.closeProjectSessions).toHaveBeenCalledWith({ workspaceId: "apex" }), settled);
+      await waitFor(() => expect(shown()).toEqual(["account:m-b/gamma"]), settled);
+      expect(new Set(native.closeProjectSessions.mock.calls.map(([request]) => request.workspaceId))).toEqual(new Set(["alpha", "apex"]));
+      expect(unregisterProject).not.toHaveBeenCalled();
+      shutdown();
+      expect(storedProjectIds(a)).toEqual(["alpha", "apex"]);
+    });
+
+    it("a paired project kept before the first sign-in reaches the document once its host is known", async () => {
+      hostProjects.mockResolvedValue(HOST_A_PROJECTS);
+      const b = machine("m-b", [beta, pairedAlpha]);
+      await boot(b);
+      await signIn(ACCOUNT_1);
+
+      await waitFor(() => expect(server.state(ACCOUNT_1.token).document?.importedMachines).toEqual(["m-b"]), settled);
+      expect(server.keys(ACCOUNT_1.token)).toEqual(["m-b/beta"]);
+      await waitFor(() => expect(shown()).toEqual(["beta", PAIRED_ALPHA]), settled);
+
+      await act(async () => { remoteHostStore.setState(pairedHostState); });
+
+      await waitFor(() => expect(server.keys(ACCOUNT_1.token)).toEqual(["m-b/beta", "m-a/alpha"]), settled);
+      await waitFor(() => expect(shown()).toEqual(["beta", PAIRED_ALPHA]), settled);
+      shutdown();
+      expect(storedProjectIds(b)).toEqual(["beta", PAIRED_ALPHA]);
+    });
+
+    it("signed-out stays local", async () => {
+      const a = machine("m-a", [alpha, apex]);
+      await boot(a);
+      await waitFor(() => expect(native.registerProject).toHaveBeenCalled(), settled);
+      expect(shown()).toEqual(["alpha", "apex"]);
+      expect(server.requests).toBe(0);
+    });
+
+    it("sign-out after sync shows exactly the pre-sync list", async () => {
+      const { a } = await syncBothMachines();
+      await boot(a);
+      await waitFor(() => expect(shown()).toEqual(["alpha", "apex", "account:m-b/beta", "account:m-b/gamma"]), settled);
+
+      await act(async () => { clearStoredAccountSessionToken(); });
+
+      await waitFor(() => expect(shown()).toEqual(["alpha", "apex"]), settled);
+      expect(native.closeProjectSessions).not.toHaveBeenCalled();
+      shutdown();
+      expect(storedProjectIds(a)).toEqual(["alpha", "apex"]);
+    });
+
+    it("the published sidebar carries the account's collapsed groups and Show worktrees", async () => {
+      const { a } = await syncBothMachines();
+      server.edit(ACCOUNT_1.token, (document) => ({ ...document, collapsedKeys: ["m-b/beta"], showWorktrees: true }));
+      // Only the desktop shell publishes the sidebar snapshot.
+      native.isTauriRuntime.mockReturnValue(true);
+      type Published = { collapsedGroupIds: string[]; showWorktrees?: boolean };
+      const accountValues = (model: Published) =>
+        JSON.stringify(model.collapsedGroupIds) === JSON.stringify(["account:m-b/beta"]) && model.showWorktrees === true;
+      // Subscribed before boot: resolves on the publish that carries the account's values.
+      let carried!: (model: Published) => void;
+      const published = new Promise<Published>((resolve) => { carried = resolve; });
+      native.syncDesktopSidebar.mockImplementation(async (model: Published) => {
+        if (accountValues(model)) carried(model);
+        return 1;
+      });
+      try {
+        await boot(a);
+        let bound: ReturnType<typeof setTimeout> | undefined;
+        let model: Published | undefined;
+        await act(async () => {
+          model = await Promise.race([
+            published,
+            new Promise<never>((_, reject) => { bound = setTimeout(() => reject(new Error("no publish carried the account values")), settled.timeout); }),
+          ]).finally(() => clearTimeout(bound));
+        });
+        expect(model).toMatchObject({ collapsedGroupIds: ["account:m-b/beta"], showWorktrees: true });
+      } finally {
+        native.syncDesktopSidebar.mockReset().mockResolvedValue(1);
+      }
+    });
+
+    it("signing in to account 2 imports nothing from account 1", async () => {
+      const { a } = await syncBothMachines();
+      await boot(a);
+      await waitFor(() => expect(shown()).toContain("account:m-b/beta"), settled);
+      await act(async () => { clearStoredAccountSessionToken(); });
+      await signIn(ACCOUNT_2);
+
+      await waitFor(() => expect(server.keys(ACCOUNT_2.token)).toEqual(["m-a/alpha", "m-a/apex"]), settled);
+      await waitFor(() => expect(shown()).toEqual(["alpha", "apex"]), settled);
+      expect(server.keys(ACCOUNT_1.token)).toEqual(["m-a/alpha", "m-a/apex", "m-b/beta", "m-b/gamma"]);
+      expect(native.closeProjectSessions).not.toHaveBeenCalled();
+    });
+
+    it("an add the server refuses ends no sessions", async () => {
+      const { a } = await syncBothMachines();
+      await boot(a);
+      await waitFor(() => expect(shown()).toContain("account:m-b/beta"), settled);
+      server.putRefusal = 413;
+
+      fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+      fireEvent.click(screen.getByTestId("project-type-local"));
+      fireEvent.change(screen.getByRole("textbox", { name: "Workspace id" }), { target: { value: "delta" } });
+      fireEvent.change(screen.getByRole("textbox", { name: "Repository path" }), { target: { value: "/repo/delta" } });
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Add Project" })); });
+
+      await waitFor(() => expect(JSON.parse(localStorage.getItem(accountSidebarRejectedStorageKey(ACCOUNT_1.accountId)) ?? "[]")).toHaveLength(1), settled);
+      expect(server.keys(ACCOUNT_1.token)).toEqual(["m-a/alpha", "m-a/apex", "m-b/beta", "m-b/gamma"]);
+      expect(native.closeProjectSessions).not.toHaveBeenCalled();
+      shutdown();
+      expect(storedProjectIds(a)).toEqual(["alpha", "apex", "delta"]);
+    });
+
+    it("an import the server refuses is sent once and the local list stays", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        server.putRefusal = 413;
+        const a = machine("m-a", [alpha, apex]);
+        await boot(a);
+        await signIn(ACCOUNT_1);
+
+        await waitFor(() => expect(JSON.parse(localStorage.getItem(accountSidebarRejectedStorageKey(ACCOUNT_1.accountId)) ?? "[]")).toHaveLength(1), settled);
+        await waitFor(() => expect(shown()).toEqual(["alpha", "apex"]), settled);
+        // Past every reconnect backoff, a resend, however it is scheduled, has reached the server.
+        await act(async () => { await vi.advanceTimersByTimeAsync(SIDEBAR_RECONNECT_MAX_MS * 2); });
+        expect(server.puts).toHaveLength(1);
+        expect(server.state(ACCOUNT_1.token).document).toBeNull();
+        expect(native.closeProjectSessions).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    const UPGRADE_REQUIRED = { code: "DAEMON_UPGRADE_REQUIRED", message: "Malformed request: unknown variant `closeWorkspaceSessions`" };
+    function olderDaemon() {
+      native.closeProjectSessions.mockRejectedValue(UPGRADE_REQUIRED);
+      native.projectCloseSessionsSupported.mockResolvedValue(false);
+    }
+    function updatedDaemon() {
+      native.closeProjectSessions.mockResolvedValue(undefined);
+      native.projectCloseSessionsSupported.mockResolvedValue(true);
+    }
+    const keptSessions = () => JSON.parse(localStorage.getItem("ferryx.account.sessionsKeptOnRemove") ?? "[]");
+    const closesOf = (workspaceId: string) => native.closeProjectSessions.mock.calls.filter(([request]) => request.workspaceId === workspaceId).length;
+
+    async function removeProject(workspaceId: string, sessionsKept: "true" | "false") {
+      fireEvent.click(screen.getByRole("button", { name: `Remove project ${workspaceId}` }));
+      await waitFor(() => expect(screen.getByTestId("remove-project-sessions")).toHaveAttribute("data-sessions-kept", sessionsKept), settled);
+      fireEvent.click(screen.getByRole("button", { name: "Remove Project" }));
+    }
+
+    it("an older daemon keeps a removed project's sessions, shows the restart notice once and the dialog says so", async () => {
+      const { a } = await syncBothMachines();
+      await boot(a);
+      await waitFor(() => expect(shown()).toContain("account:m-b/beta"), settled);
+      olderDaemon();
+
+      await removeProject("alpha", "true");
+
+      const banner = await screen.findByTestId("daemon-connection-banner", {}, settled);
+      expect(banner).toHaveTextContent("DAEMON_UPGRADE_REQUIRED");
+      expect(screen.getAllByTestId("daemon-connection-banner")).toHaveLength(1);
+      expect(screen.queryByText(/Malformed request/)).toBeNull();
+      expect(keptSessions()).toEqual([{ accountId: ACCOUNT_1.accountId, key: "m-a/alpha", workspaceId: "alpha" }]);
+
+      // Once the daemon is updated the dialog asks it again and promises to end the sessions.
+      updatedDaemon();
+      fireEvent.click(screen.getByRole("button", { name: "Remove project apex" }));
+      await waitFor(() => expect(screen.getByTestId("remove-project-sessions")).toHaveAttribute("data-sessions-kept", "false"), settled);
+      fireEvent.click(within(screen.getByRole("dialog", { name: "Remove Project" })).getByRole("button", { name: "Cancel" }));
+
+      await act(async () => { fireEvent.click(screen.getByTestId("daemon-connection-retry")); });
+      await waitFor(() => expect(screen.queryByTestId("daemon-connection-banner")).toBeNull(), settled);
+      expect(closesOf("alpha")).toBe(2);
+      expect(keptSessions()).toEqual([]);
+    });
+
+    it("Retry after a re-add ends no sessions of the re-added project", async () => {
+      const { a } = await syncBothMachines();
+      await boot(a);
+      await waitFor(() => expect(shown()).toContain("account:m-b/beta"), settled);
+      olderDaemon();
+      await removeProject("alpha", "true");
+      await waitFor(() => expect(keptSessions()).toHaveLength(1), settled);
+      await removeProject("apex", "true");
+      await waitFor(() => expect(keptSessions()).toHaveLength(2), settled);
+
+      fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+      fireEvent.click(screen.getByTestId("project-type-local"));
+      fireEvent.change(screen.getByRole("textbox", { name: "Workspace id" }), { target: { value: "alpha" } });
+      fireEvent.change(screen.getByRole("textbox", { name: "Repository path" }), { target: { value: "/repo/alpha" } });
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Add Project" })); });
+      await waitFor(() => expect(server.keys(ACCOUNT_1.token)).toContain("m-a/alpha"), settled);
+      expect(keptSessions().map((entry: { key: string }) => entry.key)).toEqual(["m-a/apex"]);
+
+      updatedDaemon();
+      await act(async () => { fireEvent.click(screen.getByTestId("daemon-connection-retry")); });
+      await waitFor(() => expect(screen.queryByTestId("daemon-connection-banner")).toBeNull(), settled);
+      expect(closesOf("alpha")).toBe(1);
+      expect(closesOf("apex")).toBe(2);
+    });
+
+    it("Retry after a sign-out ends no sessions", async () => {
+      const { a } = await syncBothMachines();
+      await boot(a);
+      await waitFor(() => expect(shown()).toContain("account:m-b/beta"), settled);
+      olderDaemon();
+      await removeProject("alpha", "true");
+      await screen.findByTestId("daemon-connection-retry", {}, settled);
+      updatedDaemon();
+
+      await act(async () => { clearStoredAccountSessionToken(); });
+      await waitFor(() => expect(shown()).toEqual(["alpha", "apex"]), settled);
+      expect(screen.queryByTestId("daemon-connection-retry")).toBeNull();
+      expect(keptSessions()).toEqual([]);
+
+      // Signing in again does not bring the notice, or its Retry, back.
+      await signIn(ACCOUNT_1);
+      await waitFor(() => expect(shown()).toContain("account:m-b/beta"), settled);
+      expect(screen.queryByTestId("daemon-connection-retry")).toBeNull();
+      expect(closesOf("alpha")).toBe(1);
+    });
+
+    it("a first sign-in with the account server unreachable shows the pre-sync list and sends it, not an empty list, to sendDesktopLocalProjects", async () => {
+      native.isTauriRuntime.mockReturnValue(true);
+      server.offline = true;
+      const a = machine("m-a", [alpha, apex]);
+      await boot(a);
+      await signIn(ACCOUNT_1);
+
+      await waitFor(() => expect(server.requests).toBeGreaterThan(0), settled);
+      await waitFor(() => expect(native.syncDesktopLocalProjects).toHaveBeenCalled(), settled);
+      expect(shown()).toEqual(["alpha", "apex"]);
+      const sent = native.syncDesktopLocalProjects.mock.calls.map(([projects]) => projects);
+      expect(sent.every((projects) => projects.length > 0)).toBe(true);
+      expect(sent.at(-1)).toEqual([
+        { workspaceId: "alpha", repoRoot: "/repo/alpha" },
+        { workspaceId: "apex", repoRoot: "/repo/apex" },
+      ]);
+    });
+
+    it("a secondary window's add appears in the primary", async () => {
+      const { a } = await syncBothMachines();
+      await boot(a);
+      await waitFor(() => expect(shown()).toContain("account:m-b/beta"), settled);
+      // The secondary window registered the project with this machine's daemon.
+      catalogProjects.mockResolvedValue([{ workspaceId: "side", repoRoot: "/repo/side" }]);
+      const secondary = createAccountSidebarSync({
+        currentAccount: getStoredAccount, self: "m-a", events: new EventTarget(), locks: null, isPrimaryWindow: () => false,
+      });
+      try {
+        expect(secondary.apply({ type: "addProject", project: { key: "m-a/side", machineId: "m-a", workspaceId: "side", label: "side" } })).toBe(true);
+        // Another window's write reaches this one as a `storage` event.
+        const prefix = accountSidebarPendingKeyPrefix(ACCOUNT_1.accountId);
+        const key = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index)!).find((candidate) => candidate.startsWith(prefix))!;
+        await act(async () => {
+          window.dispatchEvent(new StorageEvent("storage", { key, newValue: localStorage.getItem(key) }));
+        });
+
+        await waitFor(() => expect(server.keys(ACCOUNT_1.token)).toContain("m-a/side"), settled);
+        await waitFor(() => expect(shown()).toContain("side"), settled);
+      } finally {
+        secondary.dispose();
+      }
+    });
+
+    it("a paired project known only from the account document spawns a terminal with startup.kind === \"pairedDaemon\"", async () => {
+      const { b } = await syncBothMachines();
+      hostProjects.mockResolvedValue(HOST_A_PROJECTS);
+      await boot(b);
+      await act(async () => { remoteHostStore.setState(pairedHostState); });
+      await waitFor(() => expect(shown()).toEqual([PAIRED_ALPHA, pairedWorkspaceId("apex"), "beta", "gamma"]), settled);
+      expect(JSON.parse(localStorage.getItem(PROJECTS_STORAGE_KEY) ?? "[]").map((project: RegisteredProject) => project.workspaceId))
+        .toEqual(["beta", "gamma"]);
+
+      const worktree: Worktree = { path: "/repo/alpha", head: "abc", branch: "refs/heads/main", bare: false, detached: false, locked: null, prunable: null };
+      const spawnTerminal = vi.fn(async (_request: Parameters<import("./state/workspaceStore").WorkspaceServices["spawnTerminal"]>[0]) => "paired-backend");
+      const services: import("./state/workspaceStore").WorkspaceServices = {
+        ensureTerminalEvents: vi.fn(async () => undefined),
+        spawnTerminal,
+        getTerminalCwd: vi.fn(async () => worktree.path),
+        closeTerminal: vi.fn(async () => undefined),
+        waitForTerminalExit: vi.fn(async () => undefined),
+      };
+      const store = renderHook(() => realUseWorkspaceStore({ workspaceId: PAIRED_ALPHA, initialWorktrees: [worktree], services }));
+      await act(async () => { await store.result.current.openTab(worktree); });
+
+      expect(spawnTerminal).toHaveBeenCalledTimes(1);
+      expect(spawnTerminal.mock.calls[0][0].startup).toEqual({ kind: "pairedDaemon", hostId: PAIRED_HOST_ID, remoteWorkspaceId: "alpha" });
+      store.unmount();
+    });
+
+    it("the PUT body contains no /-rooted path", async () => {
+      await syncBothMachines();
+      expect(server.puts.length).toBeGreaterThan(0);
+      const strings = (value: unknown): string[] => typeof value === "string"
+        ? [value]
+        : value && typeof value === "object" ? Object.values(value).flatMap(strings) : [];
+      for (const body of server.puts) {
+        expect(strings(body).filter((value) => value.startsWith("/"))).toEqual([]);
+      }
+      expect(server.state(ACCOUNT_1.token).document?.projects.map((project) => project.label)).toEqual(["alpha", "apex", "beta", "gamma"]);
+    });
+
+    it("with the account server answering 500, A keeps its cached list and shows the offline status", async () => {
+      const { a } = await syncBothMachines();
+      // A caches the document with B's projects before the server starts failing.
+      await boot(a);
+      await waitFor(() => expect(shown()).toEqual(["alpha", "apex", "account:m-b/beta", "account:m-b/gamma"]), settled);
+      shutdown();
+      server.failStatus = 500;
+      const requestsBefore = server.requests;
+      await boot(a);
+
+      await waitFor(() => expect(JSON.parse(localStorage.getItem(accountSidebarDocStorageKey(ACCOUNT_1.accountId)) ?? "null")?.status).toBe("offline"), settled);
+      expect(server.requests).toBeGreaterThan(requestsBefore);
+      await waitFor(() => expect(shown()).toEqual(["alpha", "apex", "account:m-b/beta", "account:m-b/gamma"]), settled);
+      await waitFor(() => expect(screen.getByTestId("sidebar-sync-status")).toHaveTextContent("Not synced: account server unreachable"), settled);
     });
   });
 });

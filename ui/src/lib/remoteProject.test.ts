@@ -6,10 +6,13 @@ import {
   registerRemoteProject,
   toRegisteredProject,
   listRemoteWorktrees,
+  resolvePairedStartup,
   type RemoteWorktree,
   type RegisterRemoteProjectRequest,
   type RegisteredRemoteProject,
 } from "./remoteProject";
+import { getEffectiveProjects, releaseEffectiveProjects, setEffectiveProjects } from "./effectiveProjects";
+import { PROJECTS_STORAGE_KEY } from "./storageKeys";
 
 const invokeMock = vi.fn();
 const isTauriMock = vi.fn(() => true);
@@ -219,5 +222,29 @@ describe("remoteProject adapter", () => {
     invokeMock.mockResolvedValueOnce([worktree]);
     const result = await listRemoteWorktrees("ssh:test");
     expect(result[0].path).toBe("/home/ubuntu/repo/wt-1");
+  });
+
+  it("resolves a paired startup from the shown project list before this machine's stored list", () => {
+    const workspaceId = `daemon:${"b".repeat(64)}`;
+    const shown = [{
+      workspaceId, repoRoot: "/srv/site", gitRoot: "/srv/site", remoteWorkspaceId: "site",
+      target: { kind: "pairedDaemon" as const, hostId: "https://relay.test/host/m-a" },
+    }];
+    localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([]));
+    try {
+      expect(resolvePairedStartup(workspaceId)).toBeNull();
+      setEffectiveProjects(shown);
+      expect(resolvePairedStartup(workspaceId)).toEqual({
+        kind: "pairedDaemon", hostId: "https://relay.test/host/m-a", remoteWorkspaceId: "site",
+      });
+      // An App that already republished keeps its list when an older render releases its own.
+      releaseEffectiveProjects([]);
+      expect(getEffectiveProjects()).toBe(shown);
+      releaseEffectiveProjects(shown);
+      expect(resolvePairedStartup(workspaceId)).toBeNull();
+    } finally {
+      setEffectiveProjects(null);
+      localStorage.removeItem(PROJECTS_STORAGE_KEY);
+    }
   });
 });

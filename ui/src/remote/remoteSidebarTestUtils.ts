@@ -10,6 +10,8 @@ export type FixtureWorktree = {
   readonly slug: string | null;
   readonly label?: string;
   readonly projectLabel?: string;
+  /** The owning machine; when set the row is keyed the key-format-2 way, `<machineId>~<workspaceId>`. */
+  readonly machineId?: string;
 };
 
 export function sidebarModelFixture(
@@ -40,7 +42,7 @@ export function sidebarModelFixture(
       worktreeSlug: row.slug,
       // The server-owned lifecycle identity: the same shape `lanes::lifecycle::worktree_key`
       // mints and validates, so a fixture row is what a real row is keyed by.
-      lifecycleKey: laneLifecycleKey({ workspaceId: row.workspaceId, path, worktreeSlug: row.slug }),
+      lifecycleKey: laneLifecycleKey({ workspaceId: row.workspaceId, path, worktreeSlug: row.slug, machineId: row.machineId ?? null }),
       // A fixture row has no lifecycle yet, which is `active`: no pin, no snooze, not archived.
       lifecycle: "active",
       pinnedTabs: [],

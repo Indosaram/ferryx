@@ -32,6 +32,7 @@ const SIDEBAR_KEYBOARD_SENSOR_OPTIONS = { coordinateGetter: sortableKeyboardCoor
 import {
   clampSidebarWidth,
   loadCollapsedProjects,
+  loadCollapseOverrides,
   loadSidebarWidth,
   loadSidebarWidthForMode,
   loadWorktreeOrder,
@@ -39,15 +40,19 @@ import {
   SIDEBAR_RANGE_BY_MODE,
   SUPERVISOR_SIDEBAR_RANGE,
   persistCollapsedProjects,
+  persistCollapseOverrides,
+  dropCollapseOverrides,
   persistSidebarWidth,
   persistWorktreeOrder,
   persistLaneOrder,
   saveSidebarWidthForMode,
   localWorktreeOrderImported,
   type ActivityMode,
+  type LaneOwner,
   type SidebarLaneLifecycle,
   type WorktreeOrder,
 } from "../lib/sidebarPersistence";
+import { laneOwnerLookup } from "../lib/accountProjectIdentity";
 import {
   SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY,
   SIDEBAR_WIDTH_STORAGE_KEY,
@@ -62,10 +67,12 @@ import { pruneWorktreeOrder, readSidebarDragData, worktreeOrdersEqual, type Side
 import { projectSortableId, SortableProjectSection } from "./sidebar-dnd/SortableProjectSection";
 import { SupervisorPanelHost } from "./supervisorPanel/SupervisorPanelHost";
 import { isStandaloneRemoteGroup, projectDisplayLabel, projectHostLabel } from "./sidebar/sidebarLabels";
-import { worktreeLifecycleKey, sidebarLiveState, type SidebarProjectNode, type SidebarRowLive, type SidebarWorktreeNode } from "./sidebar/sidebarModel";
-import { applyWorktreeOrder, emptyProjectGroupIds, groupWorktreesByProject, initialCollapsedProjects, seedCollapsedProjects } from "./sidebar/sidebarRows";
+import { applyLaneOrder, laneOrderScope, worktreeLifecycleKey, sidebarLiveState, type SidebarProjectNode, type SidebarRowLive, type SidebarWorktreeNode } from "./sidebar/sidebarModel";
+import { applyWorktreeOrder, effectiveCollapsedGroupIds, emptyProjectGroupIds, groupAccountKeys, groupWorktreesByProject, initialCollapsedProjects, recordCollapseOverrides, seedCollapsedProjects } from "./sidebar/sidebarRows";
+import { liveAccountCollapse, useAccountCollapse } from "./sidebar/useAccountCollapse";
 import { SidebarProjectHeader } from "./sidebar/SidebarProjectHeader";
 import { agentStatesByPath, useSidebarModel } from "./sidebar/useSidebarModel";
+import type { SidebarSyncStatus } from "./sidebar/sidebarSyncStatus";
 import { sidebarSessionSignals } from "./sidebar/sidebarSessionSignals";
 import { supervisorTypingIn } from "./sidebar/sidebarSupervisor";
 import { SidebarView, type SidebarReorder } from "./sidebar/SidebarView";
@@ -129,6 +136,8 @@ type SidebarProps = {
   unreadWorktreePaths?: Record<string, boolean>;
   activityByWorktreePath?: Record<string, ActivitySummary | undefined>;
   activityByWorktreeKey?: Record<string, ActivitySummary | undefined>;
+  /** Why the sidebar is not synced (`sidebarSyncStatus`); the footer names it. Absent when synced. */
+  syncStatus?: SidebarSyncStatus;
   /**
    * The server-owned section order (`workspaceId -> lifecycle keys`). A workspace it names is
    * ordered by the server and never by `localStorage` again, so a drag survives a restart.
@@ -138,6 +147,12 @@ type SidebarProps = {
   onRefreshLaneOrder?: () => Promise<void>;
   /** Each row's server state and folded pin set, keyed by lifecycle key. */
   laneLifecycles?: Readonly<Record<string, SidebarLaneLifecycle>>;
+  /**
+   * Each project's lane owner (`laneOwnersOf`), present once the holder answered with key format
+   * 2: rows are then keyed by their owning machine and each group is ordered under
+   * `groupSectionId`. Absent, every key and section id is the legacy one.
+   */
+  laneOwners?: Readonly<Record<string, LaneOwner>>;
   /**
    * Pin / settle / snooze / archive one row. The Sidebar names the action; the 5 s undo window
    * and the server write live in the store, so a cancelled action never reaches this call.
@@ -227,9 +242,11 @@ export function Sidebar({
   unreadWorktreePaths,
   activityByWorktreePath,
   activityByWorktreeKey,
+  syncStatus,
   laneOrder,
   onRefreshLaneOrder,
   laneLifecycles,
+  laneOwners,
   onLaneAction,
   onSelectProject = noop,
   onReorderProjects = noop,
@@ -326,10 +343,30 @@ export function Sidebar({
 
   // Accordion state is the set of *collapsed* groups. The container owns it and persists every
   // change (toggles, seeding of new projects, empty-group transitions) so the published model
-  // (desktopSidebarSync) always matches what this sidebar shows.
+  // (desktopSidebarSync) always matches what this sidebar shows. While the account document is the
+  // source, the account's set is shown instead: an explicit toggle writes the document, and the
+  // automatic changes below stay on this desktop as overrides of it (`useAccountCollapse`).
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() =>
     initialCollapsedProjects({ stored: loadCollapsedProjects(), projects, activeProjectId, emptyGroupIds }));
+  const accountCollapse = useAccountCollapse(projectGroups);
+  const shownCollapsed = accountCollapse.collapsed ?? collapsedProjects;
+  const projectGroupsRef = useRef(projectGroups);
+  projectGroupsRef.current = projectGroups;
+  // The automatic changes read the account live (`liveAccountCollapse`), so in the commit that
+  // makes the document the source they already go to the account's overrides, never to the
+  // signed-out set.
   const updateCollapsed = useCallback((update: (current: Set<string>) => Set<string>) => {
+    const live = liveAccountCollapse();
+    if (live) {
+      const { view, account } = live;
+      // Read storage, not the last render, so two changes in one commit both land.
+      const groups = projectGroupsRef.current;
+      const overrides = loadCollapseOverrides(view.accountId);
+      const current = effectiveCollapsedGroupIds(groups, account, overrides);
+      const next = update(current);
+      if (next !== current) persistCollapseOverrides(view.accountId, recordCollapseOverrides(groups, account, overrides, next));
+      return;
+    }
     setCollapsedProjects((current) => {
       const next = update(current);
       if (next !== current) persistCollapsedProjects(next);
@@ -353,19 +390,35 @@ export function Sidebar({
     // cannot replay an old reveal over a group the user collapsed in the meantime.
     onRevealGroupHandled?.();
   }, [onRevealGroupHandled, panelMode, revealGroupRequest, updateCollapsed]);
-  const previousEmptyGroupIds = useRef(emptyGroupIds);
+  // A switch to or from the account's set starts the transitions over: in the account's set every
+  // group that is empty now is newly empty, as every empty group starts collapsed on a mount.
+  const collapseScope = accountCollapse.view?.accountId ?? null;
+  const previousEmptyGroupIds = useRef<{ scope: string | null; ids: ReadonlySet<string> }>({ scope: null, ids: emptyGroupIds });
   useEffect(() => {
-    const newlyEmpty = [...emptyGroupIds].filter((id) => !previousEmptyGroupIds.current.has(id));
-    const restored = [...previousEmptyGroupIds.current].filter((id) => !emptyGroupIds.has(id));
-    previousEmptyGroupIds.current = emptyGroupIds;
+    const live = liveAccountCollapse();
+    const scope = live?.view.accountId ?? null;
+    const previous = previousEmptyGroupIds.current.scope === scope ? previousEmptyGroupIds.current.ids : new Set<string>();
+    const newlyEmpty = [...emptyGroupIds].filter((id) => !previous.has(id));
+    const restored = [...previous].filter((id) => !emptyGroupIds.has(id));
+    previousEmptyGroupIds.current = { scope, ids: emptyGroupIds };
     if (newlyEmpty.length === 0 && restored.length === 0) return;
+    if (live) {
+      // A group that has rows again shows the account's state again, unless this desktop expanded
+      // it on purpose meanwhile (a reveal of the row just created): only the empty collapse goes.
+      if (newlyEmpty.length > 0) {
+        updateCollapsed((current) => new Set([...current, ...newlyEmpty]));
+      }
+      const overrides = loadCollapseOverrides(live.view.accountId);
+      dropCollapseOverrides(live.view.accountId, restored.filter((id) => overrides[id]?.collapsed === true));
+      return;
+    }
     updateCollapsed((current) => {
       const next = new Set(current);
       for (const id of newlyEmpty) next.add(id);
       for (const id of restored) next.delete(id);
       return next;
     });
-  }, [emptyGroupIds, updateCollapsed]);
+  }, [collapseScope, emptyGroupIds, updateCollapsed]);
   const knownProjectsRef = useRef<Set<string> | null>(null);
   if (knownProjectsRef.current === null) {
     knownProjectsRef.current = new Set(projects.map((project) => project.workspaceId));
@@ -373,20 +426,39 @@ export function Sidebar({
   useEffect(() => {
     const known = knownProjectsRef.current ?? new Set<string>();
     knownProjectsRef.current = known;
-    // Projects registered after mount inherit the same default as the initial seed.
+    // Projects registered after mount inherit the same default as the initial seed. A project in
+    // the account document has its state there, so the seed applies only to the ones without a key.
     const unseen = projects.filter((project) => !known.has(project.workspaceId));
     if (unseen.length === 0) return;
     for (const project of unseen) known.add(project.workspaceId);
-    updateCollapsed((current) => seedCollapsedProjects(current, unseen, activeProjectId));
+    const live = liveAccountCollapse();
+    const seeded = live ? unseen.filter((project) => live.view.keyOf(project) === null) : unseen;
+    if (seeded.length === 0) return;
+    updateCollapsed((current) => seedCollapsedProjects(current, seeded, activeProjectId));
   }, [activeProjectId, projects, updateCollapsed]);
 
   const toggleProject = useCallback((groupId: string) => {
-    updateCollapsed((current) => {
+    const toggle = (current: Set<string>) => {
       const next = new Set(current);
       if (next.has(groupId)) next.delete(groupId);
       else next.add(groupId);
       return next;
-    });
+    };
+    const live = liveAccountCollapse();
+    const groups = projectGroupsRef.current;
+    const group = groups.find((candidate) => candidate.groupId === groupId);
+    // Every member's key: each viewer names the group by its own primary, so one key would miss
+    // the viewer whose primary is another member.
+    const keys = live && group ? groupAccountKeys(group, live.account.keyOf) : [];
+    if (live && keys.length > 0) {
+      const { view, account } = live;
+      const collapsed = effectiveCollapsedGroupIds(groups, account, loadCollapseOverrides(view.accountId)).has(groupId);
+      if (view.apply({ type: "setCollapsed", keys, collapsed: !collapsed })) {
+        dropCollapseOverrides(view.accountId, [groupId]);
+        return;
+      }
+    }
+    updateCollapsed(toggle);
   }, [updateCollapsed]);
 
   const { hosts } = useSshHosts();
@@ -396,15 +468,23 @@ export function Sidebar({
     [laneOrder, optimisticLaneOrder],
   );
   const { model, rowsInput } = useSidebarModel(
-    { projects, activeProjectId, worktrees, inactiveProjectWorktrees },
+    { projects, activeProjectId, worktrees, inactiveProjectWorktrees, ...(syncStatus ? { syncStatus } : {}) },
     {
       worktreeOrder: renderedLaneOrder
         ? Object.fromEntries(Object.entries(worktreeOrder).filter(([workspaceId]) => !renderedLaneOrder[workspaceId]))
         : worktreeOrder,
-      collapsedGroupIds: collapsedProjects,
+      collapsedGroupIds: shownCollapsed,
       ...(renderedLaneOrder ? { laneOrder: renderedLaneOrder } : {}),
       ...(laneLifecycles ? { laneLifecycles } : {}),
+      ...(laneOwners ? { laneOwners } : {}),
     },
+  );
+  const laneOwnerOf = useMemo(() => laneOwnerLookup(laneOwners), [laneOwners]);
+  // Each group's lane-order section by its primary workspace id: every read and write of the
+  // server order for that group goes through it, so both viewers of a mixed-machine group use one.
+  const laneScopes = useMemo(
+    () => new Map(projectGroups.map((group) => [group.primaryProject.workspaceId, laneOrderScope(group, laneOwnerOf)] as const)),
+    [laneOwnerOf, projectGroups],
   );
   const naturalWorktreesByProject = useMemo(() => groupWorktreesByProject(rowsInput), [rowsInput]);
   // `model.worktrees` is the rendered order, so the drag list must match it or a drag lands a row
@@ -419,18 +499,10 @@ export function Sidebar({
     if (!renderedLaneOrder || Object.keys(renderedLaneOrder).length === 0) return local;
     const ordered = new Map<string, Worktree[]>();
     for (const [workspaceId, rows] of local) {
-      const keys = renderedLaneOrder[workspaceId];
-      if (!keys || keys.length === 0) {
-        ordered.set(workspaceId, rows);
-        continue;
-      }
-      const rank = new Map(keys.map((key, index) => [key, index] as const));
-      ordered.set(workspaceId, [...rows].sort((left, right) =>
-        (rank.get(worktreeLifecycleKey(left, workspaceId)) ?? Number.MAX_SAFE_INTEGER) -
-        (rank.get(worktreeLifecycleKey(right, workspaceId)) ?? Number.MAX_SAFE_INTEGER)));
+      ordered.set(workspaceId, applyLaneOrder(rows, workspaceId, renderedLaneOrder, laneScopes.get(workspaceId)));
     }
     return ordered;
-  }, [naturalWorktreesByProject, renderedLaneOrder, worktreeOrder]);
+  }, [laneScopes, naturalWorktreesByProject, renderedLaneOrder, worktreeOrder]);
 
   useEffect(() => {
     if (previousLaneOrder.current === laneOrder) return;
@@ -768,11 +840,13 @@ export function Sidebar({
     if (!active || !over || active.type !== over.type) return;
 
     if (active.type === "sidebar-project" && over.type === "sidebar-project") {
-      const orderedWorkspaceIds = projects.map((project) => project.workspaceId);
-      const fromIndex = orderedWorkspaceIds.indexOf(active.workspaceId);
-      const toIndex = orderedWorkspaceIds.indexOf(over.workspaceId);
+      // A project row is a whole group, so the order sent is the groups' ids in their new order:
+      // moving only the group's head row leaves the group wherever another member sits first.
+      const groupIds = projectGroups.map((group) => group.groupId);
+      const fromIndex = groupIds.indexOf(active.workspaceId);
+      const toIndex = groupIds.indexOf(over.workspaceId);
       if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) return;
-      onReorderProjects(arrayMove(orderedWorkspaceIds, fromIndex, toIndex));
+      onReorderProjects(arrayMove(groupIds, fromIndex, toIndex));
       return;
     }
 
@@ -796,12 +870,13 @@ export function Sidebar({
     // lifecycle keys and `localStorage` is left alone. Before it, the local copy still stands and
     // the next start's import hands this order over.
     if (localWorktreeOrderImported()) {
-      const nextLaneOrder = (nextOrder[active.workspaceId] ?? []).map((id) => {
-        const row = rows.find((worktree) =>
-          worktreeSortableId(active.workspaceId, worktree.path, worktree.workspaceId) === id);
-        return row ? worktreeLifecycleKey(row, active.workspaceId) : id;
-      });
-      const workspaceId = active.workspaceId;
+      // The group's section, not the viewer's primary id: a mixed-machine group has a different
+      // primary on each viewer, and the section is the one id they share.
+      const workspaceId = laneScopes.get(active.workspaceId)?.section ?? active.workspaceId;
+      // Every id in `nextOrder[active.workspaceId]` is one of `paths` (it is their reordering, which
+      // the prune only shortens), so each indexes its own row.
+      const nextLaneOrder = (nextOrder[active.workspaceId] ?? []).map((id) =>
+        worktreeLifecycleKey(rows[paths.indexOf(id)], active.workspaceId, laneOwnerOf));
       const generation = (laneOrderGeneration.current.get(workspaceId) ?? 0) + 1;
       laneOrderGeneration.current.set(workspaceId, generation);
       setOptimisticLaneOrder((current) => ({ ...current, [workspaceId]: nextLaneOrder }));
@@ -997,7 +1072,7 @@ export function Sidebar({
               <SidebarProjectHeader
                 label={projectDisplayLabel(activeProjectOverlay, projectHostLabel(activeProjectOverlay, { hosts, remoteState }), true)}
                 active={activeProjectOverlay.workspaceId === activeProjectId}
-                expanded={!collapsedProjects.has(activeProjectOverlay.workspaceId)}
+                expanded={!shownCollapsed.has(activeProjectOverlay.workspaceId)}
                 slot={live.projects[activeProjectOverlay.workspaceId] ?? { kind: "none" }}
                 onAddWorktree={activeProjectOverlay.gitRoot !== null ? noop : undefined}
                 addWorktreeLabel={`Add worktree to ${activeProjectOverlay.workspaceId}`}

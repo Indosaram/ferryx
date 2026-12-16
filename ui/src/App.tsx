@@ -31,6 +31,8 @@ import { remoteHostStore, selectActiveHost, selectHostList } from "./state/remot
 import { pairedHostInventory } from "./lib/pairedHostInventory";
 import { WorktreeDeleteDialog } from "./components/WorktreeDeleteDialog";
 import { isSameWorktreePath } from "./components/sidebar/sidebarSupervisor";
+import { sidebarSyncStatus } from "./components/sidebar/sidebarSyncStatus";
+import { useAccountCollapse } from "./components/sidebar/useAccountCollapse";
 import { WorkspaceContextChip } from "./components/sidebar/WorkspaceContextChip";
 import { WorktreeDiskDialog } from "./components/WorktreeDiskDialog";
 import { AgentHistoryDialog } from "./components/AgentHistoryDialog";
@@ -227,6 +229,8 @@ import {
   registerProject,
   syncDesktopLocalProjects,
   unregisterProject,
+  closeProjectSessions,
+  projectCloseSessionsSupported,
   saveSession,
   setBadgeCount,
   spawnTerminalDetailed,
@@ -267,6 +271,11 @@ import { previewRequestForSource } from "./lib/filePreviewTabRegistry";
 import { healMissingSshRegistrations } from "./lib/sshRegistrationHeal";
 import { hasValidProjectTarget, projectRootWorktree, sshProjectWorktrees } from "./lib/projectIdentity";
 import { groupProjects } from "./lib/projectGrouping";
+import { useAccountProjects } from "./lib/useAccountProjects";
+import { markSessionsKeptOnRemove, type SessionsKeptEntry } from "./lib/sessionsKeptOnRemove";
+import { accountSidebarCacheIsSource } from "./lib/accountSidebarSync";
+import { isAccountPlaceholderWorkspaceId, releaseEffectiveProjects, setEffectiveProjects } from "./lib/effectiveProjects";
+import { getStoredAccount } from "./remote/accountSession";
 import { scheduleAgentAutoResume, startAgentAutoResumeWatcher } from "./lib/agentAutoResume";
 import { isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON, setSessionRebindHandler, setSessionSleeping } from "./lib/sessionLifecycle";
 import { flashPane } from "./lib/paneFlash";
@@ -301,7 +310,8 @@ import { switchDebug } from "./lib/switchDebug";
 import { useInactiveProjectWorktrees } from "./state/inactiveProjectWorktrees";
 import { useDesktopSidebarPublisher } from "./lib/desktopSidebarSync";
 import type { LaneLifecycleState, LanePullRequestView, SidebarLaneLifecycle } from "./lib/sidebarPersistence";
-import { worktreeLifecycleIdentity } from "./lib/sidebarPersistence";
+import { worktreeLifecycleIdentity, type LaneOwner } from "./lib/sidebarPersistence";
+import { laneOwnerLookup } from "./lib/accountProjectIdentity";
 import {
   isTerminalTab,
   worktreeIdentity,
@@ -332,7 +342,7 @@ import { useMailUnreadCount } from "./mail/unreadStore";
 import { useMailShellMonitor } from "./mail/useMailShellMonitor";
 import { requestOpenMailEmail, type MailOpenTarget } from "./mail/shellTransport";
 import { MailOtpBanner } from "./components/MailOtpBanner";
-import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, useWorkspaceActivity, LANE_LIFECYCLE_UNDO_MS, pendingLaneLifecycleState, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceActivitySource, type WorkspaceActivityViews, type WorkspaceState } from "./state/workspaceStore";
+import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, useWorkspaceActivity, LANE_LIFECYCLE_UNDO_MS, laneHolderTooOld, pendingLaneLifecycleState, renderedLaneOwners, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceActivitySource, type WorkspaceActivityViews, type WorkspaceState } from "./state/workspaceStore";
 import { useExternalSelector } from "./state/workspaceStateStore";
 import { activityStateOfGroup, backendSessionIdOf, groupOf, hostIdOf, isLocalHostId, LOCAL_HOST_ID, type AttentionBySessionId } from "./lib/attentionGroup";
 
@@ -395,6 +405,19 @@ type ProjectBootstrap = {
 
 function loadProjectBootstrap(): ProjectBootstrap {
   return { projects: loadProjects(), activeProjectId: loadActiveProjectId() };
+}
+
+/**
+ * Whether the signed-in account's cached sidebar document is the project list. A project removed
+ * on another machine must then not come back from this window's persisted workspace session.
+ */
+function accountDocumentIsSource(): boolean {
+  const accountId = getStoredAccount()?.accountId;
+  return accountId ? accountSidebarCacheIsSource(accountId) : false;
+}
+
+function recoverableProjectBootstrap(session: PersistedWorkspaceSession | null): ProjectBootstrap | null {
+  return accountDocumentIsSource() ? null : recoverProjectBootstrap(session);
 }
 
 export function recoverProjectBootstrap(session: PersistedWorkspaceSession | null): ProjectBootstrap | null {
@@ -753,11 +776,13 @@ function useLaneActionHandler(
   projectWorkspaceId: string,
   begin: (request: { worktreeKey: string; workspaceId: string; path: string; action: LaneLifecycleAction; until?: string | null }) => void,
   cancel: (worktreeKey: string) => void,
+  laneOwners: Readonly<Record<string, LaneOwner>> | undefined,
 ): (worktree: Worktree, action: LaneLifecycleAction) => void {
   return useCallback((worktree: Worktree, action: LaneLifecycleAction) => {
     if (!worktree.path) return;
     const identity = worktreeIdentity(worktree);
-    const { workspaceId, worktreeKey } = worktreeLifecycleIdentity(worktree, projectWorkspaceId);
+    // The key the sidebar rendered the row under, so the action lands on the row the owner clicked.
+    const { workspaceId, worktreeKey } = worktreeLifecycleIdentity(worktree, projectWorkspaceId, laneOwnerLookup(laneOwners));
     begin({ worktreeKey, workspaceId, path: worktree.path, action });
     // The row's own name, without the sidebar's label helper: App already binds a local
     // `worktreeLabel` (line ~783) and importing that name here would shadow it.
@@ -767,7 +792,7 @@ function useLaneActionHandler(
       duration: LANE_LIFECYCLE_UNDO_MS,
       action: { label: "Undo", onClick: () => cancel(worktreeKey) },
     });
-  }, [begin, cancel, projectWorkspaceId]);
+  }, [begin, cancel, laneOwners, projectWorkspaceId]);
 }
 
 const LANE_ACTION_LABELS: Record<LaneLifecycleAction, string> = {
@@ -845,7 +870,7 @@ export function App() {
         const storedBootstrap = loadProjectBootstrap();
         // loadSession is window-scoped by the backend: a secondary window reads only its own file.
         const savedSession = await savedSessionPromise;
-        const recovered = recoverProjectBootstrap(savedSession);
+        const recovered = recoverableProjectBootstrap(savedSession);
         const prepared = isPrimary
           ? canonicalizeProjectBootstrap(
               mergeRecoveredProjectBootstrap(storedBootstrap, recovered, startup),
@@ -885,7 +910,7 @@ export function App() {
         if (!cancelled) {
           const storedBootstrap = loadProjectBootstrap();
           const savedSession = await savedSessionPromise;
-          const recovered = recoverProjectBootstrap(savedSession);
+          const recovered = recoverableProjectBootstrap(savedSession);
           if (!isPrimary) {
             const prepared = secondaryWindowBootstrap(storedBootstrap, recovered);
             await preloadWorkspaceSnapshots(
@@ -1497,7 +1522,14 @@ function DesktopSidebarPublisher({
     (views) => emptySidebarWorkspaceIds(input.projects, input.activeProjectId, liveStateOf(views, state), views.parkedSnapshots),
     sameStrings,
   );
-  useDesktopSidebarPublisher({ ...input, emptyWorkspaceIds, ...live, ...(activityByWorktreeKey ? { activityByWorktreeKey } : {}) });
+  // The account's collapsed groups as the Sidebar shows them, so a remote client follows them.
+  const projectGroups = useMemo(() => groupProjects(input.projects), [input.projects]);
+  const accountCollapsed = useAccountCollapse(projectGroups).collapsed;
+  useDesktopSidebarPublisher({
+    ...input, emptyWorkspaceIds, ...live,
+    ...(activityByWorktreeKey ? { activityByWorktreeKey } : {}),
+    ...(accountCollapsed ? { collapsedGroupIds: accountCollapsed } : {}),
+  });
   return null;
 }
 
@@ -1655,14 +1687,56 @@ function WorkspaceApp({
   );
   const activeRemoteHostRef = useRef(activeRemoteHost);
   activeRemoteHostRef.current = activeRemoteHost;
-  const [projects, setProjects] = useState<RegisteredProject[]>(initialProjects);
+  const [localProjects, setLocalProjects] = useState<RegisteredProject[]>(initialProjects);
+  const localProjectsRef = useRef(localProjects);
+  localProjectsRef.current = localProjects;
+  const addLocalProject = useCallback((project: RegisteredProject) => {
+    setLocalProjects((current) => {
+      if (current.some((candidate) => candidate.workspaceId === project.workspaceId)) return current;
+      const next = [...current, project];
+      persistProjects(next);
+      return next;
+    });
+  }, []);
+  // `ferryx.projects` stays this machine's own list; while signed in the account document decides
+  // what is listed, so sign-out shows exactly that own list again.
+  // A project of this machine removed from the account document ends its sessions here; the
+  // daemon catalog row and the worktrees stay (the plan keeps both on remove). A daemon that
+  // predates the request keeps them: that is recorded for every window, by account and key, and
+  // the primary window shows the existing restart notice once instead of an error.
+  const closeAccountProjectSessions = useCallback((entry: SessionsKeptEntry) => {
+    void closeProjectSessions({ workspaceId: entry.workspaceId }).then(
+      () => markSessionsKeptOnRemove(entry, false),
+      (error: unknown) => {
+        if (toIpcError(error).code === "DAEMON_UPGRADE_REQUIRED") markSessionsKeptOnRemove(entry, true);
+        else reportRuntimeErrorRef.current(error);
+      },
+    );
+  }, []);
+  // Every window sees the document change; only the primary one asks the daemon.
+  const closeRemovedAccountProjectSessions = useCallback((entry: SessionsKeptEntry) => {
+    if (isPrimary) closeAccountProjectSessions(entry);
+  }, [closeAccountProjectSessions, isPrimary]);
+  const accountProjects = useAccountProjects(localProjects, addLocalProject, closeRemovedAccountProjectSessions);
+  const accountProjectsRef = useRef(accountProjects);
+  accountProjectsRef.current = accountProjects;
+  const projects = accountProjects.projects ?? localProjects;
+  // Readers outside React (paired spawns, notification labels) look projects up by id; published
+  // during render so a spawn started by this render's children already sees the same list.
+  setEffectiveProjects(projects);
+  const publishedProjects = useRef(projects);
+  publishedProjects.current = projects;
+  useEffect(() => () => releaseEffectiveProjects(publishedProjects.current), []);
   const [activeProjectId, setActiveProjectId] = useState(initialActiveProjectId);
+  // Daemon membership names only projects resolved on this machine: never a peer's entry or a
+  // placeholder, and nothing at all until the document has been resolved once.
+  const membershipProjects = accountProjects.active ? accountProjects.ownProjects : localProjects;
 
   useEffect(() => {
     // Project membership is app-global daemon state; the primary window owns publishing it.
-    if (!isNativeRuntime || !isPrimary) return;
+    if (!isNativeRuntime || !isPrimary || membershipProjects === null) return;
     const sync = () => {
-      void sendDesktopLocalProjects(projects).catch((error) => {
+      void sendDesktopLocalProjects(membershipProjects).catch((error) => {
         console.error("Desktop project membership sync failed:", error);
       });
     };
@@ -1678,7 +1752,7 @@ function WorkspaceApp({
       unlisten?.();
       window.removeEventListener("focus", sync);
     };
-  }, [isNativeRuntime, isPrimary, projects]);
+  }, [isNativeRuntime, isPrimary, membershipProjects]);
 
   useEffect(() => {
     startNativeWindowFocusTracking();
@@ -1737,7 +1811,8 @@ function WorkspaceApp({
   const [starNagJustCompletedOnboarding, setStarNagJustCompletedOnboarding] = useState(false);
   const closeFeatureTipRef = useRef<() => void>(() => {});
   const activeProject = useMemo(
-    () => projects.find((project) => project.workspaceId === activeProjectId) ?? projects[0] ?? DEFAULT_PROJECT,
+    () => projects.find((project) => project.workspaceId === activeProjectId) ??
+      projects.find((project) => !isAccountPlaceholderWorkspaceId(project.workspaceId)) ?? projects[0] ?? DEFAULT_PROJECT,
     [activeProjectId, projects],
   );
 
@@ -1794,7 +1869,7 @@ function WorkspaceApp({
     [],
     undefined,
     (registered) => {
-      setProjects((current) => {
+      setLocalProjects((current) => {
         const index = current.findIndex((project) =>
           project.workspaceId === registered.workspaceId &&
           project.repoRoot === registered.repoRoot &&
@@ -1880,7 +1955,21 @@ function WorkspaceApp({
   const { laneOrder, laneLifecycles } = useLaneLifecycleModel(state.laneOrder, state.laneLifecycle, state.lanePinnedTabs, state.lanePullRequests, state.lanePending);
   const laneOrderRef = useRef(laneOrder);
   laneOrderRef.current = laneOrder;
-  const handleLaneAction = useLaneActionHandler(activeProject.workspaceId, beginLaneLifecycle, cancelLaneLifecycle);
+  // Rows are keyed by their owning machine only once the holder answered with key format 2.
+  const laneOwners = renderedLaneOwners(state);
+  const laneOwnersRef = useRef(laneOwners);
+  laneOwnersRef.current = laneOwners;
+  // Shown in the sidebar footer and published with the snapshot: the account store's status, the
+  // lane holder's reachability, and whether this machine's daemon or the holder is too old.
+  const laneHolderUnreachable = state.laneHolderUnreachable === true;
+  const serviceTooOld = accountProjects.serviceTooOld || laneHolderTooOld(state);
+  const accountSyncStatus = accountProjects.status;
+  const accountSyncReason = accountProjects.reason;
+  const sidebarSync = useMemo(
+    () => sidebarSyncStatus({ account: { status: accountSyncStatus, reason: accountSyncReason }, laneHolderUnreachable, serviceTooOld }),
+    [accountSyncReason, accountSyncStatus, laneHolderUnreachable, serviceTooOld],
+  );
+  const handleLaneAction = useLaneActionHandler(activeProject.workspaceId, beginLaneLifecycle, cancelLaneLifecycle, laneOwners);
   useBrowserSessionHydration(state, activeProject.workspaceId);
 
   // WorkspaceApp renders on structural changes only, so the volatile fields of `state` can be
@@ -2354,7 +2443,7 @@ function WorkspaceApp({
   }, [runtimeError]);
 
   // Registration re-runs when the active project object changes identity (a
-  // successful registration enriches hostLabel/branch fields via setProjects).
+  // successful registration enriches hostLabel/branch fields via setLocalProjects).
   // Key the effect on stable target identity so equivalent projects do not
   // re-register behind the user's back.
   const pairedMachineFeaturesEnabled = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState).machineFeaturesEnabled === true;
@@ -2380,6 +2469,11 @@ function WorkspaceApp({
     // user's back after they removed every project.
     if (projects.length === 0 || isPlaceholder) {
       switchDebug("project.register.skipped", { reason: "no-projects" });
+      return;
+    }
+    // An account entry this desktop cannot open has no root here to register.
+    if (isAccountPlaceholderWorkspaceId(activeProject.workspaceId)) {
+      switchDebug("project.register.skipped", { reason: "account-placeholder" });
       return;
     }
     switchDebug("project.register.start", {
@@ -2420,7 +2514,9 @@ function WorkspaceApp({
           registeredWorkspaceId: registered.workspaceId,
           adopted,
         });
-        setProjects((current) => {
+        setLocalProjects((current) => {
+          // A peer's project listed from the account document is not in this machine's own list.
+          if (!adopted && !current.some((candidate) => candidate.workspaceId === registered.workspaceId)) return current;
           if (
             !adopted &&
             current.some(
@@ -2452,6 +2548,14 @@ function WorkspaceApp({
           return next;
         });
         if (adopted) {
+          // The account document names the project by its workspace id, so the adopted id takes
+          // the old entry's place there too, unless another machine removed it meanwhile.
+          const account = accountProjectsRef.current;
+          const previousKey = account.active ? account.keyOf(activeProject) : null;
+          const adoptedEntry = previousKey ? account.entryOf(registered) : null;
+          if (previousKey && adoptedEntry && adoptedEntry.key !== previousKey) {
+            account.apply({ type: "renameProject", from: previousKey, project: adoptedEntry });
+          }
           switchDebug("project.register.adopt", {
             fromWorkspaceId: activeProject.workspaceId,
             toWorkspaceId: registered.workspaceId,
@@ -3561,6 +3665,18 @@ function WorkspaceApp({
   const [addProjectTarget, setAddProjectTarget] = useState<MachineProjectTarget | undefined>(undefined);
   const [createTargetProject, setCreateTargetProject] = useState<RegisteredProject | null>(null);
   const [pendingProjectRemove, setPendingProjectRemove] = useState<RegisteredProject | null>(null);
+  // Asked each time the remove dialog opens: the daemon may have been replaced since the last ask.
+  const [closeSessionsSupported, setCloseSessionsSupported] = useState<boolean | null>(null);
+  useEffect(() => {
+    setCloseSessionsSupported(null);
+    if (!pendingProjectRemove) return;
+    let cancelled = false;
+    void projectCloseSessionsSupported().then(
+      (supported) => { if (!cancelled) setCloseSessionsSupported(supported); },
+      () => undefined,
+    );
+    return () => { cancelled = true; };
+  }, [pendingProjectRemove]);
   const [isCreateOpen, setIsCreateOpen] = useState(false);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -3750,6 +3866,8 @@ function WorkspaceApp({
 
   const handleSelectProject = useCallback(
     (project: RegisteredProject) => {
+      // An account entry this desktop cannot open is listed with its reason, not opened.
+      if (isAccountPlaceholderWorkspaceId(project.workspaceId)) return;
       if (project.target?.kind === "pairedDaemon" && remoteHostStore.getState().nativeStatus === "unavailable") {
         void pairedHostInventory.refresh();
       }
@@ -3784,7 +3902,41 @@ function WorkspaceApp({
   }, [handleSelectProject, recordContinuityIntent]);
 
   const handleReorderProjects = useCallback((orderedWorkspaceIds: string[]) => {
-    setProjects((current) => {
+    const account = accountProjectsRef.current;
+    if (account.active) {
+      // A group moves as a whole: every member's key, contiguous, where the group was dropped, so
+      // a member another machine listed earlier cannot hold the group in its old place.
+      const groups = groupProjects(projectsRef.current);
+      const placed = new Set<string>();
+      const members: RegisteredProject[] = [];
+      for (const workspaceId of orderedWorkspaceIds) {
+        const group = groups.find((candidate) =>
+          candidate.memberProjects.some((member) => member.workspaceId === workspaceId));
+        if (!group || placed.has(group.groupId)) continue;
+        placed.add(group.groupId);
+        members.push(...group.memberProjects);
+      }
+      account.apply({
+        type: "reorderProjects",
+        keys: members.flatMap((project) => {
+          const key = account.keyOf(project);
+          return key ? [key] : [];
+        }),
+      });
+      // `ferryx.projects` keeps the signed-out order; only projects that stay local move there.
+      const unsynced = members.filter((project) => account.keyOf(project) === null).map((project) => project.workspaceId);
+      setLocalProjects((current) => {
+        const reordered = unsynced.flatMap((workspaceId) => current.filter((project) => project.workspaceId === workspaceId));
+        const moved = new Set(reordered.map((project) => project.workspaceId));
+        let index = 0;
+        const next = current.map((project) => moved.has(project.workspaceId) ? reordered[index++] : project);
+        if (next.every((project, position) => project === current[position])) return current;
+        persistProjects(next);
+        return next;
+      });
+      return;
+    }
+    setLocalProjects((current) => {
       const byId = new Map(current.map((project) => [project.workspaceId, project]));
       const seen = new Set<string>();
       const next: RegisteredProject[] = [];
@@ -3807,15 +3959,21 @@ function WorkspaceApp({
   }, []);
 
   const handleRegisteredProject = useCallback((project: RegisteredProject) => {
-    const current = projectsRef.current;
-    const next = [...current.filter((candidate) => candidate.workspaceId !== project.workspaceId && !(
-      candidate.repoRoot === project.repoRoot &&
-      (candidate.target?.kind === "ssh"
-        ? project.target?.kind === "ssh" && candidate.target.hostId === project.target.hostId
-        : project.target?.kind !== "ssh")
-    )), project];
-    persistProjects(next);
-    setProjects(next);
+    const account = accountProjectsRef.current;
+    const synced = account.active && account.add(project);
+    // A peer's project lives only in the account document. This machine's own projects and the
+    // ones that stay local (or wait for a key) also go to `ferryx.projects`, so sign-out keeps them.
+    if (!synced || !project.target || project.target.kind === "local") {
+      const current = localProjectsRef.current;
+      const next = [...current.filter((candidate) => candidate.workspaceId !== project.workspaceId && !(
+        candidate.repoRoot === project.repoRoot &&
+        (candidate.target?.kind === "ssh"
+          ? project.target?.kind === "ssh" && candidate.target.hostId === project.target.hostId
+          : project.target?.kind !== "ssh")
+      )), project];
+      persistProjects(next);
+      setLocalProjects(next);
+    }
     setActiveProjectId(project.workspaceId);
     persistActiveProjectId(project.workspaceId);
     setWorktreeStatuses({});
@@ -3823,15 +3981,19 @@ function WorkspaceApp({
 
   const externalWorktreePrompt = useExternalWorktreePrompt(activeProject, registeredProjectId, projects);
   const handleImportedExternalWorktrees = useCallback((imported: RegisteredProject[]) => {
-    setProjects((current) => {
+    const account = accountProjectsRef.current;
+    setLocalProjects((current) => {
       const next = [
         ...current.filter((candidate) => !imported.some((project) => project.workspaceId === candidate.workspaceId)),
         ...imported,
       ];
-      projectsRef.current = next;
+      if (!account.active) projectsRef.current = next;
       persistProjects(next);
       return next;
     });
+    if (account.active) {
+      for (const project of imported) account.add(project);
+    }
     // An import is meant to make the checkout usable right away, so adopt the first one exactly
     // as Add Project does; otherwise the rows appear but nothing opens.
     const adopted = imported[0];
@@ -3846,25 +4008,40 @@ function WorkspaceApp({
     if (!pendingProjectRemove) return;
     const target = pendingProjectRemove;
     setPendingProjectRemove(null);
-    const current = projectsRef.current;
-    const next = current.filter((candidate) => candidate.workspaceId !== target.workspaceId);
-    persistProjects(next);
-    setProjects(next);
+    const account = accountProjectsRef.current;
+    const key = account.active ? account.keyOf(target) : null;
+    if (key) {
+      account.apply({ type: "removeProject", key });
+    } else {
+      const next = localProjectsRef.current.filter((candidate) => candidate.workspaceId !== target.workspaceId);
+      persistProjects(next);
+      setLocalProjects(next);
+    }
+    const remaining = projectsRef.current.filter((candidate) => candidate.workspaceId !== target.workspaceId);
     if (target.workspaceId === activeProjectId) {
-      const nextActiveId = next[0]?.workspaceId ?? "";
+      const nextActiveId = remaining.find((project) => !isAccountPlaceholderWorkspaceId(project.workspaceId))?.workspaceId ?? "";
       setActiveProjectId(nextActiveId);
       persistActiveProjectId(nextActiveId);
       setWorktreeStatuses({});
     }
     clearWorkspaceSnapshot(target.workspaceId);
     clearHmrWorkspaceState(target.workspaceId);
+    // Removal from the account document applies to every machine and leaves every daemon catalog
+    // row and worktree in place. The machine that owns the project ends its sessions when the key
+    // leaves the document (`useAccountProjects`); an SSH project's sessions run on this desktop.
+    if (key) {
+      const accountId = getStoredAccount()?.accountId;
+      if (target.target?.kind === "ssh" && accountId) closeAccountProjectSessions({ accountId, key, workspaceId: target.workspaceId });
+      toast.success(`Removed project ${target.workspaceId}`);
+      return;
+    }
     try {
       await unregisterProject({ workspaceId: target.workspaceId });
       toast.success(`Removed project ${target.workspaceId}`);
     } catch (err) {
       reportRuntimeError(err);
     }
-  }, [activeProjectId, pendingProjectRemove, reportRuntimeError]);
+  }, [activeProjectId, closeAccountProjectSessions, pendingProjectRemove, reportRuntimeError]);
 
   const handleSelectWorktree = useCallback(
     (worktree: Worktree) => {
@@ -5058,6 +5235,7 @@ function WorkspaceApp({
         inactiveProjectWorktrees: inactiveProjectWorktreesRef.current,
         worktreeOrder: loadWorktreeOrder(),
         ...(laneOrderRef.current ? { laneOrder: laneOrderRef.current } : {}),
+        ...(laneOwnersRef.current ? { laneOwners: laneOwnersRef.current } : {}),
       });
       const target = ladder[index];
       switchDebug("worktree.shortcut.select", {
@@ -7341,6 +7519,7 @@ function WorkspaceApp({
               inactiveProjectWorktrees: inactiveProjectWorktreesRef.current,
               worktreeOrder: loadWorktreeOrder(),
               ...(laneOrderRef.current ? { laneOrder: laneOrderRef.current } : {}),
+              ...(laneOwnersRef.current ? { laneOwners: laneOwnersRef.current } : {}),
             }),
           };
         }}
@@ -7375,6 +7554,8 @@ function WorkspaceApp({
           inactiveProjectWorktrees,
           ...(laneOrder ? { laneOrder } : {}),
           ...(laneLifecycles ? { laneLifecycles } : {}),
+          ...(laneOwners ? { laneOwners } : {}),
+          ...(sidebarSync ? { syncStatus: sidebarSync } : {}),
         }}
       />
       <UnifiedAttentionView attention={unifiedAttention} projects={projects} activeWorkspaceId={activeProject.workspaceId}>
@@ -7430,6 +7611,8 @@ function WorkspaceApp({
               statuses={worktreeStatuses}
               {...(laneOrder ? { laneOrder } : {})}
               {...(laneLifecycles ? { laneLifecycles } : {})}
+              {...(laneOwners ? { laneOwners } : {})}
+              {...(sidebarSync ? { syncStatus: sidebarSync } : {})}
               onLaneAction={handleLaneAction}
               onRefreshLaneOrder={refreshLaneLifecycles}
               onSelectProject={handleExplicitSelectProject}
@@ -7506,6 +7689,12 @@ function WorkspaceApp({
               details: registrationError.details,
             }}
             onRetry={triggerManualRegistrationRetry}
+          />
+        ) : null}
+        {!activeRemoteHost && isPrimary && accountProjects.sessionsKept.length > 0 ? (
+          <DaemonConnectionBanner
+            error={{ code: "DAEMON_UPGRADE_REQUIRED", message: "The background service cannot end a removed project's sessions yet." }}
+            onRetry={() => { for (const entry of accountProjectsRef.current.sessionsKept) closeAccountProjectSessions(entry); }}
           />
         ) : null}
         {!activeRemoteHost ? (
@@ -7946,6 +8135,10 @@ function WorkspaceApp({
       {pendingProjectRemove ? (
         <RemoveProjectDialog
           project={pendingProjectRemove}
+          allMachines={accountProjects.active && accountProjects.keyOf(pendingProjectRemove) !== null}
+          sessionsKept={accountProjects.active && accountProjects.keyOf(pendingProjectRemove) !== null &&
+            (!pendingProjectRemove.target || pendingProjectRemove.target.kind === "local" || pendingProjectRemove.target.kind === "ssh") &&
+            closeSessionsSupported === false}
           onClose={() => setPendingProjectRemove(null)}
           onConfirm={handleConfirmRemoveProject}
         />

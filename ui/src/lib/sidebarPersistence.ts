@@ -1,5 +1,6 @@
 import { worktreeIdentity, type Worktree } from "./types";
 import {
+  accountSidebarCollapseOverridesStorageKey,
   ACTIVITY_MODE_STORAGE_KEY,
   getMigratedItem,
   SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY,
@@ -105,8 +106,14 @@ export type SidebarLaneLifecycle = {
 
 export type LaneLifecycleSection = { workspaceId: string; rows: LaneLifecycleView[] };
 
-/** The server-owned model: sections by workspace, rows already in render order. */
-export type LaneLifecycleModel = { sections: LaneLifecycleSection[]; revision: number };
+/**
+ * The server-owned model: sections by workspace, rows already in render order. `keyFormat` is 2
+ * when the holder stores machine-qualified keys; an older holder omits it.
+ */
+export type LaneLifecycleModel = { sections: LaneLifecycleSection[]; revision: number; keyFormat?: number };
+
+/** The key format a holder that stores machine-qualified keys advertises (`lifecycle::KEY_FORMAT`). */
+export const QUALIFIED_LANE_KEY_FORMAT = 2;
 
 /** Boundary guard for lifecycle frames; older/malformed siblings must not clear the store. */
 export function isLaneLifecycleModel(value: unknown): value is LaneLifecycleModel {
@@ -151,21 +158,85 @@ export function laneLifecycleKey(row: {
   workspaceId: string;
   path: string;
   worktreeSlug?: string | null;
+  /** The owning machine (key format 2): the workspace segment becomes `<machineId>~<workspaceId>`. */
+  machineId?: string | null;
 }): string {
+  const workspace = row.machineId ? qualifiedLaneWorkspaceId(row.machineId, row.workspaceId) : row.workspaceId;
   const slug = row.worktreeSlug?.trim();
-  if (slug) return `w:${row.workspaceId}/${slug}`;
-  return `p:${row.workspaceId}/${normalizeLanePath(row.path)}`;
+  if (slug) return `w:${workspace}/${slug}`;
+  return `p:${workspace}/${normalizeLanePath(row.path)}`;
 }
 
-/** One row identity for rendering, row actions, tab pins and drag persistence. */
-export function worktreeLifecycleIdentity(row: Worktree, projectWorkspaceId: string | undefined) {
+/** Separates the owning machine from the workspace in a key-format-2 workspace segment. */
+const LANE_MACHINE_SEPARATOR = "~";
+
+/** `<machineId>~<workspaceId>`: a row's section and key segment under key format 2. */
+export function qualifiedLaneWorkspaceId(machineId: string, workspaceId: string): string {
+  return `${machineId}${LANE_MACHINE_SEPARATOR}${workspaceId}`;
+}
+
+/** The workspace id of a key segment without its owning machine: `ws` for both `ws` and `M~ws`. */
+export function plainLaneWorkspaceId(segment: string): string {
+  const at = segment.indexOf(LANE_MACHINE_SEPARATOR);
+  return at < 0 ? segment : segment.slice(at + 1);
+}
+
+/**
+ * The machine that owns a project's rows and that machine's own workspace id for the project: this
+ * machine and the local id for a local project, the host's machine and `remoteWorkspaceId` for a
+ * paired one. Both viewers of one row name it the same way, so it keys the row the same way.
+ */
+export type LaneOwner = { readonly machineId: string; readonly workspaceId: string };
+
+/** The owner of the rows listed under a viewer-side workspace id; null keeps the legacy key. */
+export type LaneOwnerOf = (workspaceId: string) => LaneOwner | null;
+
+/**
+ * One row identity for rendering, row actions, tab pins and drag persistence.
+ *
+ * With an owner for the row's workspace the identity is machine-qualified: `w:<machineId>~<wsId>/<slug>`
+ * for a managed worktree (its branch's own workspace id) and `p:<machineId>~<ownerWorkspaceId>/<path>`
+ * otherwise, never the viewer's `daemon:` id. Without one it is the legacy key, unchanged.
+ */
+export function worktreeLifecycleIdentity(row: Worktree, projectWorkspaceId: string | undefined, ownerOf?: LaneOwnerOf) {
   const identity = worktreeIdentity(row);
-  const workspaceId = identity?.wsId ?? row.workspaceId ?? projectWorkspaceId;
+  const viewerWorkspaceId = row.workspaceId ?? projectWorkspaceId;
+  const owner = viewerWorkspaceId ? ownerOf?.(viewerWorkspaceId) ?? null : null;
+  if (owner) {
+    const workspaceId = identity?.wsId ?? owner.workspaceId;
+    return {
+      workspaceId: qualifiedLaneWorkspaceId(owner.machineId, workspaceId),
+      worktreeKey: laneLifecycleKey({ workspaceId, path: row.path, worktreeSlug: identity?.slug, machineId: owner.machineId }),
+    };
+  }
+  const workspaceId = identity?.wsId ?? viewerWorkspaceId;
   if (!workspaceId) throw new Error(`Cannot identify lane without a workspace ID: ${row.path}`);
   return {
     workspaceId,
     worktreeKey: laneLifecycleKey({ workspaceId, path: row.path, worktreeSlug: identity?.slug }),
   };
+}
+
+/** What `identities` sends for one rendered row: the canonical identity plus, when it is qualified, its legacy one. */
+export type ListedLaneIdentity = {
+  worktreeKey: string;
+  workspaceId: string;
+  path: string;
+  legacyKey?: string;
+  legacyWorkspaceId?: string;
+};
+
+/**
+ * The listing entry for one rendered row. When the row's machine is known the hub gets both forms
+ * and copies the legacy row's state to the canonical key (`lifecycle::reconcile_identities`); an
+ * older hub ignores the extra fields. Without a machine it is the legacy identity alone.
+ */
+export function listedLaneIdentity(row: Worktree, projectWorkspaceId: string | undefined, ownerOf?: LaneOwnerOf): ListedLaneIdentity {
+  const canonical = worktreeLifecycleIdentity(row, projectWorkspaceId, ownerOf);
+  const legacy = worktreeLifecycleIdentity(row, projectWorkspaceId);
+  return legacy.worktreeKey === canonical.worktreeKey
+    ? { ...canonical, path: row.path }
+    : { ...canonical, path: row.path, legacyKey: legacy.worktreeKey, legacyWorkspaceId: legacy.workspaceId };
 }
 
 /**
@@ -204,7 +275,7 @@ export function foldTabPin(current: readonly string[], tabId: string, pinned: bo
 export type LaneLifecycleTransport = {
   read(): Promise<LaneLifecycleModel>;
   /** Promote legacy path rows using the authoritative worktree listing before rendering. */
-  reconcileIdentities?(rows: readonly { worktreeKey: string; workspaceId: string; path: string }[]): Promise<LaneLifecycleModel>;
+  reconcileIdentities?(rows: readonly ListedLaneIdentity[]): Promise<LaneLifecycleModel>;
   write(request: LaneLifecycleWrite): Promise<LaneLifecycleView>;
   /** Replaces one row's folded pin set (`pinned_tabs`); an empty set drops it back to `active`. */
   writePinTabs(request: {
@@ -502,6 +573,57 @@ export function persistCollapsedProjects(collapsed: Set<string>) {
     // A storage failure should not break accordion toggling for this session.
   }
   notifySidebarPersistence();
+}
+
+/**
+ * A group's collapse this desktop changed by itself while the account document is the source,
+ * and the document's state for the group when it did. It holds only while the document still
+ * says `base`; a change from any machine replaces it.
+ */
+export type CollapseOverride = { readonly collapsed: boolean; readonly base: boolean };
+export type CollapseOverrides = Readonly<Record<string, CollapseOverride>>;
+
+export function readCollapseOverrides(accountId: string): string | null {
+  try {
+    return window.localStorage.getItem(accountSidebarCollapseOverridesStorageKey(accountId));
+  } catch {
+    return null;
+  }
+}
+
+export function parseCollapseOverrides(raw: string | null): CollapseOverrides {
+  try {
+    const parsed: unknown = JSON.parse(raw ?? "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, CollapseOverride] => {
+      const value = entry[1] as Partial<CollapseOverride> | null;
+      return typeof value?.collapsed === "boolean" && typeof value.base === "boolean";
+    }));
+  } catch {
+    return {};
+  }
+}
+
+export function loadCollapseOverrides(accountId: string): CollapseOverrides {
+  return parseCollapseOverrides(readCollapseOverrides(accountId));
+}
+
+export function persistCollapseOverrides(accountId: string, overrides: CollapseOverrides) {
+  try {
+    const key = accountSidebarCollapseOverridesStorageKey(accountId);
+    if (Object.keys(overrides).length === 0) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, JSON.stringify(overrides));
+  } catch {
+    // Local-only view state: a storage failure leaves the document's state on screen.
+  }
+  notifySidebarPersistence();
+}
+
+/** Shows the document's state for these groups again. */
+export function dropCollapseOverrides(accountId: string, groupIds: readonly string[]) {
+  const overrides = loadCollapseOverrides(accountId);
+  if (!groupIds.some((groupId) => overrides[groupId])) return;
+  persistCollapseOverrides(accountId, Object.fromEntries(Object.entries(overrides).filter(([groupId]) => !groupIds.includes(groupId))));
 }
 
 export function loadSidebarWidth(range: SidebarWidthRange = DEFAULT_SIDEBAR_RANGE) {

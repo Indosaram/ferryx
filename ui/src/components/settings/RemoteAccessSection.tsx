@@ -38,10 +38,6 @@ const refreshAfterPairingChange = () => { void refreshStatus(); };
 
 const DEFAULT_RELAY_PLACEHOLDER = DEFAULT_RELAY_ORIGIN;
 
-type PairingGatewayStatus = RemoteGatewayStatus & {
-  machineId?: string;
-};
-
 const ACCESS_DESCRIPTION = "Controls incoming device access only. Outbound machines and workspace sessions are unaffected. Device access is not a machine-project grant.";
 
 const AGENT_CONTROL_WARNING = "Lets paired devices with a Control grant type into your terminals";
@@ -78,7 +74,7 @@ function exposureLabel(status: RemoteGatewayStatus): string {
 
 /** Plain-language facts about who can reach this machine right now. Always visible. */
 function AccessFactsCard({ status, statusError, onPairingExpired }: {
-  status: PairingGatewayStatus | null;
+  status: RemoteGatewayStatus | null;
   statusError: boolean;
   onPairingExpired: () => void;
 }) {

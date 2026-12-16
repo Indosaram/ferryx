@@ -12,6 +12,7 @@ import { getWorkspaceSnapshot } from "./workspaceSnapshotCache";
 import { listPairedProjectWorktrees } from "./pairedProjectWorktrees";
 import { remoteHostStore } from "./remoteHostStore";
 import { updateListingFailures } from "./worktreeListingFailures";
+import { isAccountPlaceholderWorkspaceId } from "../lib/effectiveProjects";
 
 export type WorktreeFreshness = {
   stale: boolean;
@@ -272,6 +273,8 @@ export function useInactiveProjectWorktrees(
       const listedIds: string[] = [];
       const resolved = await Promise.all(
         targets.map(async (project) => {
+          // An account entry this desktop cannot open has nothing to list; its row carries the reason.
+          if (isAccountPlaceholderWorkspaceId(project.workspaceId)) return [project.workspaceId, null] as const;
           if (project.target?.kind === "pairedDaemon") {
             try {
               const listed = await listPairedProjectWorktrees(project);
@@ -344,7 +347,8 @@ export function useInactiveProjectWorktrees(
       updateListingFailures((current) => {
         const next: Record<string, string> = {};
         for (const [id, message] of Object.entries(current)) {
-          if (targetIds.has(id) && !listedIds.includes(id)) next[id] = message;
+          // Placeholder reasons belong to the account list, which keeps them current itself.
+          if ((targetIds.has(id) && !listedIds.includes(id)) || isAccountPlaceholderWorkspaceId(id)) next[id] = message;
         }
         for (const { project, error } of listingFailures) next[project.workspaceId] = describeListingError(error);
         const unchanged = Object.keys(next).length === Object.keys(current).length &&
