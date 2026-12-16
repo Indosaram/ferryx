@@ -376,6 +376,32 @@ describe("account sidebar sync", () => {
     expect(rejected[0]).toMatchObject({ code: "SIDEBAR_TOO_LARGE", status: 413 });
   });
 
+  it("a refused importLocal is dead-lettered once and remembered as importRefused across a reload", async () => {
+    const server = createServer();
+    server.write(doc(X));
+    server.reject = (document) => document.importedMachines.includes("m-a") ? 413 : null;
+    const machineA = createMachine("m-a");
+    const a = machineA.open();
+    await settle();
+    expect(a.store.getSnapshot().importRefused).toBe(false);
+
+    a.store.apply({ type: "importLocal", projects: [Z] });
+    // Before the flush the pending import is in the document but not in the confirmed one.
+    expect(keys(a.store.document)).toEqual(["m-b/x", "m-a/z"]);
+    expect(keys(a.store.getSnapshot().confirmed)).toEqual(["m-b/x"]);
+    await settle();
+
+    expect(a.store.getSnapshot().importRefused).toBe(true);
+    expect(server.document?.importedMachines).toEqual([]);
+    const puts = server.requests.filter((request) => request.method === "PUT").length;
+    expect(puts).toBe(1);
+    a.close();
+    const reopened = machineA.open();
+    await settle();
+    expect(reopened.store.getSnapshot().importRefused).toBe(true);
+    expect(server.requests.filter((request) => request.method === "PUT").length).toBe(puts);
+  });
+
   it("two windows appending at the same time both keep their intent", async () => {
     const server = createServer();
     server.write(doc(X));
@@ -761,6 +787,19 @@ describe("account sidebar sync", () => {
     expect(keys(imported)).toEqual([X.key, Z.key]);
     expect(imported.importedMachines).toEqual(["m-a"]);
     expect(applySidebarIntent(imported, { type: "importLocal", projects: [] }, "m-a").importedMachines).toEqual(["m-a"]);
+  });
+
+  it("a rename keeps the old key's place and does nothing once the old key was removed elsewhere", () => {
+    const renamed = project("m-a", "z2");
+    const start = { ...doc(X, Z, Y), collapsedKeys: [Z.key] };
+    const moved = applySidebarIntent(start, { type: "renameProject", from: Z.key, project: renamed }, "m-a");
+    expect(keys(moved)).toEqual([X.key, renamed.key, Y.key]);
+    expect(moved.collapsedKeys).toEqual([renamed.key]);
+    const removedElsewhere = applySidebarIntent(start, { type: "removeProject", key: Z.key }, "m-b");
+    expect(applySidebarIntent(removedElsewhere, { type: "renameProject", from: Z.key, project: renamed }, "m-a"))
+      .toBe(removedElsewhere);
+    const alreadyThere = applySidebarIntent(doc(Z, renamed), { type: "renameProject", from: Z.key, project: renamed }, "m-a");
+    expect(keys(alreadyThere)).toEqual([renamed.key]);
   });
 });
 

@@ -32,6 +32,7 @@ import { groupProjects } from "../lib/projectGrouping";
 import { hasValidProjectTarget, projectRootWorktree } from "../lib/projectIdentity";
 import { getCachedSshHosts } from "../lib/sshHosts";
 import { getMigratedItem, PROJECTS_STORAGE_KEY } from "../lib/storageKeys";
+import { getEffectiveProjects } from "../lib/effectiveProjects";
 import { startSshRecovery } from "../lib/sshRecovery";
 import { canCaptureAuthoritativeProviderSession, continuationOutcomeUnknown, continuationUnknownHeld, holdContinuationUnknown, isAgentReplacement, isEngineAgentType, isIdentityCorrection } from "../lib/agentResume";
 import { getAgentReconnectAffordance } from "../lib/agentResumeAffordance";
@@ -4637,7 +4638,7 @@ export type ActivityNotificationEvent = ActivityNotificationTarget & {
 export type SessionActivitySeenEvent = { workspaceId: string; sessionId: string };
 
 let notificationWorkspaceLabelCache: {
-  rawProjects: string | null;
+  source: string | readonly RegisteredProject[] | null;
   sshHosts: ReturnType<typeof getCachedSshHosts>;
   labelsByWorkspaceId: Map<string, string>;
 } | null = null;
@@ -4646,18 +4647,21 @@ let notificationWorkspaceLabelCache: {
 export function selectNotificationWorkspaceLabel(state: WorkspaceState): string | undefined {
   const workspaceId = state.workspaceId;
   if (!workspaceId) return undefined;
-  const rawProjects = getMigratedItem(PROJECTS_STORAGE_KEY);
+  // The shown list first (it carries account-document projects), else this machine's own list.
+  const effective = getEffectiveProjects();
+  const rawProjects = effective ? null : getMigratedItem(PROJECTS_STORAGE_KEY);
+  const source = effective ?? rawProjects;
   const sshHosts = getCachedSshHosts();
   if (
     notificationWorkspaceLabelCache
-    && notificationWorkspaceLabelCache.rawProjects === rawProjects
+    && notificationWorkspaceLabelCache.source === source
     && notificationWorkspaceLabelCache.sshHosts === sshHosts
   ) {
     return notificationWorkspaceLabelCache.labelsByWorkspaceId.get(workspaceId) ?? workspaceId;
   }
   let projects: RegisteredProject[];
   try {
-    const stored: unknown = JSON.parse(rawProjects ?? "[]");
+    const stored: unknown = effective ?? JSON.parse(rawProjects ?? "[]");
     if (!Array.isArray(stored)) return workspaceId;
     projects = stored.filter((project): project is RegisteredProject =>
       project && typeof project.workspaceId === "string" && typeof project.repoRoot === "string" &&
@@ -4691,7 +4695,7 @@ export function selectNotificationWorkspaceLabel(state: WorkspaceState): string 
       labelsByWorkspaceId.set(project.workspaceId, standalone && hostLabel ? `${folderName} (${hostLabel})` : folderName);
     }
   }
-  notificationWorkspaceLabelCache = { rawProjects, sshHosts, labelsByWorkspaceId };
+  notificationWorkspaceLabelCache = { source, sshHosts, labelsByWorkspaceId };
   return labelsByWorkspaceId.get(workspaceId) ?? workspaceId;
 }
 

@@ -93,6 +93,12 @@ export type RegisteredProject = {
   gitBranch?: string | null;
   gitHead?: string | null;
   hostLabel?: string;
+  /**
+   * `remoteHash` of the account sidebar document (SHA-256 of the normalized git remote). Set only
+   * on the account-derived list, where it groups one repository across machines even when this
+   * desktop does not know the other machine's remote URL. Never persisted.
+   */
+  gitRemoteHash?: string;
 } & (
   | { target?: Exclude<RunTarget, { kind: "pairedDaemon" }>; remoteWorkspaceId?: never }
   | { target: Extract<RunTarget, { kind: "pairedDaemon" }>; remoteWorkspaceId: string }
@@ -307,6 +313,21 @@ export async function unregisterProject(request: { workspaceId: string }) {
   if (request.workspaceId.startsWith("daemon:")) return;
   if (!isTauri()) return;
   return invokeCommand<void>("cmd_project_unregister", { request });
+}
+
+/**
+ * Ends every session this machine's daemon runs for a workspace and keeps its catalog row: an
+ * account removal takes the project off every sidebar without unregistering it anywhere.
+ */
+export async function closeProjectSessions(request: { workspaceId: string }) {
+  if (!isTauri()) return;
+  return invokeCommand<void>("cmd_project_close_sessions", { request });
+}
+
+/** Whether this desktop's daemon can end a removed project's sessions (an older one cannot). */
+export async function projectCloseSessionsSupported(): Promise<boolean> {
+  if (!isTauri()) return true;
+  return invokeCommand<boolean>("cmd_project_close_sessions_supported");
 }
 
 export async function revealPath(path: string) {

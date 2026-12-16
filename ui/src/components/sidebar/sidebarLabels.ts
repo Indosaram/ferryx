@@ -1,4 +1,5 @@
 import { workspaceName } from "../../lib/branchFilter";
+import { isAccountPlaceholderWorkspaceId } from "../../lib/effectiveProjects";
 import type { ProjectGroup } from "../../lib/projectGrouping";
 import type { RegisteredProject } from "../../lib/tauri";
 import { worktreeIdentity, type Worktree } from "../../lib/types";
@@ -46,6 +47,8 @@ export function projectHostLabel(project: RegisteredProject, context: SidebarLab
 
 /** The project header text. A remote project shows its folder, plus the host when it stands alone. */
 export function projectDisplayLabel(project: RegisteredProject, hostLabel: string | null, showHost: boolean): string {
+  // A placeholder is named like a local project on its owner: by that machine's workspace id.
+  if (isAccountPlaceholderWorkspaceId(project.workspaceId)) return project.workspaceId.slice(project.workspaceId.indexOf("/") + 1);
   if (!project.target || project.target.kind === "local") return project.workspaceId;
   const folderName = projectFolderName(project);
   return showHost && hostLabel ? `${folderName} (${hostLabel})` : folderName;
@@ -68,7 +71,7 @@ export function groupHeaderShowsHost(group: ProjectGroup): boolean {
 export function projectFilterLabels(group: ProjectGroup, context: SidebarLabelContext): string[] {
   return group.memberProjects.flatMap((project) => {
     const hostLabel = projectHostLabel(project, context);
-    return hostLabel === null ? [project.workspaceId] : [projectFolderName(project), hostLabel];
+    return hostLabel === null ? [projectDisplayLabel(project, null, false)] : [projectFolderName(project), hostLabel];
   });
 }
 

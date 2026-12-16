@@ -102,7 +102,7 @@ describe("account project identity", () => {
     const ssh: RegisteredProject = { workspaceId: "ssh:box:/srv/ferryx", repoRoot: "/srv/ferryx/", target: { kind: "ssh", hostId: "ssh-b" } };
     const sshHosts = [{ id: "ssh-b", label: "machine-b", hostname: "machine-b" }];
     const answered = nextChange(identity);
-    expect(identity.accountProjectKey(ssh, SELF, remote(peer), sshHosts)).toBeNull();
+    expect(identity.accountProjectKey(ssh, SELF, remote(peer), sshHosts)).toBeUndefined();
     await answered;
     expect(identity.accountProjectKey(ssh, SELF, remote(peer), sshHosts)).toBe("machine-b/ferryx-b");
     expect(deps.hostProjects).toHaveBeenCalledTimes(1);
@@ -124,13 +124,32 @@ describe("account project identity", () => {
     }
     expect(identity.accountProjectKey(local("ferryx"), "bad/machine", remote())).toBeNull();
     expect(identity.accountProjectKey(local("ferryx"), null, remote())).toBeNull();
-    const unknownMachine: RegisteredProject = {
+    const noMachineId: RegisteredProject = {
       workspaceId: MINTED, remoteWorkspaceId: "ferryx", repoRoot: "/x",
-      target: { kind: "pairedDaemon", hostId: "https://relay.test/host/unknown" },
+      target: { kind: "pairedDaemon", hostId: host(PEER).hostId },
     };
-    expect(identity.accountProjectKey(unknownMachine, SELF, remote())).toBeNull();
+    expect(identity.accountProjectKey(noMachineId, SELF, remote(host(PEER, { machineId: undefined })))).toBeNull();
     expect(isAccountIdentitySegment("\uD504\uB85C\uC81D\uD2B8")).toBe(true);
     expect(identity.accountProjectKey(local("x".repeat(1024)), SELF, remote())).toBe(`${SELF}/${"x".repeat(1024)}`);
+  });
+
+  it("leaves a key undecided while the paired host, the SSH hosts or the host's inventory are unknown", () => {
+    const { identity, deps } = setup();
+    const peer = host(PEER);
+    const paired: RegisteredProject = {
+      workspaceId: MINTED, remoteWorkspaceId: "ferryx", repoRoot: "/x", target: { kind: "pairedDaemon", hostId: peer.hostId },
+    };
+    const hostsLoading: RemoteHostState = { hosts: {}, activeHostId: null, discovering: false };
+    // A host the inventory does not list (not loaded yet, or forgotten) decides nothing.
+    expect(identity.accountProjectKey(paired, SELF, hostsLoading)).toBeUndefined();
+    expect(identity.accountProjectKey(paired, SELF, remote())).toBeUndefined();
+    expect(identity.accountProjectKey(paired, SELF, remote(peer))).toBe("machine-b/ferryx");
+    const ssh: RegisteredProject = { workspaceId: "ssh:box:/srv/app", repoRoot: "/srv/app", target: { kind: "ssh", hostId: "ssh-b" } };
+    const sshHosts = [{ id: "ssh-b", label: "machine-b", hostname: "machine-b" }];
+    expect(identity.accountProjectKey(ssh, SELF, hostsLoading, sshHosts)).toBeUndefined();
+    expect(identity.accountProjectKey(ssh, SELF, remote(peer), null)).toBeUndefined();
+    expect(identity.accountProjectKey(ssh, SELF, remote({ ...peer, online: false }), sshHosts)).toBeUndefined();
+    expect(deps.hostProjects).not.toHaveBeenCalled();
   });
 
   it("lists an entry of a machine this desktop has not paired as a notPaired placeholder", async () => {
@@ -243,16 +262,45 @@ describe("account project identity", () => {
     await loaded;
     expect(await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 4))
       .toMatchObject({ unavailable: "pendingInventory" });
-    await vi.advanceTimersByTimeAsync(LAST_RETRY_MS);
+    await vi.advanceTimersByTimeAsync(LAST_RETRY_MS - 1);
+    // The tries before the first one's bound fires still wait on the same hung call.
     expect(hostProjects).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    // The bound dropped the hung call, so the last try issued a fresh one.
+    expect(hostProjects).toHaveBeenCalledTimes(3);
     expect(await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 4))
       .toMatchObject({ unavailable: "pendingInventory" });
     const settled = nextChange(identity);
     await vi.advanceTimersByTimeAsync(INVENTORY_ATTEMPT_TIMEOUT_MS);
     await settled;
-    expect(hostProjects).toHaveBeenCalledTimes(2);
+    expect(hostProjects).toHaveBeenCalledTimes(3);
     expect(await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 4))
       .toMatchObject({ unavailable: "notOnHost", label: "ferryx" });
+  });
+
+  it("ignores a hung inventory call that answers after the call that replaced it", async () => {
+    vi.useFakeTimers();
+    const peer = host(PEER);
+    let answerHung: (rows: readonly AccountInventoryRow[]) => void = () => undefined;
+    const hostProjects = vi.fn<AccountProjectIdentityDependencies["hostProjects"]>()
+      .mockResolvedValueOnce([inventoryRow(peer.hostId, "other", "/home/b/other")])
+      .mockImplementationOnce(() => new Promise((resolve) => { answerHung = resolve; }))
+      .mockResolvedValue([inventoryRow(peer.hostId, "ferryx", "/home/b/ferryx")]);
+    const { identity } = setup({ hostProjects });
+    const loaded = nextChange(identity);
+    await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 4);
+    await loaded;
+    expect(await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 4))
+      .toMatchObject({ unavailable: "pendingInventory" });
+    const listed = nextChange(identity);
+    await vi.advanceTimersByTimeAsync(LAST_RETRY_MS);
+    await listed;
+    expect(hostProjects).toHaveBeenCalledTimes(3);
+    // The dropped call answers last, with rows older than the ones that replaced them.
+    answerHung([inventoryRow(peer.hostId, "other", "/home/b/other")]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 4))
+      .toMatchObject({ remoteWorkspaceId: "ferryx", repoRoot: "/home/b/ferryx", target: { kind: "pairedDaemon" } });
   });
 
   it("opens a self entry from the local list first, else from the daemon catalog and keeps it", async () => {

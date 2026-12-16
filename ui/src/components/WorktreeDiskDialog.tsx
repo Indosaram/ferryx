@@ -12,6 +12,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { cn } from "../lib/cn";
 import { getMigratedItem, PROJECTS_STORAGE_KEY, WORKTREE_DISK_UNUSED_DAYS_KEY } from "../lib/storageKeys";
+import { getEffectiveProjects } from "../lib/effectiveProjects";
 import {
   cancelWorktreeDiskScan,
   deleteWorktree,
@@ -159,12 +160,12 @@ export function WorktreeDiskDialog({
   const resolvedRepoRoot = useMemo(() => {
     if (repoRoot !== undefined) return repoRoot;
     try {
-      if (typeof window !== "undefined" && window.localStorage) {
-        const stored: unknown = JSON.parse(getMigratedItem(PROJECTS_STORAGE_KEY) ?? "[]");
-        if (Array.isArray(stored)) {
-          const found = stored.find((p: RegisteredProject) => p?.workspaceId === workspaceId);
-          if (found?.repoRoot) return found.repoRoot;
-        }
+      const listed: unknown = getEffectiveProjects() ?? (typeof window !== "undefined" && window.localStorage
+        ? JSON.parse(getMigratedItem(PROJECTS_STORAGE_KEY) ?? "[]")
+        : []);
+      if (Array.isArray(listed)) {
+        const found = listed.find((p: RegisteredProject) => p?.workspaceId === workspaceId);
+        if (found?.repoRoot) return found.repoRoot;
       }
     } catch {
       // ignore
