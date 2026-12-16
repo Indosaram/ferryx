@@ -59,10 +59,7 @@ async fn create_child_thread(
     }
 }
 
-async fn get_thread_detail(
-    State(state): State<HttpState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn get_thread_detail(State(state): State<HttpState>, Path(id): Path<String>) -> Response {
     match supervisor_chat::get_thread_detail(&state.pool, &id).await {
         Ok(Some(detail)) => (StatusCode::OK, Json(detail)).into_response(),
         Ok(None) => err_response(StatusCode::NOT_FOUND, format!("thread not found: {id}")),
@@ -70,10 +67,7 @@ async fn get_thread_detail(
     }
 }
 
-async fn list_thread_events(
-    State(state): State<HttpState>,
-    Path(id): Path<String>,
-) -> Response {
+async fn list_thread_events(State(state): State<HttpState>, Path(id): Path<String>) -> Response {
     match sync::list_session_events(&state.pool, Some(&id), 0, 200).await {
         Ok(events) => (StatusCode::OK, Json(json!({ "events": events }))).into_response(),
         Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),

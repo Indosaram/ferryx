@@ -398,18 +398,26 @@ pub async fn run_op(
 ) -> Result<Value, RequestFailure> {
     match op {
         ChatOp::ListThreads { query } => {
-            let threads = super::list_threads(pool, &query).await.map_err(hub_failure)?;
+            let threads = super::list_threads(pool, &query)
+                .await
+                .map_err(hub_failure)?;
             Ok(json!({ "threads": threads }))
         }
-        ChatOp::CreateThread { input } => {
-            to_value(&super::create_thread(pool, input).await.map_err(hub_failure)?)
-        }
+        ChatOp::CreateThread { input } => to_value(
+            &super::create_thread(pool, input)
+                .await
+                .map_err(hub_failure)?,
+        ),
         ChatOp::CreateChildThread {
             parent_thread_id,
             mut input,
         } => {
             input.parent_thread_id = Some(parent_thread_id);
-            to_value(&super::create_thread(pool, input).await.map_err(hub_failure)?)
+            to_value(
+                &super::create_thread(pool, input)
+                    .await
+                    .map_err(hub_failure)?,
+            )
         }
         ChatOp::ThreadDetail { thread_id } => {
             match super::get_thread_detail(pool, &thread_id)
@@ -545,12 +553,28 @@ mod tests {
         for (raw, name, mutates) in [
             (json!({"op": "listThreads"}), "listThreads", false),
             (json!({"op": "listHarnesses"}), "listHarnesses", false),
-            (json!({"op": "discoverHarnesses"}), "discoverHarnesses", false),
+            (
+                json!({"op": "discoverHarnesses"}),
+                "discoverHarnesses",
+                false,
+            ),
             (json!({"op": "queryMemories"}), "queryMemories", false),
             (json!({"op": "outboxList"}), "outboxList", false),
-            (json!({"op": "outboxDiscard", "requestId": "r"}), "outboxDiscard", true),
-            (json!({"op": "forgetMemory", "memoryId": "m"}), "forgetMemory", true),
-            (json!({"op": "threadEvents", "threadId": "t"}), "threadEvents", false),
+            (
+                json!({"op": "outboxDiscard", "requestId": "r"}),
+                "outboxDiscard",
+                true,
+            ),
+            (
+                json!({"op": "forgetMemory", "memoryId": "m"}),
+                "forgetMemory",
+                true,
+            ),
+            (
+                json!({"op": "threadEvents", "threadId": "t"}),
+                "threadEvents",
+                false,
+            ),
         ] {
             let op: ChatOp = serde_json::from_value(raw).unwrap();
             assert_eq!(op.name(), name);
@@ -560,7 +584,10 @@ mod tests {
 
     #[test]
     fn callers_events_and_deferred_turns_have_their_wire_shapes() {
-        assert_eq!(serde_json::to_value(ChatCaller::Owner).unwrap(), json!({"kind": "owner"}));
+        assert_eq!(
+            serde_json::to_value(ChatCaller::Owner).unwrap(),
+            json!({"kind": "owner"})
+        );
         assert_eq!(
             serde_json::to_value(ChatCaller::PeerMachine("mach-b".into())).unwrap(),
             json!({"kind": "peerMachine", "machineId": "mach-b"})

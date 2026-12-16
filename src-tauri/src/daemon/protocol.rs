@@ -5163,7 +5163,10 @@ mod tests {
             value: serde_json::json!({"threads": []}),
         })
         .unwrap();
-        assert!(chat_ok.contains(r#""type":"supervisorChatOk""#), "{chat_ok}");
+        assert!(
+            chat_ok.contains(r#""type":"supervisorChatOk""#),
+            "{chat_ok}"
+        );
         let ok = DaemonResponse::SupervisorConverseV1Ok {
             value: serde_json::json!({"replayed": false}),
         };

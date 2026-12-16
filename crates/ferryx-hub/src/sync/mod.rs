@@ -43,7 +43,9 @@ impl MemoryScope {
             "all_projects" | "all-projects" | "global" => Ok(Self::AllProjects),
             "project" => Ok(Self::Project),
             "thread" => Ok(Self::Thread),
-            other => Err(HubError::message(format!("unsupported memory scope: {other}"))),
+            other => Err(HubError::message(format!(
+                "unsupported memory scope: {other}"
+            ))),
         }
     }
 }
@@ -119,7 +121,9 @@ impl MemoryStore {
     /// Opens (creating) the store at `path` and applies its own migrations.
     pub async fn open(path: &std::path::Path) -> Result<Self> {
         let _ = path;
-        Err(HubError::NotImplemented("MemoryStore::open (lane 4)".into()))
+        Err(HubError::NotImplemented(
+            "MemoryStore::open (lane 4)".into(),
+        ))
     }
 
     /// A store that lives only as long as the value (tests).
@@ -171,14 +175,21 @@ pub async fn apply_exchange(
     request: MemoryExchangeRequest,
 ) -> Result<MemoryExchangeResponse> {
     let _ = (store, request);
-    Err(HubError::NotImplemented("sync::apply_exchange (lane 4)".into()))
+    Err(HubError::NotImplemented(
+        "sync::apply_exchange (lane 4)".into(),
+    ))
 }
 
 /// Moves any rows left in `hub.sqlite`'s `synced_memories` into `store` (merge first, then
 /// delete there). Lane 4.
-pub async fn import_from_hub(hub_pool: &SqlitePool, store: &MemoryStore) -> Result<MemoryMergeResult> {
+pub async fn import_from_hub(
+    hub_pool: &SqlitePool,
+    store: &MemoryStore,
+) -> Result<MemoryMergeResult> {
     let _ = (hub_pool, store);
-    Err(HubError::NotImplemented("sync::import_from_hub (lane 4)".into()))
+    Err(HubError::NotImplemented(
+        "sync::import_from_hub (lane 4)".into(),
+    ))
 }
 
 /// One append-only synced session/thread event.
@@ -281,10 +292,9 @@ fn row_to_memory(row: MemoryRow) -> Result<SyncedMemory> {
 }
 
 async fn next_memory_revision(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<i64> {
-    let max_rev: i64 =
-        sqlx::query_scalar("SELECT COALESCE(MAX(revision), 0) FROM synced_memories")
-            .fetch_one(&mut **tx)
-            .await?;
+    let max_rev: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(revision), 0) FROM synced_memories")
+        .fetch_one(&mut **tx)
+        .await?;
     Ok(max_rev + 1)
 }
 
@@ -367,12 +377,11 @@ pub async fn put_memory(store: &MemoryStore, input: MemoryWriteInput) -> Result<
         .unwrap_or_else(|| format!("mem-{}", uuid::Uuid::new_v4()));
 
     let mut tx = pool.begin_write().await?;
-    let existing_user_edited: Option<i64> = sqlx::query_scalar(
-        "SELECT edited_by_user FROM synced_memories WHERE memory_id = ?",
-    )
-    .bind(&memory_id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let existing_user_edited: Option<i64> =
+        sqlx::query_scalar("SELECT edited_by_user FROM synced_memories WHERE memory_id = ?")
+            .bind(&memory_id)
+            .fetch_optional(&mut *tx)
+            .await?;
     if existing_user_edited == Some(1) && !input.edited_by_user {
         tx.rollback().await?;
         return Err(HubError::message(
@@ -468,7 +477,12 @@ pub async fn forget_memory(
 pub async fn query_memories(store: &MemoryStore, query: &MemoryQuery) -> Result<Vec<SyncedMemory>> {
     let pool = store.pool();
     let limit = query.limit.unwrap_or(50).clamp(1, 500) as i64;
-    let scope_filter = match query.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let scope_filter = match query
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => Some(MemoryScope::parse(raw)?.as_str().to_owned()),
         None => None,
     };
@@ -1077,7 +1091,9 @@ mod tests {
         assert_eq!(res2.skipped, 1);
 
         // Host A forgets the memory -> Host B merges tombstone and drops it from active search.
-        assert!(forget_memory(&memory_a, "mem-pref", "host-a").await.unwrap());
+        assert!(forget_memory(&memory_a, "mem-pref", "host-a")
+            .await
+            .unwrap());
         let tombstones = query_memories(
             &memory_a,
             &MemoryQuery {
@@ -1091,7 +1107,9 @@ mod tests {
         assert_eq!(tombstones.len(), 1);
         assert!(tombstones[0].deleted);
 
-        let res3 = merge_memories(&memory_b, "host-a", &tombstones).await.unwrap();
+        let res3 = merge_memories(&memory_b, "host-a", &tombstones)
+            .await
+            .unwrap();
         assert_eq!(res3.applied, 1);
         let active_on_b = query_memories(&memory_b, &MemoryQuery::default())
             .await

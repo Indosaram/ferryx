@@ -422,10 +422,7 @@ pub async fn list_threads(
 }
 
 /// Returns a thread with all its turns (including hydrated RuntimeStamps) and folded child threads.
-pub async fn get_thread_detail(
-    pool: &SqlitePool,
-    thread_id: &str,
-) -> Result<Option<ThreadDetail>> {
+pub async fn get_thread_detail(pool: &SqlitePool, thread_id: &str) -> Result<Option<ThreadDetail>> {
     let Some(thread) = get_thread(pool, thread_id).await? else {
         return Ok(None);
     };
@@ -462,13 +459,8 @@ pub async fn get_thread_detail(
     let turns: Vec<SupervisorTurn> = turn_rows
         .into_iter()
         .map(|row| {
-            let stamp = row
-                .5
-                .as_deref()
-                .and_then(|sid| stamp_map.get(sid))
-                .cloned();
-            let recalled_memory_ids: Vec<String> =
-                serde_json::from_str(&row.6).unwrap_or_default();
+            let stamp = row.5.as_deref().and_then(|sid| stamp_map.get(sid)).cloned();
+            let recalled_memory_ids: Vec<String> = serde_json::from_str(&row.6).unwrap_or_default();
             SupervisorTurn {
                 turn_id: row.0,
                 thread_id: row.1,
@@ -645,7 +637,8 @@ pub async fn send_turn(
         .iter()
         .map(|m| m.memory_id.clone())
         .collect();
-    let recalled_ids_json = serde_json::to_string(&recalled_ids).unwrap_or_else(|_| "[]".to_owned());
+    let recalled_ids_json =
+        serde_json::to_string(&recalled_ids).unwrap_or_else(|_| "[]".to_owned());
 
     let system_context = format_memory_context(&recalled_memories, input.system_context.as_deref());
     let assistant_turn_id = format!("turn-{}", uuid::Uuid::new_v4());
@@ -779,7 +772,9 @@ mod tests {
     }
 
     async fn test_memory() -> MemoryStore {
-        MemoryStore::in_memory().await.expect("open in-memory memory store")
+        MemoryStore::in_memory()
+            .await
+            .expect("open in-memory memory store")
     }
 
     #[tokio::test]
@@ -888,7 +883,10 @@ mod tests {
         )
         .await
         .expect("create child thread");
-        assert_eq!(child.parent_thread_id.as_deref(), Some(parent.thread_id.as_str()));
+        assert_eq!(
+            child.parent_thread_id.as_deref(),
+            Some(parent.thread_id.as_str())
+        );
         assert_eq!(child.project_binding.as_deref(), Some("repo:ferryx"));
 
         send_turn(

@@ -8,8 +8,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    delete_harness, get_harness, list_harnesses, list_runtime_stamps, upsert_harness,
-    HarnessUpsert,
+    delete_harness, get_harness, list_harnesses, list_runtime_stamps, upsert_harness, HarnessUpsert,
 };
 use crate::http::HttpState;
 
@@ -52,7 +51,11 @@ async fn get_one(State(state): State<HttpState>, UrlPath(id): UrlPath<String>) -
 
 async fn upsert(State(state): State<HttpState>, Json(input): Json<HarnessUpsert>) -> Response {
     match upsert_harness(&state.pool, input).await {
-        Ok(item) => (StatusCode::CREATED, Json(json!({ "harness": item.to_view() }))).into_response(),
+        Ok(item) => (
+            StatusCode::CREATED,
+            Json(json!({ "harness": item.to_view() })),
+        )
+            .into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": err.to_string() })),

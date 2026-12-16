@@ -58,7 +58,9 @@ impl HarnessKind {
             "cursor" => Ok(Self::Cursor),
             "acp" => Ok(Self::Acp),
             "custom" => Ok(Self::Custom),
-            other => Err(HubError::message(format!("unsupported harness kind: {other}"))),
+            other => Err(HubError::message(format!(
+                "unsupported harness kind: {other}"
+            ))),
         }
     }
 
@@ -99,7 +101,9 @@ impl PermissionMode {
             "auto" => Ok(Self::Auto),
             "plan" => Ok(Self::Plan),
             "full_access" | "full-access" => Ok(Self::FullAccess),
-            other => Err(HubError::message(format!("unsupported permission mode: {other}"))),
+            other => Err(HubError::message(format!(
+                "unsupported permission mode: {other}"
+            ))),
         }
     }
 }
@@ -155,9 +159,11 @@ impl HarnessProfile {
             .byok_env_var
             .clone()
             .or_else(|| self.kind.default_byok_env_var().map(str::to_owned));
-        let configured = env_var
-            .as_deref()
-            .is_some_and(|var| std::env::var(var).ok().is_some_and(|v| !v.trim().is_empty()));
+        let configured = env_var.as_deref().is_some_and(|var| {
+            std::env::var(var)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        });
         HarnessView {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -667,10 +673,7 @@ async fn execute_cli_subprocess(
                 out = out.replace("{model}", model.unwrap_or("default"));
             }
             if out.contains("{workspace}") {
-                out = out.replace(
-                    "{workspace}",
-                    req.workspace_path.as_deref().unwrap_or("."),
-                );
+                out = out.replace("{workspace}", req.workspace_path.as_deref().unwrap_or("."));
             }
             out
         })
@@ -705,9 +708,9 @@ async fn execute_cli_subprocess(
         }
     }
 
-    let mut child = cmd.spawn().map_err(|e| {
-        HubError::message(format!("spawn harness '{}': {e}", profile.command))
-    })?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| HubError::message(format!("spawn harness '{}': {e}", profile.command)))?;
 
     if !uses_prompt_placeholder {
         if let Some(mut stdin) = child.stdin.take() {
@@ -844,12 +847,17 @@ mod tests {
         .unwrap();
 
         assert_eq!(out.exit_code, 0);
-        assert_eq!(out.reply, "model=claude-opus-4-6 mode=auto body=hello supervisor");
+        assert_eq!(
+            out.reply,
+            "model=claude-opus-4-6 mode=auto body=hello supervisor"
+        );
         assert_eq!(out.stamp.harness_id, "echo-harness");
         assert_eq!(out.stamp.host_id, "mac-studio");
         assert_eq!(out.stamp.permission_mode, PermissionMode::Auto);
 
-        let stamps = list_runtime_stamps(&pool, Some("thread-1"), 10).await.unwrap();
+        let stamps = list_runtime_stamps(&pool, Some("thread-1"), 10)
+            .await
+            .unwrap();
         assert_eq!(stamps.len(), 1);
         assert_eq!(stamps[0].stamp_id, out.stamp.stamp_id);
     }

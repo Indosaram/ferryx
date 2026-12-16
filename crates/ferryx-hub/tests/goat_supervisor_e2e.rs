@@ -214,12 +214,13 @@ async fn live_tcp_curl_end_to_end_goat_supervisor() {
     assert!(r7.starts_with("HTTP/1.1 200"));
     assert!(r7.contains("e2e-byo-sh"));
 
-    let r8 = run_curl(&[&format!(
-        "{base}/api/supervisor/chat/threads/{tid}/events"
-    )]);
+    let r8 = run_curl(&[&format!("{base}/api/supervisor/chat/threads/{tid}/events")]);
     record("GET /api/supervisor/chat/threads/{id}/events", &r8);
     assert!(r8.starts_with("HTTP/1.1 200"));
-    let evts = json_body(&r8)["events"].as_array().cloned().unwrap_or_default();
+    let evts = json_body(&r8)["events"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     assert_eq!(evts.len(), 2);
 
     // 8. The standalone page is gone: GET /supervisor is 404.

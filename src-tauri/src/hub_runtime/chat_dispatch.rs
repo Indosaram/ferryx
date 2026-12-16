@@ -51,7 +51,10 @@ mod tests {
             .run(ChatOp::ListHarnesses {}, ChatCaller::Owner)
             .await
             .unwrap_err();
-        assert_eq!(failure.code, ferryx_hub::supervisor_chat::ops::NOT_IMPLEMENTED);
+        assert_eq!(
+            failure.code,
+            ferryx_hub::supervisor_chat::ops::NOT_IMPLEMENTED
+        );
         assert_eq!(failure.status, 501);
     }
 }

@@ -90,7 +90,10 @@ pub fn router(pool: SqlitePool, memory: crate::sync::MemoryStore, web_root: Path
             crate::lanes::lifecycle_api::router(),
         )
         .nest("/api/supervisor", crate::harness::api::router())
-        .nest("/api/supervisor/chat", crate::supervisor_chat::api::router())
+        .nest(
+            "/api/supervisor/chat",
+            crate::supervisor_chat::api::router(),
+        )
         .nest("/api/sync", crate::sync::api::router())
         .fallback(static_or_missing)
         .layer(axum::middleware::from_fn(api::validate_host_and_origin))

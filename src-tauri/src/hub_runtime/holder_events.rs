@@ -271,7 +271,10 @@ pub(crate) fn relayed(names: &HolderNames, frame: &str) -> Option<(&'static str,
             .get_mut("payload")
             .map(Value::take)
             .unwrap_or(Value::Null);
-        return Some((ferryx_hub::supervisor_chat::ops::SUPERVISOR_CHAT_EVENT, payload));
+        return Some((
+            ferryx_hub::supervisor_chat::ops::SUPERVISOR_CHAT_EVENT,
+            payload,
+        ));
     }
     if !kind.starts_with("panel.") {
         return None;

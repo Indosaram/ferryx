@@ -747,7 +747,10 @@ mod tests {
 
     #[test]
     fn a_chat_push_opens_its_thread_with_the_id_percent_encoded() {
-        assert_eq!(supervisor_chat_deep_link("thr-123"), "/?panel=chat&thread=thr-123");
+        assert_eq!(
+            supervisor_chat_deep_link("thr-123"),
+            "/?panel=chat&thread=thr-123"
+        );
         assert_eq!(
             supervisor_chat_deep_link("thr a/b"),
             "/?panel=chat&thread=thr+a%2Fb"
