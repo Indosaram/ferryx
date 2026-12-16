@@ -4401,13 +4401,7 @@ pub const SERVICE_ROLLBACK_REFUSED: &str = "ROLLBACK_REFUSED";
 /// nothing. A success reports which generation now holds the login launch; it never starts, stops or
 /// restarts a daemon, so a running daemon keeps serving every session it already owns.
 fn rollback_service(version: &str) -> Result<ServiceReport, UpCliError> {
-    let executable = std::env::current_exe().map_err(|error| {
-        UpCliError::other(
-            "CLI_RUNTIME_FAILED",
-            format!("cannot resolve the current executable: {error}"),
-        )
-    })?;
-    match crate::daemon::rollback::run_rollback(version, None, &executable) {
+    match crate::daemon::rollback::run_rollback(version, None) {
         Ok((decision, changed)) => Ok(ServiceReport {
             supervised: true,
             backend: native_service_backend(),
@@ -4415,10 +4409,9 @@ fn rollback_service(version: &str) -> Result<ServiceReport, UpCliError> {
             linger: None,
             pid: None,
             reason: Some(format!(
-                "rolled the daemon back to {} (keeper-capable: {}, keeper sessions: {}); {}; the\x20
-                 next daemon start uses the target build and any running daemon was left serving",
+                "rolled the daemon back to {} (keeper sessions: {}); {}; the next daemon start\x20
+                 uses the target build and any running daemon was left serving",
                 decision.target_version,
-                decision.supports_keeper,
                 decision.keeper_owned,
                 if changed {
                     "the login launch moved to that generation"

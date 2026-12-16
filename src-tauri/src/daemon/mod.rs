@@ -23,12 +23,15 @@ pub mod handover_socket;
 pub mod handover_transaction;
 #[cfg(unix)]
 pub mod handover_wire;
+// Moves every PTY a running keeper still owns into this daemon over the keeper's SCM_RIGHTS handoff,
+// then stops the keeper's job once it owns nothing. The keeper is no longer installed; this is how
+// its sessions survive it.
+#[cfg(unix)]
+pub mod keeper_adopt;
 pub mod keeper_client;
-// Independent macOS LaunchAgent for the PTY keeper: its own label, its own log files, and its own
-// generation directory under `~/.ferryx/keeper/<version>/` so replacing the app bundle never
-// replaces the process that owns the masters. `launchctl` service ownership does not exist off
-// macOS, and the keeper itself is introduced on macOS first, so the module stays behind the gate
-// instead of pretending to manage a service it cannot.
+// The PTY keeper's macOS LaunchAgent: label and plist resolution, the job rendering the real-keeper
+// acceptance harness still uses, and the job stop (plist delete, `launchctl bootout`, wait for the
+// pid to exit, delete the generations) that follows a complete adoption.
 #[cfg(target_os = "macos")]
 pub mod keeper_launchd;
 // Production keeper integration: durable per-session ownership, the enable/disable and rollback
@@ -61,10 +64,9 @@ pub mod qa_build_salt;
 pub mod resource_usage;
 // Heavy/quiet workload windows: the daemon semaphore behind `ferryx-cli run --window`.
 pub mod workload_window;
-// The production daemon rollback: the plan's rule that a build without keeper support cannot become
-// the running daemon while any keeper-owned session lives, refusing with the typed count, plus the
-// plist-only switch that a successful rollback performs. `service rollback` reaches this, and nothing
-// here signals, stops or restarts a running daemon.
+// The production daemon rollback: refused while any keeper-owned session lives (a session the daemon
+// could not adopt), with the typed count, plus the plist-only switch that a successful rollback
+// performs. `service rollback` reaches this, and nothing here signals, stops or restarts a daemon.
 pub mod rollback;
 // Immutable generation-keyed copies of the daemon runtime outside the GUI install; the OS job of
 // each generation runs its own copy, so replacing or moving the app never changes a live daemon.

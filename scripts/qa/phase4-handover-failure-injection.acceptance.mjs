@@ -58,8 +58,8 @@
  *     [--keeper-binary crates/ferryx-ptykeeper/target/release/ferryx-ptykeeper] \
  *     [--case <id>]... [--root <dir>] [--keep] [--json] [--allow-partial]
  *
- * Exit codes: 0 exactly the gate's five cases ran and all passed; 1 at least one failed or was
- * blocked, or the selection was not exactly those five; 2 usage error, coverage drift, or an
+ * Exit codes: 0 exactly the gate's four cases ran and all passed; 1 at least one failed or was
+ * blocked, or the selection was not exactly those four; 2 usage error, coverage drift, or an
  * isolation refusal - all raised before the first process is spawned.
  */
 
@@ -72,8 +72,6 @@ import { homedir, tmpdir, userInfo } from 'node:os';
 import net from 'node:net';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-
-import { KEEPER_BINARY_NAME, isBundledDaemon, keeperPayloadDirFor, stageAppBundle } from '../lib/keeper-bundle.mjs';
 
 /** This checkout, so the default binary locations are this tree's targets. */
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -138,7 +136,6 @@ const GATE_REQUIRED_CASES = Object.freeze([
   'b-successor-dies-after-decision',
   'c-predecessor-dies-before-decision-direct',
   'c-keeper-owned-session-survives-predecessor-death',
-  'c-keeper-session-adopted-by-daemon',
 ]);
 /** `logging.rs::logs_dir`: `<FERRYX_DATA_DIR>/logs/daemon.log`, inside this run's owned root. */
 const DAEMON_LOG_NAME = 'daemon.log';
@@ -184,8 +181,6 @@ const GAP = Object.freeze({
     'the isolated daemon log cannot be subscribed to, so the accounting warning cannot be ordered against the decision that should have emitted it',
   ACCOUNTING_BARRIER_ABSENT:
     'a decision record carrying every field owes no warning, and absence is only assertable after a log record the daemon emits strictly past the decision',
-  KEEPER_DAEMON_ADOPTION_ABSENT:
-    'the daemon spawned a session through its own PTY manager and the keeper never listed it, so no spawn reached the keeper: either the startup pass did not activate keeper ownership, or the spawn path does not consult the routing flag. The payload gate is reported separately (`keeper_startup::ensure_keeper` derives its payload from current_exe() through bundle_keeper_dir()), and this harness stages the daemon into Contents/MacOS with Contents/Resources/keeper, so a payload refusal here would name the staged path the daemon actually ran from',
 });
 
 const FAIL = Object.freeze({
@@ -314,9 +309,6 @@ function planPaths(root) {
     sessionDir: join(root, 'sess'),
     keeperDir: join(root, 'kpr'),
     relayDir: join(root, 'relay'),
-    // The staged app bundle this case's daemon runs from. Inside the case root, so the isolation
-    // contract covers the executable as well as the runtime it is given.
-    appDir: join(root, 'app'),
     // `write_keeper_launchd_plist` creates `$HOME/Library/Logs/Ferryx`; an inherited real `HOME`
     // would put that outside the fixture the moment the install pass runs.
     homeDir: join(root, 'home'),
@@ -378,7 +370,6 @@ function assertIsolation(paths) {
     ['FERRYX_DAEMON_PLIST_PATH', paths.daemonPlistPath],
     ['FERRYX_PTY_KEEPER_PLIST_PATH', paths.keeperPlistPath],
     ['HOME', paths.homeDir],
-    ['staged app bundle', paths.appDir],
   ]) {
     requireOwned(label, dir);
   }
@@ -1821,71 +1812,6 @@ async function accountingSnapshot(evidence, dataDir) {
 }
 
 /**
- * What the isolated daemon said about its keeper startup pass, read from the log it wrote.
- *
- * The gap below is only honest if it names the observed cause rather than a remembered one, so the
- * line the daemon emitted at startup travels with the gap.
- */
-async function keeperStartupEvidence(ctx) {
-  const log = await ctx.evidence.daemonLogRecords(ctx.paths.dataDir);
-  const lines = String(log.text ?? '').split('\n');
-  const startupLine = lines.find((line) => /keeper startup pass/.test(line)) ?? null;
-  const keeperLines = lines.filter((line) => /keeper/i.test(line)).slice(-20);
-  return { startupLine, keeperLines, logs: log.paths };
-}
-
-/**
- * Stages this case's daemon into a minimal macOS app bundle, and returns the executable to run.
- *
- * `keeper_startup::ensure_keeper` -> `bundle_keeper_dir(current_exe())` reads the executable's own
- * path: the parent must be named `MacOS` and the payload `../Resources/keeper/ferryx-ptykeeper` must
- * exist. There is no environment override, so a `cargo` output answers `PayloadAbsent`,
- * `start_production` aborts, the new-session routing flag is never written, and no session this run
- * creates can ever be keeper-owned -- which is precisely the fact the adoption case measures. Staging
- * the real bytes into the shipped layout is what turns that case from a reported gap into a
- * measurement.
- *
- * The bundle goes inside the case root so the isolation contract covers the executable too, and a
- * path that is already a bundle is returned untouched.
- */
-async function stageCaseDaemon(paths, binaries) {
-  const requested = binaries.daemonBinary;
-  if (!requested) return null;
-  // Only macOS compiles the keeper at all (`daemon/mod.rs` gates the module), so staging elsewhere
-  // would change where the daemon runs from without enabling anything.
-  if (process.platform !== 'darwin') return requested;
-  if (!binaries.keeperBinary) return requested;
-  if (isBundledDaemon({ daemonPath: requested })) return requested;
-  const staged = stageAppBundle({
-    appPath: join(paths.appDir, 'Ferryx.app'),
-    daemonBinary: requested,
-    keeperBinary: binaries.keeperBinary,
-    sourceDir: REPO_ROOT,
-    triples: [],
-  });
-  return staged.daemon;
-}
-
-/**
- * The keeper payload a daemon at `daemonBinary` would derive, mirroring
- * `keeper_startup::bundle_keeper_dir`: `<exe dir>/../Resources/keeper` and only when the executable's
- * own directory is named `Contents/MacOS`.
- *
- * This is what decides whether adoption is reachable at all, so the adoption case reports the
- * computed answer instead of asserting a cause it never checked. It shares `keeperPayloadDirFor` with
- * the staging code above, so the reported layout and the staged layout cannot disagree.
- */
-function bundleKeeperPayload(daemonBinary) {
-  const payload = keeperPayloadDirFor(daemonBinary);
-  return {
-    daemonBinary,
-    bundleLayout: payload !== null,
-    payloadDir: payload,
-    payloadBinary: payload === null ? null : join(payload, KEEPER_BINARY_NAME),
-  };
-}
-
-/**
  * Keeps the decision record byte-for-byte. The record is the primary evidence for every accounting
  * claim, so the run stores the bytes the product wrote beside the run rather than only the fields
  * this harness parsed out of them.
@@ -2023,7 +1949,6 @@ class Context {
       pid: process.pid,
       handoverFrom: options?.handoverFrom ?? null,
       executable: this.binaries.daemonBinary,
-      bundled: this.paths.appDir !== undefined && isUnder(this.paths.appDir, this.binaries.daemonBinary),
     });
     const client = await until(`${role} daemon handshake`, 60_000, async () => {
       if (process.spawnError) {
@@ -3228,9 +3153,7 @@ defineCase(
       throw fail(FAIL.SERVE_PROOF_MISSING, `a fresh daemon accepted a write to ${directFixture.sessionId} without a PTY`);
     }
     // Recorded, not asserted: whether a fresh daemon also lists the keeper-owned session is a fact
-    // about the adoption path this build may or may not have. If it adopts, the keeper half's
-    // "recoverable" claim only gets stronger, and `c-keeper-session-adopted-by-daemon` is the case
-    // that owns that verdict - failing here would contradict it.
+    // about the adoption path, which `daemon::keeper_adopt` owns and tests against a real keeper.
     const adoptedKeeper = recovered.filter((entry) => entry.backendId === keeperFixture.sessionId);
     await ctx.evidence.record({
       step: 'c-keeper-recovery-daemon-view',
@@ -3318,80 +3241,6 @@ defineCase(
 );
 
 /**
- * Plan rev5 (c), the recovery seam itself: can a daemon adopt a session the keeper owns?
- *
- * Measured, not assumed. The daemon spawns a session and the case asks the keeper whether it owns it.
- * If it does not, there is no keeper-owned session for any daemon to adopt, and the plan's recovery
- * requirement has no implementation to exercise - which is a typed gap, never a pass.
- */
-defineCase(
-  'c-keeper-session-adopted-by-daemon',
-  'a daemon adopts a keeper-owned session across a predecessor death, or the missing adoption path is reported as a typed gap',
-  ['daemon', 'keeper'],
-  async (ctx) => {
-    const keeper = ctx.keeper;
-    const fixture = await spawnFixture(ctx, ctx.daemon);
-    const owned = (await keeper.ownership()).filter((entry) => entry.sessionId === fixture.sessionId);
-    await ctx.evidence.record({
-      step: 'keeper-adoption-measured',
-      sessionId: fixture.sessionId,
-      childPid: fixture.pid,
-      keeperOwnsSession: owned.length > 0,
-      keeperOwnership: owned,
-    });
-    if (owned.length === 0) {
-      const listed = (await keeper.ownership()).map((entry) => entry.sessionId);
-      const startup = await keeperStartupEvidence(ctx);
-      // Whether adoption was even reachable is computed from the binary this run was given, not
-      // assumed: `ensure_keeper` only ever looks in a bundle payload.
-      const bundle = bundleKeeperPayload(ctx.binaries.daemonBinary);
-      const payloadPresent = bundle.payloadBinary ? await exists(bundle.payloadBinary) : false;
-      await ctx.evidence.record({
-        step: 'keeper-adoption-gap',
-        sessionId: fixture.sessionId,
-        childPid: fixture.pid,
-        keeperOwnership: listed,
-        bundle: { ...bundle, payloadPresent },
-        ...startup,
-      });
-      throw gap(
-        GAP.KEEPER_DAEMON_ADOPTION_ABSENT,
-        `the daemon spawned ${fixture.sessionId} (pid ${fixture.pid}) through its own PTY manager and the keeper lists ${JSON.stringify(
-          listed,
-        )}. The daemon ran from ${bundle.daemonBinary} (bundle layout: ${bundle.bundleLayout ? 'Contents/MacOS' : 'not a bundle'}, payload ${bundle.payloadBinary ?? 'none'}, payload present: ${payloadPresent}), so the payload gate \`ensure_keeper\` -> \`bundle_keeper_dir(current_exe())\` was ${payloadPresent ? 'satisfied and the pass still did not activate keeper ownership' : 'closed, and that is the gap'}. The daemon's own startup line: ${startup.startupLine ?? 'none'}`,
-      );
-    }
-
-    // The adoption path exists: a real predecessor death must leave the successor able to adopt.
-    const predecessor = ctx.daemon.process;
-    await predecessor.kill('SIGKILL');
-    const recovery = await ctx.startDaemon({ role: 'recovery' });
-    const listed = await recovery.liveSessions();
-    const adopted = listed.filter((entry) => entry.backendId === fixture.sessionId);
-    if (adopted.length !== 1) {
-      throw fail(
-        FAIL.ADOPTION_WITHOUT_DECISION,
-        `the keeper owned ${fixture.sessionId} but a fresh daemon lists ${JSON.stringify(adopted)} for it`,
-      );
-    }
-    if (Number(adopted[0].localChildPid) !== fixture.pid) {
-      throw fail(
-        FAIL.IDENTITY_MISMATCH,
-        `the adopted entry serves pid ${adopted[0].localChildPid}, the keeper spawned ${fixture.pid}`,
-      );
-    }
-    const served = await proveServing(ctx, fixture.sessionId, randomUUID());
-    return {
-      sessionId: fixture.sessionId,
-      childPid: fixture.pid,
-      predecessorPid: predecessor.pid,
-      adopted: adopted[0],
-      serveProofReplies: served.replyBytes,
-    };
-  },
-);
-
-/**
  * The isolation contract, exercised as a mutation matrix: every guard must be reachable and must fire
  * on the mutation that violates it. This case spawns nothing and creates nothing - it is pure path
  * arithmetic - so it runs even when no binary exists.
@@ -3455,12 +3304,6 @@ defineCase(
           // Once the keeper install pass runs, `write_keeper_launchd_plist` creates
           // `$HOME/Library/Logs/Ferryx`, so an inherited home is a write outside the fixture.
           paths.homeDir = homedir();
-        },
-      },
-      {
-        name: 'staged-bundle-outside-root',
-        mutate: (paths) => {
-          paths.appDir = join(tmpdir(), `fx4-app-${randomUUID()}`);
         },
       },
       {
@@ -3553,9 +3396,8 @@ Cases map to plan rev 5 lines 248-263:
   (b) b-successor-dies-after-decision
   (c) c-predecessor-dies-before-decision-direct
       c-keeper-owned-session-survives-predecessor-death
-      c-keeper-session-adopted-by-daemon
 isolation-guard is the harness's own contract check and spawns nothing. With no --case, the default
-selection is the five gate cases, not the whole table: the gate runs and counts exactly those five.
+selection is the four gate cases, not the whole table: the gate runs and counts exactly those four.
 
 Options:
   --daemon-binary <path>   ferryx daemon to run (default: FERRYX_DAEMON_BIN, then the src-tauri target)
@@ -3565,7 +3407,7 @@ Options:
   --list                   list case ids and exit
   --keep                   keep the root even when every case passes
   --json                   print the summary as JSON
-  --allow-partial          run a selection that is not exactly the plan gate's five cases (debugging
+  --allow-partial          run a selection that is not exactly the plan gate's four cases (debugging
                            only; the run then reports NOT ACCEPTED and never exits 0)
   -h, --help               print this text
 
@@ -3634,7 +3476,7 @@ function parseArgs(argv) {
  * With no `--case`, the default is the gate set rather than the whole table: the documented bare
  * command has to be the thing the gate runs, and `isolation-guard` is a contract self-check that
  * spawns nothing, so including it by default would put six outcomes in front of a gate that requires
- * five. It stays selectable by name for a cheap pre-flight.
+ * four. It stays selectable by name for a cheap pre-flight.
  */
 function selectCases(options) {
   if (options.cases.length === 0) return CASES.filter((entry) => GATE_REQUIRED_CASES.includes(entry.id));
@@ -3813,18 +3655,13 @@ async function runCase(entry, index, options, root, evidence, binaries, prerequi
     paths.sessionDir,
     paths.keeperDir,
     paths.relayDir,
-    paths.appDir,
     paths.homeDir,
   ]) {
     await mkdir(dir, { recursive: true, mode: 0o700 });
   }
   await chmod(paths.relayDir, 0o700);
 
-  // The daemon runs from a staged bundle, not from the `cargo` output. `binaries.daemonBinary` keeps
-  // naming the build the operator supplied; every spawn below uses the staged executable.
-  const caseBinaries = { ...binaries, daemonBinary: (await stageCaseDaemon(paths, binaries)) ?? binaries.daemonBinary };
-
-  const ctx = new Context(options, paths, evidence, caseBinaries);
+  const ctx = new Context(options, paths, evidence, binaries);
   const started = Date.now();
   let outcome;
   try {
@@ -3917,7 +3754,7 @@ function render(outcomes, summary, binaries) {
   if (summary.gate?.missing?.length > 0) {
     lines.push(`NOT ACCEPTED: the selection omits ${summary.gate.missing.join(', ')}`);
   } else if (summary.gate?.extra?.length > 0) {
-    // Not a defect in the cases: the gate plans exactly five ids and rejects any other count, so an
+    // Not a defect in the cases: the gate plans exactly four ids and rejects any other count, so an
     // extra case makes the outcome a sweep rather than a gate result.
     lines.push(`NOT ACCEPTED: the selection adds ${summary.gate.extra.join(', ')}, which the gate does not run`);
   } else if (!summary.accepted) {
@@ -3970,7 +3807,6 @@ function coverage() {
       cases: [
         'c-predecessor-dies-before-decision-direct',
         'c-keeper-owned-session-survives-predecessor-death',
-        'c-keeper-session-adopted-by-daemon',
       ],
       asserts: [
         'direct half: the predecessor really serves the session before the kill (attach, then a marker only a live child can print)',
@@ -3978,13 +3814,10 @@ function coverage() {
         'direct half: the canonical socket refuses; the direct-owned PTY child is gone',
         'direct half: a fresh daemon adopts nothing, and refuses attach and write for the dead session',
         'keeper half: the direct-owned PTY child is gone while the keeper-owned child is still alive',
-        'keeper half: a fresh daemon does not list the dead direct session and refuses attach and write for it (whether it also lists the keeper-owned session is recorded, not asserted: that verdict belongs to c-keeper-session-adopted-by-daemon)',
+        'keeper half: a fresh daemon does not list the dead direct session and refuses attach and write for it (whether it also lists the keeper-owned session is recorded, not asserted)',
         'keeper half: the keeper still lists the session once, with the pid and OS start time it spawned',
         'keeper half: a post-death attach replays the written marker and advances the head past the pre-death head',
-        'adoption half: a daemon whose binary carries a bundle keeper payload routes the fixture to the keeper, and a fresh daemon after the predecessor death lists exactly that session with the keeper-spawned pid and serves it',
       ],
-      typedGap:
-        'c-keeper-session-adopted-by-daemon: keeper ownership only activates after keeper_startup::ensure_keeper derives a payload from current_exe() via bundle_keeper_dir(), which needs Contents/MacOS/<exe> and Contents/Resources/keeper. A cargo target binary has neither, so this case reports the computed bundle answer and blocks instead of passing; the release gate supplies the shipped bundle daemon and reaches it',
     },
     'harness-contract': {
       cases: ['isolation-guard'],

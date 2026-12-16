@@ -30,20 +30,19 @@ import {
   PHASE3_REQUIRED_CASES,
   PHASE4_REQUIRED_CASES,
   PLAN_SOAK,
+  RETIRED_KEEPER_MEMBERS,
   candidateDigestOf,
   canonicalJson,
   cargoTestNamed,
-  evaluateBundleSeal,
   evaluateCargoStep,
   evaluateGate,
   evaluateHarnessStep,
   evaluateCandidateSnapshot,
   evaluateHostConsistency,
-  evaluateKeeperPayload,
   evaluateProcedureDocs,
   evaluateP99Evidence,
   evaluatePhase0Evidence,
-  evaluateRollbackFloor,
+  evaluateRetiredKeeperPayload,
   evaluateSoakAdvisory,
   evaluateSoakEvidence,
   evaluateSoakSamples,
@@ -94,10 +93,10 @@ test('a harness that exits 0 while reporting a blocked case is rejected', () => 
 });
 
 test('a blocked count with accepted:false and exit 0 is rejected on the count alone', () => {
-  const requiredCases = ['mixed-ownership-drain'];
+  const requiredCases = ['rollback-refusal-names-keeper-count'];
   const summary = {
     summary: { total: 1, passed: 0, failed: 0, blocked: 1, accepted: false },
-    outcomes: [{ id: 'mixed-ownership-drain', outcome: 'blocked', gap: 'NO_BINARIES' }],
+    outcomes: [{ id: 'rollback-refusal-names-keeper-count', outcome: 'blocked', gap: 'NO_BINARIES' }],
   };
   const evaluated = evaluateHarnessStep({ id: 'phase3-crash-survival', exitCode: 0, summary, requiredCases });
   assert.equal(evaluated.status, 'fail');
@@ -430,225 +429,20 @@ test('phase 0 refuses evidence whose binary is not the packaged binary', () => {
 });
 
 // ---------------------------------------------------------------------------------------------
-// packaging: shipped keeper payload and rollback floor
+// packaging: the retired keeper payload must not ship
 // ---------------------------------------------------------------------------------------------
 
-test('a packaged keeper whose manifest digest matches its bytes passes', () => {
-  const keeperBytes = Buffer.from('#!/bin/sh\nexit 0\n');
-  const manifest = { schema: 'ferryx-keeper-bundle/v1', version: '2026.1113.2', sha256: sha256Hex(keeperBytes), bytes: keeperBytes.length };
-  const evaluated = evaluateKeeperPayload({ manifest, keeperBytes });
+test('a packaged app without the retired keeper payload passes', () => {
+  const evaluated = evaluateRetiredKeeperPayload({ present: [] });
   assert.equal(evaluated.status, 'pass');
   assert.deepEqual(evaluated.problems, []);
 });
 
-test('a keeper re-signed after refreshKeeperDigest is refused on the digest', () => {
-  // This is the signing-order hazard: `keeper.json` was refreshed, then finalize re-signed the keeper,
-  // so the shipped manifest describes bytes that no longer exist.
-  const shipped = Buffer.from('refreshed-then-resigned');
-  const manifest = { schema: 'ferryx-keeper-bundle/v1', version: '2026.1113.2', sha256: sha256Hex(Buffer.from('pre-sign')), bytes: shipped.length };
-  const evaluated = evaluateKeeperPayload({ manifest, keeperBytes: shipped });
+test('a packaged app that still carries the keeper is refused, one problem per member', () => {
+  const evaluated = evaluateRetiredKeeperPayload({ present: RETIRED_KEEPER_MEMBERS.slice(0, 2) });
   assert.equal(evaluated.status, 'fail');
-  assert.ok(codesOf(evaluated).includes('GATE_KEEPER_DIGEST_MISMATCH'));
-});
-
-test('a keeper that is absent from the packaged bundle is refused', () => {
-  const evaluated = evaluateKeeperPayload({
-    manifest: { schema: 'ferryx-keeper-bundle/v1', version: '1.0.0', sha256: sha256Hex(Buffer.alloc(0)), bytes: 0 },
-    keeperBytes: null,
-  });
-  assert.equal(evaluated.status, 'fail');
-  assert.ok(codesOf(evaluated).includes('GATE_KEEPER_BINARY_MISSING'));
-});
-
-test('a rollback floor that differs between bundle and release page is refused', () => {
-  const bundle = { keeper: { oldestSafeRollbackVersion: '2026.1113.1' } };
-  const published = { keeper: { oldestSafeRollbackVersion: '2026.1113.2' } };
-  const evaluated = evaluateRollbackFloor({ bundleManifest: bundle, publishedManifest: published });
-  assert.equal(evaluated.status, 'fail');
-  assert.ok(codesOf(evaluated).includes('GATE_FLOOR_MISMATCH'));
-});
-
-test('one shipped floor on both documents passes', () => {
-  const doc = { keeper: { oldestSafeRollbackVersion: '2026.1113.1' } };
-  const evaluated = evaluateRollbackFloor({ bundleManifest: doc, publishedManifest: doc });
-  assert.equal(evaluated.status, 'pass');
-});
-
-// ---------------------------------------------------------------------------------------------
-// bundle seal
-//
-// The seal is read from the shipped archive's own `_CodeSignature/CodeResources`, and only the keeper
-// is checked against it. Apple records the main executable's hash in the CodeDirectory, not in this
-// resource seal: every real bundle on the authoring Mac (2026.1025.4, 2026.1026.1, 2026.1027.6) lists
-// `MacOS/ferryx-cli` (and, in bundles built before the `server` feature gate, `-account` and
-// `-relay`) - nested code - and never `MacOS/ferryx`. A check that
-// demanded it could never pass on an honest build, so the daemon is bound to the candidate by
-// `buildCandidate`'s digest comparison instead. These pin both halves.
-// ---------------------------------------------------------------------------------------------
-
-/**
- * A CodeResources document shaped exactly like the ones `codesign` writes.
- *
- * Two details are load-bearing and a tidier fixture would hide the bug this pins:
- *
- *  - every digest sits on its own indented line inside `<data>`. A pattern capturing
- *    `([A-Za-z0-9+/=]+)` between the tags matches ZERO entries of a real file for that reason alone.
- *  - `files` holds a bare `<data>` (SHA-1), while `files2` holds `<dict><key>hash2</key><data>`
- *    (SHA-256), or a `cdhash`/`requirement` pair for nested code. The `rules` section carries regex
- *    patterns such as `^Resources/` that are not sealed paths at all.
- */
-function codeResourcesFor(entries, { rules = ['^Resources/'] } = {}) {
-  const tab = (depth) => '\t'.repeat(depth);
-  const digest = (depth, value) => `${tab(depth)}<data>\n${tab(depth + 1)}${value}\n${tab(depth)}</data>`;
-  const files = entries
-    .filter((entry) => entry.sha1)
-    .map((entry) => `${tab(2)}<key>${entry.path}</key>\n${digest(2, entry.sha1)}`)
-    .join('\n');
-  // Each entry is a <dict> holding either `hash2` (SHA-256), or `cdhash` for nested code. An entry
-  // with neither is not a sealed file and gets no files2 record, exactly as codesign writes it.
-  const files2 = entries
-    .filter((entry) => entry.sha256 || entry.cdhash)
-    .map((entry) => {
-      const body = entry.sha256
-        ? `${tab(3)}<key>hash2</key>\n${digest(3, entry.sha256)}`
-        : `${tab(3)}<key>cdhash</key>\n${digest(3, entry.cdhash)}`;
-      return `${tab(2)}<key>${entry.path}</key>\n${tab(2)}<dict>\n${body}\n${tab(2)}</dict>`;
-    })
-    .join('\n');
-  const ruleBody = rules
-    .map((pattern) => `${tab(2)}<key>${pattern}</key>\n${tab(2)}<dict>\n${tab(3)}<key>weight</key>\n${tab(3)}<real>20</real>\n${tab(2)}</dict>`)
-    .join('\n');
-  return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-    '<plist version="1.0">',
-    '<dict>',
-    `${tab(1)}<key>files</key>`,
-    `${tab(1)}<dict>`,
-    files,
-    `${tab(1)}</dict>`,
-    `${tab(1)}<key>files2</key>`,
-    `${tab(1)}<dict>`,
-    files2,
-    `${tab(1)}</dict>`,
-    `${tab(1)}<key>rules</key>`,
-    `${tab(1)}<dict>`,
-    ruleBody,
-    `${tab(1)}</dict>`,
-    `${tab(1)}<key>rules2</key>`,
-    `${tab(1)}<dict>`,
-    ruleBody,
-    `${tab(1)}</dict>`,
-    '</dict>',
-    '</plist>',
-    '',
-  ].join('\n');
-}
-
-/** The two digests codesign records for one loose file: `files` SHA-1 and `files2` `hash2` SHA-256. */
-function sealedEntry(path, bytes, { sha1 = true, sha256 = true } = {}) {
-  return {
-    path,
-    sha1: sha1 ? createHash('sha1').update(bytes).digest('base64') : null,
-    sha256: sha256 ? createHash('sha256').update(bytes).digest('base64') : null,
-  };
-}
-
-// The regression this exists for: measured against a real sealed bundle the old single-line pattern
-// found 0 entries, so every release failed GATE_SEAL_NOT_LISTED no matter what the build did.
-test('a multi-line <data> digest is found: the shape codesign actually writes', () => {
-  const keeperBytes = Buffer.from('#!/bin/sh\nexec ferryx-ptykeeper\n');
-  const seal = codeResourcesFor([
-    { path: 'Resources/helpers/manifest.json', sha1: 'Jm16oHfXfQv4UX1miszm4xK2oIc=' },
-    sealedEntry('Resources/keeper/ferryx-ptykeeper', keeperBytes),
-  ]);
-  // Guard the fixture itself: if it ever collapses back to one line this test stops proving anything.
-  assert.match(seal, /<data>\n\t+[A-Za-z0-9+/=]+\n\t+<\/data>/);
-  const evaluated = evaluateBundleSeal({ codeResourcesText: seal, keeperBytes });
-  assert.equal(evaluated.status, 'pass', JSON.stringify(evaluated.problems));
-  assert.equal(evaluated.observed.sealedEntries, 2);
-});
-
-test('the keeper is checked against files2 hash2, the SHA-256 the bundle seals', () => {
-  const keeperBytes = Buffer.from('keeper bytes');
-  const seal = codeResourcesFor([sealedEntry('Resources/keeper/ferryx-ptykeeper', keeperBytes)]);
-  const evaluated = evaluateBundleSeal({ codeResourcesText: seal, keeperBytes });
-  assert.equal(evaluated.status, 'pass', JSON.stringify(evaluated.problems));
-  assert.equal(
-    evaluated.observed.keeperDigest.sha256,
-    createHash('sha256').update(keeperBytes).digest('base64'),
-  );
-});
-
-test('a keeper sealed under Resources/keeper passes without a MacOS/ferryx entry', () => {
-  const keeperBytes = Buffer.from('#!/bin/sh\nexec ferryx-ptykeeper\n');
-  const seal = codeResourcesFor([
-    { path: 'Resources/helpers/manifest.json', sha1: 'Jm16oHfXfQv4UX1miszm4xK2oIc=' },
-    sealedEntry('Resources/keeper/ferryx-ptykeeper', keeperBytes),
-    { path: 'MacOS/ferryx-cli', cdhash: 'iDFRX4AHVIA1BGE0JT926HZx4sU=' },
-  ]);
-  const evaluated = evaluateBundleSeal({ codeResourcesText: seal, keeperBytes });
-  assert.equal(evaluated.status, 'pass', JSON.stringify(evaluated.problems));
-});
-
-test('a keeper re-signed after the seal was written is refused on the seal digest', () => {
-  const sealedBytes = Buffer.from('the bytes codesign actually sealed');
-  const shippedBytes = Buffer.from('re-signed afterwards, same path');
-  const seal = codeResourcesFor([sealedEntry('Resources/keeper/ferryx-ptykeeper', sealedBytes)]);
-  const evaluated = evaluateBundleSeal({ codeResourcesText: seal, keeperBytes: shippedBytes });
-  assert.equal(evaluated.status, 'fail');
-  assert.deepEqual(codesOf(evaluated), ['GATE_SEAL_DIGEST_UNMATCHED']);
-});
-
-test('the SHA-256 decides when files2 disagrees with a stale files SHA-1', () => {
-  // A digest recorded in only one of the two sections is the half-written seal a partial re-sign
-  // leaves. The strong digest is authoritative, so a matching SHA-1 cannot rescue a stale SHA-256.
-  const keeperBytes = Buffer.from('current keeper bytes');
-  const stale = sealedEntry('Resources/keeper/ferryx-ptykeeper', Buffer.from('older bytes'));
-  const seal = codeResourcesFor([{ ...stale, sha1: createHash('sha1').update(keeperBytes).digest('base64') }]);
-  const evaluated = evaluateBundleSeal({ codeResourcesText: seal, keeperBytes });
-  assert.equal(evaluated.status, 'fail');
-  assert.deepEqual(codesOf(evaluated), ['GATE_SEAL_DIGEST_UNMATCHED']);
-  assert.match(evaluated.problems[0].detail, /sha256:/);
-});
-
-test('a files-only seal still verifies on its SHA-1', () => {
-  const keeperBytes = Buffer.from('older bundle without files2');
-  const seal = codeResourcesFor([sealedEntry('Resources/keeper/ferryx-ptykeeper', keeperBytes, { sha256: false })]);
-  const evaluated = evaluateBundleSeal({ codeResourcesText: seal, keeperBytes });
-  assert.equal(evaluated.status, 'pass', JSON.stringify(evaluated.problems));
-});
-
-test('a cdhash entry is not mistaken for a sealed file digest', () => {
-  // codesign records nested code as cdhash/requirement instead of a content hash. Treating that as a
-  // match would report a keeper as sealed on the strength of a signature, not on its bytes.
-  const keeperBytes = Buffer.from('keeper bytes');
-  const seal = codeResourcesFor([{ path: 'Resources/keeper/ferryx-ptykeeper', cdhash: 'iDFRX4AHVIA1BGE0JT926HZx4sU=' }]);
-  const evaluated = evaluateBundleSeal({ codeResourcesText: seal, keeperBytes });
-  assert.equal(evaluated.status, 'fail');
-  assert.deepEqual(codesOf(evaluated), ['GATE_SEAL_NOT_LISTED']);
-});
-
-test('a keeper the seal does not cover is refused even when its manifest digest matches', () => {
-  // The manifest and the bytes can agree with each other while the bundle never sealed the binary,
-  // which would let the daemon install an unsealed keeper. That is a separate finding from a mismatch.
-  const keeperBytes = Buffer.from('unsealed');
-  const seal = codeResourcesFor([{ path: 'Resources/helpers/manifest.json', sha1: 'Jm16oHfXfQv4UX1miszm4xK2oIc=' }]);
-  const evaluated = evaluateBundleSeal({ codeResourcesText: seal, keeperBytes });
-  assert.equal(evaluated.status, 'fail');
-  assert.deepEqual(codesOf(evaluated), ['GATE_SEAL_NOT_LISTED']);
-});
-
-test('a rules pattern is never read as a sealed path', () => {
-  // `rules` holds regexes like `^Resources/`. A document-wide scan would record them as entries and
-  // could then "find" a path that the bundle never sealed.
-  const seal = codeResourcesFor([{ path: 'Resources/helpers/manifest.json', sha1: 'Jm16oHfXfQv4UX1miszm4xK2oIc=' }], {
-    rules: ['^Resources/', '^Resources/keeper/ferryx-ptykeeper', '^MacOS/'],
-  });
-  const evaluated = evaluateBundleSeal({ codeResourcesText: seal, keeperBytes: Buffer.from('x') });
-  assert.equal(evaluated.status, 'fail');
-  assert.deepEqual(codesOf(evaluated), ['GATE_SEAL_NOT_LISTED']);
-  assert.equal(evaluated.observed.sealedEntries, 1);
+  assert.equal(evaluated.problems.length, 2);
+  assert.ok(codesOf(evaluated).every((code) => code === 'GATE_RETIRED_KEEPER_SHIPPED'));
 });
 
 // ---------------------------------------------------------------------------------------------

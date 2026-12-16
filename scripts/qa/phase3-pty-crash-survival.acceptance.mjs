@@ -49,15 +49,6 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { readSourceFacts, SourceFactError } from './lib/phase3-source-facts.mjs';
-// The bundle layout, the keeper constants and the staging call all come from the module the release
-// packaging uses, so a harness and a shipped bundle cannot disagree about where the payload lives.
-import {
-  DAEMON_BINARY_NAME,
-  KEEPER_BINARY_NAME,
-  isBundledDaemon,
-  keeperPayloadDirFor,
-  stageAppBundle,
-} from '../lib/keeper-bundle.mjs';
 
 /** The checkout this file lives in, so the default binary locations are this tree's targets. */
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -80,16 +71,8 @@ const KEEPER_MAX_CONNECTIONS = 8;
 const KEEPER_NO_REQUEST_ID = '-'.repeat(36);
 /** `crash_supervisor.rs`: KEEPER_SOCKET_NAME. */
 const KEEPER_SOCKET_NAME = 'keeper.sock';
-
-// The payload layout `keeper_startup::bundle_keeper_dir` derives from `current_exe()`: it takes the
-// executable's parent, requires that directory to be named `MacOS`, and looks for
-// `../Resources/keeper/<BINARY_NAME>`. There is no environment override, so a daemon that is not
-// laid out this way gets `PayloadAbsent` and `start_production` aborts before it can install the
-// keeper runtime.
-//
-// The names are imported from `scripts/lib/keeper-bundle.mjs` instead of restated here: the release
-// packaging stages the same layout, and a second copy of it drifts at exactly the point where the
-// harness believes it staged a bundle the daemon can read and the daemon disagrees.
+/** `crates/ferryx-ptykeeper`: the keeper binary's file name. */
+const KEEPER_BINARY_NAME = 'ferryx-ptykeeper';
 
 // The echo child's readiness handshake: the child names this token in its own argv so the spawn
 // path can tell an echo fixture from any other child, and writes the tty mode it set to the file
@@ -200,8 +183,6 @@ const GAP = Object.freeze({
     'where keeper startup can run, the daemon spawned a session and the keeper registry still has no entry for it, so no spawn reached the keeper',
   KEEPER_ROUTING_PLATFORM_GATED:
     'keeper ownership cannot be enabled on this host: `daemon/mod.rs` declares `keeper_startup` only for macOS and `daemon/server.rs:6710` gates the `start_production` call the same way, so this daemon binary contains no keeper start pass and nothing can flip the new-session routing flag',
-  KEEPER_ROUTING_PAYLOAD_ABSENT:
-    'the daemon cannot install the keeper runtime from where it runs: `bundle_keeper_dir` requires `<exe>/../MacOS` and looks for `../Resources/keeper`, and answers `PayloadAbsent` otherwise, so `start_production` never installed the runtime',
   OWNERSHIP_FLAG_ABSENT:
     'keeper ownership is not drivable from the daemon: the new-session routing flag, or the startup pass that sets it, is missing',
   ROLLBACK_REFUSAL_ABSENT: 'no rollback verb exists, so the typed refusal carrying the keeper-owned count cannot be observed',
@@ -652,67 +633,6 @@ function childEnv(base, extra) {
   }
   return Object.assign(scrubbed, extra);
 }
-
-/**
- * Lays `daemonBinary` and `keeperBinary` out as the bundle shape the daemon derives its keeper
- * payload from, and returns the path of the bundled daemon to execute.
- *
- * This is not a mock: the daemon that runs is a byte copy of the real build, and the keeper the
- * daemon installs is a byte copy of the real keeper. What the layout changes is only *where* the
- * daemon looks for the payload -- `bundle_keeper_dir` reads `current_exe()` and has no environment
- * override, so a plain `cargo` binary can never activate keeper ownership no matter how it is
- * configured. The copy preserves the executable bit, which is what `run_keeper_install_pass` checks
- * with `is_file()` before installing the generation.
- *
- * The layout itself comes from `scripts/lib/keeper-bundle.mjs::stageAppBundle`, the same function the
- * release packaging uses, so this fixture cannot describe a bundle shape the shipped app does not
- * have. `keeper.json` is written beside the keeper from the bytes just copied: a presented manifest
- * whose digest disagrees with the binary is refused by `payload_digest`, and an absent one is
- * tolerated, so writing it from the copied bytes is the honest option.
- */
-async function prepareKeeperBundle(paths, daemonBinary, keeperBinary) {
-  const bundledDaemon = await stageDaemonBundle(paths, daemonBinary, keeperBinary);
-  // `stageDaemonBundle` returns the source untouched only when the caller handed in a real bundle,
-  // in which case its payload directory is the answer; otherwise it is the one just staged.
-  const payloadDir = keeperPayloadDirFor(bundledDaemon);
-  const bundledKeeper = payloadDir === null ? keeperBinary : join(payloadDir, KEEPER_BINARY_NAME);
-  return { bundledDaemon, bundledKeeper, contents: dirname(dirname(bundledDaemon)) };
-}
-
-/**
- * The daemon executable this fixture should run, staged into a bundle if it is not one already.
- *
- * `ensure_keeper` -> `bundle_keeper_dir(current_exe())` reads the executable's own path and has no
- * environment override, so a `cargo` output can never activate keeper ownership: it answers
- * `PayloadAbsent`, `start_production` aborts, the routing flag is never written, and every session in
- * every case stays direct-owned no matter how the fixture is configured. Staging is therefore not a
- * convenience for the cases that ask for it -- it is the precondition of the routing this whole run
- * measures.
- *
- * A path that is already a bundle with its payload is returned untouched, so callers that stage
- * explicitly (`prepareKeeperBundle`) and callers that do not meet in the same place instead of
- * nesting one bundle inside another. The cache is keyed by the source's digest: two cases that use
- * the same build share one staged copy, and two *different* builds (`--daemon-generations`) never do.
- */
-async function stageDaemonBundle(paths, daemonBinary, keeperBinary, cache = daemonBundleCache) {
-  if (!daemonBinary) return daemonBinary;
-  // Linux and Windows have no keeper at all (`daemon/mod.rs` gates the module to macOS), so staging
-  // there would only change where the daemon runs from without enabling anything.
-  if (process.platform !== 'darwin') return daemonBinary;
-  if (isBundledDaemon({ daemonPath: daemonBinary })) return daemonBinary;
-  if (!keeperBinary) return daemonBinary;
-  const bytes = await readFile(daemonBinary);
-  const key = sha256(bytes).slice(0, 16);
-  const cached = cache.get(daemonBinary);
-  if (cached && cached.key === key) return cached.staged;
-  const appPath = join(paths.bundleDir, `Ferryx-${key}.app`);
-  const staged = stageAppBundle({ appPath, daemonBinary, keeperBinary, sourceDir: paths.repo, triples: [] });
-  cache.set(daemonBinary, { key, staged: staged.daemon, appPath, daemonSha256: staged.daemonSha256 });
-  return staged.daemon;
-}
-
-/** Staged bundle per source path, so a run copies each build once. */
-const daemonBundleCache = new Map();
 
 // ---------------------------------------------------------------------------------------------
 // Evidence: persistent, raw, appended - a crashed run still leaves its trace.
@@ -2568,19 +2488,8 @@ class Context {
     // replacement real: the successor must be a distinct executable, not the same bytes renamed.
     // Omitted, this keeps using the resolved default exactly as before.
     const requested = options?.binary ?? this.binaries.daemonBinary;
-    // Whatever build the caller asked for, it runs from a bundle: `bundle_keeper_dir` reads the
-    // executable's own path with no override, so the daemon can only install its keeper payload --
-    // and only then write the routing flag -- from `Contents/MacOS/<exe>`. Doing it here rather than
-    // in each case is what makes the whole run exercise the real start pass instead of reporting
-    // `PayloadAbsent` once per case. An already-bundled path is returned untouched.
-    const binary = await stageDaemonBundle(
-      this.paths,
-      requested,
-      options?.keeperBinary ?? this.binaries.keeperBinary,
-    );
-    // The executable the current daemon generation runs. `keeperRoutingGap` reads the real layout of
-    // this path to name why the keeper start pass could not install its payload, and `requested` is
-    // kept beside it so the evidence can say which build it came from.
+    const binary = requested;
+    // The executable the current daemon generation runs, recorded so the evidence names the build.
     this.daemonBinaryPath = binary;
     this.daemonRequestedBinaryPath = requested;
     const argv = [binary, '--daemon'];
@@ -2820,12 +2729,11 @@ async function probeKeeperIntegration(ctx) {
 /**
  * The reason the daemon cannot install its keeper runtime on this host, or `null` when it can.
  *
- * Two independent gates, both measured instead of guessed: the start pass is compiled only for macOS
- * (`daemon/mod.rs` declares `keeper_startup` behind the cfg, and `daemon/server.rs` gates its one
- * production call site the same way), and even compiled it only resolves its payload when the
- * executable sits in a `Contents/MacOS` bundle (`bundle_keeper_dir`). A case that needs the routing
- * flag has to name whichever gate closed, or it reports a missing flag as if the daemon had ignored
- * one it could have written.
+ * The start pass is compiled only for macOS (`daemon/mod.rs` declares `keeper_startup` behind the
+ * cfg, and `daemon/server.rs` gates its one production call site the same way), and where it is
+ * compiled it adopts keeper PTYs instead of routing new sessions to the keeper. A case that needs the
+ * routing flag has to name that, or it reports a missing flag as if the daemon had ignored one it
+ * could have written.
  */
 async function keeperStartPassUnavailable(ctx) {
   let surfaces = null;
@@ -2842,32 +2750,19 @@ async function keeperStartPassUnavailable(ctx) {
   // is persisted truth written by `reconcile_and_route_new_sessions_to_daemon`, which only
   // `start_production` calls, and since todo 6 it only ever writes it off. The
   // source says the whole module is macOS-only, so on any other host the daemon binary has no start
-  // pass to refuse with -- it simply has no such code. On macOS this is false and the payload check
-  // below is what decides.
+  // pass to refuse with -- it simply has no such code.
   if (surfaces.keeperStartupIsMacosGated && process.platform !== 'darwin') {
     return {
       code: GAP.KEEPER_ROUTING_PLATFORM_GATED,
       detail: `${GAP.KEEPER_ROUTING_PLATFORM_GATED} (host ${process.platform}; keeperStartupIsMacosGated=${surfaces.keeperStartupIsMacosGated}, keeperStartupCallSiteIsMacosGated=${surfaces.keeperStartupCallSiteIsMacosGated})`,
     };
   }
-  // Compiled, so the pass runs and may refuse on the payload. Measured from the executable this
-  // daemon generation was actually started as, not from a compile-time assumption.
-  const executable = ctx.daemonBinaryPath ?? ctx.binaries?.daemonBinary ?? null;
-  const payloadDir = keeperPayloadDirFor(executable);
-  if (executable && payloadDir === null) {
+  // Compiled, the start pass adopts every keeper PTY into the daemon and writes the routing flag off,
+  // so no daemon build routes a new session to a keeper any more.
+  if (surfaces.keeperStartupIsMacosGated) {
     return {
-      code: GAP.KEEPER_ROUTING_PAYLOAD_ABSENT,
-      detail: `${GAP.KEEPER_ROUTING_PAYLOAD_ABSENT} (the daemon runs from ${executable}, whose parent is ${basename(dirname(executable))}, not MacOS)`,
-    };
-  }
-  // The parent directory is named `MacOS`, which is necessary but not sufficient: `bundle_keeper_dir`
-  // also requires `../Resources/keeper/ferryx-ptykeeper` to exist. A staged bundle missing only the
-  // payload would otherwise be reported as an integration failure -- a product verdict -- when the
-  // truth is that the fixture never put the file where the daemon looks.
-  if (payloadDir !== null && !(await exists(join(payloadDir, KEEPER_BINARY_NAME)))) {
-    return {
-      code: GAP.KEEPER_ROUTING_PAYLOAD_ABSENT,
-      detail: `${GAP.KEEPER_ROUTING_PAYLOAD_ABSENT} (the daemon runs from ${executable}, but ${join(payloadDir, KEEPER_BINARY_NAME)} does not exist)`,
+      code: GAP.OWNERSHIP_FLAG_ABSENT,
+      detail: `${GAP.OWNERSHIP_FLAG_ABSENT} (the start pass adopts every keeper PTY and routes new sessions to the daemon; ${ctx.daemonBinaryPath ?? 'unknown daemon'})`,
     };
   }
   return null;
@@ -2875,21 +2770,14 @@ async function keeperStartPassUnavailable(ctx) {
 
 /**
  * Which seam is missing when a live keeper is serving but a daemon-spawned session never appears in
- * its registry.
- *
- * The old answer here was a hardcoded sentence about `KeeperClient::spawn` having no call site, which
- * had stopped being true (the routing exists in `terminal/pty.rs` and `keeper_session.rs`) and named
- * the wrong thing to fix. When neither gate above is closed, the routing genuinely failed, and only
- * then is that reported.
+ * its registry. Only reached when the source facts say `keeper_startup` is not macOS-gated, which no
+ * tree with this harness has; it then names the routing itself.
  */
 async function keeperRoutingGap(ctx) {
   return (
     (await keeperStartPassUnavailable(ctx)) ?? {
       code: GAP.KEEPER_INTEGRATION_ABSENT,
-      detail:
-        `${GAP.KEEPER_INTEGRATION_ABSENT} (the daemon runs from a bundle that carries its keeper payload ` +
-        `(${ctx.daemonBinaryPath ?? 'unknown'}), so the start pass had everything it needed and still ` +
-        `installed no keeper runtime; the gap is in the start pass, not in the fixture layout)`,
+      detail: `${GAP.KEEPER_INTEGRATION_ABSENT} (${ctx.daemonBinaryPath ?? 'unknown daemon'} spawned a session the keeper never listed)`,
     }
   );
 }
@@ -5526,230 +5414,6 @@ defineCase(
 );
 
 /**
- * Plan Phase 3, mixed ownership: both ownership types present at once, produced the way the plan
- * says they are produced -- **not** by migrating a live descriptor.
- *
- * Plan lines 149-152: "The flag applies to new sessions only. Enabling it routes new spawns to the
- * keeper; existing direct-owned sessions keep their original owner and drain there unless an
- * explicit FD migration succeeds." So the coexistence state is reached by *ordering*, not by
- * migration: direct session first, enable, then a keeper session. `fdMigrationPresent` is therefore
- * not a prerequisite of this scenario, and treating it as one blocked a case that is drivable.
- *
- * Why this case can no longer reach a keeper-owned session:
- *
- *   - `terminal/pty.rs` no longer consults the flag at spawn: every new PTY is opened in the daemon
- *     process. A keeper session an earlier build spawned is never rewritten; it simply drains under
- *     its original owner.
- *   - The flag is written at daemon start by `start_production` ->
- *     `reconcile_and_route_new_sessions_to_daemon`, which writes it OFF on every start: no
- *     production path enables it any more, so `ownershipEnableSurface` is absent and this case
- *     reports OWNERSHIP_FLAG_ABSENT before it spawns anything.
- *
- * What the *daemon* needs beyond that is the bundle layout `bundle_keeper_dir` derives from
- * `current_exe()`: a plain cargo binary yields `PayloadAbsent` and never installs the runtime. The
- * case therefore runs bundled copies of the real binaries (see `prepareKeeperBundle`), which is a
- * layout change, not a substitution.
- */
-defineCase(
-  'mixed-ownership-drain',
-  'a direct-owned session drains while a keeper-owned session is created after enabling the flag',
-  ['keeper', 'daemon', 'ps'],
-  async (ctx) => {
-    // Measured here rather than inherited, so the case states which seam it depends on.
-    let surfaces;
-    try {
-      surfaces = (await readSourceFacts(ctx.paths.repo)).surfaces;
-    } catch (error) {
-      const detail = error instanceof SourceFactError ? `${error.code}: ${error.detail}` : String(error?.message ?? error);
-      throw gap(GAP.OWNERSHIP_FLAG_ABSENT, `${GAP.OWNERSHIP_FLAG_ABSENT}: the source surfaces could not be read (${detail})`);
-    }
-    const surfaceGaps = [];
-    if (!surfaces.ownershipEnableSurface) surfaceGaps.push('ownershipEnableSurface');
-    if (!surfaces.keeperSessionWired?.length) surfaceGaps.push('keeperSessionWired');
-    if (surfaceGaps.length) {
-      await ctx.evidence.record({ case: 'mixed-ownership-drain', surfaceGaps });
-      throw gap(
-        GAP.OWNERSHIP_FLAG_ABSENT,
-        `${GAP.OWNERSHIP_FLAG_ABSENT}: absent ${surfaceGaps.join(', ')}, so a session can never be routed to the keeper`,
-      );
-    }
-    // The sequence below is deliberately still driven where the flag cannot be enabled: the bundle
-    // layout, the direct session, the graceful handover and the adopted-session byte check are
-    // independent of keeper routing and are real product behaviour on any host. Only the flag check
-    // needs the start pass, and that is where the platform gate is named.
-
-    const { bundledDaemon } = await prepareKeeperBundle(
-      ctx.paths,
-      ctx.binaries.daemonBinary,
-      ctx.binaries.keeperBinary,
-    );
-    // The runner already started a daemon for this case (every case declaring `daemon` gets one). It
-    // must be gone before the bundled one binds the same socket, and it must be gone *before* the
-    // first spawn so the direct session below is created by the bundled build, whose startup is what
-    // installs the keeper runtime. `killDaemon` is a SIGTERM, so nothing here is a crash boundary.
-    await ctx.killDaemon('SIGTERM');
-    // The flag has to be OFF for this spawn, and a data dir is not something this case can assume: it
-    // is `planPaths(root).dataDir`, one per RUN, not per case -- every case in the run shares
-    // it. `runCase` now resets the durable table before each case, so no flag is inherited, but the
-    // OFF state is still pinned explicitly rather than left to "the reset left nothing behind": a
-    // direct-owned session is impossible to create once a flag is on, the spawn is then
-    // keeper-routed, and the daemon answers `Session '<id>' not found` because a keeper-routed spawn
-    // never inserts a `PtySession` into `pty_manager` (`terminal/pty.rs:729-750` returns before the
-    // insert at `:870-872`), which is what `handle_spawn_requested` describes back through
-    // `handle_describe_session` (`session_service.rs:3844`). Every daemon start writes the flag off
-    // (`keeper_startup::reconcile_and_route_new_sessions_to_daemon`), so the phase is deterministic
-    // instead of inherited.
-    ctx.daemon = await ctx.startDaemon({ role: 'mixed-direct', binary: bundledDaemon });
-
-    // Phase 1 of the sequence: a direct-owned session, spawned while the flag is still off.
-    const directId = randomUUID();
-    await ctx.daemon.spawn({ sessionId: directId, workspaceId: ctx.workspaceId, cwd: ctx.paths.repo });
-    const directLive = (await ctx.daemon.liveSessions()).find((row) => row.backendId === directId);
-    if (!directLive) throw fail(FAIL.MISSING_OUTPUT, `${directId} never appeared in describeLiveSessions`);
-    const directIdentity = await assertProcessIdentity(
-      await processTable(),
-      directLive.localChildPid,
-      directLive.localChildStartTime,
-      'the direct-owned session before the flag is enabled',
-      // `localChildStartTime` is milliseconds (`start_token / 1000`), not microseconds.
-      'ms',
-    );
-    const directOwnedBefore = (await ctx.keeper.ownership()).find((entry) => entry.sessionId === directId) ?? null;
-    if (directOwnedBefore) {
-      throw fail(
-        FAIL.IDENTITY_MISMATCH,
-        `${directId} is already keeper-owned before the flag was enabled, so there is no direct-owned session to drain`,
-      );
-    }
-
-    // Enabling is a *restart* boundary -- `start_production` activates the flag at daemon start and
-    // there is no IPC verb that flips it while serving. The restart must therefore be the graceful
-    // path, not a kill: a SIGTERM'd daemon takes the direct session's PTY master with it, so the
-    // "drains there" half of the plan would be untestable because there would be nothing left to
-    // drain. `prepareHandover` + `--handover-from` is the production replacement path and it carries
-    // local sessions across, which is exactly the boundary this scenario needs.
-    const prepared = await ctx.daemon.prepareHandover();
-    if (!prepared.legacySocketPath) {
-      throw fail(FAIL.PROTOCOL, 'prepareHandover returned no legacy socket path for the enabling successor');
-    }
-    if (!prepared.activeSessions.includes(directId)) {
-      throw fail(
-        FAIL.MISSING_OUTPUT,
-        `prepareHandover listed ${JSON.stringify(prepared.activeSessions)} without ${directId}, so the restart would not carry it`,
-      );
-    }
-    ctx.daemon = await ctx.startDaemon({
-      role: 'mixed-keeper',
-      binary: bundledDaemon,
-      handoverFrom: prepared.legacySocketPath,
-    });
-    // The direct session this case drains belongs to the predecessor until the successor commits, and
-    // the drain below attaches on one connection and writes on another. Without this wait both can
-    // reach different daemons and the echo is published to nobody, which is a harness fault reported
-    // as a product timeout.
-    await awaitSuccessorServing(ctx, 'the mixed-keeper successor serves the canonical socket');
-    const flag = await readOwnershipTable(ctx.paths.dataDir);
-    if (flag?.keeperOwnershipEnabled !== true) {
-      // A flag never written because the start pass cannot run on this host is a platform gap, not a
-      // daemon that ignored a flag it could have set.
-      const unavailable = await keeperStartPassUnavailable(ctx);
-      throw gap(
-        unavailable?.code ?? GAP.OWNERSHIP_FLAG_ABSENT,
-        `${unavailable?.detail ?? GAP.OWNERSHIP_FLAG_ABSENT}: the daemon did not enable keeper ownership on restart (table: ${JSON.stringify(flag)}), so no keeper-owned session can be created`,
-      );
-    }
-    // The direct session survived the restart on its own terms and is STILL not keeper-owned: that
-    // is the plan's "existing direct-owned sessions keep their original owner".
-    const directAfter = (await ctx.daemon.liveSessions()).find((row) => row.backendId === directId);
-    if (!directAfter) throw fail(FAIL.MISSING_OUTPUT, `${directId} is gone after the enabling restart`);
-    await assertProcessIdentity(
-      await processTable(),
-      directIdentity.pid,
-      directIdentity.startTimeMicros,
-      'the direct-owned session after the flag was enabled',
-    );
-    const directOwnedAfter = (await ctx.keeper.ownership()).find((entry) => entry.sessionId === directId) ?? null;
-    if (directOwnedAfter) {
-      throw fail(
-        FAIL.IDENTITY_MISMATCH,
-        `${directId} became keeper-owned when the flag was enabled, but the plan says the flag applies to new sessions only`,
-      );
-    }
-
-    // Phase 2: a session created under the enabled flag must be keeper-owned.
-    const keeperId = randomUUID();
-    await ctx.daemon.spawn({ sessionId: keeperId, workspaceId: ctx.workspaceId, cwd: ctx.paths.repo });
-    const keeperLive = (await ctx.daemon.liveSessions()).find((row) => row.backendId === keeperId);
-    if (!keeperLive) throw fail(FAIL.MISSING_OUTPUT, `${keeperId} never appeared in describeLiveSessions`);
-    const keeperOwned = (await ctx.keeper.ownership()).find((entry) => entry.sessionId === keeperId) ?? null;
-    if (!keeperOwned) {
-      // The seam is measured, not assumed: the message names whichever one is actually missing.
-      const routing = await keeperRoutingGap(ctx);
-      throw gap(routing.code, `${routing.detail}: ${keeperId} was spawned with the flag on but is not in the keeper's registry`);
-    }
-    if (keeperOwned.pid !== keeperLive.localChildPid) {
-      throw fail(
-        FAIL.IDENTITY_MISMATCH,
-        `the keeper holds pid ${keeperOwned.pid} for ${keeperId}, the daemon reports ${keeperLive.localChildPid}`,
-      );
-    }
-
-    // Both ownership types now exist under one daemon, which is the plan's acceptance state.
-    const table = await readOwnershipTable(ctx.paths.dataDir);
-    const owners = Object.fromEntries(
-      Object.entries(table?.sessions ?? {}).map(([id, record]) => [id, record?.owner ?? null]),
-    );
-    if (owners[keeperId] !== 'keeper') {
-      throw fail(FAIL.PROTOCOL, `${keeperId} is recorded as ${JSON.stringify(owners[keeperId])}, not "keeper"`);
-    }
-    // A direct-owned session is never written to the ownership table at all: only `spawn` on the
-    // keeper path and keeper discovery record rows, and both set `owner: Keeper`. So the correct
-    // assertion is absence, not an `owner: "daemon"` row -- asserting a row would fail on a healthy
-    // tree. Its ownership is proven by `describeLiveSessions` serving it while the keeper is unaware
-    // of it, which the checks above established.
-    if (directId in owners) {
-      throw fail(
-        FAIL.PROTOCOL,
-        `${directId} appears in the ownership table as ${JSON.stringify(owners[directId])}; a session spawned before the flag was enabled must not be recorded as keeper-owned`,
-      );
-    }
-
-    // The direct session must still serve bytes: draining is a description of ownership, not of a
-    // dead PTY. This is what makes "drain there" observable rather than a table entry.
-    const attachment = await ctx.attachSession(directId, null);
-    if (attachment.gap) throw fail(FAIL.GAP_IN_NO_GAP_CASE, `the draining session reported a gap: ${JSON.stringify(attachment.gap)}`);
-    const draining = new AttachedSession(attachment, ctx.evidence);
-    try {
-      const ping = Buffer.from(`DRAIN:${nonce()}\n`);
-      await writeToSession(ctx, directId, draining, ping, 'output from the draining direct session', 30_000);
-    } finally {
-      draining.attachment.stream.close();
-    }
-
-    await ctx.evidence.record({
-      case: 'mixed-ownership-drain',
-      directId,
-      keeperId,
-      directPid: directIdentity.pid,
-      keeperPid: keeperOwned.pid,
-      flagEnabled: true,
-      owners,
-    });
-    return {
-      directId,
-      keeperId,
-      // The table only ever stores keeper-owned rows, so the direct session's ownership is reported
-      // for what was observed of it: served by the daemon, absent from the keeper's registry.
-      directOwner: 'daemon (unrecorded; served directly)',
-      keeperOwner: owners[keeperId],
-      directPidUnchanged: true,
-      drainedWithoutMigration: true,
-      note: 'direct session spawned before enabling, keeper session after; no FD migration was involved',
-    };
-  },
-);
-
-/**
  * Plan Phase 3, rollback refusal: a rollback to a build that cannot service keeper-owned sessions is
  * refused, and the refusal names the exact live count.
  *
@@ -5761,10 +5425,9 @@ defineCase(
  *     only that JSON parses. `run_rollback` reads ownership through `FERRYX_DATA_DIR`, which the
  *     harness already points at the fixture (`OwnershipStore::for_runtime`), so the tool sees the
  *     real table of this isolated runtime and never the user's.
- *   - No `launchctl` runs. `keeper_launchd::rollback_gate` decides before `real_paths()` is resolved,
+ *   - No `launchctl` runs. `rollback::decide_rollback` decides before `real_paths()` is resolved,
  *     and a refusal returns before any file is written, so the refusal path touches nothing outside
- *     the fixture. This case therefore claims only the refusal; the successful half of the sequence
- *     is `enable-disable-rollback-sequence`, which redirects the paths a success writes.
+ *     the fixture. This case therefore claims only the refusal.
  *   - Isolation is asserted, not assumed: every path is checked against the fixture root before the
  *     CLI is spawned, and the child gets a scrubbed environment with the QA label.
  */
@@ -5812,21 +5475,12 @@ defineCase(
       throw fail(FAIL.PROTOCOL, `${sessionId} is recorded as owned by ${JSON.stringify(recorded.owner)}, not the keeper`);
     }
 
-    // The refusal this case wants is the *ownership* one, and the gate checks the version floor
-    // first. A missing manifest refuses with `KEEPER_ROLLBACK_FLOOR_UNVERIFIED`; a manifest naming a
-    // floor marks the target keeper-capable, which makes keeper sessions stop blocking. So the
-    // fixture manifest must be valid JSON that records NO floor, which is exactly the
-    // `FloorAnswer::NoFloorRecorded` case: only the ownership rule applies.
-    const manifestPath = join(ctx.paths.keeperDir, 'rollback-manifest.json');
-    await writeFile(manifestPath, '{}\n');
-
     // Safety gate: the CLI must not be able to reach a production path from here. The label is a QA
     // name of its own (not the keeper's) so the daemon plists a successful rollback could rewrite
     // would be QA files too -- and the plist path is a fixture directory, never ~/Library.
     const cliEnv = ctx.env({
       FERRYX_DAEMON_SUPERVISOR_NAME: 'com.ferryx.qa.phase3-daemon',
       FERRYX_DAEMON_PLIST_PATH: join(ctx.paths.keeperDir, 'agents'),
-      FERRYX_ROLLBACK_MANIFEST: manifestPath,
     });
     for (const key of ['FERRYX_RUNTIME_DIR', 'FERRYX_LEGACY_RUNTIME_DIR', 'FERRYX_DATA_DIR', 'FERRYX_SESSION_DIR']) {
       const value = cliEnv[key];
@@ -5834,10 +5488,11 @@ defineCase(
         throw fail(FAIL.SAFETY, `${key} is ${JSON.stringify(value)}, which is not inside the fixture root`);
       }
     }
-    for (const key of ['FERRYX_DAEMON_PLIST_PATH', 'FERRYX_ROLLBACK_MANIFEST']) {
-      if (!resolve(cliEnv[key]).startsWith(resolve(ctx.paths.root))) {
-        throw fail(FAIL.SAFETY, `${key} is ${JSON.stringify(cliEnv[key])}, which is not inside the fixture root`);
-      }
+    if (!resolve(cliEnv.FERRYX_DAEMON_PLIST_PATH).startsWith(resolve(ctx.paths.root))) {
+      throw fail(
+        FAIL.SAFETY,
+        `FERRYX_DAEMON_PLIST_PATH is ${JSON.stringify(cliEnv.FERRYX_DAEMON_PLIST_PATH)}, which is not inside the fixture root`,
+      );
     }
 
     const argv = [ctx.binaries.cliBinary, 'service', 'rollback', targetVersion, '--json'];
@@ -5963,9 +5618,8 @@ defineCase(
     // instance-lock race and exits 0 with an empty stderr by design (`cli.rs:4718-4739`: "Another
     // daemon already serves this endpoint; exiting without taking over" is a `tracing::warn`, i.e.
     // it goes to the daemon log, never to stderr), which the readiness wait reported as "exited
-    // before binding" with nothing after the colon. Every other case that starts its own daemon
-    // (`mixed-ownership-drain` at `:5547`, `enable-disable-rollback-sequence` at `:7130`) releases
-    // the runner's first; this one has to as well, or build A never gets to run.
+    // before binding" with nothing after the colon. A case that starts its own daemon has to release
+    // the runner's first, or build A never gets to run.
     await ctx.killDaemon('SIGTERM');
 
     // Where build A's own log output will start. The start-pass question below must be answered by
@@ -6157,202 +5811,6 @@ defineCase(
       survivedReplacement: true,
       survivedCrash: true,
       note: 'two distinct daemon builds and one SIGKILL; the same child pid and start time throughout',
-    };
-  },
-);
-
-/**
- * Plan Phase 3, ownership flag: after the flag is disabled, every session the keeper already owns is
- * still attached and readable, and only *new* sessions stop going to the keeper.
- *
- * The disable is the daemon start itself: `keeper_startup::reconcile_and_route_new_sessions_to_daemon`
- * attaches every keeper-held session first and writes the flag off second, inside one function, so a
- * disable cannot strand a shell by ordering.
- * This case drives exactly that boundary: sessions are created under an enabled daemon, that daemon
- * is stopped with SIGTERM (`shutdown_gracefully`, not a handover), and the successor that has to
- * serve them starts with ownership disabled.
- *
- * Three facts the production code makes non-negotiable, so this case asserts them instead of
- * tolerating a difference:
- *   - the keeper-owned rows are NOT rewritten (`set_keeper_enabled` writes only the flag), so the
- *     table must still say `owner: "keeper"` for each pre-existing session;
- *   - nothing is respawned, so each session keeps the pid it had before the restart;
- *   - a session created after the disable is direct-owned, which is observable as absence from the
- *     keeper's registry and from the ownership table (only keeper rows are ever recorded).
- *
- * The bundle layout is required for the same reason as `mixed-ownership-drain`: `start_production`
- * derives the keeper payload from `current_exe()` and aborts with `PayloadAbsent` for a plain cargo
- * binary, in which case the startup pass that applies this policy never runs at all.
- */
-defineCase(
-  'ownership-disable-attaches-keeper-sessions',
-  'after ownership is disabled every keeper-owned session is still attached and readable, and only new sessions are direct',
-  ['keeper', 'daemon', 'keeperIntegration', 'ownershipFlag'],
-  async (ctx) => {
-    const { bundledDaemon } = await prepareKeeperBundle(
-      ctx.paths,
-      ctx.binaries.daemonBinary,
-      ctx.binaries.keeperBinary,
-    );
-    // Every case declaring `daemon` already has one running. It must be gone before the bundled build
-    // binds the same socket, and before the first spawn, so the sessions below are created by the
-    // daemon whose own startup installed the keeper runtime.
-    await ctx.killDaemon('SIGTERM');
-    ctx.daemon = await ctx.startDaemon({ role: 'own-enabled', binary: bundledDaemon });
-
-    // Enabling is a startup decision too, so the flag is on only because the pass that just ran found
-    // a live keeper. Measured from the durable table, never assumed.
-    const enabledTable = await readOwnershipTable(ctx.paths.dataDir);
-    if (enabledTable?.keeperOwnershipEnabled !== true) {
-      throw gap(
-        GAP.OWNERSHIP_FLAG_ABSENT,
-        `${GAP.OWNERSHIP_FLAG_ABSENT}: the daemon did not enable keeper ownership at startup (table: ${JSON.stringify(enabledTable)}), so there is no keeper-owned session to strand`,
-      );
-    }
-
-    // Two sessions, so "every pre-existing session" is a statement about a set rather than one row.
-    const sessionIds = [randomUUID(), randomUUID()];
-    const before = [];
-    for (const sessionId of sessionIds) {
-      await ctx.daemon.spawn({ sessionId, workspaceId: ctx.workspaceId, cwd: ctx.paths.repo });
-      const owned = (await ctx.keeper.ownership()).find((entry) => entry.sessionId === sessionId) ?? null;
-      if (!owned) {
-        const routing = await keeperRoutingGap(ctx);
-        throw gap(routing.code, `${routing.detail}: ${sessionId} was spawned with the flag on but is not in the keeper's registry`);
-      }
-      before.push({ sessionId, pid: owned.pid, epoch: owned.epoch });
-    }
-
-    // The flag is a daemon-start boundary, so the flip takes a restart. SIGTERM is
-    // `shutdown_gracefully`, not a handover: this daemon gives up its socket without transferring
-    // ownership, which is what leaves the keeper holding every session for its successor.
-    await ctx.killDaemon('SIGTERM');
-    ctx.daemon = await ctx.startDaemon({ role: 'own-disabled', binary: bundledDaemon });
-
-    // The policy really ran. Without this, everything below would be asserting continuity under a flag
-    // that was never written -- the exact claim `startDaemon` used to refuse to make.
-    const disabledTable = await readOwnershipTable(ctx.paths.dataDir);
-    if (disabledTable?.keeperOwnershipEnabled !== false) {
-      throw fail(
-        FAIL.PROTOCOL,
-        `the daemon start did not write the new-session routing flag off (table: ${JSON.stringify(disabledTable)})`,
-      );
-    }
-
-    // Attachment happens inside the startup pass, before the socket accepts a client, so the
-    // successor's own view is the observation: every pre-existing session must be listed at its old
-    // pid and still recorded as keeper-owned.
-    const live = await until(
-      `the disabled daemon serves all ${before.length} keeper-owned sessions`,
-      30_000,
-      async () => {
-        const rows = await ctx.daemon.liveSessions();
-        const seen = new Set(rows.map((row) => row.backendId));
-        return before.every((entry) => seen.has(entry.sessionId)) ? rows : null;
-      },
-    );
-    const liveById = new Map(live.map((row) => [row.backendId, row]));
-    for (const entry of before) {
-      const row = liveById.get(entry.sessionId);
-      if (!row) throw fail(FAIL.MISSING_OUTPUT, `${entry.sessionId} is not served by the disabled daemon`);
-      if (row.localChildPid !== entry.pid) {
-        throw fail(
-          FAIL.IDENTITY_MISMATCH,
-          `${entry.sessionId}: pid changed ${entry.pid} -> ${row.localChildPid} across the disable restart, so the session was respawned instead of reattached`,
-        );
-      }
-      const recorded = disabledTable?.sessions?.[entry.sessionId] ?? null;
-      if (recorded?.owner !== 'keeper') {
-        throw fail(
-          FAIL.PROTOCOL,
-          `${entry.sessionId} is recorded as ${JSON.stringify(recorded?.owner ?? null)} after the disable; the flip is a routing rule for new sessions and must not rewrite an existing owner`,
-        );
-      }
-      if (recorded?.pid !== entry.pid) {
-        throw fail(
-          FAIL.IDENTITY_MISMATCH,
-          `${entry.sessionId} is recorded with pid ${JSON.stringify(recorded?.pid ?? null)} after the disable, expected ${entry.pid}`,
-        );
-      }
-    }
-
-    // Being listed is not the same as being served: every session must still round-trip bytes through
-    // the disabled daemon, which is what makes the attach real rather than a registry row.
-    for (const entry of before) {
-      const attachment = await ctx.attachSession(entry.sessionId, null);
-      if (attachment.gap) {
-        throw fail(
-          FAIL.GAP_IN_NO_GAP_CASE,
-          `attach of ${entry.sessionId} after the disable reported a gap: ${JSON.stringify(attachment.gap)}`,
-        );
-      }
-      const session = new AttachedSession(attachment, ctx.evidence);
-      try {
-        const ping = Buffer.from(`DISABLED:${entry.sessionId}:${nonce()}\n`);
-        await writeToSession(
-          ctx,
-          entry.sessionId,
-          session,
-          ping,
-          `echo from ${entry.sessionId} after ownership was disabled`,
-          30_000,
-        );
-      } finally {
-        session.attachment.stream.close();
-      }
-    }
-
-    // A session created *after* the restart is direct-owned: absent from the keeper's registry and
-    // from the ownership table, but still live and usable. That is the half of the contract that says
-    // the disable actually changed new-session routing.
-    const freshId = randomUUID();
-    await ctx.daemon.spawn({ sessionId: freshId, workspaceId: ctx.workspaceId, cwd: ctx.paths.repo });
-    const fresh = await until(`the disabled daemon lists ${freshId}`, 30_000, async () => {
-      const rows = await ctx.daemon.liveSessions();
-      return rows.find((row) => row.backendId === freshId) ?? null;
-    });
-    const freshIsKeeperOwned = (await ctx.keeper.ownership()).some((entry) => entry.sessionId === freshId);
-    if (freshIsKeeperOwned) {
-      throw fail(
-        FAIL.PROTOCOL,
-        `${freshId} was spawned after the disabling start and is keeper-owned, so the disable did not change which owner new sessions get`,
-      );
-    }
-    const tableAfterFresh = await readOwnershipTable(ctx.paths.dataDir);
-    if (tableAfterFresh?.sessions?.[freshId] !== undefined) {
-      throw fail(
-        FAIL.PROTOCOL,
-        `${freshId} was written into the ownership table as ${JSON.stringify(tableAfterFresh?.sessions?.[freshId])}; a direct-owned session has no keeper row`,
-      );
-    }
-    const freshAttachment = await ctx.attachSession(freshId, null);
-    if (freshAttachment.gap) {
-      throw fail(
-        FAIL.GAP_IN_NO_GAP_CASE,
-        `the post-disable session reported a gap: ${JSON.stringify(freshAttachment.gap)}`,
-      );
-    }
-    const freshSession = new AttachedSession(freshAttachment, ctx.evidence);
-    try {
-      const ping = Buffer.from(`DIRECT:${nonce()}\n`);
-      await writeToSession(ctx, freshId, freshSession, ping, 'echo from the post-disable session', 30_000);
-    } finally {
-      freshSession.attachment.stream.close();
-    }
-
-    await ctx.evidence.record({
-      case: 'ownership-disable-attaches-keeper-sessions',
-      preExisting: before,
-      attachedPids: before.map((entry) => liveById.get(entry.sessionId)?.localChildPid ?? null),
-      postDisableSession: freshId,
-      postDisablePid: fresh.localChildPid ?? null,
-      keeperHoldsPostDisableSession: freshIsKeeperOwned,
-    });
-    return {
-      sessionIds,
-      newSessionId: freshId,
-      reusedPids: before.map((entry) => entry.pid),
-      note: 'every keeper-owned session was reattached at its original pid with routing disabled, and only a session created after the restart is direct-owned',
     };
   },
 );
@@ -6633,7 +6091,7 @@ function planPaths(root) {
     // Where echo children record the tty mode they set. Inside the fixture root, so the existing
     // isolation assertions cover it too.
     rawTtyDir: join(root, 'tty'),
-    // Staged app bundles: one per distinct daemon build, keyed by digest (see `stageDaemonBundle`).
+    // Synthesized keeper generations (see `keeper-generations`).
     bundleDir: join(root, 'bundle'),
     // `HOME` for every child. `write_keeper_launchd_plist` creates `$HOME/Library/Logs/Ferryx`, so
     // once the install pass actually runs an inherited real `HOME` would write into the user's home.
@@ -6780,8 +6238,8 @@ async function buildPrerequisites(ctx, options, binaries) {
     // rollback::run_rollback` is that path and `ferryx-cli service rollback` calls it, so both halves
     // are required; a gate nobody invokes would report a refusal no user could ever see.
     if (surfaces.rollbackGateDefined && surfaces.rollbackCliReachesGate) state.rollback = null;
-    // A rollback refusal is observable only through a verb a user can invoke; the pure
-    // `rollback_gate` with no call site outside its own tests is not one.
+    // A rollback refusal is observable only through a verb a user can invoke; a `decide_rollback`
+    // with no call site outside its own tests is not one.
     if (surfaces.rollbackGateDefined && (surfaces.rollbackGateCallSitesOutsideDefinition > 0 || surfaces.rollbackCliVerb)) {
       state.rollback = null;
     }
@@ -7125,317 +6583,6 @@ export async function main(argv = process.argv.slice(2)) {
   // out to have left a process behind, and a survivor's pid would point at a directory already gone.
   return summary.accepted ? 0 : 1;
 }
-
-/**
- * Plan rev 5, lines 162-164, as one ordered sequence rather than as separate cases:
- *
- *   "an enable/disable/rollback harness with **both ownership types present at once** -- after
- *    disabling the flag, existing keeper sessions still attach; a rollback attempt is refused while a
- *    keeper session lives and succeeds once it is gone."
- *
- * The steps are dependent, which is why they are one case: the refusal must name the count from the
- * *same* table that later lets the rollback through, and "succeeds once gone" is only meaningful if
- * the session that blocked it is the one that ended. Split across cases, each would need its own
- * fixture and the sequence itself would never be exercised.
- *
- *  1. both owners live: a direct session (spawned before the flag) and a keeper session (after).
- *  2. roll back to a build without keeper support: refused, typed, naming the live keeper count.
- *  3. end the keeper session, restart so the vanished row is written off, then roll back again: it
- *     must now succeed.
- *  4. disable the flag with a restart (every start writes it off), then attach a keeper
- *     session created while the flag was still on. It runs last so a gap here cannot preempt stages
- *     1-3, and it is guarded on the measured `ownershipDisableSurface` so a tree without the disable
- *     path still reports the gap instead of skipping the stage.
- *
- * Stage 3 is the half no existing case covered, and it is drivable in isolation: `plan_rollback`
- * resolves generations from `daemon_runtime_root()`, i.e. `<FERRYX_DATA_DIR>/daemon-runtime`, and
- * `apply_rollback` writes only plists under `launch_agents_dir` plus `$HOME/Library/Logs/Ferryx`,
- * both of which this case points into the fixture.
- */
-defineCase(
-  'enable-disable-rollback-sequence',
-  'both owners live, rollback refused with the count, succeeds once the keeper session ends, and a disable restart still serves a keeper session',
-  ['keeper', 'daemon', 'keeperIntegration', 'ownershipFlag', 'rollback', 'cli'],
-  async (ctx) => {
-    let surfaces;
-    try {
-      surfaces = (await readSourceFacts(ctx.paths.repo)).surfaces;
-    } catch (error) {
-      const detail = error instanceof SourceFactError ? `${error.code}: ${error.detail}` : String(error?.message ?? error);
-      throw gap(GAP.OWNERSHIP_FLAG_ABSENT, `${GAP.OWNERSHIP_FLAG_ABSENT}: the source surfaces could not be read (${detail})`);
-    }
-    const missing = [];
-    if (!surfaces.ownershipEnableSurface) missing.push('ownershipEnableSurface');
-    if (!surfaces.keeperSessionWired?.length) missing.push('keeperSessionWired');
-    if (!surfaces.rollbackGateDefined) missing.push('rollbackGateDefined');
-    if (!surfaces.rollbackCliReachesGate) missing.push('rollbackCliReachesGate');
-    if (missing.length) {
-      await ctx.evidence.record({ case: 'enable-disable-rollback-sequence', missing });
-      throw gap(
-        GAP.ROLLBACK_REFUSAL_ABSENT,
-        `${GAP.ROLLBACK_REFUSAL_ABSENT}: absent ${missing.join(', ')}, so the sequence has no seam to drive`,
-      );
-    }
-
-    const { bundledDaemon } = await prepareKeeperBundle(ctx.paths, ctx.binaries.daemonBinary, ctx.binaries.keeperBinary);
-    await ctx.killDaemon('SIGTERM');
-
-    // Step 1a: a direct-owned session, spawned while the persisted flag is off.
-    //
-    // The flag lives in `planPaths(root).dataDir`, which is one directory per RUN, not per case, so a
-    // flag left by an earlier case would route this spawn to the keeper and the case would fail with
-    // "<id> is keeper-owned before the flag was ever enabled" (run12). `runCase` resets that table
-    // before every case, and every daemon start writes the flag off on top of that
-    // (`keeper_startup::reconcile_and_route_new_sessions_to_daemon`), the same way
-    // `mixed-ownership-drain` relies on it above. Disabling is a routing rule for *new* sessions only:
-    // it still attaches keeper sessions that already exist, so the later stages are untouched.
-    ctx.daemon = await ctx.startDaemon({ role: 'seq-direct', binary: bundledDaemon });
-    const tableBeforeEnable = await readOwnershipTable(ctx.paths.dataDir);
-    if (tableBeforeEnable?.keeperOwnershipEnabled !== false) {
-      throw fail(
-        FAIL.PROTOCOL,
-        `the daemon start did not leave the routing flag off (table: ${JSON.stringify(tableBeforeEnable)}), so a direct-owned session cannot be created`,
-      );
-    }
-    const directId = randomUUID();
-    await ctx.daemon.spawn({ sessionId: directId, workspaceId: ctx.workspaceId, cwd: ctx.paths.repo });
-    if ((await ctx.keeper.ownership()).some((entry) => entry.sessionId === directId)) {
-      throw fail(FAIL.IDENTITY_MISMATCH, `${directId} is keeper-owned before the flag was ever enabled`);
-    }
-
-    // Step 1b: enabling is a daemon-start boundary, and the direct session must survive it, so the
-    // restart is the real replacement path rather than a kill.
-    const prepared = await ctx.daemon.prepareHandover();
-    if (!prepared.legacySocketPath) {
-      throw fail(FAIL.PROTOCOL, 'prepareHandover returned no legacy socket path for the enabling successor');
-    }
-    if (!prepared.activeSessions.includes(directId)) {
-      throw fail(FAIL.MISSING_OUTPUT, `prepareHandover listed ${JSON.stringify(prepared.activeSessions)} without ${directId}`);
-    }
-    ctx.daemon = await ctx.startDaemon({
-      role: 'seq-keeper',
-      binary: bundledDaemon,
-      handoverFrom: prepared.legacySocketPath,
-    });
-    // Everything below reads the flag, the keeper's registry and the daemon's own lists; a successor
-    // that has not committed yet would have a predecessor answer those reads.
-    await awaitSuccessorServing(ctx, 'the enabling successor serves the canonical socket');
-    const tableAfterEnable = await readOwnershipTable(ctx.paths.dataDir);
-    if (tableAfterEnable?.keeperOwnershipEnabled !== true) {
-      const unavailable = await keeperStartPassUnavailable(ctx);
-      throw gap(
-        unavailable?.code ?? GAP.OWNERSHIP_FLAG_ABSENT,
-        `${unavailable?.detail ?? GAP.OWNERSHIP_FLAG_ABSENT}: the daemon did not enable keeper ownership on restart (table: ${JSON.stringify(tableAfterEnable)})`,
-      );
-    }
-    const keeperId = randomUUID();
-    await ctx.daemon.spawn({ sessionId: keeperId, workspaceId: ctx.workspaceId, cwd: ctx.paths.repo });
-    const keeperEntry = (await ctx.keeper.ownership()).find((entry) => entry.sessionId === keeperId);
-    if (!keeperEntry) {
-      const routing = await keeperRoutingGap(ctx);
-      throw gap(routing.code, `${routing.detail}: ${keeperId} was spawned with the flag on but is not in the keeper's registry`);
-    }
-    // Both ownership types are live under one daemon -- the plan's precondition, asserted rather than
-    // assumed before anything is disabled.
-    const bothLive = await readOwnershipTable(ctx.paths.dataDir);
-    if (bothLive?.sessions?.[keeperId]?.owner !== 'keeper') {
-      throw fail(FAIL.PROTOCOL, `${keeperId} is not recorded as keeper-owned in ${JSON.stringify(bothLive?.sessions?.[keeperId])}`);
-    }
-    if (bothLive?.sessions?.[directId] !== undefined) {
-      throw fail(FAIL.PROTOCOL, `${directId} was written into the ownership table, so the two owners are not distinct`);
-    }
-
-    // Step 2: refused while the keeper session lives. A manifest that records no floor means only the
-    // ownership rule applies; a missing one would refuse for `FloorUnverified` instead, which is a
-    // different contract.
-    const manifestPath = join(ctx.paths.keeperDir, 'rollback-manifest.json');
-    await writeFile(manifestPath, '{}\n');
-    const targetVersion = '1900.101.1';
-    const refused = await runServiceRollback(ctx, targetVersion, { FERRYX_ROLLBACK_MANIFEST: manifestPath });
-    if (refused.exit.code !== 1) {
-      throw fail(
-        FAIL.PROTOCOL,
-        `rollback to ${targetVersion} exited ${refused.exit.code}, expected 1 (refusal) while ${keeperId} lives: ${refused.supervised.stderr.slice(-2_048)}`,
-      );
-    }
-    let refusal;
-    try {
-      refusal = JSON.parse(refused.supervised.stderr.trim().split('\n').pop());
-    } catch {
-      throw fail(FAIL.PROTOCOL, `the refusal was not JSON on stderr: ${refused.supervised.stderr.slice(-2_048)}`);
-    }
-    if (refusal?.code !== 'KEEPER_ROLLBACK_REFUSED') {
-      throw fail(FAIL.REFUSAL_CODE, `refused with ${JSON.stringify(refusal?.code)}, not KEEPER_ROLLBACK_REFUSED`);
-    }
-    const claimed = /(\d+) session\(s\)/.exec(String(refusal.message ?? ''));
-    if (!claimed) throw fail(FAIL.MISSING_OUTPUT, `the refusal names no session count: ${JSON.stringify(refusal.message)}`);
-    const counted = Number(claimed[1]);
-    const liveOwned = (await ctx.keeper.ownership()).length;
-    if (counted !== liveOwned) {
-      throw fail(FAIL.BYTE_ACCOUNTING, `the refusal names ${counted} keeper-owned session(s), the keeper reports ${liveOwned}`);
-    }
-
-    // Step 3: end the keeper session, then roll back again. Two things must happen: the session must
-    // be gone from the keeper's registry, and the daemon must write off the vanished row from the
-    // durable table, because that table -- not the live registry -- is what `durable_ownership` counts.
-    await ctx.keeper.kill(keeperId, keeperEntry.epoch);
-    const stillRegistered = (await ctx.keeper.ownership()).some((entry) => entry.sessionId === keeperId);
-    if (stillRegistered) {
-      throw fail(FAIL.PROTOCOL, `${keeperId} is still in the keeper registry after kill, so the rollback would still be refused`);
-    }
-    // `startup_discovery` prunes keeper rows whose session the keeper no longer holds, so a restart is
-    // what converts "the session ended" into "the table says zero".
-    await ctx.killDaemon('SIGTERM');
-    ctx.daemon = await ctx.startDaemon({ role: 'seq-after-end', binary: bundledDaemon });
-    const afterEnd = await readOwnershipTable(ctx.paths.dataDir);
-    if (afterEnd?.sessions?.[keeperId] !== undefined) {
-      throw fail(
-        FAIL.PROTOCOL,
-        `${keeperId} is still recorded in the ownership table after the session ended (${JSON.stringify(afterEnd?.sessions?.[keeperId])}), so the rollback would still see it`,
-      );
-    }
-
-    // The target generation must exist for `plan_rollback` to resolve it; the refusal above came from
-    // the ownership gate, which is checked before the target is looked up, so staging it now does not
-    // weaken step 3.
-    const staged = await stageGeneration(ctx.paths, targetVersion, ctx.binaries.daemonBinary, '0123abcd');
-    const allowed = await runServiceRollback(ctx, targetVersion, { FERRYX_ROLLBACK_MANIFEST: manifestPath });
-    if (allowed.exit.code !== 0) {
-      throw fail(
-        FAIL.PROTOCOL,
-        `rollback to ${targetVersion} exited ${allowed.exit.code} with no keeper session left, expected 0: ${allowed.supervised.stderr.slice(-2_048)}`,
-      );
-    }
-    let report;
-    try {
-      report = JSON.parse(allowed.supervised.stdout.trim().split('\n').pop());
-    } catch {
-      throw fail(FAIL.PROTOCOL, `the successful rollback printed no JSON report: ${allowed.supervised.stdout.slice(-2_048)}`);
-    }
-    // The plist is the observable effect: `apply_rollback` names the staged generation for login
-    // launch and removes load-time launch from the others.
-    const plists = await readdir(allowed.agentsDir).catch(() => []);
-    if (!plists.some((name) => name.endsWith('.plist'))) {
-      throw fail(FAIL.MISSING_OUTPUT, `the successful rollback wrote no plist into ${allowed.agentsDir}`);
-    }
-    const written = await readFile(join(allowed.agentsDir, plists.find((name) => name.endsWith('.plist'))), 'utf8');
-    if (!written.includes(staged.key)) {
-      throw fail(
-        FAIL.MISSING_OUTPUT,
-        `the written plist does not name the rolled-back generation ${staged.key}: ${written.slice(0, 1_024)}`,
-      );
-    }
-
-    // Step 4: disable the flag, then attach a keeper session. `attach` keys on the session's *stored
-    // owner* (`keeper_session.rs::attach` refuses only when `owner != Keeper`), never on the flag, so
-    // a disabled daemon must still serve a keeper session. This runs last on purpose: the rollback
-    // rule above is "while a keeper session exists" and does not depend on the flag, so putting this
-    // stage last keeps stages 1-3 genuinely exercised instead of preempted by a gap.
-    //
-    // The keeper session from step 1 was ended to let the rollback succeed, so the attach target has
-    // to be a new keeper session created while the flag is still on.
-    //
-    // The production disable is the daemon start: `reconcile_and_route_new_sessions_to_daemon` writes
-    // the flag off after attaching. A tree without that seam keeps the gap instead of reporting a
-    // stage it never drove.
-    if (!surfaces.ownershipDisableSurface) {
-      await ctx.evidence.record({
-        case: 'enable-disable-rollback-sequence',
-        step: 'disable',
-        absent: 'ownershipDisableSurface',
-        driven: ['both-owners-live', 'rollback-refused-with-count', 'rollback-succeeded-once-ended'],
-        note: 'nothing in production clears the keeper flag (no startup pass writes it off), so disable-then-attach is undriven',
-      });
-      throw gap(
-        GAP.OWNERSHIP_FLAG_ABSENT,
-        `${GAP.OWNERSHIP_FLAG_ABSENT}: no startup pass disables the keeper flag, so "after disabling the flag, existing keeper sessions still attach" cannot be driven. The other three stages ran and are recorded in evidence`,
-      );
-    }
-    const strandId = randomUUID();
-    await ctx.daemon.spawn({ sessionId: strandId, workspaceId: ctx.workspaceId, cwd: ctx.paths.repo });
-    const strandEntry = (await ctx.keeper.ownership()).find((entry) => entry.sessionId === strandId);
-    if (!strandEntry) {
-      const routing = await keeperRoutingGap(ctx);
-      throw gap(
-        routing.code,
-        `${routing.detail}: ${strandId} was spawned with the flag on but is not in the keeper's registry, so there is no keeper session to strand`,
-      );
-    }
-    const beforeDisable = await readOwnershipTable(ctx.paths.dataDir);
-    if (beforeDisable?.sessions?.[strandId]?.owner !== 'keeper') {
-      throw fail(
-        FAIL.PROTOCOL,
-        `${strandId} is recorded as ${JSON.stringify(beforeDisable?.sessions?.[strandId] ?? null)} before the disable, expected a keeper row`,
-      );
-    }
-
-    // SIGTERM is `shutdown_gracefully`, not a handover: the daemon yields its socket without
-    // transferring ownership, which is what leaves the keeper holding `strandId` for the successor.
-    await ctx.killDaemon('SIGTERM');
-    ctx.daemon = await ctx.startDaemon({ role: 'seq-disabled', binary: bundledDaemon });
-    const afterDisable = await readOwnershipTable(ctx.paths.dataDir);
-    if (afterDisable?.keeperOwnershipEnabled !== false) {
-      throw fail(
-        FAIL.PROTOCOL,
-        `the daemon start did not write the new-session routing flag off (table: ${JSON.stringify(afterDisable)})`,
-      );
-    }
-    const stranded = await until(`the disabled daemon lists ${strandId}`, 30_000, async () => {
-      const rows = await ctx.daemon.liveSessions();
-      return rows.find((row) => row.backendId === strandId) ?? null;
-    });
-    if (stranded.localChildPid !== strandEntry.pid) {
-      throw fail(
-        FAIL.IDENTITY_MISMATCH,
-        `${strandId}: pid changed ${strandEntry.pid} -> ${stranded.localChildPid} across the disable restart, so the session was respawned instead of reattached`,
-      );
-    }
-    if (afterDisable?.sessions?.[strandId]?.owner !== 'keeper') {
-      throw fail(
-        FAIL.PROTOCOL,
-        `${strandId} is recorded as ${JSON.stringify(afterDisable?.sessions?.[strandId] ?? null)} after the disable; the flip must not rewrite an existing owner`,
-      );
-    }
-    const strandedAttachment = await ctx.attachSession(strandId, null);
-    if (strandedAttachment.gap) {
-      throw fail(
-        FAIL.GAP_IN_NO_GAP_CASE,
-        `attach of ${strandId} after the disable reported a gap: ${JSON.stringify(strandedAttachment.gap)}`,
-      );
-    }
-    const strandedSession = new AttachedSession(strandedAttachment, ctx.evidence);
-    try {
-      const ping = Buffer.from(`SEQ-DISABLED:${nonce()}\n`);
-      await writeToSession(ctx, strandId, strandedSession, ping, 'echo from the keeper session after the disable', 30_000);
-    } finally {
-      strandedSession.attachment.stream.close();
-    }
-
-    await ctx.evidence.record({
-      case: 'enable-disable-rollback-sequence',
-      directId,
-      keeperId,
-      targetVersion,
-      stagedKey: staged.key,
-      refusalCode: refusal.code,
-      counted,
-      plists,
-      report,
-      disabledSession: strandId,
-      disabledSessionPid: strandEntry.pid,
-    });
-    return {
-      directId,
-      keeperId,
-      counted,
-      refusalCode: refusal.code,
-      rollbackSucceededAfterSessionEnded: true,
-      stagedGenerationUsed: staged.key,
-      disabledSessionStillAttached: strandId,
-      note: 'the refusal and the success are driven through the shipped CLI, and a restart with keeper ownership disabled still serves the keeper session at its original pid',
-    };
-  },
-);
 
 // Importing this file must never start anything: the CLI runs only when it is the entry point.
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

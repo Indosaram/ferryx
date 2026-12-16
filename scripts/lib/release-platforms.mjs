@@ -36,24 +36,6 @@ import {
   symbolCounts,
   uuidsOf,
 } from "./release-dsym.mjs";
-import { readTarGzMember } from "./dsym-symbolication.mjs";
-import {
-  assertKeeperInApp,
-  buildKeeperUniversal,
-  installKeeperIntoApp,
-  KEEPER_BINARY_NAME,
-  KEEPER_MANIFEST_NAME,
-  KEEPER_RESOURCE_DIR,
-  keeperExpectations,
-  keeperCrateVersion,
-  keeperProtocol,
-  refreshKeeperDigest,
-  stageKeeper,
-} from "./keeper-bundle.mjs";
-import {
-  assertKeeperRollbackManifest,
-  writeKeeperRollbackManifest,
-} from "./keeper-rollback-manifest.mjs";
 import {
   assembleDaemonHelper,
   codesignArgs,
@@ -1553,92 +1535,25 @@ export function refreshBundledHelperManifest(appPath) {
 }
 
 /**
- * Re-derives, from the bytes as they now stand, the in-bundle documents that describe payload files.
+ * Re-derives `helpers/manifest.json` from the bytes as they now stand.
  *
- * Both documents live under `Contents/Resources` and both describe a file that code signing has just
- * rewritten:
+ * The manifest carries each helper's sha256 and byte length (measured: aarch64 1590640 -> 1599648
+ * when the signature blob is appended). `helper_assets::resolve_helper_asset` compares the bundled
+ * bytes against those values, so a stale entry makes every SSH spawn fail with
+ * helper_asset_length_mismatch. It runs after the last signature that rewrites a helper and before
+ * the outer app is sealed, because the manifest sits inside the bundle's sealed resource envelope.
  *
- *  * `helpers/manifest.json` carries each helper's sha256 and byte length (measured: aarch64
- *    1590640 -> 1599648 when the signature blob is appended). `helper_assets::resolve_helper_asset`
- *    compares the bundled bytes against those values, so a stale entry makes every SSH spawn fail
- *    with helper_asset_length_mismatch.
- *  * `keeper/keeper.json` carries the keeper's sha256 and byte count, which
- *    `keeper_startup::payload_digest` verifies before a generation is installed. A stale digest
- *    there fails `run_keeper_install_pass`, and the boot path only logs it as a warning
- *    (`server.rs`: "keeper startup pass did not complete"), so the shipped app would run with no
- *    keeper at all while looking healthy.
- *
- * The position matters in both directions. This runs after the last signature that rewrites a
- * payload file, and before the outer app is sealed, because both documents sit inside the bundle's
- * sealed resource envelope: rewriting them after the outer `codesign` would invalidate the seal.
- * Keeping the call inside `finalizeMacosBundle` is what makes that order impossible for a call site
- * to get wrong -- callers previously re-derived the keeper digest themselves, and finalize then
- * re-signed the keeper, so the digest described bytes that never shipped.
+ * A bundle that still carries the retired PTY keeper payload is refused: the daemon no longer
+ * installs a keeper, so shipping one would only ship dead bytes under a signature.
  */
-function refreshBundleSidecars(appPath, { requireKeeper = false } = {}) {
-  const helperChanges = refreshBundledHelperManifest(appPath);
-  const keeperResourceDir = join(appPath, "Contents", "Resources", KEEPER_RESOURCE_DIR);
-  const hasBinary = existsSync(join(keeperResourceDir, KEEPER_BINARY_NAME));
-  const hasManifest = existsSync(join(keeperResourceDir, KEEPER_MANIFEST_NAME));
-
-  // Both halves must be present or neither. The two states that used to slip through:
-  //
-  //  * `keeper.json` without the binary -- `refreshKeeperDigest` already refuses that pairing, so it
-  //    failed here rather than shipping.
-  //  * the binary without `keeper.json` -- silent. The keeper would ship with no digest for
-  //    `keeper_startup::payload_digest` to check, no dSYM pairing in the archive manifest, and no
-  //    version for the rollback floor to agree with, and nothing in the pipeline would notice. That
-  //    is a keeper-less install pass wearing a keeper payload's shape, so it is refused here.
-  if (hasBinary && !hasManifest) {
+function refreshBundleSidecars(appPath) {
+  const keeperResourceDir = join(appPath, "Contents", "Resources", "keeper");
+  if (existsSync(keeperResourceDir)) {
     throw new Error(
-      `bundle ${appPath} carries Contents/Resources/${KEEPER_RESOURCE_DIR}/${KEEPER_BINARY_NAME} but no ${KEEPER_MANIFEST_NAME} beside it: ` +
-        "the keeper would ship without a recorded digest, version or protocol, and keeper_startup would install nothing",
+      `bundle ${appPath} carries Contents/Resources/keeper: the PTY keeper is retired and the daemon installs none, so that payload must not ship`,
     );
   }
-  if (requireKeeper && !hasManifest) {
-    throw new Error(
-      `bundle ${appPath} carries no Contents/Resources/${KEEPER_RESOURCE_DIR}/${KEEPER_MANIFEST_NAME} and requireKeeper was set: ` +
-        "this path installs a keeper, so sealing the bundle without one would ship a daemon that cannot supervise a PTY",
-    );
-  }
-  return {
-    helperChanges,
-    keeper: hasManifest ? refreshKeeperDigest({ resourceDir: keeperResourceDir }) : null,
-  };
-}
-
-/** The keeper binary's path inside the updater archive, whose root member is `Ferryx.app`. */
-export const UPDATER_KEEPER_MEMBER = `Ferryx.app/Contents/Resources/${KEEPER_RESOURCE_DIR}/${KEEPER_BINARY_NAME}`;
-
-/**
- * Proves the finished updater archive carries exactly the keeper bytes the sealed bundle described.
- *
- * `finalizeMacosBundle` re-derives `keeper.json` from the signed bytes, so the bundle's own claim is
- * true at the moment it is sealed. The archive is a second, later copy of those bytes: `tar` runs
- * after stapling and any pass over the bundle in between could rewrite the keeper again. Comparing
- * the archive member's hash with the sealed digest is the only check made against the file users
- * actually download, and it fails closed -- an absent README-style "warning" is exactly how a
- * keeper-less install pass ships silently today.
- */
-export function verifyShippedKeeperDigest({ archivePath, expectedSha256, memberPath = UPDATER_KEEPER_MEMBER }) {
-  if (typeof expectedSha256 !== "string" || expectedSha256 === "") {
-    throw new Error(
-      `refusing to accept ${archivePath}: no sealed keeper digest was supplied, so the archive's keeper cannot be tied to the signed bundle`,
-    );
-  }
-  const member = readTarGzMember({ bytes: readFileSync(archivePath), memberPath });
-  if (member === null) {
-    throw new Error(
-      `updater archive ${archivePath} carries no ${memberPath}; the daemon installs a keeper from that exact member, so the app would ship without one`,
-    );
-  }
-  if (member.sha256 !== expectedSha256) {
-    throw new Error(
-      `updater archive ${archivePath} carries ${memberPath} hashing to ${member.sha256}, but the sealed bundle recorded ${expectedSha256}: ` +
-        "the keeper was rewritten after its manifest was written, and keeper_startup::payload_digest would refuse the generation",
-    );
-  }
-  return { memberPath, sha256: member.sha256 };
+  return { helperChanges: refreshBundledHelperManifest(appPath) };
 }
 
 export function finalizeMacosBundle({
@@ -1649,7 +1564,6 @@ export function finalizeMacosBundle({
   notaryProfile = null,
   approveNotarization = false,
   entitlements = null,
-  requireKeeper = false,
   exec = macExec,
 }) {
   const recordedEntitlements = entitlements === null ? null : readFileSync(entitlements, "utf8");
@@ -1657,7 +1571,7 @@ export function finalizeMacosBundle({
 
   // Re-sign inside-out. Pass 1 seals the helper payload the bundled manifest
   // describes; the manifest is then re-derived while that subtree's bytes are
-  // final. Pass 2 seals the remaining loose Mach-O files (including the keeper),
+  // final. Pass 2 seals the remaining loose Mach-O files,
   // the nested helper bundles, and finally the outer app, so the seal covers
   // every byte written above (a later write to any file is what invalidated the
   // 2026.11.18 seal).
@@ -1695,13 +1609,10 @@ export function finalizeMacosBundle({
     }
   }
 
-  // Every signature above appended a blob to the files it sealed, so the documents that describe
-  // those bytes are now stale. They are inside the app's sealed resource envelope, so they must be
-  // rewritten here -- after signing, before the outer seal. `finalizeMacosBundle` owns this step so
-  // no call site can re-derive a digest before the signature that invalidates it. The helper half
-  // is already current from the pass-1 refresh above and is idempotent here; the keeper was signed
-  // in pass 2, so this is where its digest stops describing pre-signature bytes.
-  const sidecars = refreshBundleSidecars(appPath, { requireKeeper });
+  // Every signature above appended a blob to the files it sealed, so the manifest that describes
+  // those bytes must be current before the outer seal. The pass-1 refresh above already made it so;
+  // this call is idempotent and also refuses a bundle that still carries the retired keeper.
+  const sidecars = refreshBundleSidecars(appPath);
 
   if (signingIdentity) {
     exec("codesign", [...codesignArgs(signingIdentity, bundleEntitlements), appPath]);
@@ -1736,11 +1647,6 @@ export function finalizeMacosBundle({
     }
   }
 
-  // Read the sealed payload back: nothing may have rewritten the keeper after its digest was
-  // re-derived above, and this refuses a bundle whose manifest disagrees with the bytes inside it.
-  // `requireKeeper` turns "a keeper is optional here" into "this bundle must carry one", so the two
-  // macOS release paths cannot seal a keeper-less app even if the install step is skipped.
-  if (sidecars.keeper !== null || requireKeeper) assertKeeperInApp({ appPath });
   // A signed-but-unnotarized macOS build is rejected by Gatekeeper on end-user machines
   // ("Unnotarized Developer ID"), and the updater tar/DMG then ship without a ticket: a green
   // build whose artifacts are unusable. Ad-hoc identities ('-' and nothing else) mark bundles
@@ -1808,7 +1714,6 @@ export function finalizeMacosBundle({
     appPath,
     dmgPath,
     notarizations,
-    keeper: sidecars.keeper,
     helperManifestChanges: sidecars.helperChanges,
   };
 }
@@ -2039,7 +1944,7 @@ function importPrebuiltDsym({ prebuiltDir, name, outPath }) {
  * source tree, so the macbook stage can sign, notarize and package it without compiling here.
  *
  * `prebuiltDir` is the unpacked output of scripts/release-macos-prebuilt.sh: `release/` holds the
- * unstripped arm64 executables (ferryx, ferryx-cli, ferryx-rd-client, ferryx-ptykeeper) plus the
+ * unstripped arm64 executables (ferryx, ferryx-cli, ferryx-rd-client) plus the
  * x86_64 `ferryx-cli-x86_64` for Intel Macs, `dsyms/`
  * their dSYMs (extracted on the build host, where the debug maps' object files exist), `bundle/macos/Ferryx.app` the unsigned app, `ffmpeg-payload/aarch64-apple-darwin` the
  * staged LGPL payload it links, and `prebuilt-receipt.json` the identity it was built from. The
@@ -2063,7 +1968,7 @@ export function importMacosPrebuilt({ prebuiltDir, plan, isolatedSource, aarch64
     }
   }
   const binaries = [
-    ...["ferryx", "ferryx-cli", "ferryx-rd-client", "ferryx-ptykeeper"].map((name) => ({
+    ...["ferryx", "ferryx-cli", "ferryx-rd-client"].map((name) => ({
       name,
       arch: "arm64",
       to: join(aarch64Rel, name),
@@ -2433,7 +2338,7 @@ export async function buildHost({
 
       // Build Darwin arm64. FERRYX_MACOS_PREBUILT names a directory compiled from this same plan on
       // a separate Darwin build host (scripts/release-macos-prebuilt.sh): this host then takes the
-      // compiled outputs from there and does everything else -- keeper install, dSYM gate, signing,
+      // compiled outputs from there and does everything else -- dSYM gate, signing,
       // notarization and packaging -- exactly as below. The prebuilt receipt must name this plan's
       // commit, tag and version, so outputs of another source tree are refused.
       // `buildSsh` does the same with a Darwin build host reached over SSH: the compile runs there
@@ -2634,55 +2539,6 @@ export async function buildHost({
         payloadDir: join(isolatedSource, FFMPEG_PAYLOAD_REL, "aarch64-apple-darwin"),
       });
 
-      // 2a. Keeper payload. The plan ships supervised restart and the PTY keeper in ONE release and
-      // states "the build asserts the keeper binary is present in the bundle", so the keeper is
-      // built here, placed inside the app, and asserted on the bytes that ship -- before the dSYM
-      // archive and before anything is signed or notarized. A release that cannot show the keeper
-      // in its bundle therefore cannot be produced, which is what removes the keeper-less
-      // supervisor hazard structurally instead of by sequencing releases.
-      const keeperDir = join(runDir, "keeper");
-      if (prebuiltDir) {
-        // Compiled on the build host with the same command buildKeeperUniversal runs; staged here.
-        stageKeeper({
-          destDir: keeperDir,
-          slices: [join(aarch64Rel, "ferryx-ptykeeper")],
-          version: plan.appVersion,
-          crateVersion: keeperCrateVersion(isolatedSource),
-          protocol: keeperProtocol(isolatedSource),
-          triples: ["aarch64-apple-darwin"],
-        });
-      } else {
-        buildKeeperUniversal({
-          sourceDir: isolatedSource,
-          targetDir: cargoTargetDir,
-          destDir: keeperDir,
-          triples: ["aarch64-apple-darwin"],
-          appVersion: plan.appVersion,
-          env: buildEnv,
-          sourceDateEpoch: plan.sourceDateEpoch,
-        });
-      }
-      const keeperResourceDir = installKeeperIntoApp({ appPath, stagedDir: keeperDir });
-      execFileSync("chmod", ["755", join(keeperResourceDir, "ferryx-ptykeeper")], { stdio: "pipe" });
-      // Both expectations, from the tree this bundle was built from: the generation name (app
-      // version) and the keeper crate version. Passing only the former skips the crate-version
-      // comparison inside `assertKeeperBundled`, so a keeper built from a different source tree
-      // than the daemon beside it would ship without the release noticing.
-      assertKeeperInApp({ appPath, ...keeperExpectations({ sourceDir: isolatedSource, appVersion: plan.appVersion }) });
-      // 2a-ii. The rollback floor the daemon reads at `Contents/Resources/keeper/latest.json`
-      // (`daemon::rollback::shipped_manifest_path`). Nothing else in this pipeline emits that file:
-      // the updater `latest.json` is published to the release page, never copied into the bundle,
-      // so without this every rollback on a shipped build answers
-      // KEEPER_ROLLBACK_FLOOR_UNVERIFIED. Derived from the same ledger the published manifest uses,
-      // written beside the keeper payload just asserted, and re-checked here -- all before the dSYM
-      // archive and before anything is signed, so the floor is sealed into the notarized bytes.
-      writeKeeperRollbackManifest({
-        appPath,
-        appVersion: plan.appVersion,
-        sourceDir: isolatedSource,
-      });
-      assertKeeperRollbackManifest({ appPath, appVersion: plan.appVersion, sourceDir: isolatedSource });
-
       // 2b. Phase 0 dSYM gate, on the bytes that will ship. `profile.release` strips symbols and
       // compiles without debug info, which leaves dsymutil nothing to extract and makes every
       // `ferryx +<offset>` crash frame permanently anonymous -- the 2026-11-15 SIGSEGV named no
@@ -2699,9 +2555,6 @@ export async function buildHost({
         { name: "ferryx-cli", arch: "arm64", slices: [join(aarch64Rel, "ferryx-cli")], binary: join(aarch64Rel, "ferryx-cli") },
         { name: "ferryx-cli-x86_64", arch: "x86_64", slices: [join(x86_64Rel, "ferryx-cli")], binary: join(x86_64Rel, "ferryx-cli") },
         { name: "ferryx-rd-client", arch: "arm64", slices: [join(aarch64Rel, "ferryx-rd-client")], binary: join(aarch64Rel, "ferryx-rd-client") },
-        // The keeper is a shipped executable too: a SIGSEGV in the process that owns every PTY
-        // master is the other crash Phase 0 must be able to symbolicate.
-        { name: "ferryx-ptykeeper", arch: "arm64", slices: [join(aarch64Rel, "ferryx-ptykeeper")], binary: join(keeperResourceDir, "ferryx-ptykeeper") },
       ].filter((entry) => isFile(entry.binary));
       const archived = shipped.map((entry) => {
         const slices = entry.slices.filter((slice) => isFile(slice));
@@ -2756,12 +2609,7 @@ export async function buildHost({
       }
       mkdirSync(dmgDir, { recursive: true });
 
-      // Sealing re-signs the keeper, which rewrites its bytes; the digest `keeper.json` advertises is
-      // therefore re-derived inside this call, from the signed bytes, and returned here as the only
-      // value that describes what ships. Recording a digest before this point (as the pipeline used
-      // to) would publish `keeper.json` and the archive manifest describing a file that no longer
-      // exists by the time the app is installed.
-      const sealed = finalizeMacosBundle({
+      finalizeMacosBundle({
         appPath,
         dmgPath,
         workspaceDir,
@@ -2769,17 +2617,11 @@ export async function buildHost({
         notaryProfile: hostConfig.notaryProfile ?? null,
         approveNotarization,
         entitlements: outerEntitlements,
-        // The keeper was installed into this bundle above and will be shipped in its archive, so
-        // sealing without one is a defect rather than a bundle shape: this path cannot produce a
-        // keeper-less app even if the install step silently did nothing.
-        requireKeeper: true,
       });
 
-      // 4a. dSYM archive manifest, written from the sealed keeper so the archive and the bundle state
-      // one generation and one digest. The UUIDs are unchanged by signing (signing appends a
-      // signature blob; LC_UUID is untouched), and the gate above already proved they match the
-      // built bytes, so the manifest can be finalized after sealing without weakening that check.
-      const shippedKeeper = sealed.keeper;
+      // 4a. dSYM archive manifest. The UUIDs are unchanged by signing (signing appends a signature
+      // blob; LC_UUID is untouched), and the gate above already proved they match the built bytes,
+      // so the manifest can be finalized after sealing without weakening that check.
       writeFileSync(
         join(dsymDir, "manifest.json"),
         `${JSON.stringify(
@@ -2796,20 +2638,6 @@ export async function buildHost({
               dsym: relative(entry.bundle),
             })),
             gate: dsymGate.map((entry) => ({ binary: entry.binaryPath, uuids: entry.binaryUuids, dsyms: entry.bundles.map((bundle) => relative(bundle.path)) })),
-            // What the daemon pairs a crash report against when it looks up a keeper frame, and
-            // what the release gate reads to confirm the shipped keeper has a debug map at all.
-            // The UUIDs come from the archive entry built above, so the keeper block and the
-            // `binaries` entry cannot disagree about which dSYM describes the shipped keeper.
-            keeper: shippedKeeper
-              ? {
-                  version: shippedKeeper.version,
-                  protocolMajor: shippedKeeper.protocolMajor,
-                  protocolMinor: shippedKeeper.protocolMinor,
-                  binary: relative(join(keeperResourceDir, "ferryx-ptykeeper")),
-                  uuids: archived.find((entry) => entry.name === "ferryx-ptykeeper")?.uuids ?? [],
-                  sha256: shippedKeeper.sha256,
-                }
-              : null,
           },
           null,
           2,
@@ -2835,12 +2663,6 @@ export async function buildHost({
           stdio: "pipe",
         },
       );
-      // The archive is the copy users download. Hash the keeper member out of it and require the
-      // sealed digest, so "the bundle said so" is not the only evidence and any rewrite between
-      // sealing and packing fails the build instead of shipping.
-      if (shippedKeeper) {
-        verifyShippedKeeperDigest({ archivePath: updaterTarPath, expectedSha256: shippedKeeper.sha256 });
-      }
       if (dmgPath && existsSync(dmgPath)) {
         execFileSync("cp", [dmgPath, join(artifactsOutDir, "Ferryx_aarch64.dmg")]);
       }

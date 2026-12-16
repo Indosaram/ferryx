@@ -345,8 +345,7 @@ test('planned paths all live inside the fixture root and pass the isolation chec
   const paths = planPaths(root);
   // Pure path arithmetic: this asserts the layout, and touches no directory.
   assert.ok(paths.daemonSocketPath.startsWith(root));
-  assert.ok(paths.bundledDaemonPath.startsWith(root));
-  assert.ok(paths.bundledKeeperPath.startsWith(root));
+  assert.ok(paths.ownershipPath.startsWith(root));
   assert.equal(assertIsolation(paths), undefined);
 });
 

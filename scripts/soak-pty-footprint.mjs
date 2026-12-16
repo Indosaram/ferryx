@@ -93,7 +93,6 @@ import {
   sleep,
   sleepUntil,
   spawnSession,
-  stageSoakDaemon,
   stopRecorded,
   writeOutputCommand,
 } from './lib/perf-fixture.mjs';
@@ -1134,13 +1133,8 @@ async function main(argv = process.argv.slice(2), env = process.env, deps = {}) 
   }
   assertIsolated(layout, childEnv);
 
-  const requestedDaemonBin = path.resolve(options.daemonBin);
+  const daemonBin = path.resolve(options.daemonBin);
   const keeperBin = path.resolve(options.keeperBin);
-  // The daemon must run from `Contents/MacOS` with the keeper at `Contents/Resources/keeper`, or
-  // `ensure_keeper` answers `PayloadAbsent` and no session can ever be keeper-owned. `daemonBin` below
-  // is the executable this run actually spawns; `requestedDaemonBin` is what the operator supplied and
-  // is kept in the evidence so the two are never confused.
-  const daemonBin = stageSoakDaemon(layout, requestedDaemonBin, keeperBin);
   const outDir = path.resolve(options.out ?? path.join(process.cwd(), '.omo', 'evidence', 'pty-footprint-soak', runId));
   if (isInside(outDir, layout.root)) {
     throw new GuardError(
@@ -1151,7 +1145,7 @@ async function main(argv = process.argv.slice(2), env = process.env, deps = {}) 
   const samplesPath = path.join(outDir, 'footprint-samples.jsonl');
   const summaryPath = path.join(outDir, 'footprint-summary.json');
   writeFileSync(samplesPath, '');
-  writeFileSync(path.join(outDir, 'isolation.json'), `${JSON.stringify({ runId, layout, envKeys: Object.keys(childEnv).filter((key) => key.startsWith('FERRYX_') || key === 'HOME' || key.startsWith('XDG_') || key === 'TMPDIR').sort(), daemonBin, requestedDaemonBin, daemonBundled: daemonBin !== requestedDaemonBin, keeperBin, options }, null, 2)}\n`);
+  writeFileSync(path.join(outDir, 'isolation.json'), `${JSON.stringify({ runId, layout, envKeys: Object.keys(childEnv).filter((key) => key.startsWith('FERRYX_') || key === 'HOME' || key.startsWith('XDG_') || key === 'TMPDIR').sort(), daemonBin, keeperBin, options }, null, 2)}\n`);
 
   const startedAt = new Date();
   const startedMs = startedAt.getTime();
@@ -1269,11 +1263,7 @@ async function main(argv = process.argv.slice(2), env = process.env, deps = {}) 
         sessionsDir: layout.sessions,
         home: layout.home,
         productionRuntimeDir: productionRuntimeDir(env),
-        // The build the operator supplied, and the executable this run actually spawned. They differ on
-        // macOS by design: the daemon only finds its keeper payload inside `Contents/MacOS`.
-        requestedDaemonBin,
         daemonBin,
-        daemonBundled: daemonBin !== requestedDaemonBin,
       },
       processes: { keeper: keeperRecorded, daemon: daemonRecorded },
       retainedProcesses: unrecorded,

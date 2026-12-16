@@ -149,10 +149,8 @@ const PRODUCTION_KEEPER_LABEL = 'com.ferryx.ptykeeper';
 const KEEPER_OWNER_LABEL = 'keeper';
 const DAEMON_OWNER_LABEL = 'daemon';
 
-/** `keeper_launchd::BINARY_NAME` and `keeper_startup::BUNDLE_KEEPER_DIR`. */
+/** `keeper_launchd::BINARY_NAME`. */
 const KEEPER_BINARY_NAME = 'ferryx-ptykeeper';
-const BUNDLE_KEEPER_DIR = 'keeper';
-const BUNDLE_MANIFEST_NAME = 'keeper.json';
 
 /**
  * The shell script both arms run as the echo child.
@@ -191,8 +189,6 @@ const GAP = {
   RESIDUAL_UNCONSUMED_BYTES: 'RESIDUAL_UNCONSUMED_BYTES',
   NOT_ON_MACOS: 'NOT_ON_MACOS',
   UNSUPPORTED_PLATFORM: 'UNSUPPORTED_PLATFORM',
-  /** The staged app bundle the daemon needs in order to install a keeper payload is not usable. */
-  KEEPER_BUNDLE_UNUSABLE: 'KEEPER_BUNDLE_UNUSABLE',
   /** The keeper the harness started never answered, so no routing proof could be obtained. */
   KEEPER_ROUTING_UNPROVEN: 'KEEPER_ROUTING_UNPROVEN',
   /** The daemon did not route the session to the keeper: the flag, the probe, or the wire refused. */
@@ -879,17 +875,6 @@ function planPaths(root) {
   const runtimeDir = path.join(root, 'rt');
   const legacyRuntimeDir = path.join(root, 'legacy');
   const dataDir = path.join(root, 'data');
-  /**
-   * The staged macOS app bundle the keeper-daemon arm runs from.
-   *
-   * `keeper_startup::bundle_keeper_dir` derives the payload from `current_exe()`: it requires the
-   * executable's parent to be named `MacOS`, and looks for `../Resources/keeper`. So the daemon that
-   * routes to a keeper must itself live at `Contents/MacOS/<exe>`; no environment variable can point
-   * it at a payload instead. This layout is what makes that reachable without touching a real app.
-   */
-  const bundleContents = path.join(root, 'bundle', 'Ferryx Daemon.app', 'Contents');
-  const bundleMacOsDir = path.join(bundleContents, 'MacOS');
-  const bundleKeeperDir = path.join(bundleContents, 'Resources', BUNDLE_KEEPER_DIR);
   return {
     root,
     runtimeDir,
@@ -912,13 +897,6 @@ function planPaths(root) {
      * is exactly `<dataDir>/pty-ownership.json` -- never `$HOME/.ferryx/...`.
      */
     ownershipPath: path.join(dataDir, 'pty-ownership.json'),
-    bundleContents,
-    bundleMacOsDir,
-    bundleKeeperDir,
-    /** The daemon copy inside the staged bundle; the keeper-daemon arm's executable path. */
-    bundledDaemonPath: path.join(bundleMacOsDir, 'ferryx-daemon-qa'),
-    bundledKeeperPath: path.join(bundleKeeperDir, KEEPER_BINARY_NAME),
-    bundledManifestPath: path.join(bundleKeeperDir, BUNDLE_MANIFEST_NAME),
   };
 }
 
@@ -947,12 +925,6 @@ function assertIsolation(paths) {
     'keeperSocketPath',
     'daemonSocketPath',
     'ownershipPath',
-    'bundleContents',
-    'bundleMacOsDir',
-    'bundleKeeperDir',
-    'bundledDaemonPath',
-    'bundledKeeperPath',
-    'bundledManifestPath',
   ];
   for (const key of inside) {
     const value = paths[key];
@@ -1025,112 +997,9 @@ function prepareDirectories(paths) {
     paths.tmpDir,
     paths.workDir,
     paths.logsDir,
-    paths.bundleMacOsDir,
-    paths.bundleKeeperDir,
   ]) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Staging the bundle the keeper-daemon arm runs from.
-//
-// Fixture setup only: it copies bytes that already exist and writes a manifest describing them.
-// Nothing here compiles, links or signs anything, and nothing is written outside the fixture root.
-// ---------------------------------------------------------------------------------------------
-
-/**
- * The generation version the staged manifest names.
- *
- * `keeper_launchd::keeper_generation_version()` is the *app's* `CARGO_PKG_VERSION`, and
- * `ensure_keeper_service` installs this pass's generation under exactly that name. `looks_like_
- * version` requires three numeric components, which `1.0.0` satisfies.
- *
- * The app version is not readable here without parsing `src-tauri/Cargo.toml`, and the manifest is
- * consulted only for its `sha256` (`keeper_startup::payload_digest`), so one fixed valid name keeps
- * the fixture deterministic instead of guessing at a version that would change per release.
- */
-const STAGED_GENERATION_VERSION = '1.0.0';
-
-/** The manifest schema `scripts/lib/keeper-bundle.mjs` writes for a real release. */
-const KEEPER_MANIFEST_SCHEMA = 'ferryx-keeper-bundle/v1';
-
-/**
- * Stages `<root>/bundle/Ferryx Daemon.app` so a daemon started from it can install a keeper.
- *
- * `keeper_startup::bundle_keeper_dir` derives the payload from `current_exe()`: the executable's
- * parent must be named `MacOS`, and the payload is `../Resources/keeper`. No environment variable
- * redirects it, so the daemon that is expected to route to a keeper must physically live inside a
- * bundle-shaped directory. A plain `target/release/ferryx` returns `PayloadAbsent`, aborts
- * `start_production`, and leaves the ownership flag off -- after which the daemon comes up healthy
- * and silently owns every PTY itself. This staging is what removes that silent fallback.
- *
- * Three facts are proven before returning, because each is a way the arm could start and then
- * quietly measure the direct path:
- * 1. the executable's parent is literally named `MacOS`,
- * 2. the payload binary exists as a regular file under `Resources/keeper`,
- * 3. `keeper.json` records the sha256 of exactly those payload bytes. `payload_digest` compares that
- *    value before installing and returns `PayloadUnusable` on a mismatch.
- */
-function stageDaemonBundle(paths, binaries) {
-  if (path.basename(paths.bundleMacOsDir) !== 'MacOS') {
-    throw gap(
-      GAP.KEEPER_BUNDLE_UNUSABLE,
-      `the staged executable directory is ${paths.bundleMacOsDir}, which bundle_keeper_dir does not accept`,
-    );
-  }
-
-  copyExecutable(binaries.daemon, paths.bundledDaemonPath);
-  copyExecutable(binaries.keeper, paths.bundledKeeperPath);
-
-  const digest = createHash('sha256').update(readFileSync(paths.bundledKeeperPath)).digest('hex');
-  const manifest = {
-    schema: KEEPER_MANIFEST_SCHEMA,
-    version: STAGED_GENERATION_VERSION,
-    sha256: digest,
-  };
-  writeFileSync(paths.bundledManifestPath, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
-
-  // Read back rather than trust the write: the daemon hashes the file it finds on disk, so the only
-  // useful proof is the digest of those bytes against the digest the manifest records.
-  const onDisk = createHash('sha256').update(readFileSync(paths.bundledKeeperPath)).digest('hex');
-  if (onDisk !== digest) {
-    throw gap(
-      GAP.KEEPER_BUNDLE_UNUSABLE,
-      `the staged keeper payload changed between copy and manifest (${digest} vs ${onDisk})`,
-    );
-  }
-  for (const required of [paths.bundledDaemonPath, paths.bundledKeeperPath, paths.bundledManifestPath]) {
-    if (!statSync(required).isFile()) {
-      throw gap(GAP.KEEPER_BUNDLE_UNUSABLE, `the staged bundle is missing ${required}`);
-    }
-  }
-  return {
-    bundleExecutable: paths.bundledDaemonPath,
-    payloadBinary: paths.bundledKeeperPath,
-    manifestPath: paths.bundledManifestPath,
-    generationVersion: STAGED_GENERATION_VERSION,
-    payloadSha256: digest,
-  };
-}
-
-/** Copies one binary into the fixture verbatim, then makes it executable. */
-function copyExecutable(source, destination) {
-  let stats;
-  try {
-    stats = statSync(source);
-  } catch {
-    throw gap(GAP.KEEPER_BUNDLE_UNUSABLE, `cannot stage ${destination}: ${source} does not exist`, { source });
-  }
-  if (!stats.isFile()) {
-    throw gap(
-      GAP.KEEPER_BUNDLE_UNUSABLE,
-      `cannot stage ${destination}: ${source} is not a regular file`,
-      { source },
-    );
-  }
-  writeFileSync(destination, readFileSync(source), { mode: 0o700 });
-  chmodSync(destination, 0o700);
 }
 
 /**
@@ -1591,11 +1460,10 @@ class DirectDaemonArm {
 // keeper's own master-read path is behaving, but the report never subtracts it from a daemon arm and
 // `comparisonOf` never selects it.
 //
-// The comparable arm is `KeeperDaemonArm` (arm C): the keeper reached *through* the daemon. That arm
-// is reachable in this build -- `keeper_startup::start_production` calls
-// `KeeperRuntime::activate_new_sessions`, which flips the ownership flag after `KeeperSocketProbe`
-// proves a live keeper on the same runtime socket -- provided the daemon runs from a bundle-shaped
-// directory, which arm C stages for itself.
+// The comparable arm was `KeeperDaemonArm` (arm C): the keeper reached *through* the daemon. No build
+// reaches it any more -- `keeper_startup::start_production` adopts every keeper PTY into the daemon
+// and retires the keeper, so a new session is never keeper-owned -- and arm C reports that as its
+// typed gap instead of a number.
 // ---------------------------------------------------------------------------------------------
 
 class KeeperArm {
@@ -1781,12 +1649,9 @@ class KeeperArm {
 // routes to. `may_activate` is false for an isolated runtime, so no `launchctl` call is made and no
 // LaunchAgent exists in this path at all.
 //
-// Why the bundle is staged: `keeper_startup::start_production` returns `PayloadAbsent` unless the
-// running executable sits at `Contents/MacOS/<exe>` with a payload at `../Resources/keeper`. A plain
-// `target/release/ferryx` therefore never installs a keeper, never activates ownership, and silently
-// owns every session directly -- which would make this arm a second copy of the baseline under a
-// different name. Staging the bundle is what makes the arm real, and `verifyKeeperOwned()` is what
-// proves it did not silently degrade.
+// No build activates that flag any more (the start pass adopts keeper PTYs and routes new sessions
+// to the daemon), so this arm stops at its ownership check with `KEEPER_OWNERSHIP_UNPROVEN` instead of
+// measuring a silently direct-owned session.
 // ---------------------------------------------------------------------------------------------
 
 class KeeperDaemonArm {
@@ -1808,7 +1673,6 @@ class KeeperDaemonArm {
     this.spawnReply = null;
     this.liveSession = null;
     this.lastReply = null;
-    this.bundle = null;
     this.keeperHandshake = null;
   }
 
@@ -1816,14 +1680,11 @@ class KeeperDaemonArm {
     // Fail closed: if isolation cannot be proven, this arm never starts a process at all.
     assertIsolation(this.paths);
 
-    // 1. Stage the bundle, so the daemon that runs is one that can install and prove a keeper.
-    this.bundle = stageDaemonBundle(this.paths, this.binaries);
-
-    // 2. Start the keeper on this fixture's runtime socket. The daemon proves *this* process,
+    // 1. Start the keeper on this fixture's runtime socket. The daemon proves *this* process,
     //    because `KeeperSocketProbe::for_runtime()` resolves the same `FERRYX_RUNTIME_DIR`.
     this.keeper = Supervised.start(
       'keeper',
-      this.paths.bundledKeeperPath,
+      this.binaries.keeper,
       ['--socket', this.paths.keeperSocketPath],
       this.env,
       this.paths.workDir,
@@ -1847,14 +1708,14 @@ class KeeperDaemonArm {
       `${this.name} keeper hello`,
     );
 
-    // 3. Start the daemon from inside the bundle, so `bundle_keeper_dir` finds the payload.
+    // 2. Start the daemon on the same runtime.
     this.daemon = Supervised.start(
       'daemon',
-      this.paths.bundledDaemonPath,
+      this.binaries.daemon,
       ['--daemon'],
       this.env,
       this.paths.workDir,
-      GAP.KEEPER_BUNDLE_UNUSABLE,
+      GAP.DAEMON_BINARY_ABSENT,
     );
     try {
       await this.daemon.waitForToken('stdout', DAEMON_READY_TOKEN, 30_000);
@@ -1864,7 +1725,7 @@ class KeeperDaemonArm {
       });
     }
 
-    // 4. The activation the daemon performed is asserted, not assumed. `start_production` logs
+    // 3. The activation the daemon performed is asserted, not assumed. `start_production` logs
     //    `keeper ownership activation` with the `ActivationOutcome`; `NotProven` means the probe did
     //    not see a live keeper and new sessions stayed direct-owned.
     const activation = readActivation(this.daemon);
@@ -1883,7 +1744,7 @@ class KeeperDaemonArm {
       );
     }
 
-    // 5. The ownership table must already be on before the spawn. `new_session_owner()` is consulted
+    // 4. The ownership table must already be on before the spawn. `new_session_owner()` is consulted
     //    only at spawn time, so a flag written later would leave this session direct-owned.
     const tableBefore = readOwnership(this.paths);
     if (tableBefore.keeperOwnershipEnabled !== true) {
@@ -1894,7 +1755,7 @@ class KeeperDaemonArm {
       );
     }
 
-    // 6. Same client handshake and the same spawn verb as the direct arm.
+    // 5. Same client handshake and the same spawn verb as the direct arm.
     this.control = await LineChannel.connect(this.paths.daemonSocketPath, this.name);
     const handshake = await this.control.call(
       { type: 'handshake', version: DAEMON_PROTOCOL_VERSION },
@@ -1948,10 +1809,10 @@ class KeeperDaemonArm {
     }
     this.sessionId = this.spawnReply.sessionId ?? this.sessionId;
 
-    // 7. The gate. Nothing is measured until the keeper is proven to hold this exact session.
+    // 6. The gate. Nothing is measured until the keeper is proven to hold this exact session.
     this.ownership = await this.verifyKeeperOwned();
 
-    // 8. The tap: a second daemon connection, sink wired at construction, exactly as in arm A.
+    // 7. The tap: a second daemon connection, sink wired at construction, exactly as in arm A.
     //    The daemon is the session's output tap in this arm, because the *daemon* attached to the
     //    keeper; the harness only ever attaches to the daemon.
     this.tap = await LineChannel.connect(this.paths.daemonSocketPath, `${this.name} tap`, {
@@ -2006,8 +1867,7 @@ class KeeperDaemonArm {
       keeperVersion: this.keeperHandshake?.keeperVersion ?? null,
       protocolMajor: this.keeperHandshake?.protocolMajor ?? null,
       protocolMinor: this.keeperHandshake?.protocolMinor ?? null,
-      bundle: this.bundle,
-      daemonExecutable: this.paths.bundledDaemonPath,
+      daemonExecutable: this.binaries.daemon,
       daemonSocketPath: this.paths.daemonSocketPath,
       routingVerb: 'daemon spawn -> keeper SPAWN (routed by the daemon, not by the harness)',
     };
@@ -2473,10 +2333,6 @@ function buildReport({ options, paths, host, facts, results, readiness, arms, st
     comparison: null,
     gaps: [],
     limitations: [
-      'The keeper-daemon arm runs the daemon from a staged bundle under the fixture root, because ' +
-        'start_production derives the keeper payload from current_exe() and returns PayloadAbsent for a plain ' +
-        'target/release/ferryx. The staged executable is a byte copy of --daemon-binary; the staging is fixture ' +
-        'setup, not a build.',
       'The keeper-daemon arm depends on the ownership flag being flipped before the spawn. It asserts the ' +
         "daemon's logged activation outcome and the durable table before spawning, and fails with " +
         'KEEPER_OWNERSHIP_UNPROVEN rather than measuring a silently direct-owned session.',
@@ -2705,7 +2561,7 @@ function parseArgs(argv) {
       '--keeper-binary is required for the keeper-uds and keeper-daemon arms',
     );
   }
-  // The keeper-daemon arm stages a bundle the daemon is started from, so it needs both binaries.
+  // The keeper-daemon arm starts both the keeper and the daemon, so it needs both binaries.
   if (options.arms.includes('keeper-daemon') && !options.daemonBinary) {
     throw new HarnessError('USAGE', '--daemon-binary is required for the keeper-daemon arm');
   }
