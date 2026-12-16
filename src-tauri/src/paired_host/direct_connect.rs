@@ -25,7 +25,7 @@ use super::direct::cert::generate_ephemeral_cert;
 use super::direct::datagram::{spawn_datagram_reader, DatagramMux};
 use super::direct::offer::{DirectConnectionOffer, DirectRole};
 use super::direct::punch::execute_nonce_punch;
-use super::direct::quic::create_quic_endpoint;
+use super::direct::quic::{create_quic_endpoint, spawn_liveness_watch};
 use super::direct::stun::{
     discover_public_endpoint, probe_nat_mapping, resolve_stun_names, symmetric_nat_skip, NatClass,
     NAT_PROBE_TIMEOUT,
@@ -280,9 +280,7 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
                 metrics.record_success(DirectSide::Client, host_id);
                 metrics.record_rtt(DirectSide::Client, host_id, conn.rtt());
                 failures = 0;
-                let reason = conn.closed().await;
-                tracing::info!(host_id, %reason, "direct path lost; falling back to relay");
-                routes.mark_disconnected(host_id, epoch, Instant::now());
+                hold_direct_route(routes, host_id, epoch, &conn).await;
             }
             Ok(Err(err @ (DirectConnectError::Unsupported | DirectConnectError::SymmetricNat))) => {
                 let reason = DirectFailureReason::from_connect_error(&err);
@@ -322,6 +320,20 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
             _ = super::direct_route::NETWORK_CHANGED.notified() => failures = 0,
         }
     }
+}
+
+/// Keeps a published route until its connection ends, then falls back to the relay. The liveness
+/// watch [`expose_on_loopback`] starts closes a connection whose peer went silent, so a blackholed
+/// path ends here within `LIVENESS_DEADLINE` instead of the QUIC idle timeout.
+async fn hold_direct_route(
+    routes: &DirectRoutes,
+    host_id: &str,
+    epoch: u64,
+    conn: &quinn::Connection,
+) {
+    let reason = conn.closed().await;
+    tracing::info!(host_id, %reason, "direct path lost; falling back to relay");
+    routes.mark_disconnected(host_id, epoch, Instant::now());
 }
 
 fn log_attempt_failure(host_id: &str, error: &DirectConnectError, consecutive_failures: u32) {
@@ -594,9 +606,11 @@ async fn expose_on_loopback(
     let bridge = bridge_tcp_listener_to_quic(listener, conn.clone());
     let mux = DatagramMux::new();
     let reader = spawn_datagram_reader(conn.clone(), Arc::clone(&mux));
+    let liveness = spawn_liveness_watch(conn.clone());
     let mut guard = DirectGuard::new(conn.clone(), endpoint).with_datagram_mux(mux);
     guard.track(bridge.abort_handle());
     guard.track(reader.abort_handle());
+    guard.track(liveness.abort_handle());
     Ok((origin, conn, guard))
 }
 
@@ -685,6 +699,9 @@ tokio::task_local! {
     pub(crate) static TEST_STUN_SERVERS: Vec<SocketAddr>;
 }
 
+#[cfg(test)]
+#[path = "direct_liveness_tests.rs"]
+mod liveness_tests;
 #[cfg(test)]
 #[path = "direct_connect_tests.rs"]
 mod tests;

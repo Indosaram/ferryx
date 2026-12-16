@@ -288,7 +288,11 @@ capabilities read.
 - Uses arbitrary UDP ports, not 443. Networks that block outbound UDP or
   non-443 traffic will keep the pair on the relay.
 - QUIC keep-alive is 15 s and the idle timeout is 20 s
-  (`src-tauri/src/paired_host/direct/quic.rs`).
+  (`src-tauri/src/paired_host/direct/quic.rs`). The desktop client does not wait for them: it
+  sends a one-byte probe datagram every 500 ms and closes the connection when the host has
+  acknowledged nothing for 2 s (`spawn_liveness_watch`), so a path that went silent in either
+  direction falls back to the relay, and an idempotent request in flight is retried there once.
+  Hosts older than 2026-11-26 do not accept datagrams and keep the idle timeout alone.
 
 ## Verification status
 

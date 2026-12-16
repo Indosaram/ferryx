@@ -5,7 +5,9 @@
 //! (use the relay) unless a verified direct connection is already published.
 //! Attempts run in the background (see `direct_connect`); a lost connection is
 //! marked `Disconnected` synchronously from its `closed()` watcher, which also
-//! drops the loopback adapter, so the next request goes back to the relay.
+//! drops the loopback adapter, so the next request goes back to the relay. A path
+//! that goes silent is closed by the client's liveness watch
+//! (`direct::quic::spawn_liveness_watch`), so it takes the same way out.
 use parking_lot::Mutex;
 use super::direct::datagram::{DatagramMux, DirectDatagramPeer};
 use std::collections::HashMap;
