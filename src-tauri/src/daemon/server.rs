@@ -910,11 +910,6 @@ fn active_transport_qa_profile() -> bool {
 /// 1024..=65535 is refused instead of silently falling back to the production port.
 pub(crate) const QA_GATEWAY_PORT_ENV: &str = "FERRYX_QA_GATEWAY_PORT";
 
-/// How often, and for how long, a boot restore retries while another listener holds the gateway
-/// port.
-const GATEWAY_RESTORE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
-const GATEWAY_RESTORE_RETRY_BUDGET: Duration = Duration::from_secs(60);
-
 /// Whether another listener holds the loopback gateway `port`, decided by a probe bind so the
 /// gateway's bind error text is never parsed.
 async fn gateway_port_held(port: u16) -> bool {
@@ -9763,12 +9758,10 @@ impl DaemonServer {
             match effective_gateway_port() {
                 Ok(port) => {
                     if let Some(error) = self.restore_remote_gateway_once(port).await {
-                        tracing::info!("Remote gateway port is still held, likely by a retiring predecessor; retrying the restore: {error}");
                         tokio::spawn(Arc::clone(&self).retry_remote_gateway_restore(
                             port,
                             error,
-                            GATEWAY_RESTORE_RETRY_INTERVAL,
-                            GATEWAY_RESTORE_RETRY_BUDGET,
+                            crate::daemon::gateway_restore::FIRST_DELAY,
                         ));
                     }
                 }
@@ -14222,19 +14215,41 @@ impl DaemonServer {
         None
     }
 
-    /// Retries [`Self::restore_remote_gateway_once`] every `interval` while the port stays held,
-    /// for at most `budget`. It stops early once the gateway runs, including when the user
-    /// configured it meanwhile, or when the mode was turned off.
+    /// Retries [`Self::restore_remote_gateway_once`] while the port stays held, for this
+    /// daemon's lifetime: the holder can be a stray child that never exits, and a restore that
+    /// gives up leaves the relay client and the supervisor lease down for good. The wait starts
+    /// at `first_delay` and backs off to [`gateway_restore::MAX_DELAY`]. It stops once the
+    /// gateway runs (including when the user configured it meanwhile), when the mode was turned
+    /// off, or once this daemon committed a handover, so it never takes the port back from its
+    /// successor.
+    ///
+    /// [`gateway_restore::MAX_DELAY`]: crate::daemon::gateway_restore::MAX_DELAY
     async fn retry_remote_gateway_restore(
         self: Arc<Self>,
         port: u16,
         mut error: String,
-        interval: Duration,
-        budget: Duration,
+        first_delay: Duration,
     ) {
-        let deadline = tokio::time::Instant::now() + budget;
-        while tokio::time::Instant::now() + interval <= deadline {
-            tokio::time::sleep(interval).await;
+        let handed_over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let committed = Arc::clone(&handed_over);
+        self.handover_manager.on_commit(move || {
+            committed.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let mut backoff = crate::daemon::gateway_restore::RestoreBackoff::new(first_delay);
+        loop {
+            let (delay, log) = backoff.on_failure(&error, std::time::Instant::now());
+            if log {
+                tracing::warn!(
+                    failures = backoff.failures(),
+                    retry_in_ms = delay.as_millis() as u64,
+                    "Remote gateway port is still held; retrying the restore: {error}"
+                );
+            }
+            tokio::time::sleep(delay).await;
+            if handed_over.load(std::sync::atomic::Ordering::SeqCst) {
+                tracing::info!("Handover committed: the gateway restore stops retrying");
+                return;
+            }
             match self.restore_remote_gateway_once(port).await {
                 Some(next) => error = next,
                 None => {
@@ -14245,10 +14260,6 @@ impl DaemonServer {
                 }
             }
         }
-        tracing::warn!(
-            budget_secs = budget.as_secs(),
-            "Failed to restore daemon remote gateway listener: its port stayed held: {error}"
-        );
     }
 
     /// `RemoteIssueSshGrant` on the owner socket. The caller reaches the gateway through an SSH
@@ -16409,11 +16420,10 @@ mod live_relay_apply_tests {
                 port,
                 error,
                 Duration::from_millis(20),
-                Duration::from_secs(5),
             ),
         )
         .await
-        .expect("the retry ends within its budget");
+        .expect("the retry ends once the port is free");
 
         assert!(server.0.remote_server_handle.lock().is_some());
         assert!(server.0.remote_state.relay_client.read().is_some());
@@ -16423,8 +16433,10 @@ mod live_relay_apply_tests {
         );
     }
 
-    #[tokio::test]
-    async fn boot_restore_stops_retrying_when_the_port_stays_held() {
+    /// A port held far past any fixed budget (a stray child that never exits) is still
+    /// retried; turning the gateway off ends the retry without binding.
+    #[tokio::test(start_paused = true)]
+    async fn boot_restore_keeps_retrying_while_the_port_stays_held_until_turned_off() {
         let root = tempfile::tempdir().unwrap();
         let (server, _relay, _holder, port) = boot_with_held_port(root.path()).await;
         let error = server
@@ -16432,21 +16444,57 @@ mod live_relay_apply_tests {
             .restore_remote_gateway_once(port)
             .await
             .expect("a held port is reported for a retry");
+        let retry = tokio::spawn(Arc::clone(&server.0).retry_remote_gateway_restore(
+            port,
+            error,
+            crate::daemon::gateway_restore::FIRST_DELAY,
+        ));
 
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            Arc::clone(&server.0).retry_remote_gateway_restore(
-                port,
-                error,
-                Duration::from_millis(20),
-                Duration::from_millis(200),
-            ),
-        )
-        .await
-        .expect("the retry gives up after its budget");
+        tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+        assert!(!retry.is_finished(), "a held port is retried for hours");
+        assert!(server.0.remote_server_handle.lock().is_none());
 
+        server.0.remote_state.config.write().mode = RemoteNetworkMode::Off;
+        tokio::time::timeout(Duration::from_secs(120), retry)
+            .await
+            .expect("turning the gateway off ends the retry")
+            .unwrap();
         assert!(server.0.remote_server_handle.lock().is_none());
         assert!(!*server.0.remote_state.is_running.read());
+    }
+
+    /// A predecessor that committed a handover never takes the gateway port back, even when
+    /// the port it waited for is released afterwards.
+    #[tokio::test]
+    async fn boot_restore_stops_after_a_handover_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let (server, _relay, holder, port) = boot_with_held_port(root.path()).await;
+        let error = server
+            .0
+            .restore_remote_gateway_once(port)
+            .await
+            .expect("a held port is reported for a retry");
+        let retry = tokio::spawn(Arc::clone(&server.0).retry_remote_gateway_restore(
+            port,
+            error,
+            Duration::from_millis(20),
+        ));
+        // The retry registers its commit hook before its first wait.
+        tokio::task::yield_now().await;
+        let manager = &server.0.handover_manager;
+        manager.force_prepared_for_test(root.path().join("legacy.sock"));
+        manager.set_retirement_action(|| {});
+        manager
+            .commit_handover_v5(&server.0.terminal_service)
+            .expect("commit");
+        drop(holder);
+
+        tokio::time::timeout(Duration::from_secs(10), retry)
+            .await
+            .expect("a committed handover ends the retry")
+            .unwrap();
+        assert!(server.0.remote_server_handle.lock().is_none());
+        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
     }
 }
 
