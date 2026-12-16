@@ -39,7 +39,8 @@ const GH_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const GH_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
 /// The `--json` field list. Every name is a field `gh pr view` documents.
-const PR_JSON_FIELDS: &str = "number,state,url,title,headRefName,isDraft";
+const PR_JSON_FIELDS: &str =
+    "number,state,url,title,headRefName,headRefOid,statusCheckRollup,isDraft";
 
 /// The Tauri command's request body. Only the command takes one: the hub's sync reads from a lane
 /// directory through [`GhPrSource`] and never builds this.
@@ -66,6 +67,10 @@ pub struct LanePullRequestView {
     pub is_draft: bool,
     /// Canonical `owner/repository` the PR was read from.
     pub repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_state: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +185,8 @@ impl ferryx_hub::lanes::pull_request::PrSource for GhPrSource {
             head_branch: pr.head_branch,
             // Stamped by `record` with the read time it is given.
             observed_at: String::new(),
+            head_sha: pr.head_sha,
+            checks_state: pr.checks_state,
         }))
     }
 }
@@ -330,7 +337,51 @@ fn fetch_pr(program: &Path, target: &PrTarget) -> Result<Option<LanePullRequestV
         head_branch: pr.head_ref_name,
         is_draft: pr.is_draft,
         repository: target.repository.full_name(),
+        head_sha: pr
+            .head_ref_oid
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        checks_state: summarize_checks_state(&pr.status_check_rollup),
     }))
+}
+
+fn summarize_checks_state(rollup: &[serde_json::Value]) -> Option<String> {
+    if rollup.is_empty() {
+        return None;
+    }
+    let mut has_pending = false;
+    for item in rollup {
+        let conclusion = item
+            .get("conclusion")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let state = item
+            .get("state")
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("status").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if matches!(
+            conclusion.as_str(),
+            "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
+        ) || matches!(state.as_str(), "FAILURE" | "ERROR")
+        {
+            return Some("failing".to_string());
+        }
+        if matches!(
+            state.as_str(),
+            "PENDING" | "IN_PROGRESS" | "QUEUED" | "WAITING" | "EXPECTED"
+        ) || (conclusion.is_empty() && state != "SUCCESS" && state != "COMPLETED")
+        {
+            has_pending = true;
+        }
+    }
+    if has_pending {
+        Some("pending".to_string())
+    } else {
+        Some("passing".to_string())
+    }
 }
 
 /// GitHub reports `OPEN` / `CLOSED` / `MERGED`; the projection stores the lowercase form.
@@ -355,6 +406,10 @@ struct GhPrResponse {
     title: String,
     #[serde(rename = "headRefName", default)]
     head_ref_name: String,
+    #[serde(rename = "headRefOid", default)]
+    head_ref_oid: Option<String>,
+    #[serde(rename = "statusCheckRollup", default)]
+    status_check_rollup: Vec<serde_json::Value>,
     #[serde(rename = "isDraft", default)]
     is_draft: bool,
 }

@@ -495,6 +495,8 @@ mod tests {
                 title: "Fix the parser".to_owned(),
                 head_branch: "lane/ledger".to_owned(),
                 observed_at: "2026-11-01T00:00:00+00:00".to_owned(),
+                head_sha: None,
+                checks_state: None,
             },
         )
         .await

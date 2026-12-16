@@ -327,6 +327,8 @@ mod tests {
             title: "Fix the parser".to_owned(),
             head_branch: "lane/ledger".to_owned(),
             observed_at: ANCHOR.to_owned(),
+            head_sha: None,
+            checks_state: None,
         }
     }
 

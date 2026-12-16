@@ -45,7 +45,32 @@ pub(crate) async fn live_reasons(
         ));
     }
     reasons.extend(undelivered_reasons(pool, target.key).await?);
+    if let Some(pr) = super::pull_request::for_lane(pool, target.key).await? {
+        let local_head = read_local_head_sha(target.cwd).await;
+        reasons.extend(super::pull_request::pr_merge_gate_reasons(
+            &pr,
+            local_head.as_deref(),
+        ));
+    }
     Ok(reasons)
+}
+
+async fn read_local_head_sha(cwd: &str) -> Option<String> {
+    let trimmed = cwd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let output = tokio::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(trimmed)
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!sha.is_empty()).then_some(sha)
 }
 
 /// A lane event the lead never received, and an instruction a worker took but never started.
