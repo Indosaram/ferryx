@@ -191,7 +191,10 @@ pub fn adopt_and_retire(
 
     if let Err(reason) = retirement.stop() {
         give_all_back(service, &mut handoff, &adoption.adopted);
-        adoption.keep_all(sessions, format!("stopping the keeper job failed: {reason}"));
+        adoption.keep_all(
+            sessions,
+            format!("stopping the keeper job failed: {reason}"),
+        );
         return Ok(adoption);
     }
     if !retirement.wait_gone(keeper_pid) {
@@ -456,8 +459,13 @@ mod tests {
             // The keeper prints its listening line right after it bound the socket.
             let mut stderr = std::io::BufReader::new(child.stderr.take().expect("stderr"));
             let mut line = String::new();
-            stderr.read_line(&mut line).expect("the keeper's first line");
-            assert!(line.contains("listening on"), "keeper did not start: {line}");
+            stderr
+                .read_line(&mut line)
+                .expect("the keeper's first line");
+            assert!(
+                line.contains("listening on"),
+                "keeper did not start: {line}"
+            );
             std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
             let pid = child.id();
             Self {
@@ -638,8 +646,11 @@ mod tests {
         store: OwnershipStore,
         job: Arc<FakeJob>,
     ) -> KeeperAdoption {
-        let (service, runtime_dir, views) =
-            (Arc::clone(service), runtime_dir.to_path_buf(), views.to_vec());
+        let (service, runtime_dir, views) = (
+            Arc::clone(service),
+            runtime_dir.to_path_buf(),
+            views.to_vec(),
+        );
         tokio::time::timeout(
             Duration::from_secs(60),
             tokio::task::spawn_blocking(move || {
@@ -724,7 +735,11 @@ mod tests {
             .expect("a partial adoption is reported");
         assert!(report.starts_with(KEEPER_ADOPT_PARTIAL), "{report}");
         assert!(report.contains("ACQUIRE_PTY"), "{report}");
-        assert_eq!(job.stops.load(Ordering::SeqCst), 0, "the job is never stopped");
+        assert_eq!(
+            job.stops.load(Ordering::SeqCst),
+            0,
+            "the job is never stopped"
+        );
         assert!(keeper.running(), "the keeper stays alive");
         job.held
             .lock()
@@ -735,11 +750,18 @@ mod tests {
             .expect("hand c back");
         let mut listed = keeper.listed();
         listed.sort();
-        assert_eq!(listed, vec!["a", "b", "c"], "the keeper still owns every session");
+        assert_eq!(
+            listed,
+            vec!["a", "b", "c"],
+            "the keeper still owns every session"
+        );
         for view in &views {
             assert!(pid_alive(view.pid), "{} lost its child", view.session_id);
             assert!(
-                service.pty_manager().get_session(&view.session_id).is_none(),
+                service
+                    .pty_manager()
+                    .get_session(&view.session_id)
+                    .is_none(),
                 "{} has no local copy left",
                 view.session_id
             );
@@ -760,9 +782,18 @@ mod tests {
         let keeper = KeeperProcess::start();
         let service = Arc::new(TerminalService::default());
         let job = Arc::new(FakeJob::of(&keeper));
-        let adoption =
-            run_adoption(&service, keeper.dir.path(), &[], keeper.store(), Arc::clone(&job)).await;
-        assert!(adoption.retired && adoption.adopted.is_empty(), "{adoption:?}");
+        let adoption = run_adoption(
+            &service,
+            keeper.dir.path(),
+            &[],
+            keeper.store(),
+            Arc::clone(&job),
+        )
+        .await;
+        assert!(
+            adoption.retired && adoption.adopted.is_empty(),
+            "{adoption:?}"
+        );
         assert!(!keeper.running());
     }
 
@@ -782,7 +813,10 @@ mod tests {
             Arc::clone(&job),
         )
         .await;
-        assert!(!adoption.retired && adoption.adopted.is_empty(), "{adoption:?}");
+        assert!(
+            !adoption.retired && adoption.adopted.is_empty(),
+            "{adoption:?}"
+        );
         assert!(
             adoption.partial_report().unwrap().contains("runs pid 1"),
             "{adoption:?}"
@@ -903,7 +937,10 @@ mod tests {
         let service = TerminalService::default();
         let store = OwnershipStore::in_runtime_dir(dir.path());
         let adoption = adopt_and_retire(&service, dir.path(), &[view("a")], &store, None).unwrap();
-        assert!(!adoption.retired && adoption.kept.len() == 1, "{adoption:?}");
+        assert!(
+            !adoption.retired && adoption.kept.len() == 1,
+            "{adoption:?}"
+        );
     }
 
     #[test]
@@ -911,8 +948,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let service = TerminalService::default();
         let store = OwnershipStore::in_runtime_dir(dir.path());
-        let error = adopt_and_retire(&service, dir.path(), &[], &store, None)
-            .expect_err("nothing answers");
-        assert!(error.contains("keeper handoff connection failed"), "{error}");
+        let error =
+            adopt_and_retire(&service, dir.path(), &[], &store, None).expect_err("nothing answers");
+        assert!(
+            error.contains("keeper handoff connection failed"),
+            "{error}"
+        );
     }
 }

@@ -919,7 +919,10 @@ mod tests {
             root.join(".keeper-install.lock").exists() && root.join("logs").is_dir(),
             "entries that are not generations are left alone"
         );
-        assert!(remove_generations(&root).unwrap().is_empty(), "a second pass is a no-op");
+        assert!(
+            remove_generations(&root).unwrap().is_empty(),
+            "a second pass is a no-op"
+        );
     }
 
     /// A scripted `launchctl`: `print` answers from `prints` in order, `bootout` answers `bootout`.
@@ -947,7 +950,11 @@ mod tests {
             Ok(generation::LaunchctlOutput {
                 success: self.bootout,
                 stdout: String::new(),
-                stderr: if self.bootout { String::new() } else { "Operation not permitted".into() },
+                stderr: if self.bootout {
+                    String::new()
+                } else {
+                    "Operation not permitted".into()
+                },
             })
         }
     }
@@ -964,7 +971,11 @@ mod tests {
         dir: &Path,
         prints: Vec<generation::LaunchctlOutput>,
         bootout: bool,
-    ) -> (LaunchdKeeperJob, std::sync::Arc<std::sync::Mutex<Vec<String>>>, PathBuf) {
+    ) -> (
+        LaunchdKeeperJob,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        PathBuf,
+    ) {
         let plist = dir.join(format!("{PLIST_LABEL}.plist"));
         fs::write(&plist, "<plist/>").unwrap();
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1019,24 +1030,39 @@ mod tests {
         for (dev, isolated) in [(true, false), (false, true), (true, true)] {
             assert!(LaunchdKeeperJob::for_runtime(dev, isolated, &env).is_none());
         }
-        let job = LaunchdKeeperJob::for_runtime(false, false, &env_of(&[("HOME", "/Users/someone")]))
-            .expect("a production runtime");
+        let job =
+            LaunchdKeeperJob::for_runtime(false, false, &env_of(&[("HOME", "/Users/someone")]))
+                .expect("a production runtime");
         assert_eq!(job.label, PLIST_LABEL);
         assert_eq!(
             job.plist,
-            PathBuf::from(format!("/Users/someone/Library/LaunchAgents/{PLIST_LABEL}.plist"))
+            PathBuf::from(format!(
+                "/Users/someone/Library/LaunchAgents/{PLIST_LABEL}.plist"
+            ))
         );
         assert_eq!(job.root, PathBuf::from("/Users/someone/.ferryx/keeper"));
     }
 
     #[test]
     fn an_exited_pid_is_reported_gone_by_its_exit_event() {
-        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         let pid = child.id();
-        assert!(!wait_for_exit(pid, std::time::Duration::from_millis(50)), "still running");
+        assert!(
+            !wait_for_exit(pid, std::time::Duration::from_millis(50)),
+            "still running"
+        );
         child.kill().unwrap();
-        assert!(wait_for_exit(pid, std::time::Duration::from_secs(10)), "the exit is an event");
+        assert!(
+            wait_for_exit(pid, std::time::Duration::from_secs(10)),
+            "the exit is an event"
+        );
         child.wait().unwrap();
-        assert!(wait_for_exit(pid, std::time::Duration::from_millis(1)), "a reaped pid is gone");
+        assert!(
+            wait_for_exit(pid, std::time::Duration::from_millis(1)),
+            "a reaped pid is gone"
+        );
     }
 }

@@ -53,7 +53,10 @@ fn require_real_launchd() -> PathBuf {
         keeper.display()
     );
     launchctl(&["print", &domain()]).unwrap_or_else(|error| {
-        panic!("{ASK_ENV} is set but {} is not reachable: {error}", domain())
+        panic!(
+            "{ASK_ENV} is set but {} is not reachable: {error}",
+            domain()
+        )
     });
     keeper.canonicalize().unwrap()
 }
@@ -119,7 +122,10 @@ impl Lab {
             .to_lowercase();
         let label = format!("{LABEL_PREFIX}.{role}.{token}");
         assert!(is_private_label(&label), "{label} must be private");
-        let plist = root.path().join("LaunchAgents").join(format!("{label}.plist"));
+        let plist = root
+            .path()
+            .join("LaunchAgents")
+            .join(format!("{label}.plist"));
         let content = with_job_environment(
             generate_keeper_launchd_plist(
                 &label,
@@ -149,9 +155,8 @@ impl Lab {
         launchctl(&["bootstrap", &domain(), &lab.plist.to_string_lossy()]).unwrap();
         // The socket appearing is the keeper's readiness; each directory event re-checks it.
         while KeeperClient::connect(&lab.runtime()).is_err() {
-            rx.recv_timeout(WAIT).unwrap_or_else(|_| {
-                panic!("the keeper job never bound {}", socket.display())
-            });
+            rx.recv_timeout(WAIT)
+                .unwrap_or_else(|_| panic!("the keeper job never bound {}", socket.display()));
         }
         lab
     }
@@ -290,7 +295,13 @@ async fn adopt(
     tokio::time::timeout(
         WAIT,
         tokio::task::spawn_blocking(move || {
-            adopt_and_retire(&service, &runtime, &views, &store, Some(retirement.as_ref()))
+            adopt_and_retire(
+                &service,
+                &runtime,
+                &views,
+                &store,
+                Some(retirement.as_ref()),
+            )
         }),
     )
     .await
@@ -338,7 +349,10 @@ async fn a_launchd_keeper_with_three_sessions_is_adopted_and_booted_out() {
     assert_eq!(adoption.removed_generations, vec!["2026.1216.2"]);
     assert!(!pid_alive(keeper_pid), "the keeper pid is gone");
     assert!(!lab.plist.exists(), "the keeper plist is gone");
-    assert!(!lab.registered(), "launchd no longer has the job, so it cannot relaunch it");
+    assert!(
+        !lab.registered(),
+        "launchd no longer has the job, so it cannot relaunch it"
+    );
     assert!(
         KeeperClient::connect(&lab.runtime()).is_err(),
         "nothing serves the keeper socket"
@@ -377,7 +391,11 @@ async fn a_failed_acquire_leaves_the_launchd_keeper_running_with_every_session()
     assert!(adoption.adopted.is_empty(), "{adoption:?}");
     let report = adoption.partial_report().unwrap();
     assert!(report.starts_with(KEEPER_ADOPT_PARTIAL), "{report}");
-    assert_eq!(lab.job_pid(), Some(keeper_pid), "the same keeper is still running");
+    assert_eq!(
+        lab.job_pid(),
+        Some(keeper_pid),
+        "the same keeper is still running"
+    );
     assert!(lab.plist.exists(), "the plist stays");
     assert!(lab.root.path().join("keeper/2026.1216.2").is_dir());
     hold.held
@@ -398,6 +416,9 @@ async fn a_failed_acquire_leaves_the_launchd_keeper_running_with_every_session()
     assert_eq!(listed, vec!["a", "b", "c"]);
     for view in &views {
         assert!(pid_alive(view.pid), "{} lost its child", view.session_id);
-        assert!(service.pty_manager().get_session(&view.session_id).is_none());
+        assert!(service
+            .pty_manager()
+            .get_session(&view.session_id)
+            .is_none());
     }
 }
