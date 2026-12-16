@@ -579,7 +579,7 @@ pub async fn send_turn(
     let user_turn =
         match claim_request(pool, &thread, &request_id, &prompt, origin_machine_id).await? {
             Claim::Inserted(turn) => *turn,
-            Claim::Existing(row) => return replay(pool, thread_id, &request_id, row).await,
+            Claim::Existing(row) => return replay(pool, thread_id, &request_id, *row).await,
         };
     // The claimed turn runs in its own task, so a caller that goes away (a dropped HTTP
     // connection, a cancelled IPC call) detaches from it instead of stranding it `running`.
@@ -686,7 +686,7 @@ pub(crate) fn in_flight_request_ids() -> Vec<String> {
 
 enum Claim {
     Inserted(Box<SupervisorTurn>),
-    Existing(TurnRow),
+    Existing(Box<TurnRow>),
 }
 
 /// Inserts the user turn as `running` under `request_id`, or returns the turn that already
@@ -710,7 +710,7 @@ async fn claim_request(
     .await
     .map_err(storage_failure)?;
     if let Some(row) = existing {
-        return Ok(Claim::Existing(row));
+        return Ok(Claim::Existing(Box::new(row)));
     }
 
     let turn_id = format!("turn-{}", uuid::Uuid::new_v4());
