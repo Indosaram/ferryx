@@ -1226,8 +1226,27 @@ mod tests {
             &[NOW],
         )
         .await;
+        // Sidebar lane rows in both key formats: a legacy one and two machine-qualified ones, one
+        // of them ordered under a group section of another machine.
+        for (key, section, state) in LANE_ROWS {
+            exec(
+                &pool,
+                "INSERT INTO lane_lifecycles(worktree_key, workspace_id, worktree_path, state,
+                     position, revision, updated_at, created_at)
+                 VALUES(?, ?, '/code/ferryx', ?, 0, 1, ?, ?)",
+                &[key, section, state, NOW, NOW],
+            )
+            .await;
+        }
         pool
     }
+
+    /// `(worktree_key, workspace_id, state)` of the lane rows every source hub holds.
+    const LANE_ROWS: [(&str, &str, &str); 3] = [
+        ("w:ferryx/polish", "ferryx", "pinned"),
+        ("w:machine-a~ferryx/polish", "machine-a~ferryx", "pinned"),
+        ("p:machine-b~ws-1/code/ferryx", "machine-a~ferryx", "archived"),
+    ];
 
     struct Fixture {
         root: PathBuf,
@@ -1414,6 +1433,38 @@ mod tests {
             git_ok(&["-C", &repo, "config", "omo.agentid"]),
             "ferryx-supervisor-d08240e6"
         );
+        fs::remove_dir_all(&fx.root).unwrap();
+    }
+
+    /// `lane_lifecycles` travels in a checkpoint unchanged: no host-id rewrite touches it, so a
+    /// machine-qualified key and its section id come back byte-identical on another machine.
+    #[tokio::test]
+    async fn a_round_trip_keeps_machine_qualified_lane_keys_and_sections() {
+        let fx = fixture("lane-keys", &[("lane-a", G1, "local")], false).await;
+        let hub = fx.root.join("hub");
+        import(
+            &fx.archive,
+            &hub,
+            "machine-b",
+            &[paired("paired-a", "machine-a")],
+            options(&fx.root, &hub, 1_800_000_000),
+        )
+        .await
+        .unwrap();
+        let pool = open_target(&hub).await;
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT worktree_key, workspace_id, state FROM lane_lifecycles ORDER BY worktree_key",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let mut expected: Vec<(String, String, String)> = LANE_ROWS
+            .iter()
+            .map(|(key, section, state)| (key.to_string(), section.to_string(), state.to_string()))
+            .collect();
+        expected.sort();
+        assert_eq!(rows, expected);
+        pool.close().await;
         fs::remove_dir_all(&fx.root).unwrap();
     }
 

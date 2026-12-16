@@ -29,9 +29,11 @@ async fn panel_lanes_suppresses_identical_content_but_publishes_pr_and_settle_ch
         None
     };
     publish_panel_lanes(&model);
+    let mut wire = json!(model);
+    wire["keyFormat"] = json!(2);
     assert_eq!(
         next_lanes().expect("initial frame"),
-        json!({ "type": PANEL_LANES_EVENT, "model": model })
+        json!({ "type": PANEL_LANES_EVENT, "model": wire })
     );
     publish_panel_lanes(&model.clone());
     assert!(next_lanes().is_none(), "same content is not republished");
@@ -65,6 +67,70 @@ async fn panel_lanes_suppresses_identical_content_but_publishes_pr_and_settle_ch
         next_lanes().is_none(),
         "settled content is also deduplicated"
     );
+}
+
+/// IS-5 for row state: a lifecycle write through the daemon's own hub reaches every desktop at
+/// once as `panel.lanes`, not at the next 5-minute PR sync pass. A stale write changed nothing and
+/// publishes nothing. The frame is printed so the gate log shows the exact wire.
+#[tokio::test]
+async fn a_lifecycle_apply_through_the_local_hub_publishes_one_panel_lanes_frame() {
+    set_lease_gate(None);
+    let pool = ferryx_hub::storage::memory().await.expect("database");
+    let effects = CountingEffects::new();
+    let (launch, _) = test_launch(pool.clone(), HubConfig::default(), &effects);
+    publish_hub(&launch, &Arc::new(tokio::sync::Mutex::new(None)));
+    // Unique to this test: the panel channel is process-wide, so frames are matched by key.
+    let key = format!("w:mach-pro~ferryx/live-{}", uuid::Uuid::new_v4().simple());
+    let mut events = subscribe_panel_events();
+    let mut frames_naming = |key: &str| {
+        use tokio::sync::broadcast::error::TryRecvError;
+        let mut found = Vec::new();
+        loop {
+            match events.try_recv() {
+                Ok(frame) => {
+                    if frame["type"] == PANEL_LANES_EVENT && frame.to_string().contains(key) {
+                        found.push(frame);
+                    }
+                }
+                // Frames from tests running beside this one can overrun the channel; keep reading.
+                Err(TryRecvError::Lagged(_)) => {}
+                Err(_) => return found,
+            }
+        }
+    };
+    let body = json!({
+        "worktreeKey": key, "workspaceId": "mach-pro~ferryx", "path": "/code/ferryx/live",
+        "action": "pin", "pinned": true, "expectedRevision": 0,
+    });
+    let (status, answer) = lane_lifecycle_local("apply", body.clone())
+        .await
+        .expect("the local hub answers");
+    assert_eq!(status, 200, "{answer}");
+    let frames = frames_naming(&key);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    println!("PANEL_LANES_FRAME {}", frames[0]);
+    let model = &frames[0]["model"];
+    assert_eq!(model["keyFormat"], 2);
+    let row = &model["sections"][0]["rows"][0];
+    assert_eq!(model["sections"][0]["workspaceId"], "mach-pro~ferryx");
+    assert_eq!(row["worktreeKey"], key.as_str());
+    assert_eq!(row["effectiveState"], "pinned");
+    assert_eq!(*row, answer["row"], "the frame carries the row the write answered");
+
+    let (status, _) = lane_lifecycle_local("apply", body)
+        .await
+        .expect("the local hub answers");
+    assert_eq!(status, 409, "the undo guard refused the replay");
+    let (status, _) = lane_lifecycle_local("read", Value::Null)
+        .await
+        .expect("the local hub answers");
+    assert_eq!(status, 200);
+    assert!(
+        frames_naming(&key).is_empty(),
+        "a refused write and a read publish nothing"
+    );
+    slot_set(&SUPERVISOR_VIEW, None);
+    slot_set(&SUPERVISOR_LAUNCH, None);
 }
 
 #[test]

@@ -496,6 +496,19 @@ mod tests {
         assert_eq!(linked["w:ferryx/ledger"].lane_key, "ledger");
     }
 
+    /// A machine-qualified key (key format 2) names the same lane slug as its legacy form, so the
+    /// PR join and the settle sweep keep working after the migration.
+    #[test]
+    fn candidates_of_parses_the_slug_of_a_machine_qualified_key() {
+        let owners = HashMap::new();
+        assert_eq!(
+            candidates_of("w:mach-pro~ferryx/ledger", "", &owners),
+            candidates_of("w:ferryx/ledger", "", &owners)
+        );
+        assert_eq!(candidates_of("w:mach-pro~ferryx/ledger", "", &owners), ["ledger"]);
+        assert!(candidates_of("p:mach-pro~ferryx/code/ledger", "", &owners).is_empty());
+    }
+
     #[test]
     fn a_lane_branch_is_the_documented_convention() {
         assert_eq!(lane_branch("ledger"), "lane/ledger");

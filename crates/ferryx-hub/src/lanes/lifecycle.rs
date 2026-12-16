@@ -17,6 +17,13 @@
 //! | a managed worktree (`branch = orca/<wsId>/<slug>`, so a slug is known) | `w:<wsId>/<slug>` |
 //! | a project root, a plain folder, an unmanaged worktree (no slug) | `p:<workspaceId>/<path>` |
 //!
+//! Key format 2 ([`KEY_FORMAT`]) qualifies the workspace segment with the machine that owns the
+//! row, `<machineId>~<workspaceId>` ([`machine_worktree_key`]), so one row has one key on every
+//! viewer and two machines with the same folder and slug keep two rows. The section column
+//! (`workspace_id`) takes the same qualified form, or the id of the sidebar group the client
+//! orders the row under. The client mints both; the hub only stores them, so there is no
+//! machine registry here. Unqualified keys are the legacy format and keep working unchanged.
+//!
 //! `<path>` is normalised to forward slashes with leading, trailing and repeated separators
 //! dropped; `wsId` is the slug's owning workspace (the branch's middle segment), not the row's
 //! render group. The managed form survives a checkout moving on disk, which is why it is preferred
@@ -54,6 +61,14 @@ pub const STATES: [&str; 5] = ["pinned", "active", "snoozed", "settled", "archiv
 /// How long a snooze lasts when the caller names no `until`.
 pub const DEFAULT_SNOOZE_SECONDS: i64 = 24 * 60 * 60;
 
+/// The key format this hub reads and stores, advertised as `keyFormat` on every model answer and
+/// `panel.lanes` frame: 2 is the machine-qualified workspace segment. An older hub omits the field,
+/// which is how a client tells it must keep sending legacy keys.
+pub const KEY_FORMAT: i64 = 2;
+
+/// Separates the owning machine from the workspace in a qualified workspace segment.
+const MACHINE_SEPARATOR: char = '~';
+
 /// The lifecycle key for one sidebar row.
 ///
 /// A managed worktree is keyed by its `orca/<wsId>/<slug>` identity so the row keeps its
@@ -63,6 +78,41 @@ pub fn worktree_key(workspace_id: &str, path: &str, slug: Option<&str>) -> Strin
         Some(slug) => format!("w:{workspace_id}/{slug}"),
         None => format!("p:{workspace_id}/{}", normalize_path(path)),
     }
+}
+
+/// [`worktree_key`] for a row owned by `machine_id`: the workspace segment becomes
+/// `<machineId>~<workspaceId>`, so a paired row has the same key from its owner and from a peer.
+pub fn machine_worktree_key(
+    machine_id: &str,
+    workspace_id: &str,
+    path: &str,
+    slug: Option<&str>,
+) -> String {
+    worktree_key(
+        &format!("{machine_id}{MACHINE_SEPARATOR}{workspace_id}"),
+        path,
+        slug,
+    )
+}
+
+/// The workspace segment of a key: `ferryx` for `w:ferryx/x`, `M~ferryx` for `p:M~ferryx/code`.
+pub fn key_workspace(key: &str) -> Option<&str> {
+    key.split_once(':')?
+        .1
+        .split_once('/')
+        .map(|(workspace, _)| workspace)
+}
+
+/// Whether a workspace segment names its owning machine (key format 2).
+fn is_qualified(workspace: &str) -> bool {
+    workspace.contains(MACHINE_SEPARATOR)
+}
+
+/// The machine a key names, when its workspace segment is qualified.
+fn key_machine(key: &str) -> Option<&str> {
+    key_workspace(key)?
+        .split_once(MACHINE_SEPARATOR)
+        .map(|(machine, _)| machine)
 }
 
 /// Forward slashes, no leading, trailing or repeated separator: `/code/ferryx`, `code/ferryx`,
@@ -90,7 +140,8 @@ fn normalize_path(path: &str) -> String {
 /// [`normalize_path`] can never emit, so such a key could never be read back -- it would sit in
 /// the table as a row no query matches. The workspace segment itself is allowed to be empty
 /// (`p:/code/ferryx`, a row whose workspace is not known yet): it round-trips through
-/// [`worktree_key`] unchanged, so it costs nothing to accept.
+/// [`worktree_key`] unchanged, so it costs nothing to accept. Any segment without `/` is a
+/// workspace, which is what lets the machine-qualified `<machineId>~<workspaceId>` form through.
 pub fn valid_key(key: &str) -> bool {
     let Some((prefix, rest)) = key.split_once(':') else {
         return false;
@@ -617,7 +668,12 @@ async fn converge_managed_row(
     if !key.starts_with("w:") || path.is_empty() {
         return Ok(());
     }
-    let provisional = worktree_key(workspace_id, path, None);
+    // A machine-qualified key names its own workspace; the section it is stored under can be a
+    // sidebar group's, which may belong to another machine, so only the key's segment is safe.
+    let provisional = match key_workspace(key).filter(|workspace| is_qualified(workspace)) {
+        Some(owner) => worktree_key(owner, path, None),
+        None => worktree_key(workspace_id, path, None),
+    };
     let existing: Option<String> =
         sqlx::query_scalar("SELECT worktree_key FROM lane_lifecycles WHERE worktree_key = ?")
             .bind(key)
@@ -683,11 +739,25 @@ async fn store_order_row(
     } else {
         String::new()
     };
-    // Existing managed rows beat path aliases, even when the import sends an explicit p: key.
+    // Existing managed rows beat path aliases, even when the import sends an explicit p: key. A
+    // machine-qualified key only ever resolves to a row of the same machine: a group section holds
+    // rows of several machines, and two of them can share a folder path.
+    let machine = key_machine(&key).map(str::to_owned);
+    let same_machine =
+        |stored_key: &str| machine.is_none() || key_machine(stored_key) == machine.as_deref();
+    // A qualified row may sit in another section already (its own, or a group's), so its machine's
+    // rows are candidates wherever they are stored.
+    let machine_prefix = machine
+        .as_deref()
+        .map(|machine| format!("{machine}{MACHINE_SEPARATOR}"))
+        .unwrap_or_default();
     let stored: Vec<(String, String)> = sqlx::query_as(
-        "SELECT worktree_key, worktree_path FROM lane_lifecycles WHERE workspace_id = ?",
+        "SELECT worktree_key, worktree_path FROM lane_lifecycles
+          WHERE workspace_id = ?1
+             OR (?2 <> '' AND substr(worktree_key, 3, length(?2)) = ?2)",
     )
     .bind(workspace_id)
+    .bind(&machine_prefix)
     .fetch_all(&mut **tx)
     .await?;
     let matched = stored
@@ -695,6 +765,7 @@ async fn store_order_row(
         .find(|(stored_key, stored_path)| {
             !path.is_empty()
                 && stored_key.starts_with("w:")
+                && same_machine(stored_key.as_str())
                 && normalize_path(stored_path) == normalize_path(&path)
         })
         .or_else(|| stored.iter().find(|(stored_key, _)| stored_key == &key));
@@ -705,17 +776,22 @@ async fn store_order_row(
         }
     }
     converge_managed_row(tx, &key, workspace_id, &path).await?;
+    // The section is part of what an order writes: the client orders a sidebar group under one
+    // section id, so a row can move from its own section into its group's even when its index is
+    // unchanged, and the read model (grouped by `workspace_id`) must then list it there.
     sqlx::query(
         "INSERT INTO lane_lifecycles(worktree_key, workspace_id, worktree_path, state, pinned_tabs,
              position, revision, updated_at, created_at)
          VALUES(?, ?, ?, 'active', '[]', ?, 1, ?, ?)
          ON CONFLICT(worktree_key) DO UPDATE SET
              position = excluded.position,
+             workspace_id = excluded.workspace_id,
              worktree_path = CASE WHEN excluded.worktree_path <> '' THEN excluded.worktree_path
                                  ELSE lane_lifecycles.worktree_path END,
              revision = lane_lifecycles.revision + 1,
              updated_at = excluded.updated_at
          WHERE lane_lifecycles.position IS NOT excluded.position
+            OR lane_lifecycles.workspace_id IS NOT excluded.workspace_id
             OR (excluded.worktree_path <> ''
                 AND lane_lifecycles.worktree_path IS NOT excluded.worktree_path)",
     )
@@ -731,24 +807,37 @@ async fn store_order_row(
 }
 
 /// A listed row's authoritative identity, supplied by the same worktree listing the UI renders.
+///
+/// `legacy_key` / `legacy_workspace_id` are the row's pre-format-2 key and section (the viewer's
+/// own workspace id, unqualified). A hub that predates them ignores both, so a client can always
+/// send them.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListedIdentity {
     pub worktree_key: String,
     pub workspace_id: String,
     pub path: String,
+    #[serde(default)]
+    pub legacy_key: Option<String>,
+    #[serde(default)]
+    pub legacy_workspace_id: Option<String>,
 }
+
+/// The `hub_meta` key prefix recording that a canonical key was filled from its legacy row.
+pub const LEGACY_FILL_MARKER: &str = "lane_lifecycles.legacy_filled:";
 
 /// Resolve provisional imports before rendering, including when listing arrives after import.
 /// This only renames existing rows: listing a checkout must not create a lifecycle or wake it.
+///
+/// It also converges a legacy row onto the machine-qualified key ([`fill_from_legacy`]), the one
+/// exception to "creates nothing": the copy exists only because the legacy row does.
 pub async fn reconcile_identities(pool: &SqlitePool, rows: &[ListedIdentity]) -> Result<()> {
     let mut tx = pool.begin_write().await?;
     for row in rows {
-        if !valid_key(&row.worktree_key) {
-            return Err(HubError::message(format!(
-                "not a lifecycle key: {}",
-                row.worktree_key
-            )));
+        for key in std::iter::once(&row.worktree_key).chain(row.legacy_key.as_ref()) {
+            if !valid_key(key) {
+                return Err(HubError::message(format!("not a lifecycle key: {key}")));
+            }
         }
         converge_managed_row(&mut tx, &row.worktree_key, &row.workspace_id, &row.path).await?;
         sqlx::query("UPDATE lane_lifecycles SET worktree_path = ? WHERE worktree_key = ?")
@@ -756,8 +845,102 @@ pub async fn reconcile_identities(pool: &SqlitePool, rows: &[ListedIdentity]) ->
             .bind(&row.worktree_key)
             .execute(&mut *tx)
             .await?;
+        if let Some(legacy) = row.legacy_key.as_deref() {
+            fill_from_legacy(&mut tx, row, legacy).await?;
+        }
     }
     tx.commit().await?;
+    Ok(())
+}
+
+/// Copies a listed row's legacy lifecycle onto its machine-qualified key, at most once per
+/// canonical key, for both `w:` and `p:` keys.
+///
+/// - No canonical row: the legacy row is copied to the canonical key and section, with its state,
+///   pins, position and timestamps, and `revision` reset to 0 (the first client write's guard).
+/// - A canonical row still in the default state (`active`, no pinned tabs), e.g. one a reorder
+///   created first: it takes the legacy row's state columns and keeps its own position.
+/// - A canonical row with its own state keeps it.
+///
+/// In every case the `hub_meta` key [`LEGACY_FILL_MARKER`]`<canonicalKey>` is written in the same
+/// transaction, and a key that has it is never filled again: an unpin, activate or unsnooze on the
+/// canonical row is not undone by the next listing. A legacy key with no row fills nothing and
+/// writes no marker. Two canonical keys naming one legacy row each get their own copy.
+///
+/// The legacy row is never modified or deleted: an older desktop keeps reading and writing it
+/// during the rolling upgrade (`ui/src/lib/sidebarPersistence.ts` `laneLifecycleKey`), so it loses
+/// nothing. The cost is that an older and a newer desktop do not see each other's lane edits until
+/// both are upgraded. Removing legacy rows is a follow-up once every owner machine runs format 2.
+async fn fill_from_legacy(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    row: &ListedIdentity,
+    legacy: &str,
+) -> Result<()> {
+    let canonical = row.worktree_key.as_str();
+    if legacy == canonical {
+        return Ok(());
+    }
+    let marker = format!("{LEGACY_FILL_MARKER}{canonical}");
+    let filled: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(&marker)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let legacy_exists: Option<String> =
+        sqlx::query_scalar("SELECT worktree_key FROM lane_lifecycles WHERE worktree_key = ?")
+            .bind(legacy)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if filled.is_some() || legacy_exists.is_none() {
+        return Ok(());
+    }
+    let canonical_state: Option<(String, String)> = sqlx::query_as(
+        "SELECT state, pinned_tabs FROM lane_lifecycles WHERE worktree_key = ?",
+    )
+    .bind(canonical)
+    .fetch_optional(&mut **tx)
+    .await?;
+    match canonical_state {
+        None => {
+            sqlx::query(
+                "INSERT INTO lane_lifecycles(worktree_key, workspace_id, worktree_path, state,
+                     pinned_at, settled_at, settle_reason, snoozed_until, archived_at, pinned_tabs,
+                     position, revision, updated_at, created_at)
+                 SELECT ?, ?, CASE WHEN ? <> '' THEN ? ELSE worktree_path END, state, pinned_at,
+                     settled_at, settle_reason, snoozed_until, archived_at, pinned_tabs, position,
+                     0, updated_at, created_at
+                   FROM lane_lifecycles WHERE worktree_key = ?",
+            )
+            .bind(canonical)
+            .bind(&row.workspace_id)
+            .bind(&row.path)
+            .bind(&row.path)
+            .bind(legacy)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Some((state, pinned_tabs)) if state == "active" && pinned_tabs == "[]" => {
+            sqlx::query(
+                "UPDATE lane_lifecycles SET
+                     (state, pinned_at, settled_at, settle_reason, snoozed_until, archived_at,
+                      pinned_tabs) =
+                     (SELECT state, pinned_at, settled_at, settle_reason, snoozed_until,
+                             archived_at, pinned_tabs
+                        FROM lane_lifecycles WHERE worktree_key = ?),
+                     revision = revision + 1
+                 WHERE worktree_key = ?",
+            )
+            .bind(legacy)
+            .bind(canonical)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Some(_) => {}
+    }
+    sqlx::query("INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, ?)")
+        .bind(&marker)
+        .bind(legacy)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }
 
@@ -826,8 +1009,28 @@ pub fn key_for_identifier(workspace_id: &str, identifier: &str) -> Option<String
     if valid_key(identifier) {
         return Some(identifier.to_owned());
     }
-    let derived = worktree_key(workspace_id, identifier_path(identifier), None);
+    let owner = identifier_owner(workspace_id, identifier).unwrap_or(workspace_id);
+    let derived = worktree_key(owner, identifier_path(identifier), None);
     valid_key(&derived).then_some(derived)
+}
+
+/// The machine-qualified workspace that owns the row an identifier names, when one is known.
+///
+/// A sortable id `sidebar-worktree:<group>:<machineId>~<workspaceId>:<path>` names its row's own
+/// qualified workspace, which wins over the section it is ordered under: a group section holds
+/// rows of several machines, so the section alone cannot say which machine a path belongs to. A
+/// qualified section with no qualified row segment is the owner itself. `None` is the legacy form.
+pub fn identifier_owner<'a>(workspace_id: &'a str, identifier: &'a str) -> Option<&'a str> {
+    let identifier = identifier.trim();
+    let qualifier_end = if is_drive_path(identifier) {
+        None
+    } else {
+        identifier.find(":/")
+    };
+    let row_segment = qualifier_end
+        .and_then(|at| identifier[..at].rsplit(':').next())
+        .filter(|segment| is_qualified(segment));
+    row_segment.or_else(|| is_qualified(workspace_id).then_some(workspace_id))
 }
 
 /// The `hub_meta` key recording that the desktop's `localStorage` order was already imported.
@@ -1403,5 +1606,362 @@ mod tests {
             .unwrap();
         assert_eq!(row.effective_state, "active");
         assert_eq!(row.revision, 2);
+    }
+
+    const NOW: &str = "2026-01-02T00:00:00Z";
+
+    fn listed(key: &str, workspace_id: &str, path: &str, legacy: Option<&str>) -> ListedIdentity {
+        ListedIdentity {
+            worktree_key: key.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+            path: path.to_owned(),
+            legacy_key: legacy.map(str::to_owned),
+            legacy_workspace_id: legacy.and_then(key_workspace).map(str::to_owned),
+        }
+    }
+
+    async fn count(pool: &SqlitePool, sql: &str) -> i64 {
+        sqlx::query_scalar(sql).fetch_one(pool).await.expect("count")
+    }
+
+    async fn stored(pool: &SqlitePool, key: &str) -> LaneLifecycle {
+        one(pool, key, NOW).await.expect("read").expect("row")
+    }
+
+    async fn written(
+        pool: &SqlitePool,
+        key: &str,
+        workspace_id: &str,
+        path: &str,
+        op: LifecycleOp,
+    ) -> LaneLifecycle {
+        match apply(pool, key, workspace_id, path, &op, None, NOW)
+            .await
+            .expect("apply")
+        {
+            Applied::Written(row) => *row,
+            Applied::Stale(_) => panic!("an unguarded write cannot be stale"),
+        }
+    }
+
+    /// The state columns a legacy fill carries over, so two rows can be compared on them alone.
+    fn state_of(row: &LaneLifecycle) -> (String, Vec<String>, [Option<String>; 5]) {
+        (
+            row.state.clone(),
+            row.pinned_tabs.clone(),
+            [
+                row.pinned_at.clone(),
+                row.settled_at.clone(),
+                row.settle_reason.clone(),
+                row.snoozed_until.clone(),
+                row.archived_at.clone(),
+            ],
+        )
+    }
+
+    #[test]
+    fn a_machine_qualified_workspace_segment_is_a_valid_key() {
+        let managed = machine_worktree_key("mach-pro", "ferryx", "/x", Some("polish"));
+        assert_eq!(managed, "w:mach-pro~ferryx/polish");
+        let root = machine_worktree_key("mach-pro", "ws-1", "/code/ferryx/", None);
+        assert_eq!(root, "p:mach-pro~ws-1/code/ferryx");
+        assert!(valid_key(&managed));
+        assert!(valid_key(&root));
+        // The qualifier lives in the workspace segment only: a path segment is still a path.
+        assert_eq!(key_workspace(&root), Some("mach-pro~ws-1"));
+        assert_eq!(key_machine(&root), Some("mach-pro"));
+        assert_eq!(key_machine("w:ferryx/polish"), None);
+        assert!(!valid_key("p:mach-pro~ws-1/"));
+    }
+
+    #[test]
+    fn a_qualified_identifier_names_its_rows_own_machine() {
+        // A sortable id under a group section names the row's own qualified workspace.
+        assert_eq!(
+            key_for_identifier(
+                "mach-air~ferryx",
+                "sidebar-worktree:mach-air~ferryx:mach-pro~ferryx:/code/ferryx"
+            )
+            .as_deref(),
+            Some("p:mach-pro~ferryx/code/ferryx")
+        );
+        // A bare path in a qualified section belongs to that section's machine.
+        assert_eq!(
+            key_for_identifier("mach-pro~ferryx", "/code/ferryx").as_deref(),
+            Some("p:mach-pro~ferryx/code/ferryx")
+        );
+        // The legacy vocabulary is untouched.
+        assert_eq!(
+            key_for_identifier("ferryx", "sidebar-worktree:ferryx:ferryx:/code/ferryx").as_deref(),
+            Some("p:ferryx/code/ferryx")
+        );
+    }
+
+    /// The core of the migration: both key shapes converge, the copy carries the whole state,
+    /// and the legacy row an older desktop still reads is left byte-identical.
+    #[tokio::test]
+    async fn a_legacy_w_and_p_row_each_get_one_canonical_copy_and_stay_readable() {
+        let pool = crate::storage::memory().await.expect("memory database");
+        let legacy_w = "w:ferryx/polish";
+        let legacy_p = "p:daemon:abc/code/ferryx";
+        written(&pool, legacy_w, "ferryx", "/code/ferryx/polish", LifecycleOp::Pin { pinned: true }).await;
+        set_pinned_tabs(&pool, legacy_w, "ferryx", "/code/ferryx/polish", &["tab-1".into()], NOW)
+            .await
+            .expect("pin tab");
+        written(
+            &pool,
+            legacy_p,
+            "daemon:abc",
+            "/code/ferryx",
+            LifecycleOp::Snooze { until: Some("2026-02-01T00:00:00Z".into()) },
+        )
+        .await;
+        let before_w = stored(&pool, legacy_w).await;
+        let before_p = stored(&pool, legacy_p).await;
+        let canonical_w = machine_worktree_key("mach-pro", "ferryx", "/code/ferryx/polish", Some("polish"));
+        let canonical_p = machine_worktree_key("mach-pro", "ws-1", "/code/ferryx", None);
+        let listing = [
+            listed(&canonical_w, "mach-pro~ferryx", "/code/ferryx/polish", Some(legacy_w)),
+            listed(&canonical_p, "mach-pro~ws-1", "/code/ferryx", Some(legacy_p)),
+        ];
+        reconcile_identities(&pool, &listing).await.expect("reconcile");
+        reconcile_identities(&pool, &listing).await.expect("reconcile again");
+
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 4, "one copy each");
+        for (canonical, section, legacy) in [
+            (&canonical_w, "mach-pro~ferryx", &before_w),
+            (&canonical_p, "mach-pro~ws-1", &before_p),
+        ] {
+            let copy = stored(&pool, canonical).await;
+            assert_eq!(state_of(&copy), state_of(legacy), "{canonical}");
+            assert_eq!(copy.effective_state, legacy.effective_state);
+            assert_eq!(copy.workspace_id, section);
+            assert_eq!(copy.position, legacy.position);
+            assert_eq!(copy.revision, 0, "the first client write's guard");
+        }
+        assert_eq!(stored(&pool, legacy_w).await, before_w, "the legacy row is unchanged");
+        assert_eq!(stored(&pool, legacy_p).await, before_p, "the legacy row is unchanged");
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM hub_meta WHERE key LIKE 'lane_lifecycles.legacy_filled:%'").await,
+            2
+        );
+
+        // An older desktop still writes its legacy key after the copy, guarded as before, and the
+        // two rows stay independent from then on.
+        let pinned = apply(
+            &pool,
+            legacy_p,
+            "daemon:abc",
+            "/code/ferryx",
+            &LifecycleOp::Pin { pinned: true },
+            Some(before_p.revision),
+            NOW,
+        )
+        .await
+        .expect("legacy pin");
+        let Applied::Written(pinned) = pinned else {
+            panic!("the legacy guard still matches its own row");
+        };
+        assert_eq!(pinned.effective_state, "pinned");
+        assert_eq!(stored(&pool, &canonical_p).await.state, "snoozed");
+    }
+
+    /// A reorder on an upgraded desktop can create the canonical row before any listing, in the
+    /// default state; the legacy pin and archive must still reach it, at the reorder's position.
+    #[tokio::test]
+    async fn a_canonical_row_made_by_a_reorder_still_receives_the_legacy_state() {
+        let pool = crate::storage::memory().await.expect("memory database");
+        let section = "mach-pro~ferryx";
+        let (polish, old) = ("w:mach-pro~ferryx/polish", "w:mach-pro~ferryx/old");
+        reorder(&pool, section, &[old.into(), polish.into()], NOW)
+            .await
+            .expect("reorder");
+        let mine = "w:mach-pro~ferryx/mine";
+        written(&pool, mine, section, "/code/mine", LifecycleOp::Snooze { until: Some("2026-03-01T00:00:00Z".into()) }).await;
+        let legacy_polish = written(&pool, "w:ferryx/polish", "ferryx", "/p", LifecycleOp::Pin { pinned: true }).await;
+        let legacy_old = written(&pool, "w:ferryx/old", "ferryx", "/o", LifecycleOp::Archive).await;
+        written(&pool, "w:ferryx/mine", "ferryx", "/m", LifecycleOp::Pin { pinned: true }).await;
+        reconcile_identities(
+            &pool,
+            &[
+                listed(polish, section, "/p", Some("w:ferryx/polish")),
+                listed(old, section, "/o", Some("w:ferryx/old")),
+                listed(mine, section, "/m", Some("w:ferryx/mine")),
+            ],
+        )
+        .await
+        .expect("reconcile");
+        let polish_row = stored(&pool, polish).await;
+        assert_eq!(state_of(&polish_row), state_of(&legacy_polish));
+        assert_eq!(polish_row.effective_state, "pinned");
+        assert_eq!(polish_row.position, 1, "the reorder's position stands");
+        let old_row = stored(&pool, old).await;
+        assert_eq!(state_of(&old_row), state_of(&legacy_old));
+        assert_eq!(old_row.effective_state, "archived");
+        assert_eq!(old_row.position, 0);
+        assert_eq!(
+            stored(&pool, mine).await.state,
+            "snoozed",
+            "a canonical row with its own state keeps it"
+        );
+    }
+
+    /// The once-only marker: without it the next listing would pin the row again.
+    #[tokio::test]
+    async fn an_unpin_on_the_canonical_row_survives_the_next_reconcile() {
+        let pool = crate::storage::memory().await.expect("memory database");
+        written(&pool, "w:ferryx/polish", "ferryx", "/p", LifecycleOp::Pin { pinned: true }).await;
+        let canonical = "w:mach-pro~ferryx/polish";
+        let listing = [listed(canonical, "mach-pro~ferryx", "/p", Some("w:ferryx/polish"))];
+        reconcile_identities(&pool, &listing).await.expect("fill");
+        assert_eq!(stored(&pool, canonical).await.effective_state, "pinned");
+        let unpinned = written(&pool, canonical, "mach-pro~ferryx", "/p", LifecycleOp::Pin { pinned: false }).await;
+        assert_eq!(unpinned.effective_state, "active");
+        reconcile_identities(&pool, &listing).await.expect("reconcile again");
+        let after = stored(&pool, canonical).await;
+        assert_eq!(after.effective_state, "active");
+        assert_eq!(after.revision, unpinned.revision, "the reconcile wrote nothing");
+    }
+
+    /// Malformed input: a legacy key nothing holds creates no row and no marker, so the fill
+    /// still happens once that legacy row does exist.
+    #[tokio::test]
+    async fn an_unknown_legacy_key_creates_nothing() {
+        let pool = crate::storage::memory().await.expect("memory database");
+        let canonical = "w:mach-pro~ferryx/ghost";
+        let listing = [listed(canonical, "mach-pro~ferryx", "/g", Some("w:ferryx/ghost"))];
+        reconcile_identities(&pool, &listing).await.expect("reconcile");
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 0);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM hub_meta WHERE key LIKE 'lane_lifecycles.legacy_filled:%'").await, 0);
+        written(&pool, "w:ferryx/ghost", "ferryx", "/g", LifecycleOp::Archive).await;
+        reconcile_identities(&pool, &listing).await.expect("reconcile later");
+        assert_eq!(stored(&pool, canonical).await.state, "archived");
+    }
+
+    /// The fill commits with the listing or not at all: a bad key later in the same batch rolls
+    /// back the copy and its marker, so a retried listing fills cleanly.
+    #[tokio::test]
+    async fn a_failed_listing_leaves_no_partial_copy_or_marker() {
+        let pool = crate::storage::memory().await.expect("memory database");
+        written(&pool, "w:ferryx/polish", "ferryx", "/p", LifecycleOp::Pin { pinned: true }).await;
+        let good = listed("w:mach-pro~ferryx/polish", "mach-pro~ferryx", "/p", Some("w:ferryx/polish"));
+        let bad = listed("w:mach-pro~ferryx/other", "mach-pro~ferryx", "/o", Some("not-a-key"));
+        assert!(reconcile_identities(&pool, &[good, bad]).await.is_err());
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 1);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM hub_meta WHERE key LIKE 'lane_lifecycles.legacy_filled:%'").await, 0);
+        let good = listed("w:mach-pro~ferryx/polish", "mach-pro~ferryx", "/p", Some("w:ferryx/polish"));
+        reconcile_identities(&pool, &[good]).await.expect("retry");
+        assert_eq!(stored(&pool, "w:mach-pro~ferryx/polish").await.effective_state, "pinned");
+    }
+
+    /// Two viewers' listings can name one legacy row (the same viewer-relative key on one hub);
+    /// each canonical key gets its own copy and neither steals the other's.
+    #[tokio::test]
+    async fn two_listings_of_one_legacy_row_each_get_their_own_copy() {
+        let pool = crate::storage::memory().await.expect("memory database");
+        written(&pool, "w:ferryx/polish", "ferryx", "/p", LifecycleOp::Pin { pinned: true }).await;
+        reconcile_identities(&pool, &[listed("w:mach-air~ferryx/polish", "mach-air~ferryx", "/p", Some("w:ferryx/polish"))])
+            .await
+            .expect("air");
+        reconcile_identities(&pool, &[listed("w:mach-pro~ferryx/polish", "mach-pro~ferryx", "/p", Some("w:ferryx/polish"))])
+            .await
+            .expect("pro");
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 3);
+        for key in ["w:mach-air~ferryx/polish", "w:mach-pro~ferryx/polish"] {
+            assert_eq!(stored(&pool, key).await.effective_state, "pinned", "{key}");
+        }
+    }
+
+    /// GAP-4: the same folder name and slug on two machines were one key before format 2.
+    #[tokio::test]
+    async fn two_machines_with_the_same_slug_and_folder_keep_two_rows_and_two_sections() {
+        let pool = crate::storage::memory().await.expect("memory database");
+        for machine in ["mach-air", "mach-pro"] {
+            let section = format!("{machine}~ferryx");
+            let managed = machine_worktree_key(machine, "ferryx", "/code/ferryx/polish", Some("polish"));
+            let root = machine_worktree_key(machine, "ferryx", "/code/ferryx", None);
+            written(&pool, &managed, &section, "/code/ferryx/polish", LifecycleOp::Activate).await;
+            written(&pool, &root, &section, "/code/ferryx", LifecycleOp::Activate).await;
+        }
+        written(&pool, "w:mach-air~ferryx/polish", "mach-air~ferryx", "/code/ferryx/polish", LifecycleOp::Pin { pinned: true }).await;
+        let shown = model(&pool, NOW).await.expect("model");
+        let sections: Vec<(&str, Vec<(&str, &str)>)> = shown
+            .sections
+            .iter()
+            .map(|section| {
+                (
+                    section.workspace_id.as_str(),
+                    section
+                        .rows
+                        .iter()
+                        .map(|row| (row.worktree_key.as_str(), row.effective_state.as_str()))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sections,
+            [
+                (
+                    "mach-air~ferryx",
+                    vec![
+                        ("w:mach-air~ferryx/polish", "pinned"),
+                        ("p:mach-air~ferryx/code/ferryx", "active")
+                    ]
+                ),
+                (
+                    "mach-pro~ferryx",
+                    vec![
+                        ("w:mach-pro~ferryx/polish", "active"),
+                        ("p:mach-pro~ferryx/code/ferryx", "active")
+                    ]
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reorder_in_a_qualified_section_orders_only_that_section() {
+        let pool = crate::storage::memory().await.expect("memory database");
+        let air = ["p:mach-air~ferryx/code/a", "p:mach-air~ferryx/code/b"];
+        let pro = ["p:mach-pro~ferryx/code/a", "p:mach-pro~ferryx/code/b"];
+        reorder(&pool, "mach-air~ferryx", &air.map(String::from), NOW).await.expect("air");
+        reorder(&pool, "mach-pro~ferryx", &pro.map(String::from), NOW).await.expect("pro");
+        let pro_before = (stored(&pool, pro[0]).await, stored(&pool, pro[1]).await);
+        reorder(&pool, "mach-air~ferryx", &[air[1].into(), air[0].into()], "2026-01-03T00:00:00Z")
+            .await
+            .expect("swap air");
+        let order = order_by_workspace(&pool, NOW).await.expect("order");
+        assert_eq!(order["mach-air~ferryx"], [air[1], air[0]]);
+        assert_eq!(order["mach-pro~ferryx"], pro);
+        assert_eq!((stored(&pool, pro[0]).await, stored(&pool, pro[1]).await), pro_before);
+    }
+
+    /// A sidebar group holding Air/ferryx and Pro/ferryx orders both machines' rows under one
+    /// group section id. The Pro row's index is unchanged (1 in its own section, 1 in the group),
+    /// so only the section column moves it: without that the read would leave it behind.
+    #[tokio::test]
+    async fn a_group_reorder_moves_two_machines_rows_into_one_section_in_the_sent_order() {
+        let pool = crate::storage::memory().await.expect("memory database");
+        let (air, pro, pro_first) = (
+            "w:mach-air~ferryx/a",
+            "w:mach-pro~ferryx/b",
+            "w:mach-pro~ferryx/first",
+        );
+        reorder(&pool, "mach-air~ferryx", &[air.into()], NOW).await.expect("air");
+        reorder(&pool, "mach-pro~ferryx", &[pro_first.into(), pro.into()], NOW).await.expect("pro");
+        let before = stored(&pool, pro).await;
+        assert_eq!((before.workspace_id.as_str(), before.position), ("mach-pro~ferryx", 1));
+        let group = "mach-air~ferryx";
+        reorder(&pool, group, &[air.into(), pro.into()], "2026-01-03T00:00:00Z")
+            .await
+            .expect("group reorder");
+        let order = order_by_workspace(&pool, NOW).await.expect("order");
+        assert_eq!(order[group], [air, pro]);
+        assert_eq!(order["mach-pro~ferryx"], [pro_first], "only the named row moved");
+        let moved = stored(&pool, pro).await;
+        assert_eq!((moved.workspace_id.as_str(), moved.position), (group, 1));
+        assert_eq!(moved.revision, before.revision + 1);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 3, "no row was created");
     }
 }

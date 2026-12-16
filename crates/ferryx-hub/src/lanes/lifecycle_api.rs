@@ -79,7 +79,11 @@ fn internal(error: HubError) -> Reply {
 }
 
 fn model_value(model: &LaneLifecycleModel) -> Value {
-    json!({ "sections": model.sections, "revision": model.revision })
+    json!({
+        "sections": model.sections,
+        "revision": model.revision,
+        "keyFormat": lifecycle::KEY_FORMAT,
+    })
 }
 
 fn row_value(row: &LaneLifecycle) -> Value {
@@ -270,6 +274,11 @@ async fn order(State(state): State<HttpState>, Json(body): Json<OrderBody>) -> R
 /// so the two cannot mint two keys for one row. This adds only what the drag path needs beyond
 /// that: a stored row whose `worktree_path` is this identifier's path wins over the derived key,
 /// because it is the row that already carries the owner's state and order.
+///
+/// When the identifier names a machine-qualified owner ([`lifecycle::identifier_owner`]), only
+/// that owner's rows are candidates, wherever they are stored: a group section can hold two
+/// machines' checkouts of one path, and a row may still sit in its own section before its first
+/// group reorder. A legacy identifier keeps the section-scoped lookup.
 async fn resolve_identifier(
     pool: &SqlitePool,
     workspace_id: &str,
@@ -285,16 +294,32 @@ async fn resolve_identifier(
         return Ok(Some(trimmed.to_owned()));
     }
     let path = lifecycle::identifier_path(trimmed);
-    let stored: Option<String> = sqlx::query_scalar(
-        "SELECT worktree_key FROM lane_lifecycles
-          WHERE worktree_path = ? AND workspace_id = ?
-          ORDER BY CASE WHEN worktree_key LIKE 'w:%' THEN 0 ELSE 1 END, revision DESC
-          LIMIT 1",
-    )
-    .bind(path)
-    .bind(workspace_id)
-    .fetch_optional(pool)
-    .await?;
+    let stored: Option<String> = match lifecycle::identifier_owner(workspace_id, trimmed) {
+        Some(owner) => {
+            sqlx::query_scalar(
+                "SELECT worktree_key FROM lane_lifecycles
+                  WHERE worktree_path = ?1 AND substr(worktree_key, 3, length(?2) + 1) = ?2 || '/'
+                  ORDER BY CASE WHEN worktree_key LIKE 'w:%' THEN 0 ELSE 1 END, revision DESC
+                  LIMIT 1",
+            )
+            .bind(path)
+            .bind(owner)
+            .fetch_optional(pool)
+            .await?
+        }
+        None => {
+            sqlx::query_scalar(
+                "SELECT worktree_key FROM lane_lifecycles
+                  WHERE worktree_path = ? AND workspace_id = ?
+                  ORDER BY CASE WHEN worktree_key LIKE 'w:%' THEN 0 ELSE 1 END, revision DESC
+                  LIMIT 1",
+            )
+            .bind(path)
+            .bind(workspace_id)
+            .fetch_optional(pool)
+            .await?
+        }
+    };
     if let Some(key) = stored {
         return Ok(Some(key));
     }
@@ -656,6 +681,124 @@ mod tests {
             .map(|row| row["worktreeKey"].as_str().unwrap())
             .collect();
         assert_eq!(keys, ["p:ferryx/b", "p:ferryx/a"]);
+    }
+
+    /// The capability a client gates qualified keys on: every model answer carries it.
+    #[tokio::test]
+    async fn read_identities_and_order_answers_carry_key_format_2() {
+        let pool = crate::storage::memory().await.unwrap();
+        let app = mounted(pool.clone());
+        let (_, read) = call(&app, "GET", "", "").await;
+        assert_eq!(read["keyFormat"], 2, "{read}");
+        let (status, listed) = call(&app, "POST", "/identities", "[]").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed["keyFormat"], 2);
+        let (status, ordered) = call(
+            &app,
+            "POST",
+            "/order",
+            r#"{"workspaceId":"mach-pro~ferryx","identifiers":["p:mach-pro~ferryx/code/a"]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ordered["keyFormat"], 2);
+        let (_, desktop) = desktop_request(pool, "read", Value::Null).await;
+        assert_eq!(desktop["keyFormat"], 2);
+    }
+
+    /// The wire an upgraded desktop sends: the canonical identity plus its legacy key. The copy
+    /// lands under the canonical key, and the legacy key an older desktop asks for still answers
+    /// over the same surface with its own state.
+    #[tokio::test]
+    async fn an_identities_listing_with_a_legacy_key_converges_over_the_real_surface() {
+        let pool = crate::storage::memory().await.unwrap();
+        let app = mounted(pool.clone());
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/apply",
+            r#"{"worktreeKey":"p:daemon:abc/code/ferryx","workspaceId":"daemon:abc","path":"/code/ferryx","action":"pin","pinned":true}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let listing = json!([{
+            "worktreeKey": "p:mach-pro~ws-1/code/ferryx", "workspaceId": "mach-pro~ws-1",
+            "path": "/code/ferryx", "legacyKey": "p:daemon:abc/code/ferryx",
+            "legacyWorkspaceId": "daemon:abc",
+        }]);
+        let (status, model) = call(&app, "POST", "/identities", &listing.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{model}");
+        let sections = model["sections"].as_array().unwrap();
+        let canonical = sections
+            .iter()
+            .find(|section| section["workspaceId"] == "mach-pro~ws-1")
+            .expect("the canonical section");
+        assert_eq!(canonical["rows"][0]["worktreeKey"], "p:mach-pro~ws-1/code/ferryx");
+        assert_eq!(canonical["rows"][0]["effectiveState"], "pinned");
+        let legacy = sections
+            .iter()
+            .find(|section| section["workspaceId"] == "daemon:abc")
+            .expect("the legacy section is still served");
+        assert_eq!(legacy["rows"][0]["worktreeKey"], "p:daemon:abc/code/ferryx");
+        assert_eq!(legacy["rows"][0]["effectiveState"], "pinned");
+        // A legacy-key write after the copy still lands on the legacy row.
+        let (status, unpinned) = call(
+            &app,
+            "POST",
+            "/apply",
+            r#"{"worktreeKey":"p:daemon:abc/code/ferryx","workspaceId":"daemon:abc","path":"/code/ferryx","action":"pin","pinned":false,"expectedRevision":1}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{unpinned}");
+        assert_eq!(unpinned["row"]["worktreeKey"], "p:daemon:abc/code/ferryx");
+        assert_eq!(unpinned["row"]["effectiveState"], "active");
+    }
+
+    /// A group holding Air/ferryx and Pro/ferryx, both checked out at the same path: the drag's
+    /// sortable ids name each row's own machine, so each resolves to its own row rather than the
+    /// first row with that path, and both move into the group section in the sent order.
+    #[tokio::test]
+    async fn a_group_drag_of_two_machines_same_path_resolves_each_row_by_its_machine() {
+        let pool = crate::storage::memory().await.unwrap();
+        let app = mounted(pool.clone());
+        for (machine, action) in [("mach-air", "pin"), ("mach-pro", "activate")] {
+            let body = json!({
+                "worktreeKey": format!("p:{machine}~ferryx/code/ferryx"),
+                "workspaceId": format!("{machine}~ferryx"),
+                "path": "/code/ferryx", "action": action, "pinned": true,
+            });
+            let (status, _) = call(&app, "POST", "/apply", &body.to_string()).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let group = "mach-air~ferryx";
+        let body = json!({
+            "workspaceId": group,
+            "identifiers": [
+                format!("sidebar-worktree:{group}:mach-pro~ferryx:/code/ferryx"),
+                format!("sidebar-worktree:{group}:mach-air~ferryx:/code/ferryx"),
+            ],
+        });
+        let (status, model) = call(&app, "POST", "/order", &body.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{model}");
+        let sections = model["sections"].as_array().unwrap();
+        assert_eq!(sections.len(), 1, "{model}");
+        assert_eq!(sections[0]["workspaceId"], group);
+        let rows: Vec<(&str, i64)> = sections[0]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (row["worktreeKey"].as_str().unwrap(), row["position"].as_i64().unwrap()))
+            .collect();
+        // The pinned Air row sorts first by state; positions are the sent order.
+        assert_eq!(
+            rows,
+            [("p:mach-air~ferryx/code/ferryx", 1), ("p:mach-pro~ferryx/code/ferryx", 0)]
+        );
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_lifecycles")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 2, "no third row was minted for the shared path");
     }
 
     #[tokio::test]
