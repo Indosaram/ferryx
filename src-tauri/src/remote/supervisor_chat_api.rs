@@ -1,14 +1,22 @@
-//! Owning lane: lane 6 (plan `goat-supervisor-lease-chat-ui` rev 4). Implement the paired
-//! device routes of supervisor chat for the phone and CarPlay. Each maps to one `ChatOp` run
-//! through `crate::hub_runtime::chat_dispatch::handle` as `ChatCaller::Device`. The holder serves
-//! them; a standby answers `409 SUPERVISOR_STANDBY` with `{holderMachineId, holderLabel}` except
-//! `POST .../turns` (forward or queue, may answer `202 {status: "queued"}`), the outbox routes
-//! and the memory routes (local on every role). `POST .../turns` requires `requestId`. Scope
-//! and permission follow the existing supervisor routes (a view-only device cannot send, write
-//! memory or discard). No harness write route exists here, by design.
+//! The paired-device routes of supervisor chat, for the phone and CarPlay (plan
+//! `goat-supervisor-lease-chat-ui` rev 4, lane 6). Each route maps to one `ChatOp` run through
+//! `crate::hub_runtime::chat_dispatch::handle` as `ChatCaller::Device`.
 //!
-//! Route table (registered in `remote/server.rs`, `api_catalog.rs` and
-//! `relay_server::allowed_http_route`, all frozen by Task 1):
+//! The holder serves them. A standby answers `409 SUPERVISOR_STANDBY` with
+//! `{holderMachineId, holderLabel}` except for `POST .../turns` (the dispatcher forwards it to
+//! the holder or queues it, answered `202 {status: "queued"}`), the outbox routes and the memory
+//! routes, which are local on every role. `POST .../turns` requires `requestId`: the holder runs
+//! one `requestId` at most once, so a phone that lost an answer resends the same id.
+//!
+//! Access follows the existing supervisor routes: a mirror device is refused outright, a
+//! view-only device may read, and only a machine Control device agent control admits may send a
+//! turn, create a thread, write or forget a memory or discard an outbox entry. No harness write
+//! route exists here, by design: a harness row names an arbitrary command.
+//!
+//! A turn may run for up to 600 s, but the relay gives a forwarded `POST .../turns` only
+//! `REFERENCE_SUBMIT_DEADLINE_MS + 15 s`. The route waits [`TURN_WAIT`] (inside that budget) and
+//! then answers `202 {status: "running", requestId}`; the turn keeps running and the client
+//! follows the `supervisorChat` frame or polls `events`.
 //!
 //! | handler | route | op |
 //! | --- | --- | --- |
@@ -26,81 +34,364 @@
 //! | [`http_forget_memory`] | `DELETE /api/v1/supervisor/memories/{id}` | `forgetMemory` |
 //! | [`http_outbox_list`] | `GET /api/v1/supervisor/chat/outbox` | `outboxList` |
 //! | [`http_outbox_discard`] | `DELETE /api/v1/supervisor/chat/outbox/{requestId}` | `outboxDiscard` |
-//!
-//! Handler names are frozen; their extractors are lane 6's. Until lane 6 lands every route
-//! answers `NOT_IMPLEMENTED`.
 use super::*;
 
-fn not_implemented(route: &str) -> Response {
-    supervisor_api::service_refusal(&ferryx_hub::supervisor_chat::ops::not_implemented(route))
+use axum::extract::rejection::JsonRejection;
+use ferryx_hub::supervisor::request::RequestFailure;
+use ferryx_hub::supervisor_chat::ops::{ChatCaller, ChatOp, DeferredTurn, PutMemoryInput};
+use ferryx_hub::supervisor_chat::{CreateThreadInput, SendTurnInput, ThreadListQuery};
+use ferryx_hub::sync::MemoryQuery;
+
+use super::supervisor_api::{no_store, service_refusal};
+
+/// How long `POST .../turns` waits for the turn before answering `202 {status: "running"}`.
+/// The relay cuts a forwarded turn at `REFERENCE_SUBMIT_DEADLINE_MS + 15 s`; waiting 5 s less
+/// than the deadline leaves 20 s for admission and the answer.
+pub(crate) const TURN_WAIT: Duration = Duration::from_millis(
+    crate::remote::reference_chat::input::REFERENCE_SUBMIT_DEADLINE_MS - 5_000,
+);
+
+/// Runs one device op: `chat_dispatch::handle` in the daemon, a fake in the route tests.
+#[async_trait::async_trait]
+pub(crate) trait DeviceDispatch: Send + Sync {
+    async fn run(&self, op: ChatOp) -> Result<serde_json::Value, RequestFailure>;
 }
 
-/// `GET /api/v1/supervisor/chat/threads`.
-pub(crate) async fn http_list_threads() -> Response {
-    not_implemented("GET /api/v1/supervisor/chat/threads")
+struct DaemonDispatch(Arc<RemoteGatewayState>);
+
+#[async_trait::async_trait]
+impl DeviceDispatch for DaemonDispatch {
+    async fn run(&self, op: ChatOp) -> Result<serde_json::Value, RequestFailure> {
+        crate::hub_runtime::chat_dispatch::handle(&self.0, op, ChatCaller::Device).await
+    }
 }
 
-/// `POST /api/v1/supervisor/chat/threads`.
-pub(crate) async fn http_create_thread() -> Response {
-    not_implemented("POST /api/v1/supervisor/chat/threads")
+#[cfg(test)]
+thread_local! {
+    /// The route tests' dispatcher and turn wait for this thread's gateway.
+    static TEST_DISPATCH: std::cell::RefCell<Option<(Arc<dyn DeviceDispatch>, Duration)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Answers this thread's device routes with `dispatch` and `turn_wait`, or with `None` with the
+/// daemon's dispatcher again (route tests).
+#[cfg(test)]
+pub(crate) fn dispatch_for_test(dispatch: Option<(Arc<dyn DeviceDispatch>, Duration)>) {
+    TEST_DISPATCH.with(|slot| *slot.borrow_mut() = dispatch);
+}
+
+fn dispatcher(state: &Arc<RemoteGatewayState>) -> (Arc<dyn DeviceDispatch>, Duration) {
+    #[cfg(test)]
+    if let Some(seam) = TEST_DISPATCH.with(|slot| slot.borrow().clone()) {
+        return seam;
+    }
+    (Arc::new(DaemonDispatch(state.clone())), TURN_WAIT)
+}
+
+/// Where a device op is answered.
+enum Placement {
+    /// Only the lease holder runs it; a standby refuses it naming the holder.
+    Holder,
+    /// A send: run on the holder, forwarded or queued by a standby.
+    Turn,
+    /// Memory and outbox: this daemon answers on every lease role.
+    Local,
+}
+
+fn placement(op: &ChatOp) -> Placement {
+    if op.is_memory() || op.is_outbox() {
+        Placement::Local
+    } else if matches!(op, ChatOp::SendTurn { .. }) {
+        Placement::Turn
+    } else {
+        Placement::Holder
+    }
+}
+
+fn invalid(message: &'static str) -> Response {
+    reference_chat_error(ScopeErrorCode::InvalidRequest, message)
+}
+
+fn accepted(value: serde_json::Value) -> Response {
+    (
+        StatusCode::ACCEPTED,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(value),
+    )
+        .into_response()
+}
+
+/// Admits the device (a mutating route needs an admitted machine Control device), then runs
+/// `op`. The device is checked before a malformed request is reported, as on every supervisor
+/// route.
+async fn respond(
+    state: &Arc<RemoteGatewayState>,
+    headers: &HeaderMap,
+    mutation: bool,
+    op: Result<ChatOp, &'static str>,
+) -> Response {
+    if let Err(response) = agent_control_service::http_device_async(state, headers, mutation).await
+    {
+        return response;
+    }
+    let op = match op {
+        Ok(op) => op,
+        Err(message) => return invalid(message),
+    };
+    let (dispatch, turn_wait) = dispatcher(state);
+    match placement(&op) {
+        Placement::Holder => {
+            if let Some(refusal) = crate::hub_runtime::standby_refusal() {
+                return service_refusal(&refusal);
+            }
+            answer(dispatch.run(op).await)
+        }
+        Placement::Local => answer(dispatch.run(op).await),
+        Placement::Turn => send_turn(dispatch, op, turn_wait).await,
+    }
+}
+
+fn answer(result: Result<serde_json::Value, RequestFailure>) -> Response {
+    match result {
+        Ok(value) => no_store(value),
+        Err(failure) => service_refusal(&failure),
+    }
+}
+
+/// Runs a send in its own task so it outlives the request: past `turn_wait` the device gets
+/// `202 {status: "running", requestId}` and the turn finishes on the holder regardless. A send
+/// the dispatcher deferred (queued on a standby, still running on the holder) is also 202.
+async fn send_turn(dispatch: Arc<dyn DeviceDispatch>, op: ChatOp, turn_wait: Duration) -> Response {
+    let request_id = op.request_id().unwrap_or_default().to_owned();
+    let mut turn = tokio::spawn(async move { dispatch.run(op).await });
+    match tokio::time::timeout(turn_wait, &mut turn).await {
+        Err(_) => accepted(
+            serde_json::to_value(DeferredTurn::Running { request_id })
+                .expect("a deferred turn serializes"),
+        ),
+        Ok(Err(join)) => service_refusal(&RequestFailure::new(
+            "INTERNAL",
+            format!("the send stopped before it answered: {join}"),
+        )),
+        Ok(Ok(Err(failure))) => service_refusal(&failure),
+        Ok(Ok(Ok(value))) => {
+            if serde_json::from_value::<DeferredTurn>(value.clone()).is_ok() {
+                accepted(value)
+            } else {
+                no_store(value)
+            }
+        }
+    }
+}
+
+/// `GET /api/v1/supervisor/chat/threads?projectBinding&parentThreadId&topLevelOnly&limit`.
+pub(crate) async fn http_list_threads(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    query: Result<Query<ThreadListQuery>, QueryRejection>,
+) -> Response {
+    let op = query
+        .map(|Query(query)| ChatOp::ListThreads { query })
+        .map_err(|_| "the query must be [projectBinding][&parentThreadId][&topLevelOnly][&limit]");
+    respond(&state, &headers, false, op).await
+}
+
+/// `POST /api/v1/supervisor/chat/threads` with a `CreateThreadInput` body.
+pub(crate) async fn http_create_thread(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: Result<Json<CreateThreadInput>, JsonRejection>,
+) -> Response {
+    let op = body
+        .map(|Json(input)| ChatOp::CreateThread { input })
+        .map_err(|_| "the body must be a thread to create");
+    respond(&state, &headers, true, op).await
 }
 
 /// `GET /api/v1/supervisor/chat/threads/{id}`.
-pub(crate) async fn http_thread_detail() -> Response {
-    not_implemented("GET /api/v1/supervisor/chat/threads/{id}")
+pub(crate) async fn http_thread_detail(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    AxumPath(thread_id): AxumPath<String>,
+) -> Response {
+    respond(
+        &state,
+        &headers,
+        false,
+        Ok(ChatOp::ThreadDetail { thread_id }),
+    )
+    .await
 }
 
-/// `POST /api/v1/supervisor/chat/threads/{id}/children`.
-pub(crate) async fn http_create_child_thread() -> Response {
-    not_implemented("POST /api/v1/supervisor/chat/threads/{id}/children")
+/// `POST /api/v1/supervisor/chat/threads/{id}/children` with a `CreateThreadInput` body; the
+/// path names the parent.
+pub(crate) async fn http_create_child_thread(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    AxumPath(parent_thread_id): AxumPath<String>,
+    body: Result<Json<CreateThreadInput>, JsonRejection>,
+) -> Response {
+    let op = body
+        .map(|Json(input)| ChatOp::CreateChildThread {
+            parent_thread_id,
+            input,
+        })
+        .map_err(|_| "the body must be a child thread to create");
+    respond(&state, &headers, true, op).await
 }
 
-/// `GET /api/v1/supervisor/chat/threads/{id}/events`.
-pub(crate) async fn http_thread_events() -> Response {
-    not_implemented("GET /api/v1/supervisor/chat/threads/{id}/events")
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct EventsQuery {
+    #[serde(default)]
+    since_revision: i64,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
-/// `POST /api/v1/supervisor/chat/threads/{id}/turns`.
-pub(crate) async fn http_send_turn() -> Response {
-    not_implemented("POST /api/v1/supervisor/chat/threads/{id}/turns")
+/// `GET /api/v1/supervisor/chat/threads/{id}/events?sinceRevision&limit`.
+pub(crate) async fn http_thread_events(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    AxumPath(thread_id): AxumPath<String>,
+    query: Result<Query<EventsQuery>, QueryRejection>,
+) -> Response {
+    let op = query
+        .map(|Query(query)| ChatOp::ThreadEvents {
+            thread_id,
+            since_revision: query.since_revision,
+            limit: query.limit,
+        })
+        .map_err(|_| "the query must be [sinceRevision][&limit]");
+    respond(&state, &headers, false, op).await
 }
 
-/// `GET /api/v1/supervisor/harnesses`.
-pub(crate) async fn http_list_harnesses() -> Response {
-    not_implemented("GET /api/v1/supervisor/harnesses")
+/// `POST /api/v1/supervisor/chat/threads/{id}/turns` with a `SendTurnInput` body naming its
+/// `requestId`.
+pub(crate) async fn http_send_turn(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    AxumPath(thread_id): AxumPath<String>,
+    body: Result<Json<SendTurnInput>, JsonRejection>,
+) -> Response {
+    let op = match body {
+        Ok(Json(input))
+            if input
+                .request_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty()) =>
+        {
+            Ok(ChatOp::SendTurn { thread_id, input })
+        }
+        Ok(_) => Err("a send needs its requestId"),
+        Err(_) => Err("the body must be {prompt, requestId, ...}"),
+    };
+    respond(&state, &headers, true, op).await
 }
 
-/// `GET /api/v1/supervisor/harnesses/discover`.
-pub(crate) async fn http_discover_harnesses() -> Response {
-    not_implemented("GET /api/v1/supervisor/harnesses/discover")
+/// `GET /api/v1/supervisor/harnesses`: the holder's harness list (env var names and
+/// `configured` only, never a secret).
+pub(crate) async fn http_list_harnesses(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Response {
+    respond(&state, &headers, false, Ok(ChatOp::ListHarnesses {})).await
 }
 
-/// `GET /api/v1/supervisor/runtime-stamps`.
-pub(crate) async fn http_runtime_stamps() -> Response {
-    not_implemented("GET /api/v1/supervisor/runtime-stamps")
+/// `GET /api/v1/supervisor/harnesses/discover`: the harness CLIs found on the holder.
+pub(crate) async fn http_discover_harnesses(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Response {
+    respond(&state, &headers, false, Ok(ChatOp::DiscoverHarnesses {})).await
 }
 
-/// `GET /api/v1/supervisor/memories`.
-pub(crate) async fn http_query_memories() -> Response {
-    not_implemented("GET /api/v1/supervisor/memories")
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct RuntimeStampsQuery {
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
-/// `POST /api/v1/supervisor/memories`.
-pub(crate) async fn http_put_memory() -> Response {
-    not_implemented("POST /api/v1/supervisor/memories")
+/// `GET /api/v1/supervisor/runtime-stamps?threadId&limit`.
+pub(crate) async fn http_runtime_stamps(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    query: Result<Query<RuntimeStampsQuery>, QueryRejection>,
+) -> Response {
+    let op = query
+        .map(|Query(query)| ChatOp::RuntimeStamps {
+            thread_id: query.thread_id,
+            limit: query.limit,
+        })
+        .map_err(|_| "the query must be [threadId][&limit]");
+    respond(&state, &headers, false, op).await
+}
+
+/// `GET /api/v1/supervisor/memories?scope&projectBinding&threadId&q&sinceRevision&includeDeleted&limit`.
+pub(crate) async fn http_query_memories(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    query: Result<Query<MemoryQuery>, QueryRejection>,
+) -> Response {
+    let op = query
+        .map(|Query(query)| ChatOp::QueryMemories { query })
+        .map_err(|_| "the query must be a memory filter");
+    respond(&state, &headers, false, op).await
+}
+
+/// `POST /api/v1/supervisor/memories` with a `PutMemoryInput` body.
+pub(crate) async fn http_put_memory(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: Result<Json<PutMemoryInput>, JsonRejection>,
+) -> Response {
+    let op = body
+        .map(|Json(input)| ChatOp::PutMemory { input })
+        .map_err(|_| "the body must be {scope, content, ...}");
+    respond(&state, &headers, true, op).await
 }
 
 /// `DELETE /api/v1/supervisor/memories/{id}`.
-pub(crate) async fn http_forget_memory() -> Response {
-    not_implemented("DELETE /api/v1/supervisor/memories/{id}")
+pub(crate) async fn http_forget_memory(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    AxumPath(memory_id): AxumPath<String>,
+) -> Response {
+    respond(
+        &state,
+        &headers,
+        true,
+        Ok(ChatOp::ForgetMemory { memory_id }),
+    )
+    .await
 }
 
-/// `GET /api/v1/supervisor/chat/outbox`.
-pub(crate) async fn http_outbox_list() -> Response {
-    not_implemented("GET /api/v1/supervisor/chat/outbox")
+/// `GET /api/v1/supervisor/chat/outbox`: this daemon's queued and failed sends.
+pub(crate) async fn http_outbox_list(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Response {
+    respond(&state, &headers, false, Ok(ChatOp::OutboxList {})).await
 }
 
 /// `DELETE /api/v1/supervisor/chat/outbox/{requestId}`.
-pub(crate) async fn http_outbox_discard() -> Response {
-    not_implemented("DELETE /api/v1/supervisor/chat/outbox/{requestId}")
+pub(crate) async fn http_outbox_discard(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    AxumPath(request_id): AxumPath<String>,
+) -> Response {
+    respond(
+        &state,
+        &headers,
+        true,
+        Ok(ChatOp::OutboxDiscard { request_id }),
+    )
+    .await
 }
+
+#[cfg(test)]
+#[path = "supervisor_chat_api_tests.rs"]
+mod tests;
