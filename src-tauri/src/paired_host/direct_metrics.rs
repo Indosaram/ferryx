@@ -35,7 +35,8 @@ pub enum DirectFailureReason {
     Timeout,
     /// Host side: the account's host lease is missing (402 `REMOTE_SUSPENDED`).
     Suspended,
-    /// Host side: every negotiation slot is taken (429).
+    /// Host side: every negotiation slot is taken (429). Client side: the host answered 429
+    /// `CAPACITY_EXCEEDED`.
     Capacity,
     /// Host side: the offer was refused for any other reason (auth, malformed, expired).
     Refused,
@@ -65,6 +66,7 @@ impl DirectFailureReason {
             DirectConnectError::Untrusted => Self::Untrusted,
             DirectConnectError::Transport(_) => Self::Transport,
             DirectConnectError::SymmetricNat => Self::SymmetricNat,
+            DirectConnectError::Capacity => Self::Capacity,
         }
     }
 

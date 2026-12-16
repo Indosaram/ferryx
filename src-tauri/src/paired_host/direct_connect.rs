@@ -25,9 +25,10 @@ use super::direct::cert::generate_ephemeral_cert;
 use super::direct::datagram::{spawn_datagram_reader, DatagramMux};
 use super::direct::offer::{DirectConnectionOffer, DirectRole};
 use super::direct::punch::execute_nonce_punch;
-use super::direct::quic::create_quic_endpoint;
+use super::direct::quic::{create_quic_endpoint, spawn_liveness_watch};
 use super::direct::stun::{
-    discover_public_endpoint, probe_nat_mapping, symmetric_nat_skip, NatClass, NAT_PROBE_TIMEOUT,
+    discover_public_endpoint, probe_nat_mapping, resolve_stun_names, symmetric_nat_skip, NatClass,
+    NAT_PROBE_TIMEOUT,
 };
 use super::direct_metrics::{DirectFailureReason, DirectSide};
 use super::direct_route::{DirectGuard, DirectRoutes, RETRY_BASE};
@@ -47,7 +48,11 @@ const CAPABILITIES_BUDGET: Duration = Duration::from_millis(1000);
 const MAX_CAPABILITIES_BYTES: usize = 64 * 1024;
 /// Machine error code of a v2 offer the host refused because both ends are symmetric NAT.
 pub const DIRECT_SYMMETRIC_NAT_CODE: &str = "DIRECT_SYMMETRIC_NAT";
+/// Machine error code of an offer the host refused because its direct session pool is full.
+pub const DIRECT_CAPACITY_CODE: &str = "CAPACITY_EXCEEDED";
 pub const DEFAULT_STUN_SERVERS: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
+/// How long a STUN server name may take to resolve.
+const STUN_DNS_TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum DirectConnectError {
@@ -61,6 +66,10 @@ pub enum DirectConnectError {
     /// side will see. Skipped without a punch (D1.14); not a fault of either host.
     #[error("both ends are behind endpoint-dependent (symmetric) NAT; staying on relay")]
     SymmetricNat,
+    /// The host answered 429 `CAPACITY_EXCEEDED`: every direct session slot is taken. The host
+    /// is reachable; the pair stays on the relay until a slot frees.
+    #[error("host has no free direct session slot (429 {DIRECT_CAPACITY_CODE}); staying on relay")]
+    Capacity,
 }
 
 /// Applies the one skip rule ([`symmetric_nat_skip`]) before any offer or punch: only a pair
@@ -117,14 +126,12 @@ impl NatDiagnosis {
 /// for its mapped address and compares the full `ip:port`. Ends within the DNS budget plus
 /// [`NAT_PROBE_TIMEOUT`]; `Err` only when no server name resolves to IPv4.
 pub async fn diagnose_nat() -> Result<NatDiagnosis, String> {
-    let lookups = DEFAULT_STUN_SERVERS.into_iter().map(|name| async move {
-        match tokio::time::timeout(Duration::from_millis(1500), tokio::net::lookup_host(name)).await
-        {
-            Ok(Ok(mut addrs)) => addrs.find(SocketAddr::is_ipv4),
-            _ => None,
-        }
-    });
-    let resolved: Vec<Option<SocketAddr>> = futures_util::future::join_all(lookups).await;
+    let deadline = tokio::time::Instant::now() + STUN_DNS_TIMEOUT;
+    let resolved: Vec<Option<SocketAddr>> = resolve_stun_names(&DEFAULT_STUN_SERVERS, deadline)
+        .await
+        .into_iter()
+        .map(|addrs| addrs.into_iter().find(SocketAddr::is_ipv4))
+        .collect();
     let servers: Vec<SocketAddr> = resolved.iter().flatten().copied().collect();
     if servers.is_empty() {
         return Err("no STUN server name resolved to an IPv4 address".to_owned());
@@ -273,9 +280,7 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
                 metrics.record_success(DirectSide::Client, host_id);
                 metrics.record_rtt(DirectSide::Client, host_id, conn.rtt());
                 failures = 0;
-                let reason = conn.closed().await;
-                tracing::info!(host_id, %reason, "direct path lost; falling back to relay");
-                routes.mark_disconnected(host_id, epoch, Instant::now());
+                hold_direct_route(routes, host_id, epoch, &conn).await;
             }
             Ok(Err(err @ (DirectConnectError::Unsupported | DirectConnectError::SymmetricNat))) => {
                 let reason = DirectFailureReason::from_connect_error(&err);
@@ -315,6 +320,20 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
             _ = super::direct_route::NETWORK_CHANGED.notified() => failures = 0,
         }
     }
+}
+
+/// Keeps a published route until its connection ends, then falls back to the relay. The liveness
+/// watch [`expose_on_loopback`] starts closes a connection whose peer went silent, so a blackholed
+/// path ends here within `LIVENESS_DEADLINE` instead of the QUIC idle timeout.
+async fn hold_direct_route(
+    routes: &DirectRoutes,
+    host_id: &str,
+    epoch: u64,
+    conn: &quinn::Connection,
+) {
+    let reason = conn.closed().await;
+    tracing::info!(host_id, %reason, "direct path lost; falling back to relay");
+    routes.mark_disconnected(host_id, epoch, Instant::now());
 }
 
 fn log_attempt_failure(host_id: &str, error: &DirectConnectError, consecutive_failures: u32) {
@@ -430,16 +449,19 @@ async fn host_direct_capabilities(
 }
 
 async fn stun_servers() -> Vec<SocketAddr> {
-    let mut out = Vec::new();
-    let lookups = DEFAULT_STUN_SERVERS.into_iter().map(|name| {
-        tokio::time::timeout(Duration::from_millis(1500), tokio::net::lookup_host(name))
-    });
-    for result in futures_util::future::join_all(lookups).await {
-        if let Ok(Ok(addrs)) = result {
-            out.extend(addrs.filter(SocketAddr::is_ipv4));
-        }
+    #[cfg(test)]
+    if let Ok(servers) = TEST_STUN_SERVERS.try_with(Clone::clone) {
+        return servers;
     }
-    out
+    resolve_stun_names(
+        &DEFAULT_STUN_SERVERS,
+        tokio::time::Instant::now() + STUN_DNS_TIMEOUT,
+    )
+    .await
+    .into_iter()
+    .flatten()
+    .filter(SocketAddr::is_ipv4)
+    .collect()
 }
 
 async fn negotiate(
@@ -584,9 +606,11 @@ async fn expose_on_loopback(
     let bridge = bridge_tcp_listener_to_quic(listener, conn.clone());
     let mux = DatagramMux::new();
     let reader = spawn_datagram_reader(conn.clone(), Arc::clone(&mux));
+    let liveness = spawn_liveness_watch(conn.clone());
     let mut guard = DirectGuard::new(conn.clone(), endpoint).with_datagram_mux(mux);
     guard.track(bridge.abort_handle());
     guard.track(reader.abort_handle());
+    guard.track(liveness.abort_handle());
     Ok((origin, conn, guard))
 }
 
@@ -631,14 +655,23 @@ where
     }
     if status.as_u16() == 409 {
         // A v2 host refuses an offer whose both ends are endpoint-dependent NAT (D1.14).
-        let body = response.text().await.unwrap_or_default();
-        let code = serde_json::from_str::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|value| value["error"]["code"].as_str().map(str::to_owned));
+        let code = error_code(response).await;
         if code.as_deref() == Some(DIRECT_SYMMETRIC_NAT_CODE) {
             return Err(DirectConnectError::SymmetricNat);
         }
         return Err(transport(format!("offer rejected: {status}")));
+    }
+    if status.as_u16() == 429 {
+        // The host's session pool is full. Any other 429 (the relay's admission answers
+        // `RATE_LIMITED`) stays a transport failure, named by its code.
+        let code = error_code(response).await;
+        if code.as_deref() == Some(DIRECT_CAPACITY_CODE) {
+            return Err(DirectConnectError::Capacity);
+        }
+        return Err(transport(format!(
+            "offer rejected: {status} {}",
+            code.unwrap_or_default()
+        )));
     }
     if !status.is_success() {
         return Err(transport(format!("offer rejected: {status}")));
@@ -653,6 +686,22 @@ where
     serde_json::from_slice(&body).map_err(|_| DirectConnectError::Untrusted)
 }
 
+/// The machine error code (`error.code`) of a refusal body, if it has one.
+async fn error_code(response: reqwest::Response) -> Option<String> {
+    let body = response.text().await.ok()?;
+    let value = serde_json::from_str::<serde_json::Value>(&body).ok()?;
+    value["error"]["code"].as_str().map(str::to_owned)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// STUN servers a test negotiation uses instead of the public ones, scoped to one task.
+    pub(crate) static TEST_STUN_SERVERS: Vec<SocketAddr>;
+}
+
+#[cfg(test)]
+#[path = "direct_liveness_tests.rs"]
+mod liveness_tests;
 #[cfg(test)]
 #[path = "direct_connect_tests.rs"]
 mod tests;

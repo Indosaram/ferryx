@@ -989,6 +989,32 @@ fn an_enrolled_machine_without_relay_mode_reports_why_the_lease_is_unavailable()
     assert_eq!(status.role, ferryx_hub::control::LeaseRole::Standby);
 }
 
+/// Relay mode on, but the boot wait passed without a relay client (the gateway could not
+/// bind): the lease is reported unavailable instead of a silent standby with no holder.
+#[test]
+fn a_pending_lease_past_the_boot_wait_reports_the_missing_relay_client() {
+    let pending = PendingLease::new(&Default::default(), Box::new(|| false));
+    assert!(!pending.relay_unreachable(), "no provisional rule applies");
+    let status = lease_status_with(
+        Some(&pending as &dyn LeaseGate),
+        crate::supervisor_checkpoint::CheckpointState::default().status(0),
+    );
+    assert_eq!(status.role, ferryx_hub::control::LeaseRole::Standby);
+    let block = status
+        .lease_unavailable
+        .expect("a missing relay client is reported");
+    assert_eq!(block.code, LEASE_RELAY_CLIENT_MISSING);
+
+    // Relay mode off still names the configuration, not the missing client.
+    let off = PendingLease::new(&Default::default(), Box::new(|| true));
+    off.relay_unreachable();
+    let status = lease_status_with(
+        Some(&off as &dyn LeaseGate),
+        crate::supervisor_checkpoint::CheckpointState::default().status(0),
+    );
+    assert_eq!(status.lease_unavailable.unwrap().code, LEASE_RELAY_MODE_OFF);
+}
+
 /// A replaced relay rebinds the lease client with the live grant of the replaced one, and
 /// the holder's generation is not stood down by the replacement.
 #[tokio::test]

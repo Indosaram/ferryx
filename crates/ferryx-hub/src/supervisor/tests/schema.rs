@@ -93,7 +93,11 @@ struct Fixture {
 }
 
 async fn fixture_on(pool: SqlitePool) -> Fixture {
-    let identity = ensure_identity(&pool, OWNER).await.unwrap();
+    fixture_of(pool, OWNER).await
+}
+
+async fn fixture_of(pool: SqlitePool, owner: &str) -> Fixture {
+    let identity = ensure_identity(&pool, owner).await.unwrap();
     let project = create_project(
         &pool,
         &identity.supervisor_id,
@@ -1742,6 +1746,202 @@ async fn a_goal_owner_is_pinned_to_its_supervisor_identity() {
             .await
             .unwrap();
     assert_eq!(owner, OWNER);
+}
+
+/// Rows per table naming `principal`, for every table with an `owner_principal` column.
+async fn principal_rows(pool: &SqlitePool, principal: &str) -> BTreeMap<String, i64> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) c
+          WHERE m.type = 'table' AND c.name = 'owner_principal' ORDER BY m.name",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut rows = BTreeMap::new();
+    for table in tables {
+        let sql = format!("SELECT COUNT(*) FROM \"{table}\" WHERE owner_principal = ?");
+        let named: i64 = sqlx::query_scalar(&sql)
+            .bind(principal)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        rows.insert(table, named);
+    }
+    rows
+}
+
+/// Setup creates `local:<account>` while the hub does not know its Slack owner. Once it does,
+/// the one identity moves to `slack:<team>:<user>` with every row that names it and keeps its
+/// supervisor id. A completed goal whose lane was reopened (an update the 0067 trigger refuses)
+/// does not stop the move, the trigger is back afterwards, and a second run changes nothing.
+#[tokio::test]
+async fn a_local_owner_moves_to_the_slack_owner_with_every_row_that_names_it() {
+    const LOCAL: &str = "local:tester";
+    let memory = crate::storage::memory().await.unwrap();
+    let fixture = fixture_of(memory, LOCAL).await;
+    let pool = &fixture.pool;
+    let admitted = admit_request(
+        pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &AdmitRequest {
+            owner_principal: LOCAL.into(),
+            ..request(&fixture, "msg-1", BODY)
+        },
+    )
+    .await
+    .unwrap()
+    .receipt;
+    let address = ChannelAddress {
+        provider: ChannelProvider::Slack,
+        workspace_id: "T1".into(),
+        account_id: "B1".into(),
+        channel_id: "C1".into(),
+        thread_id: "100.1".into(),
+        owner_principal: LOCAL.into(),
+    };
+    bind_channel(pool, &fixture.identity.supervisor_id, &address, None, None)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO secretary_jobs(job_id, kind, owner_principal, origin_adapter,
+                origin_message_id, title, spec_json, state, created_at, updated_at)
+         VALUES('job-1', 'remind', ?, 'slack', 'C1/100.1', 'Call back', '{}', 'active', 't', 't')",
+    )
+    .bind(LOCAL)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO supervisor_memory_sources(source_id, supervisor_id, owner_principal,
+                source_adapter, source_message_id, action, body, body_sha256, state,
+                created_at, updated_at)
+         VALUES('src-1', ?, ?, 'slack', 'C1/100.2', 'ingest', 'prefer short replies', ?,
+                'ingested', 't', 't')",
+    )
+    .bind(&fixture.identity.supervisor_id)
+    .bind(LOCAL)
+    .bind("0".repeat(64))
+    .execute(pool)
+    .await
+    .unwrap();
+    for sql in [
+        "UPDATE lanes SET status = 'verified_done' WHERE key = ?",
+        "UPDATE supervisor_goals SET run_state = 'completed' WHERE lane_key = ?",
+        "UPDATE lanes SET status = 'working' WHERE key = ?",
+    ] {
+        sqlx::query(sql)
+            .bind(&admitted.lane_key)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    let guarded = "UPDATE supervisor_goals SET updated_at = updated_at";
+    assert!(
+        sqlx::query(guarded).execute(pool).await.is_err(),
+        "the lifecycle trigger refuses any update of the reopened goal"
+    );
+    let triggers = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'";
+    let trigger_count = count(pool, triggers).await;
+    let before = principal_rows(pool, LOCAL).await;
+    for table in [
+        "supervisor_identity",
+        "supervisor_goals",
+        "supervisor_requests",
+        "supervisor_channel_bindings",
+        "supervisor_memory_sources",
+        "secretary_jobs",
+    ] {
+        assert_eq!(before[table], 1, "{table}");
+    }
+
+    let moved = rekey_local_owner(pool, Some("T1"), Some("U-owner"))
+        .await
+        .unwrap()
+        .expect("the local owner moves to the Slack owner");
+    assert_eq!(moved.supervisor_id, fixture.identity.supervisor_id);
+    assert_eq!(moved.owner_principal, OWNER);
+    assert_eq!(moved.created_at, fixture.identity.created_at);
+    assert_eq!(identities(pool).await.unwrap(), vec![moved.clone()]);
+    assert!(
+        principal_rows(pool, LOCAL)
+            .await
+            .values()
+            .all(|rows| *rows == 0),
+        "no row names the local owner any more"
+    );
+    assert_eq!(
+        principal_rows(pool, OWNER).await,
+        before,
+        "every row moved, none was added or lost"
+    );
+    assert!(sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(count(pool, triggers).await, trigger_count);
+    assert!(
+        sqlx::query(guarded).execute(pool).await.is_err(),
+        "the lifecycle trigger is back"
+    );
+
+    assert_eq!(
+        rekey_local_owner(pool, Some("T1"), Some("U-owner"))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        rekey_local_owner(pool, Some("T2"), Some("U-other"))
+            .await
+            .unwrap(),
+        None,
+        "a Slack owner never moves"
+    );
+    assert_eq!(identities(pool).await.unwrap(), vec![moved]);
+    assert_eq!(principal_rows(pool, OWNER).await, before);
+}
+
+/// Nothing moves without both halves of the Slack owner, from a Slack identity, or when the
+/// installation has more than one identity.
+#[tokio::test]
+async fn an_owner_moves_only_from_the_one_local_identity_to_a_known_slack_owner() {
+    let memory = crate::storage::memory().await.unwrap();
+    let local = fixture_of(memory, "local:tester").await;
+    for (team, user) in [
+        (None, Some("U-owner")),
+        (Some("T1"), None),
+        (Some(" "), Some("U-owner")),
+        (None, None),
+    ] {
+        assert_eq!(
+            rekey_local_owner(&local.pool, team, user).await.unwrap(),
+            None,
+            "{team:?} {user:?}"
+        );
+    }
+    assert_eq!(
+        identities(&local.pool).await.unwrap(),
+        vec![local.identity.clone()]
+    );
+
+    let slack = fixture().await;
+    assert_eq!(
+        rekey_local_owner(&slack.pool, Some("T1"), Some("U-other"))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(identities(&slack.pool).await.unwrap(), vec![slack.identity]);
+
+    ensure_identity(&local.pool, STRANGER).await.unwrap();
+    assert_eq!(
+        rekey_local_owner(&local.pool, Some("T1"), Some("U-owner"))
+            .await
+            .unwrap(),
+        None,
+        "two identities: neither moves"
+    );
 }
 
 #[tokio::test]

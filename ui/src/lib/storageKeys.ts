@@ -52,6 +52,8 @@ export const VOICE_DICTIONARY_HINTS_STORAGE_KEY = "ferryx.voice.dictionaryHints"
 export const AGENT_ACCOUNT_LAST_USED_STORAGE_KEY = "ferryx.agentAccount.lastUsed";
 /** Remote terminal typing surface: "direct" (keystrokes stream) or "line" (edit, then send). */
 export const REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY = "ferryx.remote.terminalInputMode";
+/** Web/mobile WebRTC direct path to an account machine: "0" turns it off; on when unset. */
+export const REMOTE_DIRECT_PATH_STORAGE_KEY = "ferryx.remote.directPath";
 /** Remote terminal "Keep screen on" (Screen Wake Lock) preference: "true" or "false". */
 export const REMOTE_KEEP_SCREEN_ON_STORAGE_KEY = "ferryx.remote.keepScreenOn";
 export const RD_STATS_OVERLAY_STORAGE_KEY = "ferryx.rd.statsOverlay";

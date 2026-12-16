@@ -516,6 +516,26 @@ describe("mobile terminal input lifecycle", () => {
       fireEvent.keyDown(line, { key: "Enter" });
       expect(sent()).toEqual(["ls\r"]);
     });
+
+    it("keeps the line focused when Send is pressed, so the key dock never shifts under the press", () => {
+      localStorage.setItem("ferryx.remote.terminalInputMode", "line");
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      const line = screen.getByTestId("remote-terminal-line-input");
+      act(() => line.focus());
+      expect(screen.queryByTestId("mobile-key-dock-navigation")).not.toBeInTheDocument();
+      fireEvent.change(line, { target: { value: "echo f3 > proof.txt" } });
+
+      const send = screen.getByTestId("remote-terminal-line-send");
+      // A press that took focus would blur the line and expand the dock before the release.
+      expect(fireEvent.mouseDown(send)).toBe(false);
+      expect(line).toHaveFocus();
+      expect(screen.queryByTestId("mobile-key-dock-navigation")).not.toBeInTheDocument();
+      fireEvent.mouseUp(send);
+      fireEvent.click(send);
+      expect(sent()).toEqual(["echo f3 > proof.txt\r"]);
+      expect(line).toHaveValue("");
+    });
   });
 
   describe("keep screen on", () => {

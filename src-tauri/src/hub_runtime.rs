@@ -223,6 +223,9 @@ struct PendingLease {
     /// The role the provisional rule gives a boot that cannot reach the relay.
     unreachable_role: crate::daemon::supervisor_lease_role::Role,
     provisional: std::sync::atomic::AtomicBool,
+    /// Set once the boot wait passed without a relay client: from then on a missing client is
+    /// a fault to report, not a restore in progress.
+    boot_wait_passed: std::sync::atomic::AtomicBool,
     /// Whether the remote gateway mode is not Relay (read at each status).
     relay_mode_off: Box<dyn Fn() -> bool + Send + Sync>,
 }

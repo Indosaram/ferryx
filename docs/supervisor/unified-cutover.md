@@ -92,7 +92,14 @@ A run does these steps in order. Each one is idempotent, so a second run changes
    successor refuses with `INVALID_STATE`.
 4. It creates the one owner identity if none exists. The owner is `slack:<team>:<user>` when
    the hub knows the Slack owner (`owner_slack_id`) and the Slack team (from a stored Slack
-   conversation, else Slack `auth.test`). Otherwise it is `local:<OS account>`.
+   conversation, else Slack `auth.test`). Otherwise it is `local:<OS account>`. An existing
+   `local:` identity moves to `slack:<team>:<user>` as soon as the hub knows both: the setup run
+   moves it, and so does the start of every hub generation, so an installation set up before
+   its Slack owner was configured heals on upgrade without an owner action. The move keeps the
+   `supervisor_id` (goals, projects and memory stay) and rewrites the principal in every table
+   that has an `owner_principal` column, in one transaction. It never touches a `slack:`
+   identity, an installation with more than one identity, or one whose Slack team or owner is
+   still unknown; those Slack messages keep getting `SUPERVISOR_NOT_SET_UP`.
 5. It maps each requested project path on this host (`local`) the way
    `ferryx-cli supervisor setup` does. The git common dir is resolved to its canonical path.
    The repository identity is the normalized `origin` URL, else `local:<git common dir>`.

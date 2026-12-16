@@ -45,6 +45,16 @@ pub fn trash_dir_for(managed_root: &Path, ws_id: &str, slug: &str, ts_ms: u64) -
         .join(ws_id)
         .join(format!("{slug}-{ts_ms}"))
 }
+
+/// True when `path` is a checkout retired into a managed dir's archive or trash (current or
+/// legacy dir). Git keeps listing such a checkout until it is pruned; it is never a live row.
+pub fn is_retired_checkout(repo_root: &Path, path: &Path) -> bool {
+    all_worktree_dirs().any(|dir| {
+        let managed = repo_root.join(dir);
+        path.starts_with(managed.join(WORKTREE_ARCHIVE_DIR))
+            || path.starts_with(managed.join(WORKTREE_TRASH_DIR))
+    })
+}
 /// Directories older builds created managed worktrees in. Recognized, never created anew.
 pub const LEGACY_WORKTREE_DIRS: [&str; 1] = [".orca-worktrees"];
 /// Branch prefix for repositories with no managed worktrees and no configured prefix.

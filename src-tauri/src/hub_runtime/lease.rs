@@ -34,7 +34,7 @@ pub(super) trait LeaseGate: Send + Sync {
         None
     }
     /// Why no relay can arbitrate the lease (code, message), reported as a status problem;
-    /// `None` with a lease client or while the relay client is only being restored.
+    /// `None` with a lease client or while the boot wait still expects the relay client.
     fn unavailable(&self) -> Option<(&'static str, &'static str)> {
         None
     }
@@ -43,6 +43,11 @@ pub(super) trait LeaseGate: Send + Sync {
 /// Status code: an enrolled machine whose remote gateway mode is not Relay has no relay to
 /// arbitrate its lease (status problem "lease unavailable: relay mode off").
 pub(super) const LEASE_RELAY_MODE_OFF: &str = "RELAY_MODE_OFF";
+
+/// Status code: the gateway mode is Relay, but the boot wait passed and no relay client was
+/// published (the remote gateway is not running, e.g. its port is held by another process),
+/// so nothing can arbitrate the lease.
+pub(super) const LEASE_RELAY_CLIENT_MISSING: &str = "RELAY_CLIENT_MISSING";
 
 impl PendingLease {
     pub(super) fn new(
@@ -54,6 +59,7 @@ impl PendingLease {
                 persisted,
             ),
             provisional: std::sync::atomic::AtomicBool::new(false),
+            boot_wait_passed: std::sync::atomic::AtomicBool::new(false),
             relay_mode_off,
         }
     }
@@ -63,9 +69,16 @@ impl PendingLease {
     pub(super) fn relay_unreachable(&self) -> bool {
         let provisional =
             self.unreachable_role == crate::daemon::supervisor_lease_role::Role::Provisional;
+        self.boot_wait_passed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.provisional
             .store(provisional, std::sync::atomic::Ordering::SeqCst);
         provisional
+    }
+
+    fn waited_past_boot(&self) -> bool {
+        self.boot_wait_passed
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -89,7 +102,16 @@ impl LeaseGate for PendingLease {
     }
 
     fn unavailable(&self) -> Option<(&'static str, &'static str)> {
-        (self.relay_mode_off)().then_some((LEASE_RELAY_MODE_OFF, "relay mode off"))
+        if (self.relay_mode_off)() {
+            return Some((LEASE_RELAY_MODE_OFF, "relay mode off"));
+        }
+        if !self.waited_past_boot() {
+            return None;
+        }
+        Some((
+            LEASE_RELAY_CLIENT_MISSING,
+            "relay mode on, but no relay client (remote gateway not running)",
+        ))
     }
 }
 
@@ -149,6 +171,11 @@ pub(super) async fn provisional_after_boot_wait(
         tracing::info!(
             "no relay client at boot: hub stays on standby until the relay arbitrates the lease"
         );
+    }
+    // The lease is now reported unavailable: the owner hears it once instead of a silent
+    // standby. `follow_relay` aborts this task before it gets here once a relay is bound.
+    if let Some(launch) = supervisor_launch() {
+        launch.effects.self_check(&launch).await;
     }
 }
 
