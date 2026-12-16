@@ -599,14 +599,18 @@ impl LiveHost {
         }
     }
 
-    /// Runs `ferryx-cli direct probe --route direct --samples 1` as its own process would: on a
-    /// fresh CLI runtime on its own thread, dropped as soon as the probe returns (the process
-    /// exit). Returns the printed line and the exit code.
+    /// Runs `ferryx-cli direct probe --route direct --samples 1` as its own process would, then
+    /// drops its runtime as the process exit does. The runtime is current-thread, so nothing the
+    /// probe left queued (such as a QUIC close) runs after the probe returns: a close the probe
+    /// does not flush itself never reaches the host. Returns the printed line and the exit code.
     async fn cli_probe(&self) -> (serde_json::Value, i32) {
         let (attempt, bearer, stun) = (self.attempt(), self.bearer.clone(), vec![self.stun]);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
-            let runtime = crate::cli::direct::direct_cli_runtime().unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
             let outcome = runtime.block_on(TEST_STUN_SERVERS.scope(stun, async move {
                 let http = reqwest::Client::builder().no_proxy().build().unwrap();
                 crate::cli::direct::probe_direct(&http, Some(attempt), &bearer, 1).await
@@ -652,11 +656,11 @@ async fn twenty_back_to_back_cli_probes_all_reach_direct_and_free_their_slots() 
         let (line, code) = host.cli_probe().await;
         assert_eq!(code, crate::cli::direct::EXIT_OK, "probe {attempt}: {line}");
         assert_eq!(line["route"], "direct", "probe {attempt}: {line}");
+        // The exited probe must hand its slot back when it closes, not at the QUIC idle timeout.
+        host.all_slots_free(SLOT_RELEASE)
+            .await
+            .unwrap_or_else(|_| panic!("probe {attempt} still holds its host session slot"));
     }
-    // Each exiting client must hand its slot back when it closes, not at the QUIC idle timeout.
-    host.all_slots_free(SLOT_RELEASE)
-        .await
-        .expect("a finished probe still holds its host session slot");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

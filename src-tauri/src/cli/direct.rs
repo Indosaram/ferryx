@@ -378,14 +378,6 @@ async fn probe(
     }
 }
 
-/// The runtime every `ferryx-cli direct` command runs on; dropped as the process exits.
-pub(crate) fn direct_cli_runtime() -> std::io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-}
-
 pub fn run_direct_cli(args: &[String]) -> i32 {
     let command = match parse_direct_cli(args) {
         Ok(command) => command,
@@ -394,7 +386,11 @@ pub fn run_direct_cli(args: &[String]) -> i32 {
             return EXIT_USAGE;
         }
     };
-    let runtime = match direct_cli_runtime() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(error) => {
             println!(
