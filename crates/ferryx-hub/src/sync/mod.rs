@@ -1,19 +1,49 @@
 //! Multi-machine scoped memory (SQLite FTS5) and append-only session event sync.
 //!
-//! Design invariants (aligned with GOAT 2):
+//! Memories live in a [`MemoryStore`]: every machine's own SQLite file with its own migration
+//! set (`memory_migrations/`), outside `hub.sqlite` and the checkpoint. Session events stay on
+//! the hub pool.
+//!
+//! Design invariants:
 //! - Scopes: `all_projects`, `project` (keyed by shared `project_binding`), and `thread`.
-//! - User-edit precedence: an automated summary (`edited_by_user = false`) never overwrites a
-//!   memory edited by the user (`edited_by_user = true`).
-//! - Secret exclusion: text matching [`looks_like_secret`] is rejected before persistence or sync.
-//! - Idempotent multi-machine convergence: memories merge via monotonic Lamport `revision` with
-//!   tombstone (`deleted = true`) propagation; session events are append-only and deduplicated by
-//!   `event_id` while preserving `parent_thread_id` for delegated child-thread folding.
+//! - Secret exclusion: text matching [`looks_like_secret`] is rejected before persistence, and
+//!   every row an exchange pushes or pulls is checked again, tombstones included.
+//! - `revision` is a store's own change sequence: every local write or applied merge takes the
+//!   next one, and the exchange cursors count it. It is never compared across machines.
+//! - Convergence: a row's version is ranked by [`exchange::VersionKey`], and a merge keeps the
+//!   greater version, so the stores reach the same rows whatever order rounds run in (the merge
+//!   is a max, hence commutative, associative and idempotent). The rank is, in order:
+//!   `edited_by_user` (a user edit outranks every automated version, so an automated row never
+//!   replaces a user-edited one), then `updated_at`, then `origin_host_id`, the content hash and
+//!   `deleted` as tie-breaks. A local write stamps `updated_at` just past the version it replaces
+//!   when that one is stamped later than this machine's clock, so an edit always outranks what it
+//!   edits even across clock skew.
+//! - Forget writes a tombstone (`deleted = true`) that keeps the row's `edited_by_user`: forgetting
+//!   a user-edited memory outranks it and propagates; forgetting an automated memory does not
+//!   remove a user edit made concurrently elsewhere. (PR #66 compared per-machine revisions,
+//!   which disagree between stores: an edit could lose to an older version that had been renumbered
+//!   higher on another machine, and an automated tombstone could beat a user edit on one machine
+//!   and not on another.)
+//! - Echoes: the same version again is skipped without a revision bump, and a row records the
+//!   peer it came from (`received_from`) so an exchange never sends it back there.
+//! - Session events are append-only and deduplicated by `event_id` while preserving
+//!   `parent_thread_id` for delegated child-thread folding.
 
 pub mod api;
+mod exchange;
+#[cfg(test)]
+mod exchange_tests;
+
+pub use exchange::{
+    apply_exchange, complete_exchange, import_from_hub, list_sync_peers, prepare_exchange,
+    record_exchange_failure, ExchangeOutcome, MemorySyncPeer, PreparedExchange,
+    EXCHANGE_PAGE_BYTES, EXCHANGE_PAGE_ROWS,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
 use crate::error::{HubError, Result};
@@ -109,28 +139,59 @@ pub struct MemoryMergeResult {
 /// checkpoint, opened by the daemon on every lease role (plan rev 4, IS-9). Every memory function
 /// takes it; session events stay on the hub pool.
 ///
-/// Owning lane: lane 4 (own migration set, `open`, `import_from_hub`, the exchange). Task 1
-/// froze the public API below; [`MemoryStore::from_hub_pool`] is transitional (PR #66 behaviour,
-/// the hub database's own `synced_memories`) and is removed at integration, never by a lane.
+/// [`MemoryStore::from_hub_pool`] is transitional (PR #66 behaviour, the hub database's own
+/// `synced_memories`, which lacks `received_from`: reads work, writes fail) and is removed at
+/// integration.
 #[derive(Debug, Clone)]
 pub struct MemoryStore {
     pool: SqlitePool,
 }
 
 impl MemoryStore {
-    /// Opens (creating) the store at `path` and applies its own migrations.
+    /// Opens (creating) the store at `path` and applies its own migrations, with the hub
+    /// database's connection settings (WAL, busy timeout) and its open lock, so two openers never
+    /// migrate at once. The caller owns the directory and its permissions.
     pub async fn open(path: &std::path::Path) -> Result<Self> {
-        let _ = path;
-        Err(HubError::NotImplemented(
-            "MemoryStore::open (lane 4)".into(),
-        ))
+        let lock_path = path.to_owned();
+        let _open_lock = tokio::task::spawn_blocking(move || crate::storage::lock_open(&lock_path))
+            .await
+            .map_err(|error| HubError::message(format!("memory store open lock: {error}")))??;
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+            .busy_timeout(crate::storage::BUSY_TIMEOUT)
+            .pragma(
+                "wal_autocheckpoint",
+                crate::storage::WAL_AUTOCHECKPOINT_PAGES.to_string(),
+            )
+            .pragma(
+                "journal_size_limit",
+                crate::storage::JOURNAL_SIZE_LIMIT_BYTES.to_string(),
+            )
+            .pragma("temp_store", "MEMORY");
+        let pool = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await?;
+        migrate_store(&pool).await?;
+        Ok(Self { pool })
     }
 
     /// A store that lives only as long as the value (tests).
     pub async fn in_memory() -> Result<Self> {
-        Ok(Self {
-            pool: crate::storage::memory().await?,
-        })
+        let options: SqliteConnectOptions = "sqlite::memory:".parse()?;
+        // One connection that never retires: each connection would be its own database.
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .min_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
+            .connect_with(options)
+            .await?;
+        migrate_store(&pool).await?;
+        Ok(Self { pool })
     }
 
     /// The hub database's own memory tables, as PR #66 kept them. Transitional.
@@ -168,28 +229,10 @@ pub struct MemoryExchangeResponse {
     pub more: bool,
 }
 
-/// Serves one exchange round on the responder (the holder, or any role for a requester that
-/// just lost the lease). Lane 4.
-pub async fn apply_exchange(
-    store: &MemoryStore,
-    request: MemoryExchangeRequest,
-) -> Result<MemoryExchangeResponse> {
-    let _ = (store, request);
-    Err(HubError::NotImplemented(
-        "sync::apply_exchange (lane 4)".into(),
-    ))
-}
-
-/// Moves any rows left in `hub.sqlite`'s `synced_memories` into `store` (merge first, then
-/// delete there). Lane 4.
-pub async fn import_from_hub(
-    hub_pool: &SqlitePool,
-    store: &MemoryStore,
-) -> Result<MemoryMergeResult> {
-    let _ = (hub_pool, store);
-    Err(HubError::NotImplemented(
-        "sync::import_from_hub (lane 4)".into(),
-    ))
+async fn migrate_store(pool: &SqlitePool) -> Result<()> {
+    // Embedded at build time; a set apart from the hub's, so the two never share a version table.
+    sqlx::migrate!("./memory_migrations").run(pool).await?;
+    Ok(())
 }
 
 /// One append-only synced session/thread event.
@@ -329,6 +372,14 @@ async fn upsert_fts(
 /// Writes or updates a local scoped memory. Rejects secrets and preserves user-edited memories
 /// against automated overwrites.
 pub async fn put_memory(store: &MemoryStore, input: MemoryWriteInput) -> Result<SyncedMemory> {
+    put_memory_at(store, input, chrono::Utc::now()).await
+}
+
+async fn put_memory_at(
+    store: &MemoryStore,
+    input: MemoryWriteInput,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<SyncedMemory> {
     let pool = store.pool();
     let content = input.content.trim();
     if content.is_empty() {
@@ -377,12 +428,13 @@ pub async fn put_memory(store: &MemoryStore, input: MemoryWriteInput) -> Result<
         .unwrap_or_else(|| format!("mem-{}", uuid::Uuid::new_v4()));
 
     let mut tx = pool.begin_write().await?;
-    let existing_user_edited: Option<i64> =
-        sqlx::query_scalar("SELECT edited_by_user FROM synced_memories WHERE memory_id = ?")
-            .bind(&memory_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if existing_user_edited == Some(1) && !input.edited_by_user {
+    let existing: Option<(i64, String)> = sqlx::query_as(
+        "SELECT edited_by_user, updated_at FROM synced_memories WHERE memory_id = ?",
+    )
+    .bind(&memory_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if matches!(existing, Some((1, _))) && !input.edited_by_user {
         tx.rollback().await?;
         return Err(HubError::message(
             "cannot overwrite a user-edited memory with an automated summary",
@@ -390,14 +442,14 @@ pub async fn put_memory(store: &MemoryStore, input: MemoryWriteInput) -> Result<
     }
 
     let rev = next_memory_revision(&mut tx).await?;
-    let now = now_rfc3339();
+    let stamp = exchange::local_write_stamp(now, existing.as_ref().map(|(_, at)| at.as_str()));
     let hash = sha256_hex(content);
 
     sqlx::query(
         "INSERT INTO synced_memories
             (memory_id, scope, project_binding, thread_id, content, origin_host_id,
-             edited_by_user, deleted, revision, content_sha256, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+             edited_by_user, deleted, revision, content_sha256, updated_at, received_from)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL)
          ON CONFLICT(memory_id) DO UPDATE SET
             scope = excluded.scope,
             project_binding = excluded.project_binding,
@@ -408,7 +460,8 @@ pub async fn put_memory(store: &MemoryStore, input: MemoryWriteInput) -> Result<
             deleted = 0,
             revision = excluded.revision,
             content_sha256 = excluded.content_sha256,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at,
+            received_from = NULL",
     )
     .bind(&memory_id)
     .bind(input.scope.as_str())
@@ -419,7 +472,7 @@ pub async fn put_memory(store: &MemoryStore, input: MemoryWriteInput) -> Result<
     .bind(if input.edited_by_user { 1_i64 } else { 0_i64 })
     .bind(rev)
     .bind(&hash)
-    .bind(&now)
+    .bind(&stamp)
     .execute(&mut *tx)
     .await?;
 
@@ -445,32 +498,54 @@ pub async fn get_memory(store: &MemoryStore, memory_id: &str) -> Result<Option<S
     row.map(row_to_memory).transpose()
 }
 
-/// Tombstones a memory so paired machines propagate the forget operation.
+/// Tombstones a memory so paired machines propagate the forget operation. The tombstone keeps the
+/// row's `edited_by_user` (see the module docs).
 pub async fn forget_memory(
     store: &MemoryStore,
     memory_id: &str,
     origin_host_id: &str,
 ) -> Result<bool> {
+    forget_memory_at(store, memory_id, origin_host_id, chrono::Utc::now()).await
+}
+
+async fn forget_memory_at(
+    store: &MemoryStore,
+    memory_id: &str,
+    origin_host_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<bool> {
+    let origin_host_id = origin_host_id.trim();
+    if origin_host_id.is_empty() {
+        return Err(HubError::message("originHostId must not be empty"));
+    }
     let pool = store.pool();
     let mut tx = pool.begin_write().await?;
+    let replaced: Option<String> =
+        sqlx::query_scalar("SELECT updated_at FROM synced_memories WHERE memory_id = ?")
+            .bind(memory_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(replaced) = replaced else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
     let rev = next_memory_revision(&mut tx).await?;
-    let now = now_rfc3339();
-    let res = sqlx::query(
+    let stamp = exchange::local_write_stamp(now, Some(&replaced));
+    sqlx::query(
         "UPDATE synced_memories
-            SET deleted = 1, origin_host_id = ?, revision = ?, updated_at = ?
+            SET deleted = 1, origin_host_id = ?, revision = ?, updated_at = ?,
+                received_from = NULL
           WHERE memory_id = ?",
     )
     .bind(origin_host_id)
     .bind(rev)
-    .bind(&now)
+    .bind(&stamp)
     .bind(memory_id)
     .execute(&mut *tx)
     .await?;
-    if res.rows_affected() > 0 {
-        upsert_fts(&mut tx, memory_id, "", true).await?;
-    }
+    upsert_fts(&mut tx, memory_id, "", true).await?;
     tx.commit().await?;
-    Ok(res.rows_affected() > 0)
+    Ok(true)
 }
 
 /// Lists or FTS5-searches synced memories across scopes and optional revision cursor.
@@ -602,125 +677,15 @@ pub async fn recall_for_turn(
     rows.into_iter().map(row_to_memory).collect()
 }
 
-/// Idempotently merges remote memory deltas from a paired machine, enforcing secret blocking and
-/// user-edit precedence.
+/// Idempotently merges a paired machine's memory versions, enforcing secret blocking and the
+/// version rank of the module docs. `max_revision` is the highest local revision the merge
+/// assigned (0 when it applied nothing).
 pub async fn merge_memories(
     store: &MemoryStore,
     peer_host_id: &str,
     incoming: &[SyncedMemory],
 ) -> Result<MemoryMergeResult> {
-    let pool = store.pool();
-    let peer = peer_host_id.trim();
-    if peer.is_empty() {
-        return Err(HubError::message("peerHostId must not be empty"));
-    }
-    let mut tx = pool.begin_write().await?;
-    let mut applied = 0_usize;
-    let mut skipped = 0_usize;
-    let mut rejected_secrets = 0_usize;
-    let mut max_revision: i64 =
-        sqlx::query_scalar("SELECT COALESCE(MAX(revision), 0) FROM synced_memories")
-            .fetch_one(&mut *tx)
-            .await?;
-
-    for item in incoming {
-        if !item.deleted && looks_like_secret(&item.content) {
-            rejected_secrets += 1;
-            continue;
-        }
-        let existing: Option<(i64, i64, String, String)> = sqlx::query_as(
-            "SELECT revision, edited_by_user, updated_at, origin_host_id
-               FROM synced_memories
-              WHERE memory_id = ?",
-        )
-        .bind(&item.memory_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        let should_apply = match existing {
-            None => true,
-            Some((cur_rev, cur_user_edited, cur_updated, cur_origin)) => {
-                if cur_user_edited != 0 && !item.edited_by_user && !item.deleted {
-                    false
-                } else if item.revision != cur_rev {
-                    item.revision > cur_rev
-                } else {
-                    (item.updated_at.as_str(), item.origin_host_id.as_str())
-                        > (cur_updated.as_str(), cur_origin.as_str())
-                }
-            }
-        };
-
-        if !should_apply {
-            skipped += 1;
-            continue;
-        }
-
-        let lamport_rev = max_revision.max(item.revision) + 1;
-        max_revision = lamport_rev;
-        let hash = if item.content_sha256.is_empty() {
-            sha256_hex(&item.content)
-        } else {
-            item.content_sha256.clone()
-        };
-
-        sqlx::query(
-            "INSERT INTO synced_memories
-                (memory_id, scope, project_binding, thread_id, content, origin_host_id,
-                 edited_by_user, deleted, revision, content_sha256, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(memory_id) DO UPDATE SET
-                scope = excluded.scope,
-                project_binding = excluded.project_binding,
-                thread_id = excluded.thread_id,
-                content = excluded.content,
-                origin_host_id = excluded.origin_host_id,
-                edited_by_user = excluded.edited_by_user,
-                deleted = excluded.deleted,
-                revision = excluded.revision,
-                content_sha256 = excluded.content_sha256,
-                updated_at = excluded.updated_at",
-        )
-        .bind(&item.memory_id)
-        .bind(item.scope.as_str())
-        .bind(&item.project_binding)
-        .bind(&item.thread_id)
-        .bind(&item.content)
-        .bind(&item.origin_host_id)
-        .bind(if item.edited_by_user { 1_i64 } else { 0_i64 })
-        .bind(if item.deleted { 1_i64 } else { 0_i64 })
-        .bind(lamport_rev)
-        .bind(&hash)
-        .bind(&item.updated_at)
-        .execute(&mut *tx)
-        .await?;
-
-        upsert_fts(&mut tx, &item.memory_id, &item.content, item.deleted).await?;
-        applied += 1;
-    }
-
-    let now = now_rfc3339();
-    let peer_max = incoming.iter().map(|m| m.revision).max().unwrap_or(0);
-    sqlx::query(
-        "INSERT INTO sync_peer_cursors (peer_host_id, channel, last_revision, last_synced_at)
-         VALUES (?, 'memories', ?, ?)
-         ON CONFLICT(peer_host_id, channel) DO UPDATE SET
-            last_revision = MAX(sync_peer_cursors.last_revision, excluded.last_revision),
-            last_synced_at = excluded.last_synced_at",
-    )
-    .bind(peer)
-    .bind(peer_max)
-    .bind(&now)
-    .execute(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-    Ok(MemoryMergeResult {
-        applied,
-        skipped,
-        rejected_secrets,
-        max_revision,
-    })
+    exchange::merge_from_peer(store, peer_host_id, incoming).await
 }
 
 /// Appends one local session event to the append-only multi-machine session log.
@@ -1133,10 +1098,11 @@ mod tests {
         assert_eq!(folded.len(), 2);
         assert_eq!(folded[1].parent_thread_id.as_deref(), Some("thread-main"));
 
-        // The memory cursor lives with the memory store, the session cursor with the hub.
+        // The memory peer lives with the memory store, the session cursor with the hub.
         let cursors = list_peer_cursors(&host_b).await.unwrap();
         assert_eq!(cursors.len(), 1);
-        let memory_cursors = list_peer_cursors(memory_b.pool()).await.unwrap();
-        assert_eq!(memory_cursors.len(), 1);
+        let memory_peers = list_sync_peers(&memory_b).await.unwrap();
+        assert_eq!(memory_peers.len(), 1);
+        assert_eq!(memory_peers[0].peer_machine_id, "host-a");
     }
 }
