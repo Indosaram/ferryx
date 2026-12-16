@@ -14558,7 +14558,21 @@ impl DaemonServer {
             mut rx,
             hub,
         } = stream;
-        let mut writer = BufWriter::new(writer);
+        // The drain below stops absorbing chunks once a batch reaches this many bytes.
+        const BATCH_FLUSH_BUDGET_BYTES: usize = 64 * 1024;
+        // A batch is at most the budget plus one more PTY read (16 KiB) and its binary frame
+        // prefix. Sized for that, the whole batch leaves in one write; the default 8 KiB buffer
+        // sent every chunk of 8 KiB or more as a header write plus a payload write and never
+        // coalesced a burst. A control stream writes no output, so it keeps the small buffer.
+        let writer_capacity = if control_only {
+            8 * 1024
+        } else {
+            BATCH_FLUSH_BUDGET_BYTES
+                + 16 * 1024
+                + crate::daemon::protocol::BINARY_STREAM_HEADER_BYTES
+                + 8
+        };
+        let mut writer = BufWriter::with_capacity(writer_capacity, writer);
         // Reused serialization buffer: one allocation serves the whole stream instead of a
         // fresh String per frame (audit H2: optimized payload encoding). Shrink back after a
         // large burst or lag-snapshot frame so one spike cannot pin megabytes per subscriber.
@@ -14883,7 +14897,6 @@ impl DaemonServer {
                     // chunks into the buffered writer before flushing, so a burst costs one
                     // flush per batch instead of one per chunk. Flushing when the queue is
                     // empty keeps interactive latency at a single batch interval.
-                    const BATCH_FLUSH_BUDGET_BYTES: usize = 64 * 1024;
                     let mut batched_bytes = first_bytes;
                     let mut write_failed = false;
                     while batched_bytes < BATCH_FLUSH_BUDGET_BYTES {
@@ -17268,6 +17281,71 @@ mod tests {
             .await
             .expect("pump completed")
             .expect("pump succeeded");
+    }
+
+    /// A burst of PTY reads leaves a binary stream in one write. With the default 8 KiB buffer
+    /// every 16 KiB chunk cost a header write plus a payload write, so the flush budget never
+    /// coalesced anything.
+    #[tokio::test]
+    async fn binary_stream_pump_writes_a_burst_in_one_write() {
+        struct CountingWriter(Arc<Mutex<Vec<usize>>>);
+        impl tokio::io::AsyncWrite for CountingWriter {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                self.0.lock().push(buf.len());
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        const CHUNK: usize = 16 * 1024;
+        let hub = Arc::new(TerminalOutputHub::new(1024 * 1024));
+        let rx = hub.register_session("burst");
+        for _ in 0..4 {
+            hub.publish("burst", vec![b'x'; CHUNK]);
+        }
+        hub.remove_session("burst");
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        DaemonServer::pump_sequenced_stream_inner(
+            SequencedStream {
+                session_id: "burst".to_string(),
+                rx,
+                hub,
+            },
+            CountingWriter(Arc::clone(&writes)),
+            None,
+            None::<tokio::io::Empty>,
+            StreamOptions {
+                incarnation: None,
+                exit_status: None,
+                status_source: None,
+                control_only: false,
+                binary_output: true,
+                screen: None,
+            },
+        )
+        .await;
+
+        let writes = writes.lock();
+        // The four chunks in one write, then the exit frame.
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert!(writes[0] >= 4 * CHUNK, "{writes:?}");
     }
 
     #[tokio::test]
