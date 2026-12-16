@@ -49,3 +49,50 @@ fn chat_from(response: DaemonResponse) -> Result<serde_json::Value, IpcError> {
         )),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_passes_through_and_a_refusal_keeps_its_hub_code() {
+        let value = serde_json::json!({"status": "queued", "requestId": "r-1"});
+        assert_eq!(
+            chat_from(DaemonResponse::SupervisorChatOk {
+                value: value.clone()
+            })
+            .expect("answer"),
+            value
+        );
+
+        let failure = ferryx_hub::supervisor::request::RequestFailure {
+            holder: Some((Some("mach-a".into()), Some("Desk A".into()))),
+            ..ferryx_hub::supervisor::request::RequestFailure::new(
+                ferryx_hub::supervisor_chat::ops::SUPERVISOR_STANDBY,
+                "Desk A runs the supervisor; this machine is on standby",
+            )
+        };
+        let refused = chat_from(DaemonResponse::Error {
+            message: failure.message.clone(),
+            code: Some(failure.code.clone()),
+            details: Some(failure.to_json()),
+        })
+        .expect_err("refused");
+        let details = refused.details.expect("structured details");
+        assert_eq!(details["code"], "SUPERVISOR_STANDBY");
+        assert_eq!(details["status"], 409);
+        assert_eq!(details["holderMachineId"], "mach-a");
+        assert_eq!(details["holderLabel"], "Desk A");
+    }
+
+    #[test]
+    fn a_daemon_that_predates_supervisor_chat_asks_for_its_restart() {
+        let refused = chat_from(DaemonResponse::Error {
+            message: "unknown request".into(),
+            code: None,
+            details: None,
+        })
+        .expect_err("refused");
+        assert_eq!(refused.code, IpcErrorCode::DaemonUpgradeRequired);
+    }
+}

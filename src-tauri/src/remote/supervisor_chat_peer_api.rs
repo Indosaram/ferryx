@@ -1,18 +1,89 @@
-//! Owning lane: lane 5 (plan `goat-supervisor-lease-chat-ui` rev 4). Implement
 //! `POST /api/v1/supervisor/peer/chat` on the lease holder: one `ChatOp` from a standby of the
-//! same account (the same-account machine rule of `supervisor/peer/converse`), run here as
-//! `ChatCaller::PeerMachine(machineId)` and never forwarded; a standby answers
-//! `SUPERVISOR_STANDBY`. End-to-end transport is enforced by the standby's client (`e2e_only`)
-//! and `relay_server::E2E_ONLY_ROUTES`. A `sendTurn` runs up to 600 s.
+//! same account, run on this machine's hub as `ChatCaller::PeerMachine(machineId)` and never
+//! forwarded again, so a request cannot bounce between machines.
 //!
-//! The route (`remote/server.rs`), capability `supervisorChatPeerV1` and paired operation
-//! `Operation::SupervisorPeerChat` are frozen by Task 1. Until lane 5 lands this answers
-//! `NOT_IMPLEMENTED`.
+//! Admission is the same-account machine rule of `supervisor/peer/converse`
+//! ([`agent_control_service::http_machine_peer_async`]): an enrolled machine of this account is
+//! served with the agent-control switch off unless the owner excluded it; any other device
+//! follows the switch. A view-only device may read but not send or create. A daemon on standby
+//! answers `SUPERVISOR_STANDBY` naming its holder. Memory converges over
+//! `supervisor/peer/memory-sync` and the outbox is each machine's own, so neither is served here.
+//!
+//! End-to-end transport is enforced on both sides: the standby's paired client sends
+//! `Operation::SupervisorPeerChat` only over the attach channel (`e2e_only`), and the relay
+//! never proxies the route in plaintext (`relay_server::E2E_ONLY_ROUTES`). A `sendTurn` answers
+//! once the harness turn ends (up to 600 s); the standby's request budget is that plus a margin,
+//! and nothing here cuts a running turn short.
 use super::*;
 
-/// `POST /api/v1/supervisor/peer/chat`.
-pub(crate) async fn http_peer_chat() -> Response {
-    supervisor_api::service_refusal(&ferryx_hub::supervisor_chat::ops::not_implemented(
-        "supervisor/peer/chat",
-    ))
+use crate::hub_runtime::chat_dispatch::GenerationChatBackend;
+use crate::hub_runtime::chat_seams::ChatBackend;
+use ferryx_hub::supervisor_chat::ops::{ChatCaller, ChatOp};
+
+/// The caller's machine: the one the account vouched for, else the device's installation.
+async fn admit(
+    state: &RemoteGatewayState,
+    headers: &HeaderMap,
+    mutation: bool,
+) -> Result<String, Response> {
+    let device = agent_control_service::http_machine_peer_async(state, headers, mutation)
+        .await
+        .map_err(|response| *response)?;
+    if let Some(refusal) = crate::hub_runtime::standby_refusal() {
+        return Err(supervisor_api::service_refusal(&refusal));
+    }
+    Ok(device
+        .account_machine_id
+        .or(device.installation_id)
+        .unwrap_or(device.id))
 }
+
+/// `POST /api/v1/supervisor/peer/chat`.
+pub(crate) async fn http_peer_chat(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let op = serde_json::from_slice::<ChatOp>(&body).ok();
+    // An unreadable body is admitted as a write, so it is never answered before the caller is.
+    let mutation = op.as_ref().is_none_or(ChatOp::mutates);
+    let machine_id = match admit(&state, &headers, mutation).await {
+        Ok(machine_id) => machine_id,
+        Err(response) => return response,
+    };
+    let Some(op) = op else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the body must be one supervisor chat op {op, ...}",
+        );
+    };
+    run_for_peer(&GenerationChatBackend, machine_id, op).await
+}
+
+/// Runs `op` on `backend` as the peer machine `machine_id`.
+pub(crate) async fn run_for_peer(
+    backend: &dyn ChatBackend,
+    machine_id: String,
+    op: ChatOp,
+) -> Response {
+    if op.is_memory() || op.is_outbox() {
+        return supervisor_api::service_refusal(
+            &ferryx_hub::supervisor::request::RequestFailure::new(
+                "INVALID_REQUEST",
+                format!(
+                    "{} is answered on each machine, never through supervisor/peer/chat",
+                    op.name()
+                ),
+            ),
+        );
+    }
+    tracing::info!(%machine_id, op = op.name(), "supervisor peer chat");
+    match backend.run(op, ChatCaller::PeerMachine(machine_id)).await {
+        Ok(value) => supervisor_api::no_store(value),
+        Err(failure) => supervisor_api::service_refusal(&failure),
+    }
+}
+
+#[cfg(test)]
+#[path = "supervisor_chat_peer_api_tests.rs"]
+mod tests;
