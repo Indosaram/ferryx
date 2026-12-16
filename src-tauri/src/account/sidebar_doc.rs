@@ -99,13 +99,16 @@ fn valid_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_ID_BYTES
         && !value.starts_with('-')
-        && !value.chars().any(|ch| {
-            matches!(ch, '/' | '\\' | '~') || ch.is_control() || ch.is_whitespace()
-        })
+        && !value
+            .chars()
+            .any(|ch| matches!(ch, '/' | '\\' | '~') || ch.is_control() || ch.is_whitespace())
 }
 
 fn valid_remote_hash(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 impl PutSidebar {

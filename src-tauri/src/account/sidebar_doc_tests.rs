@@ -57,7 +57,11 @@ impl Fixture {
             "INSERT INTO account_sidebar_docs (user_id, revision, body, updated_at)
              VALUES (?1, ?2, ?3, 1)
              ON CONFLICT(user_id) DO UPDATE SET revision = excluded.revision, body = excluded.body",
-            params![user_id, revision, serde_json::to_string(&doc(&["repo"])).unwrap()],
+            params![
+                user_id,
+                revision,
+                serde_json::to_string(&doc(&["repo"])).unwrap()
+            ],
         )
         .unwrap();
     }
@@ -215,7 +219,10 @@ async fn first_write_is_revision_one_and_a_stale_write_is_409_with_current() {
     let server = fx.serve().await;
     let token = fx.user("a");
     let (status, cache, empty) = server.get(Some(&token)).await;
-    assert_eq!((status, &empty), (200, &json!({ "revision": 0, "document": null })));
+    assert_eq!(
+        (status, &empty),
+        (200, &json!({ "revision": 0, "document": null }))
+    );
     no_store(&cache);
 
     let (status, cache, first) = server.put(&token, &write_body(0, doc(&["repo"]))).await;
@@ -231,7 +238,9 @@ async fn first_write_is_revision_one_and_a_stale_write_is_409_with_current() {
     assert_eq!(conflict["details"]["current"], first);
     assert_eq!(server.get(Some(&token)).await.2, first);
 
-    let (status, _, second) = server.put(&token, &write_body(1, doc(&["repo", "two"]))).await;
+    let (status, _, second) = server
+        .put(&token, &write_body(1, doc(&["repo", "two"])))
+        .await;
     assert_eq!((status, second["revision"].clone()), (200, json!(2)));
 }
 
@@ -299,7 +308,10 @@ async fn invalid_documents_are_400_and_do_not_mutate() {
         assert_eq!(server.get(Some(&token)).await.2["revision"], 0, "{label}");
     }
     let (status, _, bad_query) = server.send(Some(&token), "?afterRevision=-1", None).await;
-    assert_eq!((status, bad_query["code"].clone()), (400, json!("INVALID_SIDEBAR")));
+    assert_eq!(
+        (status, bad_query["code"].clone()),
+        (400, json!("INVALID_SIDEBAR"))
+    );
 }
 
 #[tokio::test]
@@ -470,7 +482,11 @@ async fn a_quiet_standby_long_poll_answers_unchanged_only_after_25_s() {
     no_store(&cache);
     assert_eq!(body, json!({ "unchanged": true, "revision": 1 }));
     assert_eq!(started.elapsed(), LONG_POLL);
-    assert_eq!(fx.state.sidebar_watch_count(), 0, "a standby never parks on the watch");
+    assert_eq!(
+        fx.state.sidebar_watch_count(),
+        0,
+        "a standby never parks on the watch"
+    );
 }
 
 #[tokio::test(start_paused = true)]
