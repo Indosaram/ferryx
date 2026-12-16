@@ -387,22 +387,38 @@ while (accept(my $c, $l)) {
         }
     }
 
+    /// Every child of this test is spawned under `FORK_GUARD`, as anything in this module that forks
+    /// is: until it execs, a child holds copies of every descriptor, such as another test's
+    /// helper lock and listener.
+    fn spawn(command: &mut Command) -> Child {
+        let _fork = super::FORK_GUARD.lock();
+        command.spawn().expect("spawn")
+    }
+
     /// Alive and not a zombie (a stopped fake stays an unreaped child until the drop).
     fn running(pid: u32) -> bool {
-        let output = Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "stat="])
-            .output()
-            .expect("run ps");
+        let output = spawn(
+            Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "stat="])
+                .stdout(Stdio::piped()),
+        )
+        .wait_with_output()
+        .expect("run ps");
         let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
         !stat.is_empty() && !stat.starts_with('Z')
     }
 
     fn sh(script: &str) -> Vec<u8> {
-        let output = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(script)
-            .output()
-            .expect("run sh");
+        let output = spawn(
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg(script)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .wait_with_output()
+        .expect("run sh");
         assert!(
             output.status.success(),
             "script failed: {}",
@@ -419,15 +435,15 @@ while (accept(my $c, $l)) {
         args: &[&str],
         root: &Path,
     ) -> u32 {
-        let mut child = Command::new(link)
-            .arg(script)
-            .args(args)
-            .arg("--root")
-            .arg(root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn fake helper");
+        let mut child = spawn(
+            Command::new(link)
+                .arg(script)
+                .args(args)
+                .arg("--root")
+                .arg(root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped()),
+        );
         let stdout = child.stdout.take().unwrap();
         let pid = child.id();
         helpers.0.push(child);
@@ -488,7 +504,7 @@ while (accept(my $c, $l)) {
     let hang = make_root(TAG, D_HANG);
     with(&hang, "fake-hang", b"");
     let dead = make_root(OLD, D_DEAD);
-    let mut reaped = Command::new("true").spawn().unwrap();
+    let mut reaped = spawn(&mut Command::new("true"));
     let dead_pid = reaped.id();
     reaped.wait().unwrap();
     with(
