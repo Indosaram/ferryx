@@ -114,10 +114,7 @@ impl ChatBackend for HubOf {
         let holding: ferryx_hub::holder::HolderGate = Arc::new(|| true);
         let answer = ferryx_hub::holder::scope(
             holding,
-            ops::scope_machine_id(
-                self.0.id.to_owned(),
-                GenerationChatBackend.run(op, caller),
-            ),
+            ops::scope_machine_id(self.0.id.to_owned(), GenerationChatBackend.run(op, caller)),
         )
         .await;
         use_test_stores(None);
@@ -319,7 +316,10 @@ impl Node {
             .filter(|turn| turn["role"] == "assistant")
             .map(|turn| {
                 (
-                    turn["stamp"]["hostId"].as_str().unwrap_or_default().to_owned(),
+                    turn["stamp"]["hostId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
                     turn["content"].as_str().unwrap_or_default().to_owned(),
                 )
             })
@@ -478,7 +478,11 @@ async fn converge(completed: &Notify, stores: &[&MemoryStore], ids: &[&str]) {
 async fn a_standby_send_runs_on_the_holder_and_a_queued_send_is_delivered_once() {
     let pair = Pair::new().await;
 
-    let sent = pair.b.send(&pair.thread_id, "req-live").await.expect("sent");
+    let sent = pair
+        .b
+        .send(&pair.thread_id, "req-live")
+        .await
+        .expect("sent");
     assert_eq!(sent["status"], "completed", "{sent}");
     assert_eq!(sent["replayed"], false);
     assert_eq!(sent["stamp"]["hostId"], A, "the holder executed the turn");
@@ -495,7 +499,11 @@ async fn a_standby_send_runs_on_the_holder_and_a_queued_send_is_delivered_once()
     );
 
     pair.b.link.set_up(false);
-    let queued = pair.b.send(&pair.thread_id, "req-cut").await.expect("queued");
+    let queued = pair
+        .b
+        .send(&pair.thread_id, "req-cut")
+        .await
+        .expect("queued");
     assert_eq!(queued["status"], "queued", "{queued}");
     assert_eq!(queued["holderMachineId"], A);
     assert_eq!(pair.b.queued().await, ["req-cut"]);
@@ -520,17 +528,12 @@ async fn a_standby_send_runs_on_the_holder_and_a_queued_send_is_delivered_once()
     assert_eq!(turns.len(), 2);
     assert!(turns.iter().all(|(host, _)| host == A), "{turns:?}");
     assert!(
-        pair.b
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|event| *event
-                == ChatEvent::OutboxChanged {
-                    machine_id: B.into(),
-                    queued: 0,
-                    failed: 0,
-                }),
+        pair.b.events.lock().unwrap().iter().any(|event| *event
+            == ChatEvent::OutboxChanged {
+                machine_id: B.into(),
+                queued: 0,
+                failed: 0,
+            }),
         "the standby's outbox announced it emptied"
     );
 }
@@ -540,16 +543,38 @@ async fn a_lost_answer_is_redelivered_and_replayed_without_running_the_harness_a
     let pair = Pair::new().await;
     pair.b.link.lose_next_answer.store(true, Ordering::SeqCst);
 
-    let answer = pair.b.send(&pair.thread_id, "req-lost").await.expect("queued");
-    assert_eq!(answer["status"], "queued", "a lost answer reads as a cut link");
-    assert_eq!(pair.harness_runs(), 1, "the holder ran it before the answer was lost");
+    let answer = pair
+        .b
+        .send(&pair.thread_id, "req-lost")
+        .await
+        .expect("queued");
+    assert_eq!(
+        answer["status"], "queued",
+        "a lost answer reads as a cut link"
+    );
+    assert_eq!(
+        pair.harness_runs(),
+        1,
+        "the holder ran it before the answer was lost"
+    );
 
     let delivered = drain(&pair.b.route()).await.expect("drain");
-    assert_eq!(delivered, vec![("req-lost".to_owned(), Delivery::Delivered)]);
-    assert_eq!(pair.harness_runs(), 1, "the redelivery was replayed, not run");
+    assert_eq!(
+        delivered,
+        vec![("req-lost".to_owned(), Delivery::Delivered)]
+    );
+    assert_eq!(
+        pair.harness_runs(),
+        1,
+        "the redelivery was replayed, not run"
+    );
     assert_eq!(pair.a.assistant_turns(&pair.thread_id).await.len(), 1);
 
-    let again = pair.b.send(&pair.thread_id, "req-lost").await.expect("replayed");
+    let again = pair
+        .b
+        .send(&pair.thread_id, "req-lost")
+        .await
+        .expect("replayed");
     assert_eq!(again["status"], "completed");
     assert_eq!(again["replayed"], true);
     assert_eq!(pair.harness_runs(), 1);
@@ -585,20 +610,33 @@ async fn memory_written_on_a_cut_standby_converges_when_the_link_returns() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(on_holder.origin_host_id, B, "the writer travels with the row");
+    assert_eq!(
+        on_holder.origin_host_id, B,
+        "the writer travels with the row"
+    );
     assert_eq!(on_holder.content, "ships on fridays");
 }
 
 #[tokio::test]
 async fn a_takeover_after_a_checkpoint_import_drains_locally_and_memory_survives_both_ways() {
     let pair = Pair::new().await;
-    let first = pair.b.send(&pair.thread_id, "req-before").await.expect("sent");
+    let first = pair
+        .b
+        .send(&pair.thread_id, "req-before")
+        .await
+        .expect("sent");
     assert_eq!(first["stamp"]["hostId"], A);
 
     // The holder becomes unreachable; the standby keeps queuing and remembering.
     pair.b.link.set_up(false);
-    pair.b.remember("mem-standby", "prefers short answers").await;
-    let queued = pair.b.send(&pair.thread_id, "req-queued").await.expect("queued");
+    pair.b
+        .remember("mem-standby", "prefers short answers")
+        .await;
+    let queued = pair
+        .b
+        .send(&pair.thread_id, "req-queued")
+        .await
+        .expect("queued");
     assert_eq!(queued["status"], "queued");
 
     // The holder's last checkpoint, then memory it writes after that checkpoint.
@@ -615,7 +653,9 @@ async fn a_takeover_after_a_checkpoint_import_drains_locally_and_memory_survives
     )
     .await
     .expect("checkpoint exported");
-    pair.a.remember("mem-after-checkpoint", "release on tuesdays").await;
+    pair.a
+        .remember("mem-after-checkpoint", "release on tuesdays")
+        .await;
     pair.a.machine.close_hub().await;
 
     // The standby is promoted with that checkpoint.
@@ -646,10 +686,17 @@ async fn a_takeover_after_a_checkpoint_import_drains_locally_and_memory_survives
         before_import,
         "the import and the hub open left the memory store as it was"
     );
-    assert_eq!(pair.b.queued().await, ["req-queued"], "the outbox outlived the import");
+    assert_eq!(
+        pair.b.queued().await,
+        ["req-queued"],
+        "the outbox outlived the import"
+    );
 
     let drained = drain(&pair.b.route()).await.expect("drain");
-    assert_eq!(drained, vec![("req-queued".to_owned(), Delivery::Delivered)]);
+    assert_eq!(
+        drained,
+        vec![("req-queued".to_owned(), Delivery::Delivered)]
+    );
     assert!(pair.b.queued().await.is_empty());
     let turns = pair.b.assistant_turns(&pair.thread_id).await;
     let hosts: Vec<&str> = turns.iter().map(|(host, _)| host.as_str()).collect();
@@ -659,7 +706,11 @@ async fn a_takeover_after_a_checkpoint_import_drains_locally_and_memory_survives
         "the checkpoint brought the holder's turn; the queued one ran here"
     );
 
-    let next = pair.b.send(&pair.thread_id, "req-next").await.expect("sent");
+    let next = pair
+        .b
+        .send(&pair.thread_id, "req-next")
+        .await
+        .expect("sent");
     assert_eq!(next["status"], "completed", "{next}");
     assert_eq!(next["stamp"]["hostId"], B, "the new holder executed it");
     let recalled: Vec<&str> = next["recalledMemories"]
@@ -675,7 +726,11 @@ async fn a_takeover_after_a_checkpoint_import_drains_locally_and_memory_survives
             .is_some_and(|reply| reply.contains("prefers short answers")),
         "the harness was handed the memory: {next}"
     );
-    assert_eq!(pair.harness_runs(), 3, "before, queued and next ran once each");
+    assert_eq!(
+        pair.harness_runs(),
+        3,
+        "before, queued and next ran once each"
+    );
 
     // The old holder comes back as a standby of the new one.
     pair.a.link.follow(Some(&pair.b.machine));
