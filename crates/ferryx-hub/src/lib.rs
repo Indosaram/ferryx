@@ -79,6 +79,7 @@ pub mod sessions;
 pub mod spend_guard;
 pub mod storage;
 pub mod supervisor;
+pub mod sync;
 pub mod table_image;
 pub mod tools;
 pub mod tracker;
