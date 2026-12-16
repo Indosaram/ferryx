@@ -31,9 +31,9 @@ macOS and Linux, else `%LOCALAPPDATA%\Ferryx` on Windows (`worktree/naming.rs`
 
 ### macOS
 
-* Apple silicon only. The app, CLI, keeper and FFmpeg target `aarch64-apple-darwin`; no
-  `x86_64-apple-darwin` or universal app/CLI is built. The only x86_64 macOS artifact is the
-  bundled SSH remote helper for Intel Macs you connect to over SSH.
+* Apple silicon only. The app, CLI and FFmpeg target `aarch64-apple-darwin`; no
+  `x86_64-apple-darwin` or universal app/CLI is built. Intel Macs you connect to over SSH get the
+  `ferryx-cli-darwin-amd64` release asset.
 * Build from source with the commands in [`AGENTS.md`](../../AGENTS.md) (`bun` for the UI,
   `cargo` for `src-tauri`; run `bun scripts/fetch-ffmpeg.mjs` once per clone for the LGPL
   FFmpeg SDK used by the default `remote-desktop` feature).
@@ -181,7 +181,7 @@ A provider is promoted only with a measured fixture under `cli/fixtures/agent_ho
 ### 2.5 Secondary `git` PATH shim
 
 Every Ferryx pane puts `<data>/shims` first on `PATH` (`git` for macOS/Linux, `git.cmd` and
-`git.ps1` for Windows; SSH hosts get the same templates from the remote helper). The hook is
+`git.ps1` for Windows; SSH hosts get the same templates from their own Ferryx daemon). The hook is
 the primary guard because it also catches agents that allocate their own PTY or call an
 absolute `/usr/bin/git`; the shim is defense in depth:
 

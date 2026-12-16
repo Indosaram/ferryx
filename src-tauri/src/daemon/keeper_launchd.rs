@@ -315,9 +315,8 @@ pub fn generate_keeper_launchd_plist(
     )
 }
 
-/// `$FERRYX_KEEPER_DIR`, else `$HOME/.ferryx/keeper`: the same rule and the same precedence as
-/// `ferryx_ptykeeper::install::default_install_root`, so the daemon and a keeper never disagree
-/// about where generations live.
+/// `$FERRYX_KEEPER_DIR`, else `$HOME/.ferryx/keeper`: the rule the released keeper installer used,
+/// so the daemon finds the generations an older release left behind.
 pub fn default_keeper_install_root_for(
     keeper_dir: Option<&OsStr>,
     home: Option<&OsStr>,
@@ -332,8 +331,8 @@ pub fn default_keeper_install_root_for(
 }
 
 /// A version directory is `<major>.<minor>.<patch>` with optional `-pre`/`+build` suffixes;
-/// anything else in the install root (logs, `.partial` leftovers) is not a generation. Mirrors
-/// `ferryx_ptykeeper::install::looks_like_version`.
+/// anything else in the install root (logs, `.partial` leftovers) is not a generation, the same
+/// rule the released keeper installer used.
 fn looks_like_version(name: &str) -> bool {
     let core = name.split(['-', '+']).next().unwrap_or("");
     let parts: Vec<&str> = core.split('.').collect();
@@ -368,8 +367,7 @@ fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
         .then_with(|| left_suffix.cmp(&right_suffix))
 }
 
-/// Every generation under `root`, newest first, as `ferryx_ptykeeper::install::InstallDir::generations`
-/// lists them: directories (and symlinks to them) whose name is a version. A missing root is an
+/// Every generation under `root`, newest first, as the released keeper installer listed them: directories (and symlinks to them) whose name is a version. A missing root is an
 /// empty tree, not an error - a user who has never installed a keeper has no keeper job yet.
 fn generations_in(root: &Path) -> Result<Vec<KeeperGeneration>, KeeperServiceError> {
     let entries = match fs::read_dir(root) {

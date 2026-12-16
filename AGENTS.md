@@ -196,6 +196,5 @@ Linux build facts that cost a full experiment to learn — apply them when a rem
   (`ssh/helper_setup.rs` `drain_idle_helpers`, `ferryx_scope/ssh/hygiene.rs` `drain`), the
   legacy helper mux codec in `ssh/mux_client.rs`, and keeper adoption (`daemon/keeper_adopt.rs`
   with the other `daemon/keeper_*` modules, `crates/ferryx-ptykeeper` and the keeper rollback
-  floor in `scripts/lib/release-keeper.mjs`). Daemon requests that only served the helper still
-  deserialize and get a typed refusal. Remove all of them in the release after.
+  floor in `scripts/lib/release-keeper.mjs`). Remove all of them in the release after.
 - PTY ring buffer overflow emits `ReplayGap` to signal terminal re-sync requirements.

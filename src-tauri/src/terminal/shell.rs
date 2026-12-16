@@ -489,8 +489,7 @@ where
 /// headless (systemd-launched) gateway has none, and Alpine/busybox, NixOS and
 /// minimal container images ship no bash at all - spawning a nonexistent
 /// `/bin/bash` fails the pane outright. Prefer `/bin/bash` only when it really
-/// exists, then `/bin/sh`, then `sh` resolved through PATH at exec time. Mirrors
-/// the remote-helper fallback in `ferryx_scope::ssh::helper`.
+/// exists, then `/bin/sh`, then `sh` resolved through PATH at exec time.
 fn resolve_linux_default_shell<P, X>(shell_env: Option<String>, exists: X, is_on_path: P) -> String
 where
     P: Fn(&str) -> bool,
