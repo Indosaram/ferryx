@@ -503,7 +503,7 @@ export function evaluateIsGates(result, baseline = null, platform = result.platf
       const keeperCpu = metric('keeper', 'cpuPctAvg');
       add('IS-1 keeper.cpuPctAvg <= 0.02', keeperCpu !== null && keeperCpu <= 0.02, `${keeperCpu}`);
     } else {
-      skip('IS-1 keeper.cpuPctAvg <= 0.02', 'no keeper in this run (--keeper off)');
+      skip('IS-1 keeper.cpuPctAvg <= 0.02', 'no keeper in this run (every PTY is daemon-owned)');
     }
     add('IS-1/IS-5 tunnelSidecarWrites == 0', result.tunnelSidecarWrites === 0, `${result.tunnelSidecarWrites}`);
   } else if (result.scenario === 'helper') {

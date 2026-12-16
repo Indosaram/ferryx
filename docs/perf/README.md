@@ -18,8 +18,7 @@ bun scripts/perf/perf-gate.mjs <idle|busy|helper|gui> --out <dir> [flags]
 | `gui` | the daemon plus the GUI binary restored onto a seeded `session_state.json` |
 
 Common flags: `--sessions N` (20), `--minutes D` (10), `--bytes-per-tick B` (12288 for busy),
-`--keeper on|off` (off; `on` is refused off macOS because the daemon's keeper launch is
-macOS-only), `--daemon-bin` / `--keeper-bin` / `--helper-bin` / `--gui-bin`, `--bin-git-sha`,
+`--daemon-bin` / `--helper-bin` / `--gui-bin`, `--bin-git-sha`,
 `--compare <baseline.json>`, `--max-regress <pct>` (5), `--gates is|none`, `--sample-ms` (1000).
 The script header is the full reference: samplers per platform, exit codes, the GUI frontend
 caveat.

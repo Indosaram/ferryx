@@ -622,4 +622,44 @@ describe("useExternalInputOwner", () => {
     await act(async () => { canvas.remove(); });
     expect(result.current.owned).toBe(false);
   });
+
+  it("reports DOM overlay wheel ownership without detaching or occluding terminals and restores on clear", async () => {
+    const { result } = renderOwnerHooks();
+    expect(hostBridge.setNativeTerminalDomOverlayInput).toHaveBeenLastCalledWith(false);
+
+    // Side-by-side RD pane sets input-owner only: sibling terminal keeps hover-scroll.
+    const surface = await appendOwnerSurface({
+      "data-native-terminal-input-owner": "true",
+      "data-native-terminal-wheel-owner": "false",
+    });
+    expect(result.current.owned).toBe(true);
+    expect(result.current.state).toEqual({ visible: true, interactive: true });
+    expect(hostBridge.setNativeTerminalDomOverlayInput).toHaveBeenLastCalledWith(false);
+
+    // Entering fullscreen flips wheel-owner to true: host releases scroll events without occluding.
+    await act(async () => { surface.setAttribute("data-native-terminal-wheel-owner", "true"); });
+    expect(result.current.state).toEqual({ visible: true, interactive: true });
+    expect(hostBridge.setNativeTerminalDomOverlayInput).toHaveBeenLastCalledWith(true);
+
+    // Clearing wheel-owner restores false immediately.
+    await act(async () => { surface.setAttribute("data-native-terminal-wheel-owner", "false"); });
+    expect(hostBridge.setNativeTerminalDomOverlayInput).toHaveBeenLastCalledWith(false);
+
+    // Hidden or opted-out wheel owners never claim the wheel.
+    const hiddenWheel = await appendOwnerSurface({
+      "data-native-terminal-wheel-owner": "true",
+      "aria-hidden": "true",
+    });
+    const optedOutWheel = await appendOwnerSurface({
+      "data-native-terminal-wheel-owner": "true",
+      "data-native-terminal-yield": "off",
+    });
+    expect(hostBridge.setNativeTerminalDomOverlayInput).toHaveBeenLastCalledWith(false);
+
+    await act(async () => {
+      surface.remove();
+      hiddenWheel.remove();
+      optedOutWheel.remove();
+    });
+  });
 });

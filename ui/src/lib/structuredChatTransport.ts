@@ -541,14 +541,16 @@ function routeIdSegments(op: StructuredChatOp, body: Readonly<Record<string, unk
  * names.
  *
  * `fetchPath` is a path-only fetch: the caller binds the base URL once, so this module never has
- * to know how the app reaches a host. `deps.fetchImpl` overrides it for a test.
+ * to know how the app reaches a host. `fetchHeld` carries the `events` long-poll, which the
+ * host holds open; it defaults to `fetchPath`. `deps.fetchImpl` overrides both for a test.
  */
 export function structuredChatHttpWire(
   deps: StructuredChatHttpDeps,
   fetchPath: StructuredChatPathFetch,
+  fetchHeld: StructuredChatPathFetch = fetchPath,
 ): StructuredChatWire {
-  const send = deps.fetchImpl ?? fetchPath;
   return async (request, signal) => {
+    const send = deps.fetchImpl ?? (request.op === "events" ? fetchHeld : fetchPath);
     const route = structuredChatRequestRoute(request.op, request.sessionId);
     const body = request.body as Record<string, unknown>;
     const query =

@@ -453,4 +453,72 @@ describe("RemoteTerminal touch gestures", () => {
     expect(socket().send).toHaveBeenCalledTimes(2);
     expect(socket().send).toHaveBeenLastCalledWith(JSON.stringify({ type: "scroll", rows: 3 }));
   });
+
+  it("continues inertial momentum scroll after a fast vertical flick and stops immediately on a new touch", () => {
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", vi.fn((cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    }));
+    vi.stubGlobal("cancelAnimationFrame", vi.fn(() => {
+      rafQueue.length = 0;
+    }));
+
+    render(<RemoteTerminal sessionId="session-123" token="token-abc" />);
+    const grid = surface();
+    act(() => socket().onopen?.());
+    socket().send.mockClear();
+
+    const nowSpy = vi.spyOn(Date, "now");
+    nowSpy.mockReturnValue(1000);
+    fireEvent.touchStart(grid, { touches: [{ clientX: 100, clientY: 100 }] });
+
+    nowSpy.mockReturnValue(1016);
+    fireEvent.touchMove(grid, { touches: [{ clientX: 100, clientY: 140 }] });
+
+    nowSpy.mockReturnValue(1032);
+    fireEvent.touchMove(grid, { touches: [{ clientX: 100, clientY: 190 }] });
+
+    nowSpy.mockReturnValue(1036);
+    fireEvent.touchEnd(grid, { touches: [], changedTouches: [{ clientX: 100, clientY: 190 }] });
+
+    const countAtRelease = socket().send.mock.calls.length;
+    expect(rafQueue.length).toBe(1);
+
+    // Advance one 36ms momentum frame: emits older-history scroll rows (< 0).
+    nowSpy.mockReturnValue(1072);
+    const frame1 = rafQueue.shift()!;
+    act(() => frame1(1072));
+    expect(socket().send.mock.calls.length).toBeGreaterThan(countAtRelease);
+    const momentumPayload = JSON.parse(socket().send.mock.calls[socket().send.mock.calls.length - 1][0] as string);
+    expect(momentumPayload.type).toBe("scroll");
+    expect(momentumPayload.rows).toBeLessThan(0);
+    expect(rafQueue.length).toBe(1);
+
+    // Touching the screen cancels remaining momentum immediately.
+    fireEvent.touchStart(grid, { touches: [{ clientX: 100, clientY: 150 }] });
+    expect(rafQueue.length).toBe(0);
+  });
+
+  it("skips inertial momentum when prefers-reduced-motion is enabled", () => {
+    const rafSpy = vi.fn(() => 1);
+    vi.stubGlobal("requestAnimationFrame", rafSpy);
+    vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+    })));
+
+    render(<RemoteTerminal sessionId="session-123" token="token-abc" />);
+    const grid = surface();
+    act(() => socket().onopen?.());
+
+    const nowSpy = vi.spyOn(Date, "now");
+    nowSpy.mockReturnValue(1000);
+    fireEvent.touchStart(grid, { touches: [{ clientX: 100, clientY: 100 }] });
+    nowSpy.mockReturnValue(1020);
+    fireEvent.touchMove(grid, { touches: [{ clientX: 100, clientY: 180 }] });
+    nowSpy.mockReturnValue(1025);
+    fireEvent.touchEnd(grid, { touches: [], changedTouches: [{ clientX: 100, clientY: 180 }] });
+
+    expect(rafSpy).not.toHaveBeenCalled();
+  });
 });

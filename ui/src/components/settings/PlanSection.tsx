@@ -27,7 +27,7 @@ import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { Input } from "../ui/input";
 import { Progress } from "../ui/progress";
-import { SettingRow, SettingsHeading } from "./primitives";
+import { AlertText, MicroButton, SettingRow, SettingsHeading } from "./primitives";
 
 const DAY_MS = 86_400_000;
 const TEAM_MIN_SEATS = 3;
@@ -712,9 +712,9 @@ export function PlanSection({
               {showMembers ? (
                 <>
                   {membersError ? (
-                    <p role="alert" className="text-[11px] text-destructive">
+                    <AlertText>
                       Team members unavailable. Reopen this section to retry.
-                    </p>
+                    </AlertText>
                   ) : null}
                   <Card
                     data-testid="plan-members-card"
@@ -753,39 +753,36 @@ export function PlanSection({
                           {ownsMembers && member.role !== "owner" ? (
                             pendingRemoveId === member.userId ? (
                               <div className="flex items-center gap-1.5">
-                                <Button
+                                <MicroButton
                                   type="button"
                                   variant="destructive"
-                                  size="sm"
                                   aria-label={`Confirm remove ${member.email}`}
                                   disabled={busy}
                                   onClick={() => void handleRemove(member.userId)}
-                                  className="h-7 px-2 text-[11px] font-medium"
+                                  className="font-medium"
                                 >
                                   Confirm Remove
-                                </Button>
-                                <Button
+                                </MicroButton>
+                                <MicroButton
                                   type="button"
                                   variant="outline"
-                                  size="sm"
                                   onClick={() => setPendingRemoveId(null)}
-                                  className="h-7 px-2 text-[11px] text-muted-foreground hover:bg-accent"
+                                  className="text-muted-foreground hover:bg-accent"
                                 >
                                   Cancel
-                                </Button>
+                                </MicroButton>
                               </div>
                             ) : (
-                              <Button
+                              <MicroButton
                                 type="button"
                                 variant="outline"
-                                size="sm"
                                 aria-label={`Remove ${member.email}`}
                                 onClick={() => setPendingRemoveId(member.userId)}
-                                className="inline-flex h-7 items-center gap-1 px-2 text-[11px] text-muted-foreground hover:bg-accent hover:text-destructive"
+                                className="inline-flex items-center gap-1 text-muted-foreground hover:bg-accent hover:text-destructive"
                               >
                                 <Trash2 className="size-3" />
                                 Remove
-                              </Button>
+                              </MicroButton>
                             )
                           ) : null}
                         </div>

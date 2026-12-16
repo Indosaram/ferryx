@@ -6,7 +6,7 @@ import {
   setBrowserMcpRegistration,
   type BrowserMcpRegistration,
 } from "../../lib/browserAgent";
-import { Button } from "../ui/button";
+import { AlertText, MicroButton } from "./primitives";
 
 /**
  * Settings > Browser > Agent access: adds `ferryx-cli browser mcp` to (or removes it from) each
@@ -66,26 +66,24 @@ export function BrowserMcpRegistrationSection() {
                 </span>
               </span>
               {userModified || row.errorCode ? null : (
-                <Button
+                <MicroButton
                   type="button"
                   variant="outline"
-                  size="sm"
                   disabled={pending !== null}
                   onClick={() => toggle(row.agent, !registered)}
-                  className="h-6 px-2 text-[11px]"
                   aria-label={`${registered ? "Unregister" : "Register"} browser MCP for ${row.agent}`}
                 >
                   {registered ? "Unregister" : "Register"}
-                </Button>
+                </MicroButton>
               )}
             </li>
           );
         })}
       </ul>
       {error ? (
-        <p role="alert" className="mt-1 text-[11px] text-destructive">
+        <AlertText className="mt-1">
           {error}
-        </p>
+        </AlertText>
       ) : null}
     </div>
   );

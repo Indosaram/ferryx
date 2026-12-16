@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// Cross-platform CPU / memory / wakeup gate for the daemon, PTY keeper, remote helper and GUI.
+// Cross-platform CPU / memory / wakeup gate for the daemon, remote helper and GUI.
 //
 //   bun scripts/perf/perf-gate.mjs <idle|busy|helper|gui> [flags]
 //
@@ -14,10 +14,9 @@
 //           ui/src/lib/sessionPersistence.ts restores), then the GUI binary launched on that profile
 //           (modeled on scripts/qa/pane-chat-native-launch.mjs). Busy when --bytes-per-tick > 0.
 //
-// Flags: --sessions N (20), --minutes D (10), --bytes-per-tick B (busy 12288, else 0),
-//   --keeper on|off (off; on is macOS-only: the keeper module is gated to macOS), --ptys P
+// Flags: --sessions N (20), --minutes D (10), --bytes-per-tick B (busy 12288, else 0), --ptys P
 //   (= --sessions), --dag-subs S (0), --dag-dirs K (1: S subscriptions spread round-robin over K
-//   project runs dirs), --gui-serve-dist <dir>, --daemon-bin, --keeper-bin, --helper-bin, --gui-bin (default:
+//   project runs dirs), --gui-serve-dist <dir>, --daemon-bin, --helper-bin, --gui-bin (default:
 //   siblings of --daemon-bin, else $CARGO_TARGET_DIR/debug or src-tauri/target/debug), --out <dir>
 //   (required), --compare <baseline.json>, --max-regress <pct> (5), --gates is|none (is with
 //   --compare, else none), --settle-s (10: startup settle before the child baseline and first
@@ -48,7 +47,7 @@
 //              (a helper started once, e.g. Xvfb) are childSpawnsLongLived, a metric of its own.
 //              On Linux a role whose cutime+cstime grew while no fork was seen is unverified.
 //   workload   at the end of the window every session is still live (describeLiveSessions, reader
-//              open, shell alive), the keeper still owns all of them, the helper still lists every
+//              open, shell alive), the helper still lists every
 //              PTY and the GUI session_state.json still holds every pane; anything less is exit 4.
 //   output     busy/gui with --bytes-per-tick: bytes of the `output` frames the daemon streams to
 //              one subscriber connection per session (an attach owns its connection), or of the chunks per-PTY `pty.read` long-polls
@@ -72,7 +71,7 @@
 //   gitSha is the commit the measured binaries were built from (--bin-git-sha <sha> or
 //   FERRYX_PERF_BIN_GIT_SHA; null when not given), harnessGitSha the checkout running this script.
 //   --bin-source-dir <dir> (FERRYX_PERF_BIN_SOURCE_DIR, default this checkout) is the tree the
-//   binaries were built from; --keeper on stages the keeper generation under its src-tauri version.
+//   binaries were built from, recorded in params.
 //
 // --compare: refused (exit 2) unless the baseline has this run's platform, scenario and workload
 //   params. Exit 1 when any metric of any role in the baseline is worse than the baseline by more
@@ -129,21 +128,15 @@ import {
   connectJsonLines,
   daemonEndpoint,
   handshakeWith,
-  connectKeeper,
   daemonArgv,
   ensureLayout,
   isInside,
   isolatedChildEnv,
-  keeperArgv,
-  keeperHello,
-  keeperOwnership,
   makeLayout,
   parseMacFootprint,
   registerWorkspace,
-  requestKeeperShutdown,
   sleep,
   spawnSession,
-  stageSoakDaemon,
   writeOutputCommand,
   outputCommand,
   CURSOR_POSITION_QUERY,
@@ -206,19 +199,17 @@ export function defaultBin(name, { daemonBin = null, env = process.env } = {}) {
   return path.join(target, 'debug', `${name}${EXE}`);
 }
 
-export function parseGateArgs(argv, env = process.env, platform = process.platform) {
+export function parseGateArgs(argv, env = process.env) {
   const options = {
     scenario: null,
     sessions: 20,
     minutes: 10,
     bytesPerTick: null,
     gridViewers: 0,
-    keeper: 'off',
     ptys: null,
     dagSubs: 0,
     dagDirs: 1,
     daemonBin: null,
-    keeperBin: null,
     helperBin: null,
     guiBin: null,
     out: null,
@@ -258,12 +249,10 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
       case '--minutes': options.minutes = number(take(++i, flag), flag); break;
       case '--bytes-per-tick': options.bytesPerTick = number(take(++i, flag), flag, { integer: true }); break;
       case '--grid-viewers': options.gridViewers = number(take(++i, flag), flag, { integer: true }); break;
-      case '--keeper': options.keeper = take(++i, flag); break;
       case '--ptys': options.ptys = number(take(++i, flag), flag, { integer: true, min: 1 }); break;
       case '--dag-subs': options.dagSubs = number(take(++i, flag), flag, { integer: true }); break;
       case '--dag-dirs': options.dagDirs = number(take(++i, flag), flag, { integer: true, min: 1 }); break;
       case '--daemon-bin': options.daemonBin = take(++i, flag); break;
-      case '--keeper-bin': options.keeperBin = take(++i, flag); break;
       case '--helper-bin': options.helperBin = take(++i, flag); break;
       case '--gui-bin': options.guiBin = take(++i, flag); break;
       case '--out': options.out = take(++i, flag); break;
@@ -299,13 +288,6 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
   if (!SCENARIOS.includes(options.scenario)) {
     throw new GuardError(`scenario must be one of ${SCENARIOS.join('|')}, got ${options.scenario}`);
   }
-  if (!['on', 'off'].includes(options.keeper)) throw new GuardError('--keeper must be on or off');
-  if (options.keeper === 'on' && platform !== 'darwin') {
-    throw new GuardError('--keeper on is macOS-only (the daemon keeper module is gated to macOS)');
-  }
-  if (options.keeper === 'on' && options.scenario === 'helper') {
-    throw new GuardError('--keeper does not apply to the helper scenario');
-  }
   // --compare evaluates the Success-criteria gates too (the todo's contract); `--gates none` is the
   // explicit opt-out for intermediate per-wave regression checks, `--gates is` without a baseline
   // evaluates the absolute rows only.
@@ -324,12 +306,11 @@ export function parseGateArgs(argv, env = process.env, platform = process.platfo
   }
   if (options.ptys === null) options.ptys = options.sessions;
   options.daemonBin = options.daemonBin ? path.resolve(options.daemonBin) : defaultBin('ferryx', { env });
-  options.keeperBin = path.resolve(options.keeperBin ?? defaultBin('ferryx-ptykeeper', { daemonBin: options.daemonBin }));
   options.helperBin = path.resolve(options.helperBin ?? defaultBin('ferryx-remote-helper', { daemonBin: options.daemonBin }));
   options.guiBin = path.resolve(options.guiBin ?? options.daemonBin);
   const needed = options.scenario === 'helper'
     ? ['helperBin']
-    : ['daemonBin', ...(options.keeper === 'on' ? ['keeperBin'] : []), ...(options.scenario === 'gui' ? ['guiBin'] : [])];
+    : ['daemonBin', ...(options.scenario === 'gui' ? ['guiBin'] : [])];
   for (const key of needed) {
     if (!existsSync(options[key])) throw new GuardError(`${key} not found: ${options[key]}`);
   }
@@ -933,7 +914,7 @@ export function guiPanesHeld(text, ids) {
 
 /**
  * What the workload lost between setup and the end of the window, as readable strings (empty = all
- * there). `expected` and `got` share keys: liveSessions, keeperOwned, helperPtys, guiPanes; a key
+ * there). `expected` and `got` share keys: liveSessions, helperPtys, guiPanes; a key
  * missing from `expected` is not part of this scenario.
  */
 export function workloadShortfall(expected, got) {
@@ -972,7 +953,9 @@ async function main(argv = process.argv.slice(2)) {
         minutes: options.minutes,
         bytesPerTick: options.bytesPerTick,
         gridViewers: options.gridViewers,
-        keeper: options.keeper,
+        // Every PTY is opened by the daemon, so a run is always the keeper-off workload; a baseline
+        // measured with the keeper running (`on`) is refused as incomparable.
+        keeper: 'off',
         ptys: options.scenario === 'helper' ? options.ptys : undefined,
         dagSubs: options.scenario === 'helper' ? options.dagSubs : undefined,
       },
@@ -993,7 +976,6 @@ async function main(argv = process.argv.slice(2)) {
   // Ferryx on the host. Only a local-split-qa daemon honours the override.
   const gridPort = options.gridViewers > 0 ? freeLoopbackPort() : null;
   const childEnv = isolatedChildEnv(layout, runId, process.env, {
-    FERRYX_KEEPER_OWNERSHIP: options.keeper === 'on' ? 'enabled' : 'disabled',
     FERRYX_QA_ISOLATED: '1',
     ...(gridPort ? { FERRYX_QA_GATEWAY_PORT: String(gridPort) } : {}),
   }, 'perfgate');
@@ -1027,7 +1009,7 @@ async function main(argv = process.argv.slice(2)) {
       minutes: options.minutes,
       bytesPerTick: options.bytesPerTick,
       gridViewers: options.gridViewers,
-      keeper: options.keeper,
+      keeper: 'off',
       ptys: options.scenario === 'helper' ? options.ptys : undefined,
       dagSubs: options.scenario === 'helper' ? options.dagSubs : undefined,
       sampleMs: options.sampleMs,
@@ -1049,8 +1031,6 @@ async function main(argv = process.argv.slice(2)) {
   const spawned = []; // { role, child, exitCode, exited }
   let frontend = null;
   const connections = [];
-  let keeperConnection = null;
-  let keeperProof = null;
   let sampler = null;
   let stopping = false;
   let tornDown = null;
@@ -1085,10 +1065,6 @@ async function main(argv = process.argv.slice(2)) {
       if (sampler) await sampler.stop().catch(() => {});
       if (frontend) frontend.stop(true);
       for (const connection of connections) { try { connection.close(); } catch { /* closed */ } }
-      if (keeperConnection) {
-        result.notes.push(`keeper shutdown: ${JSON.stringify(await requestKeeperShutdown(keeperConnection, { proof: keeperProof, layout }))}`);
-        keeperConnection.close();
-      }
       // Windows never reparents an orphan, so a root's descendants (ConPTY hosts, session shells,
       // their children) are read while the roots are alive, the trees are killed with
       // `taskkill /T /F`, and the snapshot is checked afterwards (pid + creation time).
@@ -1098,7 +1074,7 @@ async function main(argv = process.argv.slice(2)) {
         windowsTree = descendantsOf(await windowsProcessTable(), roots);
         for (const pid of roots) await runCommand(['taskkill', '/PID', String(pid), '/T', '/F'], { timeoutMs: 15_000 });
       }
-      const order = ['gui', 'helper', 'daemon', 'keeper'];
+      const order = ['gui', 'helper', 'daemon'];
       const entries = [...spawned].sort((a, b) => order.indexOf(a.role) - order.indexOf(b.role));
       for (const entry of entries) {
         if (entry.exited) continue;
@@ -1315,30 +1291,7 @@ async function main(argv = process.argv.slice(2)) {
       roles.set('helper', { pid: entry.child.pid, name: path.basename(options.helperBin, EXE), entry });
     } else {
       result.params.bins.daemon = await binInfo(options.daemonBin);
-      let daemonBin = options.daemonBin;
-      if (options.keeper === 'on') {
-        result.params.bins.keeper = await binInfo(options.keeperBin);
-        const keeperEntry = spawnRole('keeper', options.keeperBin, keeperArgv(layout.keeperSocket));
-        const deadline = Date.now() + 15_000;
-        while (Date.now() < deadline && !keeperProof) {
-          if (keeperEntry.exited) throw new ProcessGoneError(`keeper exited before HELLO (${keeperEntry.exitCode})`);
-          if (existsSync(layout.keeperSocket)) {
-            try {
-              keeperConnection = await connectKeeper(layout.keeperSocket);
-              const hello = await keeperHello(keeperConnection, keeperEntry.child.pid);
-              keeperProof = { pid: hello.pid, spawnedPid: keeperEntry.child.pid, socketPath: layout.keeperSocket };
-            } catch (error) {
-              if (keeperConnection) { keeperConnection.close(); keeperConnection = null; }
-              if (!/timed out connecting|ECONNREFUSED|ENOENT/.test(String(error?.message))) throw error;
-            }
-          }
-          if (!keeperProof) await sleep(100);
-        }
-        if (!keeperProof) throw new UnverifiedError('KEEPER_UNREACHABLE', 'keeper never answered HELLO with the pid we spawned');
-        daemonBin = stageSoakDaemon(layout, options.daemonBin, options.keeperBin, platform, options.binSourceDir);
-        roles.set('keeper', { pid: keeperEntry.child.pid, name: path.basename(options.keeperBin, EXE), entry: keeperEntry });
-      }
-      const daemonEntry = spawnRole('daemon', daemonBin, daemonArgv(), { captureStdout: true });
+      const daemonEntry = spawnRole('daemon', options.daemonBin, daemonArgv(), { captureStdout: true });
       const connected = await connectDaemon({
         layout,
         pid: daemonEntry.child.pid,
@@ -1368,14 +1321,7 @@ async function main(argv = process.argv.slice(2)) {
       if (live !== options.sessions) {
         throw new UnverifiedError('SESSIONS_NOT_LIVE', `${live}/${options.sessions} spawned sessions are live`);
       }
-      if (keeperConnection) {
-        const owned = (await keeperOwnership(keeperConnection)).length;
-        result.params.keeperOwnedSessions = owned;
-        if (owned < options.sessions) {
-          throw new UnverifiedError('KEEPER_ROUTING_UNVERIFIED', `keeper owns ${owned}/${options.sessions} sessions`);
-        }
-      }
-      roles.set('daemon', { pid: daemonEntry.child.pid, name: path.basename(daemonBin, EXE), entry: daemonEntry });
+      roles.set('daemon', { pid: daemonEntry.child.pid, name: path.basename(options.daemonBin, EXE), entry: daemonEntry });
       if (options.gridViewers > 0) {
         if (sessionIds.length !== 1 || options.scenario !== 'busy') {
           throw new GuardError('--grid-viewers requires busy --sessions 1');
@@ -1603,10 +1549,6 @@ async function main(argv = process.argv.slice(2)) {
     } else {
       expected.liveSessions = options.sessions;
       atEnd.liveSessions = liveSessionCount(await data.call({ type: 'describeLiveSessions' }), sessionIds, sessionPidProbe);
-      if (keeperConnection) {
-        expected.keeperOwned = options.sessions;
-        atEnd.keeperOwned = (await keeperOwnership(keeperConnection)).length;
-      }
       if (guiSessionFile) {
         expected.guiPanes = sessionIds.length;
         let text = null;

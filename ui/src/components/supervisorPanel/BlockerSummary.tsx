@@ -42,7 +42,7 @@ export function BlockerSummary({
             onClick={() => onOpen(line.sessionRef)}
             className={cn(
               'flex w-full items-center gap-2 rounded-md px-1.5 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
-              touch ? 'min-h-11 text-sm' : 'min-h-7 text-[12.5px]',
+              touch ? 'min-h-11 text-sm' : 'min-h-7 text-xs',
             )}
           >
             <StatusGlyph state={BLOCKER_GLYPH[line.kind]} className="size-3.5 shrink-0" />

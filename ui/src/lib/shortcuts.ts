@@ -988,6 +988,13 @@ export function isBrowserModeBlockedByModal(doc: Document = document): boolean {
   return false;
 }
 
+export function isRemoteDesktopCapturingKeys(
+  doc: Document | undefined = typeof document !== "undefined" ? document : undefined,
+): boolean {
+  if (!doc) return false;
+  return doc.activeElement instanceof Element && doc.activeElement.closest("[data-rd-capture-keys='true']") !== null;
+}
+
 export function useShortcuts(
   handlers: Partial<Record<ShortcutActionId, () => void>>,
   options: { isMac?: boolean; overrides?: ShortcutOverrideMap; preset?: ShortcutPreset; browserMode?: boolean;
@@ -1008,6 +1015,8 @@ export function useShortcuts(
     const enabled = (shortcut: ShortcutDefinition) => !context || isShortcutEnabled(shortcut, context);
     const handleMenu = (event: Event) => {
       if (!(event instanceof CustomEvent) || typeof event.detail !== "object" || event.detail === null) return;
+      // A remote desktop pane capturing keys sends menu chords to the remote host.
+      if (isRemoteDesktopCapturingKeys()) return;
       const id: unknown = event.detail.id;
       const shortcut = shortcuts.find((candidate) => candidate.id === id);
       if (shortcut?.handledByNativeMenu) dispatch(shortcut.id, "menu", enabled(shortcut));
@@ -1016,6 +1025,7 @@ export function useShortcuts(
     let unlistenMenu: UnlistenFn | undefined;
     if (isDesktopShell(isTauri())) {
       void listen<{ id: string }>("ferryx://menu-action", (event) => {
+        if (isRemoteDesktopCapturingKeys()) return;
         const shortcut = shortcuts.find((candidate) => candidate.id === event.payload.id);
         if (!disposed && shortcut?.handledByNativeMenu) dispatch(shortcut.id, "menu", enabled(shortcut));
       }, { target: currentWindowLabel() }).then((unlisten) => {

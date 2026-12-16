@@ -2796,9 +2796,12 @@ pub enum RemoteCliCommand {
     Forget {
         host: String,
     },
+    /// Run by an SSH client on this machine: reads the client's attach public key on stdin and
+    /// prints the machine grant JSON (`SshLoginGrant`) the client redeems over its SSH forward.
+    SshGrant,
 }
 
-const REMOTE_USAGE: &str = "expected `ferryx remote <status|pair|hosts|repair|forget>`\n  status [--json]\n  hosts [--json]\n  repair [--json]   re-pair account machines whose enrollment changed\n  forget <host-id|machine-id>";
+const REMOTE_USAGE: &str = "expected `ferryx remote <status|pair|hosts|repair|forget|ssh-grant>`\n  status [--json]\n  hosts [--json]\n  repair [--json]   re-pair account machines whose enrollment changed\n  forget <host-id|machine-id>\n  ssh-grant         reads an attach public key on stdin, prints a machine grant (JSON)";
 
 pub fn parse_remote_cli<I, T>(args: I) -> Result<RemoteCliCommand, String>
 where
@@ -2818,6 +2821,7 @@ where
         Some("pair") => parse_pair_subcommand(&args, 3).map(RemoteCliCommand::Pair),
         Some("hosts") => Ok(RemoteCliCommand::Hosts { json }),
         Some("repair") => Ok(RemoteCliCommand::Repair { json }),
+        Some("ssh-grant") if args.len() == 3 => Ok(RemoteCliCommand::SshGrant),
         Some("forget") => match args.get(3) {
             Some(host) if !host.starts_with('-') && args.len() == 4 => {
                 Ok(RemoteCliCommand::Forget { host: host.clone() })
@@ -4667,7 +4671,29 @@ pub fn run_remote_cli(command: RemoteCliCommand) -> Result<(), String> {
                 Ok::<(), String>(())
             })
         }
+        RemoteCliCommand::SshGrant => {
+            use std::io::Read as _;
+            // The key arrives on stdin so nothing the caller sends shows in a process listing.
+            let mut attach_public_key = String::new();
+            std::io::stdin()
+                .take(1024)
+                .read_to_string(&mut attach_public_key)
+                .map_err(|error| format!("INVALID_ATTACH_KEY: {error}"))?;
+            let runtime = account_cli_runtime().map_err(|error| error.message)?;
+            let client =
+                crate::daemon::DaemonClient::existing_only(std::time::Duration::from_secs(2));
+            let grant = runtime
+                .block_on(client.remote_issue_ssh_grant(attach_public_key.trim().to_owned()))
+                .map_err(|error| format!("{}: {}", error.code, error.message))?;
+            println!("{}", ssh_grant_line(&grant)?);
+            Ok(())
+        }
     }
+}
+
+/// The one stdout line `remote ssh-grant` prints; the SSH client parses it.
+pub(crate) fn ssh_grant_line(grant: &crate::remote::auth::SshLoginGrant) -> Result<String, String> {
+    serde_json::to_string(grant).map_err(|error| error.to_string())
 }
 
 pub const SESSION_EXIT_INVALID_OR_UNAVAILABLE: i32 = 2;
@@ -10975,6 +11001,35 @@ mod tests {
     }
 
     #[test]
+    fn ssh_grant_stdout_is_one_json_line_with_the_five_contract_fields() {
+        let line = ssh_grant_line(&crate::remote::auth::SshLoginGrant {
+            pairing_token: "token".into(),
+            machine_id: "machine".into(),
+            machine_attach_public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            enrollment_epoch: "7".into(),
+            gateway_port: 43821,
+        })
+        .unwrap();
+        assert!(!line.contains('\n'));
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let object = value.as_object().unwrap();
+        let mut keys: Vec<_> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "enrollmentEpoch",
+                "gatewayPort",
+                "machineAttachPublicKey",
+                "machineId",
+                "pairingToken"
+            ]
+        );
+        assert_eq!(object["pairingToken"], "token");
+        assert_eq!(object["gatewayPort"], 43821);
+    }
+
+    #[test]
     fn remote_cli_parses_hosts_repair_and_forget() {
         assert_eq!(
             parse_remote_cli(["ferryx", "remote", "hosts"]).unwrap(),
@@ -10995,11 +11050,16 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_remote_cli(["ferryx", "remote", "ssh-grant"]).unwrap(),
+            RemoteCliCommand::SshGrant
+        );
+        assert_eq!(
             parse_remote_cli(["ferryx", "remote", "status", "--json"]).unwrap(),
             RemoteCliCommand::Status { json: true }
         );
         for invalid in [
             &["ferryx", "remote"][..],
+            &["ferryx", "remote", "ssh-grant", "key"],
             &["ferryx", "remote", "forget"],
             &["ferryx", "remote", "forget", "--json"],
             &["ferryx", "remote", "forget", "a", "b"],

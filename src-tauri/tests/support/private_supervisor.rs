@@ -43,6 +43,11 @@ pub async fn run(test_name: &str) -> bool {
         .env("TEMP", root.path().join("tmp"))
         .env("TMP", root.path().join("tmp"))
         .kill_on_drop(true);
+    // Pin the default shell: the developer's login shell finds no startup files under the
+    // private HOME, and zsh then runs its interactive `zsh-newuser-install` menu, which eats
+    // the test's typed input.
+    #[cfg(unix)]
+    command.env("SHELL", "/bin/sh");
     let mut child = command.spawn().expect("private test child");
     let pid = child.id().expect("recorded child pid");
     let status = tokio::time::timeout(Duration::from_secs(180), child.wait()).await;

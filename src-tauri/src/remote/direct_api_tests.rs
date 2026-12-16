@@ -4,8 +4,10 @@ use crate::paired_host::direct::{
     STUN_MAGIC_COOKIE, STUN_MAGIC_COOKIE_UPPER_16,
 };
 use crate::paired_host::direct_connect::{
-    check_nat_pair, post_offer, DirectAttempt, DirectConnectError, HostDirectCapabilities,
+    check_nat_pair, connect_once, post_offer, DirectAttempt, DirectConnectError,
+    HostDirectCapabilities, TEST_STUN_SERVERS,
 };
+use crate::paired_host::direct_route::DirectGuard;
 use crate::paired_host::direct_wire::{
     check_answer, check_answer_v2, offer_session_id, DirectOfferV2,
 };
@@ -259,21 +261,26 @@ async fn fake_stun(
                 continue;
             }
             on_request();
-            let mut response = [0u8; 32];
-            response[..20].copy_from_slice(&request[..20]);
-            response[..2].copy_from_slice(&STUN_BINDING_RESPONSE.to_be_bytes());
-            response[2..4].copy_from_slice(&12u16.to_be_bytes());
-            response[20..22].copy_from_slice(&STUN_ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
-            response[22..24].copy_from_slice(&8u16.to_be_bytes());
-            response[25] = 1;
-            response[26..28]
-                .copy_from_slice(&(mapped.port() ^ STUN_MAGIC_COOKIE_UPPER_16).to_be_bytes());
-            response[28..32]
-                .copy_from_slice(&(u32::from(*mapped.ip()) ^ STUN_MAGIC_COOKIE).to_be_bytes());
-            let _ = socket.send_to(&response, from).await;
+            let _ = socket
+                .send_to(&binding_response(&request, mapped), from)
+                .await;
         }
     });
     (addr, task)
+}
+
+/// A STUN binding success for `request` carrying `mapped` as its XOR-MAPPED-ADDRESS.
+fn binding_response(request: &[u8; 512], mapped: SocketAddrV4) -> [u8; 32] {
+    let mut response = [0u8; 32];
+    response[..20].copy_from_slice(&request[..20]);
+    response[..2].copy_from_slice(&STUN_BINDING_RESPONSE.to_be_bytes());
+    response[2..4].copy_from_slice(&12u16.to_be_bytes());
+    response[20..22].copy_from_slice(&STUN_ATTR_XOR_MAPPED_ADDRESS.to_be_bytes());
+    response[22..24].copy_from_slice(&8u16.to_be_bytes());
+    response[25] = 1;
+    response[26..28].copy_from_slice(&(mapped.port() ^ STUN_MAGIC_COOKIE_UPPER_16).to_be_bytes());
+    response[28..32].copy_from_slice(&(u32::from(*mapped.ip()) ^ STUN_MAGIC_COOKIE).to_be_bytes());
+    response
 }
 
 fn mapped(port: u16) -> SocketAddrV4 {
@@ -533,6 +540,192 @@ async fn v2_offer_refused_when_lease_revoked_during_gathering() {
         0,
         "no punch task starts after the revoke"
     );
+}
+
+/// A loopback host as a paired client reaches it: the offer route served over HTTP with a real
+/// [`DirectHostManager`], a reflecting STUN server, and the host's own remote router as the
+/// gateway its direct bridges dial. The tasks are aborted on drop.
+struct LiveHost {
+    fx: Fixture,
+    manager: Arc<DirectHostManager>,
+    offer_base: String,
+    bearer: String,
+    stun: SocketAddr,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for LiveHost {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+impl LiveHost {
+    async fn start() -> Self {
+        let fx = fixture(true);
+        let gateway = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        *fx.state.bound_address.write() = Some(gateway.local_addr().unwrap().to_string());
+        let router = crate::remote::server::create_remote_router(Arc::clone(&fx.state));
+        let gateway_task = tokio::spawn(async move {
+            let _ = axum::serve(gateway, router).await;
+        });
+
+        // Answers each binding request with the address it came from, so both ends learn
+        // their real loopback endpoints and the punch runs over loopback.
+        let stun_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stun = stun_socket.local_addr().unwrap();
+        let stun_task = tokio::spawn(async move {
+            let mut request = [0u8; 512];
+            while let Ok((len, from)) = stun_socket.recv_from(&mut request).await {
+                let SocketAddr::V4(from) = from else { continue };
+                if len >= 20 {
+                    let _ = stun_socket
+                        .send_to(&binding_response(&request, from), from)
+                        .await;
+                }
+            }
+        });
+
+        let manager = Arc::new(DirectHostManager::new(DirectHostConfig {
+            stun_servers: vec![stun.to_string()],
+            ..DirectHostConfig::default()
+        }));
+        let (state, offers) = (Arc::clone(&fx.state), Arc::clone(&manager));
+        let offer_router = axum::Router::new().route(
+            "/api/v1/direct/offer",
+            axum::routing::post(move |headers: HeaderMap, body: Bytes| {
+                let (state, offers) = (Arc::clone(&state), Arc::clone(&offers));
+                async move { handle_offer(state, &headers, &body, &offers).await }
+            }),
+        );
+        let offer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let offer_base = format!("http://{}", offer_listener.local_addr().unwrap());
+        let offer_task = tokio::spawn(async move {
+            let _ = axum::serve(offer_listener, offer_router).await;
+        });
+
+        let headers = bearer(&fx.state, DeviceAccessScope::Machine);
+        let bearer = headers[header::AUTHORIZATION]
+            .to_str()
+            .unwrap()
+            .trim_start_matches("Bearer ")
+            .to_owned();
+        Self {
+            fx,
+            manager,
+            offer_base,
+            bearer,
+            stun,
+            tasks: vec![gateway_task, stun_task, offer_task],
+        }
+    }
+
+    fn attempt(&self) -> DirectAttempt {
+        DirectAttempt {
+            host_id: "host".into(),
+            base_url: self.offer_base.clone(),
+            bearer: self.bearer.clone(),
+            own_machine_id: CLIENT.into(),
+            host_machine_id: self.fx.host_id.clone(),
+            signing_key: client_key(),
+            host_key: host_key(&self.fx),
+        }
+    }
+
+    /// Runs `ferryx-cli direct probe --route direct --samples 1` as its own process would, then
+    /// drops its runtime as the process exit does. The runtime is current-thread, so nothing the
+    /// probe left queued (such as a QUIC close) runs after the probe returns: a close the probe
+    /// does not flush itself never reaches the host. Returns the printed line and the exit code.
+    async fn cli_probe(&self) -> (serde_json::Value, i32) {
+        let (attempt, bearer, stun) = (self.attempt(), self.bearer.clone(), vec![self.stun]);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let outcome = runtime.block_on(TEST_STUN_SERVERS.scope(stun, async move {
+                let http = reqwest::Client::builder().no_proxy().build().unwrap();
+                crate::cli::direct::probe_direct(&http, Some(attempt), &bearer, 1).await
+            }));
+            drop(runtime);
+            let _ = done_tx.send(crate::cli::direct::probe_outcome(&outcome));
+        });
+        let (line, code) = tokio::time::timeout(LIMIT, done_rx)
+            .await
+            .expect("bounded probe")
+            .expect("probe thread finished");
+        (serde_json::from_str(&line).unwrap(), code)
+    }
+
+    /// One negotiation on the caller's runtime; the guard keeps the session live.
+    async fn connect(&self) -> Result<DirectGuard, (DirectFailureReason, String)> {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let attempt = self.attempt();
+        let negotiation = TEST_STUN_SERVERS.scope(vec![self.stun], connect_once(&http, &attempt));
+        let (_origin, guard) = tokio::time::timeout(LIMIT, negotiation)
+            .await
+            .expect("bounded negotiation")?;
+        Ok(guard)
+    }
+
+    /// Waits until every host session slot is free again; `Err` if one is still held after
+    /// `within`.
+    async fn all_slots_free(&self, within: Duration) -> Result<(), tokio::time::error::Elapsed> {
+        let slots = DirectHostConfig::default().max_sessions as u32;
+        tokio::time::timeout(within, self.manager.permits.acquire_many(slots))
+            .await
+            .map(drop)
+    }
+}
+
+/// Well under the 20 s QUIC idle timeout: a slot freed only by the idle timeout misses it.
+const SLOT_RELEASE: Duration = Duration::from_secs(5);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn twenty_back_to_back_cli_probes_all_reach_direct_and_free_their_slots() {
+    let host = LiveHost::start().await;
+    for attempt in 1..=20 {
+        let (line, code) = host.cli_probe().await;
+        assert_eq!(code, crate::cli::direct::EXIT_OK, "probe {attempt}: {line}");
+        assert_eq!(line["route"], "direct", "probe {attempt}: {line}");
+        // The exited probe must hand its slot back when it closes, not at the QUIC idle timeout.
+        host.all_slots_free(SLOT_RELEASE)
+            .await
+            .unwrap_or_else(|_| panic!("probe {attempt} still holds its host session slot"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ninth_concurrent_live_session_is_refused_with_reason_capacity() {
+    let host = LiveHost::start().await;
+    let slots = DirectHostConfig::default().max_sessions;
+    let mut live = Vec::with_capacity(slots);
+    for session in 1..=slots {
+        let guard = host.connect().await.unwrap_or_else(|(reason, message)| {
+            panic!("live session {session}: {} {message}", reason.as_str())
+        });
+        live.push(guard);
+    }
+    assert_eq!(host.manager.permits.available_permits(), 0);
+
+    let (reason, message) = host
+        .connect()
+        .await
+        .err()
+        .expect("a 9th session is refused");
+    assert_eq!(reason.as_str(), "capacity", "{message}");
+    let (line, code) = host.cli_probe().await;
+    assert_eq!(code, crate::cli::direct::EXIT_ROUTE_UNAVAILABLE, "{line}");
+    assert_eq!(line["reason"], "capacity", "{line}");
+
+    // Closing the live sessions frees the pool.
+    drop(live);
+    host.all_slots_free(SLOT_RELEASE)
+        .await
+        .expect("closed sessions free their host slots");
 }
 
 #[path = "direct_lease_tests.rs"]

@@ -214,8 +214,8 @@ impl Fixture {
     /// Puts this case into the plan's "keeper ownership became default for new sessions" state,
     /// using the product's own enable path.
     ///
-    /// `activate_ownership` is exactly what `KeeperOwnership::activate_new_sessions` calls: it
-    /// probes this runtime's keeper with the real `HELLO`/`HELLO_ACK` handshake and only then sets
+    /// `activate_ownership` probes this runtime's keeper with the real `HELLO`/`HELLO_ACK`
+    /// handshake and only then sets
     /// the flag, through `OwnershipStore::save` - the same serializer and atomic replace the daemon
     /// uses. It answers `NotProven` and writes nothing when no keeper answers, so it cannot
     /// manufacture this state for the keeper-less case.

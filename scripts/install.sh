@@ -25,7 +25,7 @@ set -eu
 # the install fails when no source matches.
 #
 # Exit codes: 0 installed, 1 install failure, 2 usage error or unsupported platform
-# (Linux arm64 has no prebuilt ferryx-cli), otherwise the exit code of "ferryx-cli up".
+# (an architecture other than x86_64 and arm64), otherwise the exit code of "ferryx-cli up".
 
 FERRYX_INSTALL_KEY="${FERRYX_INSTALL_KEY:-}"
 INSTALL_EMAIL=""
@@ -148,17 +148,9 @@ BUILD_FROM_SOURCE_URL="https://github.com/Indosaram/ferryx/blob/main/CONTRIBUTIN
 ARCH="$(uname -m)"
 case "$ARCH" in
   x86_64|amd64)
-    if [ "$PLATFORM_OS" = "darwin" ]; then
-      echo "Error: macOS requires Apple Silicon (arm64); build from source: ${BUILD_FROM_SOURCE_URL}" >&2
-      exit 2
-    fi
     PLATFORM_ARCH="amd64"
     ;;
   aarch64|arm64)
-    if [ "$PLATFORM_OS" = "linux" ]; then
-      echo "Error: Linux arm64 has no prebuilt ferryx-cli yet; build from source: ${BUILD_FROM_SOURCE_URL}" >&2
-      exit 2
-    fi
     PLATFORM_ARCH="arm64"
     ;;
   *)
@@ -167,12 +159,9 @@ case "$ARCH" in
     ;;
 esac
 
-# 3. Determine download artifact name (Linux is amd64 only; macOS is arm64 only)
-if [ "$PLATFORM_OS" = "linux" ]; then
-  ARTIFACT_NAME="ferryx-cli-linux-amd64"
-elif [ "$PLATFORM_OS" = "darwin" ]; then
-  ARTIFACT_NAME="ferryx-cli-darwin-arm64"
-fi
+# 3. Determine download artifact name: ferryx-cli-{linux,darwin}-{amd64,arm64}. Linux amd64 and
+# macOS arm64 ship remote desktop (and an FFmpeg bundle); Linux arm64 and macOS Intel do not.
+ARTIFACT_NAME="ferryx-cli-${PLATFORM_OS}-${PLATFORM_ARCH}"
 
 # 4. Resolve download URLs
 BUNDLE_ARTIFACT_NAME="${ARTIFACT_NAME}.tar.gz"
@@ -275,7 +264,7 @@ artifact_matches_platform() {
         *) return 1 ;;
       esac
       case "$PLATFORM_ARCH:$(field 37 40)" in
-        amd64:3e00) ;;
+        amd64:3e00|arm64:b700) ;;
         *) return 1 ;;
       esac
       ;;

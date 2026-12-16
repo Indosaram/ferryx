@@ -1136,17 +1136,27 @@ test("no-cloud filter skips cloud lines", async t => {
   assert.equal(cloud.out, "sbx\n", "without the filter the cloud fallback is unchanged");
 });
 
-test("the --os flag is FERRYX_BUILD_OS, with win32 naming windows", async t => {
-  const { pick } = pickerSandbox(t, "lin ssh-unix lin\nwin ssh-win32 win\nbox ssh-unix box os=win32\n", { lin: IDLE, win: IDLE, box: IDLE });
-  const r = await pick(["--os", "win32"]);
-  assert.equal(r.code, 0, r.err);
-  assert.match(r.out, /^(win|box)\n$/, "only windows lines, including an os=win32 field");
-  assert.match(r.err, /lin: os linux, not windows/);
-  for (const args of [["--os"], ["--os", ""], ["--os", "linux", "extra"], ["--os", "macos"]]) {
-    const bad = await pick(args);
-    assert.equal(bad.code, 2, `${args.join(" ")}: ${bad.err}`);
-    assert.equal(bad.out, "");
+test("--os is the flag form of FERRYX_BUILD_OS and win32 names windows", async t => {
+  const rosterText = "relay1 relay bb0 priority=100 slots=3\nlin ssh-unix lin priority=50\nwin ssh-win32 win\n";
+  for (const [args, env] of [[["--os", "windows"], {}], [["--os", "win32"], {}], [[], { FERRYX_BUILD_OS: "win32" }]]) {
+    const { dir, pick } = osPicker(t, rosterText, { lin: IDLE, win: IDLE });
+    const r = await pick(args, { FERRYX_RUNTIME_DIR: join(dir, "..", "no-daemon"), ...env });
+    assert.equal(r.code, 0, `${args.join(" ")} ${JSON.stringify(env)}: ${r.err}`);
+    assert.equal(r.out, "win\n", "stdout is the host name alone");
+    assert.match(r.err, /lin: os linux, not windows/);
+    assert.match(r.err, /relay1: OS probe \(uname -s via ferryx-cli exec\) failed; skipped/);
+    assert.deepEqual(readdirSync(dir).filter(n => !n.startsWith(".")), ["win"], "only the picked host is claimed");
   }
+});
+
+test("an unknown or missing --os value is a usage error", async t => {
+  const { dir, pick } = pickerSandbox(t, "lin ssh-unix lin\n", { lin: IDLE });
+  for (const [args, env] of [[["--os", "macos"], {}], [["--os"], {}], [["--os", ""], {}], [["--os", "linux", "extra"], {}], [[], { FERRYX_BUILD_OS: "solaris" }]]) {
+    const r = await pick(args, env);
+    assert.equal(r.code, 2, `${args.join(" ")} ${JSON.stringify(env)}: ${r.err}`);
+    assert.equal(r.out, "");
+  }
+  assert.deepEqual(readdirSync(dir).filter(n => !n.startsWith(".")), [], "a usage error claims nothing");
 });
 
 test("build-remote forwards --os to the picker and nothing otherwise", async t => {

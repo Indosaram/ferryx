@@ -45,7 +45,7 @@ sha256sum -c SHA256SUMS.txt
 <details>
 <summary>无头安装程序如何选择二进制文件</summary>
 
-进行本地发行版组装时，会将无头版 `ferryx-cli` 放在 Linux AppImage 和 `.deb` 旁边（文件名为 `ferryx-cli-linux-amd64`）；如果存在 macOS CLI，也会以 `ferryx-cli-darwin-arm64` 一同放置。发行版包含当前构建产物时，安装程序会解析到该产物，否则会安全失败。Linux arm64 没有预构建的 `ferryx-cli`；安装程序会以退出码 2 结束并提示从源码构建。安装程序会根据发行版的 `SHA256SUMS` 校验下载的 `ferryx-cli`，不匹配时拒绝安装。
+进行本地发行版组装时，会将无头版 `ferryx-cli` 放在 Linux AppImage 和 `.deb` 旁边（文件名为 `ferryx-cli-linux-amd64`）；如果存在 macOS CLI，也会以 `ferryx-cli-darwin-arm64` 一同放置。Linux arm64、Intel macOS 和 Windows x64 分别提供不含远程桌面功能的 `ferryx-cli-linux-arm64`、`ferryx-cli-darwin-amd64` 和 `ferryx-cli-windows-amd64.exe`。发行版包含当前构建产物时，安装程序会解析到该产物，否则会安全失败。其他架构没有预构建的 `ferryx-cli`；安装程序会以退出码 2 结束并提示从源码构建。安装程序会根据发行版的 `SHA256SUMS` 校验下载的 `ferryx-cli`，不匹配时拒绝安装。
 
 </details>
 

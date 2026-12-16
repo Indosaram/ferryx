@@ -81,8 +81,8 @@ pub struct OwnershipRecord {
     pub checkpoint_offset: u64,
     /// The broker principal this pane's vault capability was minted for.
     ///
-    /// The capability itself lives in the broker's store and survives a daemon exit, but the map
-    /// that named it (`PtyManager::keeper_vault_sessions`) is in-memory. A keeper-owned pane
+    /// The capability itself lives in the broker's store and survives a daemon exit, but the
+    /// daemon that spawned the pane named it only in memory. A keeper-owned pane
     /// outlives the daemon generation that spawned it, so without this field the successor has no
     /// way to revoke the capability when the pane finally ends: it would stay live in the broker
     /// for the rest of that store's life. Only the principal is recorded; the token is never
@@ -834,16 +834,6 @@ impl KeeperSessionError {
     }
 }
 
-/// A fresh request id for one **logical** spawn.
-///
-/// Minted where the spawn begins and then reused by every retry of that spawn, including a retry
-/// after a daemon restart (it is persisted in [`OwnershipTable::spawn_requests`]). The keeper
-/// retires a request id that already forked a session, so reusing the id is the only way its
-/// tombstone can recognise the retry as the same spawn.
-pub fn mint_spawn_request_id() -> String {
-    uuid::Uuid::new_v4().to_string()
-}
-
 /// The spec a new keeper-owned session is spawned from: exactly what a keeper `SPAWN` carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeeperSpawnSpec {
@@ -855,61 +845,6 @@ pub struct KeeperSpawnSpec {
     pub rows: u16,
     /// The idempotency key of this logical spawn, stable across every retry of it.
     pub request_id: String,
-}
-
-impl KeeperSpawnSpec {
-    /// Builds the spec from the command a caller already composed for a direct PTY, so the keeper
-    /// runs the same program, arguments, environment and working directory the daemon would have.
-    ///
-    /// The environment is the full one the command builder holds, not only the variables this
-    /// daemon set: the keeper starts the child from its own environment, which is launchd's and not
-    /// this process's, so a base-env-only difference would drop PATH, TERM and the locale that
-    /// `pty.rs` deliberately arranges for every pane.
-    pub fn from_command(
-        session_id: impl Into<String>,
-        cmd: &portable_pty::CommandBuilder,
-        cols: u16,
-        rows: u16,
-    ) -> Self {
-        Self::from_command_with_request_id(session_id, cmd, cols, rows, mint_spawn_request_id())
-    }
-
-    /// The same spec under a caller-supplied request id, which is what a retry of an already
-    /// dispatched spawn passes so the keeper can recognise it as that spawn and not a new one.
-    pub fn from_command_with_request_id(
-        session_id: impl Into<String>,
-        cmd: &portable_pty::CommandBuilder,
-        cols: u16,
-        rows: u16,
-        request_id: impl Into<String>,
-    ) -> Self {
-        let argv: Vec<String> = cmd
-            .get_argv()
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        let env: Vec<(String, String)> = cmd
-            .iter_full_env_as_str()
-            .map(|(key, value)| (key.to_string(), value.to_string()))
-            .collect();
-        let cwd = cmd.get_cwd().map(PathBuf::from);
-        Self {
-            session_id: session_id.into(),
-            argv,
-            env,
-            cwd,
-            cols,
-            rows,
-            request_id: request_id.into(),
-        }
-    }
-
-    /// Returns this spec carrying `request_id`, for a caller that learns the durable id only after
-    /// the spec was built from the command.
-    pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
-        self.request_id = request_id.into();
-        self
-    }
 }
 
 /// The daemon-side keeper session host. Every method is a real keeper verb; nothing is simulated.
@@ -1734,14 +1669,6 @@ impl KeeperOwnership {
     /// The epoch a new keeper session is spawned or attached at.
     pub fn next_epoch(&self) -> u64 {
         self.epochs.acquire()
-    }
-
-    /// Whether a new session goes to the keeper under the current durable flag.
-    pub fn routes_new_sessions_to_keeper(&self) -> bool {
-        self.store
-            .load()
-            .map(|table| table.new_session_owner() == SessionOwner::Keeper)
-            .unwrap_or(false)
     }
 
     /// Counts output for a session and reports whether a checkpoint is due now.
@@ -2762,25 +2689,6 @@ impl KeeperRuntime {
         self.vault_revoker = revoker;
     }
 
-    /// Records the principal a freshly spawned keeper pane's capability was minted for.
-    ///
-    /// Best-effort by design: a pane whose principal could not be recorded still runs, it just
-    /// cannot have its capability retired by a later generation. Failing the spawn instead would
-    /// trade a stale capability for a pane the user cannot open.
-    pub fn remember_vault_principal(&self, session_id: &str, principal: &str) {
-        if let Err(error) = self
-            .ownership
-            .store()
-            .record_vault_principal(session_id, principal)
-        {
-            tracing::warn!(
-                session_id,
-                %error,
-                "keeper pane vault principal could not be recorded; its capability may outlive it"
-            );
-        }
-    }
-
     /// Retires the recorded capability of a keeper pane that has just ended.
     ///
     /// The principal comes from the durable record, not from this process's memory, so a successor
@@ -2793,9 +2701,7 @@ impl KeeperRuntime {
     /// that merely spawns asynchronous work reports `false`, so the entry stays queued and a crash
     /// before the broker applies the revocation is retried rather than forgotten.
     ///
-    /// Returns whether this runtime held a recorded principal for the session, which is what lets a
-    /// caller fall back to its own record when the durable write never landed.
-    #[must_use]
+    /// Returns whether this runtime held a recorded principal for the session.
     pub fn revoke_vault_capability(&self, session_id: &str) -> bool {
         let store = self.ownership.store();
         let Some(principal) = store.vault_principal(session_id) else {
@@ -2877,14 +2783,6 @@ impl KeeperRuntime {
 
     pub fn ownership(&self) -> &Arc<KeeperOwnership> {
         &self.ownership
-    }
-
-    /// Routes new sessions to this runtime's keeper once that keeper proves live. The flag is
-    /// written through the store `spawn` consults, and the proof is bound to this runtime's socket.
-    pub fn activate_new_sessions(&self) -> Result<ActivationOutcome, OwnershipError> {
-        let probe =
-            crate::daemon::crash_supervisor::KeeperSocketProbe::new(self.host.runtime_dir());
-        activate_ownership(self.ownership.store(), &probe)
     }
 
     pub fn status(&self, session_id: &str) -> Option<KeeperSessionStatus> {

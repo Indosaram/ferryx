@@ -281,7 +281,7 @@ test("parsePlan validates sourceDateEpoch and createdAt", () => {
 
 // ------------------- requiredKinds tests -------------------
 
-test("requiredKinds returns the standard twelve kinds without NSIS migration", () => {
+test("requiredKinds returns the standard fifteen kinds without NSIS migration", () => {
   const plan = makeValidPlan();
   const kinds = requiredKinds(plan);
   assert.deepEqual(kinds, [
@@ -294,13 +294,16 @@ test("requiredKinds returns the standard twelve kinds without NSIS migration", (
     "cli-bundle-linux-amd64",
     "cli-darwin-arm64",
     "cli-bundle-darwin-arm64",
+    "cli-linux-arm64",
+    "cli-darwin-amd64",
+    "cli-windows-amd64",
     "rd-client-linux-amd64",
     "rd-client-darwin-arm64",
     "rd-client-windows-amd64",
   ]);
 });
 
-test("requiredKinds returns thirteen kinds when nsisMigration is true", () => {
+test("requiredKinds returns sixteen kinds when nsisMigration is true", () => {
   const plan = makeValidPlan({
     channels: { store: true, nsisMigration: true },
     requiredTargets: [
@@ -320,6 +323,9 @@ test("requiredKinds returns thirteen kinds when nsisMigration is true", () => {
     "cli-bundle-linux-amd64",
     "cli-darwin-arm64",
     "cli-bundle-darwin-arm64",
+    "cli-linux-arm64",
+    "cli-darwin-amd64",
+    "cli-windows-amd64",
     "rd-client-linux-amd64",
     "rd-client-darwin-arm64",
     "rd-client-windows-amd64",

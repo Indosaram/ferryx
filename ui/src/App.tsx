@@ -120,7 +120,7 @@ import { planOrphanAdoption } from "./state/orphanAdoption";
 import { movedEverySession, planTabMove } from "./state/windowMove";
 import { persistedSessionFingerprint, serializeWorkspaceState, sessionPersistenceKey } from "./lib/sessionPersistence";
 import { setLocalSplitPersistence } from "./lib/localSplitLifecycle";
-import { buildNativeMenuTable, isBrowserModeBlockedByModal, isBrowserModeLayoutAction, isMacShortcutPlatform, NATIVE_BROWSER_MODE_SWALLOW, resolvedShortcuts, routeBrowserModeShortcut, routeNativeBrowserModeShortcut, shortcutLabel, useShortcuts, type ShortcutActionId, type ShortcutBinding, type ShortcutCommandContext } from "./lib/shortcuts";
+import { buildNativeMenuTable, isBrowserModeBlockedByModal, isBrowserModeLayoutAction, isMacShortcutPlatform, isRemoteDesktopCapturingKeys, NATIVE_BROWSER_MODE_SWALLOW, resolvedShortcuts, routeBrowserModeShortcut, routeNativeBrowserModeShortcut, shortcutLabel, useShortcuts, type ShortcutActionId, type ShortcutBinding, type ShortcutCommandContext } from "./lib/shortcuts";
 import { pushNativeMenuTable } from "./lib/nativeShortcutTable";
 import { executePaletteOpenInSplit, planPaletteOpenInSplit } from "./lib/paletteSplit";
 import { markStartupSettled, useStartupSettled } from "./state/startupSettled";
@@ -6690,7 +6690,7 @@ function WorkspaceApp({
     // Cmd+1..9 never reaches the webview because the macOS Window menu claims it,
     // so the native key monitor forwards the digit as an event instead.
     void onSelectWorktreeMenu((digit) => {
-      if (activeRemoteHostRef.current) return;
+      if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       handleSelectWorktreeByIndex(digit - 1);
     }).then((dispose) => {
       if (cancelled) dispose();
@@ -6717,7 +6717,7 @@ function WorkspaceApp({
     let cancelled = false;
 
     void onSelectTabMenu((digit) => {
-      if (activeRemoteHostRef.current) return;
+      if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       // In Browser mode Cmd+N activates Maho tab N, never a tab of the hidden worktree layout.
       if (routeActionToBrowserMode(`tab-select-${digit}`, activityModeRef.current)) return;
       handleSelectTerminalTabByIndex(digit - 1);
@@ -6729,7 +6729,7 @@ function WorkspaceApp({
     // Ctrl+Tab reaches these from the macOS monitor; Browser mode walks the Maho switcher
     // instead of the hidden worktree tabs.
     void onNextTabMenu(() => {
-      if (activeRemoteHostRef.current) return;
+      if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       if (routeActionToBrowserMode("tab-next", activityModeRef.current)) return;
       handleCycleTab(1);
     }).then((dispose) => {
@@ -6738,7 +6738,7 @@ function WorkspaceApp({
     });
 
     void onPrevTabMenu(() => {
-      if (activeRemoteHostRef.current) return;
+      if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       if (routeActionToBrowserMode("tab-previous", activityModeRef.current)) return;
       handleCycleTab(-1);
     }).then((dispose) => {
@@ -6749,7 +6749,7 @@ function WorkspaceApp({
     // Cmd+Shift+] / [ reach these from the macOS monitor; Browser mode steps straight to the
     // adjacent Maho tab, with no switcher.
     void onCycleNextTabMenu(() => {
-      if (activeRemoteHostRef.current) return;
+      if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       if (routeActionToBrowserMode("tab-cycle-next", activityModeRef.current)) return;
       handleCycleTab(1);
     }).then((dispose) => {
@@ -6758,7 +6758,7 @@ function WorkspaceApp({
     });
 
     void onCyclePrevTabMenu(() => {
-      if (activeRemoteHostRef.current) return;
+      if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       if (routeActionToBrowserMode("tab-cycle-previous", activityModeRef.current)) return;
       handleCycleTab(-1);
     }).then((dispose) => {
@@ -6767,7 +6767,7 @@ function WorkspaceApp({
     });
 
     void onSplitRightMenu(() => {
-      if (activeRemoteHostRef.current) return;
+      if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       // Before the bookmark route: in Browser mode a worktree browser tab is hidden, so Cmd+D
       // neither splits nor bookmarks it; it bookmarks the Maho tab on screen.
       if (activityModeRef.current === "browser") {
@@ -6782,7 +6782,7 @@ function WorkspaceApp({
     });
 
     void onSplitDownMenu(() => {
-      if (activeRemoteHostRef.current) return;
+      if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       if (isBrowserModeLayoutAction("split-down", activityModeRef.current)) return;
       if (routeSplitEventToBrowserRef.current("down")) return;
       handleSplitActive("vertical");
@@ -6792,7 +6792,7 @@ function WorkspaceApp({
     });
 
     void onCommandPaletteMenu(() => {
-      if (activeRemoteHostRef.current) return;
+      if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       setIsCommandPaletteOpen(true);
     }).then((dispose) => {
       if (cancelled) dispose();
@@ -6800,6 +6800,7 @@ function WorkspaceApp({
     });
 
     void onToggleSidebarMenu(() => {
+      if (isRemoteDesktopCapturingKeys()) return;
       toggleSidebar();
     }).then((dispose) => {
       if (cancelled) dispose();
@@ -6807,6 +6808,7 @@ function WorkspaceApp({
     });
 
     void onOpenSettingsMenu(() => {
+      if (isRemoteDesktopCapturingKeys()) return;
       setIsSettingsOpen(true);
     }).then((dispose) => {
       if (cancelled) dispose();
@@ -6814,7 +6816,7 @@ function WorkspaceApp({
     });
 
     void onSelectActivityModeMenu((digit) => {
-      if (activeRemoteHostRef.current) return;
+      if (activeRemoteHostRef.current || isRemoteDesktopCapturingKeys()) return;
       const targetMode = ACTIVITY_BAR_MODES[digit - 1];
       if (targetMode) selectActivityMode(targetMode);
     }).then((dispose) => {

@@ -84,7 +84,15 @@ pub struct SessionSettings {
 #[serde(rename_all = "camelCase")]
 pub struct CreateSessionBody {
     pub provider: String,
+    /// The directory the agent runs in. A caller that names `terminal_session_id` instead leaves
+    /// it empty, and the gateway fills it from that terminal session on this host.
+    #[serde(default)]
     pub cwd: String,
+    /// The host terminal session this chat sits beside. A remote client knows the session id but
+    /// not the host's filesystem, so the gateway resolves the cwd from it and the binding is kept
+    /// on the session row, where the client finds the same chat again.
+    #[serde(default)]
+    pub terminal_session_id: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -333,12 +341,27 @@ pub struct ModelPreferencesBody {
 
 /// One change inside a [`PartKind::FileChange`]: which file and how, never the diff text. Diff
 /// rendering is retired; a journal row written before that still carries a `diff` field, which
-/// deserialization ignores, so old rows replay and re-serialize without it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// deserialization ignores, so old rows replay without it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileChangeEntry {
     pub path: String,
     pub kind: String,
+}
+
+/// Compat: every entry still goes out with an empty `diff`, because a UI from before the diff
+/// removal renders a missing one as "undefined" while a rolling handover serves it from this
+/// daemon. Reading ignores the field, present or not. Remove this impl (back to
+/// `#[derive(Serialize)]`) in the release after the one that dropped diff rendering.
+impl Serialize for FileChangeEntry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut entry = serializer.serialize_struct("FileChangeEntry", 3)?;
+        entry.serialize_field("path", &self.path)?;
+        entry.serialize_field("kind", &self.kind)?;
+        entry.serialize_field("diff", "")?;
+        entry.end()
+    }
 }
 
 /// A tool call's lifecycle status, as the provider reported it.
@@ -506,6 +529,9 @@ pub struct SessionSummary {
     /// session row keeps its five-field shape while it is idle.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_turn_id: Option<String>,
+    /// The terminal session this chat was opened beside, when it was opened that way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_session_id: Option<String>,
 }
 
 /// Typed structured-chat failures the routes map to HTTP statuses.
@@ -620,8 +646,15 @@ mod tests {
         let wire = serde_json::to_value(&part).unwrap();
         assert_eq!(
             wire["changes"][0],
-            serde_json::json!({"path": "a.rs", "kind": "update"})
+            serde_json::json!({"path": "a.rs", "kind": "update", "diff": ""})
         );
+        let without: FileChangeEntry =
+            serde_json::from_value(serde_json::json!({"path": "a.rs", "kind": "update"}))
+                .expect("a row without diff decodes");
+        assert_eq!(without, changes[0]);
+        let again: FileChangeEntry =
+            serde_json::from_value(wire["changes"][0].clone()).expect("own output decodes");
+        assert_eq!(again, changes[0]);
     }
 
     #[test]

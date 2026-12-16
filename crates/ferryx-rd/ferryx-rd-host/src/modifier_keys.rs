@@ -47,6 +47,17 @@ pub struct ModifierKeys {
 }
 
 impl ModifierKeys {
+    /// Physical modifier key codes currently held (macOS key codes).
+    pub fn held_keys(&self) -> &[u16] {
+        &self.held
+    }
+
+    /// Whether any physical modifier key is currently held.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn has_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+
     /// Modifier bits the host currently holds.
     #[cfg(test)]
     pub fn modifiers(&self) -> Modifiers {

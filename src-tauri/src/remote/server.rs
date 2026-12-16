@@ -7,9 +7,9 @@ pub(crate) mod supervisor_api;
 #[path = "voice_api.rs"]
 pub(crate) mod voice_api;
 use crate::remote::auth::{AuthError, DeviceAccessScope, DeviceInfo, DevicePermission};
-#[cfg(test)]
-use crate::remote::backend::RemoteSessionDetails;
-use crate::remote::backend::{RecoveryStream, RemoteRecoveryStatus, RemoteSessionBackend};
+use crate::remote::backend::{
+    RecoveryStream, RemoteRecoveryStatus, RemoteSessionBackend, RemoteSessionDetails,
+};
 use crate::remote::browser_admission::AdmissionController;
 use crate::remote::browser_backend::{DesktopScope, RemoteBrowserBackend, RemoteBrowserError};
 use crate::remote::browser_protocol::ServerMessage;
@@ -3191,6 +3191,57 @@ async fn machine_terminal_upgrade(
             }
         });
     Ok(([(header::CACHE_CONTROL, "no-store")], response).into_response())
+}
+
+/// D1.13: a direct-path switch redials an open terminal from the same device while its relayed
+/// socket may still hold the lease, so the occupancy check must hand the device its own lease
+/// instead of answering `CONTROL_CONFLICT`.
+#[cfg(test)]
+mod same_device_reconnect_tests {
+    use crate::daemon::session_service::DaemonSessionService;
+
+    #[test]
+    fn same_device_reconnect_takes_over_own_occupancy_lease() {
+        let mut controllers = std::collections::HashMap::new();
+        let relayed = DaemonSessionService::acquire_machine_controller_with(
+            &mut controllers,
+            "pane",
+            "phone",
+            false,
+        )
+        .expect("first attach");
+        // The relayed socket is still connected, so its lease is reserved.
+        assert!(controllers["pane"].reserved());
+        assert_eq!(
+            DaemonSessionService::machine_controller_holder(&controllers, "pane", "phone", false),
+            None
+        );
+
+        let direct = DaemonSessionService::acquire_machine_controller_with(
+            &mut controllers,
+            "pane",
+            "phone",
+            false,
+        )
+        .expect("a same-device reconnect is never CONTROL_CONFLICT");
+        assert_eq!(direct.generation, relayed.generation + 1);
+        assert!(*relayed.cancelled.borrow(), "the relayed socket is fenced");
+        assert!(!*direct.cancelled.borrow());
+        assert_eq!(controllers["pane"].device, "phone");
+
+        // Another device is still refused while the direct socket holds the pane.
+        assert_eq!(
+            DaemonSessionService::acquire_machine_controller_with(
+                &mut controllers,
+                "pane",
+                "laptop",
+                false
+            )
+            .err()
+            .as_deref(),
+            Some("CONTROL_CONFLICT")
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -6586,7 +6637,7 @@ async fn get_capabilities(
         capability_names.push(crate::daemon::mail_service::MAIL_CAPABILITY);
     }
     let mut document = serde_json::json!({
-        "apiVersion": 1,
+        "apiVersion": super::api_catalog::GATEWAY_API_VERSION,
         "schemaMajor": super::machine_protocol::SCHEMA_MAJOR,
         "schemaFingerprint": super::machine_protocol::schema_fingerprint(),
         "daemonEpoch": state.daemon_epoch.load(std::sync::atomic::Ordering::Acquire).to_string(),
@@ -6601,7 +6652,10 @@ async fn get_capabilities(
             "maxEdge": browser_caps.max_edge,
             "maxFps": browser_caps.max_fps,
         },
-        "limits": { "directoryEntries": 1000, "terminalSessions": 64 }
+        "limits": { "directoryEntries": 1000, "terminalSessions": 64 },
+        // Whether this host is being kept out of sleep for its remote clients, and why the OS
+        // refused when it is not (a headless Linux daemon without Ferryx's polkit rule).
+        "awake": state.activity_lease.status(),
     });
     if let Some(fields) = document.as_object_mut() {
         fields.extend(reference_chat_capability_identity(
@@ -7295,7 +7349,9 @@ async fn file_read_boundary(
 /// Serves one text file from a session's or managed worktree's root to any live paired device
 /// (View or Control, mirror or machine scope), so a phone can open the file links its chat shows.
 /// The read is jailed and text-only (`worktree_file_read`); `file_read_boundary` stays
-/// machine-only.
+/// machine-only. A Mirror device must be able to see the root: a session root must be
+/// mirror-exposed, and a worktree root needs Control permission or a mirror-exposed session
+/// running in it; anything else is answered like an unknown session.
 async fn worktree_file_read_boundary(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -7362,14 +7418,22 @@ async fn worktree_file_read_boundary(
             {
                 return Err(E::UnsupportedRemote.into());
             }
-            details.worktree_path.ok_or(E::WorktreeNotFound)?
+            let cwd = details.worktree_path.ok_or(E::WorktreeNotFound)?;
+            let roots = SessionRoots::of(&state);
+            let workspace_id = details.workspace_id;
+            crate::ipc::run_blocking(move || {
+                Ok(roots.registered_session_root(workspace_id.as_deref(), &cwd))
+            })
+            .await
+            .map_err(|_| E::Unavailable)?
+            .ok_or(E::WorktreeNotFound)?
         }
         ReadRoot::Worktree { workspace_id, slug } => {
             if workspace_runs_off_host(&workspace_id) {
                 return Err(E::UnsupportedRemote.into());
             }
             let registry = state.workspace_registry.clone();
-            crate::ipc::run_blocking(move || {
+            let resolved = crate::ipc::run_blocking(move || {
                 Ok(crate::ipc::worktree::remote_worktree_path(
                     &registry,
                     &workspace_id,
@@ -7377,8 +7441,20 @@ async fn worktree_file_read_boundary(
                 ))
             })
             .await
-            .map_err(|_| E::Unavailable)?
-            .map_err(|_| E::WorktreeNotFound)?
+            .map_err(|_| E::Unavailable)?;
+            if device.access_scope == DeviceAccessScope::Mirror
+                && device.permission != DevicePermission::Control
+            {
+                // A missing worktree and one this device cannot see get the same answer, so the
+                // route is no existence oracle for worktrees either.
+                let root = resolved.map_err(|_| E::SessionNotFound)?;
+                if !worktree_has_visible_session(&state, &device, &root).await {
+                    return Err(E::SessionNotFound.into());
+                }
+                root
+            } else {
+                resolved.map_err(|_| E::WorktreeNotFound)?
+            }
         }
     };
     let read = crate::ipc::run_blocking(move || Ok(wfr::read_in_root(&root, &req.path, req.line)));
@@ -7393,6 +7469,112 @@ async fn worktree_file_read_boundary(
         .map_err(|_| gateway_timeout())?
         .map_err(|_| E::Unavailable)??;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(file)).into_response())
+}
+
+/// Resolves the canonical directory a session's files may be read from: its bound cwd, but only
+/// when that lies inside the repository root or a registered worktree of the workspace the
+/// session belongs to. A machine session's cwd follows the agent's live process cwd, which can leave every
+/// workspace (`$HOME`, `/`), and a session with no registered workspace has no jail at all;
+/// both answer `None`. Blocks on the filesystem and `git worktree list`.
+///
+/// The workspace is looked up in the mirror registry first, then in the daemon's machine catalog
+/// (`registerProject`, `register_machine`, hub lanes), which a daemon without a desktop app is
+/// the only source of; the same fallback the terminal spawn path uses.
+#[derive(Clone)]
+struct SessionRoots {
+    registry: crate::worktree::WorkspaceRegistry,
+    machine: Option<Arc<crate::daemon::workspace_service::DaemonWorkspaceService>>,
+}
+
+impl SessionRoots {
+    fn of(state: &RemoteGatewayState) -> Self {
+        Self {
+            registry: state.workspace_registry.clone(),
+            machine: state
+                .machine_services
+                .as_ref()
+                .map(|services| Arc::clone(&services.workspaces)),
+        }
+    }
+
+    fn registered_session_root(&self, workspace_id: Option<&str>, cwd: &Path) -> Option<PathBuf> {
+        let workspace_id = workspace_id?;
+        let manager = match self.registry.manager(workspace_id) {
+            Ok(manager) => manager,
+            Err(_) => self
+                .machine
+                .as_ref()?
+                .worktree_manager(workspace_id, false)
+                .ok()?,
+        };
+        if let Ok(inside_repo) = manager.canonical_allowed_path(cwd) {
+            return Some(inside_repo);
+        }
+        // An external worktree of the same repository lives outside `repo_root`.
+        manager.resolve_registered_worktree_ancestor(cwd)?;
+        std::fs::canonicalize(cwd).ok()
+    }
+}
+
+/// Whether some session `device` can see runs in the worktree at `root` on this host, the
+/// Mirror gate of the worktree root of `worktree_file_read_boundary`. A session counts only
+/// through its [`SessionRoots::registered_session_root`], the same jail its own file reads use.
+async fn worktree_has_visible_session(
+    state: &RemoteGatewayState,
+    device: &DeviceInfo,
+    root: &Path,
+) -> bool {
+    let mut candidates = Vec::new();
+    for id in state.session_backend.list_sessions().await {
+        if crate::terminal::paired_runtime::Runtime::owns(&id) {
+            continue;
+        }
+        let Ok(details) = state.session_backend.describe_session(&id).await else {
+            continue;
+        };
+        if details
+            .workspace_id
+            .as_deref()
+            .is_some_and(workspace_runs_off_host)
+        {
+            continue;
+        }
+        if let Some(path) = details.worktree_path {
+            candidates.push((id, details.workspace_id, path));
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+    let root = root.to_path_buf();
+    let roots = SessionRoots::of(state);
+    let Ok(inside) = crate::ipc::run_blocking(move || {
+        let Ok(root) = std::fs::canonicalize(&root) else {
+            return Ok(Vec::new());
+        };
+        Ok(candidates
+            .into_iter()
+            .filter(|(_, workspace_id, cwd)| {
+                roots
+                    .registered_session_root(workspace_id.as_deref(), cwd)
+                    .is_some_and(|session_root| session_root.starts_with(&root))
+            })
+            .map(|(id, _, _)| id)
+            .collect::<Vec<_>>())
+    })
+    .await
+    else {
+        return false;
+    };
+    for id in inside {
+        if reference_chat_ensure_visible(state, device, &id)
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// A workspace whose terminals run on an SSH remote or behind another daemon: paths its
@@ -7547,23 +7729,36 @@ async fn ensure_file_read_session_is_host_local(
     let Some(id) = req.session_id.as_deref() else {
         return Ok(());
     };
+    session_is_host_local(backend, id)
+        .await
+        .map(|_| ())
+        .map_err(|(status, code)| machine_error(status, code).into())
+}
+
+/// Whether a terminal session's shell runs on this host. A session relayed from another
+/// paired host or projected from an SSH remote runs on a different machine; a session this
+/// host cannot describe cannot be proven local and is refused.
+async fn session_is_host_local(
+    backend: &dyn crate::remote::backend::RemoteSessionBackend,
+    id: &str,
+) -> Result<RemoteSessionDetails, (StatusCode, &'static str)> {
     // A session relayed from another paired host runs its shell on a third machine.
     if crate::terminal::paired_runtime::Runtime::owns(id) {
-        return Err(machine_error(StatusCode::BAD_REQUEST, "UNSUPPORTED_PATH").into());
+        return Err((StatusCode::BAD_REQUEST, "UNSUPPORTED_PATH"));
     }
     // Fail closed: a session this host cannot describe cannot be proven host-local.
     let details = backend
         .describe_session(id)
         .await
-        .map_err(|_| machine_error(StatusCode::NOT_FOUND, "SESSION_NOT_FOUND"))?;
+        .map_err(|_| (StatusCode::NOT_FOUND, "SESSION_NOT_FOUND"))?;
     if details
         .workspace_id
         .as_deref()
         .is_some_and(workspace_runs_off_host)
     {
-        return Err(machine_error(StatusCode::BAD_REQUEST, "UNSUPPORTED_PATH").into());
+        return Err((StatusCode::BAD_REQUEST, "UNSUPPORTED_PATH"));
     }
-    Ok(())
+    Ok(details)
 }
 
 /// Where a relative file-read path anchors. The session's live shell cwd wins: it is
@@ -7917,6 +8112,131 @@ mod file_read_session_base_tests {
                 .ok()
                 .flatten(),
             None
+        );
+    }
+
+    async fn terminal_cwd_code(
+        backend: &dyn RemoteSessionBackend,
+        terminal: &str,
+    ) -> (StatusCode, String) {
+        let response = match structured_chat_terminal_cwd(backend, terminal).await {
+            Err(refusal) => refusal.into_response(),
+            Ok(cwd) => panic!("{terminal} must be refused, resolved to {cwd}"),
+        };
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        (
+            status,
+            body["error"]["code"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_structured_chat_beside_a_terminal_runs_in_that_shells_directory() {
+        let worktree = std::env::temp_dir().join("wt");
+        let live = worktree.join("sub");
+        let backend = LiveCwdBackend {
+            worktree: worktree.clone(),
+            live: Some(live.clone()),
+        };
+        assert_eq!(
+            structured_chat_terminal_cwd(&backend, "s1").await.ok(),
+            Some(live.to_string_lossy().into_owned()),
+            "the shell's live cwd wins"
+        );
+        let backend = LiveCwdBackend {
+            worktree: worktree.clone(),
+            live: None,
+        };
+        assert_eq!(
+            structured_chat_terminal_cwd(&backend, "s1").await.ok(),
+            Some(worktree.to_string_lossy().into_owned()),
+            "with no live cwd the session's worktree is the directory"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_terminal_on_another_machine_falls_back_to_the_sent_worktree_cwd() {
+        let worktree = std::env::temp_dir().join("wt");
+        let sent = worktree.to_string_lossy().into_owned();
+        let body = |terminal: &str, cwd: &str| -> CreateSessionBody {
+            serde_json::from_value(serde_json::json!({
+                "provider": "codex", "cwd": cwd, "terminalSessionId": terminal,
+            }))
+            .unwrap()
+        };
+        let ssh = SshWorkspace(LiveCwdBackend {
+            worktree: worktree.clone(),
+            live: None,
+        });
+        let local = LiveCwdBackend {
+            worktree: worktree.clone(),
+            live: None,
+        };
+        for (backend, terminal) in [
+            (&ssh as &dyn RemoteSessionBackend, "s1"),
+            (&local as &dyn RemoteSessionBackend, "gone"),
+        ] {
+            let mut fallback = body(terminal, "/repo/external-wt");
+            assert!(structured_chat_bind_terminal(backend, &mut fallback)
+                .await
+                .is_ok());
+            assert_eq!(fallback.cwd, "/repo/external-wt");
+            assert_eq!(
+                fallback.terminal_session_id, None,
+                "an unresolvable terminal is not bound"
+            );
+        }
+        // With no cwd to fall back on the refusal stands; a local terminal binds and wins.
+        assert!(structured_chat_bind_terminal(&ssh, &mut body("s1", ""))
+            .await
+            .is_err());
+        let mut bound = body("s1", "/elsewhere");
+        assert!(structured_chat_bind_terminal(&local, &mut bound)
+            .await
+            .is_ok());
+        assert_eq!(
+            (bound.cwd.as_str(), bound.terminal_session_id.as_deref()),
+            (sent.as_str(), Some("s1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_structured_chat_never_runs_beside_a_terminal_on_another_machine() {
+        let worktree = std::env::temp_dir().join("wt");
+        let backend = LiveCwdBackend {
+            worktree: worktree.clone(),
+            live: Some(worktree.clone()),
+        };
+        assert_eq!(
+            terminal_cwd_code(&backend, "gone").await,
+            (StatusCode::NOT_FOUND, "NOT_FOUND".to_owned())
+        );
+        assert_eq!(
+            terminal_cwd_code(&backend, "daemon-session:abc").await,
+            (StatusCode::BAD_REQUEST, "INVALID_REQUEST".to_owned())
+        );
+        let ssh = SshWorkspace(LiveCwdBackend {
+            worktree: worktree.clone(),
+            live: None,
+        });
+        assert_eq!(
+            terminal_cwd_code(&ssh, "s1").await,
+            (StatusCode::BAD_REQUEST, "INVALID_REQUEST".to_owned())
+        );
+        let relative = LiveCwdBackend {
+            worktree: PathBuf::from("relative/wt"),
+            live: None,
+        };
+        assert_eq!(
+            terminal_cwd_code(&relative, "s1").await,
+            (StatusCode::BAD_REQUEST, "INVALID_REQUEST".to_owned())
         );
     }
 }
@@ -8533,6 +8853,7 @@ async fn close_headless_browser_session(
     let headless = headless_browser_for_control(&state, &headers).await?;
     headless
         .close_tab(&browser_id)
+        .await
         .map_err(headless_browser_refusal)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -12501,7 +12822,8 @@ async fn structured_chat_create(
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
     structured_chat_admit_mutation(&state, &headers).await?;
-    let body: CreateSessionBody = structured_chat_body(request).await?;
+    let mut body: CreateSessionBody = structured_chat_body(request).await?;
+    structured_chat_bind_terminal(state.session_backend.as_ref(), &mut body).await?;
     let store = structured_chat_store().await?;
     let workspaces = state
         .machine_services
@@ -12538,6 +12860,63 @@ async fn structured_chat_create(
     Ok(structured_chat_ok(
         serde_json::to_value(summary).expect("summary serializes"),
     ))
+}
+
+/// The directory a chat opened beside a host terminal runs in: the shell's live cwd, else the
+/// session's worktree. A remote client names the terminal, never a host path, so this is where
+/// the path comes from. A terminal whose shell runs on another machine is refused, because its
+/// cwd names a directory on that machine.
+async fn structured_chat_terminal_cwd(
+    backend: &dyn RemoteSessionBackend,
+    terminal: &str,
+) -> Result<String, Refusal> {
+    use crate::structured_chat::StructuredChatError;
+    let refuse = |error: StructuredChatError| Refusal::from(structured_chat_error(error));
+    let details = session_is_host_local(backend, terminal)
+        .await
+        .map_err(|(status, _)| {
+            refuse(if status == StatusCode::NOT_FOUND {
+                StructuredChatError::NotFound
+            } else {
+                StructuredChatError::InvalidRequest(
+                    "this terminal runs on another machine; structured chat runs beside a terminal on this host".into(),
+                )
+            })
+        })?;
+    let cwd = match backend
+        .live_cwd(terminal)
+        .await
+        .filter(|path| path.is_absolute())
+    {
+        Some(live) => live,
+        None => details
+            .worktree_path
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| {
+                refuse(StructuredChatError::InvalidRequest(
+                    "this terminal's working directory is unknown".into(),
+                ))
+            })?,
+    };
+    Ok(cwd.to_string_lossy().into_owned())
+}
+
+/// Binds a chat to the terminal it names only when that shell's cwd is local and resolvable. A
+/// terminal on another machine (SSH, relayed) or one this host cannot describe keeps the cwd the
+/// client sent (its worktree), unbound, so it opens exactly as it did before terminal binding.
+async fn structured_chat_bind_terminal(
+    backend: &dyn RemoteSessionBackend,
+    body: &mut CreateSessionBody,
+) -> Result<(), Refusal> {
+    let Some(terminal) = body.terminal_session_id.clone() else {
+        return Ok(());
+    };
+    match structured_chat_terminal_cwd(backend, &terminal).await {
+        Ok(cwd) => body.cwd = cwd,
+        Err(refusal) if body.cwd.is_empty() => return Err(refusal),
+        Err(_) => body.terminal_session_id = None,
+    }
+    Ok(())
 }
 
 /// GET /api/v1/structured-chat/sessions
@@ -14080,6 +14459,14 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .expose_headers([axum::http::HeaderName::from_static(ROTATED_TOKEN_HEADER)]);
 
     let mut router = Router::new()
+        .route(
+            super::api_catalog::LLMS_TXT_PATH,
+            get(super::api_catalog::llms_txt),
+        )
+        .route(
+            super::api_catalog::API_HELP_PATH,
+            get(super::api_catalog::api_help),
+        )
         .route("/api/v1/health", get(health_check))
         .route("/api/v1/capabilities", get(get_capabilities))
         .route(
@@ -15114,7 +15501,70 @@ pub struct RemoteServerHandle {
     /// coordinator's identity. Retained so stopping clears its own coordinator and
     /// leaves a newer owner's in place.
     published_pairing: Option<(Arc<RemoteGatewayState>, u64)>,
+    /// Every socket this gateway listens on, closed by `stop` itself.
+    listeners: Vec<GatewayListener>,
     pub gate_status: DirectGatewayGateStatus,
+}
+
+/// A gateway listening socket shared by its accept loop and the handle that owns the gateway,
+/// so stopping closes the socket at once instead of whenever the serve task next runs. A
+/// handover predecessor exits right after its commit: a close left to that task never happened,
+/// and the successor found the port still bound.
+#[derive(Clone)]
+struct GatewayListener {
+    socket: Arc<parking_lot::Mutex<Option<tokio::net::TcpListener>>>,
+    local_addr: SocketAddr,
+}
+
+impl GatewayListener {
+    fn new(listener: tokio::net::TcpListener, local_addr: SocketAddr) -> Self {
+        Self {
+            socket: Arc::new(parking_lot::Mutex::new(Some(listener))),
+            local_addr,
+        }
+    }
+
+    fn close(&self) {
+        drop(self.socket.lock().take());
+    }
+}
+
+impl axum::serve::Listener for GatewayListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let accepted = std::future::poll_fn(|cx| match self.socket.lock().as_ref() {
+                Some(listener) => listener.poll_accept(cx).map(Some),
+                None => std::task::Poll::Ready(None),
+            })
+            .await;
+            match accepted {
+                Some(Ok(connection)) => return connection,
+                // As axum's own TcpListener: a failed connection is skipped, any other error
+                // (descriptor exhaustion) is retried after a pause instead of spinning.
+                Some(Err(error)) => {
+                    if !matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                    ) {
+                        tracing::error!(%error, "remote gateway accept failed");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+                // Closed by its handle, which also signals the graceful shutdown that ends
+                // the serve loop waiting here.
+                None => std::future::pending::<()>().await,
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        Ok(self.local_addr)
+    }
 }
 
 impl RemoteServerHandle {
@@ -15203,6 +15653,9 @@ impl RemoteServerHandle {
                 *state.relay_client.write() = None;
             }
         }
+        for listener in &self.listeners {
+            listener.close();
+        }
         let _ = self.shutdown_tx.send(());
         for tx in self._extra_shutdown_txs {
             let _ = tx.send(());
@@ -15213,13 +15666,20 @@ impl RemoteServerHandle {
 
 /// Binds a single listener and spawns the axum server loop on it, wiring the
 /// shutdown receiver and `is_running`/`bound_address` bookkeeping. Returns
-/// the bound local address and a shutdown sender for the caller to hold.
+/// the bound local address, a shutdown sender and the listener for the caller to hold.
 async fn bind_and_serve(
     bind_addr: SocketAddr,
     state: Arc<RemoteGatewayState>,
     router: Router,
     track_bound_address: bool,
-) -> Result<(SocketAddr, tokio::sync::oneshot::Sender<()>), String> {
+) -> Result<
+    (
+        SocketAddr,
+        tokio::sync::oneshot::Sender<()>,
+        GatewayListener,
+    ),
+    String,
+> {
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
         .map_err(|e| format!("Failed to bind to {bind_addr}: {e}"))?;
@@ -15234,6 +15694,8 @@ async fn bind_and_serve(
         *state.bound_address.write() = Some(local_addr.to_string());
     }
 
+    let listener = GatewayListener::new(listener, local_addr);
+    let closer = listener.clone();
     // Nagle off: terminal echoes and other small frames must not wait on delayed ACKs.
     let listener = axum::serve::ListenerExt::tap_io(listener, |tcp| {
         let _ = tcp.set_nodelay(true);
@@ -15262,7 +15724,7 @@ async fn bind_and_serve(
         }
     });
 
-    Ok((local_addr, shutdown_tx))
+    Ok((local_addr, shutdown_tx, closer))
 }
 
 /// Starts the remote gateway HTTP/WebSocket server.
@@ -15348,8 +15810,9 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
     reference_chat_sweep_recorded_staging(&state);
     ensure_web_login_service().await;
     let router = create_remote_router(Arc::clone(&state));
-    let (primary_local_addr, shutdown_tx) =
+    let (primary_local_addr, shutdown_tx, primary_listener) =
         bind_and_serve(loopback_addr, Arc::clone(&state), router, true).await?;
+    let mut listeners = vec![primary_listener];
 
     *state.is_running.write() = true;
     *state.bound_address.write() = Some(primary_local_addr.to_string());
@@ -15426,10 +15889,14 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
                 let extra_bind_addr = external_listener_bind_addr(extra_addr);
                 match bind_and_serve(extra_bind_addr, Arc::clone(&state), extra_router, false).await
                 {
-                    Ok((_extra_local_addr, extra_shutdown_tx)) => {
+                    Ok((_extra_local_addr, extra_shutdown_tx, extra_listener)) => {
                         extra_shutdown_txs.push(extra_shutdown_tx);
+                        listeners.push(extra_listener);
                     }
                     Err(err) => {
+                        for listener in &listeners {
+                            listener.close();
+                        }
                         let _ = shutdown_tx.send(());
                         *state.is_running.write() = false;
                         *state.bound_address.write() = None;
@@ -15440,6 +15907,9 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
         }
         Ok(None) => {}
         Err(err) => {
+            for listener in &listeners {
+                listener.close();
+            }
             let _ = shutdown_tx.send(());
             *state.is_running.write() = false;
             *state.bound_address.write() = None;
@@ -15535,6 +16005,7 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
             relay_task,
             published_pairing,
             _extra_shutdown_txs: extra_shutdown_txs,
+            listeners,
             gate_status,
         },
         primary_local_addr,
@@ -19905,6 +20376,7 @@ mod tests {
             shutdown_tx,
             relay_task: None,
             _extra_shutdown_txs: Vec::new(),
+            listeners: Vec::new(),
             published_pairing: None,
             gate_status: DirectGatewayGateStatus::LoopbackOnly,
         };
@@ -19997,6 +20469,7 @@ mod tests {
             shutdown_tx: stale_shutdown_tx,
             relay_task: None,
             _extra_shutdown_txs: Vec::new(),
+            listeners: Vec::new(),
             published_pairing: Some((Arc::clone(&state), epoch_1)), // stale epoch!
             gate_status: DirectGatewayGateStatus::LoopbackOnly,
         };
@@ -20171,6 +20644,7 @@ mod tests {
             shutdown_tx,
             relay_task: Some(initial_task),
             _extra_shutdown_txs: Vec::new(),
+            listeners: Vec::new(),
             published_pairing: Some((Arc::clone(&state), initial_epoch)),
             gate_status: DirectGatewayGateStatus::LoopbackOnly,
         };
@@ -20381,6 +20855,7 @@ mod tests {
             shutdown_tx,
             relay_task: Some(initial_task),
             _extra_shutdown_txs: Vec::new(),
+            listeners: Vec::new(),
             published_pairing: Some((Arc::clone(&state), initial_epoch)),
             gate_status: DirectGatewayGateStatus::LoopbackOnly,
         };

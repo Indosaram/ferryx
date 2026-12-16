@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { assembleReleaseRun, verifyReleaseRun } from "./release-local.mjs";
 import { msixWithVersion } from "./fixtures/msix-fixture.mjs";
 import { writeRdClientArtifact } from "./fixtures/rd-client-artifact.mjs";
+import { writeSshTargetCliArtifact } from "./fixtures/ssh-target-cli-artifact.mjs";
 import {
   attachReleaseProvenance,
   CHECKSUMS_NAME,
@@ -336,6 +337,7 @@ function writeRun(tmp, key) {
     art("cli-darwin-arm64", "darwin/ferryx-cli-darwin-arm64", false),
     art("cli-bundle-darwin-arm64", "darwin/ferryx-cli-darwin-arm64.tar.gz", false),
     writeRdClientArtifact(join(artifacts, "darwin"), "darwin"),
+    writeSshTargetCliArtifact(join(artifacts, "darwin"), "darwin"),
   ]);
   write("omaki", [
     art("appimage", "linux/Ferryx_2026.908.1_amd64.AppImage", true, ["linux-x86_64"]),
@@ -343,8 +345,13 @@ function writeRun(tmp, key) {
     art("cli-linux-amd64", "linux/ferryx-cli-linux-amd64", false),
     art("cli-bundle-linux-amd64", "linux/ferryx-cli-linux-amd64.tar.gz", false),
     writeRdClientArtifact(join(artifacts, "linux"), "linux"),
+    writeSshTargetCliArtifact(join(artifacts, "linux"), "linux"),
   ]);
-  write("maho-win", [art("msix", "windows/Ferryx_2026.908.1.0_x64.msix", false), writeRdClientArtifact(join(artifacts, "windows"), "windows")]);
+  write("maho-win", [
+    art("msix", "windows/Ferryx_2026.908.1.0_x64.msix", false),
+    writeRdClientArtifact(join(artifacts, "windows"), "windows"),
+    writeSshTargetCliArtifact(join(artifacts, "windows"), "windows"),
+  ]);
   return runDir;
 }
 

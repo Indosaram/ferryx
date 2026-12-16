@@ -107,28 +107,6 @@ const KEEPER_MAX_PAYLOAD_BYTES = 1024 * 1024;
 const KEEPER_NO_REQUEST_ID = '-'.repeat(36);
 /** `keeper.rs`: MAX_WRITE_BYTES. */
 const KEEPER_MAX_WRITE_BYTES = 64 * 1024;
-/**
- * `keeper_startup.rs::KEEPER_OWNERSHIP_POLICY_ENV`: the startup surface that pins new-session
- * routing. Case (c) needs it because its premise is that one fixture is *direct*-owned: a daemon
- * whose startup pass enabled keeper ownership routes every spawn to the keeper, so the "direct"
- * fixture would be keeper-owned and its child would legitimately survive the predecessor's death.
- */
-const KEEPER_OWNERSHIP_ENV = 'FERRYX_KEEPER_OWNERSHIP';
-/** `keeper_startup.rs::OwnershipPolicy::parse`: every spelling the daemon accepts. */
-const OWNERSHIP_POLICY_VALUES = Object.freeze([
-  'enabled',
-  'enable',
-  'on',
-  'true',
-  '1',
-  'disabled',
-  'disable',
-  'off',
-  'false',
-  '0',
-  'unchanged',
-  'auto',
-]);
 
 /**
  * `handover_transaction.rs`: `DecisionAccounting` serde values (`rename_all = "snake_case"`). Spelled
@@ -2037,32 +2015,13 @@ class Context {
     this.daemonStarts += 1;
     const argv = [this.binaries.daemonBinary, '--daemon'];
     if (options?.handoverFrom) argv.push('--handover-from', options.handoverFrom);
-    // Ownership routing is a startup environment decision (`keeper_startup.rs::OwnershipPolicy`),
-    // never a CLI verb. A value the daemon does not parse is refused here instead of forwarded: the
-    // daemon's own answer to a typo is to log it and keep the persisted flag, which would make a case
-    // that asked for a disable run with routing it never had.
-    let ownership = null;
-    if (options?.ownership) {
-      ownership = String(options.ownership).trim().toLowerCase();
-      if (!OWNERSHIP_POLICY_VALUES.includes(ownership)) {
-        throw fail(
-          FAIL.USAGE,
-          `${KEEPER_OWNERSHIP_ENV}=${JSON.stringify(options.ownership)} is not a spelling the daemon parses; it accepts ${OWNERSHIP_POLICY_VALUES.join('|')}`,
-        );
-      }
-    }
-    const process = this.startProcess(
-      `daemon-${role}-${this.daemonStarts}`,
-      argv,
-      ownership ? { [KEEPER_OWNERSHIP_ENV]: ownership } : undefined,
-    );
+    const process = this.startProcess(`daemon-${role}-${this.daemonStarts}`, argv);
     await this.evidence.record({
       process: `daemon-${role}`,
       step: 'started',
       generation: this.daemonStarts,
       pid: process.pid,
       handoverFrom: options?.handoverFrom ?? null,
-      ownership: ownership ? `${KEEPER_OWNERSHIP_ENV}=${ownership}` : 'default',
       executable: this.binaries.daemonBinary,
       bundled: this.paths.appDir !== undefined && isUnder(this.paths.appDir, this.binaries.daemonBinary),
     });
@@ -3120,18 +3079,13 @@ defineCase(
   ['daemon', 'keeper'],
   async (ctx) => {
     const keeper = ctx.keeper;
-    // The premise is a *direct*-owned fixture, and it is not free: the runner already started this
-    // case's daemon while the keeper was up, so its startup pass enabled keeper ownership and every
-    // subsequent spawn is keeper-routed. A "direct" fixture created under it is in fact keeper-owned,
-    // whose child correctly survives the predecessor's SIGKILL - run12 reported exactly that ("pid
-    // 73222 was still running when the bound expired"), because the case was asserting a survival
-    // property that its own premise had already voided. `FERRYX_KEEPER_OWNERSHIP=disabled` pins the
-    // routing for a fresh predecessor (`keeper_startup.rs::OwnershipPolicy`). The predecessor is
-    // replaced *before* the keeper fixture exists, so the fresh daemon's startup discovery has no
-    // keeper session to adopt and `prepareHandover` still genuinely does not offer one.
-    await ctx.daemon.process.stop();
-    ctx.daemon.close();
-    ctx.daemon = await ctx.startDaemon({ role: 'c-direct-predecessor', ownership: 'disabled' });
+    // The premise is a *direct*-owned fixture. Every daemon start writes the new-session routing flag
+    // off (`keeper_startup::reconcile_and_route_new_sessions_to_daemon`), so the runner's daemon
+    // already opens every new PTY itself; a keeper-routed "direct" fixture would have a child that
+    // correctly survives the predecessor's SIGKILL (run12: "pid 73222 was still running when the
+    // bound expired"), which is why the routing is still measured below rather than assumed. The
+    // daemon started before the keeper fixture exists, so its startup discovery had no keeper session
+    // to adopt and `prepareHandover` genuinely does not offer one.
 
     const keeperFixture = await spawnKeeperFixture(ctx);
     const firstServe = await proveKeeperServing(ctx, keeperFixture.sessionId);
@@ -3150,7 +3104,7 @@ defineCase(
     if (directRouted.length > 0) {
       throw fail(
         FAIL.PROTOCOL,
-        `${directFixture.sessionId} is keeper-owned under a predecessor started with ${KEEPER_OWNERSHIP_ENV}=disabled, so there is no direct-owned session whose loss this case could measure`,
+        `${directFixture.sessionId} is keeper-owned although every daemon start routes new sessions to the daemon, so there is no direct-owned session whose loss this case could measure`,
       );
     }
     const prepared = await ctx.daemon.prepareHandover();

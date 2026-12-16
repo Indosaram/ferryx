@@ -643,6 +643,34 @@ fn attach_candidates(
     candidates
 }
 
+/// Dials `origin`'s `/api/v1/attach` and completes the Noise IK handshake against the machine's
+/// static key, bound to `machine_id` and the direct session id. The error names the failed step.
+async fn dial_direct_attach(
+    origin: &str,
+    identity: &crate::remote::attach_identity::AttachIdentity,
+    machine_attach_public_key: &str,
+    machine_id: &str,
+    enrollment_epoch: &str,
+) -> Result<RelayAttachedStream, String> {
+    let ws_base = origin
+        .replacen("https://", "wss://", 1)
+        .replacen("http://", "ws://", 1);
+    let url = format!("{}/api/v1/attach", ws_base.trim_end_matches('/'));
+    let (ws, _) = tokio_tungstenite::connect_async_with_config(url, None, true)
+        .await
+        .map_err(|error| format!("direct dial failed: {error}"))?;
+    crate::remote::attach_client::attach_opaque_session(
+        ws,
+        identity,
+        machine_attach_public_key,
+        machine_id,
+        super::attach::DIRECT_ATTACH_SESSION_ID,
+        enrollment_epoch,
+    )
+    .await
+    .map_err(|error| format!("direct attach handshake failed: {error}"))
+}
+
 struct StreamTarget<'a> {
     attach: &'a HostAttach,
     kind: SessionKind,
@@ -871,36 +899,15 @@ async fn establish_stream_with_path(
                         })?;
                         return Ok((attached, start.elapsed()));
                     }
-                    let ws_base = candidate
-                        .base_origin
-                        .replacen("https://", "wss://", 1)
-                        .replacen("http://", "ws://", 1);
-                    let url = format!("{}/api/v1/attach", ws_base.trim_end_matches('/'));
-                    let (ws, _) = tokio_tungstenite::connect_async_with_config(url, None, true)
-                        .await
-                        .map_err(|error| {
-                            record_candidate_failure(
-                                failures.as_ref(),
-                                path,
-                                format!("direct dial failed: {error}"),
-                            );
-                        })?;
-                    let attached = crate::remote::attach_client::attach_opaque_session(
-                        ws,
+                    let attached = dial_direct_attach(
+                        &candidate.base_origin,
                         &identity,
                         &pub_key,
                         &machine_id,
-                        super::attach::DIRECT_ATTACH_SESSION_ID,
                         &epoch,
                     )
                     .await
-                    .map_err(|error| {
-                        record_candidate_failure(
-                            failures.as_ref(),
-                            path,
-                            format!("direct attach handshake failed: {error}"),
-                        );
-                    })?;
+                    .map_err(|cause| record_candidate_failure(failures.as_ref(), path, cause))?;
                     Ok((attached, start.elapsed()))
                 }
             },
@@ -941,6 +948,40 @@ async fn establish_stream_with_path(
 }
 
 impl SecureHttpSession {
+    /// Attaches through one origin that leads straight to the machine's gateway - an `ssh -W`
+    /// forward - with no relay candidate. Only the machine holding `attach`'s static key under
+    /// `machine_id` completes the Noise IK handshake, so whatever answers the forward is proven.
+    pub async fn establish_forward(
+        origin: &str,
+        machine_id: &str,
+        attach: &HostAttach,
+    ) -> Result<Self, ClientError> {
+        let identity = tokio::task::spawn_blocking(|| {
+            crate::remote::attach_client::load_or_generate_client_attach_identity(
+                &client_attach_dir()?,
+            )
+            .map_err(|_| ClientError::local("ATTACH_IDENTITY_UNAVAILABLE"))
+        })
+        .await
+        .map_err(|_| ClientError::local("INTERNAL_ERROR"))??;
+        let attached = tokio::time::timeout(
+            ESTABLISH_TIMEOUT,
+            dial_direct_attach(
+                origin,
+                &identity,
+                &attach.machine_attach_public_key,
+                machine_id,
+                &attach.enrollment_epoch,
+            ),
+        )
+        .await
+        .map_err(|_| ClientError::local("TIMEOUT"))?;
+        attached.map(|stream| Self { stream }).map_err(|cause| {
+            tracing::warn!(machine_id = %machine_id, "forwarded attach failed: {cause}");
+            ClientError::local("HOST_UNAVAILABLE")
+        })
+    }
+
     pub async fn establish(
         http: &reqwest::Client,
         host_id: Option<&str>,

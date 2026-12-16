@@ -163,7 +163,7 @@ export function ReportViewer({ message, onClose }: { message: TranscriptMessage;
     <div
       ref={backdropRef}
       data-testid="report-viewer-backdrop"
-      className="fixed inset-0 z-50 flex items-stretch justify-center bg-black/60 p-2 backdrop-blur-sm [touch-action:none] sm:p-6"
+      className="fixed inset-0 z-50 flex items-stretch justify-center bg-background/80 p-2 backdrop-blur-sm [touch-action:none] sm:p-6"
     >
       <div
         ref={dialogRef}

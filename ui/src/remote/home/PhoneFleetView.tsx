@@ -155,7 +155,7 @@ export function PhoneFleetView({
               <button
                 type="button"
                 onClick={fleet.dismissSummary}
-                className="min-h-8 shrink-0 rounded-md px-2 text-xs font-medium focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className="min-h-11 shrink-0 rounded-md px-2 text-xs font-medium focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 Dismiss
               </button>
@@ -177,7 +177,7 @@ export function PhoneFleetView({
                       key={String(enabled)}
                       type="button"
                       onClick={() => void fleet.toggle(hosts.map((host) => host.hostId), profile, enabled)}
-                      className="min-h-9 rounded-md border border-chat-border px-2.5 text-xs font-medium text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      className="min-h-11 rounded-md border border-chat-border px-2.5 text-xs font-medium text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                     >
                       {enabled ? "Enable" : "Disable"} {profile.label} on all
                     </button>

@@ -1619,6 +1619,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::PairedHostForget { .. } => "pairedHostForget",
         DaemonRequest::PairedHostRevoke { .. } => "pairedHostRevoke",
         DaemonRequest::RemoteCreateMachinePairingCode => "remoteCreateMachinePairingCode",
+        DaemonRequest::RemoteIssueSshGrant { .. } => "remoteIssueSshGrant",
         DaemonRequest::RemoteConfigure { .. } => "remoteConfigure",
         DaemonRequest::RemoteCreatePairingCode { .. } => "remoteCreatePairingCode",
         DaemonRequest::RemoteListDevices => "remoteListDevices",
@@ -4264,6 +4265,28 @@ impl DaemonClient {
             .await?
         {
             DaemonResponse::PairedHostPairOk { host } => Ok(host),
+            _ => Err(crate::paired_host::service::ServiceError::unavailable()),
+        }
+    }
+    /// The machine grant for the SSH login running this process (`ferryx-cli remote ssh-grant`).
+    /// The connection goes through the uid-checked owner socket path, so a daemon socket owned
+    /// by another user is refused before anything is sent.
+    pub async fn remote_issue_ssh_grant(
+        &self,
+        attach_public_key: String,
+    ) -> crate::paired_host::service::Result<crate::remote::auth::SshLoginGrant> {
+        match self
+            .paired_host_request(DaemonRequest::RemoteIssueSshGrant { attach_public_key })
+            .await?
+        {
+            DaemonResponse::RemoteSshGrantOk { grant } => Ok(grant),
+            DaemonResponse::Error {
+                code: Some(code),
+                message,
+                ..
+            } => Err(crate::paired_host::service::ServiceError::new(
+                code, message,
+            )),
             _ => Err(crate::paired_host::service::ServiceError::unavailable()),
         }
     }
@@ -8613,6 +8636,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ssh_login_grant_is_served_only_on_the_local_owner_socket() {
+        let directory = tempdir().unwrap();
+        let server = Arc::new(DaemonServer::new_with_paths(
+            Some(directory.path().join("config")),
+            Some(directory.path().join("auth")),
+        ));
+        let mut requests = tunnel_handshake_requests();
+        requests.push(DaemonRequest::RemoteIssueSshGrant {
+            attach_public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+        });
+        let error_code = |responses: &[DaemonResponse]| match responses.last() {
+            Some(DaemonResponse::Error { code, .. }) => code.clone(),
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        let paired = tunnel_capability_exchange(Arc::clone(&server), true, requests.clone()).await;
+        assert_eq!(error_code(&paired).as_deref(), Some("SSH_GRANT_LOCAL_ONLY"));
+        // The owner socket reaches the grant itself; with no gateway listening there is nothing
+        // to forward to, so it is refused before any capability is written.
+        let local = tunnel_capability_exchange(Arc::clone(&server), false, requests).await;
+        assert_eq!(error_code(&local).as_deref(), Some("REMOTE_GATEWAY_OFF"));
+        assert!(!server
+            .remote_state()
+            .auth_manager
+            .live_pairing_capability_accepts_attach_key(
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            ));
+    }
+
+    #[tokio::test]
     async fn ssh_tunnel_capability_absent_from_paired_reply() {
         let directory = tempdir().unwrap();
         let server = Arc::new(DaemonServer::new_with_paths(
@@ -8872,7 +8924,7 @@ mod tests {
         assert_eq!(absent.message, EXISTING_ONLY_NO_DAEMON_MESSAGE);
 
         // A socket file nothing listens on: connection refused, still no daemon.
-        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        crate::test_support::stale_unix_socket(&socket);
         assert_eq!(
             client.existing_only_absence().await.message,
             EXISTING_ONLY_NO_DAEMON_MESSAGE

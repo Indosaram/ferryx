@@ -241,7 +241,7 @@ export function SidebarView({
               {inboxCount > 0 ? (
                 <span
                   data-testid="inbox-badge"
-                  className="absolute -right-0.5 -top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-status-warning px-1 text-[9px] font-semibold leading-none text-black"
+                  className="absolute -right-0.5 -top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-status-warning px-1 text-[10px] font-semibold leading-none text-background"
                 >
                   {inboxCount > 9 ? "9+" : inboxCount}
                 </span>
@@ -253,7 +253,7 @@ export function SidebarView({
 
       {contextChip ? <div className="flex h-7 shrink-0 items-center px-2.5">{contextChip}</div> : null}
 
-      {supervisor && actions.onViewChange ? <SidebarViewTabs view={activeView} onViewChange={actions.onViewChange} /> : null}
+      {supervisor && actions.onViewChange ? <SidebarViewTabs view={activeView} onViewChange={actions.onViewChange} padTop={!showTitlebar} /> : null}
 
       {/* Kept mounted while Worktrees shows, so switching back is instant: no reload, no "Loading" flash. */}
       {supervisor ? (
@@ -269,6 +269,7 @@ export function SidebarView({
       ) : null}
 
       <div
+        data-slot="sidebar-inner"
         data-testid="worktree-region"
         hidden={worktreesHidden || undefined}
         className={cn("min-h-0 flex-1 flex-col", worktreesHidden ? "hidden" : "flex")}

@@ -2,9 +2,11 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
-import type { WorkItem } from "../../lib/supervisorPanel/contract";
+import type { PanelSnapshot, WorkItem } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
+import type { SessionTriageApi } from "../../lib/supervisorPanel/usePanelAttention";
 import { DesktopSupervisorWorkspace } from "./DesktopSupervisorWorkspace";
+import { PanelSurface } from "./PanelSurface";
 
 const NOW = Date.UTC(2026, 10, 2, 14, 17, 0);
 
@@ -196,7 +198,7 @@ describe("DesktopSupervisorWorkspace", () => {
   it("talks to the supervisor from a composer pinned under the main column", async () => {
     const actions = actionsMock({ converse: vi.fn(async () => ({ ok: true, reply: { text: "On it.", evidence: [] } }) as const) });
     render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actions} nowMs={NOW} />);
-    const input = screen.getByRole("combobox", { name: "Tell the supervisor anything" });
+    const input = screen.getByRole("textbox", { name: "Tell the supervisor anything" });
     fireEvent.change(input, { target: { value: "@roblox stop", selectionStart: 12 } });
     fireEvent.keyDown(input, { key: "Escape" });
     await act(async () => fireEvent.keyDown(input, { key: "Enter" }));
@@ -339,5 +341,124 @@ describe("DesktopSupervisorWorkspace", () => {
     const dialog = screen.getByTestId("voice-call");
     expect(within(dialog).getByTestId("voice-call-pixel-canvas")).toBeInTheDocument();
     expect(within(dialog).getByTestId("voice-call-timer")).toHaveTextContent("00:00");
+  });
+
+  it("shows snoozed, delivery and held-draft chips on waiting rows and session list rows", () => {
+    const clearUnknownDraft = vi.fn(async () => true);
+    const triage: SessionTriageApi = {
+      apply: (snapshot) => snapshot,
+      mark: vi.fn(async () => undefined),
+      undo: vi.fn(async () => undefined),
+      mutationFailed: vi.fn(),
+      answerInbox: vi.fn(async () => true),
+      clearUnknownDraft,
+      pending: new Set(),
+    };
+    const snapshot: PanelSnapshot = {
+      ...panelSnapshotFixture,
+      decisions: [],
+      sessions: panelSnapshotFixture.sessions.map((session) =>
+        session.sessionRef === "mac:relay"
+          ? {
+              ...session,
+              snoozeUntilMs: NOW + 60 * 60_000,
+              deliveryState: JSON.stringify({ state: "queued", reason: "HUMAN_DRAFT_UNKNOWN", draftRequestId: "draft-1" }),
+              draftHeld: true,
+            }
+          : session,
+      ),
+    };
+
+    render(<DesktopSupervisorWorkspace snapshot={snapshot} actions={actionsMock()} triage={triage} nowMs={NOW} />);
+
+    const waitingRow = screen.getAllByTestId("waiting-row").find((row) => row.textContent?.includes("Fix relay reconnect"))!;
+    expect(within(waitingRow).getByTestId("snoozed-pill")).toHaveTextContent(/^Snoozed until /);
+    expect(within(waitingRow).getByTestId("delivery-pill")).toHaveTextContent("queued(draft held)");
+    expect(within(waitingRow).getByTestId("held-draft")).toHaveTextContent("Held: draft active");
+    expect(within(waitingRow).getByRole("button", { name: "Open Fix relay reconnect terminal" })).toBeInTheDocument();
+    fireEvent.click(within(waitingRow).getByRole("button", { name: "Clear unknown draft & resume" }));
+    expect(clearUnknownDraft).toHaveBeenCalledWith("mac:relay", "draft-1");
+
+    const listRow = screen.getAllByTestId("session-row").find((row) => row.textContent?.includes("Fix relay reconnect"))!;
+    expect(within(listRow).getByTestId("snoozed-pill")).toHaveTextContent(/^Snoozed until /);
+    expect(within(listRow).getByTestId("delivery-pill")).toHaveTextContent("queued(draft held)");
+  });
+
+  it("shows snoozed, delivery and held-draft chips in the sidebar PanelSurface", () => {
+    const clearUnknownDraft = vi.fn(async () => true);
+    const triage: SessionTriageApi = {
+      apply: (snapshot) => snapshot,
+      mark: vi.fn(async () => undefined),
+      undo: vi.fn(async () => undefined),
+      mutationFailed: vi.fn(),
+      answerInbox: vi.fn(async () => true),
+      clearUnknownDraft,
+      pending: new Set(),
+    };
+    const snapshot: PanelSnapshot = {
+      ...panelSnapshotFixture,
+      decisions: [],
+      sessions: panelSnapshotFixture.sessions.map((session) =>
+        session.sessionRef === "mac:relay"
+          ? {
+              ...session,
+              snoozeUntilMs: NOW + 60 * 60_000,
+              deliveryState: JSON.stringify({ state: "queued", reason: "HUMAN_DRAFT_UNKNOWN", draftRequestId: "draft-2" }),
+              draftHeld: true,
+            }
+          : session,
+      ),
+    };
+
+    render(<PanelSurface snapshot={snapshot} actions={actionsMock()} triage={triage} nowMs={NOW} />);
+
+    const row = screen.getAllByTestId("session-row").find((item) => item.textContent?.includes("Fix relay reconnect"))!;
+    expect(within(row).getByTestId("snoozed-pill")).toHaveTextContent(/^Snoozed until /);
+    expect(within(row).getByTestId("delivery-pill")).toHaveTextContent("queued(draft held)");
+    expect(screen.getByTestId("held-draft")).toHaveTextContent("Held: draft active");
+    fireEvent.click(screen.getByRole("button", { name: "Clear unknown draft & resume" }));
+    expect(clearUnknownDraft).toHaveBeenCalledWith("mac:relay", "draft-2");
+  });
+
+  it("moves focus to the Selected session region when a session is selected", () => {
+    render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} />);
+
+    const row = screen.getAllByTestId("session-row").find((r) => r.textContent?.includes("Release notes for 11.2"))!;
+    fireEvent.click(row);
+    const detail = screen.getByRole("region", { name: "Selected session" });
+    expect(detail).toBe(screen.getByTestId("supervisor-session-detail"));
+    expect(detail).toHaveAttribute("tabindex", "-1");
+    expect(document.activeElement).toBe(detail);
+  });
+
+  it("ignores Cmd/Ctrl+Backslash when the workspace is hidden", () => {
+    render(<DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} visible={false} />);
+
+    expect(screen.getByTestId("supervisor-session-list")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "\\", code: "Backslash", metaKey: true });
+    fireEvent.keyDown(window, { key: "\\", code: "Backslash", ctrlKey: true });
+    expect(screen.getByTestId("supervisor-session-list")).toBeInTheDocument();
+  });
+
+  it("uses ActionLog heading with count for Done automatically today whether empty or populated, with unique ids", () => {
+    render(
+      <>
+        <DesktopSupervisorWorkspace snapshot={{ ...panelSnapshotFixture, log: [] }} actions={actionsMock()} nowMs={NOW} />
+        <DesktopSupervisorWorkspace snapshot={panelSnapshotFixture} actions={actionsMock()} nowMs={NOW} />
+      </>,
+    );
+
+    const regions = screen.getAllByRole("region", { name: "Done automatically today" });
+    const headings = screen.getAllByRole("heading", { name: "Done automatically today" });
+    expect(regions).toHaveLength(2);
+    expect(headings).toHaveLength(2);
+    expect(regions[0]).toHaveTextContent("0");
+    expect(regions[0]).toHaveTextContent("Nothing handled automatically today.");
+    expect(regions[1]).toHaveTextContent("4");
+    expect(headings[0].id).toBeTruthy();
+    expect(headings[1].id).toBeTruthy();
+    expect(headings[0].id).not.toBe(headings[1].id);
+    expect(regions[0].getAttribute("aria-labelledby")).toBe(headings[0].id);
+    expect(regions[1].getAttribute("aria-labelledby")).toBe(headings[1].id);
   });
 });

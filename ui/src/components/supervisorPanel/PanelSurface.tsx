@@ -29,6 +29,7 @@ import { toComposerResult } from './composerResult';
 import { SUPERVISOR_COPY, undoneNotice } from './copy';
 import { FeedbackLine, useSupervisorControls } from './controls';
 import { clockTime, elapsedLabel } from '../../lib/supervisorPanel/timeFormat';
+import { sessionTriageChips } from '../../lib/supervisorPanel/triageChips';
 import { needsYouCount as countNeedsYou } from '../../lib/supervisorPanel/model';
 import type { ActionLogLine, GlyphState, MentionOption } from './types';
 
@@ -178,6 +179,9 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
   const sessionRow = (row: (typeof view.sessions)[number]) => {
     const goal = goals?.get(row.sessionRef);
     const session = titleOf.get(row.sessionRef);
+    const chips = session ? sessionTriageChips(session, nowMs) : null;
+    const held = chips?.heldDraft;
+    const draftRequestId = held?.draftRequestId;
     return (
       <SessionRow
         key={row.sessionRef}
@@ -189,6 +193,16 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
         state={SESSION_GLYPH[row.glyph]}
         onOpen={() => actions.openSession(row.sessionRef)}
         triage={triage && session ? triageControlsFor(triage, session) : undefined}
+        snoozedLabel={chips?.snoozedLabel}
+        delivery={chips?.delivery}
+        heldDraft={
+          held
+            ? {
+                unknown: held.unknown,
+                onClear: triage && draftRequestId ? () => void triage.clearUnknownDraft(row.sessionRef, draftRequestId) : undefined,
+              }
+            : undefined
+        }
         goal={
           goal
             ? {

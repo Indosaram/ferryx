@@ -28,6 +28,9 @@ const FORCE_YIELD_SELECTOR = '[data-native-terminal-force-yield="true"]';
 // A non-modal surface that handles its own keystrokes while on screen (the Remote Desktop
 // canvas) marks itself here so the terminal behind it stops claiming document-level input.
 const INPUT_OWNER_SELECTOR = '[data-native-terminal-input-owner="true"]';
+// A non-modal fullscreen surface covering sibling native terminals marks itself here so the
+// macOS AppKit wheel monitor yields wheel events to WebKit without detaching/occluding terminals.
+const WHEEL_OWNER_SELECTOR = '[data-native-terminal-wheel-owner="true"]';
 
 // Docked search sits outside native bounds: retain rendering, not terminal input.
 // This applies to the marked surface only; it never exempts a separate modal.
@@ -46,6 +49,7 @@ type OverlayState = {
   inputOwned: boolean;
   occluding: boolean;
   externalInputOwned: boolean;
+  wheelOwned: boolean;
   /** What each occluding surface covers, for owners that hide only under an overlap. */
   occluders: readonly Occluder[];
 };
@@ -56,7 +60,7 @@ let lastReportedInputOwner: boolean | undefined;
 
 function getOverlayState(): OverlayState {
   if (typeof document === "undefined") {
-    return { inputOwned: false, occluding: false, externalInputOwned: false, occluders: [] };
+    return { inputOwned: false, occluding: false, externalInputOwned: false, wheelOwned: false, occluders: [] };
   }
   // A surface only forces the terminal to yield when it (and its ancestors) has
   // not opted out. Consulting the closest opt-out for every matching surface
@@ -91,7 +95,15 @@ function getOverlayState(): OverlayState {
     externalInputOwned = true;
     break;
   }
-  return { inputOwned, occluding, externalInputOwned, occluders };
+  let hasWheelOwner = false;
+  for (const owner of document.querySelectorAll(WHEEL_OWNER_SELECTOR)) {
+    if (owner.closest(OPT_OUT_SELECTOR) !== null) continue;
+    if (owner.closest(HIDDEN_SURFACE_SELECTOR) !== null) continue;
+    hasWheelOwner = true;
+    break;
+  }
+  const wheelOwned = inputOwned || hasWheelOwner;
+  return { inputOwned, occluding, externalInputOwned, wheelOwned, occluders };
 }
 
 function occluderFor(surface: Element): Occluder {
@@ -134,7 +146,7 @@ function reportDomOverlayInputOwner(active: boolean): void {
 
 function updateOverlayState(): void {
   const next = getOverlayState();
-  reportDomOverlayInputOwner(next.inputOwned);
+  reportDomOverlayInputOwner(next.inputOwned || next.wheelOwned);
   for (const subscriber of overlaySubscribers) subscriber(next);
 }
 
@@ -147,7 +159,7 @@ function subscribeOverlayState(subscriber: (state: OverlayState) => void): () =>
       attributeFilter: [
         "role", "data-native-terminal-yield", "data-native-terminal-keep-visible",
         "data-native-terminal-force-yield", "data-native-terminal-input-owner",
-        "aria-hidden", "hidden",
+        "data-native-terminal-wheel-owner", "aria-hidden", "hidden",
       ],
     });
   }

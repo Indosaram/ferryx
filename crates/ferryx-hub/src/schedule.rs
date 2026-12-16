@@ -316,6 +316,22 @@ pub fn map_payload(payload_json: &str) -> Result<(Value, String)> {
     Ok((payload, delivery))
 }
 
+/// Explicit auth-expiry markers emitted by cron scripts when an external session or token
+/// requires owner re-authentication rather than a code fix.
+pub const AUTH_REQUIRED_MARKERS: [&str; 4] = [
+    "LOGIN_REQUIRED",
+    "AUTH_REQUIRED",
+    "PASSKEY_REQUIRED",
+    "LOGIN_EXPIRED",
+];
+
+/// True when a cron failure error explicitly signals expired external authentication.
+pub fn is_auth_required_error(error: &str) -> bool {
+    AUTH_REQUIRED_MARKERS
+        .iter()
+        .any(|marker| error.contains(marker))
+}
+
 /// A failed run, a dropped delivery, or an expired lease becomes an incident kind.
 pub fn incident_kind(
     status: &str,
@@ -332,6 +348,10 @@ pub fn incident_kind(
         "failed" if error == Some("lease expired before completion") => {
             Some(("stuck", "lease expired before completion".into()))
         }
+        "failed" if error.is_some_and(is_auth_required_error) => Some((
+            "auth_required",
+            error.unwrap_or("authentication required").to_owned(),
+        )),
         "failed" => Some(("failed", error.unwrap_or("cron run failed").to_owned())),
         _ => None,
     }
@@ -665,9 +685,14 @@ pub fn uncertain_publish(job_id: &str, payload: &Value, error: Option<&str>, out
 
 /// The normalized signature of a failed run, equal for the same failure whatever its
 /// timestamps, run ids, counts or durations ([`problem_signature`] with every number,
-/// including long hex-looking ones, collapsed).
+/// including long hex-looking ones, collapsed). The cause is first normalized through
+/// [`humanize_cron_cause`](crate::cron_remediate::humanize_cron_cause) in a fixed locale, so the
+/// legacy `Some(N)` and the current `exit code N` script failures sign alike.
 pub fn failure_signature(error: Option<&str>) -> String {
-    problem_signature("failed", error.unwrap_or("cron run failed")).replace("<hex>", "#")
+    let cause = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
+        crate::cron_remediate::humanize_cron_cause(error.unwrap_or("cron run failed"))
+    });
+    problem_signature("failed", &cause).replace("<hex>", "#")
 }
 
 /// Why the breaker paused the job described by `payload`, if it did.
@@ -2090,6 +2115,12 @@ pub async fn finish_run(
         }
     }
     let limit_reached = should_disable_after(completed, times);
+    let one_shot = payload.get("one_shot").and_then(Value::as_bool) == Some(true);
+    let expired = payload
+        .get("expires_at")
+        .and_then(Value::as_str)
+        .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        .is_some_and(|ts| ts.with_timezone(&Utc) <= now);
     let (mut next, consecutive, mut enabled) = if job_enabled == 0 {
         // Disabled while it ran: stays disabled and unscheduled.
         (
@@ -2101,7 +2132,7 @@ pub async fn finish_run(
             },
             0_i64,
         )
-    } else if expression.starts_with("once:") || limit_reached {
+    } else if expression.starts_with("once:") || one_shot || expired || limit_reached {
         (
             None,
             if ok {
@@ -2194,7 +2225,9 @@ pub async fn finish_run(
                 Value::String(signature.clone()),
             );
         }
-        tracing::warn!(%job_id, %signature, "breaker tripped; pause waits for its alert");
+        // The signature keeps the error's words; a token or code in it is masked in the log.
+        let logged = crate::outbound_redact::redact(&signature);
+        tracing::warn!(%job_id, signature = %logged, "breaker tripped; pause waits for its alert");
     }
     if let Some(reason) = pause {
         next = None;
@@ -2213,7 +2246,8 @@ pub async fn finish_run(
                 Value::String(signature.clone()),
             );
         }
-        tracing::warn!(%job_id, %reason, %signature, "cron circuit breaker paused the job");
+        let logged = crate::outbound_redact::redact(&signature);
+        tracing::warn!(%job_id, %reason, signature = %logged, "cron circuit breaker paused the job");
     }
     // A job that keeps skipping because its active window is over is retired: disabled, with
     // one line in the activity log instead of a skip notice on every run.
@@ -2327,6 +2361,11 @@ pub fn problem_signature(kind: &str, detail: &str) -> String {
         let line = uuid.replace_all(line.trim(), "<uuid>");
         let line = hex.replace_all(&line, "<hex>");
         let line = digits.replace_all(&line, "#");
+        // Runs before 2026-12 recorded the exit status as `Some(N)`/`None`; keep their
+        // problems matching the same failure recorded as `exit code N`/`signal`.
+        let line = line
+            .replace(" with Some(#):", " with exit code #:")
+            .replace(" with None:", " with signal:");
         line.to_lowercase()
             .split_whitespace()
             .collect::<Vec<_>>()
@@ -3518,6 +3557,22 @@ mod tests {
                 .0,
             "stuck"
         );
+        assert_eq!(
+            incident_kind(
+                "failed",
+                Some("LOGIN_REQUIRED: google accountchooser"),
+                false
+            )
+            .unwrap()
+            .0,
+            "auth_required"
+        );
+        assert_eq!(
+            incident_kind("failed", Some("PASSKEY_REQUIRED"), false)
+                .unwrap()
+                .0,
+            "auth_required"
+        );
         assert!(remediation_due(3, false));
         assert!(!remediation_due(3, true));
         assert_eq!(parse_run_now(r#"{"id":"job-1"}"#).unwrap(), "job-1");
@@ -3846,7 +3901,7 @@ mod tests {
         );
         let again = problem_signature(
             "failed",
-            "cron script failed with Some(1): 2026-10-14T11:12:13Z pid 17 req 00112233aabb connect refused",
+            "cron script failed with exit code 1: 2026-10-14T11:12:13Z pid 17 req 00112233aabb connect refused",
         );
         assert_eq!(noisy, again);
         tx.send(true).unwrap();
@@ -5437,6 +5492,30 @@ mod tests {
         assert_ne!(
             failure_signature(Some("disk full")),
             failure_signature(Some("network unreachable"))
+        );
+    }
+
+    #[test]
+    fn a_failure_signature_ignores_the_exit_code_format() {
+        assert_eq!(
+            failure_signature(Some(
+                "cron script failed with Some(3): GUARD_BLOCK: MIN_GAP"
+            )),
+            failure_signature(Some(
+                "cron script failed with exit code 3: GUARD_BLOCK: MIN_GAP"
+            ))
+        );
+        assert_eq!(
+            failure_signature(Some("cron script failed with Some(1): ")),
+            failure_signature(Some(
+                "cron script failed with exit code 1: (no stderr/stdout output)"
+            ))
+        );
+        assert_ne!(
+            failure_signature(Some(
+                "cron script failed with exit code 3: GUARD_BLOCK: MIN_GAP"
+            )),
+            failure_signature(Some("cron script failed with exit code 3: disk full"))
         );
     }
 
