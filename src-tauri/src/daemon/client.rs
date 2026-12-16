@@ -3008,6 +3008,10 @@ pub struct DaemonClient {
     remote_connections: Arc<parking_lot::Mutex<HashMap<String, Arc<RemoteSessionSlot>>>>,
     local_connections: Arc<parking_lot::Mutex<HashMap<String, Arc<LocalSessionSlot>>>>,
     epoch: Arc<parking_lot::RwLock<Option<u64>>>,
+    /// The capability set of the daemon epoch this client last handshook with, as
+    /// `(epoch, capabilities)`. A capability check answers from it without the shared
+    /// `connection` lock, so a paste never queues behind an unrelated in-flight request.
+    capability_cache: Arc<parking_lot::RwLock<Option<(u64, Vec<String>)>>>,
     upgrade_requested: Arc<AtomicBool>,
     /// Set when an upgrade attempt ended transiently: the latch was released, and no new attempt
     /// is admitted before this instant.
@@ -3038,6 +3042,7 @@ impl DaemonClient {
             remote_connections: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             local_connections: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             epoch: Arc::new(parking_lot::RwLock::new(None)),
+            capability_cache: Arc::new(parking_lot::RwLock::new(None)),
             upgrade_requested: Arc::new(AtomicBool::new(false)),
             upgrade_retry_after: Arc::new(parking_lot::Mutex::new(None)),
             local_control_verified: Arc::new(parking_lot::Mutex::new(HashMap::new())),
@@ -3055,6 +3060,7 @@ impl DaemonClient {
             remote_connections: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             local_connections: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             epoch: Arc::new(parking_lot::RwLock::new(None)),
+            capability_cache: Arc::new(parking_lot::RwLock::new(None)),
             upgrade_requested: Arc::new(AtomicBool::new(false)),
             upgrade_retry_after: Arc::new(parking_lot::Mutex::new(None)),
             local_control_verified: Arc::new(parking_lot::Mutex::new(HashMap::new())),
@@ -3089,6 +3095,7 @@ impl DaemonClient {
     pub async fn invalidate_cached_connections(&self) {
         *self.connection.lock().await = None;
         *self.interactive_connection.lock().await = None;
+        *self.capability_cache.write() = None;
         self.spawn_connections.clear();
         self.local_connections.lock().clear();
         self.remote_connections.lock().clear();
@@ -4488,6 +4495,7 @@ impl DaemonClient {
             remote_connections: Arc::clone(&self.remote_connections),
             local_connections: Arc::clone(&self.local_connections),
             epoch: Arc::new(parking_lot::RwLock::new(None)),
+            capability_cache: Arc::new(parking_lot::RwLock::new(None)),
             upgrade_requested: Arc::clone(&self.upgrade_requested),
             upgrade_retry_after: Arc::clone(&self.upgrade_retry_after),
             local_control_verified: Arc::clone(&self.local_control_verified),
@@ -5152,6 +5160,7 @@ impl DaemonClient {
                     return Err(self.enter_update_pending(daemon_version).await);
                 }
                 *self.epoch.write() = Some(epoch);
+                *self.capability_cache.write() = Some((epoch, capabilities.clone()));
                 if self.existing_only.is_none() {
                     self.maybe_trigger_upgrade_if_stale(daemon_version, binary_mtime_ms);
                 }
@@ -6922,65 +6931,59 @@ impl DaemonClient {
         )
     }
 
-    async fn supports_capability(&self, capability: &str) -> Result<bool, IpcError> {
-        let mut conn_guard = self.connection.lock().await;
-
-        let (mut conn, from_cache) = match conn_guard.take() {
-            Some(conn) => (conn, true),
-            None => (self.connect_and_handshake().await?, false),
-        };
-
-        if conn.has_capability(capability) {
-            *conn_guard = Some(conn);
-            return Ok(true);
+    /// The answer for `capability` from the capability set of the current daemon epoch, or
+    /// `None` when that set is missing, belongs to another epoch, or cannot decide it (a legacy
+    /// daemon that does not advertise its full set in the handshake).
+    fn cached_capability(&self, capability: &str) -> Option<bool> {
+        let current = self.epoch()?;
+        let cache = self.capability_cache.read();
+        let (epoch, capabilities) = cache.as_ref()?;
+        if *epoch != current {
+            return None;
         }
+        if capabilities.iter().any(|c| c == capability) {
+            return Some(true);
+        }
+        capabilities
+            .iter()
+            .any(|c| c == HANDSHAKE_FULL_CAPABILITIES_V1)
+            .then_some(false)
+    }
+
+    /// Never takes the shared `connection` lock: a paste probes this before its first byte, and
+    /// the keys typed after it wait for the paste, so a capability check must not queue behind
+    /// an unrelated request in flight on that connection. A miss handshakes on its own
+    /// connection, which refreshes the cache for the daemon's epoch.
+    async fn supports_capability(&self, capability: &str) -> Result<bool, IpcError> {
+        if let Some(supported) = self.cached_capability(capability) {
+            return Ok(supported);
+        }
+        let mut conn = self.connect_and_handshake().await?;
+        // The handshake just recorded this epoch; no await separates the two reads.
+        let epoch = self.epoch();
         if !conn.needs_capability_fallback(capability) {
-            *conn_guard = Some(conn);
-            return Ok(false);
+            return Ok(conn.has_capability(capability));
         }
 
         let req = DaemonRequest::GetCapabilities;
-        let resp = match conn.request(&req).await {
-            Ok(resp) => resp,
-            Err(_) if from_cache => {
-                drop(conn);
-                let mut fresh_conn = self.connect_and_handshake().await?;
-                if fresh_conn.has_capability(capability) {
-                    *conn_guard = Some(fresh_conn);
-                    return Ok(true);
-                }
-                if !fresh_conn.needs_capability_fallback(capability) {
-                    *conn_guard = Some(fresh_conn);
-                    return Ok(false);
-                }
-                match fresh_conn.request(&req).await {
-                    Ok(resp) => {
-                        conn = fresh_conn;
-                        resp
-                    }
-                    Err(error) => return Err(error.into_ipc_error(&req, false)),
-                }
-            }
-            Err(error) => return Err(error.into_ipc_error(&req, false)),
-        };
-
-        match resp {
+        match conn
+            .request(&req)
+            .await
+            .map_err(|error| error.into_ipc_error(&req, false))?
+        {
             DaemonResponse::CapabilitiesOk { capabilities } => {
                 conn.merge_capabilities(capabilities);
-                let supported = conn.has_capability(capability);
-                *conn_guard = Some(conn);
-                Ok(supported)
+                if let Some(epoch) = epoch {
+                    *self.capability_cache.write() = Some((epoch, conn.capabilities.clone()));
+                }
+                Ok(conn.has_capability(capability))
             }
             DaemonResponse::Error { message, .. } => {
-                *conn_guard = Some(conn);
                 Err(IpcError::new(IpcErrorCode::InternalError, message))
             }
-            _ => {
-                *conn_guard = Some(conn);
-                Err(IpcError::internal(
-                    "Unexpected daemon capabilities response",
-                ))
-            }
+            _ => Err(IpcError::internal(
+                "Unexpected daemon capabilities response",
+            )),
         }
     }
 
@@ -12540,6 +12543,80 @@ mod local_split_transport_tests {
         .await
         .unwrap();
 
+        drop(fixture.listener);
+        fixture.root.close().unwrap();
+    }
+
+    /// A paste probes `supports_paste_cancel` before its first byte, and the keys typed after it
+    /// wait for the paste. The probe must answer from the epoch's handshake capabilities while an
+    /// unrelated request still holds the shared general connection.
+    #[tokio::test]
+    async fn paste_capability_probe_does_not_wait_for_a_busy_general_connection() {
+        let fixture = Fixture::new().await;
+        let (request_seen_tx, request_seen) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel::<()>();
+
+        let peer = async {
+            let (stream, _) = fixture.listener.accept().await.unwrap();
+            let (reader, writer) = stream.into_split();
+            let mut conn = ActiveConnection {
+                capabilities: Vec::new(),
+                reader: BufReader::new(reader),
+                writer,
+            };
+            assert!(matches!(
+                read_request(&mut conn).await,
+                DaemonRequest::Handshake { .. }
+            ));
+            reply(
+                &mut conn,
+                json!({
+                    "type": "handshakeOk",
+                    "version": DAEMON_PROTOCOL_VERSION,
+                    "pid": 1,
+                    "epoch": 7,
+                    "capabilities": [
+                        HANDSHAKE_FULL_CAPABILITIES_V1,
+                        crate::daemon::protocol::PASTE_CANCEL_CAPABILITY
+                    ],
+                    "admissionTimeUnixMs": 1000
+                }),
+            )
+            .await;
+            // The general request arrives and is left unanswered until the probe has returned.
+            assert!(matches!(
+                read_request(&mut conn).await,
+                DaemonRequest::ListSessions
+            ));
+            request_seen_tx.send(()).unwrap();
+            release.await.unwrap();
+            reply(
+                &mut conn,
+                json!({ "type": "listSessionsOk", "epoch": 7, "sessions": [] }),
+            )
+            .await;
+        };
+
+        let busy = fixture.client.list_sessions();
+        let probe = async {
+            request_seen.await.unwrap();
+            let supported = tokio::time::timeout(
+                Duration::from_secs(5),
+                fixture.client.supports_paste_cancel(),
+            )
+            .await
+            .expect("the probe answered while the general connection was busy");
+            release_tx.send(()).unwrap();
+            supported
+        };
+
+        let (_, sessions, supported) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(peer, busy, probe)
+        })
+        .await
+        .unwrap();
+        assert!(sessions.unwrap().is_empty());
+        assert!(supported);
         drop(fixture.listener);
         fixture.root.close().unwrap();
     }
