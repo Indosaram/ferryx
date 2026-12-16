@@ -1052,7 +1052,10 @@ impl<'a> IdentifierReading<'a> {
     /// or `<group>:<row>` (3-part), and a legacy group id may itself hold a `:`, so either shape
     /// counts. Anything but a sortable id names no group and always belongs.
     fn in_section(self, workspace_id: &str) -> bool {
-        match self.qualifier.and_then(|qualifier| qualifier.strip_prefix(SORTABLE_PREFIX)) {
+        match self
+            .qualifier
+            .and_then(|qualifier| qualifier.strip_prefix(SORTABLE_PREFIX))
+        {
             Some(sortable) => {
                 sortable == workspace_id
                     || sortable
@@ -1139,10 +1142,7 @@ pub fn identifier_readings(identifier: &str) -> Vec<IdentifierReading<'_>> {
 /// `ferryx:ferryx`, so it cannot land on a Mac row at `/p`; `sidebar-worktree:x:x:/a` keeps both
 /// readings because both have group `x`. When no reading matches the section, the readings stand
 /// as they are.
-pub fn section_readings<'a>(
-    workspace_id: &str,
-    identifier: &'a str,
-) -> Vec<IdentifierReading<'a>> {
+pub fn section_readings<'a>(workspace_id: &str, identifier: &'a str) -> Vec<IdentifierReading<'a>> {
     let readings = identifier_readings(identifier);
     let in_section: Vec<IdentifierReading<'a>> = readings
         .iter()

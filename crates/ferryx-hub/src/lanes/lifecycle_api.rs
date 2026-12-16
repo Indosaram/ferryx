@@ -945,7 +945,11 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{model}");
         let drive = "p:mach-air~ferryx/C:/code/pro".to_owned();
         assert!(rows_in(&model, group).contains(&drive), "{model}");
-        assert_eq!(row_count(&pool).await, 4, "the /code/pro row was not reused");
+        assert_eq!(
+            row_count(&pool).await,
+            4,
+            "the /code/pro row was not reused"
+        );
     }
 
     /// D-3a-3: a legacy forward-slash Windows id in a plain section whose Mac row shares the
@@ -976,7 +980,11 @@ mod tests {
                 .find(|row| row["worktreeKey"] == key)
                 .map(|row| row["position"].as_i64().unwrap())
         };
-        assert_eq!((position(win), position(mac)), (Some(0), Some(1)), "{model}");
+        assert_eq!(
+            (position(win), position(mac)),
+            (Some(0), Some(1)),
+            "{model}"
+        );
         assert_eq!(row_count(&pool).await, 2);
     }
 
