@@ -36,8 +36,8 @@ mod exchange_tests;
 
 pub use exchange::{
     apply_exchange, complete_exchange, import_from_hub, list_sync_peers, prepare_exchange,
-    record_exchange_failure, ExchangeOutcome, MemorySyncPeer, PreparedExchange,
-    EXCHANGE_BODY_MAX, EXCHANGE_PAGE_BYTES, EXCHANGE_PAGE_ROWS,
+    record_exchange_failure, ExchangeOutcome, MemorySyncPeer, PreparedExchange, EXCHANGE_BODY_MAX,
+    EXCHANGE_PAGE_BYTES, EXCHANGE_PAGE_ROWS,
 };
 
 /// Most bytes one memory's text (content, project binding and thread id together) may hold.

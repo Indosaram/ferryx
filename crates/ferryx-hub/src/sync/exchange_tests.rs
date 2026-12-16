@@ -267,7 +267,12 @@ async fn a_memory_over_the_text_cap_is_refused_with_a_typed_code() {
     let store = MemoryStore::in_memory().await.unwrap();
     let refused = put_memory(
         &store,
-        input("huge", &"a".repeat(MEMORY_CONTENT_MAX_BYTES + 1), "alpha", false),
+        input(
+            "huge",
+            &"a".repeat(MEMORY_CONTENT_MAX_BYTES + 1),
+            "alpha",
+            false,
+        ),
     )
     .await
     .unwrap_err();
@@ -275,7 +280,12 @@ async fn a_memory_over_the_text_cap_is_refused_with_a_typed_code() {
     assert!(get_memory(&store, "huge").await.unwrap().is_none());
     put_memory(
         &store,
-        input("edge", &"a".repeat(MEMORY_CONTENT_MAX_BYTES), "alpha", false),
+        input(
+            "edge",
+            &"a".repeat(MEMORY_CONTENT_MAX_BYTES),
+            "alpha",
+            false,
+        ),
     )
     .await
     .unwrap();
@@ -297,9 +307,12 @@ async fn an_oversize_row_never_holds_up_the_stream() {
     .await
     .unwrap();
     for n in 0..2 {
-        put_memory(&holder, input(&format!("m{n}"), "plain note", "holder", false))
-            .await
-            .unwrap();
+        put_memory(
+            &holder,
+            input(&format!("m{n}"), "plain note", "holder", false),
+        )
+        .await
+        .unwrap();
     }
     let beta = MemoryStore::in_memory().await.unwrap();
     sync_until_quiet(&beta, "beta", &holder).await;
@@ -379,9 +392,12 @@ async fn a_replaced_holder_is_detected_even_when_the_round_pushes_rows() {
     sync_until_quiet(&alpha, "alpha", &old_holder).await;
     // More new rows than the pull cursor counts, all sent in the first round to the new store.
     for n in 0..3 {
-        put_memory(&alpha, input(&format!("a{n}"), "alpha note", "alpha", false))
-            .await
-            .unwrap();
+        put_memory(
+            &alpha,
+            input(&format!("a{n}"), "alpha note", "alpha", false),
+        )
+        .await
+        .unwrap();
     }
 
     let new_holder = MemoryStore::in_memory().await.unwrap();
