@@ -1,6 +1,7 @@
 use super::*;
 use crate::paired_host::inventory::PublishedOriginKind;
 use crate::ssh::{SshAuthMethod, SshHostSource};
+use std::sync::Mutex;
 
 fn sample_host(id: &str, label: &str, hostname: &str, username: Option<&str>) -> SshHost {
     SshHost {
@@ -190,4 +191,428 @@ async fn verified_link_is_adopted_only_when_none_is_stored() {
         verified_link_to_adopt("machine-never-verified", None).await,
         None
     );
+}
+
+const KEY_A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+const KEY_B: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+
+/// The daemon on the far side of the SSH forward. Like the real Noise IK responder it answers only
+/// an attach opened for its own machine id and static key, and its gateway accepts only the device
+/// tokens it issued.
+#[derive(Clone)]
+struct FakeMachine {
+    machine_id: String,
+    key: String,
+    accepted_tokens: Arc<Mutex<Vec<String>>>,
+    exchanges: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl FakeMachine {
+    fn new(machine_id: &str, key: &str) -> Self {
+        Self {
+            machine_id: machine_id.to_owned(),
+            key: key.to_owned(),
+            accepted_tokens: Arc::default(),
+            exchanges: Arc::default(),
+        }
+    }
+}
+
+struct FakeTunnel {
+    machine: FakeMachine,
+    proven: bool,
+}
+
+fn json_response(status: u16, body: serde_json::Value) -> HttpResponse {
+    HttpResponse {
+        status,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: serde_json::to_vec(&body).unwrap(),
+    }
+}
+
+impl AttachTunnel for FakeTunnel {
+    async fn request(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, ClientError> {
+        if !self.proven {
+            return Err(ClientError::local("HOST_UNAVAILABLE"));
+        }
+        let machine = &self.machine;
+        match (method, path) {
+            ("POST", "/api/v1/pair/exchange") => {
+                let body: serde_json::Value = serde_json::from_slice(body.unwrap()).unwrap();
+                assert_eq!(body["code"], "grant-token");
+                machine
+                    .exchanges
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                machine
+                    .accepted_tokens
+                    .lock()
+                    .unwrap()
+                    .push("issued-token".into());
+                Ok(json_response(
+                    200,
+                    serde_json::json!({
+                        "token": "issued-token",
+                        "machineId": machine.machine_id,
+                        "device": {
+                            "id": "device-ssh",
+                            "name": "Ferryx Desktop",
+                            "permission": "control",
+                            "accessScope": "machine",
+                            "createdAt": 1,
+                            "lastSeenAt": 1
+                        }
+                    }),
+                ))
+            }
+            ("GET", "/api/v1/capabilities") => {
+                let bearer = headers
+                    .iter()
+                    .find(|(name, _)| *name == "Authorization")
+                    .and_then(|(_, value)| value.strip_prefix("Bearer "))
+                    .unwrap_or_default();
+                if !machine
+                    .accepted_tokens
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|token| token == bearer)
+                {
+                    return Ok(json_response(
+                        401,
+                        serde_json::json!({"code": "UNAUTHORIZED", "message": "unknown device"}),
+                    ));
+                }
+                Ok(json_response(
+                    200,
+                    serde_json::json!({
+                        "apiVersion": 1,
+                        "machineId": machine.machine_id,
+                        "daemonEpoch": "1",
+                        "platform": "linux",
+                        "accessScope": "machine",
+                        "permission": "control",
+                        "capabilities": [],
+                        "limits": {"directoryEntries": 10, "terminalSessions": 10}
+                    }),
+                ))
+            }
+            other => panic!("unexpected tunnel request {other:?}"),
+        }
+    }
+}
+
+/// Everything the SSH side of one link attempt observed.
+#[derive(Default)]
+struct SshSide {
+    grant_runs: Mutex<Vec<(String, Vec<u8>)>>,
+    forwards: Mutex<Vec<u16>>,
+}
+
+async fn link_through(
+    service: &PairedHostService,
+    host: &SshHost,
+    identity: &SshDaemonIdentity,
+    machine: &FakeMachine,
+    grant_line: String,
+    side: &SshSide,
+) -> Result<HostView, ServiceError> {
+    link_unpaired_ssh_host_with(
+        service,
+        host,
+        identity,
+        RemoteExecutor::Sh,
+        |command, input, _deadline| {
+            side.grant_runs.lock().unwrap().push((command, input));
+            async move { Ok(grant_line.into_bytes()) }
+        },
+        |port| {
+            side.forwards.lock().unwrap().push(port);
+            async { Some("http://127.0.0.1:9".to_owned()) }
+        },
+        |_origin, machine_id, attach| FakeTunnel {
+            machine: machine.clone(),
+            proven: machine_id == machine.machine_id
+                && attach.machine_attach_public_key == machine.key,
+        },
+    )
+    .await
+}
+
+fn grant_line(machine_id: &str, key: &str, port: u16) -> String {
+    format!(
+        "{}\n",
+        serde_json::json!({
+            "pairingToken": "grant-token",
+            "machineId": machine_id,
+            "machineAttachPublicKey": key,
+            "enrollmentEpoch": "epoch-ssh",
+            "gatewayPort": port
+        })
+    )
+}
+
+fn identity(machine_id: &str, key: &str) -> SshDaemonIdentity {
+    SshDaemonIdentity {
+        machine_id: machine_id.to_owned(),
+        attach_public_key: key.to_owned(),
+        gateway_port: 43821,
+    }
+}
+
+async fn seed_paired_row(service: &PairedHostService, machine_id: &str, token: &str) -> HostView {
+    service
+        .test_pair_attached(
+            Pairing {
+                relay_origin: "https://relay.example".into(),
+                machine_id: machine_id.to_owned(),
+                display_label: "seeded".into(),
+                grant_scope: crate::paired_host::inventory::GrantScope::Machine,
+                device_token: token.to_owned(),
+            },
+            HostAttach {
+                machine_attach_public_key: KEY_A.into(),
+                enrollment_epoch: "epoch-relay".into(),
+            },
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn verified_grant_pairs_and_links_one_record() {
+    let root = tempfile::tempdir().unwrap();
+    let service = PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = sample_host("ssh-unpaired-win", "pro", "100.110.225.110", Some("indo"));
+    let machine = FakeMachine::new("machine-ssh-win", KEY_A);
+    let side = SshSide::default();
+
+    let view = link_through(
+        &service,
+        &host,
+        &identity("machine-ssh-win", KEY_A),
+        &machine,
+        grant_line("machine-ssh-win", KEY_A, 43821),
+        &side,
+    )
+    .await
+    .expect("a verified grant pairs the host");
+
+    let rows = service.list().await.unwrap();
+    assert_eq!(rows.len(), 1, "one inventory record");
+    assert_eq!(rows[0].host_id, view.host_id);
+    assert_eq!(rows[0].machine_id, "machine-ssh-win");
+    assert_eq!(rows[0].ssh_host_id.as_deref(), Some("ssh-unpaired-win"));
+    assert_eq!(rows[0].auth_status, AuthStatus::Paired);
+    assert_eq!(
+        rows[0].host_id,
+        crate::paired_host::inventory::host_key(&rows[0].relay_origin, "machine-ssh-win").unwrap()
+    );
+    assert!(rows[0]
+        .relay_origin
+        .starts_with(crate::remote::state::DEFAULT_RELAY_URL));
+    assert_eq!(
+        verified_ssh_host_id("machine-ssh-win").as_deref(),
+        Some("ssh-unpaired-win")
+    );
+    assert_eq!(*side.forwards.lock().unwrap(), vec![43821]);
+
+    let runs = side.grant_runs.lock().unwrap();
+    assert_eq!(runs.len(), 1);
+    let (command, input) = &runs[0];
+    let key = std::str::from_utf8(input).unwrap().trim();
+    assert!(!key.is_empty(), "the client attach key goes on stdin");
+    assert!(command.contains("remote ssh-grant"));
+    assert!(!command.contains(key), "the attach key never reaches argv");
+}
+
+#[tokio::test]
+async fn grant_or_forward_answering_as_another_machine_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let service = PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = sample_host("ssh-mismatch", "pro", "100.110.225.111", Some("indo"));
+    let machine = FakeMachine::new("machine-probe", KEY_A);
+
+    // The grant names another machine than the probe did.
+    let side = SshSide::default();
+    let error = link_through(
+        &service,
+        &host,
+        &identity("machine-probe", KEY_A),
+        &machine,
+        grant_line("machine-other", KEY_A, 43821),
+        &side,
+    )
+    .await
+    .expect_err("a grant from another machine is refused");
+    assert_eq!(error.code, "SSH_IDENTITY_MISMATCH");
+    assert!(
+        side.forwards.lock().unwrap().is_empty(),
+        "no forward opened"
+    );
+
+    // Grant and probe agree, but the daemon behind the forward is a different machine: the
+    // attach never proves the expected key, so nothing is exchanged or stored.
+    let impostor = FakeMachine::new("machine-impostor", KEY_B);
+    let side = SshSide::default();
+    let error = link_through(
+        &service,
+        &host,
+        &identity("machine-probe", KEY_A),
+        &impostor,
+        grant_line("machine-probe", KEY_A, 43821),
+        &side,
+    )
+    .await
+    .expect_err("an unproven forward is refused");
+    assert_eq!(error.code, "HOST_UNAVAILABLE");
+    assert_eq!(
+        impostor.exchanges.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+
+    assert!(
+        service.list().await.unwrap().is_empty(),
+        "no record created"
+    );
+    assert_eq!(verified_ssh_host_id("machine-probe"), None);
+}
+
+#[tokio::test]
+async fn existing_paired_row_is_proven_with_its_lease_and_reused() {
+    let root = tempfile::tempdir().unwrap();
+    let service = PairedHostService::open_test_loopback(root.path().join("data"));
+    let seeded = seed_paired_row(&service, "machine-lease", "seed-token").await;
+    let host = sample_host("ssh-lease", "pro", "100.110.225.112", Some("indo"));
+    let machine = FakeMachine::new("machine-lease", KEY_A);
+    machine
+        .accepted_tokens
+        .lock()
+        .unwrap()
+        .push("seed-token".into());
+    let side = SshSide::default();
+
+    let view = link_through(
+        &service,
+        &host,
+        &identity("machine-lease", KEY_A),
+        &machine,
+        grant_line("machine-lease", KEY_A, 43821),
+        &side,
+    )
+    .await
+    .expect("the stored lease proves the machine");
+
+    assert!(
+        side.grant_runs.lock().unwrap().is_empty(),
+        "no grant needed"
+    );
+    let rows = service.list().await.unwrap();
+    assert_eq!(rows.len(), 1, "no duplicate record");
+    assert_eq!(rows[0].host_id, seeded.host_id);
+    assert_eq!(rows[0].generation, seeded.generation, "not re-paired");
+    assert_eq!(rows[0].ssh_host_id.as_deref(), Some("ssh-lease"));
+    assert_eq!(view.ssh_host_id.as_deref(), Some("ssh-lease"));
+}
+
+#[tokio::test]
+async fn rejected_lease_falls_back_to_a_grant_on_the_same_row() {
+    let root = tempfile::tempdir().unwrap();
+    let service = PairedHostService::open_test_loopback(root.path().join("data"));
+    let seeded = seed_paired_row(&service, "machine-stale", "revoked-token").await;
+    let host = sample_host("ssh-stale", "pro", "100.110.225.113", Some("indo"));
+    let machine = FakeMachine::new("machine-stale", KEY_A);
+    let side = SshSide::default();
+
+    link_through(
+        &service,
+        &host,
+        &identity("machine-stale", KEY_A),
+        &machine,
+        grant_line("machine-stale", KEY_A, 43821),
+        &side,
+    )
+    .await
+    .expect("a fresh grant re-pairs the machine");
+
+    assert_eq!(side.grant_runs.lock().unwrap().len(), 1);
+    let rows = service.list().await.unwrap();
+    assert_eq!(rows.len(), 1, "the relay row is re-paired, not duplicated");
+    assert_eq!(rows[0].host_id, seeded.host_id);
+    assert!(rows[0].generation.0 > seeded.generation.0);
+    assert_eq!(rows[0].ssh_host_id.as_deref(), Some("ssh-stale"));
+}
+
+/// The join between the two halves: the exact line `ferryx-cli remote ssh-grant` prints, from the
+/// serializer it uses, parses into an attach this side accepts and pairs a row that reloads, for
+/// a target enrolled with an account and for one that is not (empty epoch, as its attach router
+/// binds into the prologue). Relay and account entry points stay strict about the epoch.
+#[tokio::test]
+async fn cli_ssh_grant_line_joins_the_desk_grant_parser_for_enrolled_and_empty_epochs() {
+    for (n, epoch) in ["7", ""].into_iter().enumerate() {
+        let machine_id = format!("machine-ssh-join-{n}");
+        let line = crate::cli::ssh_grant_line(&crate::remote::auth::SshLoginGrant {
+            pairing_token: "grant-token".into(),
+            machine_id: machine_id.clone(),
+            machine_attach_public_key: KEY_A.into(),
+            enrollment_epoch: epoch.into(),
+            gateway_port: 43821,
+        })
+        .unwrap();
+        let stdout = format!("{line}\n");
+
+        let grant = parse_ssh_grant(stdout.as_bytes()).expect("the CLI line parses");
+        assert_eq!(grant.pairing_token.0, "grant-token");
+        assert_eq!(grant.machine_id, machine_id);
+        assert_eq!(grant.gateway_port, 43821);
+        let attach = HostAttach {
+            machine_attach_public_key: grant.machine_attach_public_key,
+            enrollment_epoch: grant.enrollment_epoch,
+        };
+        assert_eq!(attach.enrollment_epoch, epoch);
+        assert!(
+            attach.is_valid_ssh_grant(),
+            "epoch {epoch:?} is a valid SSH attach"
+        );
+        assert_eq!(
+            attach.is_valid(),
+            !epoch.is_empty(),
+            "relay/account stay strict"
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let service = PairedHostService::open_test_loopback(data.clone());
+        let host_id = format!("ssh-join-{n}");
+        let host = sample_host(&host_id, "join", "100.110.225.111", Some("indo"));
+        link_through(
+            &service,
+            &host,
+            &identity(&machine_id, KEY_A),
+            &FakeMachine::new(&machine_id, KEY_A),
+            stdout,
+            &SshSide::default(),
+        )
+        .await
+        .expect("the grant pairs the host");
+
+        let reloaded = crate::paired_host::inventory::Inventory::open_test_loopback(&data)
+            .expect("the paired row reloads");
+        assert_eq!(
+            reloaded
+                .paired_machine_epochs()
+                .get(&machine_id)
+                .map(String::as_str),
+            Some(epoch)
+        );
+        let rows = reloaded.list();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].ssh_host_id.as_deref(), Some(host_id.as_str()));
+    }
 }

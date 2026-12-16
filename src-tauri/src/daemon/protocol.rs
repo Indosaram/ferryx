@@ -2036,6 +2036,12 @@ pub enum DaemonRequest {
     /// Separate variant: an old daemon rejects machine issuance instead of
     /// ignoring an unknown scope field and accidentally issuing a mirror PIN.
     RemoteCreateMachinePairingCode,
+    /// Owner socket only: a machine grant for the SSH login that ran `ferryx-cli remote
+    /// ssh-grant`, bound to that client's attach key (`AuthManager::issue_ssh_login_grant`).
+    #[serde(rename_all = "camelCase")]
+    RemoteIssueSshGrant {
+        attach_public_key: String,
+    },
     RemoteAllocateAttachSession,
     #[serde(rename_all = "camelCase")]
     RemoteConfigure {
@@ -2583,6 +2589,9 @@ pub enum DaemonResponse {
         error: crate::paired_host::client::ClientError,
     },
     PairedExecAttachOk,
+    RemoteSshGrantOk {
+        grant: crate::remote::auth::SshLoginGrant,
+    },
     PairedTcpForwardAttachOk,
     PairedHostListOk {
         hosts: Vec<crate::paired_host::inventory::HostView>,
