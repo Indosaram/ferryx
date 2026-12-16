@@ -9755,7 +9755,7 @@ impl DaemonServer {
             || self
                 .remote_state
                 .auth_manager
-                .holds_attach_bound_machine_device()
+                .holds_live_ssh_login_grant_device()
         {
             match effective_gateway_port() {
                 Ok(port) => {
@@ -14218,8 +14218,12 @@ impl DaemonServer {
     /// [`Self::issue_ssh_login_grant`]) restores the loopback-only listener instead, so its
     /// SSH-linked panes reattach after a restart or handover without a new grant. Nothing is
     /// persisted.
+    ///
+    /// The check and the start run under `remote_configure_lock` with the saved mode read inside
+    /// it, so a configure (e.g. `Off`) racing a boot retry is never followed by a stale start.
     async fn restore_remote_gateway_once(&self, port: u16) -> Option<String> {
-        let config = self.remote_state.config.read().clone();
+        let configure = self.remote_configure_lock.lock().await;
+        let mut config = self.remote_state.config.read().clone();
         if self.remote_server_handle.lock().is_some() {
             return None;
         }
@@ -14227,14 +14231,21 @@ impl DaemonServer {
             if !self
                 .remote_state
                 .auth_manager
-                .holds_attach_bound_machine_device()
+                .holds_live_ssh_login_grant_device()
             {
                 return None;
             }
-            self.ensure_grant_gateway(port).await.err()?.1
+            self.ensure_grant_gateway_locked(port).await.err()?.1
         } else {
-            self.configure_gateway_on_port(config, port).await.err()?
+            config.port = port;
+            refresh_cors_saved_host_origins(
+                self.paired_hosts.clone(),
+                Arc::clone(&self.remote_state),
+            )
+            .await;
+            self.configure_gateway_locked(config).await.err()?
         };
+        drop(configure);
         if gateway_port_held(port).await {
             return Some(error);
         }
@@ -14336,6 +14347,14 @@ impl DaemonServer {
         loopback_port: u16,
     ) -> Result<u16, (&'static str, String)> {
         let _configure = self.remote_configure_lock.lock().await;
+        self.ensure_grant_gateway_locked(loopback_port).await
+    }
+
+    /// [`Self::ensure_grant_gateway`] for a caller already holding `remote_configure_lock`.
+    async fn ensure_grant_gateway_locked(
+        &self,
+        loopback_port: u16,
+    ) -> Result<u16, (&'static str, String)> {
         let listening_port = || {
             self.remote_state
                 .bound_address
@@ -14370,6 +14389,11 @@ impl DaemonServer {
         config: RemoteGatewayConfig,
     ) -> Result<(), String> {
         let _configure = self.remote_configure_lock.lock().await;
+        self.configure_gateway_locked(config).await
+    }
+
+    /// [`Self::configure_gateway`] for a caller already holding `remote_configure_lock`.
+    async fn configure_gateway_locked(&self, config: RemoteGatewayConfig) -> Result<(), String> {
         let prev_config = self.remote_state.config.read().clone();
         let bound_address = self.remote_state.bound_address.read().clone();
         let bound_address = bound_address
@@ -22761,8 +22785,112 @@ mod ssh_grant_gateway_tests {
         let token = auth
             .issue_ssh_login_grant(&STANDARD.encode([7u8; 32]))
             .unwrap();
-        auth.exchange_pairing_code_from(&token, "Ferryx Desktop", None, None, None)
+        let (_, device) = auth
+            .exchange_pairing_code_from(&token, "Ferryx Desktop", None, None, None)
             .unwrap();
+        assert!(device.ssh_login_grant);
+    }
+
+    /// A reopened daemon whose only Machine device with an attach key never came from an SSH
+    /// grant must not open the loopback listener.
+    async fn assert_reopened_off_daemon_restores_nothing(dir: &Path) {
+        let server = off_server(dir);
+        assert!(!server
+            .remote_state
+            .auth_manager
+            .holds_live_ssh_login_grant_device());
+        assert_eq!(server.restore_remote_gateway_once(0).await, None);
+        assert_eq!(bound(&server), None);
+        assert!(server.remote_server_handle.lock().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_pin_paired_machine_device_does_not_restore_the_grant_listener() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let server = off_server(dir.path());
+            let auth = &server.remote_state.auth_manager;
+            let code = auth
+                .create_scoped_pairing_code(
+                    DevicePermission::Control,
+                    crate::remote::auth::DeviceAccessScope::Machine,
+                )
+                .unwrap();
+            let key = STANDARD.encode([9u8; 32]);
+            let (_, device) = auth
+                .exchange_pairing_code_from(&code, "Phone", None, Some(&key), None)
+                .unwrap();
+            assert!(device.attach_public_key.is_some() && !device.ssh_login_grant);
+        }
+        assert_reopened_off_daemon_restores_nothing(dir.path()).await;
+    }
+
+    #[tokio::test]
+    async fn an_account_grant_device_does_not_restore_the_grant_listener() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let server = off_server(dir.path());
+            let auth = &server.remote_state.auth_manager;
+            let token = "account-grant-capability-token-for-the-restore-test";
+            auth.register_account_machine_capability(
+                token,
+                DevicePermission::Control,
+                crate::remote::auth::DeviceAccessScope::Machine,
+                Some(STANDARD.encode([5u8; 32])),
+                Some("account-machine".into()),
+            )
+            .unwrap();
+            let (_, device) = auth
+                .exchange_pairing_code_from(token, "Laptop", None, None, None)
+                .unwrap();
+            assert!(device.attach_public_key.is_some() && !device.ssh_login_grant);
+        }
+        assert_reopened_off_daemon_restores_nothing(dir.path()).await;
+    }
+
+    #[test]
+    fn a_device_stored_without_the_ssh_grant_field_loads_as_not_ssh() {
+        let device = crate::remote::auth::DeviceInfo {
+            id: "d".into(),
+            name: "n".into(),
+            permission: DevicePermission::Control,
+            access_scope: crate::remote::auth::DeviceAccessScope::Machine,
+            created_at: 1,
+            last_seen_at: 1,
+            revoked: false,
+            installation_id: None,
+            attach_public_key: None,
+            account_machine_id: None,
+            ssh_login_grant: false,
+        };
+        let stored = serde_json::to_value(&device).unwrap();
+        assert!(
+            stored.get("sshLoginGrant").is_none(),
+            "a false flag is not written, so older builds see the record they always did"
+        );
+        let loaded: crate::remote::auth::DeviceInfo = serde_json::from_value(stored).unwrap();
+        assert!(!loaded.ssh_login_grant);
+    }
+
+    #[tokio::test]
+    async fn configuring_off_during_a_boot_restore_leaves_no_listener() {
+        let _guard = DIRECT_GATE_TEST_MUTEX.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(off_server(dir.path()));
+        server.remote_state.config.write().mode = RemoteNetworkMode::LocalNetwork;
+        // Hold the configure lock as a racing configure does, let the restore start, then turn
+        // the mode Off before releasing the lock.
+        let configure = server.remote_configure_lock.lock().await;
+        let restoring = Arc::clone(&server);
+        let restore = tokio::spawn(async move { restoring.restore_remote_gateway_once(0).await });
+        tokio::task::yield_now().await;
+        server.remote_state.config.write().mode = RemoteNetworkMode::Off;
+        drop(configure);
+        assert_eq!(restore.await.unwrap(), None);
+        assert!(!*server.remote_state.is_running.read());
+        assert!(server.remote_server_handle.lock().is_none());
     }
 
     #[tokio::test]

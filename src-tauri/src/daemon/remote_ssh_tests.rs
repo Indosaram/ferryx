@@ -1136,19 +1136,17 @@ const PROVISION_CHILD: &str = "FERRYX_SSH_PROVISION_CHILD";
 /// Maps this machine to the bundled helper target that the loopback SSH host
 /// reports. Parent and child run on the same host, so both derive one triple.
 fn local_helper_target_triple() -> String {
-    let os = match std::env::consts::OS {
-        "macos" => "darwin",
-        other => other,
+    // The Rust triple of this build; `HelperTarget`'s serde names are the one table of
+    // bundled targets, so an unsupported host fails there.
+    let suffix = match std::env::consts::OS {
+        "linux" => "unknown-linux-gnu",
+        "macos" => "apple-darwin",
+        "windows" => "pc-windows-msvc",
+        other => panic!("no bundled helper target for {other}"),
     };
-    match (os, std::env::consts::ARCH) {
-        ("linux", "x86_64") => "x86_64-unknown-linux-gnu",
-        ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
-        ("darwin", "aarch64") => "aarch64-apple-darwin",
-        ("darwin", "x86_64") => "x86_64-apple-darwin",
-        ("windows", "x86_64") => "x86_64-pc-windows-msvc",
-        other => panic!("the local test host must map to a bundled helper target: {other:?}"),
-    }
-    .to_string()
+    helper_target_for_triple(&format!("{}-{suffix}", std::env::consts::ARCH))
+        .triple()
+        .to_string()
 }
 
 fn helper_target_for_triple(triple: &str) -> crate::ssh::helper_assets::HelperTarget {
