@@ -457,6 +457,32 @@ describe("plain host response bodies", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("remoteFetch keeps a slow streamed body that is still progressing", async () => {
+    vi.useFakeTimers();
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({ start: (controller) => { source = controller; } });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status: 200 })));
+    const response = await remoteFetch(BASE, "/api/v1/mail/attachment");
+    const read = response.text();
+    // A chunk every 5 s for 20 s: longer than the deadline in total, never idle for it.
+    for (const part of ["1", "2", "3", "4"]) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      source.enqueue(new TextEncoder().encode(part));
+    }
+    source.close();
+    await expect(read).resolves.toBe("1234");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("an unread body holds no timer and stays readable after the deadline", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("hello", { status: 200 })));
+    const response = await remoteFetch(BASE, "/api/v1/fs/directories");
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(REMOTE_REQUEST_TIMEOUT_MS * 2);
+    await expect(response.text()).resolves.toBe("hello");
+  });
+
   it("remoteFetch rejects an aborted streamed body", async () => {
     // A streaming relay answers 200 before the body is complete; a host lost mid-body aborts it.
     const body = new ReadableStream<Uint8Array>({
