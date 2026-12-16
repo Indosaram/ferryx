@@ -1,13 +1,14 @@
 // A standby desktop showing the lease holder's supervisor: one banner says where the supervisor
 // runs, and when the holder could not be read it says why, that the view is the last one read
-// and read-only, and offers a retry. The reason comes from a refusal code only, never its text.
+// and read-only, how many chat messages wait in this machine's outbox, and offers a retry. The
+// reason comes from a refusal code only, never its text. No surface moves the supervisor.
 import { Laptop, RotateCw } from 'lucide-react';
 
 import { cn } from '../../lib/cn';
 import { isStandbyRole, type ArchivedGoal, type SupervisorHubState } from '../../lib/supervisorModel';
 import { SUPERVISOR_COPY } from './copy';
 import type { MenuItem } from './controls';
-import { leaseButton, MoveForceConfirm, type StandbyLease } from './LeaseStatus';
+import { leaseButton, type StandbyLease } from './LeaseStatus';
 import { localTimeLabel } from './PanelSurface';
 
 /** Why the holder's supervisor could not be read now. */
@@ -46,24 +47,13 @@ export function holderFailureText(code: string, holder: string): string {
     case 'SUPERVISOR_HOLDER_REPAIR_REQUIRED':
       return `This computer has to be paired with ${holder} again. Re-pair it in Settings, Remote, then try again.`;
     default:
-      return `Can't reach ${holder}.`;
+      return `${holder} is unreachable. Messages you send are queued here and delivered when it returns or when this machine takes over.`;
   }
 }
 
-/** Move here and one Adopt per archived goal, for the workspace's overflow menu. */
+/** One Adopt per archived goal, for the workspace's overflow menu. */
 export function holderMenuItems(hub: SupervisorHubState, lease: StandbyLease): MenuItem[] {
-  const move: MenuItem[] =
-    hub.available && lease.forceWarning === null
-      ? [
-          {
-            label: lease.moving ? 'Moving…' : 'Move supervisor here',
-            testId: 'supervisor-move-here',
-            disabled: lease.moving,
-            onSelect: () => void lease.move(false),
-          },
-        ]
-      : [];
-  const adopt = (hub.adoptable ?? []).map(
+  return (hub.adoptable ?? []).map(
     (goal): MenuItem => ({
       label: `Adopt ${goal.title}`,
       testId: 'supervisor-adopt-archived',
@@ -71,7 +61,11 @@ export function holderMenuItems(hub: SupervisorHubState, lease: StandbyLease): M
       onSelect: () => void lease.adopt(goal.goalId),
     }),
   );
-  return [...move, ...adopt];
+}
+
+/** How many sends wait in this machine's outbox, as the banner says it. */
+export function outboxCountText(count: number): string {
+  return count === 1 ? '1 message is queued here.' : `${count} messages are queued here.`;
 }
 
 export type HolderBannerProps = {
@@ -83,13 +77,15 @@ export type HolderBannerProps = {
   readonly showingLast: boolean;
   readonly onRetry: () => void;
   readonly lease: StandbyLease;
-  /** `strip` sits under the workspace header; `card` sits in the sidebar with its own Move/Adopt row. */
+  /** `strip` sits under the workspace header; `card` sits in the sidebar with its own Adopt row. */
   readonly variant: 'strip' | 'card';
-  /** The sidebar's Move/Adopt row; the workspace puts them in its overflow menu instead. */
-  readonly row?: { readonly canMove: boolean; readonly adoptable: readonly ArchivedGoal[] };
+  /** The sidebar's Adopt row; the workspace puts it in its overflow menu instead. */
+  readonly row?: { readonly adoptable: readonly ArchivedGoal[] };
+  /** Sends queued in this machine's chat outbox; null while unknown. Shown while the holder is out of reach. */
+  readonly outboxCount?: number | null;
 };
 
-export function HolderBanner({ holder, failure, reachedAtMs, showingLast, onRetry, lease, variant, row }: HolderBannerProps) {
+export function HolderBanner({ holder, failure, reachedAtMs, showingLast, onRetry, lease, variant, row, outboxCount = null }: HolderBannerProps) {
   const offline = failure !== null;
   const lastRead = showingLast && reachedAtMs !== null ? ` Showing what it reported at ${localTimeLabel(reachedAtMs)}, read-only.` : '';
   const button = leaseButton();
@@ -126,20 +122,13 @@ export function HolderBanner({ holder, failure, reachedAtMs, showingLast, onRetr
           </button>
         ) : null}
       </div>
-      {row && ((row.canMove && lease.forceWarning === null) || row.adoptable.length > 0) ? (
+      {offline && outboxCount !== null && outboxCount > 0 ? (
+        <p data-testid="supervisor-holder-outbox" data-count={outboxCount}>
+          {outboxCountText(outboxCount)}
+        </p>
+      ) : null}
+      {row && row.adoptable.length > 0 ? (
         <div data-testid="supervisor-holder-actions" className="flex flex-wrap items-center gap-2">
-          {row.canMove && lease.forceWarning === null ? (
-            <button
-              type="button"
-              data-testid="supervisor-move-here"
-              aria-busy={lease.moving || undefined}
-              disabled={lease.moving}
-              onClick={() => void lease.move(false)}
-              className={button}
-            >
-              {lease.moving ? 'Moving…' : 'Move supervisor here'}
-            </button>
-          ) : null}
           {row.adoptable.map((goal) => (
             <button
               key={goal.goalId}
@@ -157,7 +146,6 @@ export function HolderBanner({ holder, failure, reachedAtMs, showingLast, onRetr
           ))}
         </div>
       ) : null}
-      <MoveForceConfirm lease={lease} />
       {lease.error ? (
         <p role="alert" data-testid="supervisor-standby-error" className="text-status-warning">
           {lease.error}

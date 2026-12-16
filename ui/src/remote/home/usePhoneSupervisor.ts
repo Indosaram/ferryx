@@ -1,15 +1,15 @@
 // Joins account discovery, the active machine connection and the remote supervisor feed into
 // what the phone home renders: one view per machine, merged lanes, pause, and resync, plus the
 // one account supervisor: the machine holding the supervisor lease. Every other machine is on
-// standby; the phone never starts a second supervisor, it can only move the one there is.
+// standby; the phone never starts a second supervisor and never moves it: `ferryx hub move-here`
+// on the machine that should take over is the manual path.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { isStandbyRole } from "../../lib/supervisorModel";
-import type { SupervisorConnection, SupervisorMoveResult, UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
+import type { SupervisorConnection, UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
 import type { AccountConnection } from "../accountSession";
 import {
   adoptRemoteArchivedGoals,
-  moveRemoteSupervisor,
   remoteUnifiedClient,
   setRemoteLanePaused,
   standbyHolderOf,
@@ -40,8 +40,6 @@ export type PhoneSupervisor = {
   readonly lanes: RemoteSupervisorLane[];
   readonly now: number;
   readonly setPaused: (machineId: string, laneKey: string, paused: boolean) => Promise<LanePauseResult>;
-  /** Moves the account supervisor to this machine (`force` after the owner confirmed the loss window). */
-  readonly moveHere: (machineId: string, force: boolean) => Promise<SupervisorMoveResult>;
   /** Adopts open goals of a standby machine's archived supervisor into the account supervisor. */
   readonly adoptArchived: (machineId: string, goalIds: readonly string[]) => Promise<AdoptArchivedResult>;
   /** Starts a stopped hub on a machine that may run the account supervisor (never a standby's). */
@@ -87,7 +85,7 @@ function holdsLease(machine: SupervisorMachineView): boolean {
 }
 
 /**
- * The holder hint a SUPERVISOR_STANDBY refusal or a move left, while it is still needed: once
+ * The holder hint a SUPERVISOR_STANDBY refusal left, while it is still needed: once
  * any snapshot reports a holder (or provisional) role the snapshots decide, so the hint is dropped.
  */
 export function pendingHint(machines: readonly SupervisorMachineView[], hint: string | null): string | null {
@@ -97,7 +95,7 @@ export function pendingHint(machines: readonly SupervisorMachineView[], hint: st
 /**
  * The one account supervisor host among the machine views. The machine whose snapshot reports
  * the lease role `holder` wins; otherwise the holder a standby machine names, then the holder a
- * SUPERVISOR_STANDBY refusal or a move named (`hint`); machines that report no lease role (older
+ * SUPERVISOR_STANDBY refusal named (`hint`); machines that report no lease role (older
  * daemons) count as holders only while no machine reports one; last, the last known holder, shown
  * with its last view and never replaced by another machine's supervisor.
  */
@@ -252,23 +250,6 @@ export function usePhoneSupervisor({ enabled, discovery, active, bus }: PhoneSup
     [fetchFor, holderId, machines, resync, watchStandby],
   );
 
-  const moveHere = useCallback(
-    async (machineId: string, force: boolean): Promise<SupervisorMoveResult> => {
-      const fetchLike = fetchFor(machineId);
-      if (!fetchLike) {
-        return { kind: "error", code: SUPERVISOR_OFFLINE, message: "This computer is not connected right now.", status: null };
-      }
-      const result = await moveRemoteSupervisor(fetchLike, force);
-      if (result.kind === "ok") {
-        setStandbyHint(machineId);
-        // Both the old and the new holder changed role.
-        resync();
-      }
-      return result;
-    },
-    [fetchFor, resync],
-  );
-
   const adoptArchived = useCallback(
     async (machineId: string, goalIds: readonly string[]): Promise<AdoptArchivedResult> => {
       const fetchLike = fetchFor(machineId);
@@ -303,7 +284,6 @@ export function usePhoneSupervisor({ enabled, discovery, active, bus }: PhoneSup
     lanes: feed.lanes,
     now: feed.now,
     setPaused,
-    moveHere,
     adoptArchived,
     startHub,
     resync,

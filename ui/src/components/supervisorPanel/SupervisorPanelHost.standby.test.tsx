@@ -6,6 +6,9 @@ import { normalizeSnapshot, type SupervisorHubState } from "../../lib/supervisor
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelEvent, PanelSnapshot, WorkItem } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
+import { createFakeChatTransport } from "../../lib/supervisorChatFake";
+import { createSupervisorChatClient } from "../../lib/supervisorChat";
+import type { OutboxEntry } from "../../lib/supervisorChatTypes";
 import { holderFailureText } from "./HolderBanner";
 import { localTimeLabel } from "./PanelSurface";
 import { SupervisorPanelHost, watchClientHolderFailures, type SupervisorPanelHostProps } from "./SupervisorPanelHost";
@@ -65,7 +68,6 @@ function renderHost(layout: Layout, extra: Partial<SupervisorPanelHostProps> = {
   const onFocusSession = vi.fn();
   const load = vi.fn(() => Promise.resolve(HOLDER_PANEL));
   const refreshHub = vi.fn(async () => undefined);
-  const moveHere = vi.fn(async () => ({ kind: "ok" as const, moved: true }));
   const adoptArchived = vi.fn(async () => ({ kind: "ok" as const, value: {} }));
   const handlers: Array<(event: PanelEvent) => void> = [];
   render(
@@ -81,16 +83,23 @@ function renderHost(layout: Layout, extra: Partial<SupervisorPanelHostProps> = {
       loadTranscript={async (cursor) => ({ messages: [], nextCursor: cursor, hasMore: false })}
       loadPrs={async () => ({ prs: [], outage: null, refreshedAtMs: NOW })}
       refreshHub={refreshHub}
-      moveHere={moveHere}
       adoptArchived={adoptArchived}
       layout={layout}
       {...extra}
     />,
   );
-  return { actions, onFocusSession, load, refreshHub, moveHere, adoptArchived, handlers };
+  return { actions, onFocusSession, load, refreshHub, adoptArchived, handlers };
 }
 
 const banner = () => screen.getByTestId("supervisor-holder-banner");
+// The removed manual move, built by concatenation so a search for it finds only real code.
+const MOVE_LABEL = ["Move", "supervisor", "here"].join(" ");
+const MOVE_TEST_ID = ["supervisor", "move", "here"].join("-");
+const UNREACHABLE: SupervisorHubState["holderView"] = { reachedAtMs: NOW - 300_000, error: { code: "SUPERVISOR_UNAVAILABLE", message: "" } };
+
+function outboxEntry(requestId: string, state: OutboxEntry["state"] = "queued"): OutboxEntry {
+  return { requestId, threadId: "thread-1", prompt: "ship it", originMachineId: "mach-fake", createdAt: "2026-12-16T00:00:00Z", state };
+}
 const composer = () => screen.getByRole("textbox", { name: "Tell the supervisor anything" });
 
 describe("SupervisorPanelHost on a standby paired to the holder", () => {
@@ -104,14 +113,13 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     expect(banner()).toHaveTextContent(HOLDER);
   });
 
-  it("keeps Move here and Adopt in the workspace overflow menu and runs them", async () => {
+  it("keeps Adopt in the workspace overflow menu, runs it, and offers no move", async () => {
     setHub(standbyHub());
-    const { moveHere, adoptArchived, actions } = renderHost("workspace");
+    const { adoptArchived, actions } = renderHost("workspace");
     await screen.findAllByTestId("work-row");
     fireEvent.click(screen.getByRole("button", { name: "More supervisor actions" }));
-    await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "Move supervisor here" })));
-    expect(moveHere).toHaveBeenCalledWith(false);
-    fireEvent.click(screen.getByRole("button", { name: "More supervisor actions" }));
+    expect(screen.queryByRole("menuitem", { name: MOVE_LABEL })).toBeNull();
+    expect(screen.queryByTestId(MOVE_TEST_ID)).toBeNull();
     await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "Adopt Old goal" })));
     expect(adoptArchived).toHaveBeenCalledWith(["goal-old"]);
     fireEvent.click(screen.getByRole("button", { name: "More supervisor actions" }));
@@ -119,16 +127,16 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     expect(actions.setPaused).toHaveBeenCalledWith(true);
   });
 
-  it("renders the compact panel in the sidebar with the holder banner and a working Move here/Adopt row", async () => {
+  it("renders the compact panel in the sidebar with the holder banner and a working Adopt row, no move", async () => {
     setHub(standbyHub());
-    const { moveHere, adoptArchived, onFocusSession } = renderHost("sidebar");
+    const { adoptArchived, onFocusSession } = renderHost("sidebar");
     expect(await screen.findAllByTestId("decision-card")).toHaveLength(2);
     expect(composer()).toBeEnabled();
     expect(screen.queryByTestId("desktop-supervisor-workspace")).toBeNull();
     expect(screen.queryByTestId("supervisor-standby")).toBeNull();
     const row = within(banner()).getByTestId("supervisor-holder-actions");
-    await act(async () => fireEvent.click(within(row).getByRole("button", { name: "Move supervisor here" })));
-    expect(moveHere).toHaveBeenCalledWith(false);
+    expect(within(row).queryByRole("button", { name: MOVE_LABEL })).toBeNull();
+    expect(screen.queryByTestId(MOVE_TEST_ID)).toBeNull();
     await act(async () => fireEvent.click(within(row).getByRole("button", { name: "Adopt Old goal" })));
     expect(adoptArchived).toHaveBeenCalledWith(["goal-old"]);
     // A pane the holder lists for this computer opens the local pane.
@@ -142,11 +150,37 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     await waitFor(() => expect(screen.getAllByTestId("session-row").length).toBeGreaterThan(0));
     expect(banner().dataset.state).toBe("offline");
     expect(banner().dataset.code).toBe("SUPERVISOR_UNAVAILABLE");
+    expect(within(banner()).getByTestId("supervisor-holder-text")).toHaveTextContent(
+      `${HOLDER} is unreachable. Messages you send are queued here and delivered when it returns or when this machine takes over.`,
+    );
     expect(composer()).toBeDisabled();
     expect(screen.getAllByRole("button", { name: "Allow" })[0]).toBeDisabled();
     await act(async () => fireEvent.click(screen.getByTestId("supervisor-holder-retry")));
     expect(refreshHub).toHaveBeenCalledTimes(1);
     expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(LAYOUTS)("counts this machine's queued sends while the holder is unreachable and follows outbox changes (%s)", async (layout) => {
+    setHub(standbyHub({ holderView: UNREACHABLE }));
+    const transport = createFakeChatTransport();
+    transport.state.outbox = [outboxEntry("req-1"), outboxEntry("req-2"), outboxEntry("req-3", "failed")];
+    renderHost(layout, { chatClient: createSupervisorChatClient(transport) });
+    const outbox = await within(await screen.findByTestId("supervisor-holder-banner")).findByTestId("supervisor-holder-outbox");
+    expect(outbox).toHaveTextContent("2 messages are queued here.");
+    transport.state.outbox = [...transport.state.outbox, outboxEntry("req-4")];
+    await act(async () => transport.emit({ kind: "outboxChanged", machineId: "mach-fake", queued: 3, failed: 1 }));
+    await waitFor(() => expect(within(banner()).getByTestId("supervisor-holder-outbox")).toHaveTextContent("3 messages are queued here."));
+  });
+
+  it("reads no outbox and shows no count while the holder answers", async () => {
+    setHub(standbyHub());
+    const transport = createFakeChatTransport();
+    transport.state.outbox = [outboxEntry("req-1")];
+    renderHost("sidebar", { chatClient: createSupervisorChatClient(transport) });
+    expect(await screen.findAllByTestId("decision-card")).toHaveLength(2);
+    expect(banner().dataset.state).toBe("live");
+    expect(screen.queryByTestId("supervisor-holder-outbox")).toBeNull();
+    expect(transport.calls.filter((op) => op.op === "outboxList")).toHaveLength(0);
   });
 
   it("keeps the last panel read when a later read is refused because the holder is unreachable", async () => {

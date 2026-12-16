@@ -4172,7 +4172,7 @@ pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
             // Supervisor lease daemon routes (plan tasks 5 and 8). `GET supervisor/checkpoint`
             // is deliberately absent: the checkpoint carries tokens and this proxied route
             // forwards plaintext bodies, so it travels only over the paired end-to-end channel.
-            | ("POST", ["supervisor", "observe" | "move" | "release-to" | "fence" | "lane-lifecycle"])
+            | ("POST", ["supervisor", "observe" | "release-to" | "fence" | "lane-lifecycle"])
             // Remote vault leases (vaultRemoteLeaseV1). The machine authenticates the device and
             // checks its bound attach key; the grant is sealed to that key, so the relay only ever
             // carries ciphertext for the secret.
@@ -8351,7 +8351,7 @@ mod tests {
         assert!(!allowed_http_route(&Method::POST, "supervisor/prs"));
         assert!(allowed_http_route(&Method::GET, "supervisor/memory"));
         assert!(allowed_http_route(&Method::POST, "supervisor/memory"));
-        for route in ["observe", "move", "release-to", "fence", "lane-lifecycle"] {
+        for route in ["observe", "release-to", "fence", "lane-lifecycle"] {
             assert!(
                 allowed_http_route(&Method::POST, &format!("supervisor/{route}")),
                 "POST supervisor/{route} is a lease daemon route"

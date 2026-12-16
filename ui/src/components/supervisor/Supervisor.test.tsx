@@ -4,7 +4,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   adoptArchivedGoals,
   desktopUnifiedClient,
-  moveSupervisorHere,
   setSupervisorSnapshotForTest,
   useSupervisor,
   type SupervisorSnapshot,
@@ -71,17 +70,17 @@ const standbyHub = (over: Partial<SupervisorSnapshot["hub"]> = {}): SupervisorSn
   ...over,
 });
 
+// The removed manual move, built by concatenation so a search for it finds only real code.
+const MOVE_COMMAND = ["cmd", "supervisor", "move", "here"].join("_");
+const MOVE_LABEL = ["Move", "supervisor", "here"].join(" ");
+const MOVE_TEST_ID = ["supervisor", "move", "here"].join("-");
+
 describe("supervisor lease IPC", () => {
-  it("moves and adopts through the typed IPC commands and keeps the force payload", async () => {
+  it("adopts through the typed IPC command", async () => {
     ipc.invoke.mockImplementation(async (command: string) => {
-      if (command === "cmd_supervisor_move_here") {
-        throw { code: "SUPERVISOR_FORCE_REQUIRED", message: "holder unreachable", details: { holderLabel: "Studio", checkpointAt: 1_790_000_000, status: 409 } };
-      }
       if (command === "cmd_supervisor_adopt_archived") return { adopted: 1 };
       return undefined;
     });
-    await expect(moveSupervisorHere(false)).resolves.toEqual({ kind: "force-required", holderLabel: "Studio", checkpointAt: 1_790_000_000_000, message: "holder unreachable" });
-    expect(ipc.invoke).toHaveBeenCalledWith("cmd_supervisor_move_here", { force: false });
     await expect(adoptArchivedGoals(["old-1"])).resolves.toEqual({ kind: "ok", value: { adopted: 1 } });
     expect(ipc.invoke).toHaveBeenCalledWith("cmd_supervisor_adopt_archived", { goalIds: ["old-1"] });
   });
@@ -105,51 +104,15 @@ describe("supervisor lease IPC", () => {
       kind: "error", code: "INTERNAL_ERROR", message: "command cmd_supervisor_adopt_archived not found", status: null,
     });
   });
-
-  it("keeps a SUPERVISOR_STANDBY refusal of the move command a plain error by its code", async () => {
-    ipc.invoke.mockImplementation(async (command: string) => {
-      if (command === "cmd_supervisor_move_here") {
-        throw { code: "SUPERVISOR_STANDBY", message: "SUPERVISOR_FORCE_REQUIRED is not this", details: { holderMachineId: "studio", holderLabel: "Studio", status: 409 } };
-      }
-      return undefined;
-    });
-    await expect(moveSupervisorHere(true)).resolves.toEqual({ kind: "error", code: "SUPERVISOR_STANDBY", message: "SUPERVISOR_FORCE_REQUIRED is not this", status: 409 });
-    expect(ipc.invoke).toHaveBeenCalledWith("cmd_supervisor_move_here", { force: true });
-  });
 });
 
 describe("StandbyCard", () => {
-  it("says where the supervisor runs and moves it here instead of starting one", async () => {
-    const moveHere = vi.fn(async () => ({ kind: "ok" as const, moved: true }));
-    render(<StandbyCard hub={standbyHub()} here="This computer" moveHere={moveHere} />);
-    expect(screen.getByTestId("supervisor-standby-text").textContent).toBe("Supervisor runs on Studio. This computer is on standby.");
+  it("says where the supervisor runs and offers neither a move nor a second supervisor", () => {
+    render(<StandbyCard hub={standbyHub()} here="This computer" />);
+    expect(screen.getByTestId("supervisor-standby-text").textContent).toBe("Supervisor runs on Studio.");
     expect(screen.queryByRole("button", { name: "Turn on" })).toBeNull();
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Move supervisor here" }));
-    });
-    expect(moveHere).toHaveBeenCalledWith(false);
-  });
-
-  it("offers no move where this computer has no hub", () => {
-    render(<StandbyCard hub={standbyHub({ available: false })} here="This computer" moveHere={vi.fn()} />);
-    expect(screen.getByTestId("supervisor-standby-text")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Move supervisor here" })).toBeNull();
-  });
-
-  it("asks again before a forced move, showing what will be lost", async () => {
-    const checkpointAt = new Date(2026, 9, 31, 9, 30).getTime();
-    const moveHere = vi.fn(async (force: boolean) =>
-      force ? { kind: "ok" as const, moved: true } : { kind: "force-required" as const, holderLabel: "Studio", checkpointAt, message: "" });
-    render(<StandbyCard hub={standbyHub()} here="This computer" moveHere={moveHere} />);
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Move supervisor here" }));
-    });
-    expect(screen.getByTestId("supervisor-move-force-warning").textContent).toContain("Changes since 09:30 on Studio will be lost.");
-    expect(moveHere).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Move anyway" }));
-    });
-    expect(moveHere).toHaveBeenLastCalledWith(true);
+    expect(screen.queryByRole("button", { name: MOVE_LABEL })).toBeNull();
+    expect(screen.queryByTestId(MOVE_TEST_ID)).toBeNull();
   });
 
   it("lists archived goals with Adopt and the pairing and host-mapping notices", async () => {
@@ -182,7 +145,7 @@ describe("StandbyCard", () => {
   });
 
   it("shows no lease warnings on a standby whose optional fields are missing", () => {
-    render(<StandbyCard hub={standbyHub()} here="This computer" moveHere={vi.fn()} />);
+    render(<StandbyCard hub={standbyHub()} here="This computer" />);
     expect(screen.queryByTestId("supervisor-lease-notice")).toBeNull();
   });
 
@@ -191,6 +154,9 @@ describe("StandbyCard", () => {
     const notices = screen.getAllByTestId("supervisor-lease-notice");
     expect(notices.map((notice) => notice.dataset.kind)).toEqual(["observe-dropped", "promotion-blocked"]);
     expect(notices[0]?.textContent).toBe("This computer dropped 1 pane update because no paired supervisor took it.");
+    // A blocked takeover names the one manual path: the CLI on the machine that should take over.
+    expect(notices[1]?.textContent).toContain("this machine has no checkpoint; the lease records cp-9");
+    expect(notices[1]?.textContent).toContain('Run "ferryx hub move-here" on the machine that should take over.');
   });
 });
 
@@ -206,18 +172,16 @@ describe("SupervisorPanelHost supervisor lease", () => {
       />,
     );
 
-  it("shows standby with the move instead of the setup card on a computer without the lease", async () => {
-    const moveHere = vi.fn(async () => ({ kind: "ok" as const, moved: true }));
+  it("shows standby without a move instead of the setup card on a computer without the lease", async () => {
     act(() => {
       setSupervisorSnapshotForTest({ hub: standbyHub(), lanes: [], watched: [], actions: [] });
     });
-    host({ moveHere });
-    expect((await screen.findByTestId("supervisor-standby-text")).textContent).toBe("Supervisor runs on Studio. This computer is on standby.");
+    host();
+    expect((await screen.findByTestId("supervisor-standby-text")).textContent).toBe("Supervisor runs on Studio.");
     expect(screen.queryByRole("region", { name: "Supervisor setup" })).toBeNull();
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Move supervisor here" }));
-    });
-    expect(moveHere).toHaveBeenCalledWith(false);
+    expect(screen.queryByRole("button", { name: MOVE_LABEL })).toBeNull();
+    expect(screen.queryByTestId(MOVE_TEST_ID)).toBeNull();
+    expect(ipc.invoke.mock.calls.map(([command]) => command)).not.toContain(MOVE_COMMAND);
   });
 
   it("warns on the holder about hosts it cannot reach and keeps the panel", async () => {

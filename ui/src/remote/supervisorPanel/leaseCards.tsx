@@ -1,7 +1,7 @@
 // The supervisor lease on the remote panel: one standby card per computer that does not hold
-// the account supervisor lease (where it runs, "Move supervisor here", archived goals to adopt),
-// and the lease warnings of every other computer. Rendered above the shared PanelSurface on the
-// phone home and the wide sidebar; a standby never offers "Turn on".
+// the account supervisor lease (where it runs, archived goals to adopt), and the lease warnings
+// of every other computer. Rendered above the shared PanelSurface on the phone home and the wide
+// sidebar; a standby never offers "Turn on", and no surface moves the supervisor.
 import type { ReactNode } from "react";
 
 import { LeaseNotices, StandbyCard } from "../../components/supervisorPanel/LeaseStatus";
@@ -9,7 +9,7 @@ import { isStandbyRole, leaseNotices } from "../../lib/supervisorModel";
 import type { PhoneSupervisor } from "../home/usePhoneSupervisor";
 
 export function supervisorLeaseCards(
-  supervisor: Pick<PhoneSupervisor, "machines" | "host" | "moveHere" | "adoptArchived">,
+  supervisor: Pick<PhoneSupervisor, "machines" | "host" | "adoptArchived">,
   touch: boolean,
 ): ReactNode {
   const cards = supervisor.machines.flatMap((machine) => {
@@ -24,7 +24,6 @@ export function supervisorLeaseCards(
           here={machine.label}
           fallbackHolder={supervisor.host?.label ?? null}
           touch={touch}
-          moveHere={(force) => supervisor.moveHere(machine.machineId, force)}
           adoptArchived={async (goalIds) => {
             const result = await supervisor.adoptArchived(machine.machineId, goalIds);
             return result.kind === "ok" ? { kind: "ok" } : { kind: "error", message: result.message };

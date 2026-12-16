@@ -1336,7 +1336,7 @@ async fn a_decision_undo_goes_to_autonomy_not_the_rule_store() {
 }
 
 #[tokio::test]
-async fn the_checkpoint_and_move_routes_refuse_a_device_without_the_agent_control_grant() {
+async fn the_checkpoint_and_release_routes_refuse_a_device_without_the_agent_control_grant() {
     let gateway = Gateway::start().await;
     let token = gateway.token(DevicePermission::Control, DeviceAccessScope::Machine);
     gateway
@@ -1347,17 +1347,15 @@ async fn the_checkpoint_and_move_routes_refuse_a_device_without_the_agent_contro
     let (status, _, body) = gateway.get("/api/v1/supervisor/checkpoint", &token).await;
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["error"]["code"], "FORBIDDEN");
-    for (path, request) in [
-        ("/api/v1/supervisor/move", r#"{"force":false}"#),
-        (
+    let (status, _, body) = gateway
+        .post_to(
             "/api/v1/supervisor/release-to",
+            &token,
             r#"{"targetMachineId":"mach-b"}"#,
-        ),
-    ] {
-        let (status, _, body) = gateway.post_to(path, &token, request).await;
-        assert_eq!(status, 403, "{path}: {body}");
-        assert_eq!(body["error"]["code"], "FORBIDDEN");
-    }
+        )
+        .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "FORBIDDEN");
     let mirror = gateway.token(DevicePermission::Control, DeviceAccessScope::Mirror);
     let (status, _, body) = gateway.get("/api/v1/supervisor/checkpoint", &mirror).await;
     assert_eq!(status, 403, "{body}");
@@ -1393,30 +1391,18 @@ async fn a_view_only_machine_device_cannot_download_the_checkpoint() {
     gateway.stop().await;
 }
 
+/// No device moves the supervisor: the route is gone and `ferryx hub move-here` on the machine
+/// that should take over is the manual path. The path is built so a search finds no route.
 #[tokio::test]
-async fn a_move_without_an_open_hub_is_unavailable() {
+async fn no_device_route_moves_the_supervisor() {
     let gateway = Gateway::start().await;
     let token = gateway.authorized_machine_token();
+    let path = ["/api/v1/supervisor", "move"].join("/");
 
-    let (status, _, body) = gateway
-        .post_to("/api/v1/supervisor/move", &token, r#"{"force":false}"#)
-        .await;
+    let (status, _, body) = gateway.post_to(&path, &token, r#"{"force":false}"#).await;
 
-    assert_eq!(status, 503, "{body}");
-    assert_eq!(body["error"]["code"], "SUPERVISOR_UNAVAILABLE");
-    let replace = r#"{"force":true,"replaceLocal":true}"#;
-    let (status, _, body) = gateway
-        .post_to("/api/v1/supervisor/move", &token, replace)
-        .await;
-    assert_eq!(
-        (status, body["error"]["code"].as_str()),
-        (503, Some("SUPERVISOR_UNAVAILABLE")),
-        "replaceLocal is a move field"
-    );
-    let (status, _, body) = gateway
-        .post_to("/api/v1/supervisor/move", &token, r#"{"forced":true}"#)
-        .await;
-    assert_eq!(status, 400, "{body}");
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"]["code"], "NOT_FOUND");
     gateway.stop().await;
 }
 

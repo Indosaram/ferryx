@@ -148,7 +148,6 @@ const ROUTES: &[RouteEntry] = &[
     route("GET", "/api/v1/supervisor/prs", Device, "Pull-request lane (owner only)."),
     route("GET", "/api/v1/fleet/sessions", Device, "This computer's sessions in the fleet shape (owner only)."),
     route("POST", "/api/v1/supervisor/start", Device, "Start the stopped hub."),
-    route("POST", "/api/v1/supervisor/move", Device, "Move the supervisor to this machine."),
     route("POST", "/api/v1/supervisor/release-to", Device, "Release the supervisor to a move target."),
     route("GET", "/api/v1/supervisor/checkpoint", Device, "Newest supervisor checkpoint archive."),
     route("POST", "/api/v1/supervisor/adopt-archived", Device, "Adopt goals of an archived supervisor."),

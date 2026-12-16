@@ -11,12 +11,12 @@ import { applyPanelEvent } from '../../lib/supervisorPanel/model';
 import { legacyGoalsBySession } from '../../lib/supervisorPanel/legacyGoals';
 import { loadDesktopTranscriptPage, type TranscriptPageLoader } from '../../lib/supervisorPanel/transcript';
 import { useTranscript } from '../../lib/supervisorPanel/useTranscript';
-import { adoptArchivedGoals, desktopUnifiedClient, getLastPanelSnapshot, getLastUnifiedSupervisor, moveSupervisorHere, refreshSupervisor, rememberPanelSnapshot, useSupervisor } from '../../lib/supervisor';
+import { adoptArchivedGoals, desktopUnifiedClient, getLastPanelSnapshot, getLastUnifiedSupervisor, refreshSupervisor, rememberPanelSnapshot, useSupervisor } from '../../lib/supervisor';
 import { SupervisorCallButton } from '../supervisor/SupervisorCallButton';
 import { isStandbyRole } from '../../lib/supervisorModel';
-import type { SupervisorCallResult, SupervisorMoveResult, UnifiedSupervisorClient } from '../../lib/unifiedSupervisor';
+import type { SupervisorCallResult, UnifiedSupervisorClient } from '../../lib/unifiedSupervisor';
 import { getSupervisorPanel, getSupervisorPrs, listWorktrees, onSupervisorPanelEvent } from '../../lib/tauri';
-import { createSupervisorChatClient, desktopChatTransport } from '../../lib/supervisorChat';
+import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatClient } from '../../lib/supervisorChat';
 import type { PrLane } from '../../lib/supervisorPanel/contract';
 import type { WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
 import { DesktopSupervisorWorkspace } from './DesktopSupervisorWorkspace';
@@ -40,8 +40,7 @@ export type SupervisorPanelHostProps = {
   triagePortFor?: (input: { onChanged: () => void }) => SessionTriagePort | null;
   now?: () => number;
   loadTranscript?: TranscriptPageLoader;
-  /** The supervisor lease writes; the defaults are the daemon's move and adopt commands. */
-  moveHere?: (force: boolean) => Promise<SupervisorMoveResult>;
+  /** The supervisor lease write; the default is the daemon's adopt command. */
   adoptArchived?: (goalIds: readonly string[]) => Promise<SupervisorCallResult>;
   /** Reads the hub snapshot again (a standby's holder view with it); the default is the daemon's. */
   refreshHub?: () => Promise<void>;
@@ -61,6 +60,8 @@ export type SupervisorPanelHostProps = {
    * this to match `workspaceId` — the same gate the workspace runtime uses.
    */
   registeredWorkspaceId?: string | null;
+  /** Supervisor chat (tests); the default goes through this computer's daemon. */
+  chatClient?: SupervisorChatClient;
   /** Whether the supervisor panel is currently shown; defaults to sidebar visibility (true standalone). */
   visible?: boolean;
   /** Desktop dedicated Supervisor rail tab uses the full 2-column workspace layout; sidebar stays compact. */
@@ -115,6 +116,36 @@ export function watchClientHolderFailures(
   };
 }
 
+/**
+ * Sends queued in this machine's chat outbox while `enabled` (the holder is out of reach): read
+ * once, then again whenever an `outboxChanged` event says an outbox changed. Null while unknown.
+ */
+function useQueuedOutboxCount(client: SupervisorChatClient, enabled: boolean): number | null {
+  const [count, setCount] = useState<number | null>(null);
+  useEffect(() => {
+    if (!enabled) {
+      setCount(null);
+      return;
+    }
+    let disposed = false;
+    const read = () =>
+      void client.outboxList().then((result) => {
+        if (!disposed && result.ok) setCount(result.value.entries.filter((entry) => entry.state === 'queued').length);
+      });
+    read();
+    // The event may name another machine's outbox (a holder's frames are relayed here), so the
+    // count always comes from this machine's own list.
+    const stop = client.subscribe((event) => {
+      if (event.kind === 'outboxChanged') read();
+    });
+    return () => {
+      disposed = true;
+      stop();
+    };
+  }, [client, enabled]);
+  return count;
+}
+
 async function adoptResult(call: Promise<SupervisorCallResult>): Promise<LeaseAdoptResult> {
   const result = await call;
   return result.kind === 'ok' ? { kind: 'ok' } : { kind: 'error', message: result.message };
@@ -133,7 +164,6 @@ export function SupervisorPanelHost({
   triagePortFor = desktopSessionTriagePort,
   now = Date.now,
   loadTranscript = loadDesktopTranscriptPage,
-  moveHere = moveSupervisorHere,
   adoptArchived = adoptArchivedGoals,
   refreshHub = refreshSupervisor,
   unifiedClient: unifiedClientProp = desktopUnifiedClient,
@@ -145,6 +175,7 @@ export function SupervisorPanelHost({
   visible,
   layout = 'sidebar',
   trafficLightClearancePx = 0,
+  chatClient,
 }: SupervisorPanelHostProps) {
   const sidebarVisible = useContext(SidebarSupervisorVisibilityContext);
   const isVisible = visible ?? sidebarVisible;
@@ -153,7 +184,7 @@ export function SupervisorPanelHost({
   const [worktrees, setWorktrees] = useState<readonly WorktreeOnBranch[]>([]);
   const [tick, setTick] = useState(() => now());
   // Supervisor chat goes through this computer's daemon (`cmd_supervisor_chat`).
-  const chat = useMemo(() => ({ client: createSupervisorChatClient(desktopChatTransport()) }), []);
+  const chat = useMemo(() => ({ client: chatClient ?? createSupervisorChatClient(desktopChatTransport()) }), [chatClient]);
   // When the panel last heard from the supervisor, and whether the last read failed.
   const [heardAtMs, setHeardAtMs] = useState<number | null>(null);
   const [readError, setReadError] = useState<string | null>(null);
@@ -429,7 +460,9 @@ export function SupervisorPanelHost({
   const shownReadError = holderFailure ? null : readError;
   const standbyCard = isStandbyRole(hub.hub.role) && !holderShown;
   const adopt = (goalIds: readonly string[]) => adoptResult(adoptArchived(goalIds));
-  const lease = useStandbyLease(holder, moveHere, adopt);
+  const lease = useStandbyLease(adopt);
+  // While the holder is out of reach, sends wait in this machine's outbox; the banner counts them.
+  const outboxCount = useQueuedOutboxCount(chat.client, holderFailure !== null);
   const retry = useCallback(() => {
     void refreshHub();
     reload();
@@ -447,7 +480,8 @@ export function SupervisorPanelHost({
         onRetry={retry}
         lease={lease}
         variant={variant}
-        row={variant === 'card' ? { canMove: hub.hub.available, adoptable: hub.hub.adoptable ?? [] } : undefined}
+        row={variant === 'card' ? { adoptable: hub.hub.adoptable ?? [] } : undefined}
+        outboxCount={outboxCount}
       />
     ) : null;
   const call =
@@ -460,7 +494,6 @@ export function SupervisorPanelHost({
       <StandbyCard
         hub={hub.hub}
         here="This computer"
-        moveHere={moveHere}
         adoptArchived={adopt}
       />
     ) : undefined;
@@ -503,12 +536,11 @@ export function SupervisorPanelHost({
     >
       {standbyCard ? (
         // Another computer holds the account supervisor lease and this one cannot show it: it
-        // never offers to turn a second supervisor on, only to move the one there is.
+        // never offers to turn a second supervisor on, nor to move the one there is.
         <StandbyCard
           hub={hub.hub}
           here="This computer"
-          moveHere={moveHere}
-          adoptArchived={adopt}
+            adoptArchived={adopt}
         />
       ) : shownSnapshot ? (
         <div className="flex flex-col gap-3">

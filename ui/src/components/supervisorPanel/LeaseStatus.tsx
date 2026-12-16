@@ -1,67 +1,38 @@
 // The account supervisor lease in the panel: a computer that does not hold the lease is on
-// standby. It says where the supervisor runs and offers "Move supervisor here" (a forced move
-// shows its data-loss window and needs a second confirm), the pairing and host-mapping notices,
-// and the open goals of its archived pre-lease supervisor with Adopt. It never starts a second
-// supervisor. The lease warnings of a holder (hosts it cannot reach, ...) use `LeaseNotices`.
+// standby. It says where the supervisor runs, the pairing and host-mapping notices, and the open
+// goals of its archived pre-lease supervisor with Adopt. It never starts a second supervisor and
+// never moves it: `ferryx hub move-here` on the machine that should take over is the manual path.
+// The lease warnings of a holder (hosts it cannot reach, ...) use `LeaseNotices`.
 import { useState } from 'react';
 
 import { cn } from '../../lib/cn';
 import { leaseNotices, type SupervisorHubState } from '../../lib/supervisorModel';
-import { forceMoveWarning, type SupervisorMoveResult } from '../../lib/unifiedSupervisor';
 
 /** What an Adopt answers: the desktop IPC and the remote route both fit. */
 export type LeaseAdoptResult = { readonly kind: 'ok' } | { readonly kind: 'error'; readonly message: string };
 
-/** Local wall-clock time of the checkpoint a forced move would fall back to. */
-function clockLabel(ms: number): string {
-  const date = new Date(ms);
-  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
-}
+/** The one manual way to move the supervisor, named where a takeover is blocked. */
+export const MOVE_HERE_HINT = 'Run "ferryx hub move-here" on the machine that should take over.';
 
 const BUTTON =
   'inline-flex items-center justify-center rounded-md border border-input bg-secondary px-3 text-sm font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50';
 
-/** The lease buttons (Move here, Adopt, the force confirm) at desktop or touch size. */
+/** The lease buttons (Adopt) at desktop or touch size. */
 export function leaseButton(touch?: boolean): string {
   return cn(BUTTON, touch ? 'min-h-11' : 'min-h-8');
 }
 
-/** Move here and Adopt of a standby, with their pending states, the force warning and the last error. */
+/** Adopt of a standby, with its pending goals and the last error. */
 export type StandbyLease = {
-  readonly moving: boolean;
-  /** A move the holder refused without force: the data-loss window the second confirm shows. */
-  readonly forceWarning: string | null;
   readonly adopting: ReadonlySet<string>;
   readonly error: string | null;
-  readonly move: (force: boolean) => Promise<void>;
-  readonly cancelForce: () => void;
   readonly adopt: (goalId: string) => Promise<void>;
 };
 
-/** Runs `moveHere` and `adoptArchived` for a standby whose supervisor runs on `holder`. */
-export function useStandbyLease(
-  holder: string,
-  moveHere?: (force: boolean) => Promise<SupervisorMoveResult>,
-  adoptArchived?: (goalIds: readonly string[]) => Promise<LeaseAdoptResult>,
-): StandbyLease {
-  const [moving, setMoving] = useState(false);
-  const [forceWarning, setForceWarning] = useState<string | null>(null);
+/** Runs `adoptArchived` for a standby. */
+export function useStandbyLease(adoptArchived?: (goalIds: readonly string[]) => Promise<LeaseAdoptResult>): StandbyLease {
   const [adopting, setAdopting] = useState<ReadonlySet<string>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
-
-  const move = async (force: boolean) => {
-    if (!moveHere || moving) return;
-    setMoving(true);
-    setError(null);
-    const result = await moveHere(force);
-    setMoving(false);
-    if (result.kind === 'force-required') {
-      setForceWarning(forceMoveWarning(result, holder, clockLabel));
-      return;
-    }
-    setForceWarning(null);
-    if (result.kind === 'error') setError(`Could not move the supervisor: ${result.message}`);
-  };
 
   const adopt = async (goalId: string) => {
     if (!adoptArchived || adopting.has(goalId)) return;
@@ -76,30 +47,7 @@ export function useStandbyLease(
     if (result.kind === 'error') setError(`Could not adopt the goal: ${result.message}`);
   };
 
-  return { moving, forceWarning, adopting, error, move, cancelForce: () => setForceWarning(null), adopt };
-}
-
-/** The second confirm of a forced move, shown while the lease holds a force warning. */
-export function MoveForceConfirm({ lease, touch }: { lease: StandbyLease; touch?: boolean }) {
-  if (lease.forceWarning === null) return null;
-  const button = leaseButton(touch);
-  return (
-    <div
-      data-testid="supervisor-move-force"
-      role="alert"
-      className="flex flex-col gap-2 rounded-md border border-status-warning-border bg-status-warning-container p-2 text-status-warning-on"
-    >
-      <span data-testid="supervisor-move-force-warning">{lease.forceWarning}</span>
-      <div className="flex gap-2">
-        <button type="button" data-testid="supervisor-move-force-confirm" disabled={lease.moving} onClick={() => void lease.move(true)} className={button}>
-          Move anyway
-        </button>
-        <button type="button" data-testid="supervisor-move-force-cancel" disabled={lease.moving} onClick={lease.cancelForce} className={button}>
-          Cancel
-        </button>
-      </div>
-    </div>
-  );
+  return { adopting, error, adopt };
 }
 
 /** Lease warnings of one computer (`here` names it): unreachable hosts, dropped observations, a blocked takeover. */
@@ -120,6 +68,7 @@ export function LeaseNotices({ hub, here, touch }: { hub: SupervisorHubState; he
           )}
         >
           {notice.text}
+          {notice.kind === 'promotion-blocked' ? ` ${MOVE_HERE_HINT}` : null}
         </p>
       ))}
     </div>
@@ -132,8 +81,6 @@ export type StandbyCardProps = {
   here: string;
   /** The holder's name when the hub does not report one (the account host the surface knows). */
   fallbackHolder?: string | null;
-  /** Absent: no move is offered. */
-  moveHere?: (force: boolean) => Promise<SupervisorMoveResult>;
   /** Absent: the archived goals are listed without Adopt. */
   adoptArchived?: (goalIds: readonly string[]) => Promise<LeaseAdoptResult>;
   touch?: boolean;
@@ -141,10 +88,9 @@ export type StandbyCardProps = {
   machineId?: string;
 };
 
-export function StandbyCard({ hub, here, fallbackHolder, moveHere, adoptArchived, touch, machineId }: StandbyCardProps) {
+export function StandbyCard({ hub, here, fallbackHolder, adoptArchived, touch, machineId }: StandbyCardProps) {
   const holder = hub.holderLabel || fallbackHolder || hub.holderMachineId || 'another computer';
-  const lease = useStandbyLease(holder, moveHere, adoptArchived);
-  const { moving, forceWarning, adopting, error, move, adopt } = lease;
+  const { adopting, error, adopt } = useStandbyLease(adoptArchived);
 
   const text = touch ? 'text-sm' : 'text-xs';
   const button = leaseButton(touch);
@@ -158,21 +104,8 @@ export function StandbyCard({ hub, here, fallbackHolder, moveHere, adoptArchived
       className={cn('flex flex-col gap-2 rounded-xl border border-border bg-card p-3 leading-snug text-muted-foreground', text)}
     >
       <p data-testid="supervisor-standby-text" role="status" className="text-foreground">
-        Supervisor runs on {holder}. {here} is on standby.
+        {`Supervisor runs on ${holder}.`}
       </p>
-      {moveHere && hub.available && forceWarning === null ? (
-        <button
-          type="button"
-          data-testid="supervisor-move-here"
-          aria-busy={moving || undefined}
-          disabled={moving}
-          onClick={() => void move(false)}
-          className={cn(button, 'self-start')}
-        >
-          {moving ? 'Moving…' : 'Move supervisor here'}
-        </button>
-      ) : null}
-      <MoveForceConfirm lease={lease} touch={touch} />
       {hub.holderPaired === false ? (
         <p data-testid="supervisor-standby-unpaired">
           {here} is not paired to {holder}, so its sessions are not supervised yet.

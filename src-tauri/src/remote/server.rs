@@ -14788,12 +14788,6 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route("/api/v1/supervisor/start", post(supervisor_api::http_start))
         .route(
-            "/api/v1/supervisor/move",
-            post(supervisor_api::http_move).layer(axum::extract::DefaultBodyLimit::max(
-                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
-            )),
-        )
-        .route(
             "/api/v1/supervisor/release-to",
             post(supervisor_api::http_release_to).layer(axum::extract::DefaultBodyLimit::max(
                 crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,

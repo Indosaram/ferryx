@@ -2784,7 +2784,6 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         ipc::supervisor::cmd_agent_spawn,
         ipc::supervisor::cmd_agent_deliver,
         ipc::supervisor::cmd_agent_control_team,
-        ipc::supervisor::cmd_supervisor_move_here,
         ipc::supervisor::cmd_supervisor_setup_status,
         ipc::supervisor::cmd_supervisor_setup_run,
         ipc::supervisor::cmd_supervisor_adopt_all,

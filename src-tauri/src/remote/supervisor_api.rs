@@ -632,44 +632,6 @@ fn move_refusal(error: crate::supervisor_checkpoint::MoveError) -> Response {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct MoveBody {
-    #[serde(default)]
-    force: bool,
-    /// The owner's explicit consent to archive and replace a local supervisor with another
-    /// identity (`--replace-local`); without it that move is refused.
-    #[serde(default)]
-    replace_local: bool,
-}
-
-/// `POST /api/v1/supervisor/move` on the target machine: `{force, replaceLocal?}` ->
-/// `{moved}`. Only a machine Control device the agent-control policy admits may move the
-/// supervisor.
-pub(crate) async fn http_move(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    body: Result<Json<MoveBody>, axum::extract::rejection::JsonRejection>,
-) -> Response {
-    let device = match agent_control_service::http_device_async(&state, &headers, true).await {
-        Ok(device) => device,
-        Err(response) => return response,
-    };
-    let Ok(Json(body)) = body else {
-        return reference_chat_error(
-            ScopeErrorCode::InvalidRequest,
-            "the move body must be {force, replaceLocal?}",
-        );
-    };
-    let by = format!("remote:{}", device.id);
-    match crate::supervisor_move::move_here_installed(&state, body.force, body.replace_local, &by)
-        .await
-    {
-        Ok(moved) => no_store(serde_json::json!({ "moved": moved })),
-        Err(error) => move_refusal(error),
-    }
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct AdoptArchivedBody {
     /// The archived goals to adopt; missing or empty adopts every adoptable goal (`--all`).
     #[serde(default)]
