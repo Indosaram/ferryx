@@ -1,13 +1,14 @@
-//! Tauri IPC commands for opt-in agent MCP server registration (`crate::vault::mcp_register`).
+//! Tauri IPC commands for agent MCP server registration (`crate::vault::mcp_register`).
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::ipc::error::{IpcError, IpcErrorCode};
+#[cfg(feature = "desktop")]
+use crate::vault::mcp_register::AgentRegistrationStatus;
 use crate::vault::mcp_register::{
-    self, AgentRegistrationStatus, CliRunner, InstallMethod, McpAgent, McpRegisterError,
-    RegistrationState,
+    self, CliRunner, InstallMethod, McpAgent, McpRegisterError, RegistrationState,
 };
 
 /// Result returned by `cmd_vault_mcp_set`.
@@ -43,14 +44,18 @@ pub struct SetMcpRequest<'a> {
 }
 
 /// Core blocking handler for `cmd_vault_mcp_set`, injectable for isolated `TempDir` tests.
+///
+/// Disabling an agent also opts it out of automatic registration; enabling it opts it back in.
 pub fn set_agent_registration(
     request: &SetMcpRequest<'_>,
     cli_runner: &dyn CliRunner,
 ) -> Result<VaultMcpSetResult, IpcError> {
     let parsed = McpAgent::parse(request.agent).map_err(mcp_error_to_ipc)?;
+    let opt_out_path = mcp_register::opt_out_path(request.home_override);
     if request.enabled {
         let outcome = mcp_register::install(parsed, request.home_override, cli_runner)
             .map_err(mcp_error_to_ipc)?;
+        mcp_register::set_opted_out(&opt_out_path, parsed, false).map_err(mcp_error_to_ipc)?;
         Ok(VaultMcpSetResult {
             agent: parsed,
             enabled: true,
@@ -66,6 +71,7 @@ pub fn set_agent_registration(
     } else {
         let outcome =
             mcp_register::uninstall(parsed, request.home_override).map_err(mcp_error_to_ipc)?;
+        mcp_register::set_opted_out(&opt_out_path, parsed, true).map_err(mcp_error_to_ipc)?;
         let state = if outcome.preserved_user_entry {
             RegistrationState::UserModified
         } else {
@@ -227,5 +233,42 @@ mod tests {
         let disabled = set_agent_registration(&disable, &NoCliRunner).expect("disable");
         assert_eq!(disabled.state, RegistrationState::Disabled);
         assert!(disabled.backup_path.is_some());
+    }
+
+    #[test]
+    fn disabling_opts_the_agent_out_of_auto_registration_and_enabling_opts_it_back_in() {
+        let home = TempDir::new().expect("tempdir");
+        let opt_out = mcp_register::opt_out_path(Some(home.path()));
+        let set = |enabled| SetMcpRequest {
+            agent: "codex",
+            enabled,
+            home_override: Some(home.path()),
+        };
+        let opted_out = |agent: &str| {
+            mcp_register::list_registrations(Some(home.path()))
+                .expect("list")
+                .into_iter()
+                .find(|row| row.agent == agent)
+                .expect("row")
+                .auto_opted_out
+        };
+
+        set_agent_registration(&set(false), &NoCliRunner).expect("disable");
+        assert!(mcp_register::load_opted_out(&opt_out).contains(&McpAgent::Codex));
+        assert!(opted_out("codex"));
+        assert!(!opted_out("claude"));
+        let rows = mcp_register::list_registrations(Some(home.path())).expect("list");
+        let json = serde_json::to_value(&rows).expect("serialize");
+        let codex = json
+            .as_array()
+            .expect("array")
+            .iter()
+            .find(|row| row["agent"] == "codex")
+            .expect("codex row");
+        assert_eq!(codex["autoOptedOut"], true, "{codex}");
+
+        set_agent_registration(&set(true), &NoCliRunner).expect("enable");
+        assert!(mcp_register::load_opted_out(&opt_out).is_empty());
+        assert!(!opted_out("codex"));
     }
 }

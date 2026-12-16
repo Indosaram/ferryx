@@ -1,90 +1,53 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { VaultSyncHost } from "../../../lib/vault";
 import { VaultDevicesSection } from "./VaultDevicesSection";
 
 const vault = vi.hoisted(() => ({
   listVaultDevices: vi.fn(),
-  listVaultDeviceJoins: vi.fn(),
-  approveVaultDeviceJoin: vi.fn(),
   removeVaultDevice: vi.fn(),
+  getVaultSyncStatus: vi.fn(),
+  syncVaultNow: vi.fn(),
 }));
 
 vi.mock("../../../lib/vault", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../lib/vault")>()),
   listVaultDevices: vault.listVaultDevices,
-  listVaultDeviceJoins: vault.listVaultDeviceJoins,
-  approveVaultDeviceJoin: vault.approveVaultDeviceJoin,
   removeVaultDevice: vault.removeVaultDevice,
+  getVaultSyncStatus: vault.getVaultSyncStatus,
+  syncVaultNow: vault.syncVaultNow,
 }));
 
 const laptop = { deviceId: "dev-laptop", name: "MacBook" };
-const join = { deviceId: "dev-phone", name: "iPhone", sasCode: "412-908" };
+
+const studioHost: VaultSyncHost = {
+  hostId: "host-studio",
+  displayLabel: "Studio Mac",
+  online: true,
+  enrolled: true,
+  hostDeviceId: "dev-host-studio",
+  lastSyncAt: null,
+  lastError: null,
+};
+
+function host(overrides: Partial<VaultSyncHost> = {}): VaultSyncHost {
+  return { ...studioHost, ...overrides };
+}
+
+function syncStatus(hosts: Array<Partial<VaultSyncHost>>) {
+  return { hosts: hosts.map(host) };
+}
 
 describe("VaultDevicesSection", () => {
   beforeEach(() => {
     vi.resetAllMocks();
     vault.listVaultDevices.mockResolvedValue([laptop]);
-    vault.listVaultDeviceJoins.mockResolvedValue([join]);
-    vault.approveVaultDeviceJoin.mockResolvedValue({ deviceId: "dev-phone", name: "iPhone" });
     vault.removeVaultDevice.mockResolvedValue({ rotatedItems: [] });
+    vault.getVaultSyncStatus.mockResolvedValue(syncStatus([{ lastSyncAt: Date.now() - 5_000 }]));
+    vault.syncVaultNow.mockResolvedValue({ ok: true });
   });
   afterEach(cleanup);
-
-  it("shows the SAS the user has to compare", async () => {
-    render(<VaultDevicesSection />);
-    expect(await screen.findByTestId("vault-sas-code")).toHaveTextContent("412-908");
-  });
-
-  it("formats a raw six-digit SAS as two groups of three", async () => {
-    vault.listVaultDeviceJoins.mockResolvedValue([{ ...join, sasCode: "412908" }]);
-    render(<VaultDevicesSection />);
-    expect(await screen.findByTestId("vault-sas-code")).toHaveTextContent("412-908");
-  });
-
-  it("refuses to approve a join until both codes are confirmed and the code is entered", async () => {
-    render(<VaultDevicesSection />);
-    const approve = await screen.findByTestId("vault-join-approve");
-    expect(approve).toBeDisabled();
-    fireEvent.click(approve);
-    expect(vault.approveVaultDeviceJoin).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByTestId("vault-sas-confirm"));
-    expect(screen.getByTestId("vault-join-approve")).toBeDisabled();
-    fireEvent.change(screen.getByTestId("vault-sas-typed"), { target: { value: "412-908" } });
-    await vi.waitFor(() => expect(screen.getByTestId("vault-join-approve")).toBeEnabled());
-    fireEvent.click(screen.getByTestId("vault-join-approve"));
-    await vi.waitFor(() =>
-      expect(vault.approveVaultDeviceJoin).toHaveBeenCalledWith("dev-phone", "412-908"),
-    );
-  });
-
-  it("sends what the user typed, so a wrong code cannot be approved by echoing the display", async () => {
-    render(<VaultDevicesSection />);
-    fireEvent.change(await screen.findByTestId("vault-sas-typed"), {
-      target: { value: "000-000" },
-    });
-    fireEvent.click(screen.getByTestId("vault-sas-confirm"));
-    const approve = screen.getByTestId("vault-join-approve");
-    await vi.waitFor(() => expect(approve).toBeEnabled());
-    fireEvent.click(approve);
-    await vi.waitFor(() =>
-      expect(vault.approveVaultDeviceJoin).toHaveBeenCalledWith("dev-phone", "000-000"),
-    );
-  });
-
-  it("moves an approved join into the paired list", async () => {
-    render(<VaultDevicesSection />);
-    fireEvent.change(await screen.findByTestId("vault-sas-typed"), {
-      target: { value: "412-908" },
-    });
-    fireEvent.click(screen.getByTestId("vault-sas-confirm"));
-    const approve = screen.getByTestId("vault-join-approve");
-    await vi.waitFor(() => expect(approve).toBeEnabled());
-    fireEvent.click(approve);
-    await vi.waitFor(() => expect(screen.queryByTestId("vault-sas-code")).toBeNull());
-    expect(screen.getAllByTestId("vault-device-row")).toHaveLength(2);
-  });
 
   it("names the items to rotate when a device is removed", async () => {
     vault.removeVaultDevice.mockResolvedValue({
@@ -120,5 +83,100 @@ describe("VaultDevicesSection", () => {
     render(<VaultDevicesSection />);
     fireEvent.click(await screen.findByTestId("vault-device-remove"));
     expect(await screen.findByRole("alert")).toHaveTextContent("BROKER_BUSY");
+  });
+
+  it("no longer asks the owner to compare a join code", async () => {
+    render(<VaultDevicesSection />);
+    await screen.findByTestId("vault-device-row");
+    expect(screen.queryByTestId("vault-sas-code")).toBeNull();
+    expect(screen.queryByTestId("vault-sas-confirm")).toBeNull();
+    expect(screen.queryByTestId("vault-join-approve")).toBeNull();
+  });
+
+  it("shows a paired host as synced with a relative time", async () => {
+    render(<VaultDevicesSection />);
+    const state = await screen.findByTestId("vault-sync-host-state");
+    expect(state).toHaveTextContent(/^Synced just now$/);
+    expect(screen.getByTestId("vault-sync-host")).toHaveAttribute("data-state", "synced");
+  });
+
+  it("says an online host that has not enrolled yet is enrolling", async () => {
+    vault.getVaultSyncStatus.mockResolvedValue(syncStatus([{ enrolled: false, hostDeviceId: null }]));
+    render(<VaultDevicesSection />);
+    expect(await screen.findByTestId("vault-sync-host-state")).toHaveTextContent("Enrolling...");
+  });
+
+  it("says an unreachable host is offline rather than showing an error", async () => {
+    vault.getVaultSyncStatus.mockResolvedValue(syncStatus([{ online: false }]));
+    render(<VaultDevicesSection />);
+    expect(await screen.findByTestId("vault-sync-host-state")).toHaveTextContent("Offline");
+    expect(screen.getByTestId("vault-sync-host")).toHaveAttribute("data-state", "offline");
+  });
+
+  it("puts a host error code into plain words the owner can act on", async () => {
+    vault.getVaultSyncStatus.mockResolvedValue(syncStatus([{ lastError: "DEVICE_REMOVED" }]));
+    render(<VaultDevicesSection />);
+    expect(await screen.findByTestId("vault-sync-host-state")).toHaveTextContent(
+      "Sync stopped: this vault removed that machine's device.",
+    );
+  });
+
+  it("keeps an unexpected sync code as the code itself", async () => {
+    vault.getVaultSyncStatus.mockResolvedValue(syncStatus([{ lastError: "RELAY_UNREACHABLE" }]));
+    render(<VaultDevicesSection />);
+    expect(await screen.findByTestId("vault-sync-host-state")).toHaveTextContent("RELAY_UNREACHABLE");
+  });
+
+  it("says how to get a paired machine when there is none", async () => {
+    vault.getVaultSyncStatus.mockResolvedValue(syncStatus([]));
+    render(<VaultDevicesSection />);
+    expect(await screen.findByTestId("vault-sync-empty")).toHaveTextContent(
+      "No paired machines. Pair a machine in Settings > Remote and its vault joins automatically.",
+    );
+  });
+
+  it("syncs on demand and re-reads the host state afterwards", async () => {
+    render(<VaultDevicesSection />);
+    await screen.findByTestId("vault-sync-host-state");
+    vault.getVaultSyncStatus.mockResolvedValue(syncStatus([{ lastSyncAt: Date.now() - 5_000 }]));
+
+    fireEvent.click(screen.getByTestId("vault-sync-now"));
+
+    await vi.waitFor(() => expect(vault.syncVaultNow).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(vault.getVaultSyncStatus).toHaveBeenCalledTimes(2));
+  });
+
+  it("re-reads the host state every 10 seconds while the section is open", async () => {
+    // Time is the behavior here: the sync state is polled, not pushed.
+    let unmount: () => void = () => undefined;
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        unmount = render(<VaultDevicesSection />).unmount;
+      });
+      expect(vault.getVaultSyncStatus).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        vi.advanceTimersByTime(9_999);
+      });
+      expect(vault.getVaultSyncStatus).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(vault.getVaultSyncStatus).toHaveBeenCalledTimes(2);
+    } finally {
+      // Unmount under the fake clock so the section clears its own interval.
+      unmount();
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports a sync failure by its structured code and keeps the button usable", async () => {
+    vault.syncVaultNow.mockRejectedValue({ code: "VAULT_LOCKED", message: "broker is busy" });
+    render(<VaultDevicesSection />);
+    fireEvent.click(await screen.findByTestId("vault-sync-now"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("VAULT_LOCKED: broker is busy");
+    await vi.waitFor(() => expect(screen.getByTestId("vault-sync-now")).toBeEnabled());
   });
 });

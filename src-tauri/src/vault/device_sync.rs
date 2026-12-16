@@ -1,9 +1,11 @@
 //! Encrypted multi-device enrollment and sync (capability `vaultSyncV1`).
 //!
 //! The wire carries public keys and age ciphertext only. Private keys never leave a device's
-//! OS keystore and plaintext never enters a sync batch. Enrollment is presence-gated on the
-//! existing device and requires the user to compare a six-digit SAS on both screens. A device
-//! that is not approved in `Store::devices` cannot contribute items.
+//! OS keystore and plaintext never enters a sync batch. A device joins either through a
+//! presence-gated six-digit SAS comparison or, between paired machines, automatically over the
+//! machine channel (see `auto_sync`). Enrolled devices then share their device registry through
+//! signed introductions, so every machine seals to and accepts records from every other one. A
+//! device that is not approved in `Store::devices` cannot contribute items.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -18,6 +20,8 @@ mod types;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_auto;
+#[cfg(test)]
 mod tests_ipc;
 #[cfg(test)]
 mod tests_pack;
@@ -27,7 +31,9 @@ mod tests_removal;
 mod tests_sync;
 
 pub(crate) use enrollment::{
-    approve_device_join_with_sink, reject_device_join_with_sink, remove_device_with_sink,
+    apply_device_introduction_with_lock, approve_device_join_with_sink,
+    auto_enroll_device_with_lock, build_device_introduction, reject_device_join_with_sink,
+    remove_device_with_sink,
 };
 // Only the removal tests bind and read the principal index directly; production code reaches it
 // through `approve_device_join_with_sink` and `remove_device_with_sink`.
@@ -41,9 +47,9 @@ pub(crate) use types::normalize_sas;
 pub(crate) use types::AuditSink;
 pub use types::{
     compute_sas_code, device_principal, joiner_sas_code, DevicePubkeys, DeviceSyncError,
-    EnrollmentResult, MergeResult, PendingDeviceJoin, RemovalResult, SyncContext, SyncItemRecord,
-    VaultDeviceJoinV1, VaultSyncV1, MAX_DEVICES, MAX_SYNC_BATCH_BYTES, MAX_SYNC_ITEMS,
-    VAULT_SYNC_CAPABILITY,
+    EnrollmentResult, IntroducedDevice, IntroductionResult, MergeResult, PendingDeviceJoin,
+    RemovalResult, SyncContext, SyncItemRecord, VaultDeviceIntroV1, VaultDeviceJoinV1, VaultSyncV1,
+    MAX_DEVICES, MAX_SYNC_BATCH_BYTES, MAX_SYNC_ITEMS, VAULT_SYNC_CAPABILITY,
 };
 
 use types::{
@@ -220,7 +226,10 @@ pub(crate) fn pack_batches(
         }
         current.push(item);
     }
-    if !current.is_empty() {
+    if !current.is_empty() || batches.is_empty() {
+        // An empty vault still answers with one signed, empty batch: the batch signature is how a
+        // joiner learns and proves the sender's device id, so zero batches would make a vault
+        // with no items impossible to join.
         batches.push(VaultSyncV1 {
             sender_device_id: sender_device_id.clone(),
             batch_index: batches.len(),
@@ -420,6 +429,7 @@ pub fn apply_sync_batch_with_lock(
     }
     let initial_tracked_len = existing_ids.len();
     let mut written = 0;
+    let mut skipped = 0;
     for record in winners.values() {
         let id = parse_item_id(&record.id)?;
         let current = store.sync_blob(&id).map_err(|_| DeviceSyncError::Store)?;
@@ -430,23 +440,28 @@ pub fn apply_sync_batch_with_lock(
             }
         }
         let signature = decode_b64(&record.signature_b64)?;
-        store
-            .apply_sync_blob(
-                &id,
-                &SyncRecord {
-                    id: id.clone(),
-                    version: record.version,
-                    updated_at: record.updated_at,
-                    deleted: record.deleted,
-                    blob: decode_b64(&record.blob_b64)?,
-                    writer_device_id: record.writer_device_id.clone(),
-                    signature: signature.clone(),
-                },
-            )
-            .map_err(|error| match error {
-                StoreError::SyncUnauthenticated => DeviceSyncError::RecordUnauthenticated,
-                _ => DeviceSyncError::Store,
-            })?;
+        match store.apply_sync_blob(
+            &id,
+            &SyncRecord {
+                id: id.clone(),
+                version: record.version,
+                updated_at: record.updated_at,
+                deleted: record.deleted,
+                blob: decode_b64(&record.blob_b64)?,
+                writer_device_id: record.writer_device_id.clone(),
+                signature: signature.clone(),
+            },
+        ) {
+            Ok(()) => {}
+            // The writer is not an active device here (never introduced, or revoked) or its
+            // signature does not verify: the record is not accepted, and the rest of the batch
+            // still merges.
+            Err(StoreError::SyncUnauthenticated) => {
+                skipped += 1;
+                continue;
+            }
+            Err(_) => return Err(DeviceSyncError::Store),
+        }
         // Kept so this device can relay the record to a third device under its writer's
         // signature; the store itself remembers only the writer id.
         store
@@ -461,5 +476,5 @@ pub fn apply_sync_batch_with_lock(
     if written > 0 || existing_ids.len() != initial_tracked_len {
         save_existing_item_ids(store, &existing_ids)?;
     }
-    Ok(MergeResult { written })
+    Ok(MergeResult { written, skipped })
 }

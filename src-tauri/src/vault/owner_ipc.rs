@@ -22,10 +22,12 @@ use serde_json::{json, Value};
 use super::broker_host::VaultBrokerError;
 use super::cloud_secrets;
 use super::device_sync::{
-    apply_sync_batch, approve_device_join_with_sink, build_sync_batches, open_authorized_store,
-    pending_device_join, reject_device_join_with_sink, remove_device_with_sink,
-    request_device_join, AuditSink, DevicePubkeys, DeviceSyncError, PendingDeviceJoin, SyncContext,
-    VaultDeviceJoinV1, VaultSyncV1, MAX_SYNC_BATCH_BYTES,
+    apply_device_introduction_with_lock, apply_sync_batch, approve_device_join_with_sink,
+    auto_enroll_device_with_lock, build_device_introduction, build_sync_batches,
+    open_authorized_store, pending_device_join, reject_device_join_with_sink,
+    remove_device_with_sink, request_device_join, AuditSink, DevicePubkeys, DeviceSyncError,
+    PendingDeviceJoin, SyncContext, VaultDeviceIntroV1, VaultDeviceJoinV1, VaultSyncV1,
+    MAX_SYNC_BATCH_BYTES,
 };
 use super::joiner::{self, HttpSyncTransport, JoinError, SyncTransport};
 use super::joiner_cli;
@@ -213,13 +215,20 @@ pub async fn dispatch_with_presence(
     if is_broker_joiner_method(&method) {
         return dispatch_join_confirm(broker, paired_hosts.as_ref(), &method, &params).await;
     }
+    if let Some(result) =
+        super::auto_sync::try_dispatch(broker.home(), &method, paired_hosts.as_ref()).await
+    {
+        return result;
+    }
     if is_device_sync_method(&method) {
         let broker = Arc::clone(broker);
-        return tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             dispatch_device_sync(&broker, presence.as_ref(), &method, &params)
         })
         .await
         .map_err(|_| VaultBrokerError::Unavailable)?;
+        super::auto_sync::local_change();
+        return result;
     }
     if is_cloud_method(&method) {
         let broker = Arc::clone(broker);
@@ -255,6 +264,11 @@ pub async fn dispatch_with_presence(
     }
     let request = Envelope { id, method, params };
     let result = keyferryx_core::service::owner::dispatch_owner(broker, &request).await;
+    if result.is_ok() {
+        // Wakes the paired-machine sync; it pushes only when the local item set really changed,
+        // so a read-only op costs one metadata scan.
+        super::auto_sync::local_change();
+    }
     result.map_err(map_broker_error)
 }
 
@@ -278,7 +292,7 @@ async fn dispatch_local_joiner(method: &str, _params: &Value) -> OwnerResult {
 /// cross-process exclusion requires shared vault writer lock/coordination across all mutating
 /// callers (device.sync_apply, device.approve/remove/reject, CLI, etc.). That global lock is not
 /// implemented here; see report for exact caller coverage and gaps.
-fn join_confirm_lock() -> &'static Mutex<()> {
+pub(crate) fn join_confirm_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
 }
@@ -314,7 +328,7 @@ fn paired_host_error_to_join(err: paired_host_client::ClientError) -> OwnerError
     OwnerError::Ipc(IpcError::new(IpcErrorCode::from_code_str(mapped), message))
 }
 
-struct PairedHostSyncTransport {
+pub(crate) struct PairedHostSyncTransport {
     service: PairedHostService,
     host_id: String,
 }
@@ -328,7 +342,7 @@ impl std::fmt::Debug for PairedHostSyncTransport {
 }
 
 impl PairedHostSyncTransport {
-    fn new(service: PairedHostService, host_id: String) -> Self {
+    pub(crate) fn new(service: PairedHostService, host_id: String) -> Self {
         Self { service, host_id }
     }
 
@@ -356,6 +370,11 @@ impl PairedHostSyncTransport {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct SnapshotReply {
+    batches: Vec<VaultSyncV1>,
+}
+
 impl SyncTransport for PairedHostSyncTransport {
     fn snapshot<'a>(
         &'a self,
@@ -363,13 +382,16 @@ impl SyncTransport for PairedHostSyncTransport {
         Box<dyn std::future::Future<Output = Result<Vec<VaultSyncV1>, JoinError>> + Send + 'a>,
     > {
         Box::pin(async move {
-            self.request_json(
-                "GET",
-                "/api/v1/vault/sync/snapshot",
-                None,
-                super::joiner::SNAPSHOT_REPLY_MAX_BYTES,
-            )
-            .await
+            // The host answers `{ "batches": [...] }`, the same envelope `HttpSyncTransport` reads.
+            let reply: SnapshotReply = self
+                .request_json(
+                    "GET",
+                    "/api/v1/vault/sync/snapshot",
+                    None,
+                    super::joiner::SNAPSHOT_REPLY_MAX_BYTES,
+                )
+                .await?;
+            Ok(reply.batches)
         })
     }
 
@@ -621,6 +643,7 @@ fn is_device_sync_method(method: &str) -> bool {
     matches!(
         method,
         "device.list"
+            | "devices"
             | "devices.list"
             | "devices.pending_joins"
             | "device.join"
@@ -631,6 +654,8 @@ fn is_device_sync_method(method: &str) -> bool {
             | "devices.remove"
             | "device.sync_snapshot"
             | "device.sync_apply"
+            | "device.introduction"
+            | "device.introduce"
             | "browser_sync.seal_key"
             | "browser_sync.unseal_key"
     )
@@ -691,6 +716,24 @@ fn approval_params(params: &Value) -> Result<(&str, &str), VaultBrokerError> {
     Ok((join_id, sas_code))
 }
 
+/// Enrolls a device whose join arrived over the machine channel (`POST /api/v1/vault/join/auto`).
+///
+/// Deliberately not a `dispatch` method: the owner socket is reachable by every same-user process,
+/// while this path skips the code and presence prompt and must only be reached by a caller the
+/// remote gateway already authenticated with a machine `Control` grant.
+pub(crate) fn auto_enroll_paired_device(broker: &Broker, join: &VaultDeviceJoinV1) -> OwnerResult {
+    let home = broker.home();
+    let identity = load_identity(home)?;
+    let mut store = open_authorized_store(home, &identity)
+        .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::Store))?;
+    let sink = BrokerAuditSink::new(broker, &identity);
+    let lock = super::store_lock::acquire(home)
+        .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::Store))?;
+    auto_enroll_device_with_lock(&mut store, &sink, &identity, join, &lock)
+        .map_err(VaultBrokerError::DeviceSync)?;
+    Ok(json!({ "hostPubkeys": DevicePubkeys::from_identity(&identity) }))
+}
+
 fn dispatch_device_sync(
     broker: &Broker,
     presence: &dyn Presence,
@@ -730,7 +773,8 @@ fn dispatch_device_sync(
                 .collect();
             Ok(Value::Array(rows))
         }
-        "devices.list" => {
+        // `devices` is the bare verb the pinned `keyferryx vault devices` CLI sends.
+        "devices" | "devices.list" => {
             let devices = store
                 .list_devices()
                 .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::Store))?;
@@ -780,6 +824,24 @@ fn dispatch_device_sync(
             let merged = apply_sync_batch(home, &mut store, &owner_id, &batch)
                 .map_err(VaultBrokerError::DeviceSync)?;
             serde_json::to_value(merged)
+                .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::InvalidRecord).into())
+        }
+        "device.introduction" => {
+            let intro = build_device_introduction(&store, &identity)
+                .map_err(VaultBrokerError::DeviceSync)?;
+            serde_json::to_value(intro)
+                .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::InvalidRecord).into())
+        }
+        "device.introduce" => {
+            let intro: VaultDeviceIntroV1 = serde_json::from_value(params.clone())
+                .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::InvalidRecord))?;
+            let lock = super::store_lock::acquire(home)
+                .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::Store))?;
+            let applied = apply_device_introduction_with_lock(
+                &mut store, &sink, home, &identity, &intro, &lock,
+            )
+            .map_err(VaultBrokerError::DeviceSync)?;
+            serde_json::to_value(applied)
                 .map_err(|_| VaultBrokerError::DeviceSync(DeviceSyncError::InvalidRecord).into())
         }
         "browser_sync.seal_key" | "browser_sync.unseal_key" => {

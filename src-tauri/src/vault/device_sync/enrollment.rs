@@ -3,16 +3,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use keyferryx_core::audit::{Audit, Event, Record, WriterGuard};
-use keyferryx_core::identity::Identity;
+use keyferryx_core::identity::{DeviceId, Identity};
 use keyferryx_core::lease::{open_anchored, revoke_principal, sync_epoch_anchor};
 use keyferryx_core::store::{Device, Store, StoreError};
 
 use super::types::{
     compute_sas_code, decode_b64, device_principal, method_name, normalize_sas, now_seconds,
     parse_device_id, AuditSink, DevicePubkeys, DeviceSyncError, DirectAuditSink, EnrollmentResult,
-    PendingDeviceJoin, RemovalResult, SyncContext, VaultDeviceJoinV1, DEVICE_PRINCIPALS_KEY,
-    MAX_DEVICES, OWNER_PRINCIPAL, PENDING_JOIN_KEY,
+    IntroducedDevice, IntroductionResult, PendingDeviceJoin, RemovalResult, SyncContext,
+    VaultDeviceIntroV1, VaultDeviceJoinV1, DEVICE_PRINCIPALS_KEY, MAX_DEVICES, OWNER_PRINCIPAL,
+    PENDING_JOIN_KEY,
 };
 
 /// Device id -> principals issued to it. A device may hold several (one per capability mint);
@@ -289,32 +291,15 @@ pub(crate) fn approve_device_join_with_lock(
         return Err(DeviceSyncError::SasMismatch);
     }
     let devices = store.list_devices().map_err(|_| DeviceSyncError::Store)?;
-    if devices
-        .iter()
-        .filter(|entry| entry.revoked_at.is_none())
-        .count()
-        >= MAX_DEVICES
-    {
+    if active_count(&devices) >= MAX_DEVICES {
         return Err(DeviceSyncError::DeviceLimitReached);
     }
-    let device_id = parse_device_id(&pending.join.device_id)?;
-    let recipient: age::x25519::Recipient = pending
-        .join
-        .x25519_recipient
-        .parse()
-        .map_err(|_| DeviceSyncError::InvalidRecord)?;
-    let ed25519_pub = <[u8; 32]>::try_from(decode_b64(&pending.join.ed25519_pub_b64)?)
-        .map_err(|_| DeviceSyncError::InvalidRecord)?;
+    let keys = JoinKeys::decode(&pending.join)?;
     // Every fallible decode above runs before the first write, so a malformed join cannot leave a
     // half-enrolled device behind. A retry that finds the device already recorded with these keys
     // is the same approval arriving twice, not a second device.
-    if let Some(existing) = devices
-        .iter()
-        .find(|entry| entry.device_id == device_id && entry.revoked_at.is_none())
-    {
-        if existing.ed25519_pub == ed25519_pub
-            && existing.x25519_recipient.to_string() == recipient.to_string()
-        {
+    match keys.existing(&devices) {
+        Existing::SameKeys => {
             let batches = super::build_sync_batches_with_lock(store, context.identity, lock)?;
             clear_pending(store)?;
             return Ok(EnrollmentResult {
@@ -322,7 +307,8 @@ pub(crate) fn approve_device_join_with_lock(
                 batches,
             });
         }
-        return Err(DeviceSyncError::DeviceNotApproved);
+        Existing::Conflict => return Err(DeviceSyncError::DeviceNotApproved),
+        Existing::Absent => {}
     }
     let method = context
         .presence
@@ -331,33 +317,15 @@ pub(crate) fn approve_device_join_with_lock(
             context.presence_timeout,
         )
         .map_err(|_| DeviceSyncError::PresenceDenied)?;
-    let now = now_seconds();
-    store
-        .add_device(&Device {
-            device_id,
-            x25519_recipient: recipient.clone(),
-            ed25519_pub,
-            name: pending.join.name.clone(),
-            added_at: now,
-            revoked_at: None,
-        })
-        .map_err(|_| DeviceSyncError::Store)?;
-    bind_device_principal(
+    insert_enrolled_device(
         store,
-        &pending.join.device_id,
-        &device_principal(&pending.join.device_id),
+        sink,
+        context.identity,
+        devices,
+        &pending.join,
+        keys,
+        method_name(method),
     )?;
-
-    let mut recipients = active_recipients(devices, context.identity.recipient());
-    recipients.push(recipient);
-    store
-        .rekey(&recipients)
-        .map_err(|_| DeviceSyncError::Store)?;
-    sink.append(&owner_record(
-        Event::DeviceAdded,
-        pending.join.device_id,
-        Some(method_name(method).to_owned()),
-    ))?;
     let batches = super::build_sync_batches_with_lock(store, context.identity, lock)?;
     // Cleared last: until the device row, its principal binding, the rekey and the audit entry
     // have all landed, the join stays pending so the user can retry instead of re-enrolling.
@@ -366,6 +334,145 @@ pub(crate) fn approve_device_join_with_lock(
         sas_code: pending.sas_code,
         batches,
     })
+}
+
+/// Audit approver recorded for a device enrolled through machine pairing.
+pub(crate) const MACHINE_PAIRING_APPROVER: &str = "machine_pairing";
+
+/// Enrolls a device whose join arrived over an authenticated machine channel, with no code and
+/// no presence prompt.
+///
+/// The trust anchor is the machine pairing itself: the caller reached this host with a machine
+/// `Control` grant the owner approved when the machines were paired, which already lets it run
+/// commands here. Everything else matches the code-confirmed path: the keys are decoded before any
+/// write, a retry with the same keys is a no-op, a different key under a known id is refused, and
+/// the enrollment is recorded in the signed audit chain. A device the owner removed stays removed;
+/// pairing again never brings it back.
+///
+/// # Errors
+/// Returns [`DeviceSyncError::InvalidRecord`] for a malformed join or one naming this device,
+/// [`DeviceSyncError::DeviceNotApproved`] for a removed device or a key conflict,
+/// [`DeviceSyncError::DeviceLimitReached`] at the active device limit, and store/audit failures.
+pub(crate) fn auto_enroll_device_with_lock(
+    store: &mut Store<'_>,
+    sink: &dyn AuditSink,
+    identity: &Identity,
+    join: &VaultDeviceJoinV1,
+    _lock: &super::super::store_lock::VaultStoreLockGuard,
+) -> Result<(), DeviceSyncError> {
+    let keys = JoinKeys::decode(join)?;
+    if keys.device_id == identity.device_id() {
+        return Err(DeviceSyncError::InvalidRecord);
+    }
+    let devices = store.list_devices().map_err(|_| DeviceSyncError::Store)?;
+    if devices
+        .iter()
+        .any(|entry| entry.device_id == keys.device_id && entry.revoked_at.is_some())
+    {
+        return Err(DeviceSyncError::DeviceNotApproved);
+    }
+    match keys.existing(&devices) {
+        Existing::SameKeys => return Ok(()),
+        Existing::Conflict => return Err(DeviceSyncError::DeviceNotApproved),
+        Existing::Absent => {}
+    }
+    if active_count(&devices) >= MAX_DEVICES {
+        return Err(DeviceSyncError::DeviceLimitReached);
+    }
+    insert_enrolled_device(
+        store,
+        sink,
+        identity,
+        devices,
+        join,
+        keys,
+        MACHINE_PAIRING_APPROVER,
+    )
+}
+
+/// The public keys of a join request, decoded and checked before anything is written.
+struct JoinKeys {
+    device_id: DeviceId,
+    recipient: age::x25519::Recipient,
+    ed25519_pub: [u8; 32],
+}
+
+enum Existing {
+    Absent,
+    SameKeys,
+    Conflict,
+}
+
+impl JoinKeys {
+    fn decode(join: &VaultDeviceJoinV1) -> Result<Self, DeviceSyncError> {
+        Ok(Self {
+            device_id: parse_device_id(&join.device_id)?,
+            recipient: join
+                .x25519_recipient
+                .parse()
+                .map_err(|_| DeviceSyncError::InvalidRecord)?,
+            ed25519_pub: <[u8; 32]>::try_from(decode_b64(&join.ed25519_pub_b64)?)
+                .map_err(|_| DeviceSyncError::InvalidRecord)?,
+        })
+    }
+
+    /// How an active row with this device id relates to these keys.
+    fn existing(&self, devices: &[Device]) -> Existing {
+        match devices
+            .iter()
+            .find(|entry| entry.device_id == self.device_id && entry.revoked_at.is_none())
+        {
+            None => Existing::Absent,
+            Some(entry)
+                if entry.ed25519_pub == self.ed25519_pub
+                    && entry.x25519_recipient.to_string() == self.recipient.to_string() =>
+            {
+                Existing::SameKeys
+            }
+            Some(_) => Existing::Conflict,
+        }
+    }
+}
+
+fn active_count(devices: &[Device]) -> usize {
+    devices
+        .iter()
+        .filter(|entry| entry.revoked_at.is_none())
+        .count()
+}
+
+/// Writes the device row, binds its canonical principal, re-seals every live item to the grown
+/// device set and records the enrollment in the audit chain.
+fn insert_enrolled_device(
+    store: &mut Store<'_>,
+    sink: &dyn AuditSink,
+    identity: &Identity,
+    devices: Vec<Device>,
+    join: &VaultDeviceJoinV1,
+    keys: JoinKeys,
+    approver: &str,
+) -> Result<(), DeviceSyncError> {
+    store
+        .add_device(&Device {
+            device_id: keys.device_id,
+            x25519_recipient: keys.recipient.clone(),
+            ed25519_pub: keys.ed25519_pub,
+            name: join.name.clone(),
+            added_at: now_seconds(),
+            revoked_at: None,
+        })
+        .map_err(|_| DeviceSyncError::Store)?;
+    bind_device_principal(store, &join.device_id, &device_principal(&join.device_id))?;
+    let mut recipients = active_recipients(devices, identity.recipient());
+    recipients.push(keys.recipient);
+    store
+        .rekey(&recipients)
+        .map_err(|_| DeviceSyncError::Store)?;
+    sink.append(&owner_record(
+        Event::DeviceAdded,
+        join.device_id.clone(),
+        Some(approver.to_owned()),
+    ))
 }
 
 /// Presence-gated device removal: revokes leases bound to the device, marks it revoked,
@@ -423,6 +530,28 @@ pub(crate) fn remove_device_with_lock(
             context.presence_timeout,
         )
         .map_err(|_| DeviceSyncError::PresenceDenied)?;
+    revoke_device_row(
+        store,
+        sink,
+        context.home,
+        context.identity,
+        device,
+        method_name(method),
+    )
+}
+
+/// Revokes one active device row: its principals and their leases, the row itself, a rekey that
+/// drops its recipient, the audit entry and its principal binding. Shared by owner removal and by
+/// a revocation an enrolled peer introduced.
+fn revoke_device_row(
+    store: &mut Store<'_>,
+    sink: &dyn AuditSink,
+    home: &Path,
+    identity: &Identity,
+    device: Device,
+    approver: &str,
+) -> Result<RemovalResult, DeviceSyncError> {
+    let device_id = device.device_id.to_string();
     let rotated_items = match store.list() {
         Ok(summaries) => summaries
             .into_iter()
@@ -435,40 +564,199 @@ pub(crate) fn remove_device_with_lock(
         Err(StoreError::Integrity) => Vec::new(),
         Err(_) => return Err(DeviceSyncError::Store),
     };
-    let principals = device_principals(store, device_id)?;
-    let mut leases =
-        open_anchored(context.home, context.identity, store).map_err(|_| DeviceSyncError::Store)?;
+    let principals = device_principals(store, &device_id)?;
+    let mut leases = open_anchored(home, identity, store).map_err(|_| DeviceSyncError::Store)?;
     for principal in &principals {
         revoke_principal(&mut leases, principal).map_err(|_| DeviceSyncError::Store)?;
     }
     let epoch = leases.state_epoch();
     drop(leases);
     sync_epoch_anchor(store, epoch).map_err(|_| DeviceSyncError::Store)?;
-    let now = now_seconds();
     store
         .update_device(&Device {
-            revoked_at: Some(now),
+            revoked_at: Some(now_seconds()),
             ..device
         })
         .map_err(|_| DeviceSyncError::Store)?;
     let devices = store.list_devices().map_err(|_| DeviceSyncError::Store)?;
-    let recipients = active_recipients(devices, context.identity.recipient());
+    let recipients = active_recipients(devices, identity.recipient());
     store
         .rekey(&recipients)
         .map_err(|_| DeviceSyncError::Store)?;
     sink.append(&owner_record(
         Event::DeviceRevoked,
-        device_id.to_owned(),
-        Some(method_name(method).to_owned()),
+        device_id.clone(),
+        Some(approver.to_owned()),
     ))?;
     let mut bindings = load_device_principals(store)?;
-    if bindings.remove(device_id).is_some() {
+    if bindings.remove(&device_id).is_some() {
         save_device_principals(store, &bindings)?;
     }
     Ok(RemovalResult {
         rotated_items,
         revoked_principals: principals,
     })
+}
+
+/// This device's signed view of the device registry, for an enrolled peer.
+///
+/// Every row is listed, revoked ones included, so a removal made here reaches the peer. The local
+/// device is not listed: the peer enrolled it directly.
+///
+/// # Errors
+/// Returns [`DeviceSyncError::Store`] when the registry cannot be read.
+pub(crate) fn build_device_introduction(
+    store: &Store<'_>,
+    identity: &Identity,
+) -> Result<VaultDeviceIntroV1, DeviceSyncError> {
+    let own = identity.device_id();
+    let devices = store
+        .list_devices()
+        .map_err(|_| DeviceSyncError::Store)?
+        .into_iter()
+        .filter(|device| device.device_id != own)
+        .map(|device| IntroducedDevice {
+            device_id: device.device_id.to_string(),
+            x25519_recipient: device.x25519_recipient.to_string(),
+            ed25519_pub_b64: BASE64.encode(device.ed25519_pub),
+            name: device.name,
+            revoked: device.revoked_at.is_some(),
+        })
+        .collect();
+    let mut intro = VaultDeviceIntroV1 {
+        sender_device_id: own.to_string(),
+        devices,
+        signature_b64: String::new(),
+    };
+    intro.sign(identity)?;
+    Ok(intro)
+}
+
+/// Upper bound on rows one introduction may carry: every active slot plus a generous history of
+/// revoked rows. Larger is refused before anything is parsed further.
+const MAX_INTRODUCED_DEVICES: usize = MAX_DEVICES * 8;
+
+/// Applies an enrolled peer's signed device registry to this one.
+///
+/// The sender must be an active device here and the signature must verify against its enrolled
+/// key; that is the same trust a sync batch carries. Every row is decoded before the first write.
+/// Then, per row:
+///
+/// * unknown and active: enrolled here, so later writes are sealed to it and its records are
+///   accepted;
+/// * unknown and revoked: recorded as revoked, so a peer that has not heard of the removal yet
+///   cannot introduce it as active later;
+/// * active here, revoked by the peer: revoked here, with the same lease revocation and rekey as an
+///   owner removal;
+/// * revoked here: stays revoked whatever the peer says, because a local removal is final;
+/// * known with different keys: left alone.
+///
+/// Rows naming this device or the sender are ignored; both are managed by enrollment. New active
+/// rows stop at the device limit. After any addition every live item is re-sealed to the grown set,
+/// so items written before the introduction become readable on the new device too.
+///
+/// # Errors
+/// Returns [`DeviceSyncError::DeviceNotApproved`] for an unknown or revoked sender,
+/// [`DeviceSyncError::SignatureInvalid`] for a bad signature, [`DeviceSyncError::InvalidRecord`]
+/// for a malformed or oversized introduction, and store/audit failures.
+pub(crate) fn apply_device_introduction_with_lock(
+    store: &mut Store<'_>,
+    sink: &dyn AuditSink,
+    home: &Path,
+    identity: &Identity,
+    intro: &VaultDeviceIntroV1,
+    _lock: &super::super::store_lock::VaultStoreLockGuard,
+) -> Result<IntroductionResult, DeviceSyncError> {
+    let sender_id = parse_device_id(&intro.sender_device_id)?;
+    let sender = store
+        .get_device(sender_id)
+        .map_err(|_| DeviceSyncError::Store)?
+        .filter(|device| device.revoked_at.is_none())
+        .ok_or(DeviceSyncError::DeviceNotApproved)?;
+    intro.verify(&sender.ed25519_pub)?;
+    if intro.devices.len() > MAX_INTRODUCED_DEVICES {
+        return Err(DeviceSyncError::InvalidRecord);
+    }
+    let own = identity.device_id();
+    let mut rows = Vec::with_capacity(intro.devices.len());
+    for entry in &intro.devices {
+        let keys = JoinKeys {
+            device_id: parse_device_id(&entry.device_id)?,
+            recipient: entry
+                .x25519_recipient
+                .parse()
+                .map_err(|_| DeviceSyncError::InvalidRecord)?,
+            ed25519_pub: <[u8; 32]>::try_from(decode_b64(&entry.ed25519_pub_b64)?)
+                .map_err(|_| DeviceSyncError::InvalidRecord)?,
+        };
+        if keys.device_id != own && keys.device_id != sender_id {
+            rows.push((entry, keys));
+        }
+    }
+    let approver = format!("introduced_by:{}", intro.sender_device_id);
+    let mut result = IntroductionResult::default();
+    for (entry, keys) in rows {
+        let devices = store.list_devices().map_err(|_| DeviceSyncError::Store)?;
+        let active = active_count(&devices);
+        let local = devices
+            .into_iter()
+            .find(|device| device.device_id == keys.device_id);
+        match (local, entry.revoked) {
+            (Some(local), true) if local.revoked_at.is_none() => {
+                revoke_device_row(store, sink, home, identity, local, &approver)?;
+                result.revoked += 1;
+            }
+            (None, true) => {
+                store
+                    .add_device(&Device {
+                        device_id: keys.device_id,
+                        x25519_recipient: keys.recipient,
+                        ed25519_pub: keys.ed25519_pub,
+                        name: entry.name.clone(),
+                        added_at: now_seconds(),
+                        revoked_at: Some(now_seconds()),
+                    })
+                    .map_err(|_| DeviceSyncError::Store)?;
+            }
+            (None, false) if active < MAX_DEVICES => {
+                store
+                    .add_device(&Device {
+                        device_id: keys.device_id,
+                        x25519_recipient: keys.recipient,
+                        ed25519_pub: keys.ed25519_pub,
+                        name: entry.name.clone(),
+                        added_at: now_seconds(),
+                        revoked_at: None,
+                    })
+                    .map_err(|_| DeviceSyncError::Store)?;
+                bind_device_principal(
+                    store,
+                    &entry.device_id,
+                    &device_principal(&entry.device_id),
+                )?;
+                sink.append(&owner_record(
+                    Event::DeviceAdded,
+                    entry.device_id.clone(),
+                    Some(approver.clone()),
+                ))?;
+                result.added += 1;
+            }
+            _ => {}
+        }
+    }
+    if result.added > 0 {
+        let devices = store.list_devices().map_err(|_| DeviceSyncError::Store)?;
+        match store.rekey(&active_recipients(devices, identity.recipient())) {
+            Ok(()) => {}
+            // A row this device cannot open must not undo the registry change: later writes are
+            // already sealed to the new set, and the row's writer re-seals it on its next rekey.
+            Err(StoreError::Integrity) => {
+                tracing::warn!("vault rekey after a device introduction skipped an unreadable row");
+            }
+            Err(_) => return Err(DeviceSyncError::Store),
+        }
+    }
+    Ok(result)
 }
 
 fn active_recipients(

@@ -28,7 +28,8 @@ use super::machine_protocol::{decode_json, DecodeError, ErrorEnvelope, MachineEr
 use super::state::RemoteGatewayState;
 use super::workspace_api::{authorize_async, failure, response};
 use crate::vault::device_sync::{
-    normalize_sas, DeviceSyncError, VaultDeviceJoinV1, VaultSyncV1, MAX_SYNC_BATCH_BYTES,
+    normalize_sas, DeviceSyncError, VaultDeviceIntroV1, VaultDeviceJoinV1, VaultSyncV1,
+    MAX_SYNC_BATCH_BYTES,
 };
 use crate::vault::owner_ipc::OwnerError;
 use crate::vault::VaultBrokerError;
@@ -122,6 +123,75 @@ pub async fn join_approve(
     )
     .await
     {
+        Ok(result) => response(200, result),
+        Err(error) => sync_failure(error, &id),
+    }
+}
+
+/// `POST /api/v1/vault/join/auto`: enrolls the calling paired machine's vault device.
+///
+/// This is the enrollment that rides on machine pairing: the caller already holds a machine
+/// `Control` grant the owner approved when the two machines were paired, so no code is compared and
+/// no presence prompt runs (a headless host could not show one). The reply is the same
+/// `{hostPubkeys}` as [`join`]; the caller then pulls the snapshot and pushes its own items.
+pub async fn join_auto(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    if let Err(code) = authorize_async(&state, &headers).await {
+        return failure(&code, &id);
+    }
+    let request: VaultDeviceJoinV1 = match decode_json(&body, VAULT_JOIN_JSON_MAX_BYTES) {
+        Ok(request) => request,
+        Err(DecodeError::PayloadTooLarge) => return failure("PAYLOAD_TOO_LARGE", &id),
+        Err(DecodeError::InvalidRequest(_)) => return failure("INVALID_REQUEST", &id),
+    };
+    let vault = match state.vault_broker() {
+        Some(vault) => vault,
+        None => return sync_failure(OwnerError::Broker(VaultBrokerError::Unavailable), &id),
+    };
+    match vault.auto_enroll_paired_device(request).await {
+        Ok(result) => response(200, result),
+        Err(error) => sync_failure(error, &id),
+    }
+}
+
+/// Body cap for a device introduction: public keys and names for a bounded number of rows.
+pub const VAULT_INTRO_JSON_MAX_BYTES: usize = 128 * 1024;
+
+/// `GET /api/v1/vault/devices/introduction`: this host's signed device registry.
+pub async fn devices_introduction(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    if let Err(code) = authorize_async(&state, &headers).await {
+        return failure(&code, &id);
+    }
+    match owner_call(&state, "device.introduction", serde_json::json!({})).await {
+        Ok(result) => response(200, result),
+        Err(error) => sync_failure(error, &id),
+    }
+}
+
+/// `POST /api/v1/vault/devices/introduce`: applies an enrolled peer's signed device registry.
+pub async fn devices_introduce(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let id = uuid::Uuid::new_v4().to_string();
+    if let Err(code) = authorize_async(&state, &headers).await {
+        return failure(&code, &id);
+    }
+    let intro: VaultDeviceIntroV1 = match decode_json(&body, VAULT_INTRO_JSON_MAX_BYTES) {
+        Ok(intro) => intro,
+        Err(DecodeError::PayloadTooLarge) => return failure("PAYLOAD_TOO_LARGE", &id),
+        Err(DecodeError::InvalidRequest(_)) => return failure("INVALID_REQUEST", &id),
+    };
+    match owner_call(&state, "device.introduce", serde_json::json!(intro)).await {
         Ok(result) => response(200, result),
         Err(error) => sync_failure(error, &id),
     }

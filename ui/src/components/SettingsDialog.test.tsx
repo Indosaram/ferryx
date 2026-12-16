@@ -226,6 +226,7 @@ describe("SettingsDialog", () => {
     expect(screen.getByRole("button", { name: "Appearance" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Terminal" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Keyboard Shortcuts" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Vault" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Browser" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Notifications" })).toBeInTheDocument();
   });
@@ -235,6 +236,26 @@ describe("SettingsDialog", () => {
 
     expect(screen.getByTestId("settings-content")).not.toHaveClass("selectable");
     expect(screen.getByTestId("settings-content").closest(".selectable")).toBeNull();
+  });
+
+  it("navigates to the Vault section and renders the vault panels there", async () => {
+    render(<SettingsDialog open onClose={vi.fn()} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Vault" }));
+
+    expect(screen.getByRole("region", { name: "Vault" })).toBeInTheDocument();
+    expect(screen.getByRole("tablist", { name: "Vault sections" })).toBeInTheDocument();
+    // The first vault panel settles on its own, so the section is usable straight away.
+    expect(await screen.findByTestId("vault-secrets-empty")).toBeInTheDocument();
+  });
+
+  it("keeps the saved browser logins in the Browser section, not the vault", () => {
+    render(<SettingsDialog open onClose={vi.fn()} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Browser" }));
+
+    expect(screen.getByRole("region", { name: "Browser" })).toBeInTheDocument();
+    expect(screen.queryByRole("tablist", { name: "Vault sections" })).toBeNull();
   });
 
   it("persists confirm before closing a tab checkbox in General settings", () => {

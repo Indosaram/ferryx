@@ -14780,6 +14780,24 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             )),
         )
         .route(
+            "/api/v1/vault/join/auto",
+            post(super::vault_sync_api::join_auto).layer(axum::extract::DefaultBodyLimit::max(
+                super::vault_sync_api::VAULT_JOIN_JSON_MAX_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/vault/devices/introduction",
+            get(super::vault_sync_api::devices_introduction),
+        )
+        .route(
+            "/api/v1/vault/devices/introduce",
+            post(super::vault_sync_api::devices_introduce).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    super::vault_sync_api::VAULT_INTRO_JSON_MAX_BYTES,
+                ),
+            ),
+        )
+        .route(
             "/api/v1/vault/join/reject",
             post(super::vault_sync_api::join_reject),
         )
