@@ -48,7 +48,9 @@ impl ChatBackend for FakeHub {
                 format!("thread not found: {thread_id}"),
             ));
         }
-        let request_id = input.request_id.expect("a forwarded send names its requestId");
+        let request_id = input
+            .request_id
+            .expect("a forwarded send names its requestId");
         let mut runs = self.runs.lock().unwrap();
         let ran = runs.entry(request_id.clone()).or_default();
         let replayed = *ran > 0;
@@ -217,8 +219,17 @@ impl Fixture {
         self.holder.sent.load(Ordering::SeqCst)
     }
 
-    async fn send(&self, thread_id: &str, request_id: Option<&str>) -> Result<Value, RequestFailure> {
-        dispatch(&self.route(), send_turn(thread_id, request_id), ChatCaller::Owner).await
+    async fn send(
+        &self,
+        thread_id: &str,
+        request_id: Option<&str>,
+    ) -> Result<Value, RequestFailure> {
+        dispatch(
+            &self.route(),
+            send_turn(thread_id, request_id),
+            ChatCaller::Owner,
+        )
+        .await
     }
 
     async fn entries(&self) -> Vec<ferryx_hub::supervisor_chat::ops::OutboxEntry> {
@@ -252,14 +263,21 @@ fn op(raw: Value) -> ChatOp {
 #[tokio::test]
 async fn the_holder_runs_every_op_on_its_own_hub_as_the_caller() {
     let fixture = Fixture::holding();
-    dispatch(&fixture.route(), op(json!({"op": "listThreads"})), ChatCaller::Owner)
-        .await
-        .expect("listed");
+    dispatch(
+        &fixture.route(),
+        op(json!({"op": "listThreads"})),
+        ChatCaller::Owner,
+    )
+    .await
+    .expect("listed");
     let sent = fixture.send("thr-1", Some("req-1")).await.expect("sent");
     assert_eq!(sent["status"], "completed");
     assert_eq!(
         fixture.local.calls(),
-        vec![("listThreads", ChatCaller::Owner), ("sendTurn", ChatCaller::Owner)]
+        vec![
+            ("listThreads", ChatCaller::Owner),
+            ("sendTurn", ChatCaller::Owner)
+        ]
     );
     assert_eq!(fixture.local.runs_of("req-1"), 1);
     assert_eq!(fixture.sent(), 0, "the holder forwards nothing");
@@ -281,10 +299,17 @@ async fn a_standby_forwards_to_the_holder_without_touching_its_own_hub() {
     let request_id = sent["requestId"].as_str().expect("a generated requestId");
     assert!(!request_id.is_empty());
     assert_eq!(fixture.remote.runs_of(request_id), 1);
-    assert!(fixture.local.calls().is_empty(), "the standby's hub is never reached");
+    assert!(
+        fixture.local.calls().is_empty(),
+        "the standby's hub is never reached"
+    );
     let peer = ChatCaller::PeerMachine(THIS_MACHINE.to_owned());
     assert!(
-        fixture.remote.calls().iter().all(|(_, caller)| *caller == peer),
+        fixture
+            .remote
+            .calls()
+            .iter()
+            .all(|(_, caller)| *caller == peer),
         "the holder runs each op as this machine: {:?}",
         fixture.remote.calls()
     );
@@ -296,12 +321,20 @@ async fn a_standby_forwards_to_the_holder_without_touching_its_own_hub() {
 async fn memory_and_outbox_ops_stay_on_this_machine_on_every_role() {
     for fixture in [Fixture::standby(Link::Up), Fixture::holding()] {
         let route = fixture.route();
-        dispatch(&route, op(json!({"op": "queryMemories"})), ChatCaller::Owner)
-            .await
-            .expect("memory");
-        dispatch(&route, op(json!({"op": "forgetMemory", "memoryId": "m-1"})), ChatCaller::Owner)
-            .await
-            .expect("memory");
+        dispatch(
+            &route,
+            op(json!({"op": "queryMemories"})),
+            ChatCaller::Owner,
+        )
+        .await
+        .expect("memory");
+        dispatch(
+            &route,
+            op(json!({"op": "forgetMemory", "memoryId": "m-1"})),
+            ChatCaller::Owner,
+        )
+        .await
+        .expect("memory");
         let listed = dispatch(&route, op(json!({"op": "outboxList"})), ChatCaller::Owner)
             .await
             .expect("outbox");
@@ -338,9 +371,13 @@ async fn an_unreachable_holder_queues_a_send_and_refuses_everything_else() {
         })
     );
 
-    let read = dispatch(&fixture.route(), op(json!({"op": "listThreads"})), ChatCaller::Owner)
-        .await
-        .expect_err("a read needs the holder");
+    let read = dispatch(
+        &fixture.route(),
+        op(json!({"op": "listThreads"})),
+        ChatCaller::Owner,
+    )
+    .await
+    .expect_err("a read needs the holder");
     assert_eq!(read.code, "SUPERVISOR_UNAVAILABLE");
     assert_eq!(fixture.entries().await.len(), 1, "only a send is queued");
 }
@@ -369,7 +406,10 @@ async fn a_queued_send_is_forwarded_once_when_the_holder_returns() {
     assert!(matches!(first.as_slice(), [(id, Delivery::Waiting(_))] if id == "req-1"));
     let waiting = fixture.entries().await;
     assert_eq!(waiting[0].state, ops::OutboxState::Queued);
-    assert!(waiting[0].last_error.is_some(), "the entry says why it waits");
+    assert!(
+        waiting[0].last_error.is_some(),
+        "the entry says why it waits"
+    );
     assert_eq!(fixture.remote.runs_of("req-1"), 0);
 
     fixture.set_link(Link::Up);
@@ -388,20 +428,35 @@ async fn a_queued_send_is_forwarded_once_when_the_holder_returns() {
 
     let sent = fixture.sent();
     assert!(drain(&fixture.route()).await.expect("pass").is_empty());
-    assert_eq!(fixture.sent(), sent, "a delivered entry is never sent again");
+    assert_eq!(
+        fixture.sent(),
+        sent,
+        "a delivered entry is never sent again"
+    );
 }
 
 #[tokio::test]
 async fn a_lost_answer_is_resent_and_the_holder_runs_the_turn_once() {
     let fixture = Fixture::standby(Link::LoseNextAnswer);
     let answer = fixture.send("thr-1", Some("req-2")).await.expect("queued");
-    assert_eq!(answer["status"], "queued", "a lost answer is a transport failure");
-    assert_eq!(fixture.remote.runs_of("req-2"), 1, "the holder ran it before the answer was lost");
+    assert_eq!(
+        answer["status"], "queued",
+        "a lost answer is a transport failure"
+    );
+    assert_eq!(
+        fixture.remote.runs_of("req-2"),
+        1,
+        "the holder ran it before the answer was lost"
+    );
 
     let delivered = drain(&fixture.route()).await.expect("pass");
     assert_eq!(delivered, vec![("req-2".to_owned(), Delivery::Delivered)]);
     assert_eq!(fixture.sent(), 2, "the send went out again");
-    assert_eq!(fixture.remote.runs_of("req-2"), 1, "and the holder replayed it");
+    assert_eq!(
+        fixture.remote.runs_of("req-2"),
+        1,
+        "and the holder replayed it"
+    );
     assert!(fixture.entries().await.is_empty());
 }
 
@@ -422,7 +477,10 @@ async fn after_this_machine_becomes_the_holder_the_outbox_drains_locally() {
 #[tokio::test]
 async fn a_send_to_a_thread_the_holder_no_longer_has_fails_instead_of_looping() {
     let fixture = Fixture::standby(Link::Down);
-    fixture.send("thr-gone", Some("req-4")).await.expect("queued");
+    fixture
+        .send("thr-gone", Some("req-4"))
+        .await
+        .expect("queued");
     fixture.send("thr-2", Some("req-5")).await.expect("queued");
     fixture
         .remote
@@ -482,7 +540,10 @@ async fn a_refusal_from_the_holder_is_returned_and_names_the_update() {
         "{}",
         refused.message
     );
-    assert!(fixture.entries().await.is_empty(), "a refusal is never queued");
+    assert!(
+        fixture.entries().await.is_empty(),
+        "a refusal is never queued"
+    );
 }
 
 #[tokio::test]
@@ -493,7 +554,11 @@ async fn a_send_waits_behind_earlier_queued_sends_to_its_thread() {
 
     let behind = fixture.send("thr-1", Some("req-7")).await.expect("queued");
     assert_eq!(behind["status"], "queued");
-    assert_eq!(fixture.remote.runs_of("req-7"), 0, "not sent ahead of req-6");
+    assert_eq!(
+        fixture.remote.runs_of("req-7"),
+        0,
+        "not sent ahead of req-6"
+    );
     let other = fixture.send("thr-2", Some("req-8")).await.expect("sent");
     assert_eq!(other["status"], "completed");
 

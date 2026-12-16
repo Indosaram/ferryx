@@ -44,14 +44,20 @@ async fn a_queued_send_keeps_its_whole_input_for_the_resend() {
     let dir = tempfile::tempdir().expect("tempdir");
     let outbox = outbox_in(&dir);
     assert_eq!(
-        outbox.enqueue(record("req-1", "thr-1", "hi")).await.expect("queued"),
+        outbox
+            .enqueue(record("req-1", "thr-1", "hi"))
+            .await
+            .expect("queued"),
         Enqueued::Added(Counts {
             queued: 1,
             failed: 0
         })
     );
     assert_eq!(
-        outbox.enqueue(record("req-1", "thr-1", "hi")).await.expect("kept"),
+        outbox
+            .enqueue(record("req-1", "thr-1", "hi"))
+            .await
+            .expect("kept"),
         Enqueued::AlreadyQueued
     );
     let head = outbox.head().await.expect("read").expect("an entry");
@@ -134,12 +140,24 @@ async fn the_outbox_file_is_untouched_by_a_hub_dir_swap() {
 async fn settle_and_discard_change_only_the_named_entry() {
     let dir = tempfile::tempdir().expect("tempdir");
     let outbox = outbox_in(&dir);
-    outbox.enqueue(record("req-1", "thr-1", "a")).await.expect("queued");
-    outbox.enqueue(record("req-2", "thr-2", "b")).await.expect("queued");
+    outbox
+        .enqueue(record("req-1", "thr-1", "a"))
+        .await
+        .expect("queued");
+    outbox
+        .enqueue(record("req-2", "thr-2", "b"))
+        .await
+        .expect("queued");
 
-    let failed = Some((OutboxState::Failed, Some("thread not found: thr-1".to_owned())));
+    let failed = Some((
+        OutboxState::Failed,
+        Some("thread not found: thr-1".to_owned()),
+    ));
     assert_eq!(
-        outbox.settle("req-1", failed.clone()).await.expect("settled"),
+        outbox
+            .settle("req-1", failed.clone())
+            .await
+            .expect("settled"),
         Some(Counts {
             queued: 1,
             failed: 1
@@ -151,7 +169,11 @@ async fn settle_and_discard_change_only_the_named_entry() {
         "an unchanged entry is not written again"
     );
     assert_eq!(
-        outbox.head().await.expect("read").map(|record| record.entry.request_id),
+        outbox
+            .head()
+            .await
+            .expect("read")
+            .map(|record| record.entry.request_id),
         Some("req-2".to_owned()),
         "a failed entry is never delivered"
     );
@@ -163,7 +185,10 @@ async fn settle_and_discard_change_only_the_named_entry() {
             failed: 0
         })
     );
-    assert_eq!(outbox.settle("req-2", None).await.expect("removed"), Some(Counts::default()));
+    assert_eq!(
+        outbox.settle("req-2", None).await.expect("removed"),
+        Some(Counts::default())
+    );
     assert!(outbox.entries().await.expect("entries").is_empty());
 }
 
@@ -173,7 +198,10 @@ async fn the_outbox_file_is_owner_only() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().expect("tempdir");
     let outbox = outbox_in(&dir);
-    outbox.enqueue(record("req-1", "thr-1", "private")).await.expect("queued");
+    outbox
+        .enqueue(record("req-1", "thr-1", "private"))
+        .await
+        .expect("queued");
     let mode = std::fs::metadata(outbox.path())
         .expect("file")
         .permissions()

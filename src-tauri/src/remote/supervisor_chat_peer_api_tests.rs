@@ -26,7 +26,10 @@ impl Gateway {
             Some(root.path().join("data/config")),
             Some(root.path().join("data/auth")),
         );
-        daemon.remote_state().agent_control_policy.set_enabled(false);
+        daemon
+            .remote_state()
+            .agent_control_policy
+            .set_enabled(false);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -158,7 +161,10 @@ async fn a_device_without_the_account_machine_mark_is_refused() {
 
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["error"]["code"], "FORBIDDEN");
-    assert_eq!(body["error"]["details"]["refusal"], "agentControl", "{body}");
+    assert_eq!(
+        body["error"]["details"]["refusal"], "agentControl",
+        "{body}"
+    );
     gateway.stop().await;
 }
 

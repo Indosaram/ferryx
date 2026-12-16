@@ -307,7 +307,9 @@ fn path_in(data_dir: &Path) -> PathBuf {
 #[cfg(not(test))]
 pub(crate) fn daemon_outbox() -> Option<&'static Outbox> {
     static OUTBOX: std::sync::OnceLock<Option<Outbox>> = std::sync::OnceLock::new();
-    OUTBOX.get_or_init(|| daemon_path().map(Outbox::at)).as_ref()
+    OUTBOX
+        .get_or_init(|| daemon_path().map(Outbox::at))
+        .as_ref()
 }
 
 /// Under `cfg(test)` each test thread has its own outbox in a fresh temp dir, so a test that
@@ -456,7 +458,9 @@ async fn attempt(route: &ChatRoute<'_>, record: &Record) -> Result<Value, Reques
 
 /// One delivery pass: entries in order until the outbox is empty of queued sends or one could
 /// not be delivered now. Returns what happened to each entry it tried.
-pub(crate) async fn drain(route: &ChatRoute<'_>) -> Result<Vec<(String, Delivery)>, RequestFailure> {
+pub(crate) async fn drain(
+    route: &ChatRoute<'_>,
+) -> Result<Vec<(String, Delivery)>, RequestFailure> {
     let mut done = Vec::new();
     while let Some(record) = route.outbox.head().await? {
         let request_id = record.entry.request_id.clone();
