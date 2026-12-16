@@ -2362,6 +2362,14 @@ export async function buildHost({
   } else {
     // Real build dispatch
     if (hostName === "macbook") {
+      // An unsigned run would ship an ad-hoc daemon helper. TCC pins an ad-hoc daemon's grants to
+      // its cdhash, so every upgrade would lose them and add new rows; only a Developer ID keeps one
+      // identity across builds. An ad-hoc QA build passes "-" explicitly.
+      if (!hostConfig.signingIdentity) {
+        throw new Error(
+          `Host '${hostName}' has no signingIdentity; set a Developer ID or "-" for an explicit ad-hoc QA build`,
+        );
+      }
       mkdirSync(workspaceDir, { recursive: true });
       const isolatedSource = join(workspaceDir, "source");
       const isolatedGhostty = join(workspaceDir, "ghostty");
@@ -2723,7 +2731,7 @@ export async function buildHost({
       // and notarize the DMG from that final signed + stapled app.
       // The daemon helper bundle is assembled first so it is signed inside-out
       // and shipped inside the notarized app and the updater archive.
-      const macSigningIdentity = hostConfig.signingIdentity ?? "-";
+      const macSigningIdentity = hostConfig.signingIdentity;
       const outerEntitlements = join(workspaceDir, "outer-entitlements.plist");
       assembleDaemonHelper({ appPath, identity: macSigningIdentity, entitlements: outerEntitlements });
       const dmgDir = join(bundleDir, "dmg");
