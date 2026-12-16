@@ -22392,7 +22392,10 @@ mod ssh_grant_gateway_tests {
         let server = off_server(dir.path());
         let config_path = dir.path().join("remote-config.json");
         let saved_config = std::fs::read(&config_path).ok();
-        assert_eq!(server.remote_state.config.read().mode, RemoteNetworkMode::Off);
+        assert_eq!(
+            server.remote_state.config.read().mode,
+            RemoteNetworkMode::Off
+        );
 
         let address = start_grant_gateway(&server).await;
 
@@ -22511,6 +22514,9 @@ mod ssh_grant_gateway_tests {
             tokio::net::TcpStream::connect(grant).await.is_err(),
             "the grant listener's socket is closed"
         );
-        assert_eq!(server.remote_state.config.read().mode, RemoteNetworkMode::Off);
+        assert_eq!(
+            server.remote_state.config.read().mode,
+            RemoteNetworkMode::Off
+        );
     }
 }
