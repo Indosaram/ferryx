@@ -269,6 +269,22 @@ pub fn is_transient_recv_error(err: &std::io::Error) -> bool {
     )
 }
 
+/// Every address each STUN server name resolves to, in `names` order: the lookups run
+/// concurrently, and a name that fails or misses `deadline` yields an empty list. Callers pick the
+/// addresses (and families) they ask.
+pub async fn resolve_stun_names<S: AsRef<str> + Sync>(
+    names: &[S],
+    deadline: tokio::time::Instant,
+) -> Vec<Vec<SocketAddr>> {
+    let lookups = names.iter().map(|name| async move {
+        match tokio::time::timeout_at(deadline, tokio::net::lookup_host(name.as_ref())).await {
+            Ok(Ok(addrs)) => addrs.collect(),
+            _ => Vec::new(),
+        }
+    });
+    futures_util::future::join_all(lookups).await
+}
+
 /// IPv4 server-reflexive address of `socket` (the v1 path; IPv6 servers are skipped).
 pub async fn discover_public_endpoint(
     socket: &UdpSocket,

@@ -27,7 +27,8 @@ use super::direct::offer::{DirectConnectionOffer, DirectRole};
 use super::direct::punch::execute_nonce_punch;
 use super::direct::quic::create_quic_endpoint;
 use super::direct::stun::{
-    discover_public_endpoint, probe_nat_mapping, symmetric_nat_skip, NatClass, NAT_PROBE_TIMEOUT,
+    discover_public_endpoint, probe_nat_mapping, resolve_stun_names, symmetric_nat_skip, NatClass,
+    NAT_PROBE_TIMEOUT,
 };
 use super::direct_metrics::{DirectFailureReason, DirectSide};
 use super::direct_route::{DirectGuard, DirectRoutes, RETRY_BASE};
@@ -50,6 +51,8 @@ pub const DIRECT_SYMMETRIC_NAT_CODE: &str = "DIRECT_SYMMETRIC_NAT";
 /// Machine error code of an offer the host refused because its direct session pool is full.
 pub const DIRECT_CAPACITY_CODE: &str = "CAPACITY_EXCEEDED";
 pub const DEFAULT_STUN_SERVERS: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
+/// How long a STUN server name may take to resolve.
+const STUN_DNS_TIMEOUT: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum DirectConnectError {
@@ -123,14 +126,12 @@ impl NatDiagnosis {
 /// for its mapped address and compares the full `ip:port`. Ends within the DNS budget plus
 /// [`NAT_PROBE_TIMEOUT`]; `Err` only when no server name resolves to IPv4.
 pub async fn diagnose_nat() -> Result<NatDiagnosis, String> {
-    let lookups = DEFAULT_STUN_SERVERS.into_iter().map(|name| async move {
-        match tokio::time::timeout(Duration::from_millis(1500), tokio::net::lookup_host(name)).await
-        {
-            Ok(Ok(mut addrs)) => addrs.find(SocketAddr::is_ipv4),
-            _ => None,
-        }
-    });
-    let resolved: Vec<Option<SocketAddr>> = futures_util::future::join_all(lookups).await;
+    let deadline = tokio::time::Instant::now() + STUN_DNS_TIMEOUT;
+    let resolved: Vec<Option<SocketAddr>> = resolve_stun_names(&DEFAULT_STUN_SERVERS, deadline)
+        .await
+        .into_iter()
+        .map(|addrs| addrs.into_iter().find(SocketAddr::is_ipv4))
+        .collect();
     let servers: Vec<SocketAddr> = resolved.iter().flatten().copied().collect();
     if servers.is_empty() {
         return Err("no STUN server name resolved to an IPv4 address".to_owned());
@@ -430,16 +431,15 @@ async fn stun_servers() -> Vec<SocketAddr> {
     if let Ok(servers) = TEST_STUN_SERVERS.try_with(Clone::clone) {
         return servers;
     }
-    let mut out = Vec::new();
-    let lookups = DEFAULT_STUN_SERVERS.into_iter().map(|name| {
-        tokio::time::timeout(Duration::from_millis(1500), tokio::net::lookup_host(name))
-    });
-    for result in futures_util::future::join_all(lookups).await {
-        if let Ok(Ok(addrs)) = result {
-            out.extend(addrs.filter(SocketAddr::is_ipv4));
-        }
-    }
-    out
+    resolve_stun_names(
+        &DEFAULT_STUN_SERVERS,
+        tokio::time::Instant::now() + STUN_DNS_TIMEOUT,
+    )
+    .await
+    .into_iter()
+    .flatten()
+    .filter(SocketAddr::is_ipv4)
+    .collect()
 }
 
 async fn negotiate(
