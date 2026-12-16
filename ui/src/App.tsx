@@ -31,6 +31,7 @@ import { remoteHostStore, selectActiveHost, selectHostList } from "./state/remot
 import { pairedHostInventory } from "./lib/pairedHostInventory";
 import { WorktreeDeleteDialog } from "./components/WorktreeDeleteDialog";
 import { isSameWorktreePath } from "./components/sidebar/sidebarSupervisor";
+import { sidebarSyncStatus } from "./components/sidebar/sidebarSyncStatus";
 import { WorkspaceContextChip } from "./components/sidebar/WorkspaceContextChip";
 import { WorktreeDiskDialog } from "./components/WorktreeDiskDialog";
 import { AgentHistoryDialog } from "./components/AgentHistoryDialog";
@@ -1887,6 +1888,10 @@ function WorkspaceApp({
   const laneOwners = renderedLaneOwners(state);
   const laneOwnersRef = useRef(laneOwners);
   laneOwnersRef.current = laneOwners;
+  // Shown in the sidebar footer and published with the snapshot. Only the lane holder feeds it
+  // here; the account store's status joins as `account` where the desktop runs that store.
+  const laneHolderUnreachable = state.laneHolderUnreachable === true;
+  const sidebarSync = useMemo(() => sidebarSyncStatus({ laneHolderUnreachable }), [laneHolderUnreachable]);
   const handleLaneAction = useLaneActionHandler(activeProject.workspaceId, beginLaneLifecycle, cancelLaneLifecycle, laneOwners);
   useBrowserSessionHydration(state, activeProject.workspaceId);
 
@@ -7383,6 +7388,7 @@ function WorkspaceApp({
           ...(laneOrder ? { laneOrder } : {}),
           ...(laneLifecycles ? { laneLifecycles } : {}),
           ...(laneOwners ? { laneOwners } : {}),
+          ...(sidebarSync ? { syncStatus: sidebarSync } : {}),
         }}
       />
       <UnifiedAttentionView attention={unifiedAttention} projects={projects} activeWorkspaceId={activeProject.workspaceId}>
@@ -7439,6 +7445,7 @@ function WorkspaceApp({
               {...(laneOrder ? { laneOrder } : {})}
               {...(laneLifecycles ? { laneLifecycles } : {})}
               {...(laneOwners ? { laneOwners } : {})}
+              {...(sidebarSync ? { syncStatus: sidebarSync } : {})}
               onLaneAction={handleLaneAction}
               onRefreshLaneOrder={refreshLaneLifecycles}
               onSelectProject={handleExplicitSelectProject}

@@ -1,7 +1,8 @@
-import { act, cleanup, renderHook, waitFor, type RenderHookResult } from "@testing-library/react";
+import { act, cleanup, render, renderHook, screen, waitFor, type RenderHookResult } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { sidebarLiveState, type SidebarModel } from "../components/sidebar/sidebarModel";
+import { sidebarLiveState, type SidebarModel, type SidebarProjectNode } from "../components/sidebar/sidebarModel";
+import { SidebarView } from "../components/sidebar/SidebarView";
 import { laneLifecycleKey } from "../lib/sidebarPersistence";
 import type { SupervisorHttpResponse } from "./remoteSupervisor";
 import type { RemoteSessionInventory } from "./remoteSessionInventory";
@@ -372,6 +373,81 @@ describe("useRemoteSidebarModel", () => {
       ["m1", "Studio", "desktop"],
       ["m2", "Laptop", "inventory"],
     ]);
+  });
+
+  it("renders a snapshot that carries syncStatus, and one without it as before", async () => {
+    const withStatus = { ...published(4, "ferryx"), syncStatus: { reason: "holderUnreachable" as const } };
+    const a = fakeMachine(() => ({ "/api/v1/workspace/sidebar": json(200, { model: withStatus }) }));
+    const b = fakeMachine(() => ({ "/api/v1/workspace/sidebar": json(200, { model: published(4, "ferryx") }) }), { machineId: "m2", label: "Laptop" });
+    const { result } = renderHook(() => useRemoteSidebarModel({ machines: [a.machine, b.machine] }));
+    await waitFor(() => expect(result.current.every((section) => section.state === "ok")).toBe(true));
+
+    const [synced, plain] = result.current;
+    expect(synced?.model?.source).toBe("desktop");
+    expect(synced?.model?.syncStatus).toEqual({ reason: "holderUnreachable" });
+    expect(plain?.model).toEqual(published(4, "ferryx"));
+    const draw = (model: SidebarModel) => render(
+      <SidebarView model={model} live={sidebarLiveState(model, {}, "")} filter={{ query: "", onChange: () => undefined }}
+        actions={{ selectWorktree: () => undefined, toggleGroup: () => undefined }} />,
+    );
+    draw(synced!.model!);
+    expect(screen.getByTestId("sidebar-sync-status").textContent).toBe("Not synced: lane holder unreachable");
+    cleanup();
+    draw(plain!.model!);
+    expect(screen.queryByTestId("sidebar-sync-status")).toBeNull();
+    expect(screen.getByTestId("sidebar-status-footer")).toBeTruthy();
+    expect(screen.getAllByText("ferryx").length).toBeGreaterThan(0);
+  });
+
+  it("falls back to the inventory when a published syncStatus is malformed", async () => {
+    const malformed = { ...published(5, "ferryx"), syncStatus: "holderUnreachable" };
+    const m = fakeMachine(() => ({ ...inventoryRoutes, "/api/v1/workspace/sidebar": json(200, { model: malformed }) }));
+    const { result } = renderHook(() => useRemoteSidebarModel({ machines: [m.machine] }));
+    await waitFor(() => expect(result.current[0]?.state).toBe("ok"));
+    expect(result.current[0]?.model?.source).toBe("inventory");
+  });
+
+  it("in account mode shows a project once, under the machine that owns it", async () => {
+    const row = (workspaceId: string, path: string) => ({
+      key: `sidebar-worktree:${workspaceId}:${path}`, workspaceId, path, worktreeSlug: null,
+      lifecycleKey: laneLifecycleKey({ workspaceId, path, worktreeSlug: null }), lifecycle: "active" as const, pinnedTabs: [],
+      label: path.split("/").pop()!, hostLabel: null, stale: false, listingFailure: null,
+    });
+    const group = (groupId: string, members: SidebarProjectNode["members"], worktrees: ReturnType<typeof row>[]): SidebarProjectNode => ({
+      groupId, label: groupId, hostLabel: null, members, primaryWorkspaceId: members[0]!.workspaceId, status: null,
+      filterLabels: [groupId], worktreesEmptyHint: null, worktrees,
+    });
+    const snapshot = (projects: SidebarProjectNode[]): SidebarModel => ({ ...published(1, "unused"), projects, collapsedGroupIds: [] });
+    // Air lists Pro's project `x` (paired), the ferryx group holding Air's and Pro's checkouts, and
+    // a paired box with no account section of its own.
+    const air = snapshot([
+      group("ferryx", [{ workspaceId: "ferryx", kind: "local", machineId: null }, { workspaceId: "daemon:pro-ferryx", kind: "paired", machineId: "m-pro" }],
+        [row("ferryx", "/air/ferryx"), row("daemon:pro-ferryx", "/pro/ferryx")]),
+      group("daemon:pro-x", [{ workspaceId: "daemon:pro-x", kind: "paired", machineId: "m-pro" }], [row("daemon:pro-x", "/pro/x")]),
+      group("daemon:box-y", [{ workspaceId: "daemon:box-y", kind: "paired", machineId: "m-box" }], [row("daemon:box-y", "/box/y")]),
+    ]);
+    const pro = snapshot([
+      group("x", [{ workspaceId: "x", kind: "local", machineId: null }], [row("x", "/pro/x")]),
+      group("ferryx", [{ workspaceId: "ferryx", kind: "local", machineId: null }], [row("ferryx", "/pro/ferryx")]),
+    ]);
+    const airMachine = fakeMachine(() => ({ "/api/v1/workspace/sidebar": json(200, { model: air }) }), { machineId: "m-air", label: "Air" });
+    const proMachine = fakeMachine(() => ({ "/api/v1/workspace/sidebar": json(200, { model: pro }) }), { machineId: "m-pro", label: "Pro" });
+    const machines = [airMachine.machine, proMachine.machine];
+    const sections = (accountMode: boolean) => {
+      const { result } = renderHook(() => useRemoteSidebarModel({ machines, accountMode }));
+      return result;
+    };
+
+    const account = sections(true);
+    await waitFor(() => expect(account.current.every((section) => section.state === "ok")).toBe(true));
+    const listed = (index: number) => account.current[index]?.model?.projects.map((project) => [project.groupId, project.worktrees.map((node) => node.path)]);
+    expect(listed(0)).toEqual([["ferryx", ["/air/ferryx"]], ["daemon:box-y", ["/box/y"]]]);
+    expect(listed(1)).toEqual([["x", ["/pro/x"]], ["ferryx", ["/pro/ferryx"]]]);
+    expect(account.current[0]?.model?.projects[0]?.members.map((member) => member.workspaceId)).toEqual(["ferryx"]);
+
+    const direct = sections(false);
+    await waitFor(() => expect(direct.current.every((section) => section.state === "ok")).toBe(true));
+    expect(direct.current[0]?.model?.projects.map((project) => project.groupId)).toEqual(["ferryx", "daemon:pro-x", "daemon:box-y"]);
   });
 
   it("does not re-stamp a lane a later panel.lanes frame omitted onto refetches", async () => {

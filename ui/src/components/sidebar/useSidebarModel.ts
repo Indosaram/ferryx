@@ -18,6 +18,7 @@ import type { ActiveAgent, AgentState, Worktree } from "../../lib/types";
 import { remoteHostStore } from "../../state/remoteHostStore";
 import { worktreeListingFailureStore } from "../../state/worktreeListingFailures";
 import { buildSidebarModel } from "./sidebarModel";
+import type { SidebarSyncStatus } from "./sidebarSyncStatus";
 
 export function agentStatesByPath(agents: Iterable<readonly [string, Pick<ActiveAgent, "state">]>): Record<string, AgentState> {
   return Object.fromEntries([...agents].map(([path, agent]) => [path, agent.state]));
@@ -28,6 +29,8 @@ export type DesktopSidebarSource = {
   readonly activeProjectId: string | undefined;
   readonly worktrees: readonly Worktree[];
   readonly inactiveProjectWorktrees: Readonly<Record<string, Worktree[]>> | undefined;
+  /** Why the sidebar is not synced (`sidebarSyncStatus`); absent when it is. */
+  readonly syncStatus?: SidebarSyncStatus;
 };
 
 export type DesktopSidebarPersisted = {
@@ -48,7 +51,7 @@ export type DesktopSidebarPersisted = {
 
 /** Rows input (for drag-and-drop grouping) and the model, from the live desktop stores. */
 export function useSidebarModel(source: DesktopSidebarSource, persisted: DesktopSidebarPersisted) {
-  const { projects, activeProjectId, worktrees, inactiveProjectWorktrees } = source;
+  const { projects, activeProjectId, worktrees, inactiveProjectWorktrees, syncStatus } = source;
   const { hosts } = useSshHosts();
   const remoteState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
   const listingFailures = useSyncExternalStore(worktreeListingFailureStore.subscribe, worktreeListingFailureStore.getState);
@@ -90,6 +93,7 @@ export function useSidebarModel(source: DesktopSidebarSource, persisted: Desktop
     advancedFeatures,
     showWorktrees,
     listingFailures,
-  }), [advancedFeatures, collapsedGroupIds, laneLifecycles, laneOrder, laneOwners, listingFailures, rowsInput, showWorktrees, worktreeOrder]);
+    ...(syncStatus ? { syncStatus } : {}),
+  }), [advancedFeatures, collapsedGroupIds, laneLifecycles, laneOrder, laneOwners, listingFailures, rowsInput, showWorktrees, syncStatus, worktreeOrder]);
   return { model, rowsInput };
 }
