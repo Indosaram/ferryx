@@ -31,6 +31,14 @@ pub(crate) const SUPERVISOR_LANE_LIFECYCLE_CAPABILITY: &str = "supervisorLaneLif
 /// (`POST supervisor/peer/{read,converse,control}`).
 pub(crate) const SUPERVISOR_PEER_CAPABILITY: &str = "supervisorPeerV1";
 
+/// Capability of a holder that runs a standby's supervisor chat ops (`POST supervisor/peer/chat`,
+/// end-to-end only; `remote/supervisor_chat_peer_api.rs`).
+pub(crate) const SUPERVISOR_CHAT_PEER_CAPABILITY: &str = "supervisorChatPeerV1";
+
+/// Capability of a machine that serves one synced-memory exchange round on any lease role
+/// (`POST supervisor/peer/memory-sync`, end-to-end only; `remote/supervisor_memory_peer_api.rs`).
+pub(crate) const SUPERVISOR_MEMORY_SYNC_CAPABILITY: &str = "supervisorMemorySyncV1";
+
 #[path = "supervisor_peer_api.rs"]
 pub(crate) mod peer;
 
@@ -406,7 +414,9 @@ pub(crate) async fn http_adopt_all(
 
 /// The machine error envelope a shared supervisor service refusal answers with: its own HTTP
 /// status (400/403/404/409/503) and stable code.
-fn service_refusal(failure: &ferryx_hub::supervisor::request::RequestFailure) -> Response {
+pub(crate) fn service_refusal(
+    failure: &ferryx_hub::supervisor::request::RequestFailure,
+) -> Response {
     let status = StatusCode::from_u16(failure.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut details = serde_json::Map::new();
     if let Some((holder_machine_id, holder_label)) = &failure.holder {
@@ -419,7 +429,7 @@ fn service_refusal(failure: &ferryx_hub::supervisor::request::RequestFailure) ->
     machine_error_with_details(status, &failure.code, &failure.message, details)
 }
 
-fn no_store(value: serde_json::Value) -> Response {
+pub(crate) fn no_store(value: serde_json::Value) -> Response {
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, "no-store")],

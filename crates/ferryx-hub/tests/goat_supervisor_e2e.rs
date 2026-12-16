@@ -1,6 +1,6 @@
 //! End-to-end live TCP HTTP verification for the GOAT-inspired supervisor backbone:
 //! G1 (BYOK + BYO harness + RuntimeStamp) + G2 (multi-machine FTS5 memory & session sync)
-//! + G3 (unified Supervisor Chat API + built-in web UI).
+//! + G3 (unified Supervisor Chat API; the standalone `GET /supervisor` page is removed).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -38,7 +38,10 @@ fn json_body(http_response: &str) -> serde_json::Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_tcp_curl_end_to_end_goat_supervisor() {
     let pool = ferryx_hub::storage::memory().await.expect("open db");
-    let app = ferryx_hub::http::router(pool, PathBuf::from("/nonexistent"));
+    let memory = ferryx_hub::sync::MemoryStore::in_memory()
+        .await
+        .expect("open memory store");
+    let app = ferryx_hub::http::router(pool, memory, PathBuf::from("/nonexistent"));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind tcp");
     let addr = listener.local_addr().expect("local addr");
@@ -219,15 +222,10 @@ async fn live_tcp_curl_end_to_end_goat_supervisor() {
     let evts = json_body(&r8)["events"].as_array().cloned().unwrap_or_default();
     assert_eq!(evts.len(), 2);
 
-    // 8. Verify built-in Supervisor Chat Web UI at GET /supervisor
+    // 8. The standalone page is gone: GET /supervisor is 404.
     let r9 = run_curl(&[&format!("{base}/supervisor")]);
-    record(
-        "GET /supervisor (headers + first 400 bytes)",
-        &r9.chars().take(600).collect::<String>(),
-    );
-    assert!(r9.starts_with("HTTP/1.1 200"));
-    assert!(r9.contains("text/html"));
-    assert!(r9.contains("Ferryx Supervisor Chat"));
+    record("GET /supervisor", &r9);
+    assert!(r9.starts_with("HTTP/1.1 404"), "{r9}");
 
     if let Ok(path) = std::env::var("FERRYX_E2E_EVIDENCE_PATH") {
         if !path.trim().is_empty() {

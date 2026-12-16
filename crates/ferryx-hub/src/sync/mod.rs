@@ -66,7 +66,7 @@ pub struct SyncedMemory {
 }
 
 /// Input to create or update a local synced memory.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryWriteInput {
     pub memory_id: Option<String>,
@@ -80,7 +80,7 @@ pub struct MemoryWriteInput {
 }
 
 /// Query filter for listing or FTS5-searching synced memories.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryQuery {
     pub scope: Option<String>,
@@ -101,6 +101,84 @@ pub struct MemoryMergeResult {
     pub skipped: usize,
     pub rejected_secrets: usize,
     pub max_revision: i64,
+}
+
+/// A machine's synced-memory store: its own SQLite file, outside `hub.sqlite` and the
+/// checkpoint, opened by the daemon on every lease role (plan rev 4, IS-9). Every memory function
+/// takes it; session events stay on the hub pool.
+///
+/// Owning lane: lane 4 (own migration set, `open`, `import_from_hub`, the exchange). Task 1
+/// froze the public API below; [`MemoryStore::from_hub_pool`] is transitional (PR #66 behaviour,
+/// the hub database's own `synced_memories`) and is removed at integration, never by a lane.
+#[derive(Debug, Clone)]
+pub struct MemoryStore {
+    pool: SqlitePool,
+}
+
+impl MemoryStore {
+    /// Opens (creating) the store at `path` and applies its own migrations.
+    pub async fn open(path: &std::path::Path) -> Result<Self> {
+        let _ = path;
+        Err(HubError::NotImplemented("MemoryStore::open (lane 4)".into()))
+    }
+
+    /// A store that lives only as long as the value (tests).
+    pub async fn in_memory() -> Result<Self> {
+        Ok(Self {
+            pool: crate::storage::memory().await?,
+        })
+    }
+
+    /// The hub database's own memory tables, as PR #66 kept them. Transitional.
+    pub fn from_hub_pool(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+}
+
+/// One exchange round a requester sends: rows it pushes and where its pull resumes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryExchangeRequest {
+    pub from_machine_id: String,
+    pub pushed: Vec<SyncedMemory>,
+    /// The responder's local revision the requester already pulled through.
+    pub pull_since: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// The responder's answer: what it merged from `pushed`, and one page of its own rows newer than
+/// `pullSince` (`rowsThrough` is the revision the page covers; `more` asks for another round).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryExchangeResponse {
+    pub applied: usize,
+    pub skipped: usize,
+    pub rejected_secrets: usize,
+    pub rows: Vec<SyncedMemory>,
+    pub rows_through: i64,
+    pub more: bool,
+}
+
+/// Serves one exchange round on the responder (the holder, or any role for a requester that
+/// just lost the lease). Lane 4.
+pub async fn apply_exchange(
+    store: &MemoryStore,
+    request: MemoryExchangeRequest,
+) -> Result<MemoryExchangeResponse> {
+    let _ = (store, request);
+    Err(HubError::NotImplemented("sync::apply_exchange (lane 4)".into()))
+}
+
+/// Moves any rows left in `hub.sqlite`'s `synced_memories` into `store` (merge first, then
+/// delete there). Lane 4.
+pub async fn import_from_hub(hub_pool: &SqlitePool, store: &MemoryStore) -> Result<MemoryMergeResult> {
+    let _ = (hub_pool, store);
+    Err(HubError::NotImplemented("sync::import_from_hub (lane 4)".into()))
 }
 
 /// One append-only synced session/thread event.
@@ -240,7 +318,8 @@ async fn upsert_fts(
 
 /// Writes or updates a local scoped memory. Rejects secrets and preserves user-edited memories
 /// against automated overwrites.
-pub async fn put_memory(pool: &SqlitePool, input: MemoryWriteInput) -> Result<SyncedMemory> {
+pub async fn put_memory(store: &MemoryStore, input: MemoryWriteInput) -> Result<SyncedMemory> {
+    let pool = store.pool();
     let content = input.content.trim();
     if content.is_empty() {
         return Err(HubError::message("memory content must not be empty"));
@@ -338,12 +417,13 @@ pub async fn put_memory(pool: &SqlitePool, input: MemoryWriteInput) -> Result<Sy
     upsert_fts(&mut tx, &memory_id, content, false).await?;
     tx.commit().await?;
 
-    get_memory(pool, &memory_id)
+    get_memory(store, &memory_id)
         .await?
         .ok_or_else(|| HubError::message("saved memory could not be read back"))
 }
 
-pub async fn get_memory(pool: &SqlitePool, memory_id: &str) -> Result<Option<SyncedMemory>> {
+pub async fn get_memory(store: &MemoryStore, memory_id: &str) -> Result<Option<SyncedMemory>> {
+    let pool = store.pool();
     let row: Option<MemoryRow> = sqlx::query_as(
         "SELECT memory_id, scope, project_binding, thread_id, content, origin_host_id,
                 edited_by_user, deleted, revision, content_sha256, updated_at
@@ -358,10 +438,11 @@ pub async fn get_memory(pool: &SqlitePool, memory_id: &str) -> Result<Option<Syn
 
 /// Tombstones a memory so paired machines propagate the forget operation.
 pub async fn forget_memory(
-    pool: &SqlitePool,
+    store: &MemoryStore,
     memory_id: &str,
     origin_host_id: &str,
 ) -> Result<bool> {
+    let pool = store.pool();
     let mut tx = pool.begin_write().await?;
     let rev = next_memory_revision(&mut tx).await?;
     let now = now_rfc3339();
@@ -384,7 +465,8 @@ pub async fn forget_memory(
 }
 
 /// Lists or FTS5-searches synced memories across scopes and optional revision cursor.
-pub async fn query_memories(pool: &SqlitePool, query: &MemoryQuery) -> Result<Vec<SyncedMemory>> {
+pub async fn query_memories(store: &MemoryStore, query: &MemoryQuery) -> Result<Vec<SyncedMemory>> {
+    let pool = store.pool();
     let limit = query.limit.unwrap_or(50).clamp(1, 500) as i64;
     let scope_filter = match query.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => Some(MemoryScope::parse(raw)?.as_str().to_owned()),
@@ -467,10 +549,11 @@ pub async fn query_memories(pool: &SqlitePool, query: &MemoryQuery) -> Result<Ve
 /// Fetches relevant active memories (`all_projects` + matching `project_binding`) for prompt
 /// injection into a supervisor chat turn.
 pub async fn recall_for_turn(
-    pool: &SqlitePool,
+    store: &MemoryStore,
     project_binding: Option<&str>,
     limit: usize,
 ) -> Result<Vec<SyncedMemory>> {
+    let pool = store.pool();
     let limit = limit.clamp(1, 32) as i64;
     let rows: Vec<MemoryRow> = match project_binding.map(str::trim).filter(|s| !s.is_empty()) {
         Some(binding) => {
@@ -508,10 +591,11 @@ pub async fn recall_for_turn(
 /// Idempotently merges remote memory deltas from a paired machine, enforcing secret blocking and
 /// user-edit precedence.
 pub async fn merge_memories(
-    pool: &SqlitePool,
+    store: &MemoryStore,
     peer_host_id: &str,
     incoming: &[SyncedMemory],
 ) -> Result<MemoryMergeResult> {
+    let pool = store.pool();
     let peer = peer_host_id.trim();
     if peer.is_empty() {
         return Err(HubError::message("peerHostId must not be empty"));
@@ -863,7 +947,7 @@ mod tests {
 
     #[tokio::test]
     async fn scoped_fts5_search_secret_block_and_user_edit_precedence() {
-        let pool = crate::storage::memory().await.unwrap();
+        let pool = MemoryStore::in_memory().await.unwrap();
 
         // Secret must be blocked.
         let secret_err = put_memory(
@@ -932,10 +1016,12 @@ mod tests {
     async fn multi_machine_memory_and_session_sync_converge_idempotently() {
         let host_a = crate::storage::memory().await.unwrap();
         let host_b = crate::storage::memory().await.unwrap();
+        let memory_a = MemoryStore::in_memory().await.unwrap();
+        let memory_b = MemoryStore::in_memory().await.unwrap();
 
         // Host A creates a user-edited memory and a session event + child thread event.
         let m1 = put_memory(
-            &host_a,
+            &memory_a,
             MemoryWriteInput {
                 memory_id: Some("mem-pref".into()),
                 scope: MemoryScope::AllProjects,
@@ -980,20 +1066,20 @@ mod tests {
         .unwrap();
 
         // Host B merges Host A's deltas twice -> idempotent.
-        let res1 = merge_memories(&host_b, "host-a", std::slice::from_ref(&m1))
+        let res1 = merge_memories(&memory_b, "host-a", std::slice::from_ref(&m1))
             .await
             .unwrap();
         assert_eq!(res1.applied, 1);
-        let res2 = merge_memories(&host_b, "host-a", std::slice::from_ref(&m1))
+        let res2 = merge_memories(&memory_b, "host-a", std::slice::from_ref(&m1))
             .await
             .unwrap();
         assert_eq!(res2.applied, 0);
         assert_eq!(res2.skipped, 1);
 
         // Host A forgets the memory -> Host B merges tombstone and drops it from active search.
-        assert!(forget_memory(&host_a, "mem-pref", "host-a").await.unwrap());
+        assert!(forget_memory(&memory_a, "mem-pref", "host-a").await.unwrap());
         let tombstones = query_memories(
-            &host_a,
+            &memory_a,
             &MemoryQuery {
                 since_revision: Some(m1.revision),
                 include_deleted: true,
@@ -1005,9 +1091,9 @@ mod tests {
         assert_eq!(tombstones.len(), 1);
         assert!(tombstones[0].deleted);
 
-        let res3 = merge_memories(&host_b, "host-a", &tombstones).await.unwrap();
+        let res3 = merge_memories(&memory_b, "host-a", &tombstones).await.unwrap();
         assert_eq!(res3.applied, 1);
-        let active_on_b = query_memories(&host_b, &MemoryQuery::default())
+        let active_on_b = query_memories(&memory_b, &MemoryQuery::default())
             .await
             .unwrap();
         assert!(active_on_b.is_empty());
@@ -1029,7 +1115,10 @@ mod tests {
         assert_eq!(folded.len(), 2);
         assert_eq!(folded[1].parent_thread_id.as_deref(), Some("thread-main"));
 
+        // The memory cursor lives with the memory store, the session cursor with the hub.
         let cursors = list_peer_cursors(&host_b).await.unwrap();
-        assert_eq!(cursors.len(), 2);
+        assert_eq!(cursors.len(), 1);
+        let memory_cursors = list_peer_cursors(memory_b.pool()).await.unwrap();
+        assert_eq!(memory_cursors.len(), 1);
     }
 }

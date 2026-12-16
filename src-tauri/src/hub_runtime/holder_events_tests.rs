@@ -412,3 +412,18 @@ async fn a_lease_client_that_ends_leaves_no_holder_until_the_next_is_installed()
     holders.changed().await.unwrap();
     assert_eq!(*holders.borrow_and_update(), Some(holder("mach-win")));
 }
+
+#[test]
+fn a_holder_chat_frame_reaches_the_desktop_as_a_chat_event() {
+    let frame = json!({
+        "type": "supervisorChat",
+        "payload": {"kind": "turnAssistant", "threadId": "thr-1", "turnId": "turn-2", "createdAt": "t"}
+    });
+    assert_eq!(
+        relayed(&names(), &frame.to_string()),
+        Some((
+            "supervisor_chat_event",
+            json!({"kind": "turnAssistant", "threadId": "thr-1", "turnId": "turn-2", "createdAt": "t"})
+        ))
+    );
+}

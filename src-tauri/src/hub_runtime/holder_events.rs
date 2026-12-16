@@ -2,7 +2,8 @@
 //! machine socket, opened over the paired channel's end-to-end transport only
 //! ([`MachineClient::open_supervisor_events`]), relayed to this daemon's desktop stream. Every
 //! `panel.*` frame goes out as `supervisor_panel_event` and every `supervisorChanged` frame as
-//! `supervisor_changed`, both in this machine's session refs ([`HolderNames::localize`]). A
+//! `supervisor_changed`, both in this machine's session refs ([`HolderNames::localize`]), and
+//! every `supervisorChat` frame as `supervisor_chat_event` (its payload as it came). A
 //! frame about one of this machine's own panes (translated to `local:*`) is dropped: those come
 //! from the local panel relay only. Each connect emits `panel.resync` (`holderConnected`), so the
 //! desktop re-reads what it may have missed while the socket was down; the first failed open after
@@ -262,6 +263,15 @@ pub(crate) fn relayed(names: &HolderNames, frame: &str) -> Option<(&'static str,
             .unwrap_or(Value::Null);
         names.localize(&mut payload);
         return Some((SUPERVISOR_CHANGED_EVENT, payload));
+    }
+    // The holder's supervisor chat changes reach this desktop as its own chat events. Chat
+    // payloads name threads and machines, never session refs, so nothing is localized.
+    if kind == ferryx_hub::supervisor_chat::ops::SUPERVISOR_CHAT_FRAME {
+        let payload = value
+            .get_mut("payload")
+            .map(Value::take)
+            .unwrap_or(Value::Null);
+        return Some((ferryx_hub::supervisor_chat::ops::SUPERVISOR_CHAT_EVENT, payload));
     }
     if !kind.starts_with("panel.") {
         return None;

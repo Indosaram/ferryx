@@ -334,6 +334,7 @@ import {
   SEVERAL_HUB_HOSTS_MESSAGE,
 } from "./supervisorPanel/panelHost";
 import { WidePanel } from "./supervisorPanel/WidePanel";
+import type { PhoneChatInputs } from "./supervisorChat/PhoneChatPanel";
 import { supervisorLeaseCards } from "./supervisorPanel/leaseCards";
 import { WorktreesHome } from "./home/WorktreesHome";
 import { PhoneFleetView, type PhoneFleetHost } from "./home/PhoneFleetView";
@@ -4334,6 +4335,14 @@ export const RemoteHostConnection: React.FC<{
     active: activeTunnelConnection,
     bus: supervisorBus,
   });
+  // Supervisor chat on the account's machines: the phone panel routes to the lease holder, or to a
+  // reachable standby that queues the send.
+  const phoneChat = useMemo<PhoneChatInputs | null>(
+    () => supervisorFeedEnabled
+      ? { machines: phoneSupervisor.machines, holderMachineId: phoneSupervisor.host?.machineId ?? null, fetchFor: phoneSupervisor.fetchFor, bus: supervisorBus }
+      : null,
+    [supervisorFeedEnabled, phoneSupervisor.machines, phoneSupervisor.host?.machineId, phoneSupervisor.fetchFor, supervisorBus],
+  );
   // The panel lives on the one live machine whose snapshot names a supervisor. Several claimants
   // or none pin nothing (the setup card shows): no first-live-host guess.
   const panelHostId = pinPanelHost(phoneSupervisor.unified);
@@ -4401,16 +4410,6 @@ export const RemoteHostConnection: React.FC<{
           projectId: phoneCallHost.view.projects[0]?.projectId ?? null,
         }
       : null;
-  const panelBody = (
-    <WidePanel
-      lease={panelLease}
-      state={panelState}
-      now={phoneSupervisor.now}
-      computerLabel={panelComputerLabel}
-      transcript={phonePanel.transcript}
-      actions={{ ...phonePanel.actions, turnOn: panelTurnOn, openSession: (ref) => openPanelSessionRef.current(ref) }}
-    />
-  );
   // The events socket above runs only for the active connection; every other reachable machine
   // gets its own, so supervisor and sidebar changes reach a home that opened no worktree.
   const openMachineEvents = useCallback(
@@ -4720,17 +4719,6 @@ export const RemoteHostConnection: React.FC<{
   );
   const [sidebarRefreshKey, setSidebarRefreshKey] = useState(0);
   const sidebarSections = useRemoteSidebarModel({ machines: sidebarMachines, accountMode: isAccountMode, supervisors: sidebarSupervisors, attention: sidebarAttention, refreshKey: sidebarRefreshKey });
-  // The wide remote's Supervisor tab is the same panel the phone home shows: the pinned host's
-  // PanelSurface, setup card included when no hub is running. No lanes list, no second surface.
-  const sidebarSupervisor = isAccountMode && desktopSidebar
-    ? {
-        content: (
-          <div data-testid="remote-sidebar-supervisor" className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pb-3 pt-1 text-xs">
-            {panelBody}
-          </div>
-        ),
-      }
-    : undefined;
 
   /* Pane rows render from the model's tab strip, which is a snapshot taken when the model
      was built. Observations arrive afterwards, so the live inventory wins over the snapshot
@@ -7427,6 +7415,31 @@ export const RemoteHostConnection: React.FC<{
     () => ({ focus: decisionFocus.focus, acknowledge: decisionFocus.acknowledge }),
     [decisionFocus.focus, decisionFocus.acknowledge],
   );
+  // A chat push opens its thread in the chat panel of whichever surface is in use.
+  const chatThreadId = decisionFocus.focus?.panel === "chat" ? (decisionFocus.focus.threadId ?? null) : null;
+  const panelBody = (
+    <WidePanel
+      lease={panelLease}
+      state={panelState}
+      now={phoneSupervisor.now}
+      computerLabel={panelComputerLabel}
+      transcript={phonePanel.transcript}
+      actions={{ ...phonePanel.actions, turnOn: panelTurnOn, openSession: (ref) => openPanelSessionRef.current(ref) }}
+      chat={phoneChat}
+      chatThreadId={chatThreadId}
+    />
+  );
+  // The wide remote's Supervisor tab is the same panel the phone home shows: the pinned host's
+  // PanelSurface, setup card included when no hub is running. No lanes list, no second surface.
+  const sidebarSupervisor = isAccountMode && desktopSidebar
+    ? {
+        content: (
+          <div data-testid="remote-sidebar-supervisor" className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 pb-3 pt-1 text-xs">
+            {panelBody}
+          </div>
+        ),
+      }
+    : undefined;
   /* The panel is the screen: tell the gateway, so decision pushes are held back. */
   const panelIsScreen = (phoneHome && phoneNav.screen.kind === "home" && phoneNav.destination === "supervisor")
     || (desktopSidebar && isAccountMode && sidebarView === "supervisor");
@@ -8245,6 +8258,8 @@ export const RemoteHostConnection: React.FC<{
             lease: panelLease,
             suppressSetupCard: panelHostId === null && setupHost.kind === "none" && panelLease !== null,
             voice: phoneCall,
+            chat: phoneChat,
+            chatThreadId,
           }}
           destination={phoneNav.destination}
           onSelectTab={phoneNav.selectTab}

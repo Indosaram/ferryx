@@ -117,6 +117,8 @@ pub mod summary;
 #[cfg(feature = "desktop")]
 pub mod supervisor;
 #[cfg(feature = "desktop")]
+pub mod supervisor_chat;
+#[cfg(feature = "desktop")]
 pub mod system_resources;
 pub mod terminal;
 #[cfg(feature = "desktop")]

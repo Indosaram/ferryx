@@ -7,6 +7,7 @@ import type { ReactNode } from "react";
 import { PanelSurface } from "../../components/supervisorPanel/PanelSurface";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
+import { PhoneChatPanel, type PhoneChatInputs } from "../supervisorChat/PhoneChatPanel";
 import type { PanelState } from "./usePhonePanel";
 
 export type WidePanelProps = {
@@ -18,12 +19,19 @@ export type WidePanelProps = {
   readonly transcript?: TranscriptSource;
   /** Supervisor lease cards (standby computers, lease warnings), shown above the panel. */
   readonly lease?: ReactNode;
+  /** Supervisor chat on the account's machines; omitted, no chat panel. */
+  readonly chat?: PhoneChatInputs | null;
+  /** A chat deep link's thread, opened in the chat panel. */
+  readonly chatThreadId?: string | null;
 };
 
-export function WidePanel({ state, now, actions, computerLabel, transcript, lease }: WidePanelProps) {
+export function WidePanel({ state, now, actions, computerLabel, transcript, lease, chat, chatThreadId }: WidePanelProps) {
   const body =
     state.kind === "ready" ? (
-      <PanelSurface snapshot={state.snapshot} actions={actions} nowMs={now} computerLabel={computerLabel} transcript={transcript} />
+      <>
+        <PanelSurface snapshot={state.snapshot} actions={actions} nowMs={now} computerLabel={computerLabel} transcript={transcript} />
+        {chat ? <PhoneChatPanel chat={chat} threadId={chatThreadId} variant="wide" /> : null}
+      </>
     ) : (
       <p data-testid="wide-panel-status" role={state.kind === "error" ? "alert" : "status"} className="text-muted-foreground">
         {state.kind === "error" ? state.message : "Checking your computers…"}

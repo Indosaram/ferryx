@@ -25,7 +25,7 @@ pub fn router() -> Router<HttpState> {
 }
 
 async fn get_memories(State(state): State<HttpState>, Query(q): Query<MemoryQuery>) -> Response {
-    match query_memories(&state.pool, &q).await {
+    match query_memories(&state.memory, &q).await {
         Ok(memories) => Json(json!({ "memories": memories })).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -39,7 +39,7 @@ async fn create_memory(
     State(state): State<HttpState>,
     Json(input): Json<MemoryWriteInput>,
 ) -> Response {
-    match put_memory(&state.pool, input).await {
+    match put_memory(&state.memory, input).await {
         Ok(memory) => (StatusCode::CREATED, Json(json!({ "memory": memory }))).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -61,7 +61,7 @@ async fn remove_memory(
     Query(q): Query<ForgetQuery>,
 ) -> Response {
     let host = q.origin_host_id.as_deref().unwrap_or("local");
-    match forget_memory(&state.pool, &id, host).await {
+    match forget_memory(&state.memory, &id, host).await {
         Ok(true) => Json(json!({ "forgotten": true, "memoryId": id })).into_response(),
         Ok(false) => (
             StatusCode::NOT_FOUND,
@@ -87,7 +87,7 @@ async fn post_merge_memories(
     State(state): State<HttpState>,
     Json(body): Json<MergeMemoriesBody>,
 ) -> Response {
-    match merge_memories(&state.pool, &body.peer_host_id, &body.memories).await {
+    match merge_memories(&state.memory, &body.peer_host_id, &body.memories).await {
         Ok(result) => Json(json!({ "result": result })).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,

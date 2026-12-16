@@ -15,6 +15,8 @@ import type { TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
 import type { SupervisorRunState, UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { ProjectMemorySwitches } from "../supervisor/ProjectMemorySwitches";
+import { SupervisorChatSurface } from "../supervisorChat/SupervisorChatSurface";
+import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import { SupervisorCallButton } from "../supervisor/SupervisorCallButton";
 import type { VoiceConversationProps } from "../supervisor/VoiceConversationButton";
 import { Button } from "../ui/button";
@@ -176,6 +178,12 @@ export interface DesktopSupervisorWorkspaceProps {
   readonly readOnly?: boolean;
   /** False while the workspace is hidden: its window-level shortcuts stand down. */
   readonly visible?: boolean;
+  /** Supervisor chat through this computer's daemon; omitted, no chat section. */
+  readonly chat?: {
+    readonly client: SupervisorChatClient;
+    /** Set while the holder is unreachable: new threads are disabled with this reason. */
+    readonly holderUnavailableReason?: string | null;
+  } | null;
 }
 
 function useElementWidth<T extends HTMLElement>() {
@@ -223,6 +231,7 @@ export function DesktopSupervisorWorkspace({
   menuItems = [],
   readOnly = false,
   visible = true,
+  chat,
 }: DesktopSupervisorWorkspaceProps) {
   const [filter, setFilter] = useState<SessionFilter>("all");
   const [selectedRef, setSelectedRef] = useState<string | null>(null);
@@ -819,6 +828,15 @@ export function DesktopSupervisorWorkspace({
                 ) : null}
 
                 {prView ? <PrSection view={prView} actions={actions} checks={prChecks} status={prLane?.status} /> : null}
+
+                {chat ? (
+                  <SupervisorChatSurface
+                    client={chat.client}
+                    variant="desktop"
+                    holderUnavailableReason={chat.holderUnavailableReason}
+                    readOnly={readOnly}
+                  />
+                ) : null}
 
                 {foldRight ? (
                   <div data-testid="supervisor-folded-side" className="flex flex-col gap-4 border-t border-border pt-4">

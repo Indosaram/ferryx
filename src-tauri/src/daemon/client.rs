@@ -1685,6 +1685,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::MailImportLegacy { .. } => "mailImportLegacy",
         DaemonRequest::LaneLifecycle { .. } => "laneLifecycle",
         DaemonRequest::SupervisorConverseV1 { .. } => "supervisorConverseV1",
+        DaemonRequest::SupervisorChatV1 { .. } => "supervisorChatV1",
         DaemonRequest::SupervisorSetup { .. } => "supervisorSetup",
         DaemonRequest::RemoteDesktopHostGet => "remoteDesktopHostGet",
         DaemonRequest::RemoteDesktopHostSet { .. } => "remoteDesktopHostSet",
@@ -2139,6 +2140,9 @@ const MAIL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// pane to start the turn (up to the 120s turn-start maximum), so the client must outlast it
 /// and let the daemon report the outcome. Matches the CLI's `GOAL_CLI_TIMEOUT`.
 const SUPERVISOR_GOAL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// A chat send: the 600 s turn ceiling plus the forward and storage margin.
+const SUPERVISOR_CHAT_TURN_REQUEST_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(660);
 /// Setup run: the import turn plus, on the first macOS/Linux run, the agent runtime download.
 const SUPERVISOR_SETUP_RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
 const REMOTE_DESKTOP_SET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
@@ -2159,6 +2163,11 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         DaemonRequest::SupervisorRequestV1 { .. } | DaemonRequest::SupervisorConverseV1 { .. } => {
             SUPERVISOR_GOAL_REQUEST_TIMEOUT
         }
+        // A send runs the harness turn on the holder (up to 600 s), possibly after a forward.
+        DaemonRequest::SupervisorChatV1 {
+            op: ferryx_hub::supervisor_chat::ops::ChatOp::SendTurn { .. },
+        } => SUPERVISOR_CHAT_TURN_REQUEST_TIMEOUT,
+        DaemonRequest::SupervisorChatV1 { .. } => SUPERVISOR_GOAL_REQUEST_TIMEOUT,
         // A stop or answer for a paired computer's pane runs the paired mutation: capabilities,
         // journal and the mutation itself. A flat 15 s would call a slow success outcome-unknown.
         DaemonRequest::AgentControl {
@@ -4108,10 +4117,18 @@ impl DaemonClient {
                 .get("requestId")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
+            // A chat send names its request id; the holder runs one id at most once.
+            Operation::SupervisorPeerChat { op } => op
+                .get("input")
+                .and_then(|input| input.get("requestId"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
             Operation::SupervisorObserve { .. }
             | Operation::LaneLifecycle { .. }
             | Operation::SupervisorRead { .. }
             | Operation::SupervisorControl { .. }
+            // An exchange round is idempotent: a merged row is skipped the second time.
+            | Operation::SupervisorPeerMemorySync { .. }
             // A lease request is never replayed: a lost reply is a refused lease, and the remote
             // asks again with a fresh request. A revocation page is a read.
             | Operation::VaultLeaseRequest { .. }

@@ -2,6 +2,7 @@
 //! G2 multi-machine scoped memory + append-only synced session events.
 
 pub mod api;
+pub mod ops;
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -15,7 +16,8 @@ use crate::harness::{
     self, HarnessTurnRequest, PermissionMode, RuntimeStamp, DEFAULT_TURN_TIMEOUT,
 };
 use crate::storage::{now_rfc3339, WriteTx};
-use crate::sync::{self, SessionEventInput, SyncedMemory};
+use crate::sync::{self, MemoryStore, SessionEventInput, SyncedMemory};
+use ops::TurnStatus;
 
 static CHAT_BUS: OnceLock<broadcast::Sender<ChatStreamEvent>> = OnceLock::new();
 
@@ -61,7 +63,7 @@ pub struct SupervisorThread {
 }
 
 /// Input to create a supervisor chat thread (or delegated child thread).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateThreadInput {
     pub thread_id: Option<String>,
@@ -76,7 +78,7 @@ pub struct CreateThreadInput {
 }
 
 /// Query filter for listing supervisor chat threads.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadListQuery {
     pub project_binding: Option<String>,
@@ -126,10 +128,15 @@ pub struct ThreadDetail {
 }
 
 /// Input to send a user prompt turn to a supervisor chat thread.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendTurnInput {
     pub prompt: String,
+    /// The caller's idempotency key: the holder runs one `requestId` at most once and answers a
+    /// repeat with the stored result (`replayed: true`). An HTTP caller without one gets a
+    /// server-generated id.
+    #[serde(default)]
+    pub request_id: Option<String>,
     pub harness_id: Option<String>,
     pub model_override: Option<String>,
     pub permission_override: Option<PermissionMode>,
@@ -144,16 +151,22 @@ fn default_recall_memories() -> bool {
     true
 }
 
-/// Response returned after executing one supervisor chat turn.
+/// Response returned after executing one supervisor chat turn: `completed` with the reply and
+/// its stamp, or `error` with the stored error. `replayed` is true when a repeated `requestId`
+/// was answered from the stored turn without running the harness again.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendTurnResult {
     pub thread_id: String,
+    pub request_id: String,
+    pub status: TurnStatus,
+    pub replayed: bool,
     pub user_turn: SupervisorTurn,
-    pub assistant_turn: SupervisorTurn,
-    pub stamp: RuntimeStamp,
+    pub assistant_turn: Option<SupervisorTurn>,
+    pub stamp: Option<RuntimeStamp>,
+    pub error: Option<String>,
     pub recalled_memories: Vec<SyncedMemory>,
-    pub session_event_id: String,
+    pub session_event_id: Option<String>,
 }
 
 type ThreadRow = (
@@ -535,9 +548,17 @@ fn format_memory_context(memories: &[SyncedMemory], extra: Option<&str>) -> Opti
 ///    broadcasts SSE updates.
 pub async fn send_turn(
     pool: &SqlitePool,
+    memory: &MemoryStore,
     thread_id: &str,
     input: SendTurnInput,
 ) -> Result<SendTurnResult> {
+    let request_id = input
+        .request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("req-{}", uuid::Uuid::new_v4()));
     let prompt = input.prompt.trim();
     if prompt.is_empty() {
         return Err(HubError::message("prompt must not be empty"));
@@ -616,7 +637,7 @@ pub async fn send_turn(
     });
 
     let recalled_memories = if input.recall_memories {
-        sync::recall_for_turn(pool, thread.project_binding.as_deref(), 8).await?
+        sync::recall_for_turn(memory, thread.project_binding.as_deref(), 8).await?
     } else {
         Vec::new()
     };
@@ -731,11 +752,15 @@ pub async fn send_turn(
 
     Ok(SendTurnResult {
         thread_id: thread_id.to_owned(),
+        request_id,
+        status: TurnStatus::Completed,
+        replayed: false,
         user_turn,
-        assistant_turn,
-        stamp: output.stamp,
+        assistant_turn: Some(assistant_turn),
+        stamp: Some(output.stamp),
+        error: None,
         recalled_memories,
-        session_event_id: session_evt.event_id,
+        session_event_id: Some(session_evt.event_id),
     })
 }
 
@@ -753,9 +778,14 @@ mod tests {
         storage::memory().await.expect("open in-memory db")
     }
 
+    async fn test_memory() -> MemoryStore {
+        MemoryStore::in_memory().await.expect("open in-memory memory store")
+    }
+
     #[tokio::test]
     async fn supervisor_chat_runs_byo_harness_injects_memory_and_folds_child_threads() {
         let pool = test_pool().await;
+        let memory = test_memory().await;
 
         harness::upsert_harness(
             &pool,
@@ -779,7 +809,7 @@ mod tests {
         .expect("register harness");
 
         let mem = sync::put_memory(
-            &pool,
+            &memory,
             MemoryWriteInput {
                 memory_id: None,
                 scope: MemoryScope::Project,
@@ -812,8 +842,10 @@ mod tests {
 
         let res = send_turn(
             &pool,
+            &memory,
             &parent.thread_id,
             SendTurnInput {
+                request_id: None,
                 prompt: "Check release readiness".to_owned(),
                 harness_id: None,
                 model_override: None,
@@ -827,13 +859,17 @@ mod tests {
         .await
         .expect("send parent turn");
 
-        assert!(res.assistant_turn.content.contains("[SUPERVISOR_MEMORY_CONTEXT]"));
-        assert!(res.assistant_turn.content.contains("clippy print_stdout clean"));
-        assert!(res.assistant_turn.content.contains("Check release readiness"));
+        let reply = res.assistant_turn.as_ref().expect("assistant turn");
+        assert!(reply.content.contains("[SUPERVISOR_MEMORY_CONTEXT]"));
+        assert!(reply.content.contains("clippy print_stdout clean"));
+        assert!(reply.content.contains("Check release readiness"));
+        assert_eq!(res.status, TurnStatus::Completed);
+        assert!(!res.replayed);
         assert_eq!(res.recalled_memories.len(), 1);
         assert_eq!(res.recalled_memories[0].memory_id, mem.memory_id);
-        assert_eq!(res.stamp.harness_id, "sh-supervisor");
-        assert_eq!(res.stamp.model.as_deref(), Some("byo-shell-1"));
+        let stamp = res.stamp.as_ref().expect("runtime stamp");
+        assert_eq!(stamp.harness_id, "sh-supervisor");
+        assert_eq!(stamp.model.as_deref(), Some("byo-shell-1"));
 
         // Delegate a child thread and verify parent folding + session event parent_thread_id.
         let child = create_thread(
@@ -857,8 +893,10 @@ mod tests {
 
         send_turn(
             &pool,
+            &memory,
             &child.thread_id,
             SendTurnInput {
+                request_id: None,
                 prompt: "Child audit task".to_owned(),
                 harness_id: None,
                 model_override: None,
@@ -899,9 +937,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_supervisor_chat_and_web_ui_round_trip() {
+    async fn http_supervisor_chat_round_trip_and_no_standalone_page() {
         let pool = test_pool().await;
-        let app = crate::http::router(pool, std::path::PathBuf::from("/nonexistent"));
+        let app = crate::http::router(
+            pool,
+            test_memory().await,
+            std::path::PathBuf::from("/nonexistent"),
+        );
 
         // 1. Register harness via HTTP
         let req = Request::builder()
@@ -970,7 +1012,7 @@ mod tests {
             .contains("hello supervisor"));
         assert_eq!(turn_res["stamp"]["harnessId"].as_str(), Some("http-sh"));
 
-        // 4. Built-in Supervisor Chat UI at GET /supervisor
+        // 4. The standalone page is gone: the desktop and phone UIs are the only chat surfaces.
         let req = Request::builder()
             .method("GET")
             .uri("/supervisor")
@@ -978,15 +1020,6 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = String::from_utf8(
-            axum::body::to_bytes(resp.into_body(), 1024 * 256)
-                .await
-                .unwrap()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(body.contains("Ferryx Supervisor Chat"));
-        assert!(body.contains("/api/supervisor/chat/threads"));
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

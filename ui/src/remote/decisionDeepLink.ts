@@ -27,10 +27,22 @@ export type DecisionFocus = {
   /** Bumps per link, so the same card tapped twice focuses twice. */
   readonly seq: number;
   /** Which panel the link opens; absent means `decision`. */
-  readonly panel?: DeepLinkPanel;
+  readonly panel?: DeepLinkPanel | "chat";
+  /** The supervisor chat thread a `chat` link opens. */
+  readonly threadId?: string;
 };
 
-export type DecisionLinkTarget = { readonly sessionRef: string | null; readonly panel?: DeepLinkPanel };
+/** `/?panel=chat&thread=<threadId>` (push_policy::supervisor_chat_deep_link). Lane 12 parses it;
+ * until then `parseDecisionLink` returns null for it. */
+export type ChatLinkTarget = { readonly sessionRef: null; readonly panel: "chat"; readonly threadId: string };
+
+export type DecisionLinkTarget = { readonly sessionRef: string | null; readonly panel?: DeepLinkPanel } | ChatLinkTarget;
+
+function focusFor(target: DecisionLinkTarget, seq: number): DecisionFocus {
+  return target.panel === "chat"
+    ? { sessionRef: null, seq, panel: "chat", threadId: target.threadId }
+    : { sessionRef: target.sessionRef, seq, panel: target.panel };
+}
 
 /** The window event the native shell dispatches for a tapped notification (`detail.url`). */
 export const NATIVE_OPEN_URL_EVENT = "ferryx:native-open-url";
@@ -120,7 +132,7 @@ export function useDecisionDeepLink(
     const target = parseDecisionLink(window.location.pathname + window.location.search + window.location.hash);
     if (!target) return null;
     seqRef.current = 1;
-    return { sessionRef: target.sessionRef, seq: 1, panel: target.panel };
+    return focusFor(target, 1);
   });
   const onLinkRef = useRef(onLink);
   onLinkRef.current = onLink;
@@ -141,7 +153,7 @@ export function useDecisionDeepLink(
       const target = parseDecisionLink(url);
       if (!target) return;
       seqRef.current += 1;
-      const next = { sessionRef: target.sessionRef, seq: seqRef.current, panel: target.panel };
+      const next = focusFor(target, seqRef.current);
       setFocus(next);
       onLinkRef.current?.(next);
     };

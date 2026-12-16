@@ -1,9 +1,10 @@
-//! HTTP + WebSocket endpoints for the Unified Supervisor Chat Interface and built-in web UI.
+//! HTTP + WebSocket endpoints for the Unified Supervisor Chat Interface on the hub's loopback
+//! router. Lane 2 makes these handlers call [`super::ops::run_op`] as `ChatCaller::Owner`.
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::json;
@@ -20,11 +21,6 @@ pub fn router() -> Router<HttpState> {
         .route("/threads/{id}/children", post(create_child_thread))
         .route("/threads/{id}/events", get(list_thread_events))
         .route("/threads/{id}/ws", get(ws_thread))
-}
-
-/// Serves the built-in self-contained Supervisor Chat web UI at `GET /supervisor`.
-pub async fn ui_handler() -> Html<&'static str> {
-    Html(include_str!("ui.html"))
 }
 
 fn err_response(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -89,7 +85,7 @@ async fn send_turn(
     Path(id): Path<String>,
     Json(input): Json<SendTurnInput>,
 ) -> Response {
-    match supervisor_chat::send_turn(&state.pool, &id, input).await {
+    match supervisor_chat::send_turn(&state.pool, &state.memory, &id, input).await {
         Ok(result) => (StatusCode::OK, Json(result)).into_response(),
         Err(e) => {
             let msg = e.to_string();

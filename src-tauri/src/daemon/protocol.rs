@@ -104,6 +104,8 @@ pub const REMOTE_DESKTOP_CAPABILITY: &str = "remoteDesktopV1";
 // the matching requests, so a client negotiates the name on the connection that would carry them
 // and never infers support from another capability. None of them bumps the protocol version.
 
+/// Supervisor chat ops (`DaemonRequest::SupervisorChatV1`).
+pub const SUPERVISOR_CHAT_CAPABILITY: &str = "supervisorChatV1";
 /// Agent guard rules (`AgentGuardRules{Get,Set}`) and the [`AgentGuardEvent`] stream.
 pub const AGENT_GUARD_V1: &str = "agentGuardV1";
 /// Inbox asks and answers (`agent_control::AskPayload`, `InboxAnswerPayload`, `InboxCancelPayload`).
@@ -1846,6 +1848,13 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         question_id: Option<String>,
     },
+    /// One supervisor chat op (`ferryx_hub::supervisor_chat::ops::ChatOp`), run on the holder,
+    /// forwarded there from a standby, or queued in a standby's outbox. Gated by
+    /// [`SUPERVISOR_CHAT_CAPABILITY`]; additive, so no protocol version bump.
+    #[serde(rename = "supervisorChatV1", rename_all = "camelCase")]
+    SupervisorChatV1 {
+        op: ferryx_hub::supervisor_chat::ops::ChatOp,
+    },
     /// Automatic supervisor setup. Gated by `supervisorSetupV1`.
     #[serde(rename_all = "camelCase")]
     SupervisorSetup {
@@ -2981,6 +2990,11 @@ pub enum DaemonResponse {
     /// The stored owner message and supervisor reply of a `SupervisorConverseV1`.
     #[serde(rename = "supervisorConverseV1Ok", rename_all = "camelCase")]
     SupervisorConverseV1Ok {
+        value: serde_json::Value,
+    },
+    /// The answer of a `SupervisorChatV1` op.
+    #[serde(rename = "supervisorChatOk", rename_all = "camelCase")]
+    SupervisorChatOk {
         value: serde_json::Value,
     },
     /// The SetupStatus (status, run) or the adoption report (adoptAll).
@@ -5135,6 +5149,21 @@ mod tests {
                 request: SupervisorReadAction::Transcript { cursor: Some(4) }
             }
         ));
+        let chat: DaemonRequest = serde_json::from_value(serde_json::json!(
+            {"type": "supervisorChatV1", "op": {"op": "threadDetail", "threadId": "thr-1"}}
+        ))
+        .unwrap();
+        assert!(matches!(
+            chat,
+            DaemonRequest::SupervisorChatV1 {
+                op: ferryx_hub::supervisor_chat::ops::ChatOp::ThreadDetail { ref thread_id }
+            } if thread_id == "thr-1"
+        ));
+        let chat_ok = serde_json::to_string(&DaemonResponse::SupervisorChatOk {
+            value: serde_json::json!({"threads": []}),
+        })
+        .unwrap();
+        assert!(chat_ok.contains(r#""type":"supervisorChatOk""#), "{chat_ok}");
         let ok = DaemonResponse::SupervisorConverseV1Ok {
             value: serde_json::json!({"replayed": false}),
         };

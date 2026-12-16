@@ -346,6 +346,8 @@ fn is_peer_operation(operation: &Operation) -> bool {
         Operation::SupervisorRead { .. }
             | Operation::SupervisorConverse { .. }
             | Operation::SupervisorControl { .. }
+            | Operation::SupervisorPeerChat { .. }
+            | Operation::SupervisorPeerMemorySync { .. }
     )
 }
 

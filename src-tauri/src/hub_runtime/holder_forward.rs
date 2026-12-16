@@ -127,6 +127,11 @@ pub(crate) enum HolderCall {
         question_id: Option<String>,
     },
     Control(SupervisorPeerControl),
+    /// One supervisor chat op for the holder's hub (`supervisor/peer/chat`); the holder runs it
+    /// as this machine (`ChatCaller::PeerMachine`). Sent by `chat_dispatch` and `chat_outbox`.
+    Chat(ferryx_hub::supervisor_chat::ops::ChatOp),
+    /// One synced-memory exchange round (`supervisor/peer/memory-sync`), sent by `memory_sync`.
+    MemorySync(ferryx_hub::sync::MemoryExchangeRequest),
 }
 
 /// The forwarding table: the call a desktop request becomes on a standby and the daemon answer
@@ -448,6 +453,14 @@ fn holder_operation(names: &HolderNames, call: HolderCall) -> Result<Operation, 
                 .map_err(|error| RequestFailure::new("INVALID_REQUEST", error.to_string()))?;
             Operation::SupervisorControl { action }
         }
+        HolderCall::Chat(op) => Operation::SupervisorPeerChat {
+            op: serde_json::to_value(&op)
+                .map_err(|error| RequestFailure::new("INVALID_REQUEST", error.to_string()))?,
+        },
+        HolderCall::MemorySync(exchange) => Operation::SupervisorPeerMemorySync {
+            exchange: serde_json::to_value(&exchange)
+                .map_err(|error| RequestFailure::new("INVALID_REQUEST", error.to_string()))?,
+        },
     })
 }
 

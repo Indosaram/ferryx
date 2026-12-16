@@ -180,7 +180,7 @@ impl HarnessProfile {
 }
 
 /// Input payload to register or update a BYO harness profile.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessUpsert {
     pub id: Option<String>,
@@ -200,6 +200,37 @@ pub struct HarnessUpsert {
 
 fn default_true() -> bool {
     true
+}
+
+/// One harness CLI this machine could run, found on `PATH` without executing anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredHarness {
+    pub kind: HarnessKind,
+    pub suggested_id: String,
+    pub display_name: String,
+    pub command: String,
+    pub available: bool,
+    pub resolved_path: Option<String>,
+    pub default_args: Vec<String>,
+    /// The kind's BYOK env var and whether it is set here; `None` for a kind that has none.
+    pub byok: Option<ByokStatus>,
+}
+
+/// The `discoverHarnesses` answer: candidates and the machine they were found on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessDiscovery {
+    pub candidates: Vec<DiscoveredHarness>,
+    pub machine_id: String,
+}
+
+/// The harness CLIs found on this machine's `PATH` (`PATHEXT` on Windows); nothing is run.
+///
+/// Owning lane: lane 3 (candidates `claude`, `codex`, `opencode`, the Cursor CLI, `mhc`). Until
+/// it lands this finds nothing.
+pub fn discover_local_harnesses() -> Vec<DiscoveredHarness> {
+    Vec::new()
 }
 
 /// Immutable execution stamp persisted for every supervisor/worker turn.
@@ -826,7 +857,11 @@ mod tests {
     #[tokio::test]
     async fn http_api_manages_harnesses_and_stamps() {
         let pool = crate::storage::memory().await.unwrap();
-        let app = crate::http::router(pool, std::path::PathBuf::from("/nonexistent"));
+        let app = crate::http::router(
+            pool.clone(),
+            crate::sync::MemoryStore::from_hub_pool(pool),
+            std::path::PathBuf::from("/nonexistent"),
+        );
 
         let create_req = Request::builder()
             .method("POST")

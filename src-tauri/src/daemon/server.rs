@@ -6171,6 +6171,9 @@ impl DaemonServer {
                     });
                 }),
             ));
+            // Supervisor chat on every lease role: the memory store, the chat outbox driver and
+            // the memory exchange driver.
+            crate::hub_runtime::spawn_chat_runtime(Arc::clone(&remote_state));
             // A session's state transition (a new session included) reaches the desktop panel as
             // `panel.session` with its fresh fleet entry, as owner machine sockets get it. It goes
             // straight to the desktop, not the owner channel, which machine sockets also forward.
@@ -6580,6 +6583,7 @@ impl DaemonServer {
         }
         capabilities.push(crate::daemon::protocol::LANE_LIFECYCLE_CAPABILITY.into());
         capabilities.push(crate::hub_runtime::SUPERVISOR_CONVERSE_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::SUPERVISOR_CHAT_CAPABILITY.into());
         capabilities.push(crate::hub_runtime::SUPERVISOR_SETUP_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::PASTE_CANCEL_CAPABILITY.into());
         capabilities.push(crate::hub_runtime::SUPERVISOR_ENGINE_CAPABILITY.into());
@@ -10068,6 +10072,8 @@ impl DaemonServer {
                         req.as_ref(),
                         Ok(DaemonRequest::SupervisorRequestV1 { .. } | DaemonRequest::SupervisorConverseV1 { .. })
                     )
+                        // A pane process may read supervisor chat, never send or write as the owner.
+                        || matches!(req.as_ref(), Ok(DaemonRequest::SupervisorChatV1 { op }) if op.mutates())
                         || matches!(req.as_ref(), Ok(DaemonRequest::SupervisorDispatch { request }) if request.mutates())
                         || matches!(
                             req.as_ref(),
@@ -12063,6 +12069,22 @@ impl DaemonServer {
                     .await
                     {
                         Ok(value) => DaemonResponse::SupervisorConverseV1Ok { value },
+                        Err(failure) => DaemonResponse::Error {
+                            message: failure.message.clone(),
+                            code: Some(failure.code.clone()),
+                            details: Some(failure.to_json()),
+                        },
+                    }
+                }
+                Ok(DaemonRequest::SupervisorChatV1 { op }) => {
+                    match crate::hub_runtime::chat_dispatch::handle(
+                        self.remote_state(),
+                        op,
+                        ferryx_hub::supervisor_chat::ops::ChatCaller::Owner,
+                    )
+                    .await
+                    {
+                        Ok(value) => DaemonResponse::SupervisorChatOk { value },
                         Err(failure) => DaemonResponse::Error {
                             message: failure.message.clone(),
                             code: Some(failure.code.clone()),

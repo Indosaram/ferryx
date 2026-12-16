@@ -2777,6 +2777,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         ipc::mail::cmd_mail_save_attachment,
         ipc::supervisor::cmd_lane_lifecycle,
         ipc::supervisor::cmd_supervisor_converse,
+        ipc::supervisor_chat::cmd_supervisor_chat,
         ipc::supervisor::cmd_supervisor_transcript_export,
         ipc::supervisor::cmd_supervisor_panel,
         ipc::supervisor::cmd_supervisor_prs,

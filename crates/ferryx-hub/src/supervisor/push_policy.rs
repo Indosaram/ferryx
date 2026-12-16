@@ -65,6 +65,13 @@ pub fn session_deep_link(session_ref: &str) -> String {
 /// The path that opens the session list without naming one row (several alerts batched).
 pub const SESSION_PANEL_DEEP_LINK: &str = "/?panel=session";
 
+/// The path a supervisor chat push opens: that thread in the chat panel. Thread ids are
+/// percent-encoded like session refs, so one client parser reads every panel link.
+pub fn supervisor_chat_deep_link(thread_id: &str) -> String {
+    let encoded: String = url::form_urlencoded::byte_serialize(thread_id.as_bytes()).collect();
+    format!("/?panel=chat&thread={encoded}")
+}
+
 /// Which alert an arbitration is for. The gateway's `PushKind` maps onto it one to one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AlertKind {
@@ -737,6 +744,15 @@ impl PanelPresence {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_chat_push_opens_its_thread_with_the_id_percent_encoded() {
+        assert_eq!(supervisor_chat_deep_link("thr-123"), "/?panel=chat&thread=thr-123");
+        assert_eq!(
+            supervisor_chat_deep_link("thr a/b"),
+            "/?panel=chat&thread=thr+a%2Fb"
+        );
+    }
 
     fn frame(session_ref: &str, prompt_id: &str) -> Value {
         json!({

@@ -4,6 +4,12 @@ pub(crate) mod agent_control_service;
 mod machine_owner_socket;
 #[path = "supervisor_api.rs"]
 pub(crate) mod supervisor_api;
+#[path = "supervisor_chat_api.rs"]
+pub(crate) mod supervisor_chat_api;
+#[path = "supervisor_chat_peer_api.rs"]
+pub(crate) mod supervisor_chat_peer_api;
+#[path = "supervisor_memory_peer_api.rs"]
+pub(crate) mod supervisor_memory_peer_api;
 #[path = "voice_api.rs"]
 pub(crate) mod voice_api;
 use crate::remote::auth::{AuthError, DeviceAccessScope, DeviceInfo, DevicePermission};
@@ -6401,6 +6407,8 @@ fn gateway_capability_names(
             capabilities.push(supervisor_api::SUPERVISOR_OBSERVE_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_LANE_LIFECYCLE_CAPABILITY);
             capabilities.push(supervisor_api::SUPERVISOR_PEER_CAPABILITY);
+            capabilities.push(supervisor_api::SUPERVISOR_CHAT_PEER_CAPABILITY);
+            capabilities.push(supervisor_api::SUPERVISOR_MEMORY_SYNC_CAPABILITY);
         }
     } else if control && terminal_ready {
         capabilities.extend(reference_chat_control_capabilities());
@@ -14914,6 +14922,77 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                 ),
             ),
         )
+        // Supervisor chat (plan goat-supervisor-lease-chat-ui). The two peer routes are
+        // end-to-end only (`relay_server::E2E_ONLY_ROUTES`); the device routes below them are the
+        // phone's and CarPlay's, admitted by the relay's `allowed_http_route`.
+        .route(
+            "/api/v1/supervisor/peer/chat",
+            post(supervisor_chat_peer_api::http_peer_chat).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                ),
+            ),
+        )
+        .route(
+            "/api/v1/supervisor/peer/memory-sync",
+            post(supervisor_memory_peer_api::http_peer_memory_sync).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                ),
+            ),
+        )
+        .route(
+            "/api/v1/supervisor/chat/threads",
+            get(supervisor_chat_api::http_list_threads)
+                .post(supervisor_chat_api::http_create_thread),
+        )
+        .route(
+            "/api/v1/supervisor/chat/threads/{id}",
+            get(supervisor_chat_api::http_thread_detail),
+        )
+        .route(
+            "/api/v1/supervisor/chat/threads/{id}/children",
+            post(supervisor_chat_api::http_create_child_thread),
+        )
+        .route(
+            "/api/v1/supervisor/chat/threads/{id}/events",
+            get(supervisor_chat_api::http_thread_events),
+        )
+        .route(
+            "/api/v1/supervisor/chat/threads/{id}/turns",
+            post(supervisor_chat_api::http_send_turn).layer(axum::extract::DefaultBodyLimit::max(
+                crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+            )),
+        )
+        .route(
+            "/api/v1/supervisor/chat/outbox",
+            get(supervisor_chat_api::http_outbox_list),
+        )
+        .route(
+            "/api/v1/supervisor/chat/outbox/{requestId}",
+            delete(supervisor_chat_api::http_outbox_discard),
+        )
+        .route(
+            "/api/v1/supervisor/harnesses",
+            get(supervisor_chat_api::http_list_harnesses),
+        )
+        .route(
+            "/api/v1/supervisor/harnesses/discover",
+            get(supervisor_chat_api::http_discover_harnesses),
+        )
+        .route(
+            "/api/v1/supervisor/runtime-stamps",
+            get(supervisor_chat_api::http_runtime_stamps),
+        )
+        .route(
+            "/api/v1/supervisor/memories",
+            get(supervisor_chat_api::http_query_memories)
+                .post(supervisor_chat_api::http_put_memory),
+        )
+        .route(
+            "/api/v1/supervisor/memories/{id}",
+            delete(supervisor_chat_api::http_forget_memory),
+        )
         .route(
             "/api/v1/workspace/projects",
             get(super::workspace_api::list_scoped)
@@ -15270,11 +15349,15 @@ fn is_user_activity(method: &axum::http::Method, path: &str) -> bool {
 /// The supervisor POSTs a machine sends without its user (`paired_host::client::Operation`): a
 /// new lease holder raising its fence (`SupervisorFence`), a standby's observation reports
 /// (`SupervisorObserve`, from `hub_runtime::lease`) and its reads of the holder's supervisor
-/// (`SupervisorRead`, from `hub_runtime::holder_forward`).
+/// (`SupervisorRead`, from `hub_runtime::holder_forward`) and its synced-memory exchange rounds
+/// (`SupervisorPeerMemorySync`, from `hub_runtime::memory_sync`).
 fn is_automatic_supervisor_route(path: &str) -> bool {
     matches!(
         path,
-        "/api/v1/supervisor/fence" | "/api/v1/supervisor/observe" | "/api/v1/supervisor/peer/read"
+        "/api/v1/supervisor/fence"
+            | "/api/v1/supervisor/observe"
+            | "/api/v1/supervisor/peer/read"
+            | "/api/v1/supervisor/peer/memory-sync"
     )
 }
 
@@ -15294,6 +15377,7 @@ mod user_activity_tests {
             "/api/v1/supervisor/fence",
             "/api/v1/supervisor/observe",
             "/api/v1/supervisor/peer/read",
+            "/api/v1/supervisor/peer/memory-sync",
         ] {
             assert!(!is_user_activity(&Method::POST, path), "{path}");
         }
@@ -15301,6 +15385,7 @@ mod user_activity_tests {
         for path in [
             "/api/v1/supervisor/request",
             "/api/v1/supervisor/peer/converse",
+            "/api/v1/supervisor/peer/chat",
         ] {
             assert!(is_user_activity(&Method::POST, path), "{path}");
         }

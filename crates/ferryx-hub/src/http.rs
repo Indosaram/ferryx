@@ -18,10 +18,13 @@ use crate::storage::now_rfc3339;
 #[derive(Clone)]
 pub struct HttpState {
     pub pool: SqlitePool,
+    /// The synced-memory store the memory and chat routes read and write (never `hub.sqlite`
+    /// once lane 7 hands the daemon's per-machine store to each generation).
+    pub memory: crate::sync::MemoryStore,
     pub web_root: PathBuf,
 }
 
-pub fn router(pool: SqlitePool, web_root: PathBuf) -> Router {
+pub fn router(pool: SqlitePool, memory: crate::sync::MemoryStore, web_root: PathBuf) -> Router {
     api::mark_started();
     Router::new()
         .route("/api/health", get(api::health))
@@ -88,11 +91,14 @@ pub fn router(pool: SqlitePool, web_root: PathBuf) -> Router {
         )
         .nest("/api/supervisor", crate::harness::api::router())
         .nest("/api/supervisor/chat", crate::supervisor_chat::api::router())
-        .route("/supervisor", get(crate::supervisor_chat::api::ui_handler))
         .nest("/api/sync", crate::sync::api::router())
         .fallback(static_or_missing)
         .layer(axum::middleware::from_fn(api::validate_host_and_origin))
-        .with_state(HttpState { pool, web_root })
+        .with_state(HttpState {
+            pool,
+            memory,
+            web_root,
+        })
 }
 
 pub fn web_root() -> PathBuf {

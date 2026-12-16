@@ -16,6 +16,7 @@ import { SupervisorCallButton } from '../supervisor/SupervisorCallButton';
 import { isStandbyRole } from '../../lib/supervisorModel';
 import type { SupervisorCallResult, SupervisorMoveResult, UnifiedSupervisorClient } from '../../lib/unifiedSupervisor';
 import { getSupervisorPanel, getSupervisorPrs, listWorktrees, onSupervisorPanelEvent } from '../../lib/tauri';
+import { createSupervisorChatClient, desktopChatTransport } from '../../lib/supervisorChat';
 import type { PrLane } from '../../lib/supervisorPanel/contract';
 import type { WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
 import { DesktopSupervisorWorkspace } from './DesktopSupervisorWorkspace';
@@ -151,6 +152,8 @@ export function SupervisorPanelHost({
   const [prLane, setPrLane] = useState<PrLane | null>(null);
   const [worktrees, setWorktrees] = useState<readonly WorktreeOnBranch[]>([]);
   const [tick, setTick] = useState(() => now());
+  // Supervisor chat goes through this computer's daemon (`cmd_supervisor_chat`).
+  const chat = useMemo(() => ({ client: createSupervisorChatClient(desktopChatTransport()) }), []);
   // When the panel last heard from the supervisor, and whether the last read failed.
   const [heardAtMs, setHeardAtMs] = useState<number | null>(null);
   const [readError, setReadError] = useState<string | null>(null);
@@ -488,6 +491,7 @@ export function SupervisorPanelHost({
         menuItems={holderShown ? holderMenuItems(hub.hub, lease) : undefined}
         readOnly={holderFailure !== null}
         visible={isVisible}
+        chat={chat}
       />
     );
   }

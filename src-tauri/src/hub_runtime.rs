@@ -10,6 +10,27 @@ mod holder_forward;
 pub(crate) mod holder_link;
 pub(crate) mod holder_refs;
 
+// Supervisor chat (plan `goat-supervisor-lease-chat-ui` rev 4). `chat_seams` is the frozen
+// contract; each other module is owned by the lane its doc comment names.
+pub(crate) mod chat_dispatch;
+pub(crate) mod chat_events;
+pub(crate) mod chat_outbox;
+pub(crate) mod chat_push;
+pub(crate) mod chat_seams;
+pub(crate) mod memory_sync;
+
+/// Daemon start, every lease role: opens this machine's memory store and starts the chat outbox
+/// and memory exchange drivers for the daemon's lifetime.
+pub(crate) fn spawn_chat_runtime(state: Arc<RemoteGatewayState>) {
+    tokio::spawn(async move {
+        if let Err(failure) = memory_sync::open_daemon_store().await {
+            tracing::debug!(code = %failure.code, "the supervisor memory store was not opened");
+        }
+        chat_outbox::spawn_driver(Arc::clone(&state));
+        memory_sync::spawn_driver(state);
+    });
+}
+
 pub(crate) use holder_events::relay_holder_events;
 
 pub(crate) use holder_forward::{holder_response, on_standby};

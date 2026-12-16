@@ -336,6 +336,23 @@ fn outcome_unknown_mutation(method: &Method, path: &str) -> bool {
     reference_chat_mutation(method, path)
         || agent_control_mutation(method, path)
         || structured_chat_mutation(method, path)
+        || supervisor_chat_turn(method, path)
+}
+
+/// A supervisor chat send runs a harness turn on the holder: a dropped reply after forwarding is
+/// outcome-unknown (the client retries with the same `requestId`, which the holder runs once).
+fn supervisor_chat_turn(method: &Method, path: &str) -> bool {
+    let route = path.split('?').next().unwrap_or_default();
+    *method == Method::POST
+        && route
+            .strip_prefix("/api/v1/")
+            .map(|rest| rest.split('/').collect::<Vec<_>>())
+            .is_some_and(|parts| {
+                matches!(
+                    parts.as_slice(),
+                    ["supervisor", "chat", "threads", id, "turns"] if !id.is_empty()
+                )
+            })
 }
 
 /// The structured-chat route below `/api/v1/`, split into segments, query dropped.
@@ -3990,6 +4007,8 @@ pub const E2E_ONLY_ROUTES: &[(&str, &[&str])] = &[
     ("POST", &["supervisor", "peer", "read"]),
     ("POST", &["supervisor", "peer", "converse"]),
     ("POST", &["supervisor", "peer", "control"]),
+    ("POST", &["supervisor", "peer", "chat"]),
+    ("POST", &["supervisor", "peer", "memory-sync"]),
     ("POST", &["workspace", "worktree-file-read"]),
 ];
 
@@ -4135,6 +4154,21 @@ pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
             // The pull-request lane (owner only on the machine, like the panel).
             | ("GET", ["supervisor", "prs"])
             | ("GET" | "POST", ["supervisor", "memory"])
+            // Supervisor chat device routes (plan goat-supervisor-lease-chat-ui). The machine
+            // authorizes the device and maps each route to one chat op; harness writes and the
+            // hub's `/sync/*` merges have no device route. The two `supervisor/peer/*` chat
+            // routes stay end-to-end only (E2E_ONLY_ROUTES).
+            | ("GET" | "POST", ["supervisor", "chat", "threads"])
+            | ("GET", ["supervisor", "chat", "threads", _])
+            | ("POST", ["supervisor", "chat", "threads", _, "children" | "turns"])
+            | ("GET", ["supervisor", "chat", "threads", _, "events"])
+            | ("GET", ["supervisor", "chat", "outbox"])
+            | ("DELETE", ["supervisor", "chat", "outbox", _])
+            | ("GET", ["supervisor", "harnesses"])
+            | ("GET", ["supervisor", "harnesses", "discover"])
+            | ("GET", ["supervisor", "runtime-stamps"])
+            | ("GET" | "POST", ["supervisor", "memories"])
+            | ("DELETE", ["supervisor", "memories", _])
             // Supervisor lease daemon routes (plan tasks 5 and 8). `GET supervisor/checkpoint`
             // is deliberately absent: the checkpoint carries tokens and this proxied route
             // forwards plaintext bodies, so it travels only over the paired end-to-end channel.
@@ -7484,7 +7518,7 @@ mod tests {
 
     #[test]
     fn test_e2e_only_routes_denied_on_plaintext_relay() {
-        assert_eq!(E2E_ONLY_ROUTES.len(), 28);
+        assert_eq!(E2E_ONLY_ROUTES.len(), 30);
         test_agent_history_search_denied_on_plaintext_relay();
         for &(method, parts) in E2E_ONLY_ROUTES {
             let method = Method::from_bytes(method.as_bytes()).unwrap();
@@ -7518,6 +7552,70 @@ mod tests {
         assert!(!outcome_unknown_mutation(
             &Method::POST,
             "/api/v1/github/pr/list"
+        ));
+    }
+
+    #[test]
+    fn test_supervisor_chat_peer_routes_are_e2e_only_and_device_routes_are_exact() {
+        for path in ["supervisor/peer/chat", "supervisor/peer/memory-sync"] {
+            assert!(
+                E2E_ONLY_ROUTES
+                    .iter()
+                    .any(|(method, parts)| *method == "POST" && parts.join("/") == path),
+                "{path}"
+            );
+            assert!(!allowed_http_route(&Method::POST, path), "{path}");
+        }
+        for (method, path) in [
+            (Method::GET, "supervisor/chat/threads"),
+            (Method::POST, "supervisor/chat/threads"),
+            (Method::GET, "supervisor/chat/threads/thr-1"),
+            (Method::POST, "supervisor/chat/threads/thr-1/children"),
+            (Method::GET, "supervisor/chat/threads/thr-1/events"),
+            (Method::POST, "supervisor/chat/threads/thr-1/turns"),
+            (Method::GET, "supervisor/chat/outbox"),
+            (Method::DELETE, "supervisor/chat/outbox/req-1"),
+            (Method::GET, "supervisor/harnesses"),
+            (Method::GET, "supervisor/harnesses/discover"),
+            (Method::GET, "supervisor/runtime-stamps"),
+            (Method::GET, "supervisor/memories"),
+            (Method::POST, "supervisor/memories"),
+            (Method::DELETE, "supervisor/memories/mem-1"),
+        ] {
+            assert!(allowed_http_route(&method, path), "{method} {path}");
+        }
+        // No harness write, no other method on a chat route, no hub sync merge.
+        for (method, path) in [
+            (Method::POST, "supervisor/harnesses"),
+            (Method::DELETE, "supervisor/harnesses/h-1"),
+            (Method::DELETE, "supervisor/chat/threads/thr-1"),
+            (Method::PUT, "supervisor/chat/threads/thr-1/turns"),
+            (Method::GET, "supervisor/chat/threads/thr-1/turns"),
+            (Method::POST, "supervisor/chat/outbox"),
+            (Method::POST, "supervisor/runtime-stamps"),
+            (Method::POST, "sync/memories/merge"),
+            (Method::POST, "supervisor/memories/merge"),
+        ] {
+            assert!(!allowed_http_route(&method, path), "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn test_supervisor_chat_send_is_outcome_unknown_on_a_dropped_reply() {
+        let turns = "/api/v1/supervisor/chat/threads/thr-1/turns";
+        assert!(outcome_unknown_mutation(&Method::POST, turns));
+        assert!(outcome_unknown_mutation(
+            &Method::POST,
+            &format!("{turns}?requestId=r-1")
+        ));
+        assert!(!outcome_unknown_mutation(&Method::GET, turns));
+        assert!(!outcome_unknown_mutation(
+            &Method::POST,
+            "/api/v1/supervisor/chat/threads"
+        ));
+        assert!(!outcome_unknown_mutation(
+            &Method::POST,
+            "/api/v1/supervisor/memories"
         ));
     }
 

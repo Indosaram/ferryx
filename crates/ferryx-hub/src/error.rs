@@ -23,6 +23,9 @@ pub enum HubError {
     /// the lane and points to adoption. Its wire code is [`HubError::code`].
     #[error("LEGACY_LANE_HISTORICAL: {0}")]
     LegacyLaneHistorical(String),
+    /// A contract entry point whose owning lane has not landed yet; wire code `NOT_IMPLEMENTED`.
+    #[error("NOT_IMPLEMENTED: {0}")]
+    NotImplemented(String),
 }
 
 pub type Result<T> = std::result::Result<T, HubError>;
@@ -40,6 +43,7 @@ impl HubError {
     pub fn code(&self) -> Option<&'static str> {
         match self {
             Self::LegacyLaneHistorical(_) => Some(crate::lanes::runner::LEGACY_LANE_HISTORICAL),
+            Self::NotImplemented(_) => Some(crate::supervisor_chat::ops::NOT_IMPLEMENTED),
             _ => None,
         }
     }

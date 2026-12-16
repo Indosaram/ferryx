@@ -199,6 +199,17 @@ pub enum Operation {
     SupervisorControl {
         action: serde_json::Value,
     },
+    /// One supervisor chat op from a standby for the holder's hub
+    /// (`POST supervisor/peer/chat`, `supervisorChatPeerV1`, end-to-end only): a tagged
+    /// `ferryx_hub::supervisor_chat::ops::ChatOp`.
+    SupervisorPeerChat {
+        op: serde_json::Value,
+    },
+    /// One synced-memory exchange round (`POST supervisor/peer/memory-sync`,
+    /// `supervisorMemorySyncV1`, end-to-end only): a `ferryx_hub::sync::MemoryExchangeRequest`.
+    SupervisorPeerMemorySync {
+        exchange: serde_json::Value,
+    },
     /// Sealed remote vault lease request (`POST /api/v1/vault/lease`, `vaultRemoteLeaseV1`).
     VaultLeaseRequest {
         request: crate::vault::remote_lease::VaultLeaseRequestV1,
@@ -597,6 +608,8 @@ impl Operation {
                 | Self::LaneLifecycle { .. }
                 | Self::SupervisorConverse { .. }
                 | Self::SupervisorControl { .. }
+                | Self::SupervisorPeerChat { .. }
+                | Self::SupervisorPeerMemorySync { .. }
         )
     }
 
@@ -702,6 +715,20 @@ impl Operation {
                 path = "supervisor/peer/control";
                 r.capability =
                     Some(crate::remote::server::supervisor_api::SUPERVISOR_PEER_CAPABILITY);
+                r.e2e_only = true;
+            }
+            Self::SupervisorPeerChat { .. } => {
+                path = "supervisor/peer/chat";
+                r.capability =
+                    Some(crate::remote::server::supervisor_api::SUPERVISOR_CHAT_PEER_CAPABILITY);
+                r.e2e_only = true;
+                // A send runs the holder's harness turn (up to 600 s) before it answers.
+                r.budget_secs = Some(660);
+            }
+            Self::SupervisorPeerMemorySync { .. } => {
+                path = "supervisor/peer/memory-sync";
+                r.capability =
+                    Some(crate::remote::server::supervisor_api::SUPERVISOR_MEMORY_SYNC_CAPABILITY);
                 r.e2e_only = true;
             }
             Self::Directories {
@@ -1108,7 +1135,9 @@ impl Operation {
             Self::SupervisorRequest { envelope: body }
             | Self::SupervisorObserve { observation: body }
             | Self::SupervisorConverse { input: body }
-            | Self::SupervisorControl { action: body } => {
+            | Self::SupervisorControl { action: body }
+            | Self::SupervisorPeerChat { op: body }
+            | Self::SupervisorPeerMemorySync { exchange: body } => {
                 r.method = Method::POST;
                 r.body = Some(
                     serde_json::to_vec(body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
@@ -3451,7 +3480,9 @@ fn map_result(
         | Operation::LaneLifecycle { .. }
         | Operation::SupervisorRead { .. }
         | Operation::SupervisorConverse { .. }
-        | Operation::SupervisorControl { .. } => OperationResult::Supervisor(decode(bytes)?),
+        | Operation::SupervisorControl { .. }
+        | Operation::SupervisorPeerChat { .. }
+        | Operation::SupervisorPeerMemorySync { .. } => OperationResult::Supervisor(decode(bytes)?),
         Operation::VaultLeaseRequest { .. } => OperationResult::VaultLeaseGrant(decode(bytes)?),
         Operation::VaultRevocationPage { .. } => {
             OperationResult::VaultRevocationPage(decode(bytes)?)
