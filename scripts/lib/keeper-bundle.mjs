@@ -1,34 +1,17 @@
-// Keeper payload for release bundles. The plan ships the supervisor and the keeper in ONE release:
-// "the build asserts the keeper binary is present in the bundle", and there must be no build in
-// which supervised restart can run keeper-less.
+// Stages a daemon and a PTY keeper into the macOS app layout, for QA harnesses that run a keeper
+// beside a daemon in a temp runtime.
 //
-// The keeper binary is built from its own workspace (`crates/ferryx-ptykeeper`, which declares an
-// empty `[workspace]` so it never joins the app's), staged as arm64, and placed inside the app bundle
-// at `Contents/Resources/keeper/`. It is copied in by the release scripts rather than declared in
-// `tauri.conf.json`'s `bundle.resources` on purpose: a missing resource path makes every
-// developer `tauri build` fail, which would force a keeper compile before any app could bundle.
-// The release path is what must be impossible to run keeper-less, so the assertion lives there and
-// is checked against the bytes that ship.
-//
-// `keeper.json` beside the binary is the single source the release manifest and `provenance.json`
-// quote: version (the install directory name, `~/.ferryx/keeper/<version>/`), protocol major, and
-// the sha256 of exactly these bytes. A manifest that disagrees with the binary on disk is refused,
-// because the daemon installs a generation under that version and never replaces it.
-//
-// `version` is the APP version, not the keeper crate's own `0.1.0`
-// (`src-tauri/src/daemon/keeper_launchd.rs::keeper_generation_version`). The generation name is an
-// identity that must change per release; a constant crate version would collide with the previous
-// release's directory and trip the daemon's immutable-bytes refusal on every upgrade. The crate
-// version is still recorded, as `crateVersion`, for diagnosis only.
+// The keeper is retired: no release ships it, and the daemon adopts any keeper still running at
+// startup and installs none. Harnesses that still exercise keeper-owned sessions start a keeper
+// binary themselves; this module only lays the bytes out where those harnesses expect them, with a
+// `keeper.json` that records the version, protocol and sha256 of the staged copy.
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   readFileSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
@@ -131,64 +114,13 @@ export function keeperProtocol(sourceDir) {
 }
 
 /**
- * Builds the keeper for the target triple, copies the result into `destDir`, and writes
- * `keeper.json`.
- *
- * Each triple is a separate `cargo build` of the keeper's own workspace. `--target-dir` points at
- * the release's cargo target directory, so the keeper's artifacts neither land in the crate
- * directory inside the isolated source tree nor collide with the app's build output.
- */
-export function buildKeeperUniversal({
-  sourceDir,
-  targetDir,
-  destDir,
-  triples,
-  appVersion,
-  env = process.env,
-  exec = execFileSync,
-  sourceDateEpoch = null,
-}) {
-  if (!triples || triples.length === 0) {
-    throw new KeeperBundleError("KEEPER_NO_TARGETS", "no target triple was given, so no keeper could be built");
-  }
-  // The generation name is the app version; see the header for why the crate version cannot be it.
-  requireGenerationVersion(appVersion);
-  const crateVersion = keeperCrateVersion(sourceDir);
-  const protocol = keeperProtocol(sourceDir);
-  const buildEnv = { ...env, CARGO_TARGET_DIR: targetDir };
-  if (sourceDateEpoch !== null) buildEnv.SOURCE_DATE_EPOCH = String(sourceDateEpoch);
-  const slices = [];
-  for (const triple of triples) {
-    exec(
-      "cargo",
-      [
-        "build", "--manifest-path", join(sourceDir, KEEPER_CRATE_REL, "Cargo.toml"),
-        "--release", "--target", triple, "--target-dir", targetDir,
-        "--bin", KEEPER_BINARY_NAME,
-      ],
-      { cwd: sourceDir, env: buildEnv, stdio: "pipe" },
-    );
-    const slice = join(targetDir, triple, "release", KEEPER_BINARY_NAME);
-    if (!existsSync(slice)) {
-      throw new KeeperBundleError(
-        "KEEPER_BUILD_MISSING",
-        `cargo reported success but ${slice} does not exist; the keeper was not built for ${triple}`,
-      );
-    }
-    slices.push(slice);
-  }
-  const staged = stageKeeper({ destDir, slices, version: appVersion, crateVersion, protocol, triples, exec });
-  return { ...staged, slices };
-}
-
-/**
  * Places `slices` (one per architecture) at `destDir/ferryx-ptykeeper` and records `keeper.json`.
  *
  * Exactly one slice is staged; multi-architecture payloads are rejected.
  * The digest is taken from the final file, not from a slice, so it describes the bytes that are
  * installed into `~/.ferryx/keeper/<version>/`.
  */
-export function stageKeeper({ destDir, slices, version, crateVersion, protocol, triples = [], exec = execFileSync }) {
+export function stageKeeper({ destDir, slices, version, crateVersion, protocol, triples = [] }) {
   if (!slices || slices.length === 0) {
     throw new KeeperBundleError("KEEPER_NO_SLICES", "no keeper slice to stage");
   }
@@ -214,80 +146,6 @@ export function stageKeeper({ destDir, slices, version, crateVersion, protocol, 
   };
   writeFileSync(join(destDir, KEEPER_MANIFEST_NAME), `${JSON.stringify(manifest, null, 2)}\n`);
   return { dir: destDir, binary, manifest };
-}
-
-/**
- * Asserts a staged keeper directory is exactly what it claims: a runnable binary, and a manifest
- * whose version and digest match these bytes.
- *
- * Every failure is typed. `expectedVersion` is the crate version of the source tree the release was
- * built from; a bundle carrying a different version would plant a generation the daemon cannot
- * describe, and a digest that disagrees with the binary means the manifest describes something else.
- */
-export function assertKeeperBundled({ resourceDir, expectedVersion = null, expectedCrateVersion = null }) {
-  const binary = join(resourceDir, KEEPER_BINARY_NAME);
-  const manifestPath = join(resourceDir, KEEPER_MANIFEST_NAME);
-  if (!existsSync(binary)) {
-    throw new KeeperBundleError(
-      "KEEPER_MISSING",
-      `no keeper binary at ${binary}; the release would ship without the process that owns PTY masters`,
-      { resourceDir },
-    );
-  }
-  const stat = statSync(binary);
-  if (!stat.isFile()) throw new KeeperBundleError("KEEPER_NOT_A_FILE", `${binary} is not a regular file`);
-  if ((stat.mode & 0o111) === 0) {
-    throw new KeeperBundleError(
-      "KEEPER_NOT_EXECUTABLE",
-      `${binary} is not executable (mode ${(stat.mode & 0o777).toString(8)})`,
-    );
-  }
-  if (!existsSync(manifestPath)) {
-    throw new KeeperBundleError("KEEPER_MANIFEST_MISSING", `no ${KEEPER_MANIFEST_NAME} beside ${binary}`);
-  }
-  let manifest;
-  try {
-    manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-  } catch (error) {
-    throw new KeeperBundleError("KEEPER_MANIFEST_UNREADABLE", `${manifestPath} is not JSON: ${error.message}`);
-  }
-  if (manifest.schema !== KEEPER_MANIFEST_SCHEMA) {
-    throw new KeeperBundleError(
-      "KEEPER_SCHEMA_UNSUPPORTED",
-      `${manifestPath} declares schema ${JSON.stringify(manifest.schema)}, expected ${KEEPER_MANIFEST_SCHEMA}`,
-    );
-  }
-  if (typeof manifest.version !== "string" || !/^\d+\.\d+\.\d+/.test(manifest.version)) {
-    throw new KeeperBundleError(
-      "KEEPER_VERSION_UNREADABLE",
-      `${manifestPath} has no version a ~/.ferryx/keeper/<version>/ generation directory accepts`,
-    );
-  }
-  // `manifest.version` is the app version (the generation name); the crate version is separate.
-  // Both are checked when the caller knows them, so neither can drift from the build it describes.
-  if (expectedVersion !== null && manifest.version !== expectedVersion) {
-    throw new KeeperBundleError(
-      "KEEPER_VERSION_MISMATCH",
-      `${manifestPath} records generation ${manifest.version} but this release is ${expectedVersion}`,
-      { expectedVersion, recorded: manifest.version },
-    );
-  }
-  if (expectedCrateVersion !== null && manifest.crateVersion !== expectedCrateVersion) {
-    throw new KeeperBundleError(
-      "KEEPER_VERSION_MISMATCH",
-      `${manifestPath} records crate version ${manifest.crateVersion} but the source tree builds ${expectedCrateVersion}`,
-      { expectedCrateVersion, recorded: manifest.crateVersion },
-    );
-  }
-  const actual = sha256(readFileSync(binary));
-  if (manifest.sha256 !== actual) {
-    throw new KeeperBundleError(
-      "KEEPER_DIGEST_MISMATCH",
-      `${manifestPath} records sha256 ${manifest.sha256} but ${binary} hashes to ${actual}`,
-      { recorded: manifest.sha256, actual },
-    );
-  }
-  return { binary, manifestPath, manifest, sha256: actual };
 }
 
 /**
@@ -422,84 +280,3 @@ export function stageAppBundle({
     keeperSha256: staged.manifest.sha256,
   };
 }
-
-/** Copies a staged keeper directory into `Contents/Resources/keeper` of `appPath`. */
-export function installKeeperIntoApp({ appPath, stagedDir }) {
-  const target = join(appPath, "Contents", "Resources", KEEPER_RESOURCE_DIR);
-  mkdirSync(target, { recursive: true });
-  for (const name of [KEEPER_BINARY_NAME, KEEPER_MANIFEST_NAME]) {
-    const source = join(stagedDir, name);
-    if (!existsSync(source)) throw new KeeperBundleError("KEEPER_MISSING", `no staged ${name} in ${stagedDir}`);
-    copyFileSync(source, join(target, name));
-  }
-  chmodSync(join(target, KEEPER_BINARY_NAME), 0o755);
-  return target;
-}
-
-/**
- * Rewrites `keeper.json`'s digest after the binary changed on disk.
- *
- * `strip` rewrites the Mach-O after the dSYM is archived, so the digest recorded at stage time
- * describes bytes that no longer ship. Nothing compares against this digest today, but a manifest
- * describing a different file is exactly the stale metadata that turns a future integrity check
- * into a false alarm, so it is re-derived from the final bytes.
- */
-export function refreshKeeperDigest({ resourceDir }) {
-  const binary = join(resourceDir, KEEPER_BINARY_NAME);
-  const manifestPath = join(resourceDir, KEEPER_MANIFEST_NAME);
-  if (!existsSync(binary) || !existsSync(manifestPath)) {
-    throw new KeeperBundleError("KEEPER_MISSING", `no keeper binary and manifest under ${resourceDir}`);
-  }
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-  const bytes = readFileSync(binary);
-  manifest.sha256 = sha256(bytes);
-  manifest.bytes = bytes.length;
-  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
-  return manifest;
-}
-
-/**
- * Asserts the built app bundle really carries the keeper.
- *
- * Runs on the bundle Tauri just produced and before anything is sealed, signed or notarized, so a
- * release cannot reach a dSYM archive or a DMG without the keeper in it.
- */
-export function assertKeeperInApp({ appPath, expectedVersion = null, expectedCrateVersion = null }) {
-  const resourceDir = join(appPath, "Contents", "Resources", KEEPER_RESOURCE_DIR);
-  const checked = assertKeeperBundled({ resourceDir, expectedVersion, expectedCrateVersion });
-  return { ...checked, resourceDir };
-}
-
-/**
- * The two version expectations a bundle assertion needs, derived in ONE place.
- *
- * They answer different questions and a call site that supplies only one silently loses a check:
- * `expectedVersion` is the generation directory name (the app version), while
- * `expectedCrateVersion` is what the source tree actually builds. Omitting the latter makes
- * `assertKeeperBundled` skip the crate-version comparison entirely, so a bundle whose keeper crate
- * drifted from the daemon it ships beside would still pass.
- *
- * Returning both from one function means a call site cannot pass half the check by accident; it
- * spreads the result and gets the crate version read from the tree that was bundled.
- *
- * The generation name is checked against the app crate's own version here, because that is the
- * value the daemon compiles into `CARGO_PKG_VERSION` and installs the generation under. Nothing
- * else compares them: a caller that read `appVersion` from a different file (a `tauri.conf.json`
- * bumped without its `Cargo.toml`) would otherwise name a generation the shipped daemon does not
- * install, and every bundle assertion would agree with the plan while disagreeing with the binary.
- */
-export function keeperExpectations({ sourceDir, appVersion }) {
-  const daemonVersion = appCrateVersion(sourceDir);
-  if (appVersion !== daemonVersion) {
-    throw new KeeperBundleError(
-      "KEEPER_APP_VERSION_MISMATCH",
-      `the bundle would name keeper generation ${JSON.stringify(appVersion)} but the daemon built ` +
-        `from ${join(sourceDir, APP_CRATE_REL)} reports CARGO_PKG_VERSION ${JSON.stringify(daemonVersion)}; ` +
-        `the daemon installs its generation under that version, so \`keeper.json\` would describe a ` +
-        `generation no shipped daemon ever installs`,
-      { appVersion, daemonVersion },
-    );
-  }
-  return { expectedVersion: appVersion, expectedCrateVersion: keeperCrateVersion(sourceDir) };
-}
-

@@ -4,7 +4,7 @@
 # Compiles a release plan's macOS outputs on a Darwin build host so the coordinator only signs,
 # notarizes and packages them. It runs the same commands as the macbook stage of
 # release-local build (version stamp, frozen UI install, LGPL FFmpeg, the app bundle,
-# the headless binaries and the keeper), unsigned and without any
+# and the headless binaries), unsigned and without any
 # signing secret. The executables keep their debug info: the coordinator archives the dSYMs from
 # them and strips what ships.
 #
@@ -111,12 +111,11 @@ cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features
 rd_target_dir="$CARGO_TARGET_DIR/ferryx-rd"
 rd_rel="$rd_target_dir/$triple/release"
 cargo build --manifest-path crates/ferryx-rd/Cargo.toml --release -p ferryx-rd-app --features cli --target "$triple" --target-dir "$rd_target_dir" --bin ferryx-rd-client
-cargo build --manifest-path crates/ferryx-ptykeeper/Cargo.toml --release --target "$triple" --target-dir "$CARGO_TARGET_DIR" --bin ferryx-ptykeeper
 
 # The dSYMs are extracted here: each executable's debug map names object files under this host's
 # CARGO_TARGET_DIR, so dsymutil cannot rebuild them anywhere else.
 mkdir -p "$out/dsyms"
-for bin in ferryx ferryx-cli ferryx-ptykeeper; do
+for bin in ferryx ferryx-cli; do
   cp "$rel/$bin" "$out/release/$bin"
   dsymutil "$rel/$bin" -o "$out/dsyms/$bin.dSYM"
 done

@@ -1591,11 +1591,10 @@ class DirectDaemonArm {
 // keeper's own master-read path is behaving, but the report never subtracts it from a daemon arm and
 // `comparisonOf` never selects it.
 //
-// The comparable arm is `KeeperDaemonArm` (arm C): the keeper reached *through* the daemon. That arm
-// is reachable in this build -- `keeper_startup::start_production` calls
-// `KeeperRuntime::activate_new_sessions`, which flips the ownership flag after `KeeperSocketProbe`
-// proves a live keeper on the same runtime socket -- provided the daemon runs from a bundle-shaped
-// directory, which arm C stages for itself.
+// The comparable arm was `KeeperDaemonArm` (arm C): the keeper reached *through* the daemon. No build
+// reaches it any more -- `keeper_startup::start_production` adopts every keeper PTY into the daemon
+// and retires the keeper, so a new session is never keeper-owned -- and arm C reports that as its
+// typed gap instead of a number.
 // ---------------------------------------------------------------------------------------------
 
 class KeeperArm {

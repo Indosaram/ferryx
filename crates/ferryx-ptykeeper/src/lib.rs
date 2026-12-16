@@ -111,6 +111,11 @@ pub const CAPABILITY_EPOCH_FENCED_CHECKPOINT: &str = "epoch-fenced-checkpoint-v1
 /// it keeps paging output with `REPLAY`.
 pub const CAPABILITY_FD_HANDOFF: &str = "fd-handoff-v1";
 
+/// Advertised by a keeper that serves `RELINQUISH_PTY` and `RETIRE`: a daemon that acquired a
+/// session's PTY may keep it for good, and once the keeper owns nothing it can be told to exit.
+/// This is how the keeper's sessions move into the daemon and the keeper is retired.
+pub const CAPABILITY_RETIRE: &str = "keeper-retire-v1";
+
 /// Advertised by a keeper that accepts `CHECKPOINT_INSTALL` with one descriptor instead of base64
 /// `data`: a shared-memory object whose first `totalBytes` bytes are the checkpoint. The keeper copies
 /// it once instead of parsing and decoding it out of JSON. A daemon that does not see it uploads

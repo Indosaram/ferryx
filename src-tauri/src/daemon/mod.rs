@@ -23,12 +23,13 @@ pub mod handover_socket;
 pub mod handover_transaction;
 #[cfg(unix)]
 pub mod handover_wire;
+// Moves every PTY a running keeper still owns into this daemon over the keeper's SCM_RIGHTS handoff,
+// then retires the keeper. The keeper is no longer installed; this is how its sessions survive it.
+#[cfg(unix)]
+pub mod keeper_adopt;
 pub mod keeper_client;
-// Independent macOS LaunchAgent for the PTY keeper: its own label, its own log files, and its own
-// generation directory under `~/.ferryx/keeper/<version>/` so replacing the app bundle never
-// replaces the process that owns the masters. `launchctl` service ownership does not exist off
-// macOS, and the keeper itself is introduced on macOS first, so the module stays behind the gate
-// instead of pretending to manage a service it cannot.
+// The PTY keeper's macOS LaunchAgent: label and plist resolution, the job rendering the real-keeper
+// acceptance harness still uses, and deletion of a retired keeper's plist and generations.
 #[cfg(target_os = "macos")]
 pub mod keeper_launchd;
 // Production keeper integration: durable per-session ownership, the enable/disable and rollback

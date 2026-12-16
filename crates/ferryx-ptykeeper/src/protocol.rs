@@ -179,6 +179,14 @@ pub enum Kind {
     AcquirePtyAck = 0x00a1,
     /// `{sessionId}` -- the caller stopped reading; the keeper resumes. Echoed on success.
     ReleasePty = 0x00a2,
+    /// `{sessionId}` (`keeper-retire-v1`) -- the connection that holds the session's PTY keeps it
+    /// for good. The keeper forgets the session without signalling its child and without sending
+    /// the master EOF, so the child keeps running under the caller. Echoed on success.
+    RelinquishPty = 0x00a3,
+    /// `{}` (`keeper-retire-v1`) -- the keeper exits 0 once the echo is written, and only when it
+    /// owns no session; otherwise `ERROR RETIRE_REFUSED` and nothing changes. A keeper that
+    /// accepted refuses every later spawn.
+    Retire = 0x00b0,
     /// `{code, message, offset?}`.
     Error = 0x00f0,
     /// The keeper is about to exit; the peer should reconnect after it is replaced.
@@ -220,6 +228,8 @@ impl Kind {
             0x00a0 => AcquirePty,
             0x00a1 => AcquirePtyAck,
             0x00a2 => ReleasePty,
+            0x00a3 => RelinquishPty,
+            0x00b0 => Retire,
             0x00f0 => Error,
             0x00f1 => Shutdown,
             _ => return None,

@@ -9439,10 +9439,11 @@ impl DaemonServer {
                     vanished_keeper_principals = report.vanished_principals.clone();
                     keeper_attached = Some(report.attached.iter().cloned().collect());
                     tracing::info!(
-                        generation = ?report.generation,
-                        installed = report.installed,
                         keeper_live = report.keeper_live,
                         sessions = report.sessions.len(),
+                        adopted = report.adopted.len(),
+                        kept = report.kept.len(),
+                        retired = report.retired,
                         vanished = report.vanished.len(),
                         "keeper startup pass finished"
                     )

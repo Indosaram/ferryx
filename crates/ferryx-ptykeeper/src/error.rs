@@ -47,6 +47,8 @@ pub enum KeeperErrorCode {
     /// `ACQUIRE_PTY` while another connection holds the session's PTY, `RELEASE_PTY` from one that
     /// does not, or a PTY that cannot be handed off (its reader is gone or could not be parked).
     PtyHandoffRefused,
+    /// `RETIRE` while the keeper still owns a session (or is creating one).
+    RetireRefused,
 }
 
 impl KeeperErrorCode {
@@ -69,6 +71,7 @@ impl KeeperErrorCode {
             Self::InvalidSpawn => "INVALID_SPAWN",
             Self::ShuttingDown => "SHUTTING_DOWN",
             Self::PtyHandoffRefused => "PTY_HANDOFF_REFUSED",
+            Self::RetireRefused => "RETIRE_REFUSED",
         }
     }
 }

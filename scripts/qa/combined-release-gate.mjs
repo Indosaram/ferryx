@@ -42,8 +42,8 @@
  *            semantics, and the whole remote dispatch rests on those semantics.
  *
  * `phase2-launchd-chain` and `packaging-shipped-payload` are required steps, not optional extras:
- * the first is the only evidence launchd owns the supervisor, the second is the only place the
- * shipped keeper's digest and the rollback floor can be read. Both are `blocked` when their evidence
+ * the first is the only evidence launchd owns the supervisor, the second is the only check that the
+ * packaged app no longer carries the retired keeper payload. Both are `blocked` when their evidence
  * is absent, and a blocked step rejects - which is the difference between "missing evidence fails"
  * and "missing evidence is quietly skipped".
  *
@@ -141,8 +141,6 @@ import {
   evaluateSymbolicationEvidence,
 } from '../lib/release-symbolication.mjs';
 import { readTarGzMember, sha256Hex } from '../lib/dsym-symbolication.mjs';
-import { KEEPER_BINARY_NAME, KEEPER_MANIFEST_NAME, KEEPER_MANIFEST_SCHEMA, KEEPER_RESOURCE_DIR } from '../lib/keeper-bundle.mjs';
-import { KEEPER_MANIFEST_KEY, OLDEST_SAFE_ROLLBACK_KEY } from '../lib/release-keeper.mjs';
 
 /** This checkout, so every default path is this tree's own. */
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -213,9 +211,9 @@ const SELF_CHECK_CASE_IDS = Object.freeze(['isolation-guard', 'isolation_guard',
 
 /**
  * The Phase 3 acceptance set from the plan's "Verification gates" and Phase 3 acceptance text.
- * `mixed-ownership-drain`, `rollback-refusal-names-keeper-count` and
- * `ownership-disable-attaches-keeper-sessions` are the plan's enable/disable/rollback harness with
- * both ownership types present at once. Note what is NOT here: there is no FD-migration predicate.
+ * `rollback-refusal-names-keeper-count` is the rollback half of the plan's ownership harness. The
+ * enable/disable cases left with the routing flag: the daemon adopts every keeper PTY at startup,
+ * so no build routes a new session to a keeper any more. Note what is NOT here: there is no FD-migration predicate.
  * Plan rev 5 lines 149-152 make coexistence an ordering property (new spawns go to the keeper, direct
  * sessions drain where they are), and the Phase 3 author retracted the migration blocker in
  * `.omo/evidence/phase3-gate/CORRECTION-to-st_01a1e623.md`. A gate that demanded a migration seam
@@ -229,9 +227,7 @@ export const PHASE3_REQUIRED_CASES = Object.freeze([
   'multi-generation-compat',
   'mixed-generation-replacement-and-crash',
   'graceful-app-replacement',
-  'mixed-ownership-drain',
   'rollback-refusal-names-keeper-count',
-  'ownership-disable-attaches-keeper-sessions',
 ]);
 
 /** Phase 4 (a), (b), (c-direct) and the keeper-owned half of (c). Plan lines 248-263. */
@@ -1276,228 +1272,24 @@ export function evaluateLaunchdChainEvidence({ evidence, candidate }) {
   };
 }
 
-/** Where the keeper sits inside `Ferryx.app`, as the seal names it. */
-const KEEPER_SEAL_PATH = 'Resources/keeper/ferryx-ptykeeper';
+/** The retired keeper's payload members, which a packaged app must no longer carry. */
+export const RETIRED_KEEPER_MEMBERS = Object.freeze([
+  'Ferryx.app/Contents/Resources/keeper/ferryx-ptykeeper',
+  'Ferryx.app/Contents/Resources/keeper/keeper.json',
+  'Ferryx.app/Contents/Resources/keeper/latest.json',
+]);
 
 /**
- * The `<dict>` body of one top-level CodeResources section, or null when the section is absent.
- *
- * A single pattern over the whole document is wrong in both directions. `codesign` writes each digest
- * on its own indented line inside `<data>`, so a `([A-Za-z0-9+/=]+)` capture between `<data>` and
- * `</data>` matches nothing at all: measured against a real sealed bundle that pattern yields 0
- * entries, against 1467 once whitespace inside the element is allowed. And the sections are not
- * interchangeable - `files2` nests `<key>hash2</key><data>` inside each entry's `<dict>`, while
- * `rules`/`rules2` hold regex patterns such as `^Resources/` that a document-wide scan would record
- * as though they were sealed paths. Each section is bounded by the next top-level key, and `codesign`
- * writes `files`, `files2`, `rules` and `rules2` exactly once each.
+ * The packaged app must not carry the retired PTY keeper. The daemon adopts any keeper still running
+ * and installs none, so a payload in the archive would be signed, notarized and never run.
+ * `present` lists the members of [`RETIRED_KEEPER_MEMBERS`] found in the archive.
  */
-function codeResourcesSection(text, name) {
-  const marker = `<key>${name}</key>`;
-  const start = text.indexOf(marker);
-  if (start === -1) return null;
-  const from = start + marker.length;
-  let end = text.length;
-  for (const other of ['files', 'files2', 'rules', 'rules2']) {
-    if (other === name) continue;
-    const at = text.indexOf(`<key>${other}</key>`, from);
-    if (at !== -1 && at < end) end = at;
-  }
-  const body = text.slice(from, end);
-  const open = body.indexOf('<dict>');
-  return open === -1 ? null : body.slice(open);
-}
-
-/**
- * Every sealed path the document names, keyed by path with the digests recorded for it.
- *
- * `files` holds a bare `<data>` (SHA-1). `files2` holds `<dict><key>hash2</key><data>` (SHA-256), and
- * for nested code a `cdhash`/`requirement` pair instead of a file hash. Both are read so the keeper
- * can be checked against the SHA-256 `files2` records, which is the strong digest modern bundles
- * carry; a `files`-only SHA-1 is used when no `hash2` exists. Whitespace is stripped from every
- * captured digest because codesign wraps base64 across lines.
- */
-function readSealedEntries(text) {
-  const sealed = new Map();
-  const remember = (path, kind, raw) => {
-    const digest = raw.replace(/\s+/g, '');
-    if (!digest) return;
-    const entry = sealed.get(path) ?? {};
-    entry[kind] = digest;
-    sealed.set(path, entry);
-  };
-  const files = codeResourcesSection(text, 'files');
-  if (files) {
-    const pair = /<key>([^<]+)<\/key>\s*<data>([\s\S]*?)<\/data>/g;
-    for (let match = pair.exec(files); match; match = pair.exec(files)) remember(match[1], 'sha1', match[2]);
-  }
-  const files2 = codeResourcesSection(text, 'files2');
-  if (files2) {
-    const entry = /<key>([^<]+)<\/key>\s*<dict>([\s\S]*?)<\/dict>/g;
-    for (let match = entry.exec(files2); match; match = entry.exec(files2)) {
-      const hash2 = /<key>hash2<\/key>\s*<data>([\s\S]*?)<\/data>/.exec(match[2]);
-      if (hash2) {
-        remember(match[1], 'sha256', hash2[1]);
-        continue;
-      }
-      const hash = /<key>hash<\/key>\s*<data>([\s\S]*?)<\/data>/.exec(match[2]);
-      if (hash) remember(match[1], 'sha1', hash[1]);
-    }
-  }
-  return sealed;
-}
-
-/**
- * The code signature as the shipped archive records it.
- *
- * The hazard this closes is a signing-order one, reported by the packaging audit: `refreshKeeperDigest`
- * runs before `finalizeMacosBundle` re-signs the keeper, and re-signing appends a signature blob, so
- * `keeper.json` can describe bytes that no longer exist while the bundle still seals. `evaluateKeeperPayload`
- * catches that via the digest; this catches the other half - a keeper that is not in the seal at all,
- * which a digest match alone would not notice.
- *
- * The input is the archive's own `_CodeSignature/CodeResources`, never a summary of it: a JSON claim
- * that "the bundle is sealed" is exactly the synthetic evidence this gate refuses to accept. When the
- * resource is absent the step fails rather than being skipped, because an unsealed bundle cannot be
- * notarized and therefore cannot ship.
- */
-export function evaluateBundleSeal({ codeResourcesText, keeperBytes }) {
-  const problems = [];
-  if (typeof codeResourcesText !== 'string' || codeResourcesText.trim() === '') {
-    problems.push({
-      code: 'GATE_SEAL_MISSING',
-      detail: 'the packaged app carries no Contents/_CodeSignature/CodeResources, so the bundle is not sealed',
-    });
-    return { status: 'fail', problems, observed: null };
-  }
-  const sealed = readSealedEntries(codeResourcesText);
-
-  const digestOf = (bytes) => ({
-    sha256: createHash('sha256').update(bytes).digest('base64'),
-    sha1: createHash('sha1').update(bytes).digest('base64'),
-  });
-  const check = (label, resourcePath, bytes) => {
-    const recorded = sealed.get(resourcePath) ?? null;
-    if (!recorded || (!recorded.sha256 && !recorded.sha1)) {
-      problems.push({
-        code: 'GATE_SEAL_NOT_LISTED',
-        detail:
-          `${label} (${resourcePath}) has no file digest in CodeResources; the sealed bundle records neither ` +
-          'a SHA-1 nor a SHA-256 for it, so the shipped bytes are not covered',
-      });
-      return;
-    }
-    const digests = digestOf(bytes);
-    // `files2`' SHA-256 is the strong digest, so it decides whenever it is present.
-    const kind = recorded.sha256 ? 'sha256' : 'sha1';
-    if (recorded[kind] === digests[kind]) return;
-    problems.push({
-      code: 'GATE_SEAL_DIGEST_UNMATCHED',
-      detail:
-        `${label} hashes to ${kind}:${digests[kind]} but CodeResources records ${recorded[kind]} for it; ` +
-        'the shipped bytes are not the bytes that were sealed',
-    });
-  };
-
-  // Only the KEEPER is checked here. Apple records the main executable's hash in the CodeDirectory,
-  // not in `_CodeSignature/CodeResources`: in every real bundle this Mac holds (2026.1025.4,
-  // 2026.1026.1, 2026.1027.6) `MacOS/ferryx` is absent from the resource seal, which lists only
-  // `MacOS/ferryx-cli` (and, in bundles built before the `server` feature gate, `-account` and
-  // `-relay`) because those are nested code, not the bundle's own executable. Requiring it made
-  // this check impossible to satisfy on an honest build. The daemon bytes are not left unverified
-  // by dropping it: `buildCandidate` requires `--daemon-binary` to hash exactly to the packaged
-  // `Ferryx.app/Contents/MacOS/ferryx` member, so the shipped daemon is already bound to the
-  // candidate identity by digest.
-  if (keeperBytes && keeperBytes.length > 0) check('the keeper', KEEPER_SEAL_PATH, keeperBytes);
-  else problems.push({ code: 'GATE_SEAL_KEEPER_ABSENT', detail: 'no keeper bytes were available to check against the seal' });
-
-  return {
-    status: problems.length === 0 ? 'pass' : 'fail',
-    problems,
-    observed: { sealedEntries: sealed.size, keeperDigest: sealed.get(KEEPER_SEAL_PATH) ?? null },
-  };
-}
-
-/**
- * The keeper payload as it ships: `keeper.json` beside `ferryx-ptykeeper`, and its digest over the
- * exact bytes in the archive.
- *
- * This is checked on the packaged artifact because that is the only place a stale digest is visible.
- * `refreshKeeperDigest` runs before `finalizeMacosBundle`, so a keeper binary that is re-signed inside
- * the bundle would leave `keeper.json` describing bytes that no longer exist and the daemon's
- * `payload_digest` check would refuse the shipped keeper. Reported to the packaging owner
- * (st_01a1e60b); this gate only refuses to pass such a build.
- */
-export function evaluateKeeperPayload({ manifest, keeperBytes }) {
-  const problems = [];
-  if (!manifest || typeof manifest !== 'object') {
-    problems.push({ code: 'GATE_KEEPER_MANIFEST_MISSING', detail: `no ${KEEPER_MANIFEST_NAME} in the packaged bundle` });
-    return { status: 'fail', problems };
-  }
-  if (manifest.schema !== KEEPER_MANIFEST_SCHEMA) {
-    problems.push({
-      code: 'GATE_KEEPER_SCHEMA',
-      detail: `keeper manifest schema is ${JSON.stringify(manifest.schema ?? null)}, expected ${KEEPER_MANIFEST_SCHEMA}`,
-    });
-  }
-  if (typeof manifest.version !== 'string' || manifest.version.length === 0) {
-    problems.push({ code: 'GATE_KEEPER_VERSION', detail: 'the keeper manifest names no generation version' });
-  }
-  if (!keeperBytes || keeperBytes.length === 0) {
-    problems.push({ code: 'GATE_KEEPER_BINARY_MISSING', detail: `no ${KEEPER_BINARY_NAME} in the packaged bundle` });
-    return { status: 'fail', problems };
-  }
-  const actual = sha256Hex(keeperBytes);
-  if (manifest.sha256 !== actual) {
-    problems.push({
-      code: 'GATE_KEEPER_DIGEST_MISMATCH',
-      detail:
-        `${KEEPER_MANIFEST_NAME} records sha256 ${JSON.stringify(manifest.sha256 ?? null)} but the packaged ` +
-        `${KEEPER_BINARY_NAME} hashes to ${actual}; the shipped keeper would fail payload verification`,
-    });
-  }
-  if (manifest.bytes !== keeperBytes.length) {
-    problems.push({
-      code: 'GATE_KEEPER_BYTES_MISMATCH',
-      detail: `keeper.json records ${JSON.stringify(manifest.bytes ?? null)} bytes, the packaged binary is ${keeperBytes.length}`,
-    });
-  }
-  return { status: problems.length === 0 ? 'pass' : 'fail', problems, observed: { sha256: actual, bytes: keeperBytes.length } };
-}
-
-/**
- * The rollback floor as two shipped documents state it: the bundle's `keeper/latest.json` and the
- * published updater manifest. Plan Phase 3 requires the oldest safe rollback version in the release
- * manifest, and a bundle that states one floor while the release page promises another would make
- * `daemon::rollback` compare against a promise nobody published.
- *
- * `release-local.mjs` and `scripts/lib/keeper-rollback-manifest.mjs` each export a function of this
- * name with different inputs; neither is the authority this check needs (one is test-only, the other
- * is publish-time and reads the ledger). So this gate reads the two shipped documents itself and asks
- * the packaging owner to converge the two helpers.
- */
-export function evaluateRollbackFloor({ bundleManifest, publishedManifest }) {
-  const problems = [];
-  const bundleFloor = bundleManifest?.[KEEPER_MANIFEST_KEY]?.[OLDEST_SAFE_ROLLBACK_KEY];
-  const publishedFloor = publishedManifest?.[KEEPER_MANIFEST_KEY]?.[OLDEST_SAFE_ROLLBACK_KEY];
-  if (typeof bundleFloor !== 'string' || bundleFloor.length === 0) {
-    problems.push({
-      code: 'GATE_FLOOR_BUNDLE_MISSING',
-      detail: `the packaged keeper manifest states no ${OLDEST_SAFE_ROLLBACK_KEY}`,
-    });
-  }
-  if (typeof publishedFloor !== 'string' || publishedFloor.length === 0) {
-    problems.push({
-      code: 'GATE_FLOOR_PUBLISHED_MISSING',
-      detail: `the published latest.json states no keeper.${OLDEST_SAFE_ROLLBACK_KEY}`,
-    });
-  }
-  if (!problems.length && bundleFloor !== publishedFloor) {
-    problems.push({
-      code: 'GATE_FLOOR_MISMATCH',
-      detail: `the bundle states ${JSON.stringify(bundleFloor)} but the release publishes ${JSON.stringify(publishedFloor)}`,
-    });
-  }
-  return { status: problems.length === 0 ? 'pass' : 'fail', problems, observed: { bundleFloor, publishedFloor } };
+export function evaluateRetiredKeeperPayload({ present }) {
+  const problems = present.map((memberPath) => ({
+    code: 'GATE_RETIRED_KEEPER_SHIPPED',
+    detail: `the packaged artifact still carries ${memberPath}; the keeper is retired and must not ship`,
+  }));
+  return { status: problems.length === 0 ? 'pass' : 'fail', problems };
 }
 
 /**
@@ -1700,32 +1492,18 @@ export function buildCandidate({ runDir, commitSha, daemonBinary, keeperBinary, 
   if (runDir) {
     const artifactPath = join(runDir, PACKAGED_APP_ARTIFACT);
     const ferryx = artifactMember(artifactPath, PACKAGED_APP_MEMBER);
-    const keeper = artifactMember(artifactPath, `Ferryx.app/Contents/Resources/${KEEPER_RESOURCE_DIR}/${KEEPER_BINARY_NAME}`);
-    const keeperManifest = artifactMember(
-      artifactPath,
-      `Ferryx.app/Contents/Resources/${KEEPER_RESOURCE_DIR}/${KEEPER_MANIFEST_NAME}`,
-    );
-    const bundleFloor = artifactMember(
-      artifactPath,
-      `Ferryx.app/Contents/Resources/${KEEPER_RESOURCE_DIR}/latest.json`,
-    );
+    const retiredKeeper = RETIRED_KEEPER_MEMBERS.filter((memberPath) => artifactMember(artifactPath, memberPath) !== null);
     if (!ferryx) {
       problems.push({ code: 'GATE_ARTIFACT_MEMBER_MISSING', detail: `${artifactPath} has no ${PACKAGED_APP_MEMBER}` });
     }
     artifact = ferryx ? { sha256: ferryx.sha256, bytes: ferryx.bytes, path: artifactPath } : null;
-    packaged = { ferryx, keeper, keeperManifest, bundleFloor };
+    packaged = { ferryx, retiredKeeper };
     if (ferryx && ferryx.sha256 !== binaries.daemon.sha256) {
       problems.push({
         code: 'GATE_DAEMON_NOT_SHIPPED',
         detail:
           `--daemon-binary hashes to ${binaries.daemon.sha256} but the packaged ${PACKAGED_APP_MEMBER} hashes to ` +
           `${ferryx.sha256}; gate the shipped binary, not a build-tree one`,
-      });
-    }
-    if (keeper?.sha256 && keeper.sha256 !== binaries.keeper.sha256) {
-      problems.push({
-        code: 'GATE_KEEPER_NOT_SHIPPED',
-        detail: `--keeper-binary hashes to ${binaries.keeper.sha256} but the packaged keeper hashes to ${keeper.sha256}`,
       });
     }
   }
@@ -1752,9 +1530,7 @@ export function buildCandidate({ runDir, commitSha, daemonBinary, keeperBinary, 
     packaged: packaged
       ? {
           ferryx: packaged.ferryx?.sha256 ?? null,
-          keeper: packaged.keeper?.sha256 ?? null,
-          keeperManifest: packaged.keeperManifest?.sha256 ?? null,
-          bundleFloor: packaged.bundleFloor?.sha256 ?? null,
+          retiredKeeper: packaged.retiredKeeper,
         }
       : null,
   };
@@ -2245,7 +2021,7 @@ function plannedSteps(options) {
     { id: 'phase4-handover-failure', phase: 4, title: 'pre/post decision failure injection with observable serving assertions' },
     { id: 'risk-p99-echo', phase: 'risk', title: 'direct-daemon vs keeper-daemon p99 echo comparison' },
     { id: 'aux-host-agnostic-tests', phase: 'aux', title: 'host-agnostic test files, build-host-claims among them' },
-    { id: 'packaging-shipped-payload', phase: 'packaging', title: 'packaged keeper payload digest, bundle seal and rollback floor agreement' },
+    { id: 'packaging-shipped-payload', phase: 'packaging', title: 'packaged app carries no retired keeper payload' },
   ];
 }
 
@@ -2841,67 +2617,29 @@ async function runSteps(options, context) {
     }
   }
 
-  // -- Packaging: shipped keeper payload and rollback floor -----------------------------------
+  // -- Packaging: the retired keeper payload must not ship ------------------------------------
   if (want('packaging-shipped-payload')) {
     const id = 'packaging-shipped-payload';
-    if (!packaged?.keeperManifest) {
+    if (!packaged) {
       recordStep(blockedStep({
         id,
         phase: 'packaging',
-        title: 'packaged keeper payload',
-        code: 'GATE_PACKAGED_KEEPER_MISSING',
-        detail: 'the packaged artifact carries no Contents/Resources/keeper/keeper.json',
+        title: 'packaged app carries no retired keeper payload',
+        code: 'GATE_PACKAGED_ARTIFACT_MISSING',
+        detail: 'no release run directory was given, so the packaged artifact cannot be read',
       }));
     } else {
-      // Everything is read out of the packaged artifact, never out of a build tree: the digest a
-      // shipped keeper is verified against only exists in the tarball the user installs.
-      const artifactPath = join(runDir, PACKAGED_APP_ARTIFACT);
-      const artifactBytes = readFileSync(artifactPath);
-      const memberText = (name) => {
-        const read = readTarGzMember({ bytes: artifactBytes, memberPath: `Ferryx.app/Contents/Resources/${KEEPER_RESOURCE_DIR}/${name}` });
-        if (!read) return null;
-        writeFileSync(join(stepDir(outDir, id), name), read.bytes);
-        return read.bytes;
-      };
-      const manifestBytes = memberText(KEEPER_MANIFEST_NAME);
-      const keeperBytes = memberText(KEEPER_BINARY_NAME);
-      const bundleFloorBytes = memberText('latest.json');
-      const parseOrNull = (bytes) => {
-        if (!bytes) return null;
-        try {
-          return JSON.parse(bytes.toString('utf8'));
-        } catch {
-          return null;
-        }
-      };
-      const payload = evaluateKeeperPayload({ manifest: parseOrNull(manifestBytes), keeperBytes });
-      const bundleFloor = parseOrNull(bundleFloorBytes);
-      const publishedManifest = readJsonIfPresent(join(runDir, 'publish', 'latest.json'));
-      const floor = evaluateRollbackFloor({ bundleManifest: bundleFloor, publishedManifest });
-      // The seal, from the archive's own `_CodeSignature/CodeResources`. `evaluateBundleSeal` existed
-      // but nothing called it, so a keeper that was re-signed after `refreshKeeperDigest` would leave
-      // `keeper.json` describing bytes that no longer exist while the digest check still passed on
-      // the tarball member. Reading the seal from the shipped archive closes that gap: the member the
-      // digest names must also be the member the bundle seals.
-      const codeResources = readTarGzMember({
-        bytes: artifactBytes,
-        memberPath: 'Ferryx.app/Contents/_CodeSignature/CodeResources',
-      });
-      const seal = evaluateBundleSeal({
-        codeResourcesText: codeResources ? codeResources.bytes.toString('utf8') : null,
-        keeperBytes,
-      });
-      const problems = [...payload.problems, ...floor.problems, ...seal.problems];
+      const evaluated = evaluateRetiredKeeperPayload({ present: packaged.retiredKeeper });
       recordStep({
         id,
         phase: 'packaging',
-        title: 'packaged keeper payload digest, bundle seal and rollback floor',
-        status: problems.length === 0 ? 'pass' : 'fail',
+        title: 'packaged app carries no retired keeper payload',
+        status: evaluated.status,
         exitCode: null,
         command: null,
         logs: null,
-        counts: { keeperBytes: payload.observed?.bytes ?? null, sealedEntries: seal.observed?.sealedEntries ?? null },
-        problems,
+        counts: { retiredKeeperMembers: packaged.retiredKeeper.length },
+        problems: evaluated.problems,
       });
     }
   }

@@ -297,8 +297,9 @@ export async function readSourceFacts(root) {
     fdMigrationPresent: /MigrateMaster|MigrateFd|MigrateOwnership|migrate_master/.test(
       [protocol, keeperClient, daemonServer].join('\n'),
     ),
-    // A rollback surface a user can actually invoke. `rollback_gate` is a pure function today.
-    rollbackGateDefined: /pub fn rollback_gate\(/.test(keeperLaunchd),
+    // The rollback decision: `daemon/rollback.rs::decide_rollback` refuses while a keeper-owned session
+    // lives. It replaced `keeper_launchd::rollback_gate` when the keeper was retired.
+    rollbackGateDefined: /pub fn decide_rollback\(/.test(rollback),
     // Enable and disable are different seams and must not be measured as one. New PTYs are opened in
     // the daemon process: `start_production` calls `reconcile_and_route_new_sessions_to_daemon`, which
     // attaches every keeper-held session and then writes the flag OFF on every start. So the disable
@@ -329,7 +330,7 @@ export async function readSourceFacts(root) {
     // `daemon/rollback.rs` is the module that actually decides a rollback, so it is where the gate's
     // production call site lives; leaving it out reported "no call site" on a tree that has one.
     rollbackGateCallSitesOutsideDefinition: [daemonServer, cli, keeperClient, rollback].reduce(
-      (total, text) => total + count(text, /rollback_gate\(|rollback_refusal_message\(/g),
+      (total, text) => total + count(text, /(?<!fn )decide_rollback\(/g),
       0,
     ),
     // `ferryx-cli service rollback` is a version downgrade, NOT the mixed-ownership gate: it parses a
@@ -337,7 +338,7 @@ export async function readSourceFacts(root) {
     // Counting it here would let the plan's mixed-ownership requirement be satisfied by a verb that
     // never looks at who owns a session, so the two are measured apart.
     rollbackCliVerb: /"(rollback|downgrade)"/.test(cli),
-    rollbackCliReachesGate: /run_rollback\(/.test(cli) && /rollback_gate\(/.test(rollback),
+    rollbackCliReachesGate: /run_rollback\(/.test(cli) && /(?<!fn )decide_rollback\(/.test(rollback),
     // The graceful handover a normal app replacement uses: the three daemon verbs plus the CLI flag
     // a successor is started with. These are what the graceful case drives, and none of them depends
     // on the keeper, so they are measured separately from keeper routing.
