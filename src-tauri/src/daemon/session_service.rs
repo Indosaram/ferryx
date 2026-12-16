@@ -3001,7 +3001,7 @@ impl DaemonSessionService {
                         cwd: None,
                         cols: request.cols,
                         rows: request.rows,
-                        shell: None,
+                        shell: request.shell.clone(),
                     },
                     startup,
                 ),
@@ -3711,11 +3711,6 @@ impl DaemonSessionService {
         .map_err(|error| error.to_string())
     }
 
-    #[cfg(test)]
-    pub(super) fn watch_remote_session(&self, id: &str) -> Result<(), String> {
-        self.watch_remote_session_with_baseline(id, None)
-    }
-
     pub(super) fn watch_remote_session_with_baseline(
         &self,
         id: &str,
@@ -4096,6 +4091,12 @@ impl DaemonSessionService {
             .await
             .map_err(SpawnError::Structured)?;
         let relative = Self::remote_spawn_relative_path(&project.repo_root, &root);
+        let startup = crate::ipc::terminal::paired_resume_startup(fingerprint.startup.as_ref());
+        // The machine's shell setting means what the target platform says it means; an agent
+        // startup names its own program, so only a shell pane carries it.
+        let shell = matches!(startup, crate::remote::machine_protocol::Startup::Shell)
+            .then(|| host.shell_program(Some(environment.platform)))
+            .flatten();
         let session = crate::ssh::daemon_route::create_session(
             &paired_hosts,
             &view,
@@ -4105,7 +4106,8 @@ impl DaemonSessionService {
                 cwd_relative: (!relative.is_empty()).then_some(relative),
                 cols,
                 rows,
-                startup: crate::ipc::terminal::paired_resume_startup(fingerprint.startup.as_ref()),
+                startup,
+                shell,
             },
         )
         .await
@@ -4123,8 +4125,16 @@ impl DaemonSessionService {
         ) {
             Ok((id, _)) => id,
             Err(error) => {
-                crate::ssh::daemon_route::close_session(&paired_hosts, &view, &session.target)
-                    .await;
+                if let Err(close) = crate::ssh::daemon_route::close_session(
+                    &paired_hosts,
+                    &view.host_id,
+                    view.generation,
+                    &session.target,
+                )
+                .await
+                {
+                    tracing::warn!(host_id = %view.host_id, code = %close.code, "Failed to close an untaken SSH daemon session");
+                }
                 return Err(SpawnError::Structured(
                     crate::ipc::terminal::map_client_error(
                         &error,
@@ -5496,11 +5506,22 @@ impl DaemonSessionService {
         session_id: &str,
     ) -> Result<(), crate::terminal::PtyError> {
         let remote = self.terminal_service.remote().contains(session_id);
+        // A pane on an SSH target's own daemon is a paired proxy. Closing it must end the PTY
+        // on the target too, whatever asked for the close (pane close, Remove Project, split
+        // cancel): the proxy detach alone leaves that PTY running with no pane. A pure detach
+        // (GUI disconnect, reattach, drag) goes through `PairedTerminalDetach`, never here.
+        let descriptor = self.paired_ssh_descriptor(session_id).await;
+        let paired_ssh = descriptor.is_some();
         let closed = self.terminal_service.close_session(session_id).await;
+        let target_closed = match descriptor {
+            Some(descriptor) => self.close_paired_ssh_target(session_id, descriptor).await,
+            None => Ok(()),
+        };
         // A failed local close leaves the session running, so it keeps its ownership for a
         // retry. A remote close forgets the session even when its target could not be stopped
         // (host unreachable or target already gone), so its ownership must be released too.
-        if closed.is_err() && !remote {
+        // A paired SSH pane is forgotten the same way.
+        if closed.is_err() && !remote && !paired_ssh {
             return closed;
         }
         self.release_session_ownership(session_id);
@@ -5511,7 +5532,62 @@ impl DaemonSessionService {
                 .await
                 .map_err(crate::terminal::PtyError::Other)?;
         }
-        closed
+        closed.and(target_closed)
+    }
+
+    /// The stored descriptor of `session_id` when it is a paired pane on an SSH target's daemon.
+    /// The pane's own record names an `ssh:` project; after a restart that record is gone, so
+    /// the inventory row reached over an SSH forward (`ssh_host_id`) decides instead.
+    async fn paired_ssh_descriptor(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::terminal::paired_daemon::Descriptor> {
+        if !crate::terminal::paired_runtime::Runtime::owns(session_id) {
+            return None;
+        }
+        let descriptor = self.terminal_service.paired().descriptor(session_id)?;
+        let ssh_project = self
+            .session_metadata
+            .read()
+            .get(session_id)
+            .map(|meta| crate::ssh::projects::is_remote(&meta.workspace_id));
+        if let Some(ssh_project) = ssh_project {
+            return ssh_project.then_some(descriptor);
+        }
+        let service = self.paired_hosts.lock().clone()?;
+        let hosts = service.list().await.ok()?;
+        hosts
+            .iter()
+            .any(|host| host.host_id == descriptor.host_id && host.ssh_host_id.is_some())
+            .then_some(descriptor)
+    }
+
+    /// Ends the target PTY behind a paired SSH pane and drops the pane's stored descriptor, so
+    /// a later restore cannot reattach to it. The descriptor goes even when the target could
+    /// not be reached, matching how a helper-bridge close forgets an unreachable session; the
+    /// error is still returned so the caller learns the PTY may be running.
+    async fn close_paired_ssh_target(
+        &self,
+        session_id: &str,
+        descriptor: crate::terminal::paired_daemon::Descriptor,
+    ) -> Result<(), crate::terminal::PtyError> {
+        self.terminal_service.paired().remove_descriptor(session_id);
+        let service = self.paired_hosts.lock().clone().ok_or_else(|| {
+            crate::terminal::PtyError::Other("MACHINE_SERVICE_UNAVAILABLE".into())
+        })?;
+        crate::ssh::daemon_route::close_session(
+            &service,
+            &descriptor.host_id,
+            descriptor.generation,
+            &descriptor.target,
+        )
+        .await
+        .map_err(|error| {
+            crate::terminal::PtyError::Other(format!(
+                "REMOTE_CLOSE_FAILED: {} (host {}, session {})",
+                error.code, descriptor.host_id, descriptor.target.session_id
+            ))
+        })
     }
 
     pub(super) async fn handle_hibernate(
@@ -5725,6 +5801,37 @@ impl DaemonSessionService {
         metadata.insert(id.into(), meta);
         drop(metadata);
         self.prune_dead_spawn_ownership(Instant::now());
+    }
+
+    /// Records `id` as a pane of the SSH project `workspace_id`, the record `spawn_remote`
+    /// writes for a pane it opened on the target's daemon.
+    #[cfg(test)]
+    pub(crate) fn record_ssh_paired_pane_for_test(&self, id: &str, workspace_id: &str) {
+        let fingerprint = SpawnRequestFingerprint {
+            workspace_id: workspace_id.into(),
+            worktree: None,
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            shell: None,
+            provider_claim: None,
+            startup: None,
+            requested_session_id: None,
+        };
+        self.session_metadata.write().insert(
+            id.into(),
+            StoredSessionMeta {
+                lineage: None,
+                spawned_agent: None,
+                client_request_id: uuid::Uuid::new_v4().to_string(),
+                machine_session: None,
+                workspace_id: workspace_id.into(),
+                worktree: None,
+                cwd: PathBuf::from("/"),
+                provider_claim: None,
+                spawn_fingerprint: fingerprint,
+            },
+        );
     }
 
     #[cfg(test)]

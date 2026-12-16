@@ -210,6 +210,7 @@ async fn machine_terminal_websocket_publishes_authoritative_agent_state_and_igno
             inherit_from_session_id: None,
             cwd_relative: None,
             startup: m::Startup::Shell,
+            shell: None,
         };
 
         let op_res = machine_client
@@ -459,6 +460,7 @@ async fn loopback_relay_round_trips_agent_control_list_send_and_read() {
                             inherit_from_session_id: None,
                             cwd_relative: None,
                             startup: m::Startup::Shell,
+                            shell: None,
                         },
                     },
                 },
@@ -589,6 +591,7 @@ async fn gateway_stop_for_a_paired_session_ref_is_forwarded_and_audited_once_und
                             inherit_from_session_id: None,
                             cwd_relative: None,
                             startup: m::Startup::Shell,
+                            shell: None,
                         },
                     },
                 },
@@ -693,6 +696,109 @@ async fn gateway_stop_for_a_paired_session_ref_is_forwarded_and_audited_once_und
     outcome.unwrap();
 }
 
+/// Removing an SSH project ends the PTYs its panes opened on the target's daemon. Those panes are
+/// paired proxies, and a proxy detach alone left the target PTY running with no pane; a pure
+/// detach (GUI disconnect, reattach, drag) still leaves it running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_an_ssh_project_stops_its_target_daemon_sessions() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(root.path()).unwrap().join("ssh-target-project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        let workspace_id = register_workspace(&fixture.host_state, &workspace).await?;
+        let client = MachineClient::new();
+        let create = || async {
+            let created = client
+                .execute(
+                    &fixture.paired_service,
+                    OperationRequest {
+                        host_id: host.host_id.clone(),
+                        generation: host.generation,
+                        operation: Operation::CreateSession {
+                            request: m::CreateSessionRequest {
+                                request_id: uuid::Uuid::new_v4().to_string(),
+                                workspace_id: workspace_id.clone(),
+                                worktree: None,
+                                worktree_path: None,
+                                cols: 80,
+                                rows: 24,
+                                inherit_from_session_id: None,
+                                cwd_relative: None,
+                                startup: m::Startup::Shell,
+                                shell: None,
+                            },
+                        },
+                    },
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("create session: {error:?}"))?;
+            match created.result {
+                OperationResult::CreateSession(session) => Ok(session),
+                other => anyhow::bail!("expected a session, got {other:?}"),
+            }
+        };
+        let removed = create().await?;
+        let detached = create().await?;
+
+        let desktop_root = root.path().join("desktop-daemon");
+        let mut desktop = DaemonServer::new_with_paths(
+            Some(desktop_root.join("config")),
+            Some(desktop_root.join("auth")),
+        );
+        desktop.set_paired_hosts_for_test(fixture.paired_service.clone());
+        let terminal = desktop.terminal_service();
+        let ssh_project = "ssh:removed-project";
+        let install = |target: &m::RemoteTerminalTarget, project: &str| {
+            let proxy = Proxy::new(
+                Descriptor {
+                    host_id: host.host_id.clone(),
+                    generation: host.generation,
+                    target: target.clone(),
+                    after_sequence: None,
+                },
+                terminal.output_hub().clone(),
+            )
+            .unwrap();
+            let id = terminal.paired().install(proxy).unwrap();
+            desktop
+                .session_service()
+                .record_ssh_paired_pane_for_test(&id, project);
+            id
+        };
+        let removed_id = install(&removed.target, ssh_project);
+        let detached_id = install(&detached.target, "ssh:kept-project");
+
+        let host_sessions = || fixture.host.terminal_service().list_sessions();
+        anyhow::ensure!(host_sessions().contains(&removed.target.session_id));
+        anyhow::ensure!(host_sessions().contains(&detached.target.session_id));
+
+        terminal.paired().detach(&detached_id).await.map_err(anyhow::Error::msg)?;
+        desktop
+            .session_service()
+            .handle_unregister_workspace(ssh_project)
+            .await
+            .map_err(anyhow::Error::msg)?;
+
+        let remaining = host_sessions();
+        assert!(
+            !remaining.contains(&removed.target.session_id),
+            "Remove Project must end the target PTY: {remaining:?}"
+        );
+        assert!(
+            remaining.contains(&detached.target.session_id),
+            "a pure detach must leave the target PTY running: {remaining:?}"
+        );
+        assert!(terminal.paired().descriptor(&removed_id).is_none());
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 /// G1. One list across the loopback host, a host that fails, and a host that hangs.
 /// The hung host returns the seeded cache and is marked stale. The failure stays an entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -723,6 +829,7 @@ async fn loopback_fleet_lists_a_live_host_a_failure_and_a_stale_cache() {
                             inherit_from_session_id: None,
                             cwd_relative: None,
                             startup: m::Startup::Shell,
+                            shell: None,
                         },
                     },
                 },
@@ -863,7 +970,7 @@ async fn paired_machine_input_is_fenced_by_the_admitted_host_controller() {
             operation: Operation::CreateSession { request: m::CreateSessionRequest {
                 request_id: uuid::Uuid::new_v4().to_string(), workspace_id,
                 worktree: None, worktree_path: None, cols: 80, rows: 24, inherit_from_session_id: None,
-                cwd_relative: None, startup: m::Startup::Shell,
+                cwd_relative: None, startup: m::Startup::Shell, shell: None,
             } },
         }).await.unwrap();
         let OperationResult::CreateSession(session) = response.result else {

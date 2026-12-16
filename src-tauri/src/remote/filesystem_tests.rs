@@ -664,6 +664,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "terminalStreamV1",
             "externalWorktreeSpawnV1",
             "terminalContinueV1",
+            "terminalShellPreferenceV1",
             "referenceHistoryDeltaV1",
             "referencePayloadV1",
             "referenceComposerControlV1",

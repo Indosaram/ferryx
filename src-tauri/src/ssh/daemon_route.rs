@@ -44,12 +44,11 @@ pub(crate) fn upgrade_required_error(host_id: &str, version: Option<&str>) -> Ip
 }
 
 /// Whether a link failure means the target daemon is not running, as opposed to a trust or
-/// transport failure: `ferryx-cli remote ssh-grant` answers `HOST_UNAVAILABLE` when nothing
-/// listens on the daemon socket.
+/// transport failure: `ferryx-cli remote ssh-grant` exits `SSH_GRANT_EXIT_NO_DAEMON` when
+/// nothing listens on the daemon socket, and the link reports that as its error code.
 pub(crate) fn is_daemon_absent(error: &IpcError) -> bool {
-    error
-        .message
-        .contains("HOST_UNAVAILABLE: No daemon is running")
+    error.code
+        == IpcErrorCode::Custom(crate::paired_host::ssh_forward::SSH_DAEMON_NOT_RUNNING.into())
 }
 
 /// `Ok` when the probe found an attach-capable daemon; the typed todo 5 refusals otherwise.
@@ -168,6 +167,8 @@ pub(crate) struct DaemonSessionRequest {
     pub cols: u16,
     pub rows: u16,
     pub startup: crate::remote::machine_protocol::Startup,
+    /// The SSH machine's shell setting resolved for its platform; only a shell pane carries it.
+    pub shell: Option<String>,
 }
 
 /// Registers the project on the target daemon and creates the session there. Both request ids
@@ -217,6 +218,7 @@ pub(crate) async fn create_session(
             inherit_from_session_id: None,
             cwd_relative: request.cwd_relative,
             startup: request.startup,
+            shell: request.shell,
         },
     })
     .await
@@ -227,19 +229,22 @@ pub(crate) async fn create_session(
     }
 }
 
-/// Stops a target session the desktop could not take over, so no PTY is left without a pane.
+/// Stops a session on the target daemon. A target that no longer has the session (it already
+/// exited, or the target daemon restarted under a new epoch) counts as stopped; any other answer
+/// is returned, because the PTY may still be running there.
 pub(crate) async fn close_session(
     service: &PairedHostService,
-    view: &HostView,
+    host_id: &str,
+    generation: crate::scoped_contracts::Epoch,
     target: &crate::remote::machine_protocol::RemoteTerminalTarget,
-) {
+) -> Result<(), crate::paired_host::client::ClientError> {
     use crate::paired_host::client::{MachineClient, Operation, OperationRequest};
     let result = MachineClient::new()
         .execute(
             service,
             OperationRequest {
-                host_id: view.host_id.clone(),
-                generation: view.generation,
+                host_id: host_id.to_string(),
+                generation,
                 operation: Operation::CloseSession {
                     session_id: target.session_id.clone(),
                     request: crate::remote::machine_protocol::CloseSessionRequest {
@@ -250,8 +255,10 @@ pub(crate) async fn close_session(
             },
         )
         .await;
-    if let Err(error) = result {
-        tracing::warn!(host_id = %view.host_id, code = %error.code, "Failed to close an untaken SSH daemon session");
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) if matches!(error.code.as_str(), "SESSION_NOT_FOUND" | "STALE_EPOCH") => Ok(()),
+        Err(error) => Err(error),
     }
 }
 

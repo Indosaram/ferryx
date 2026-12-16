@@ -19,8 +19,8 @@ fn custom_code(error: &IpcError) -> Option<&str> {
 
 fn absent() -> IpcError {
     IpcError::new(
-        IpcErrorCode::HostUnavailable,
-        "HOST_UNAVAILABLE: No daemon is running",
+        IpcErrorCode::Custom(crate::paired_host::ssh_forward::SSH_DAEMON_NOT_RUNNING.into()),
+        "SSH command failed (exit 3)",
     )
 }
 
@@ -139,6 +139,20 @@ async fn trust_failure_is_not_treated_as_an_absent_daemon() {
         .await
         .unwrap_err();
     assert_eq!(error.message, "PAIRED_HOST_WRONG_MACHINE");
+    assert_eq!((calls.link.get(), calls.start.get()), (1, 0));
+}
+
+/// The old text of an absent daemon is not a signal: only the structured code starts it.
+#[tokio::test]
+async fn absent_daemon_text_without_its_code_does_not_start_the_daemon() {
+    let calls = Calls::new();
+    let text_only = IpcError::new(
+        IpcErrorCode::Custom("SSH_GRANT_FAILED".into()),
+        "SSH command failed (exit 1): HOST_UNAVAILABLE: No daemon is running on this machine",
+    );
+    route_answering(daemon(), &calls, vec![Err(text_only)], Ok(()))
+        .await
+        .unwrap_err();
     assert_eq!((calls.link.get(), calls.start.get()), (1, 0));
 }
 

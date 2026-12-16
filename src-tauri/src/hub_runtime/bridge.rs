@@ -751,6 +751,7 @@ impl TaskLauncher for DaemonBridge {
                         inherit_from_session_id: None,
                         cwd_relative: None,
                         startup: m::Startup::Shell,
+                        shell: None,
                     },
                 },
             )

@@ -450,7 +450,7 @@ async fn cooperative_drain_releases_ssh_session_from_draining_predecessor_and_re
         .record_desktop_geometry("drain-ssh", 120, 40);
     predecessor
         .session_service
-        .watch_remote_session("drain-ssh")
+        .watch_remote_session_with_baseline("drain-ssh", None)
         .unwrap();
     assert!(predecessor.terminal_service.remote().contains("drain-ssh"));
 

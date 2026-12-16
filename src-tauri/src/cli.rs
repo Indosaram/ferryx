@@ -4682,14 +4682,26 @@ pub fn run_remote_cli(command: RemoteCliCommand) -> Result<(), String> {
             let runtime = account_cli_runtime().map_err(|error| error.message)?;
             let client =
                 crate::daemon::DaemonClient::existing_only(std::time::Duration::from_secs(2));
-            let grant = runtime
+            let grant = match runtime
                 .block_on(client.remote_issue_ssh_grant(attach_public_key.trim().to_owned()))
-                .map_err(|error| format!("{}: {}", error.code, error.message))?;
+            {
+                Ok(grant) => grant,
+                Err(error) if error.code == crate::daemon::DAEMON_NOT_RUNNING => {
+                    // The SSH client reads this exit code, not the text, to start the daemon.
+                    eprintln!("{}: {}", error.code, error.message);
+                    std::process::exit(SSH_GRANT_EXIT_NO_DAEMON);
+                }
+                Err(error) => return Err(format!("{}: {}", error.code, error.message)),
+            };
             println!("{}", ssh_grant_line(&grant)?);
             Ok(())
         }
     }
 }
+
+/// Exit code of `remote ssh-grant` when no daemon runs on this machine. The SSH client starts
+/// the daemon on this code alone; every other failure exits 1.
+pub const SSH_GRANT_EXIT_NO_DAEMON: i32 = 3;
 
 /// The one stdout line `remote ssh-grant` prints; the SSH client parses it.
 pub(crate) fn ssh_grant_line(grant: &crate::remote::auth::SshLoginGrant) -> Result<String, String> {

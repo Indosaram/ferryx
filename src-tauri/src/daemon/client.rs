@@ -947,6 +947,10 @@ fn record_daemon_busy(channel: &crate::ipc::qa_barrier::QaBarrierChannel, error:
 /// endpoint (as opposed to one that exists but did not answer).
 pub const EXISTING_ONLY_NO_DAEMON_MESSAGE: &str = "No daemon is running on this machine";
 
+/// Code of the paired-host error an existing-only client returns when no daemon owns the
+/// endpoint.
+pub const DAEMON_NOT_RUNNING: &str = "DAEMON_NOT_RUNNING";
+
 /// Message of the HostUnavailable error an existing-only client returns when a daemon endpoint
 /// exists but cannot be reached (untrusted socket, or access refused).
 const EXISTING_ONLY_UNREACHABLE_MESSAGE: &str =
@@ -3760,16 +3764,17 @@ impl DaemonClient {
     }
 
     /// Why a paired-host request reached no daemon. An existing-only client (`remote ssh-grant`)
-    /// names an absent daemon `HOST_UNAVAILABLE: No daemon is running`, the line the SSH router
-    /// reads to start the target's daemon; every other failure keeps `PAIRED_HOST_UNAVAILABLE`.
+    /// answers [`DAEMON_NOT_RUNNING`] when no daemon owns the endpoint, so `ssh-grant` can exit
+    /// with the code the SSH router starts the target's daemon on; every other failure keeps
+    /// `PAIRED_HOST_UNAVAILABLE`.
     async fn paired_host_unreachable(&self) -> crate::paired_host::service::ServiceError {
         use crate::paired_host::service::ServiceError;
         if self.existing_only.is_none() {
             return ServiceError::unavailable();
         }
-        let absence = self.existing_only_absence().await;
-        if absence.message == EXISTING_ONLY_NO_DAEMON_MESSAGE {
-            ServiceError::new("HOST_UNAVAILABLE", absence.message).with_retryable(true)
+        if self.existing_only_absence().await.message == EXISTING_ONLY_NO_DAEMON_MESSAGE {
+            ServiceError::new(DAEMON_NOT_RUNNING, EXISTING_ONLY_NO_DAEMON_MESSAGE)
+                .with_retryable(true)
         } else {
             ServiceError::unavailable()
         }
@@ -8902,8 +8907,8 @@ mod tests {
         assert_eq!(unreachable.message, EXISTING_ONLY_UNREACHABLE_MESSAGE);
     }
 
-    /// `remote ssh-grant` on a target whose daemon is down must print the line
-    /// `ssh::daemon_route::is_daemon_absent` reads; any other unreachable socket must not.
+    /// `remote ssh-grant` on a target whose daemon is down must get the code it exits with
+    /// `SSH_GRANT_EXIT_NO_DAEMON` on; any other unreachable socket must not.
     #[tokio::test]
     async fn ssh_grant_names_an_absent_daemon_so_the_router_starts_it() {
         let directory = tempdir().unwrap();
@@ -8912,8 +8917,7 @@ mod tests {
             .remote_issue_ssh_grant("key".into())
             .await
             .unwrap_err();
-        let line = crate::ipc::IpcError::internal(format!("{}: {}", error.code, error.message));
-        assert!(crate::ssh::daemon_route::is_daemon_absent(&line));
+        assert_eq!(error.code, DAEMON_NOT_RUNNING);
 
         let error = DaemonClient::new_with_socket(socket)
             .remote_issue_ssh_grant("key".into())
@@ -9316,6 +9320,7 @@ mod tests {
                     inherit_from_session_id: None,
                     cwd_relative: None,
                     startup: crate::remote::machine_protocol::Startup::Shell,
+                    shell: None,
                 },
             },
         };

@@ -116,10 +116,9 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
     }
 }
 fn self_test_cohort(path: &str, source: &str) -> Option<String> {
-    // The daemon SSH fixture and bridge tests re-enter the same ignored supervisor
-    // test through transport_unix's test-only ENV_SUPERVISOR_LIBTEST path.
-    if ["src-tauri/src/ssh/bridge_tests.rs", "src-tauri/src/ssh/transport_unix.rs",
-        "src-tauri/src/daemon/remote_ssh_tests.rs", "src-tauri/src/daemon/remote_ssh_qa.rs"].contains(&path) {
+    // The bridge tests re-enter the same ignored supervisor test through transport_unix's
+    // test-only ENV_SUPERVISOR_LIBTEST path.
+    if ["src-tauri/src/ssh/bridge_tests.rs", "src-tauri/src/ssh/transport_unix.rs"].contains(&path) {
         return Some("ssh-supervisor-fixtures".into());
     }
     // Conservative file-level grouping also covers substring/--ignored dispatch.

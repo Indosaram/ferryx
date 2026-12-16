@@ -616,3 +616,25 @@ async fn cli_ssh_grant_line_joins_the_desk_grant_parser_for_enrolled_and_empty_e
         assert_eq!(rows[0].ssh_host_id.as_deref(), Some(host_id.as_str()));
     }
 }
+
+/// `remote ssh-grant` exiting `SSH_GRANT_EXIT_NO_DAEMON` is the absent-daemon signal; any other
+/// exit, or the same text with another exit code, is a plain grant failure. Details survive.
+#[test]
+fn ssh_grant_exit_code_alone_names_an_absent_daemon() {
+    let failed = |exit: i32| {
+        IpcError::new(
+            crate::ipc::IpcErrorCode::IoError,
+            "SSH command failed: HOST_UNAVAILABLE: No daemon is running on this machine",
+        )
+        .with_details(serde_json::json!({ "stage": "execution", "exitCode": exit }))
+    };
+    let absent = ssh_grant_error(failed(crate::cli::SSH_GRANT_EXIT_NO_DAEMON));
+    assert_eq!(absent.code, SSH_DAEMON_NOT_RUNNING);
+    assert_eq!(
+        absent.details.as_deref().unwrap()["exitCode"],
+        crate::cli::SSH_GRANT_EXIT_NO_DAEMON
+    );
+    assert_eq!(ssh_grant_error(failed(1)).code, "SSH_GRANT_FAILED");
+    let transport = IpcError::new(crate::ipc::IpcErrorCode::Timeout, "timed out");
+    assert_eq!(ssh_grant_error(transport).code, "SSH_GRANT_FAILED");
+}
