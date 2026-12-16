@@ -17,13 +17,16 @@
 //! contended resource.
 
 use clipboard_win::{
-    formats::{RawData, Unicode, CF_UNICODETEXT},
+    formats::{RawData, Unicode, CF_DIB, CF_DIBV5, CF_UNICODETEXT},
     raw, Clipboard, Format, Getter, Setter,
 };
-use ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES;
+use ferryx_rd_proto::MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES;
 use thiserror::Error;
 
 pub use crate::windows_logic::{clipboard_content_hash as content_hash, ClipboardEchoSuppressor};
+
+const MAX_CLIPBOARD_TEXT_LIMIT: usize = MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES as usize;
+const MAX_DIB_READ_BYTES: usize = crate::windows_logic::MAX_DIB_DECODED_BYTES + 1024;
 
 const FORMAT_EXCLUDE_MONITOR: &str = "ExcludeClipboardContentFromMonitorProcessing";
 const FORMAT_INCLUDE_HISTORY: &str = "CanIncludeInClipboardHistory";
@@ -35,7 +38,7 @@ const TRUE_DWORD: [u8; 4] = 1_u32.to_le_bytes();
 pub enum ClipboardError {
     #[error("Win32 clipboard operation failed: {0}")]
     Win32(String),
-    #[error("clipboard text exceeds the 4 KiB protocol limit")]
+    #[error("clipboard text exceeds the 2 MiB protocol limit")]
     TooLarge,
 }
 
@@ -81,6 +84,7 @@ impl SensitiveFormats {
 
 pub struct WindowsClipboard {
     image: Option<Vec<u8>>,
+    image_sequence: Option<u32>,
     suppressor: ClipboardEchoSuppressor,
     formats: SensitiveFormats,
 }
@@ -88,18 +92,20 @@ pub struct WindowsClipboard {
 impl WindowsClipboard {
     pub fn new() -> Self {
         let mut suppressor = ClipboardEchoSuppressor::default();
-        if let Some(sequence) = sequence_number() {
+        let initial_sequence = sequence_number();
+        if let Some(sequence) = initial_sequence {
             suppressor.start(sequence);
         }
         Self {
             image: None,
+            image_sequence: initial_sequence,
             suppressor,
             formats: SensitiveFormats::register(),
         }
     }
 
     /// Poll once. `Ok(None)` means unchanged, echo-suppressed, concealed, empty,
-    /// unavailable, or over the protocol's 4 KiB UTF-8 cap.
+    /// unavailable, or over the protocol's 2 MiB UTF-8 cap.
     pub fn poll(&mut self) -> Result<Option<String>, ClipboardError> {
         let Some(sequence) = sequence_number() else {
             return Ok(None);
@@ -114,13 +120,19 @@ impl WindowsClipboard {
             return Ok(None);
         }
 
-        // Avoid allocating an arbitrarily large UTF-16 selection. Four KiB of
-        // UTF-8 cannot require more than 8 KiB plus the UTF-16 terminator.
-        // `raw::size` reports `GlobalSize`, the allocation capacity, which is
-        // routinely far larger than the text it holds, so measure the wide
-        // string up to its NUL terminator instead of the allocation.
-        let max_utf16_bytes = MAX_CLIPBOARD_TEXT_BYTES * 2;
-        let mut probe = vec![0_u8; max_utf16_bytes + 2];
+        // Avoid allocating an arbitrarily large UTF-16 selection. Two MiB of
+        // UTF-8 cannot require more than 4 MiB plus the UTF-16 terminator.
+        // `raw::size` reports `GlobalSize`, which may be larger than the text
+        // it holds, so cap the probe at `max_utf16_bytes + 2` while avoiding a
+        // 4 MiB allocation for small selections.
+        let max_utf16_bytes = MAX_CLIPBOARD_TEXT_LIMIT * 2;
+        let probe_len = raw::size(CF_UNICODETEXT)
+            .map_or(max_utf16_bytes + 2, |sz| sz.get().min(max_utf16_bytes + 2));
+        if probe_len < 2 {
+            drop(clipboard);
+            return Ok(None);
+        }
+        let mut probe = vec![0_u8; probe_len];
         let copied = win32(raw::get(CF_UNICODETEXT, &mut probe))?;
         let within_cap = matches!(
             wide_string_len(&probe[..copied]),
@@ -134,14 +146,14 @@ impl WindowsClipboard {
         let mut text = String::new();
         win32(Unicode.read_clipboard(&mut text))?;
         drop(clipboard);
-        if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_LIMIT {
             return Ok(None);
         }
         Ok(self.suppressor.observe_text(&text).then_some(text))
     }
 
     pub fn apply_remote_text(&mut self, text: &str) -> Result<(), ClipboardError> {
-        if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        if text.len() > MAX_CLIPBOARD_TEXT_LIMIT {
             return Err(ClipboardError::TooLarge);
         }
         let clipboard = win32(Clipboard::new_attempts(10))?;
@@ -153,6 +165,8 @@ impl WindowsClipboard {
         let sequence = sequence_number().unwrap_or_default();
         drop(clipboard);
         self.suppressor.record_remote_write(sequence, text);
+        self.image = None;
+        self.image_sequence = Some(sequence);
         Ok(())
     }
 
@@ -162,29 +176,85 @@ impl WindowsClipboard {
         let format = raw::register_format("PNG")
             .ok_or_else(|| ClipboardError::Win32("PNG format unavailable".into()))?
             .get();
-        let _clipboard = win32(Clipboard::new_attempts(10))?;
+        // Convert PNG -> CF_DIB before opening the clipboard so we do not hold
+        // the global Win32 clipboard lock during CPU decode work.
+        let dib = crate::windows_logic::png_to_dib(bytes).ok();
+        let clipboard = win32(Clipboard::new_attempts(10))?;
         win32(raw::empty())?;
         win32(raw::set_without_clear(format, bytes))?;
+        if let Some(dib_bytes) = dib.as_deref() {
+            let _ = raw::set_without_clear(CF_DIB, dib_bytes);
+        }
         self.formats.publish_remote_exclusions()?;
+        let sequence = sequence_number().unwrap_or_default();
+        drop(clipboard);
+        // Record the resulting sequence on both text and image paths so our own
+        // write never echoes back on the next poll.
+        self.suppressor.record_remote_write(sequence, "");
+        self.image_sequence = Some(sequence);
         self.image = Some(bytes.to_vec());
         Ok(())
     }
 
     pub fn poll_image(&mut self) -> Result<Option<Vec<u8>>, ClipboardError> {
-        let format = raw::register_format("PNG")
-            .ok_or_else(|| ClipboardError::Win32("PNG format unavailable".into()))?
-            .get();
-        let _clipboard = win32(Clipboard::new_attempts(1))?;
-        if self.formats.selection_is_sensitive() || !raw::is_format_avail(format) {
+        let Some(sequence) = sequence_number() else {
+            return Ok(None);
+        };
+        if self.image_sequence == Some(sequence) {
             return Ok(None);
         }
-        let size = raw::size(format).map_or(0, |size| size.get());
-        if size == 0 || size > crate::clipboard_image::LIMIT {
+
+        let png_format = raw::register_format("PNG").map(|id| id.get());
+        let clipboard = win32(Clipboard::new_attempts(1))?;
+        self.image_sequence = Some(sequence);
+        if self.formats.selection_is_sensitive() {
+            drop(clipboard);
             return Ok(None);
         }
-        let mut bytes = vec![0; size];
-        let copied = win32(raw::get(format, &mut bytes))?;
-        bytes.truncate(copied);
+
+        enum RawImage {
+            Png(Vec<u8>),
+            Dib(Vec<u8>),
+        }
+
+        let raw_image = if let Some(format) = png_format.filter(|&f| raw::is_format_avail(f)) {
+            let size = raw::size(format).map_or(0, |size| size.get());
+            if size == 0 || size > crate::clipboard_image::LIMIT {
+                None
+            } else {
+                let mut bytes = vec![0; size];
+                let copied = win32(raw::get(format, &mut bytes))?;
+                bytes.truncate(copied);
+                Some(RawImage::Png(bytes))
+            }
+        } else if let Some(format) = [CF_DIBV5, CF_DIB]
+            .into_iter()
+            .find(|&f| raw::is_format_avail(f))
+        {
+            let size = raw::size(format).map_or(0, |size| size.get());
+            if size == 0 || size > MAX_DIB_READ_BYTES {
+                None
+            } else {
+                let mut dib = vec![0; size];
+                let copied = win32(raw::get(format, &mut dib))?;
+                dib.truncate(copied);
+                Some(RawImage::Dib(dib))
+            }
+        } else {
+            None
+        };
+        drop(clipboard);
+
+        let bytes = match raw_image {
+            Some(RawImage::Png(bytes)) => bytes,
+            Some(RawImage::Dib(dib)) => crate::windows_logic::dib_to_png(&dib)
+                .map_err(|error| ClipboardError::Win32(error.to_string()))?,
+            None => {
+                self.image = None;
+                return Ok(None);
+            }
+        };
+
         crate::clipboard_image::validate_png(&bytes)
             .map_err(|error| ClipboardError::Win32(error.to_string()))?;
         if self.image.as_ref() == Some(&bytes) {

@@ -1,25 +1,18 @@
 import Foundation
 
-/// Errors the car surface can hit talking to the host.
 enum CarPlayPanelError: Error, Equatable {
-    /// No host or token is stored for this device: the phone app has not been signed in.
     case notSignedIn
-    /// The stored token was refused (401/403).
     case notPermitted
-    /// The host answered with something that is not a supervisor reply.
+    case stale
     case badReply(Int)
-    /// The host is unreachable.
     case unreachable
 }
 
-/// Host and bearer token the phone app handed to the car surface.
 struct CarPlayPanelCredentials: Codable, Equatable {
     let baseURL: URL
     let token: String
 }
 
-/// Credentials live in the app's own container: this target ships no extension, so an App Group
-/// would cost a provisioning change for nothing.
 enum CarPlayCredentials {
     static let fileName = "carplay-credentials.json"
 
@@ -34,16 +27,61 @@ enum CarPlayCredentials {
     }
 }
 
-/// The supervisor conversation, as the car sees it: one utterance in, one reply out.
-///
-/// The car never owns credentials; the phone app writes them, and a build without that bridge
-/// reports `notSignedIn` instead of pretending to work.
-protocol CarPlayPanelClient {
-    /// Sends one owner utterance to the supervisor and returns what it said back.
-    func converse(text: String) async throws -> String
+struct CarPlayPanelSnapshot: Equatable {
+    let decisions: [CarPlayDecision]
+    let sessionTitles: [String: String]
 }
 
-/// One row of `POST /api/v1/supervisor/converse`, narrowed to what the car reads aloud.
+protocol CarPlayPanelClient {
+    func fetchPanel() async throws -> CarPlayPanelSnapshot
+    func answer(sessionRef: String, promptId: String, screenRevision: String?, optionIndex: Int) async throws
+    func converse(text: String, mentions: [String]) async throws -> String
+}
+
+private struct WirePanelSnapshot: Decodable {
+    struct WirePendingPrompt: Decodable {
+        let promptId: String
+        let kind: String
+        let question: String
+        let command: String?
+        let options: [String]
+        let screenRevision: String?
+    }
+
+    struct WireEscalation: Decodable {
+        let sessionRef: String
+        let prompt: WirePendingPrompt
+        let recommendedIndex: Int?
+        let reason: String?
+        let createdAtMs: Int64?
+    }
+
+    struct WireSession: Decodable {
+        let sessionRef: String
+        let title: String
+    }
+
+    let decisions: [WireEscalation]
+    let sessions: [WireSession]
+}
+
+private struct DecisionAnswerPayload: Encodable {
+    let promptId: String
+    let screenRevision: String?
+    let optionIndex: Int
+
+    enum CodingKeys: String, CodingKey {
+        case promptId, screenRevision, optionIndex
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(promptId, forKey: .promptId)
+        try container.encode(screenRevision, forKey: .screenRevision)
+        try container.encode(optionIndex, forKey: .optionIndex)
+    }
+}
+
 private struct CarPlayConverseReply: Decodable {
     struct Message: Decodable {
         let text: String
@@ -52,13 +90,55 @@ private struct CarPlayConverseReply: Decodable {
     let reply: Message
 }
 
-/// The real client.
 struct HTTPCarPlayPanelClient: CarPlayPanelClient {
     let credentials: CarPlayPanelCredentials
     var session: URLSession = .shared
 
-    private func request(_ path: String, method: String = "GET", body: Data? = nil) -> URLRequest {
-        var request = URLRequest(url: credentials.baseURL.appendingPathComponent(path))
+    private static let sessionRefAllowed = CharacterSet.urlPathAllowed.subtracting(
+        CharacterSet(charactersIn: "/:?#[]@!$&'()*+,;=%")
+    )
+
+    static func encodeSessionRef(_ sessionRef: String) -> String {
+        sessionRef.addingPercentEncoding(withAllowedCharacters: sessionRefAllowed) ?? sessionRef
+    }
+
+    static func decodePanel(_ data: Data) throws -> CarPlayPanelSnapshot {
+        let wire = try JSONDecoder().decode(WirePanelSnapshot.self, from: data)
+        var titles: [String: String] = [:]
+        for session in wire.sessions {
+            titles[session.sessionRef] = session.title
+        }
+        let decisions = wire.decisions.map { escalation in
+            let title = titles[escalation.sessionRef]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayTitle = (title?.isEmpty == false) ? title! : escalation.sessionRef
+            return CarPlayDecision(
+                sessionRef: escalation.sessionRef,
+                title: displayTitle,
+                kind: escalation.prompt.kind,
+                question: escalation.prompt.question,
+                command: escalation.prompt.command,
+                promptId: escalation.prompt.promptId,
+                screenRevision: escalation.prompt.screenRevision,
+                options: escalation.prompt.options
+            )
+        }
+        return CarPlayPanelSnapshot(decisions: decisions, sessionTitles: titles)
+    }
+
+    private func makeRequest(percentEncodedRelativePath: String, method: String = "GET", body: Data? = nil) throws -> URLRequest {
+        guard var components = URLComponents(url: credentials.baseURL, resolvingAgainstBaseURL: true) else {
+            throw CarPlayPanelError.unreachable
+        }
+        let basePath = components.percentEncodedPath
+        let trimmedBase = basePath.hasSuffix("/") ? String(basePath.dropLast()) : basePath
+        let trimmedRel = percentEncodedRelativePath.hasPrefix("/")
+            ? String(percentEncodedRelativePath.dropFirst())
+            : percentEncodedRelativePath
+        components.percentEncodedPath = "\(trimmedBase)/\(trimmedRel)"
+        guard let url = components.url else {
+            throw CarPlayPanelError.unreachable
+        }
+        var request = URLRequest(url: url)
         request.httpMethod = method
         request.setValue("Bearer \(credentials.token)", forHTTPHeaderField: "Authorization")
         if let body {
@@ -75,6 +155,7 @@ struct HTTPCarPlayPanelClient: CarPlayPanelClient {
             switch http.statusCode {
             case 200..<300: return (http.statusCode, data)
             case 401, 403: throw CarPlayPanelError.notPermitted
+            case 409: throw CarPlayPanelError.stale
             default: throw CarPlayPanelError.badReply(http.statusCode)
             }
         } catch let error as CarPlayPanelError {
@@ -84,14 +165,45 @@ struct HTTPCarPlayPanelClient: CarPlayPanelClient {
         }
     }
 
-    func converse(text: String) async throws -> String {
+    func fetchPanel() async throws -> CarPlayPanelSnapshot {
+        let req = try makeRequest(percentEncodedRelativePath: "api/v1/supervisor/panel")
+        let (status, payload) = try await send(req)
+        do {
+            return try Self.decodePanel(payload)
+        } catch {
+            throw CarPlayPanelError.badReply(status)
+        }
+    }
+
+    func answer(sessionRef: String, promptId: String, screenRevision: String?, optionIndex: Int) async throws {
+        let encodedRef = Self.encodeSessionRef(sessionRef)
+        let payload = DecisionAnswerPayload(
+            promptId: promptId,
+            screenRevision: screenRevision,
+            optionIndex: optionIndex
+        )
+        let body = try JSONEncoder().encode(payload)
+        let req = try makeRequest(
+            percentEncodedRelativePath: "api/v1/supervisor/decisions/\(encodedRef)/answer",
+            method: "POST",
+            body: body
+        )
+        _ = try await send(req)
+    }
+
+    func converse(text: String, mentions: [String] = []) async throws -> String {
         let body: [String: Any] = [
             "text": text,
-            "mentions": [String](),
+            "mentions": mentions,
             "requestId": UUID().uuidString,
         ]
         let data = try JSONSerialization.data(withJSONObject: body)
-        let (status, payload) = try await send(request("api/v1/supervisor/converse", method: "POST", body: data))
+        let req = try makeRequest(
+            percentEncodedRelativePath: "api/v1/supervisor/converse",
+            method: "POST",
+            body: data
+        )
+        let (status, payload) = try await send(req)
         guard let decoded = try? JSONDecoder().decode(CarPlayConverseReply.self, from: payload) else {
             throw CarPlayPanelError.badReply(status)
         }

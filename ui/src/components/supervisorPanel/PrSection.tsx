@@ -67,7 +67,7 @@ function CheckBadge({ row, touch }: { row: PullRequestRowView; touch?: boolean }
     row.checks === 'failure'
       ? 'text-status-warning'
       : row.checks === 'success'
-        ? 'text-muted-foreground'
+        ? 'text-status-success'
         : 'text-muted-foreground';
   return (
     <span data-testid={`pr-checks-${row.number}`} className={cn('shrink-0 tabular-nums', tone, touch ? 'text-sm' : 'text-xs')}>

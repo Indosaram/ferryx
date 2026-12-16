@@ -5259,7 +5259,7 @@ mod tests {
         let socket_path = temp_dir.path().join("browser.sock");
         let token_path = token_path_for(&socket_path);
         // An exited holder leaves its socket node behind.
-        drop(std::os::unix::net::UnixListener::bind(&socket_path).expect("bind stale socket"));
+        crate::test_support::stale_unix_socket(&socket_path);
         let stale_inode = fs::symlink_metadata(&socket_path)
             .expect("stale socket metadata")
             .ino();

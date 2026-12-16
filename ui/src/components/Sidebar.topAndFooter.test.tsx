@@ -4,6 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ActivitySummary } from "../lib/activity";
 import type { Worktree } from "../lib/types";
 import { SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, Sidebar } from "./Sidebar";
+import { SidebarFilter } from "./sidebar/SidebarFilter";
+import { SidebarView } from "./sidebar/SidebarView";
+import type { SidebarLive, SidebarModel } from "./sidebar/sidebarModel";
+import { SidebarWorktreeRow } from "./sidebar/SidebarWorktreeRow";
 
 function worktreeAt(slug: string): Worktree {
   return {
@@ -148,5 +152,88 @@ describe("Sidebar status footer", () => {
 
     view.rerender(<Sidebar {...props()} />);
     expect(screen.getByTestId("sidebar-status-footer")).toHaveTextContent(/^$/);
+  });
+});
+
+describe("Sidebar design-token and layout invariants", () => {
+  const emptyModel: SidebarModel = {
+    schemaVersion: 1,
+    revision: 1,
+    generatedAt: "2026-12-14T00:00:00Z",
+    source: "desktop",
+    projects: [],
+    collapsedGroupIds: [],
+    advancedFeatures: false,
+    emptyState: "noProjects",
+  };
+  const emptyLive: SidebarLive = { rows: {}, projects: {}, footer: "" };
+
+  it("adds pt-2 to SidebarViewTabs only when the titlebar is hidden", () => {
+    const view = render(
+      <SidebarView
+        model={emptyModel}
+        live={emptyLive}
+        actions={{
+          selectWorktree: vi.fn(),
+          toggleGroup: vi.fn(),
+          onViewChange: vi.fn(),
+          openInbox: vi.fn(),
+        }}
+        filter={{ query: "", onChange: vi.fn() }}
+        supervisor={{ content: <div>Panel</div> }}
+      />,
+    );
+
+    const visibleTitlebarWrapper = screen.getByRole("tablist", { name: "Sidebar view" }).parentElement;
+    expect(visibleTitlebarWrapper).toHaveClass("px-2", "pb-1");
+    expect(visibleTitlebarWrapper).not.toHaveClass("pt-2");
+
+    view.rerender(
+      <SidebarView
+        model={emptyModel}
+        live={emptyLive}
+        actions={{
+          selectWorktree: vi.fn(),
+          toggleGroup: vi.fn(),
+          onViewChange: vi.fn(),
+        }}
+        filter={{ query: "", onChange: vi.fn() }}
+        supervisor={{ content: <div>Panel</div> }}
+      />,
+    );
+
+    const hiddenTitlebarWrapper = screen.getByRole("tablist", { name: "Sidebar view" }).parentElement;
+    expect(hiddenTitlebarWrapper).toHaveClass("px-2", "pb-1", "pt-2");
+  });
+
+  it("uses h-11, rounded-lg and text-base for the touch SidebarFilter", () => {
+    render(<SidebarFilter value="" onChange={vi.fn()} density="touch" />);
+    const input = screen.getByRole("searchbox", { name: "Filter worktrees" });
+    expect(input).toHaveClass("text-base");
+    expect(input).not.toHaveClass("text-[15px]");
+    expect(input.parentElement).toHaveClass("h-11", "rounded-lg");
+    expect(input.parentElement).not.toHaveClass("h-9", "rounded-[10px]");
+  });
+
+  it("uses contract badge scale and token hover fill in SidebarWorktreeRow", () => {
+    const node = {
+      path: "/repos/ferryx-wt/snoozed-row",
+      label: "snoozed-row",
+      hostLabel: null,
+      stale: false,
+      lifecycle: "snoozed" as const,
+    };
+    const live = { active: false, slot: null, supervisorTyping: false };
+
+    const view = render(<SidebarWorktreeRow node={node} live={live} density="compact" />);
+    const badge = screen.getByTestId("worktree-lifecycle-badge");
+    expect(badge).toHaveClass("text-[10px]");
+    expect(badge).not.toHaveClass("text-[9px]");
+    const rowContainer = screen.getByRole("button", { name: /snoozed-row/ }).parentElement;
+    expect(rowContainer).toHaveClass("hover:bg-worktree-sidebar-accent/60");
+    expect(rowContainer).not.toHaveClass("hover:bg-white/[0.04]");
+
+    view.rerender(<SidebarWorktreeRow node={node} live={live} density="touch" />);
+    expect(screen.getByTestId("worktree-lifecycle-badge")).toHaveClass("text-xs");
   });
 });

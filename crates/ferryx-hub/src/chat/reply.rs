@@ -516,6 +516,36 @@ async fn post_slack_chunks(
             .fetch_one(pool)
             .await?;
         super::slack::finish_outbox_post(session, &text, blocks.is_none()).await;
+        // The supervisor's own turn replies are already in its conversation; only what the hub
+        // posted on its own (notices, alerts, reports) is mirrored back as context. The row is
+        // already posted, so a failure here only skips the mirror.
+        let turn_reply: Result<bool> = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM report_delivery_parts WHERE outbox_id = ?
+                AND json_extract(report_json, '$.source') IN ('slack_turn', 'kibitzer'))",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .map_err(Into::into);
+        let mirrored = match turn_reply {
+            Ok(true) => Ok(false),
+            Ok(false) => {
+                crate::mirror::mirror_hub_delivery(
+                    pool,
+                    &session.platform,
+                    &posted.channel,
+                    session.thread_id.as_deref(),
+                    (!session.user_id.is_empty()).then_some(session.user_id.as_str()),
+                    &text,
+                    "hub:outbox",
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = mirrored {
+            tracing::warn!(%error, outbox_id = id, channel = %posted.channel, "hub outbox delivery was not mirrored to session");
+        }
     }
     Ok(Some(posted))
 }

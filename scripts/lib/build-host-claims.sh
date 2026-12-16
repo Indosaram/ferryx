@@ -42,7 +42,7 @@ fx_pid_alive() {
 # Bare numbers take the two floors positionally; `priority=<n>` and `slots=<n>`
 # may appear anywhere in the tail. fx_roster_fields sets MD/MR/PRIO/SLOTS/FLOORS/OS in
 # the caller. SLOTS is how many builds the host takes at once, 1 unless set to n>=1.
-# OS is the line's `os=<linux|darwin|windows>` field (`os=win32` = windows), empty when absent or invalid.
+# OS is the line's `os=<linux|darwin|windows>` field (win32 names windows), empty when absent or invalid.
 fx_roster_fields() {
   local tok
   MD=${MIN_DISK_GB:-15}; MR=${MIN_FREE_GB:-8}; PRIO=0; SLOTS=1; FLOORS=0; OS=

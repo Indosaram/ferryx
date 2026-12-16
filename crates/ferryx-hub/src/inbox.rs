@@ -1125,13 +1125,14 @@ fn digest_what(source: &str, text: &str) -> Option<String> {
     Some(digest_text_line(text, DIGEST_WHAT_CHARS)).filter(|what| !what.is_empty())
 }
 
-/// A cron failure snippet opens with "cron script failed with Some(N): "; the cause follows it.
+/// A cron failure snippet opens with "cron script failed [on HOST] with exit code N: " (or the
+/// older "with Some(N): "); the cause follows it.
 fn strip_cron_boilerplate(snippet: &str) -> &str {
     let trimmed = snippet.trim_start();
-    trimmed
-        .strip_prefix("cron script failed with ")
-        .and_then(|rest| rest.split_once(": "))
-        .map_or(trimmed, |(_, cause)| cause)
+    crate::cron_exec::split_script_failure(trimmed)
+        .map(|(_, cause)| cause)
+        .filter(|cause| !cause.is_empty())
+        .unwrap_or(trimmed)
 }
 
 /// One digest section: a heading and one line per entry, each with the number of items it
@@ -1548,7 +1549,12 @@ mod tests {
                 "job-a: needs you - failed: boom",
                 "cron script failed with Some(1): boom",
             ),
-            row("cron", "omon", "job-a: needs you - failed: again", "again"),
+            row(
+                "cron",
+                "omon",
+                "job-a: needs you - failed: again",
+                "cron script failed on maho-mac with exit code 1: again",
+            ),
         ];
         let text = owner_digest_section("대표 확인 필요", rows, DIGEST_OWNER_MAX_GROUPS)
             .render(DIGEST_MAX_BYTES);

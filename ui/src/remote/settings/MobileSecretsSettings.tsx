@@ -97,7 +97,7 @@ export function MobileSecretsSettings() {
   const busy = status.kind === "busy";
 
   return (
-    <section data-testid="mobile-secrets-settings" aria-label="Saved secrets" className="flex flex-col gap-3 text-[15px]">
+    <section data-testid="mobile-secrets-settings" aria-label="Saved secrets" className="flex flex-col gap-3 text-phone-body">
       <div>
         <h3 className="font-medium text-foreground">Saved secrets</h3>
         <p className="text-muted-foreground">
@@ -138,7 +138,7 @@ export function MobileSecretsSettings() {
           autoCapitalize="none"
           autoCorrect="off"
           spellCheck={false}
-          className="min-h-11 rounded-md border border-input bg-background px-2.5 font-mono text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="min-h-11 rounded-md border border-input bg-background px-2.5 font-mono text-phone-input text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         />
         <input
           ref={valueRef}
@@ -148,7 +148,7 @@ export function MobileSecretsSettings() {
           aria-label="Secret value"
           placeholder="Value"
           onChange={(event) => setHasValue(event.currentTarget.value.length > 0)}
-          className="min-h-11 rounded-md border border-input bg-background px-2.5 font-mono text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="min-h-11 rounded-md border border-input bg-background px-2.5 font-mono text-phone-input text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         />
         <button
           type="submit"

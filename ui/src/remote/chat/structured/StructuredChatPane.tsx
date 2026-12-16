@@ -167,7 +167,7 @@ export const StructuredChatPane: React.FC<StructuredChatPaneProps> = ({
               aria-label="Undo the last turn"
               disabled={disabled || chat.turnCount < 1}
               onClick={() => setRewindOpen((open) => !open)}
-              className="flex min-h-9 items-center gap-1 rounded-md px-2 text-xs text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="flex min-h-11 items-center gap-1 rounded-md px-2 text-xs text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               Undo
               <ChevronDown aria-hidden="true" className="size-3" />
@@ -183,7 +183,7 @@ export const StructuredChatPane: React.FC<StructuredChatPaneProps> = ({
                   role="menuitem"
                   data-testid="structured-undo-keep-changes"
                   onClick={undoLastTurn}
-                  className="flex min-h-9 items-center rounded px-2 text-left text-xs text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className="flex min-h-11 items-center rounded px-2 text-left text-xs text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                 >
                   Revert and keep changes
                 </button>
@@ -193,7 +193,7 @@ export const StructuredChatPane: React.FC<StructuredChatPaneProps> = ({
                     role="menuitem"
                     data-testid="structured-undo-revert-files"
                     onClick={revertFilesToo}
-                    className="flex min-h-9 items-center rounded px-2 text-left text-xs text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    className="flex min-h-11 items-center rounded px-2 text-left text-xs text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
                     Revert files too
                   </button>
@@ -208,7 +208,7 @@ export const StructuredChatPane: React.FC<StructuredChatPaneProps> = ({
             data-testid="structured-compact-button"
             disabled={disabled}
             onClick={() => void chat.compact()}
-            className="flex min-h-9 items-center rounded-md px-2 text-xs text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="flex min-h-11 items-center rounded-md px-2 text-xs text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             Compact
           </button>
@@ -221,7 +221,7 @@ export const StructuredChatPane: React.FC<StructuredChatPaneProps> = ({
             aria-label="Show the session branches and actions"
             disabled={chat.sessionId === null}
             onClick={() => setDrawerOpen((open) => !open)}
-            className="flex min-h-9 items-center gap-1 rounded-md px-2 text-xs text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="flex min-h-11 items-center gap-1 rounded-md px-2 text-xs text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             <GitBranch aria-hidden="true" className="size-3" />
             Branches
@@ -232,7 +232,7 @@ export const StructuredChatPane: React.FC<StructuredChatPaneProps> = ({
           data-testid="structured-clear-button"
           disabled={disabled}
           onClick={() => void chat.clear()}
-          className="flex min-h-9 items-center rounded-md px-2 text-xs text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="flex min-h-11 items-center rounded-md px-2 text-xs text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
           Clear
         </button>
@@ -280,7 +280,7 @@ export const StructuredChatPane: React.FC<StructuredChatPaneProps> = ({
               const next = values.find((value) => value === event.currentTarget.value);
               if (next !== undefined) onChange(next);
             }}
-            className="min-h-8 rounded-md border border-chat-border bg-chat-surface px-1 text-xs text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="min-h-11 rounded-md border border-chat-border bg-chat-surface px-1 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             {values.map((value) => (
               <option key={value} value={value}>{value}</option>
@@ -300,7 +300,7 @@ export const StructuredChatPane: React.FC<StructuredChatPaneProps> = ({
     const fast = chat.fastModeControl;
     if (fast !== null) {
       rows.push(
-        <label key="fastMode" className="flex items-center gap-1 text-xs text-chat-foreground-secondary">
+        <label key="fastMode" className="flex min-h-11 items-center gap-1 text-xs text-chat-foreground-secondary">
           <input
             type="checkbox"
             data-testid="structured-control-fastMode"
@@ -354,7 +354,7 @@ export const StructuredChatPane: React.FC<StructuredChatPaneProps> = ({
               type="button"
               aria-label={`Remove ${dir}`}
               onClick={() => dirs.onRemove(dir)}
-              className="text-chat-foreground-secondary hover:text-chat-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="inline-flex size-11 items-center justify-center text-chat-foreground-secondary hover:text-chat-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               ×
             </button>
@@ -374,7 +374,7 @@ export const StructuredChatPane: React.FC<StructuredChatPaneProps> = ({
             value={newDir}
             placeholder="Add a directory…"
             onChange={(event) => setNewDir(event.currentTarget.value)}
-            className="min-h-8 rounded-md border border-chat-border bg-chat-surface px-2 text-xs text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="min-h-11 rounded-md border border-chat-border bg-chat-surface px-2 text-base text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           />
         </form>
       </div>

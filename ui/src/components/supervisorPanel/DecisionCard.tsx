@@ -95,7 +95,7 @@ function GuardBanner({ guard, touch }: { guard: DecisionGuard; touch?: boolean }
       data-guard={guard.kind}
       className={cn(
         "rounded-lg bg-status-warning-container text-status-warning-on",
-        touch ? "px-3.5 py-2.5 text-[15px]" : "px-3 py-2 text-xs",
+        touch ? "px-3.5 py-2.5 text-phone-body" : "px-3 py-2 text-xs",
       )}
     >
       <span className="font-semibold">{guard.kind === "blocked" ? "Blocked by a guard: " : "Check first: "}</span>
@@ -111,7 +111,7 @@ function RepeatBadge({ count, touch }: { count: number; touch?: boolean }) {
       aria-label={`Asked ${count} times`}
       className={cn(
         "shrink-0 rounded-full px-1.5 tabular-nums",
-        touch ? "bg-chat-border/45 text-[13px] text-chat-foreground-secondary" : "bg-secondary text-[11px] text-muted-foreground",
+        touch ? "bg-chat-border/45 text-phone-label text-chat-foreground-secondary" : "bg-secondary text-xs text-muted-foreground",
       )}
     >
       {`×${count}`}
@@ -164,7 +164,7 @@ function InboxAskCard({
         aria-label={`Open ${sessionName} terminal`}
         className={cn(
           "flex w-full items-center gap-1.5 rounded-md text-left text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-          touch ? "-mx-1.5 -my-2 min-h-11 px-1.5 text-[15px] text-chat-foreground-secondary" : "text-xs",
+          touch ? "-mx-1.5 -my-2 min-h-11 px-1.5 text-phone-body text-chat-foreground-secondary" : "text-xs",
         )}
       >
         <StatusGlyph state="needs" />
@@ -177,7 +177,7 @@ function InboxAskCard({
       <p
         className={cn(
           "leading-snug text-foreground",
-          touch ? "text-[21px] font-bold leading-[27px] tracking-[-0.01em] text-chat-foreground" : "text-[15px] font-semibold",
+          touch ? "text-xl font-bold tracking-[-0.01em] text-chat-foreground" : "text-[15px] font-semibold",
         )}
       >
         {question}
@@ -199,7 +199,7 @@ function InboxAskCard({
               className={cn(
                 "inline-flex items-center justify-center gap-1.5 font-semibold transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
                 touch
-                  ? "min-h-12 flex-1 rounded-[13px] bg-chat-border/45 px-3.5 text-[17px] text-chat-foreground hover:bg-chat-border/60"
+                  ? "min-h-12 flex-1 rounded-xl bg-chat-border/45 px-3.5 text-phone-title text-chat-foreground hover:bg-chat-border/60"
                   : "min-h-8 flex-1 rounded-lg border border-input bg-secondary px-3 text-[13px] text-foreground hover:bg-accent",
               )}
             >
@@ -220,7 +220,7 @@ function InboxAskCard({
             placeholder="Write a reply"
             className={cn(
               "min-w-0 flex-1 rounded-lg border border-input bg-background px-3 text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
-              touch ? "min-h-11 text-[16px]" : "h-8 text-[13px]",
+              touch ? "min-h-11 text-phone-input" : "h-8 text-[13px]",
             )}
           />
           <button
@@ -338,7 +338,7 @@ export function DecisionCard({
         aria-label={`Open ${sessionName} terminal`}
         className={cn(
           "flex w-full items-center gap-1.5 rounded-md text-left text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-          touch ? "-mx-1.5 -my-2 min-h-11 px-1.5 text-[15px] text-chat-foreground-secondary" : "text-xs",
+          touch ? "-mx-1.5 -my-2 min-h-11 px-1.5 text-phone-body text-chat-foreground-secondary" : "text-xs",
         )}
       >
         <StatusGlyph state="needs" />
@@ -351,14 +351,14 @@ export function DecisionCard({
       <p
         className={cn(
           "leading-snug text-foreground",
-          touch ? "text-[21px] font-bold leading-[27px] tracking-[-0.01em] text-chat-foreground" : "text-[15px] font-semibold",
+          touch ? "text-xl font-bold tracking-[-0.01em] text-chat-foreground" : "text-[15px] font-semibold",
         )}
       >
         {question}
       </p>
       {command ? <CommandBlock command={command} touch={touch} /> : null}
       {guard ? <GuardBanner guard={guard} touch={touch} /> : null}
-      <p className={cn("leading-snug", touch ? "text-[15px] leading-[20px] text-chat-foreground-secondary" : "text-xs text-muted-foreground")}>
+      <p className={cn("leading-snug", touch ? "text-phone-body text-chat-foreground-secondary" : "text-xs text-muted-foreground")}>
         <span className={cn("font-medium", touch ? "text-chat-foreground" : "text-foreground")}>
           {`Recommended: ${recommendation.index + 1}. `}
         </span>
@@ -369,7 +369,7 @@ export function DecisionCard({
           data-testid="decision-queued"
           className={cn(
             "flex flex-wrap items-center gap-2 rounded-lg bg-primary/10",
-            touch ? "px-3.5 py-2.5 text-[15px] text-chat-foreground" : "px-3 py-2 text-xs text-foreground",
+            touch ? "px-3.5 py-2.5 text-phone-body text-chat-foreground" : "px-3 py-2 text-xs text-foreground",
           )}
         >
           <span role="status" className="min-w-0 flex-1">
@@ -411,7 +411,7 @@ export function DecisionCard({
                 onClick={() => onAnswer(i)}
                 className={cn(
                   "inline-flex items-center justify-center gap-1.5 font-semibold transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
-                  touch ? "min-h-12 flex-1 rounded-[13px] px-3.5 text-[17px]" : "min-h-8 flex-1 rounded-lg px-3 text-[13px]",
+                  touch ? "min-h-12 flex-1 rounded-xl px-3.5 text-phone-title" : "min-h-8 flex-1 rounded-lg px-3 text-[13px]",
                   primary
                     ? touch
                       ? "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90"
@@ -424,7 +424,7 @@ export function DecisionCard({
                 <span aria-hidden className="tabular-nums opacity-60">{`${i + 1}`}</span>
                 <span>{label}</span>
                 {showShortcuts && !touch && primary ? (
-                  <kbd aria-hidden className="hidden font-sans text-[11px] font-medium opacity-70 group-focus-within:inline">⏎</kbd>
+                  <kbd aria-hidden className="hidden font-sans text-xs font-medium opacity-70 group-focus-within:inline">⏎</kbd>
                 ) : null}
               </button>
             );
@@ -432,7 +432,7 @@ export function DecisionCard({
         </div>
       )}
       {showShortcuts && !touch && !queued ? (
-        <p aria-hidden className="hidden text-[11px] text-muted-foreground group-focus-within:block">
+        <p aria-hidden className="hidden text-xs text-muted-foreground group-focus-within:block">
           ⏎ recommended · 1–{Math.min(options.length, 9)} pick an option · Esc cancel
         </p>
       ) : null}

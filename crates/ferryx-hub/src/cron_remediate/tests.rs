@@ -1312,13 +1312,13 @@ async fn a_failed_verification_tells_what_failed_without_the_receipt_or_ansi() {
         status: "failed".into(),
         output: None,
         last_delivery_error: None,
-        error: Some("cron script failed with Some(1): kmong: \u{1b}[31mError: at repl.js:7:56\u{1b}[0m".into()),
+        error: Some("cron script failed with exit code 1: kmong: \u{1b}[31mError: at repl.js:7:56\u{1b}[0m".into()),
     });
     let r = remediator(&pool, "transient_retry_once", fake.clone());
     r.on_problem(id, "meta").await.unwrap();
     assert_eq!(status(&pool, id).await.0, "needs_owner");
     let message = fake.outcomes.lock().unwrap().last().cloned().unwrap();
-    assert!(message.starts_with("collect: 재실행도 실패했습니다: cron script failed with Some(1): kmong: Error: at repl.js:7:56"), "{message}");
+    assert!(message.starts_with("collect: 재실행도 실패했습니다: cron script failed with exit code 1: kmong: Error: at repl.js:7:56"), "{message}");
     assert!(message.contains("근거: 원래 오류: connection reset"), "{message}");
     assert!(message.contains("다음 실행이 성공하면 이 건은 자동으로 닫힙니다"), "{message}");
     assert!(!message.contains('\u{1b}'), "{message}");
@@ -2556,4 +2556,18 @@ async fn an_unknown_cause_quotes_the_humanized_cause() {
         notices[0].contains("original error: it failed without printing an error"),
         "{notices:?}"
     );
+}
+
+#[test]
+fn humanized_cron_cause_reads_exit_code_and_legacy_some_formats() {
+    let empty_legacy = humanize_cron_cause("cron script failed with Some(3): ");
+    assert!(empty_legacy.contains("종료 코드 3"), "{empty_legacy}");
+    assert!(empty_legacy.contains("비어 있습니다"), "{empty_legacy}");
+    assert!(!empty_legacy.contains("Some("), "{empty_legacy}");
+
+    let with_detail = humanize_cron_cause("cron script failed with exit code 3: GUARD_BLOCK: MIN_GAP");
+    assert_eq!(with_detail, "스크립트 종료 코드 3: GUARD_BLOCK: MIN_GAP");
+
+    let remote = humanize_cron_cause("cron script failed on maho-mac with exit code 2: no token");
+    assert_eq!(remote, "스크립트 종료 코드 2: no token");
 }

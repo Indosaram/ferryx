@@ -13,17 +13,8 @@ import type {
   SessionRef,
 } from "../../lib/supervisorPanel/contract";
 
-import {
-  deliveryPill,
-  heldDraftOf,
-  sessionDeliveryOf,
-  type DeliveryPillView,
-  type HeldDraftView,
-} from "../../lib/supervisorPanel/model";
-import { clockTime } from "../../lib/supervisorPanel/timeFormat";
-
-// The phone folds frames with the same reducer the desktop does.
 export { applyPanelEvent } from "../../lib/supervisorPanel/model";
+export { sessionTriageChips, type SessionTriageChips } from "../../lib/supervisorPanel/triageChips";
 
 /** Applies complete lifecycle rows to the remote's existing sidebar, with no network read. */
 export function applyLaneLifecycleModel(sidebar: SidebarModel, model: LaneLifecycleModel): SidebarModel {
@@ -59,27 +50,6 @@ export function panelSections(snapshot: PanelSnapshot): PanelSections {
     handling: snapshot.handling,
     sessions: snapshot.sessions.filter((session) => !decided.has(session.sessionRef) && !handled.has(session.sessionRef)),
     log: snapshot.log,
-  };
-}
-
-export type SessionTriageChips = {
-  /** "Snoozed until 14:05" while a session snooze is active. */
-  readonly snoozedLabel: string | null;
-  readonly delivery: DeliveryPillView | null;
-  readonly heldDraft: HeldDraftView | null;
-};
-
-/**
- * What a phone session row shows beside its status: the session snooze, the canonical delivery
- * state of its last send, and a held draft (with whether only the owner can clear it).
- */
-export function sessionTriageChips(session: FleetSession, nowMs: number): SessionTriageChips {
-  const snoozed = session.snoozeUntilMs !== undefined && session.snoozeUntilMs > nowMs;
-  const delivery = sessionDeliveryOf(session);
-  return {
-    snoozedLabel: snoozed ? `Snoozed until ${clockTime(session.snoozeUntilMs!)}` : null,
-    delivery: delivery ? deliveryPill(delivery.state) : null,
-    heldDraft: heldDraftOf(session, delivery),
   };
 }
 

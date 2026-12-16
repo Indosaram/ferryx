@@ -97,6 +97,9 @@ impl SessionConfig {
             | Capabilities::CURSOR_SHAPE
             | Capabilities::DIRECT_PATH
             | Capabilities::DISPLAY_MODE
+            | Capabilities::CLIPBOARD_TEXT_CHUNK
+            | Capabilities::UNICODE_TEXT
+            | Capabilities::WHEEL_UNIT
     }
 
     pub fn direct(host: impl Into<String>, client_name: impl Into<String>) -> Self {
@@ -234,6 +237,114 @@ pub enum SessionError {
     PermissionDenied,
     #[error("invalid clipboard image transfer")]
     InvalidClipboardImage,
+    #[error("clipboard text exceeds negotiated limit ({actual} bytes > {limit} bytes)")]
+    Oversized { actual: usize, limit: usize },
+    #[error("invalid clipboard text transfer")]
+    InvalidClipboardText,
+}
+
+/// Reassembles sequential `ClipboardTextChunk` messages into a validated UTF-8 string.
+#[derive(Default)]
+struct ClipboardTextAssembly {
+    latest_id: Option<u32>,
+    pending: Option<(u32, u32, Vec<u8>, std::time::Instant)>,
+}
+
+impl ClipboardTextAssembly {
+    fn discard(&mut self) {
+        self.pending = None;
+    }
+
+    fn push(
+        &mut self,
+        chunk: ferryx_rd_proto::ClipboardTextChunk,
+        now: std::time::Instant,
+    ) -> Result<Option<String>, SessionError> {
+        chunk.encode()?;
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(_, _, _, at)| now.duration_since(*at) >= Duration::from_secs(10))
+        {
+            self.discard();
+        }
+        if chunk.offset == 0 {
+            if self.latest_id.is_some_and(|id| chunk.transfer_id <= id) {
+                return Err(SessionError::InvalidClipboardText);
+            }
+            self.latest_id = Some(chunk.transfer_id);
+            self.pending = Some((
+                chunk.transfer_id,
+                chunk.total_bytes,
+                Vec::with_capacity(chunk.total_bytes as usize),
+                now,
+            ));
+        }
+        let Some((id, total, data, _)) = self.pending.as_mut() else {
+            return Err(SessionError::InvalidClipboardText);
+        };
+        if *id != chunk.transfer_id
+            || *total != chunk.total_bytes
+            || data.len() != chunk.offset as usize
+        {
+            self.discard();
+            return Err(SessionError::InvalidClipboardText);
+        }
+        data.extend_from_slice(&chunk.utf8_bytes);
+        if data.len() == *total as usize {
+            let (_, _, data, _) = self.pending.take().expect("complete transfer exists");
+            let text = String::from_utf8(data).map_err(|_| SessionError::InvalidClipboardText)?;
+            return Ok(Some(text));
+        }
+        Ok(None)
+    }
+}
+
+fn split_utf8_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
+    if text.is_empty() || max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        if text.len() - start <= max_bytes {
+            chunks.push(&text[start..]);
+            break;
+        }
+        let mut end = start + max_bytes;
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            let ch = text[start..].chars().next().expect("non-empty slice");
+            end = start + ch.len_utf8();
+        }
+        chunks.push(&text[start..end]);
+        start = end;
+    }
+    chunks
+}
+
+fn split_utf16_unit_chunks(text: &str, max_units: usize) -> Vec<&str> {
+    if text.is_empty() || max_units == 0 {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut units = 0;
+    for (idx, ch) in text.char_indices() {
+        let ch_units = ch.len_utf16();
+        if units > 0 && units + ch_units > max_units {
+            chunks.push(&text[start..idx]);
+            start = idx;
+            units = 0;
+        }
+        units += ch_units;
+    }
+    if start < text.len() {
+        chunks.push(&text[start..]);
+    }
+    chunks
 }
 
 struct SessionStateInner {
@@ -255,6 +366,7 @@ struct SessionStateInner {
     cursor_shapes: crate::CursorShapeCache,
     stream_state: StreamState,
     parity: parity::ParityState,
+    clipboard_text_chunks: ClipboardTextAssembly,
 }
 
 impl SessionStateInner {
@@ -290,6 +402,7 @@ impl Default for SessionStateInner {
             cursor_shapes: crate::CursorShapeCache::default(),
             stream_state: StreamState::default(),
             parity: parity::ParityState::default(),
+            clipboard_text_chunks: ClipboardTextAssembly::default(),
         }
     }
 }
@@ -351,6 +464,7 @@ pub struct ClientSession {
     // Lock before state/tcp when admitting sends or changing runtime ownership.
     clipboard_send: Arc<Mutex<()>>,
     image_sequence: Arc<AtomicU32>,
+    text_sequence: Arc<AtomicU32>,
     input_send: Arc<Mutex<ferryx_rd_proto::InputJournal>>,
     cancel_signal: tokio::sync::watch::Sender<bool>,
     tcp_runtime: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
@@ -395,6 +509,7 @@ impl ClientSession {
             cancelled: Arc::new(AtomicBool::new(false)),
             clipboard_send: Arc::new(Mutex::new(())),
             image_sequence: Arc::new(AtomicU32::new(0)),
+            text_sequence: Arc::new(AtomicU32::new(0)),
             input_send: Arc::new(Mutex::new(ferryx_rd_proto::InputJournal::default())),
             cancel_signal: tokio::sync::watch::channel(false).0,
             tcp_runtime: Arc::new(Mutex::new(None)),
@@ -501,6 +616,44 @@ impl ClientSession {
                 .is_some_and(|s| s.capabilities.contains(capability))
     }
 
+    /// Returns the remote host OS (`"macos"`, `"windows"`, or `"linux"`) advertised
+    /// in the server handshake, falling back to `"windows"` when legacy hosts advertise
+    /// `Capabilities::SECURE_ATTENTION`.
+    pub fn host_os(&self) -> Option<&'static str> {
+        let state = self.state.lock().ok()?;
+        let caps = state.server.as_ref()?.capabilities;
+        caps.host_os_name().or_else(|| {
+            caps.contains(Capabilities::SECURE_ATTENTION)
+                .then_some("windows")
+        })
+    }
+
+    pub fn supports_clipboard_text_chunk(&self) -> bool {
+        self.negotiated(Capabilities::CLIPBOARD_TEXT_CHUNK)
+            .unwrap_or(false)
+    }
+
+    pub fn supports_clipboard_image(&self) -> bool {
+        self.negotiated(Capabilities::CLIPBOARD_IMAGE)
+            .unwrap_or(false)
+    }
+
+    pub fn supports_unicode_text(&self) -> bool {
+        self.negotiated(Capabilities::UNICODE_TEXT).unwrap_or(false)
+    }
+
+    pub fn supports_wheel_unit(&self) -> bool {
+        self.negotiated(Capabilities::WHEEL_UNIT).unwrap_or(false)
+    }
+
+    pub fn max_clipboard_text_bytes(&self) -> usize {
+        if self.supports_clipboard_text_chunk() {
+            ferryx_rd_proto::MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES as usize
+        } else {
+            ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES
+        }
+    }
+
     pub fn request_secure_attention(&self) -> Result<u32, SessionError> {
         if !self.negotiated(Capabilities::SECURE_ATTENTION)? {
             return Err(SessionError::Unsupported);
@@ -548,6 +701,7 @@ impl ClientSession {
         if !enabled {
             state.parity.images.discard();
             state.parity.completed_image = None;
+            state.clipboard_text_chunks.discard();
         }
         Ok(())
     }
@@ -1150,10 +1304,18 @@ impl ClientSession {
         }
         if matches!(
             control,
-            ControlMessage::ClipboardSyncUpdate(_) | ControlMessage::ClipboardImageChunk(_)
+            ControlMessage::ClipboardSyncUpdate(_)
+                | ControlMessage::ClipboardImageChunk(_)
+                | ControlMessage::ClipboardTextChunk(_)
         ) && !self.clipboard_allowed()?
         {
             return Err(SessionError::PermissionDenied);
+        }
+        if matches!(control, ControlMessage::UnicodeText(_)) {
+            let state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
+            if self.permissions_locked(&state).is_some_and(|p| !p.keyboard) {
+                return Err(SessionError::PermissionDenied);
+            }
         }
         self.send_ready_packet(PacketType::Control, &control.encode()?)
     }
@@ -1272,16 +1434,101 @@ impl ClientSession {
     }
 
     pub fn send_clipboard_text(&self, text: String) -> Result<(), SessionError> {
+        if !self.clipboard_allowed()? {
+            return Err(SessionError::PermissionDenied);
+        }
+        if text.len() <= ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES {
+            let _guard = self
+                .clipboard_send
+                .lock()
+                .map_err(|_| SessionError::Poisoned)?;
+            return self.send_control(ControlMessage::ClipboardSyncUpdate(ClipboardSyncUpdate {
+                request_id: 0,
+                direction: ClipboardSyncDirection::ClientToHost,
+                origin: ClipboardSyncOrigin::LocalPasteboard,
+                text,
+            }));
+        }
+        if !self.supports_clipboard_text_chunk() {
+            return Err(SessionError::Oversized {
+                actual: text.len(),
+                limit: ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES,
+            });
+        }
+        let max_total = ferryx_rd_proto::MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES as usize;
+        if text.len() > max_total {
+            return Err(SessionError::Oversized {
+                actual: text.len(),
+                limit: max_total,
+            });
+        }
         let _guard = self
             .clipboard_send
             .lock()
             .map_err(|_| SessionError::Poisoned)?;
-        self.send_control(ControlMessage::ClipboardSyncUpdate(ClipboardSyncUpdate {
-            request_id: 0,
-            direction: ClipboardSyncDirection::ClientToHost,
-            origin: ClipboardSyncOrigin::LocalPasteboard,
-            text,
-        }))
+        let mut current = self.text_sequence.load(Ordering::SeqCst);
+        let id = loop {
+            let next = current.checked_add(1).ok_or(SessionError::Unsupported)?;
+            match self.text_sequence.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break next,
+                Err(observed) => current = observed,
+            }
+        };
+        let bytes = text.as_bytes();
+        for (index, chunk) in bytes
+            .chunks(ferryx_rd_proto::MAX_CLIPBOARD_TEXT_CHUNK_BYTES)
+            .enumerate()
+        {
+            if !self.clipboard_allowed()? {
+                return Err(SessionError::PermissionDenied);
+            }
+            self.send_control(ControlMessage::ClipboardTextChunk(
+                ferryx_rd_proto::ClipboardTextChunk {
+                    transfer_id: id,
+                    total_bytes: bytes.len() as u32,
+                    offset: (index * ferryx_rd_proto::MAX_CLIPBOARD_TEXT_CHUNK_BYTES) as u32,
+                    utf8_bytes: chunk.to_vec(),
+                },
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// Sends bulk UTF-8 text using `ControlMessage::UnicodeText` when negotiated,
+    /// falling back to per-UTF-16 `InputEvent::unicode_char` batches for legacy peers.
+    pub fn send_unicode_text(&self, text: &str) -> Result<(), SessionError> {
+        self.send_unicode_text_at(text, 0.0, 0.0)
+    }
+
+    /// Same as [`Self::send_unicode_text`], preserving pointer coordinates for legacy
+    /// `InputEvent::unicode_char` fallback.
+    pub fn send_unicode_text_at(&self, text: &str, x: f32, y: f32) -> Result<(), SessionError> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        if self.supports_unicode_text() {
+            for chunk in split_utf8_chunks(text, ferryx_rd_proto::MAX_UNICODE_TEXT_BYTES) {
+                self.send_control(ControlMessage::UnicodeText(ferryx_rd_proto::UnicodeText {
+                    text: chunk.to_owned(),
+                }))?;
+            }
+            return Ok(());
+        }
+        for chunk in split_utf16_unit_chunks(text, 64) {
+            let events: Vec<InputEvent> = chunk
+                .encode_utf16()
+                .map(|unit| InputEvent::unicode_char(unit, x, y))
+                .collect();
+            if !events.is_empty() {
+                self.send_inputs(&events)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn request_stream_config(
@@ -1433,6 +1680,7 @@ impl ClientSession {
                                     next_retry_ms: delay.as_millis() as u64,
                                 };
                                 state.parity.images.discard();
+                                state.clipboard_text_chunks.discard();
                                 state.parity.probe = None;
                             }
                             let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -1840,6 +2088,7 @@ impl ClientSession {
             state.recovery_feedback_at = None;
             state.parity.images.discard();
             state.parity.completed_image = None;
+            state.clipboard_text_chunks.discard();
             state.parity.probe = None;
             if state
                 .pairing
@@ -1940,6 +2189,7 @@ impl ClientSession {
             state.parity.info.host_status = None;
             state.parity.sas_pending = None;
             state.parity.images = parity::ImageAssembly::default();
+            state.clipboard_text_chunks = ClipboardTextAssembly::default();
             state.stream_state = StreamState::default();
             state.cursor = CursorState::default();
             state.cursor_shapes.clear();
@@ -2531,6 +2781,7 @@ impl ClientSession {
                         if !permissions.clipboard {
                             state.parity.images.discard();
                             state.parity.completed_image = None;
+                            state.clipboard_text_chunks.discard();
                         }
                         drop(state);
                         if removed {
@@ -2547,6 +2798,7 @@ impl ClientSession {
                         state.parity.info.ended = Some(ended.reason);
                         state.parity.images.discard();
                         state.parity.completed_image = None;
+                        state.clipboard_text_chunks.discard();
                         state.frames.clear();
                         state.audio.clear();
                         state.audio_playback = crate::audio_playback::AudioPlayback::default();
@@ -2622,7 +2874,27 @@ impl ClientSession {
                         if let Some(png) =
                             state.parity.images.push(chunk, std::time::Instant::now())?
                         {
+                            state.clipboard_text_chunks.discard();
                             state.parity.completed_image = Some(png);
+                        }
+                        Ok(SessionEvent::Ignored)
+                    }
+                    ControlMessage::ClipboardTextChunk(chunk) => {
+                        if !state.parity.clipboard_enabled
+                            || self
+                                .permissions_locked(&state)
+                                .is_some_and(|p| !p.clipboard)
+                        {
+                            state.clipboard_text_chunks.discard();
+                            return Ok(SessionEvent::Ignored);
+                        }
+                        if let Some(text) = state
+                            .clipboard_text_chunks
+                            .push(chunk, std::time::Instant::now())?
+                        {
+                            state.parity.images.discard();
+                            state.parity.completed_image = None;
+                            return Ok(SessionEvent::Clipboard(text));
                         }
                         Ok(SessionEvent::Ignored)
                     }
@@ -2644,6 +2916,7 @@ impl ClientSession {
                     ControlMessage::ClipboardSyncUpdate(update) => {
                         state.parity.images.discard();
                         state.parity.completed_image = None;
+                        state.clipboard_text_chunks.discard();
                         if !state.parity.clipboard_enabled
                             || self
                                 .permissions_locked(&state)
@@ -4436,5 +4709,325 @@ mod receiver_clock_tests {
 
         session.disconnect().unwrap();
         worker.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod input_clipboard_overhaul_tests {
+    use super::*;
+    use ferryx_rd_net::TlsPskServer;
+    use ferryx_rd_proto::{ClipboardTextChunk, GuestPermissions, UnicodeText};
+    use std::time::Instant;
+
+    fn connected_session_with_caps(
+        server_caps: Capabilities,
+    ) -> (
+        ClientSession,
+        mpsc::Receiver<Vec<u8>>,
+        thread::JoinHandle<()>,
+    ) {
+        let psk = PskIdentity::pairing("overhaul", &[0x42; 32]).unwrap();
+        let listener = TlsPskServer::new([psk.clone()])
+            .unwrap()
+            .bind("127.0.0.1:0")
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let (frame_tx, frame_rx) = mpsc::channel();
+        let host = thread::spawn(move || {
+            let mut stream = listener.accept().unwrap();
+            stream
+                .ssl_stream()
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            while let Ok(frame) = stream.read_frame() {
+                if frame_tx.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        let stream = TlsPskClient::new(psk).unwrap().connect(address).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = SessionConfig::direct("127.0.0.1", "overhaul-client");
+        config.pairing_store_path = Some(dir.path().join("pairing.json"));
+        let session = ClientSession::new(config).unwrap();
+        *session.tcp.lock().unwrap() = Some(stream);
+        {
+            let mut state = session.state.lock().unwrap();
+            state.state = SessionState::Ready;
+            state.server = Some(Handshake {
+                name: "fixture".into(),
+                width: 1920,
+                height: 1080,
+                scale: 1.0,
+                version: PROTOCOL_VERSION,
+                capabilities: server_caps,
+                pairing_id: String::new(),
+                session_salt: [0; 16],
+            });
+            state.parity.info.permissions = Some(GuestPermissions {
+                keyboard: true,
+                mouse: true,
+                gamepad: true,
+                clipboard: true,
+                audio: true,
+            });
+        }
+        (session, frame_rx, host)
+    }
+
+    #[test]
+    fn host_os_and_new_capabilities_are_advertised_and_reported() {
+        let caps = SessionConfig::implemented_capabilities();
+        assert!(caps.contains(Capabilities::CLIPBOARD_TEXT_CHUNK));
+        assert!(caps.contains(Capabilities::UNICODE_TEXT));
+        assert!(caps.contains(Capabilities::WHEEL_UNIT));
+
+        let (mac_session, _rx, host) = connected_session_with_caps(
+            Capabilities::HOST_OS_MACOS
+                | Capabilities::CLIPBOARD_TEXT_CHUNK
+                | Capabilities::UNICODE_TEXT
+                | Capabilities::WHEEL_UNIT,
+        );
+        assert_eq!(mac_session.host_os(), Some("macos"));
+        assert!(mac_session.supports_clipboard_text_chunk());
+        assert!(mac_session.supports_unicode_text());
+        assert!(mac_session.supports_wheel_unit());
+        mac_session.disconnect().unwrap();
+        host.join().unwrap();
+
+        let (legacy_win, _rx, host) = connected_session_with_caps(Capabilities::SECURE_ATTENTION);
+        assert_eq!(legacy_win.host_os(), Some("windows"));
+        assert!(!legacy_win.supports_clipboard_text_chunk());
+        assert!(!legacy_win.supports_unicode_text());
+        assert!(!legacy_win.supports_wheel_unit());
+        legacy_win.disconnect().unwrap();
+        host.join().unwrap();
+
+        let (linux_session, _rx, host) = connected_session_with_caps(Capabilities::HOST_OS_LINUX);
+        assert_eq!(linux_session.host_os(), Some("linux"));
+        linux_session.disconnect().unwrap();
+        host.join().unwrap();
+    }
+
+    #[test]
+    fn clipboard_text_chunk_assembly_reassembles_multibyte_utf8_and_rejects_errors() {
+        let mut assembly = ClipboardTextAssembly::default();
+        let now = Instant::now();
+        let payload = format!("한글테스트-{}", "🚀".repeat(50));
+        let bytes = payload.as_bytes();
+        // Deliberately split inside a 3-byte UTF-8 sequence.
+        let split = 2;
+        assert_eq!(
+            assembly
+                .push(
+                    ClipboardTextChunk {
+                        transfer_id: 1,
+                        total_bytes: bytes.len() as u32,
+                        offset: 0,
+                        utf8_bytes: bytes[..split].to_vec(),
+                    },
+                    now
+                )
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            assembly
+                .push(
+                    ClipboardTextChunk {
+                        transfer_id: 1,
+                        total_bytes: bytes.len() as u32,
+                        offset: split as u32,
+                        utf8_bytes: bytes[split..].to_vec(),
+                    },
+                    now
+                )
+                .unwrap(),
+            Some(payload)
+        );
+
+        // Reused transfer_id is rejected.
+        assert!(matches!(
+            assembly.push(
+                ClipboardTextChunk {
+                    transfer_id: 1,
+                    total_bytes: 2,
+                    offset: 0,
+                    utf8_bytes: b"hi".to_vec(),
+                },
+                now
+            ),
+            Err(SessionError::InvalidClipboardText)
+        ));
+
+        // Non-sequential offset is rejected.
+        assert!(assembly
+            .push(
+                ClipboardTextChunk {
+                    transfer_id: 2,
+                    total_bytes: 4,
+                    offset: 0,
+                    utf8_bytes: b"ab".to_vec(),
+                },
+                now
+            )
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            assembly.push(
+                ClipboardTextChunk {
+                    transfer_id: 2,
+                    total_bytes: 4,
+                    offset: 3,
+                    utf8_bytes: b"d".to_vec(),
+                },
+                now
+            ),
+            Err(SessionError::InvalidClipboardText)
+        ));
+
+        // Invalid UTF-8 on completion is rejected.
+        assert!(matches!(
+            assembly.push(
+                ClipboardTextChunk {
+                    transfer_id: 3,
+                    total_bytes: 2,
+                    offset: 0,
+                    utf8_bytes: vec![0xFF, 0xFE],
+                },
+                now
+            ),
+            Err(SessionError::InvalidClipboardText)
+        ));
+    }
+
+    #[test]
+    fn handle_packet_reassembles_clipboard_text_chunks_into_clipboard_event() {
+        let (session, _rx, host) = connected_session_with_caps(
+            Capabilities::CLIPBOARD_TEXT_CHUNK | Capabilities::GUEST_PERMISSIONS,
+        );
+        let text = "가".repeat(25_000); // 75 KiB -> 2 chunks
+        let bytes = text.as_bytes();
+        let chunk_size = ferryx_rd_proto::MAX_CLIPBOARD_TEXT_CHUNK_BYTES;
+        let first = ControlMessage::ClipboardTextChunk(ClipboardTextChunk {
+            transfer_id: 1,
+            total_bytes: bytes.len() as u32,
+            offset: 0,
+            utf8_bytes: bytes[..chunk_size].to_vec(),
+        });
+        let second = ControlMessage::ClipboardTextChunk(ClipboardTextChunk {
+            transfer_id: 1,
+            total_bytes: bytes.len() as u32,
+            offset: chunk_size as u32,
+            utf8_bytes: bytes[chunk_size..].to_vec(),
+        });
+        assert_eq!(
+            session
+                .handle_packet(
+                    PacketHeader::new(PacketType::Control, 1, 0, 0),
+                    first.encode().unwrap(),
+                    None,
+                )
+                .unwrap(),
+            SessionEvent::Ignored
+        );
+        assert_eq!(
+            session
+                .handle_packet(
+                    PacketHeader::new(PacketType::Control, 2, 0, 0),
+                    second.encode().unwrap(),
+                    None,
+                )
+                .unwrap(),
+            SessionEvent::Clipboard(text)
+        );
+        session.disconnect().unwrap();
+        host.join().unwrap();
+    }
+
+    #[test]
+    fn send_clipboard_text_chunks_large_payload_and_errors_when_oversized() {
+        let (session, frame_rx, host) = connected_session_with_caps(
+            Capabilities::CLIPBOARD_TEXT_CHUNK | Capabilities::GUEST_PERMISSIONS,
+        );
+        let large = "a".repeat(ferryx_rd_proto::MAX_CLIPBOARD_TEXT_CHUNK_BYTES + 123);
+        session.send_clipboard_text(large.clone()).unwrap();
+        let f1 = frame_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let f2 = frame_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let m1 = ControlMessage::decode(&f1[PacketHeader::SIZE..]).unwrap();
+        let m2 = ControlMessage::decode(&f2[PacketHeader::SIZE..]).unwrap();
+        let mut combined = Vec::new();
+        match (m1, m2) {
+            (ControlMessage::ClipboardTextChunk(c1), ControlMessage::ClipboardTextChunk(c2)) => {
+                assert_eq!(c1.transfer_id, c2.transfer_id);
+                assert_eq!(c1.offset, 0);
+                assert_eq!(c2.offset as usize, c1.utf8_bytes.len());
+                combined.extend_from_slice(&c1.utf8_bytes);
+                combined.extend_from_slice(&c2.utf8_bytes);
+            }
+            other => panic!("expected two ClipboardTextChunk frames, got {other:?}"),
+        }
+        assert_eq!(String::from_utf8(combined).unwrap(), large);
+
+        let too_big =
+            "x".repeat(ferryx_rd_proto::MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES as usize + 1);
+        assert!(matches!(
+            session.send_clipboard_text(too_big),
+            Err(SessionError::Oversized { .. })
+        ));
+        session.disconnect().unwrap();
+        host.join().unwrap();
+
+        // Legacy host without CLIPBOARD_TEXT_CHUNK rejects > 4 KiB with Oversized.
+        let (legacy, _rx, host) = connected_session_with_caps(Capabilities::GUEST_PERMISSIONS);
+        assert!(matches!(
+            legacy.send_clipboard_text("x".repeat(ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES + 1)),
+            Err(SessionError::Oversized { limit, .. })
+                if limit == ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES
+        ));
+        legacy.disconnect().unwrap();
+        host.join().unwrap();
+    }
+
+    #[test]
+    fn send_unicode_text_uses_bulk_control_or_falls_back_to_utf16_events() {
+        let (session, frame_rx, host) = connected_session_with_caps(
+            Capabilities::UNICODE_TEXT | Capabilities::GUEST_PERMISSIONS,
+        );
+        let text = format!("안녕하세요🚀{}", "한".repeat(1500)); // > 4096 UTF-8 bytes -> 2 chunks
+        session.send_unicode_text(&text).unwrap();
+        let f1 = frame_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let f2 = frame_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let m1 = ControlMessage::decode(&f1[PacketHeader::SIZE..]).unwrap();
+        let m2 = ControlMessage::decode(&f2[PacketHeader::SIZE..]).unwrap();
+        match (m1, m2) {
+            (
+                ControlMessage::UnicodeText(UnicodeText { text: t1 }),
+                ControlMessage::UnicodeText(UnicodeText { text: t2 }),
+            ) => {
+                assert!(t1.len() <= ferryx_rd_proto::MAX_UNICODE_TEXT_BYTES);
+                assert!(t2.len() <= ferryx_rd_proto::MAX_UNICODE_TEXT_BYTES);
+                assert_eq!(format!("{t1}{t2}"), text);
+            }
+            other => panic!("expected two UnicodeText messages, got {other:?}"),
+        }
+        session.disconnect().unwrap();
+        host.join().unwrap();
+
+        // Legacy host without UNICODE_TEXT falls back to InputEvent::UnicodeChar.
+        let (legacy, frame_rx, host) = connected_session_with_caps(Capabilities::GUEST_PERMISSIONS);
+        legacy.send_unicode_text("한").unwrap();
+        let frame = frame_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let header = PacketHeader::decode(&frame[..PacketHeader::SIZE]).unwrap();
+        assert_eq!(header.packet_type, PacketType::InputEvent);
+        let input = InputEvent::decode(&frame[PacketHeader::SIZE..]).unwrap();
+        assert_eq!(
+            input.event_type,
+            ferryx_rd_proto::InputEventType::UnicodeChar
+        );
+        assert_eq!(input.key_code, '한' as u16);
+        legacy.disconnect().unwrap();
+        host.join().unwrap();
     }
 }

@@ -146,6 +146,26 @@ pub fn alert_line(alert: &PendingAlert) -> String {
     line
 }
 
+/// The alert line of an inbox item while the owner has not settled it; None once he answered,
+/// dismissed or finished it.
+pub(crate) async fn open_alert_line(
+    conn: &mut sqlx::SqliteConnection,
+    item_id: &str,
+) -> Result<Option<String>> {
+    let alert: Option<PendingAlert> = sqlx::query_as(
+        "SELECT i.id AS item_id, i.source, i.source_ref, i.author, i.title, i.snippet, i.link, i.room_type,
+                r.last_read_log_id
+           FROM inbox_items i
+           JOIN inbox_decisions d ON d.item_id = i.id
+           LEFT JOIN kakao_room_reads r ON i.source = 'kakao' AND r.room_id = i.thread_ref
+          WHERE i.id = ? AND d.status = 'open'",
+    )
+    .bind(item_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(alert.map(|alert| alert_line(&alert)))
+}
+
 /// A later message of a conversation, as a line added under the conversation's alert. The
 /// sender is named only when it is not the sender the alert was first about.
 fn continuation_line(alert: &PendingAlert, first_sender: Option<&str>) -> String {

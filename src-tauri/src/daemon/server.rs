@@ -2057,8 +2057,8 @@ mod endpoint_artifact_tests {
             if path.exists() {
                 fs::rename(path, path.with_extension("replaced")).unwrap();
             }
-            // A bound socket, then its listener closed: the path stays, as after a retire.
-            drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+            // A bound socket nobody listens on: the path stays, as after a retire.
+            crate::test_support::stale_unix_socket(path);
         }
         #[cfg(not(unix))]
         fs::write(path, contents).unwrap();

@@ -7,9 +7,9 @@ prune_target=$(cat "$HERE/lib/prune-shared-target.sh") || { echo "build-remote: 
 
 usage() {
   cat >&2 <<'MSG'
-usage: scripts/build-remote.sh [--os <linux|darwin|win32>] <slug> -- <command...>
-  --os      pick only a host of that OS (forwarded to the picker; FERRYX_BUILD_OS
-            in the environment reaches the picker as well)
+usage: scripts/build-remote.sh [--os <linux|darwin|windows>] <slug> -- <command...>
+  --os      pick only a host of that OS (forwarded to the picker; same filter as
+            FERRYX_BUILD_OS, win32 is accepted for windows)
   <slug>    short name for this run, used in the log path (lowercase, - only)
   command   executed on the picked host, via that host's transport
 env (passed to scripts/pick-build-host.sh):
@@ -40,8 +40,7 @@ PICK=$HERE/pick-build-host.sh
 # moment the picker exits. The picker has always honoured this variable.
 owner=$$
 export FERRYX_BUILD_OWNER_PID=$owner
-# --os is forwarded as the picker's flag; FERRYX_BUILD_OS / FERRYX_BUILD_NO_CLOUD reach it
-# through the inherited environment.
+# FERRYX_BUILD_OS / FERRYX_BUILD_NO_CLOUD reach the picker through the inherited environment.
 if [ -n "$pick_os" ]; then host=$("$PICK" --os "$pick_os"); else host=$("$PICK"); fi
 rc=$?
 case "$rc" in
@@ -472,7 +471,7 @@ cd "\$HOME"
 {
   echo '== provision $rev'
   bash "\$HOME/fxjob/provision.sh" '$repo_url' '$rev' "\$HOME/code/ferryx" &&
-  { echo '== command'; . "\$HOME/.cargo/env"; export PATH="\$HOME/.bun/bin:\$PATH"
+  { echo '== command'; [ ! -f "\$HOME/.cargo/env" ] || . "\$HOME/.cargo/env"; export PATH="\$HOME/.bun/bin:\$PATH"
     # Boxes have 10-14 GB of disk: debuginfo and incremental state would fill it in one test build.
     export CARGO_PROFILE_DEV_DEBUG=\${CARGO_PROFILE_DEV_DEBUG:-0} CARGO_PROFILE_TEST_DEBUG=\${CARGO_PROFILE_TEST_DEBUG:-0} CARGO_INCREMENTAL=\${CARGO_INCREMENTAL:-0}
     cd "\$HOME"; bash "\$HOME/fxjob/cmd.sh"; }

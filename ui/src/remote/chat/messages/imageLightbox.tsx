@@ -97,7 +97,7 @@ export const ExpandedImageDialog: React.FC<{
         event.preventDefault();
         openMenu();
       }}
-      className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/80 p-4"
+      className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-chat-screen/90 p-4"
     >
       <div className="absolute inset-x-0 top-0 flex items-center justify-between gap-2 p-2">
         <span className="flex items-center gap-1">
@@ -109,7 +109,7 @@ export const ExpandedImageDialog: React.FC<{
               event.stopPropagation();
               setZoom((prev) => Math.max(0.25, prev - 0.5));
             }}
-            className="flex size-11 items-center justify-center rounded text-white transition-colors hover:bg-white/10"
+            className="flex size-11 items-center justify-center rounded text-chat-foreground transition-colors hover:bg-chat-surface-hover"
           >
             <Minus aria-hidden="true" className="size-4" />
           </button>
@@ -121,7 +121,7 @@ export const ExpandedImageDialog: React.FC<{
               event.stopPropagation();
               setZoom(1);
             }}
-            className="flex size-11 items-center justify-center rounded text-white transition-colors hover:bg-white/10"
+            className="flex size-11 items-center justify-center rounded text-chat-foreground transition-colors hover:bg-chat-surface-hover"
           >
             <RotateCcw aria-hidden="true" className="size-4" />
           </button>
@@ -133,11 +133,11 @@ export const ExpandedImageDialog: React.FC<{
               event.stopPropagation();
               setZoom((prev) => Math.min(4, prev + 0.5));
             }}
-            className="flex size-11 items-center justify-center rounded text-white transition-colors hover:bg-white/10"
+            className="flex size-11 items-center justify-center rounded text-chat-foreground transition-colors hover:bg-chat-surface-hover"
           >
             <Plus aria-hidden="true" className="size-4" />
           </button>
-          <span data-testid="image-zoom-level" className="font-mono text-xs text-white/80">
+          <span data-testid="image-zoom-level" className="font-mono text-xs text-chat-foreground-secondary">
             {Math.round(zoom * 100)}%
           </span>
         </span>
@@ -146,7 +146,7 @@ export const ExpandedImageDialog: React.FC<{
           data-testid="expanded-image-close"
           aria-label="Close image preview"
           onClick={onClose}
-          className="flex size-11 items-center justify-center rounded text-white transition-colors hover:bg-white/10"
+          className="flex size-11 items-center justify-center rounded text-chat-foreground transition-colors hover:bg-chat-surface-hover"
         >
           <X aria-hidden="true" className="size-4" />
         </button>

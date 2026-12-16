@@ -222,12 +222,12 @@ export function SupervisorRulesList({
         data-testid={`supervisor-rule-${spec.kind}`}
         className={cn(
           "flex flex-col gap-2",
-          touch ? cn("min-h-[56px] px-4 py-2.5", idx > 0 && DIVIDER) : "rounded-[9px] bg-card px-2.5 py-2",
+          touch ? cn("min-h-[56px] px-4 py-2.5", idx > 0 && DIVIDER) : "rounded-lg bg-card px-2.5 py-2",
         )}
       >
         <div className="flex items-center gap-3">
           <div className="min-w-0 flex-1">
-            <p className={cn("text-foreground", touch ? "text-[16.5px] leading-[21px] text-chat-foreground" : "text-[13px] font-medium")}>
+            <p className={cn("text-foreground", touch ? "text-phone-input text-chat-foreground" : "text-[13px] font-medium")}>
               {spec.title}
             </p>
             {valueEditable && !isEditing ? (
@@ -237,14 +237,14 @@ export function SupervisorRulesList({
                 onClick={() => setEditing({ kind: spec.kind, text: String(spec.value!.minutes(rule)) })}
                 className={cn(
                   "inline-flex items-center gap-1 rounded-sm text-left underline decoration-dotted underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                  touch ? "min-h-8 text-[13.5px] leading-[18px] text-chat-foreground-secondary" : "text-xs text-muted-foreground",
+                  touch ? "min-h-11 text-phone-label text-chat-foreground-secondary" : "text-xs text-muted-foreground",
                 )}
               >
                 {spec.detail(rule)}
                 <Pencil aria-hidden className="size-3" />
               </button>
             ) : (
-              <p className={cn(touch ? "text-[13.5px] leading-[18px] text-chat-foreground-secondary" : "text-xs text-muted-foreground")}>
+              <p className={cn(touch ? "text-phone-label text-chat-foreground-secondary" : "text-xs text-muted-foreground")}>
                 {spec.detail(rule)}
               </p>
             )}
@@ -336,16 +336,16 @@ export function SupervisorRulesList({
   const recovery = RULE_SPECS.filter((s) => s.group === "recovery");
   const safety = RULE_SPECS.filter((s) => s.group === "safety");
   const heading = touch
-    ? "px-3.5 text-[12.5px] uppercase tracking-[0.02em] text-chat-foreground-secondary"
+    ? "px-3.5 text-phone-label uppercase tracking-[0.02em] text-chat-foreground-secondary"
     : "px-0.5 text-xs font-medium text-muted-foreground";
-  const group = touch ? "overflow-hidden rounded-[14px] bg-chat-surface-raised" : "flex flex-col gap-1.5";
+  const group = touch ? "overflow-hidden rounded-xl bg-chat-surface-raised" : "flex flex-col gap-1.5";
 
   return (
     <div className={cn("flex flex-col", touch ? "gap-5" : "gap-3")} data-testid="supervisor-rules-list">
       <section aria-label="When something goes wrong" className="flex flex-col gap-1.5">
         <h3 className={heading}>When something goes wrong</h3>
         <div className={group}>{recovery.map((spec, idx) => renderSwitchRow(spec, idx))}</div>
-        <p className={cn(touch ? "px-3.5 text-[13px] leading-[18px] text-chat-foreground-secondary" : "px-0.5 text-xs text-muted-foreground")}>
+        <p className={cn(touch ? "px-3.5 text-phone-label text-chat-foreground-secondary" : "px-0.5 text-xs text-muted-foreground")}>
           Every automatic action appears in Done automatically, with Undo when it can be taken back.
         </p>
       </section>
@@ -364,8 +364,8 @@ export function SupervisorRulesList({
               data-testid="supervisor-scoped-rule"
               className={cn(
                 touch
-                  ? cn("flex min-h-[52px] items-center px-4 py-2.5 text-[16px] text-chat-foreground", idx > 0 && DIVIDER)
-                  : "rounded-[9px] bg-card px-2.5 py-2 text-xs text-foreground",
+                  ? cn("flex min-h-[52px] items-center px-4 py-2.5 text-phone-input text-chat-foreground", idx > 0 && DIVIDER)
+                  : "rounded-lg bg-card px-2.5 py-2 text-xs text-foreground",
               )}
             >
               {scopedRuleLabel(rule)}
@@ -385,7 +385,7 @@ export function SupervisorRulesList({
                 placeholder="e.g. Never retry more than 3 times"
                 aria-label="New rule"
                 className={cn(
-                  "w-full rounded-[10px] border border-input bg-background px-3 text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                  "w-full rounded-lg border border-input bg-background px-3 text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                   touch ? "min-h-11 text-base" : "h-8 text-xs",
                 )}
               />
@@ -395,7 +395,7 @@ export function SupervisorRulesList({
                   disabled={!draft.trim() || pendingKind === "custom"}
                   onClick={() => void submitCustom()}
                   className={cn(
-                    "inline-flex flex-1 items-center justify-center rounded-[11px] bg-primary px-3 font-semibold text-primary-foreground disabled:opacity-50",
+                    "inline-flex flex-1 items-center justify-center rounded-lg bg-primary px-3 font-semibold text-primary-foreground disabled:opacity-50",
                     touch ? "min-h-11 text-sm" : "h-7 text-xs",
                   )}
                 >
@@ -408,7 +408,7 @@ export function SupervisorRulesList({
                     setDraft("");
                   }}
                   className={cn(
-                    "inline-flex items-center justify-center rounded-[11px] bg-secondary px-4 font-medium text-foreground",
+                    "inline-flex items-center justify-center rounded-lg bg-secondary px-4 font-medium text-foreground",
                     touch ? "min-h-11 text-sm" : "h-7 text-xs",
                   )}
                 >
@@ -423,8 +423,8 @@ export function SupervisorRulesList({
               className={cn(
                 "flex w-full items-center gap-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                 touch
-                  ? cn("min-h-[52px] gap-3 px-4 py-2.5 text-[16px] text-chat-link hover:bg-chat-row-hover", scopedRules.length > 0 && DIVIDER)
-                  : "h-8 rounded-[9px] px-2.5 text-xs text-primary hover:bg-accent",
+                  ? cn("min-h-[52px] gap-3 px-4 py-2.5 text-phone-input text-chat-link hover:bg-chat-row-hover", scopedRules.length > 0 && DIVIDER)
+                  : "h-8 rounded-lg px-2.5 text-xs text-primary hover:bg-accent",
               )}
             >
               <Plus aria-hidden className="size-4 shrink-0" />

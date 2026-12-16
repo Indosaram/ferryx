@@ -260,6 +260,39 @@ impl Outcome {
     }
 }
 
+/// Formats raw `cron script failed [on HOST] with ...` errors into clear, human-readable text
+/// (including legacy `Some(N): ` strings and empty-output cases).
+pub(crate) fn humanize_cron_cause(cause: &str) -> String {
+    let trimmed = cause.trim();
+    let Some((status_raw, detail_raw)) = crate::cron_exec::split_script_failure(trimmed) else {
+        return trimmed.to_string();
+    };
+    let code = status_raw
+        .strip_prefix("Some(")
+        .and_then(|s| s.strip_suffix(')'))
+        .or_else(|| status_raw.strip_prefix("exit code "))
+        .map(str::trim);
+    let no_output = detail_raw.is_empty() || detail_raw == "(no stderr/stdout output)";
+    match (code, no_output) {
+        (Some(c), true) => text(
+            &format!("스크립트가 종료 코드 {c}(으)로 실패했지만 에러 출력이 비어 있습니다 (로그 파일로 리다이렉트됐을 수 있음)"),
+            &format!("script exited with code {c} and produced no output (output may be redirected to a log file)"),
+        ),
+        (Some(c), false) => text(
+            &format!("스크립트 종료 코드 {c}: {detail_raw}"),
+            &format!("script exited with code {c}: {detail_raw}"),
+        ),
+        (None, true) => text(
+            "스크립트가 비정상 종료됐지만 에러 출력이 비어 있습니다 (로그 파일로 리다이렉트됐을 수 있음)",
+            "script terminated abnormally with no output (output may be redirected to a log file)",
+        ),
+        (None, false) => text(
+            &format!("스크립트 비정상 종료: {detail_raw}"),
+            &format!("script terminated abnormally: {detail_raw}"),
+        ),
+    }
+}
+
 /// Removes terminal escape sequences (colors, cursor moves, OSC titles) a script printed.
 pub fn strip_ansi(text: &str) -> String {
     static ANSI: OnceLock<regex::Regex> = OnceLock::new();
@@ -500,7 +533,7 @@ pub fn humanize_cause(cause: &str, output: &str) -> String {
     if let Some(classified) = classify_failure(&cause) {
         return classified.cause();
     }
-    let line = one_line(&cause);
+    let line = one_line(&humanize_cron_cause(&cause));
     if !line.is_empty() {
         return line;
     }

@@ -2,7 +2,7 @@ import { memo, useEffect, useState } from "react";
 import { RotateCcw } from "lucide-react";
 
 import { parseThemeColor } from "../../lib/themeDocument";
-import { themeColorToHex } from "../../lib/themePalettes";
+import { themeColorToHex, toCanonicalThemeColor } from "../../lib/themePalettes";
 
 export type ThemeColorFieldProps = {
   id: string;
@@ -23,9 +23,9 @@ export const ThemeColorField = memo(function ThemeColorField({
   onChange,
   onReset,
 }: ThemeColorFieldProps) {
-  const hexValue = themeColorToHex(value) ?? "#000000";
+  const hexValue = (themeColorToHex(value) ?? "#000000").slice(0, 7);
   const [text, setText] = useState(value);
-  const isDirty = defaultValue !== undefined && themeColorToHex(defaultValue) !== themeColorToHex(value);
+  const isDirty = defaultValue !== undefined && toCanonicalThemeColor(defaultValue) !== toCanonicalThemeColor(value);
 
   useEffect(() => {
     setText(value);
@@ -45,7 +45,7 @@ export const ThemeColorField = memo(function ThemeColorField({
       <div className="flex shrink-0 items-center gap-1.5">
         <label className="relative inline-flex size-6 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded border border-border">
           <span className="sr-only">Pick {label} color</span>
-          <span className="size-full" style={{ backgroundColor: hexValue }} />
+          <span className="size-full" style={{ backgroundColor: value }} />
           <input
             type="color"
             aria-label={`${label} color picker`}

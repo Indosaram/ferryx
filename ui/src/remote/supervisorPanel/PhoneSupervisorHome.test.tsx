@@ -74,7 +74,7 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     const actions = actionsMock({ converse: vi.fn(async () => ({ ok: true, reply: { text: "Sure.", evidence: [] } }) as const) });
     renderHome({ actions });
     const composer = screen.getByTestId("phone-panel-composer");
-    const input = within(composer).getByRole("combobox", { name: "Tell the supervisor anything" });
+    const input = within(composer).getByRole("textbox", { name: "Tell the supervisor anything" });
     fireEvent.change(input, { target: { value: "how is it going", selectionStart: 15 } });
     await act(async () => fireEvent.click(within(composer).getByRole("button", { name: "Send" })));
     expect(actions.converse).toHaveBeenCalledWith("how is it going", []);

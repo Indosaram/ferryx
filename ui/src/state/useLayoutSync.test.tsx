@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   layoutGet: vi.fn(),
   layoutPut: vi.fn(),
+  pairedTerminalReattach: vi.fn(),
 }));
 
 const syncMocks = vi.hoisted(() => ({
@@ -20,6 +21,7 @@ vi.mock("../lib/tauri", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/tauri")>()),
   layoutGet: mocks.layoutGet,
   layoutPut: mocks.layoutPut,
+  pairedTerminalReattach: mocks.pairedTerminalReattach,
 }));
 
 vi.mock("./layoutSync", async (importOriginal) => {
@@ -198,6 +200,7 @@ function pairedAdapter(
 ): PairedDaemonProjectAdapter {
   let reads = 0;
   return {
+    context: { hostId: "host-1", generation: "3" },
     layoutGet: vi.fn(async (_workspaceId: string, _afterRevision?: string, worktreeKey?: string) => {
       reads += 1;
       if (reads > 1) return new Promise<never>(() => {});
@@ -383,6 +386,40 @@ describe("useLayoutSync detached-pane enrichment", () => {
     const parkedTab = parked?.tabs[0];
     if (!parkedTab || !isTerminalTab(parkedTab)) throw new Error("expected a parked terminal tab");
     expect(parkedTab.sessionId).toBe("layout-sync:backend-9");
+    unmount();
+  });
+
+  it("adopts a local proxy for the minted pane and keeps publishing the host session id", async () => {
+    mocks.pairedTerminalReattach.mockResolvedValueOnce("daemon-session:proxy-9");
+    const adapter = pairedAdapter(doc(2, [terminalTab("remote", "backend-9")]), async () => hostSessionRow("backend-9"));
+    const { calls, handle, unmount } = renderSync({
+      project: pairedProject(),
+      adapter,
+      state: stateWith([featureWorktree], featureWorktree.path),
+    });
+    await waitFor(() => expect(enrichedRestores(calls)).toHaveLength(1));
+
+    expect(mocks.pairedTerminalReattach).toHaveBeenCalledWith({
+      hostId: "host-1",
+      generation: "3",
+      target: { sessionId: "backend-9", daemonEpoch: "7", machineId: "machine-1" },
+    });
+    expect(enrichedRestores(calls)[0].state.sessions["layout-sync:backend-9"]).toMatchObject({
+      backendSessionId: "daemon-session:proxy-9",
+      daemonEpoch: "7",
+    });
+
+    // A later local change publishes the host's id for the adopted pane, never the proxy id.
+    act(() => {
+      handle.setState((state) => ({
+        ...state,
+        layout: layoutReducer(state.layout, { type: "SET_TAB_PINNED", tabId: "remote", pinned: true }),
+      }));
+    });
+    await waitFor(() => expect(adapter.layoutPut).toHaveBeenCalled());
+    const published = JSON.stringify(vi.mocked(adapter.layoutPut).mock.calls.at(-1)?.[2]);
+    expect(published).toContain("backend-9");
+    expect(published).not.toContain("daemon-session:");
     unmount();
   });
 
