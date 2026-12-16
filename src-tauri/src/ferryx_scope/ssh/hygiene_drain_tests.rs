@@ -243,11 +243,14 @@ fn hygiene_drain_survey_requires_end_marker_and_skips_unsafe_names() {
 #[test]
 fn hygiene_drain_parse_outcome_reads_every_marker() {
     let outcome = parse_outcome(
-        b"FERRYX_DRAIN_STOPPED\t10\nFERRYX_DRAIN_REMOVED\t/h/.ferryx/r/a/b\n\
+        b"FERRYX_DRAIN_STOPPED\t10\tretire\nFERRYX_DRAIN_STOPPED\t11\tsigterm\nFERRYX_DRAIN_STOPPED\t12\nFERRYX_DRAIN_REMOVED\t/h/.ferryx/r/a/b\n\
           FERRYX_DRAIN_VERSION_REMOVED\t2026.0.9\nFERRYX_DRAIN_KEPT\t/h/.ferryx/r/a/c\tits helper is live\n\
           noise\nFERRYX_DRAIN_END\n",
     );
-    assert_eq!(outcome.stopped, vec![10]);
+    assert_eq!(
+        outcome.stopped,
+        vec![(10, StopPath::Retire), (11, StopPath::Sigterm)]
+    );
     assert_eq!(outcome.removed_roots, vec!["/h/.ferryx/r/a/b".to_string()]);
     assert_eq!(outcome.removed_versions, vec!["2026.0.9".to_string()]);
     assert_eq!(
@@ -284,52 +287,114 @@ fn hygiene_drain_action_scripts_name_only_planned_targets() {
     assert!(!windows.contains(D_BUSY));
 }
 
-/// Runs the real scripts with `/bin/sh` against fake helpers in a temp home: an empty root is
-/// stopped and removed, an occupied root and one whose `pty.list` fails stay with their
-/// processes alive, a dead root and its unused versions tree go, and a stale plan that names
-/// the occupied or failing helper is refused by the host-side re-check.
-#[cfg(target_os = "linux")]
+#[test]
+fn hygiene_drain_scripts_refuse_links_and_stop_through_retire() {
+    // The Perl client travels inside a single-quoted shell word.
+    assert!(!RETIRE_CLIENT.contains('\''));
+    let plan = DrainPlan {
+        retire: vec![(10, vec![id(TAG, D_EMPTY)])],
+        remove: vec![id(OLD, D_DEAD)],
+        versions: vec![OLD.into()],
+        kept: Vec::new(),
+    };
+    let posix = action_script(&plan, Platform::Posix, "'/home/u'");
+    assert!(posix.contains("fx_jailed r "));
+    assert!(posix.contains("fx_jailed versions "));
+    assert!(posix.contains("perl -e '"));
+    let windows = action_script(&plan, Platform::Windows, "'C:\\Users\\u'");
+    assert!(windows.contains("FxJailed 'r'"));
+    assert!(windows.contains("FxJailed 'versions'"));
+    assert!(windows.contains("[IO.Directory]::Delete($root, $true)"));
+    assert!(!windows.contains("Remove-Item"));
+    assert!(survey_script(Platform::Windows, "'C:\\Users\\u'").contains("if (FxLinked $root)"));
+    assert!(survey_script(Platform::Posix, "'/home/u'").contains("[ -L \"$root\" ]"));
+}
+
+/// Runs the real scripts with `/bin/sh` against fake helpers in a temp home, on Linux and macOS.
+/// Each fake daemon is Perl started through a link named `ferryx-remote-helper`, so `ps` sees a
+/// helper, and it answers `retire` on its own socket the way the real helper does. An empty root
+/// is stopped through `retire` and removed; one whose helper predates `retire` is stopped by SIGTERM;
+/// one whose helper took a session between the last `pty.list` and `retire` keeps its root and
+/// process. An occupied root, a failing `pty.list` and a hanging one (cut by the watchdog) stay
+/// with their processes; a bridge client named as the published pid is never signalled; a dead
+/// root and its unused versions tree go; symlinked tag, digest and versions dirs are never
+/// followed; and a stale plan is refused by the host-side re-check.
+#[cfg(unix)]
 #[test]
 fn hygiene_drain_scripts_drain_empty_root_and_keep_occupied_and_failed_roots() {
+    use std::io::BufRead as _;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
 
-    const FAKE_HELPER: &str = r#"#!/bin/sh
-case "$1" in
-  daemon)
-    if [ -p "$3/ready" ]; then echo up > "$3/ready"; fi
-    while :; do sleep 1; done ;;
-  bridge)
-    if [ "$2" = --mux ]; then
-      if [ -p "$4/ready" ]; then echo up > "$4/ready"; fi
-      while :; do sleep 1; done
-    fi
-    cat > /dev/null
-    if [ -e "$4/fake-fail" ]; then echo 'REMOTE_UNAVAILABLE: fake' >&2; exit 1; fi
-    cat "$4/fake-reply" ;;
-esac
+    const D_LEGACY: &str = "00000000000000000000000000000006";
+    const D_RACE: &str = "00000000000000000000000000000007";
+    const D_HANG: &str = "00000000000000000000000000000008";
+    const D_LINK: &str = "00000000000000000000000000000009";
+    const LINKED_TAG: &str = "2026.0.1";
+    const LINKED_VERSION: &str = "2026.0.2";
+
+    /// The versions tree's `bridge --stdio`: answers the root's canned `pty.list` reply.
+    const FAKE_BRIDGE: &str = r#"#!/bin/sh
+[ "$1" = bridge ] || exit 2
+cat > /dev/null
+if [ -e "$4/fake-hang" ]; then exec sleep 60; fi
+if [ -e "$4/fake-fail" ]; then echo 'REMOTE_UNAVAILABLE: fake' >&2; exit 1; fi
+cat "$4/fake-reply"
 "#;
 
-    struct Helpers(Vec<u32>);
+    /// `daemon --root R`: publishes `R/endpoint.json` and serves `retire` on `R/helper.sock`,
+    /// reporting `R/fake-sessions` live sessions and exiting once it has none. `R/fake-no-retire`
+    /// makes it a helper older than `retire`. Anything else is a mux bridge client that only waits.
+    const FAKE_HELPER: &str = r##"use strict; use Socket;
+my $root = $ARGV[-1]; $| = 1;
+if ($ARGV[0] ne "daemon") { print "up\n"; sleep 1 while 1; }
+my $sock = "$root/helper.sock"; unlink $sock;
+socket(my $l, PF_UNIX, SOCK_STREAM, 0) or die "socket: $!";
+bind($l, pack_sockaddr_un($sock)) or die "bind: $!"; chmod 0600, $sock; listen($l, 8) or die "listen: $!";
+open(my $e, ">", "$root/endpoint.json") or die "endpoint: $!";
+print $e "{\"address\":\"$sock\",\"token\":\"fake-token\",\"pid\":$$}"; close $e;
+print "up\n";
+while (accept(my $c, $l)) {
+  my $in = ""; while (length $in < 4) { sysread($c, $in, 4 - length $in, length $in) or last; }
+  next if length $in < 4;
+  my $len = unpack("N", $in);
+  while (length $in < 4 + $len) { sysread($c, $in, 4 + $len - length $in, length $in) or last; }
+  my $body = substr($in, 4);
+  my $live = 0; if (open(my $f, "<", "$root/fake-sessions")) { $live = <$f>; chomp $live; close $f; }
+  my $reply = "{\"ok\":false,\"error\":\"PROTOCOL_ERROR: unknown op\"}";
+  if ($body !~ /"token":"fake-token"/) { $reply = "{\"ok\":false,\"error\":\"FORBIDDEN\"}"; }
+  elsif ($body =~ /"op":"retire"/ && !-e "$root/fake-no-retire") {
+    $reply = "{\"ok\":true,\"data\":{\"retiring\":true,\"liveSessions\":$live}}";
+  }
+  syswrite($c, pack("N", length $reply) . $reply); close $c;
+  if ($reply =~ /"retiring":true/ && $live == 0) { unlink $sock; exit 0; }
+}
+"##;
+
+    /// The fakes are this test's own children: a pid stays theirs until the drop reaps it, so
+    /// the cleanup never signals a pid some other process may have been given.
+    struct Helpers(Vec<Child>);
     impl Drop for Helpers {
         fn drop(&mut self) {
-            for pid in &self.0 {
-                unsafe {
-                    libc::kill(*pid as i32, libc::SIGKILL);
+            for child in &mut self.0 {
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = child.kill();
                 }
+                let _ = child.wait();
             }
         }
     }
 
+    /// Alive and not a zombie (a stopped fake stays an unreaped child until the drop).
     fn running(pid: u32) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| {
-                let state = stat.rsplit_once(')')?.1.trim_start().chars().next()?;
-                Some(state != 'Z' && state != 'X')
-            })
-            .unwrap_or(false)
+        let output = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "stat="])
+            .output()
+            .expect("run ps");
+        let stat = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        !stat.is_empty() && !stat.starts_with('Z')
     }
 
     fn sh(script: &str) -> Vec<u8> {
@@ -346,94 +411,150 @@ esac
         output.stdout
     }
 
-    // Starts the fake detached (reparented away from the test) and returns once it runs.
-    fn spawn_helper(fake: &Path, root: &Path, mode: &str) -> u32 {
-        let output = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(
-                "mkfifo \"$1/ready\" || exit 1; \"$0\" $2 --root \"$1\" </dev/null >/dev/null 2>&1 & \
-                 echo $!; timeout 10 sh -c 'read _ < \"$0\"' \"$1/ready\" || exit 1; rm -f \"$1/ready\"",
-            )
-            .arg(fake)
+    /// Starts a fake and returns once it reports it is up.
+    fn spawn_helper(helpers: &mut Helpers, link: &Path, script: &Path, args: &[&str], root: &Path) -> u32 {
+        let mut child = Command::new(link)
+            .arg(script)
+            .args(args)
+            .arg("--root")
             .arg(root)
-            .arg(mode)
-            .output()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
             .expect("spawn fake helper");
-        assert!(output.status.success(), "fake helper did not start");
-        let pid: u32 = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .expect("fake helper pid");
-        std::fs::write(
-            root.join("endpoint.json"),
-            format!(
-                "{{\"address\":\"{}/helper.sock\",\"pid\":{pid}}}",
-                root.display()
-            ),
-        )
-        .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let pid = child.id();
+        helpers.0.push(child);
+        let (up, started) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = std::io::BufReader::new(stdout).read_line(&mut line);
+            let _ = up.send(line);
+        });
+        let line = started
+            .recv_timeout(Duration::from_secs(10))
+            .expect("fake helper did not start");
+        assert_eq!(line, "up\n", "fake helper did not start");
         pid
     }
 
-    let home = tempfile::tempdir().unwrap();
-    let fx = home.path().join(".ferryx");
+    // Under /tmp, so socket paths stay inside macOS's 104-byte limit; canonical, as the
+    // helper publishes a canonical socket path.
+    let home = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let home_path = home.path().canonicalize().unwrap();
+    let fx = home_path.join(".ferryx");
     let bin = fx.join("versions").join(TAG).join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir_all(fx.join("versions").join(OLD).join("bin")).unwrap();
-    let fake = bin.join("ferryx-remote-helper");
-    std::fs::write(&fake, FAKE_HELPER).unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bridge = bin.join("ferryx-remote-helper");
+    std::fs::write(&bridge, FAKE_BRIDGE).unwrap();
+    std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fakes = home_path.join("fakes");
+    std::fs::create_dir_all(&fakes).unwrap();
+    let script = fakes.join("helper.pl");
+    std::fs::write(&script, FAKE_HELPER).unwrap();
+    let perl = String::from_utf8(sh("command -v perl")).unwrap();
+    let link = fakes.join("ferryx-remote-helper");
+    std::os::unix::fs::symlink(perl.trim(), &link).unwrap();
+
     let make_root = |tag: &str, digest: &str| -> PathBuf {
         let root = fx.join("r").join(tag).join(digest);
         std::fs::create_dir_all(&root).unwrap();
         root
     };
+    let with = |root: &PathBuf, name: &str, contents: &[u8]| {
+        std::fs::write(root.join(name), contents).unwrap();
+    };
     let empty = make_root(TAG, D_EMPTY);
-    std::fs::write(empty.join("fake-reply"), frame(EMPTY_REPLY)).unwrap();
+    with(&empty, "fake-reply", &frame(EMPTY_REPLY));
     let busy = make_root(TAG, D_BUSY);
-    std::fs::write(busy.join("fake-reply"), frame(BUSY_REPLY)).unwrap();
+    with(&busy, "fake-reply", &frame(BUSY_REPLY));
     let failing = make_root(TAG, D_FAIL);
-    std::fs::write(failing.join("fake-fail"), b"").unwrap();
+    with(&failing, "fake-fail", b"");
+    let client = make_root(TAG, D_CLIENT);
+    with(&client, "fake-reply", &frame(EMPTY_REPLY));
+    let legacy = make_root(TAG, D_LEGACY);
+    with(&legacy, "fake-reply", &frame(EMPTY_REPLY));
+    with(&legacy, "fake-no-retire", b"");
+    let race = make_root(TAG, D_RACE);
+    with(&race, "fake-reply", &frame(EMPTY_REPLY));
+    with(&race, "fake-sessions", b"1\n");
+    let hang = make_root(TAG, D_HANG);
+    with(&hang, "fake-hang", b"");
     let dead = make_root(OLD, D_DEAD);
     let mut reaped = Command::new("true").spawn().unwrap();
     let dead_pid = reaped.id();
     reaped.wait().unwrap();
-    std::fs::write(
-        dead.join("endpoint.json"),
-        format!("{{\"pid\":{dead_pid}}}"),
-    )
-    .unwrap();
+    with(&dead, "endpoint.json", format!("{{\"pid\":{dead_pid}}}").as_bytes());
 
-    let client = make_root(TAG, D_CLIENT);
-    std::fs::write(client.join("fake-reply"), frame(EMPTY_REPLY)).unwrap();
+    // Links out of the jail: a tag dir, a digest dir and a versions dir, each to a tree outside.
+    let outside = home_path.join("outside");
+    for dir in ["tag/".to_string() + D_LINK, "digest".into(), "version".into()] {
+        std::fs::create_dir_all(outside.join(&dir)).unwrap();
+        std::fs::write(outside.join(&dir).join("keep"), b"keep").unwrap();
+    }
+    std::os::unix::fs::symlink(outside.join("tag"), fx.join("r").join(LINKED_TAG)).unwrap();
+    std::os::unix::fs::symlink(outside.join("digest"), fx.join("r").join(TAG).join(D_LINK)).unwrap();
+    std::os::unix::fs::symlink(outside.join("version"), fx.join("versions").join(LINKED_VERSION))
+        .unwrap();
 
     let mut helpers = Helpers(Vec::new());
-    let empty_pid = spawn_helper(&fake, &empty, "daemon");
-    helpers.0.push(empty_pid);
-    let busy_pid = spawn_helper(&fake, &busy, "daemon");
-    helpers.0.push(busy_pid);
-    let failing_pid = spawn_helper(&fake, &failing, "daemon");
-    helpers.0.push(failing_pid);
+    let mut daemon = |root: &Path| spawn_helper(&mut helpers, &link, &script, &["daemon"], root);
+    let empty_pid = daemon(&empty);
+    let busy_pid = daemon(&busy);
+    let failing_pid = daemon(&failing);
+    let legacy_pid = daemon(&legacy);
+    let race_pid = daemon(&race);
+    let hang_pid = daemon(&hang);
     // A mux bridge client whose pid the root's endpoint names: never a helper to stop.
-    let client_pid = spawn_helper(&fake, &client, "bridge --mux");
-    helpers.0.push(client_pid);
+    let client_pid = spawn_helper(&mut helpers, &link, &script, &["bridge", "--mux"], &client);
+    with(
+        &client,
+        "endpoint.json",
+        format!("{{\"address\":\"{}/helper.sock\",\"pid\":{client_pid}}}", client.display()).as_bytes(),
+    );
 
-    let quoted_home = format!("'{}'", home.path().display());
+    let quoted_home = format!("'{}'", home_path.display());
     let survey = parse_survey(&sh(&survey_script(Platform::Posix, &quoted_home))).unwrap();
+    assert!(
+        !survey.roots.iter().any(|root| root.id.tag == LINKED_TAG || root.id.digest == D_LINK),
+        "{survey:?}"
+    );
+    assert!(!survey.versions.contains(&LINKED_VERSION.to_string()), "{survey:?}");
+    let hang_listing = &survey
+        .roots
+        .iter()
+        .find(|root| root.id == id(TAG, D_HANG))
+        .expect("hanging root surveyed")
+        .listing;
+    assert!(
+        matches!(hang_listing, Listing::Failed(error) if error.starts_with("bridge exited")),
+        "{hang_listing:?}"
+    );
     let drain = plan(&survey, Platform::Posix);
-    assert_eq!(drain.retire, vec![(empty_pid, vec![id(TAG, D_EMPTY)])]);
+    let mut retire = drain.retire.clone();
+    retire.sort_by_key(|(pid, _)| *pid);
+    let mut expected = vec![
+        (empty_pid, vec![id(TAG, D_EMPTY)]),
+        (legacy_pid, vec![id(TAG, D_LEGACY)]),
+        (race_pid, vec![id(TAG, D_RACE)]),
+    ];
+    expected.sort_by_key(|(pid, _)| *pid);
+    assert_eq!(retire, expected);
     assert_eq!(drain.remove, vec![id(OLD, D_DEAD)]);
     assert!(drain.kept.contains(&(id(TAG, D_BUSY), OCCUPIED)));
     assert!(drain.kept.contains(&(id(TAG, D_FAIL), LIST_FAILED)));
+    assert!(drain.kept.contains(&(id(TAG, D_HANG), LIST_FAILED)));
     assert!(drain.kept.contains(&(id(TAG, D_CLIENT), UNPUBLISHED)));
     assert_eq!(drain.versions, vec![OLD.to_string()]);
 
-    // A stale plan that names the occupied and the failing helper: the host re-checks
-    // `pty.list` and keeps both.
+    // A stale plan that names the occupied, failing, hanging helper and the bridge client: the
+    // host re-checks and keeps them all.
     let stale = DrainPlan {
         retire: vec![
             (busy_pid, vec![id(TAG, D_BUSY)]),
             (failing_pid, vec![id(TAG, D_FAIL)]),
+            (hang_pid, vec![id(TAG, D_HANG)]),
             (client_pid, vec![id(TAG, D_CLIENT)]),
         ],
         ..DrainPlan::default()
@@ -441,26 +562,63 @@ esac
     let refused = parse_outcome(&sh(&action_script(&stale, Platform::Posix, &quoted_home)));
     assert!(refused.stopped.is_empty(), "{refused:?}");
     assert!(refused.removed_roots.is_empty(), "{refused:?}");
-    assert_eq!(refused.kept.len(), 3, "{refused:?}");
+    assert_eq!(refused.kept.len(), 4, "{refused:?}");
+
+    // A forged plan that names every linked dir: nothing is followed or deleted.
+    let forged = DrainPlan {
+        remove: vec![id(LINKED_TAG, D_LINK), id(TAG, D_LINK)],
+        versions: vec![LINKED_VERSION.into()],
+        ..DrainPlan::default()
+    };
+    let jailed = parse_outcome(&sh(&action_script(&forged, Platform::Posix, &quoted_home)));
+    assert!(jailed.removed_roots.is_empty(), "{jailed:?}");
+    assert!(jailed.removed_versions.is_empty(), "{jailed:?}");
+    for what in [
+        format!("{}/r/{LINKED_TAG}/{D_LINK}", fx.display()),
+        format!("{}/r/{TAG}/{D_LINK}", fx.display()),
+        format!("{}/versions/{LINKED_VERSION}", fx.display()),
+    ] {
+        assert!(jailed.kept.contains(&(what, NOT_JAILED.to_string())), "{jailed:?}");
+    }
 
     let outcome = parse_outcome(&sh(&action_script(&drain, Platform::Posix, &quoted_home)));
-    assert_eq!(outcome.stopped, vec![empty_pid], "{outcome:?}");
-    assert_eq!(
-        outcome.removed_roots,
-        vec![empty.display().to_string(), dead.display().to_string()]
-    );
+    let mut stopped = outcome.stopped.clone();
+    stopped.sort();
+    let mut expected = vec![(empty_pid, StopPath::Retire), (legacy_pid, StopPath::Sigterm)];
+    expected.sort();
+    assert_eq!(stopped, expected, "{outcome:?}");
+    let mut removed = outcome.removed_roots.clone();
+    removed.sort();
+    let mut expected: Vec<String> = [&empty, &legacy, &dead]
+        .iter()
+        .map(|root| root.display().to_string())
+        .collect();
+    expected.sort();
+    assert_eq!(removed, expected, "{outcome:?}");
     assert_eq!(outcome.removed_versions, vec![OLD.to_string()]);
+    assert!(
+        outcome.kept.contains(&(
+            race.display().to_string(),
+            "its helper is retiring and still serves 1 session(s)".to_string()
+        )),
+        "{outcome:?}"
+    );
 
     assert!(!running(empty_pid));
+    assert!(!running(legacy_pid));
     assert!(!empty.exists());
+    assert!(!legacy.exists());
     assert!(!dead.exists());
     assert!(!fx.join("versions").join(OLD).exists());
     assert!(!fx.join("r").join(OLD).exists());
-    assert!(running(busy_pid));
-    assert!(running(failing_pid));
-    assert!(running(client_pid));
-    assert!(client.join("endpoint.json").is_file());
-    assert!(busy.join("endpoint.json").is_file());
-    assert!(failing.join("endpoint.json").is_file());
-    assert!(fake.is_file());
+    for pid in [race_pid, busy_pid, failing_pid, hang_pid, client_pid] {
+        assert!(running(pid), "{pid} must still run");
+    }
+    for root in [&race, &busy, &failing, &hang, &client] {
+        assert!(root.join("endpoint.json").is_file(), "{}", root.display());
+    }
+    for dir in ["tag/".to_string() + D_LINK, "digest".into(), "version".into()] {
+        assert!(outside.join(&dir).join("keep").is_file(), "{dir}");
+    }
+    assert!(bridge.is_file());
 }

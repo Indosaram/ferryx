@@ -554,3 +554,22 @@ async fn live_route_without_curl_or_wget_fails_at_download() {
     );
     assert_eq!(error.details.as_ref().unwrap()["stage"], "download");
 }
+
+#[test]
+fn helper_drain_rechecks_kept_helpers_later_and_retries_failed_passes() {
+    let mut drains = HashMap::new();
+    let now = Instant::now();
+    assert!(claim_drain(&mut drains, "h", now));
+    assert!(!claim_drain(&mut drains, "h", now), "one pass at a time");
+    settle_drain(&mut drains, "h", None, now);
+    assert!(claim_drain(&mut drains, "h", now), "a failed pass is retried on the next route");
+    settle_drain(&mut drains, "h", Some(true), now);
+    assert!(!claim_drain(&mut drains, "h", now + DRAIN_RECHECK_AFTER / 2));
+    assert!(claim_drain(&mut drains, "h", now + DRAIN_RECHECK_AFTER));
+    settle_drain(&mut drains, "h", Some(false), now);
+    assert!(
+        !claim_drain(&mut drains, "h", now + DRAIN_RECHECK_AFTER * 10),
+        "a pass that kept nothing leaves nothing to drain"
+    );
+    assert!(claim_drain(&mut drains, "other", now));
+}

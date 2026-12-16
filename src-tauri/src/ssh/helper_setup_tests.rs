@@ -1485,7 +1485,7 @@ async fn hygiene_drain_runs_the_action_only_for_a_complete_survey_with_work() {
         let reply = if scripts.len() == 1 {
             survey.clone().into_bytes()
         } else {
-            b"FERRYX_DRAIN_STOPPED\t77\nFERRYX_DRAIN_END\n".to_vec()
+            b"FERRYX_DRAIN_STOPPED\t77\tretire\nFERRYX_DRAIN_END\n".to_vec()
         };
         async move { Ok(reply) }
     })
@@ -1494,7 +1494,10 @@ async fn hygiene_drain_runs_the_action_only_for_a_complete_survey_with_work() {
     assert_eq!(scripts.len(), 2);
     assert!(scripts[0].contains("fx='/h'/.ferryx"));
     assert!(scripts[1].contains(&format!("fx_retire 77 \"$fx/r/2026.1.1/{digest}\"")));
-    assert_eq!(outcome.stopped, vec![77]);
+    assert_eq!(
+        outcome.stopped,
+        vec![(77, crate::ssh::helper_runtime::hygiene::drain::StopPath::Retire)]
+    );
 
     let mut calls = 0;
     let error = drain_idle_helpers_with(&env, |_, _, _| {

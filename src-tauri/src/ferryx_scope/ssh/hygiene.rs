@@ -451,12 +451,16 @@ fn run_command(program: &str, args: &[String], timeout: Duration) -> Result<Comm
 /// on the host right before it acts. Every doubt keeps the root: a `pty.list` that errors, times
 /// out or is malformed counts as occupied, and a helper that serves any occupied root is never
 /// stopped. Already-deployed helpers cannot be changed, so this uses only what they serve:
-/// `bridge --stdio` for `pty.list` on Unix (the bridge does not forward `retire`, so an empty
-/// helper gets SIGTERM after a second empty `pty.list`), and the loopback endpoint with its
-/// token on Windows, where the helper's own `retire` stops it.
+/// `bridge --stdio` for `pty.list` on Unix and the loopback endpoint on Windows. An empty helper
+/// is stopped through its own `retire` op, which refuses new sessions and exits once the last one
+/// ends, so a session that slips in after the last `pty.list` survives. `bridge --stdio` does not
+/// forward `retire`, so on Unix a small Perl client speaks the helper's socket protocol directly;
+/// only a helper that predates `retire`, or a host without Perl, gets SIGTERM, after another empty
+/// `pty.list`. Nothing is deleted through a symlink or reparse point, nor outside
+/// `~/.ferryx/r` and `~/.ferryx/versions`.
 ///
-/// The helper binary compiles this module but never calls it.
-#[allow(dead_code)]
+/// The helper binary does not need it, so its build (`ferryx_remote_helper`) leaves it out.
+#[cfg(not(ferryx_remote_helper))]
 pub mod drain {
     use serde_json::Value;
     use std::collections::HashSet;
@@ -478,6 +482,41 @@ pub mod drain {
     pub const LIST_FAILED: &str = "its helper did not answer pty.list";
     pub const UNPUBLISHED: &str = "a helper runs from it without publishing it";
     pub const SHARED: &str = "its helper also serves an occupied root";
+    pub const NOT_JAILED: &str = "it is a link or resolves outside ~/.ferryx";
+
+    /// How a helper was stopped.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum StopPath {
+        /// Its own `retire` op: it took no new session and exited with none left.
+        Retire,
+        /// SIGTERM, when `retire` was unreachable; only ever after another empty `pty.list`.
+        Sigterm,
+    }
+
+    /// The Unix `retire` client: one framed request on the helper's socket, exactly what the
+    /// desktop's own `process::call` sends. `$root` is the canonical root; the endpoint must
+    /// name `$root/helper.sock`, a socket of this user that is not a link. Prints the helper's
+    /// `liveSessions`; any failure exits non-zero. Only core Perl (`Socket`), and no single
+    /// quote, since the script passes it inside one.
+    pub(super) const RETIRE_CLIENT: &str = r##"use strict; use Socket; my ($root) = @ARGV;
+$SIG{ALRM} = sub { exit 3 }; alarm 5;
+open(my $f, "<", "$root/endpoint.json") or exit 4; my $ep = do { local $/; <$f> }; close $f;
+my ($addr) = $ep =~ /"address"\s*:\s*"([^"\\]*)"/; my ($tok) = $ep =~ /"token"\s*:\s*"([^"\\]*)"/;
+my $sock = "$root/helper.sock";
+exit 5 unless defined $addr && defined $tok && $addr eq $sock && !-l $sock && -S $sock && -o $sock;
+socket(my $s, PF_UNIX, SOCK_STREAM, 0) or exit 6; connect($s, pack_sockaddr_un($sock)) or exit 6;
+my $body = "{\"protocol\":1,\"token\":\"$tok\",\"op\":\"retire\",\"params\":{}}";
+my $out = pack("N", length $body) . $body;
+while (length $out) { my $n = syswrite($s, $out); exit 7 unless $n; substr($out, 0, $n) = ""; }
+my $in = "";
+while (length $in < 4) { my $n = sysread($s, $in, 4 - length $in, length $in); exit 7 unless $n; }
+my $len = unpack("N", $in); exit 8 if $len > 65536;
+while (length $in < 4 + $len) { my $n = sysread($s, $in, 4 + $len - length $in, length $in); exit 7 unless $n; }
+my $r = substr($in, 4);
+exit 9 unless $r =~ /"ok"\s*:\s*true/ && $r =~ /"retiring"\s*:\s*true/;
+exit 9 unless $r =~ /"liveSessions"\s*:\s*(\d+)/;
+print "$1\n";
+"##;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Platform {
@@ -538,7 +577,7 @@ pub mod drain {
     /// What the action script did, as the host reported it.
     #[derive(Debug, Default, Clone, PartialEq, Eq)]
     pub struct DrainOutcome {
-        pub stopped: Vec<u32>,
+        pub stopped: Vec<(u32, StopPath)>,
         pub removed_roots: Vec<String>,
         pub removed_versions: Vec<String>,
         pub kept: Vec<(String, String)>,
@@ -823,9 +862,14 @@ pub mod drain {
         for line in text.lines() {
             let mut fields = line.trim_end_matches('\r').splitn(3, '\t');
             match (fields.next(), fields.next(), fields.next()) {
-                (Some("FERRYX_DRAIN_STOPPED"), Some(pid), _) => {
+                (Some("FERRYX_DRAIN_STOPPED"), Some(pid), via) => {
+                    let via = match via {
+                        Some("retire") => StopPath::Retire,
+                        Some("sigterm") => StopPath::Sigterm,
+                        _ => continue,
+                    };
                     if let Ok(pid) = pid.parse() {
-                        outcome.stopped.push(pid);
+                        outcome.stopped.push((pid, via));
                     }
                 }
                 (Some("FERRYX_DRAIN_REMOVED"), Some(root), _) => {
@@ -860,7 +904,7 @@ pub mod drain {
         format!(
             r#"fx={home}/.ferryx
 fx_out=$(mktemp "${{TMPDIR:-/tmp}}/ferryx-drain.XXXXXX") || exit 1
-trap 'rm -f "$fx_out"' EXIT
+trap 'rm -f "$fx_out" "$fx_out.late"' EXIT
 fx_alive() {{ kill -0 "$1" 2>/dev/null || return 1; s=$(ps -p "$1" -o stat= -o comm= 2>/dev/null | sed 's/^ *//') || return 1; case "$s" in Z*|'') return 1;; esac; printf '%s\n' "$s" | grep -Eq '[ /]ferryx-remote-h(elper)? *$' || return 1; ps -p "$1" -o args= 2>/dev/null | grep -Eq '(^| )daemon( |$)'; }}
 fx_ep_pid() {{ [ -f "$1/endpoint.json" ] && tr -d ' \t\r\n' < "$1/endpoint.json" 2>/dev/null | sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p'; }}
 fx_procs() {{ ps -A -o pid= -o stat= -o comm= 2>/dev/null | while read -r p st c; do case "$st" in Z*) continue;; esac; case "$c" in *ferryx-remote-h|*ferryx-remote-helper) printf '%s\t%s\n' "$p" "$(ps -p "$p" -o args= 2>/dev/null)";; esac; done; }}
@@ -872,10 +916,12 @@ fx_list() {{
   : > "$fx_out"
   printf '{frame}' | "$bin" bridge --stdio --root "$1" > "$fx_out" 2>/dev/null &
   bp=$!
-  ( sleep {list_secs}; kill -9 "$bp" ) >/dev/null 2>&1 &
+  # The watchdog kills only this bridge; once it has fired it is left to exit by itself, so no
+  # signal goes to a pid that may already be reaped.
+  ( sleep {list_secs}; : > "$fx_out.late"; kill -9 "$bp" ) >/dev/null 2>&1 &
   wp=$!
   wait "$bp"; rc=$?
-  kill "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
+  if [ -e "$fx_out.late" ]; then wait "$wp" 2>/dev/null; rm -f "$fx_out.late"; else kill "$wp" 2>/dev/null; wait "$wp" 2>/dev/null; fi
   if [ "$rc" -ne 0 ]; then fx_err="bridge exited $rc"; return 1; fi
   if [ ! -s "$fx_out" ]; then fx_err='empty reply'; return 1; fi
 }}
@@ -896,6 +942,7 @@ function FxOut([string]$line) {{ [Console]::Out.WriteLine($line) }}
 function FxProcs {{ @(Get-CimInstance Win32_Process -Filter "Name='ferryx-remote-helper.exe'" -ErrorAction SilentlyContinue | ForEach-Object {{ [pscustomobject]@{{ Id = [int]$_.ProcessId; Args = [string]$_.CommandLine }} }}) }}
 function FxAlive([int]$id) {{ $p = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction SilentlyContinue; [bool]($p -and $p.Name -eq 'ferryx-remote-helper.exe' -and ([string]$p.CommandLine) -match '(^|\s)daemon(\s|$)') }}
 function FxEp([string]$root) {{ $f = Join-Path $root 'endpoint.json'; if (-not [IO.File]::Exists($f)) {{ return $null }}; try {{ [IO.File]::ReadAllText($f) | ConvertFrom-Json }} catch {{ $null }} }}
+function FxLinked([string]$p) {{ (([IO.File]::GetAttributes($p)) -band [IO.FileAttributes]::ReparsePoint) -ne 0 }}
 function FxMentioned([string]$re) {{ [bool](FxProcs | Where-Object {{ $_.Args -match $re }}) }}
 function FxRead($s, [byte[]]$b) {{ $o = 0; while ($o -lt $b.Length) {{ $n = $s.Read($b, $o, $b.Length - $o); if ($n -le 0) {{ throw 'helper closed the connection' }}; $o += $n }} }}
 function FxCall([string]$root, [string]$op) {{
@@ -929,9 +976,9 @@ function FxEmpty([byte[]]$frame) {{ $t = [Text.Encoding]::UTF8.GetString($frame,
         match platform {
             Platform::Posix => format!(
                 r#"{prelude}fx_procs | while IFS= read -r line; do printf 'FERRYX_DRAIN_PROC\t%s\n' "$line"; done
-for v in "$fx"/versions/*; do if [ -d "$v" ]; then printf 'FERRYX_DRAIN_VERSION\t%s\n' "${{v##*/}}"; fi; done
+for v in "$fx"/versions/*; do if [ -d "$v" ] && [ ! -L "$v" ]; then printf 'FERRYX_DRAIN_VERSION\t%s\n' "${{v##*/}}"; fi; done
 for root in "$fx"/r/*/*; do
-  [ -d "$root" ] || continue
+  if [ -L "$root" ] || [ -L "$(dirname "$root")" ] || [ ! -d "$root" ]; then continue; fi
   pid=$(fx_ep_pid "$root"); listing=-
   if [ -n "$pid" ] && fx_alive "$pid"; then
     if fx_list "$root"; then listing="ok:$(dd bs={limit} count=1 if="$fx_out" 2>/dev/null | od -An -v -tx1 | tr -d ' \n')"; else listing="err:$fx_err"; fi
@@ -946,9 +993,10 @@ printf 'FERRYX_DRAIN_END\n'
             Platform::Windows => format!(
                 r#"{prelude}foreach ($p in FxProcs) {{ FxOut ("FERRYX_DRAIN_PROC`t" + $p.Id + "`t" + ($p.Args -replace '[\t\r\n]', ' ')) }}
 $vd = Join-Path $fx 'versions'
-if ([IO.Directory]::Exists($vd)) {{ foreach ($v in [IO.Directory]::GetDirectories($vd)) {{ FxOut ("FERRYX_DRAIN_VERSION`t" + [IO.Path]::GetFileName($v)) }} }}
+if ([IO.Directory]::Exists($vd)) {{ foreach ($v in [IO.Directory]::GetDirectories($vd)) {{ if (FxLinked $v) {{ continue }}; FxOut ("FERRYX_DRAIN_VERSION`t" + [IO.Path]::GetFileName($v)) }} }}
 $rd = Join-Path $fx 'r'
-if ([IO.Directory]::Exists($rd)) {{ foreach ($t in [IO.Directory]::GetDirectories($rd)) {{ foreach ($root in [IO.Directory]::GetDirectories($t)) {{
+if ([IO.Directory]::Exists($rd)) {{ foreach ($t in [IO.Directory]::GetDirectories($rd)) {{ if (FxLinked $t) {{ continue }}; foreach ($root in [IO.Directory]::GetDirectories($t)) {{
+  if (FxLinked $root) {{ continue }}
   $ep = FxEp $root; $id = '-'; $listing = '-'
   if ($ep -and $ep.pid) {{
     $id = [string]$ep.pid
@@ -982,7 +1030,23 @@ FxOut 'FERRYX_DRAIN_END'
         script.push_str(&format!(
             r#"fx_keep() {{ printf 'FERRYX_DRAIN_KEPT\t%s\t%s\n' "$1" "$2"; }}
 fx_keep_pairs() {{ why=$1; shift; while [ $# -ge 2 ]; do fx_keep "$1" "$why"; shift 2; done; }}
+fx_jailed() {{
+  # $1 is r or versions, then each component below it: none may be a symlink, and the canonical
+  # path must be exactly that path below the canonical base.
+  base=$1; shift; want=$(cd -P "$fx/$base" 2>/dev/null && pwd -P) || return 1; p=$fx/$base
+  for c in "$@"; do p=$p/$c; want=$want/$c; if [ -L "$p" ] || [ ! -d "$p" ]; then return 1; fi; done
+  [ "$(cd -P "$p" 2>/dev/null && pwd -P)" = "$want" ]
+}}
+fx_retire_op() {{
+  command -v perl >/dev/null 2>&1 || return 1
+  c=$(cd -P "$1" 2>/dev/null && pwd -P) || return 1
+  out=$(perl -e '{retire_client}' "$c" 2>/dev/null) || return 1
+  case "$out" in ''|*[!0-9]*) return 1;; esac
+  printf '%s\n' "$out"
+}}
 fx_remove_root() {{
+  if [ ! -e "$1" ] && [ ! -L "$1" ]; then return 0; fi
+  if ! fx_jailed r "$(basename "$(dirname "$1")")" "$(basename "$1")"; then fx_keep "$1" '{not_jailed}'; return 0; fi
   if fx_mentioned "$2"; then fx_keep "$1" '{unpublished}'; return 0; fi
   pid=$(fx_ep_pid "$1")
   if [ -n "$pid" ] && fx_alive "$pid"; then fx_keep "$1" 'its helper is live'; return 0; fi
@@ -996,15 +1060,24 @@ fx_retire() {{
     for a in "$@"; do i=$((i+1)); if [ $((i % 2)) -eq 1 ]; then ep=$(fx_ep_pid "$a"); if [ -n "$ep" ] && [ "$ep" != "$pid" ]; then moved=1; fi; fi; done
     if [ -n "$moved" ]; then fx_keep_pairs 'its endpoint moved to another helper' "$@"; return 0; fi
     if ! fx_list "$1" || ! fx_empty; then fx_keep_pairs '{occupied} or did not answer pty.list' "$@"; return 0; fi
-    kill -TERM "$pid" 2>/dev/null
+    if live=$(fx_retire_op "$1"); then
+      via=retire
+      if [ "$live" != 0 ]; then fx_keep_pairs "its helper is retiring and still serves $live session(s)" "$@"; return 0; fi
+    else
+      # retire is unreachable (a helper older than it, or no Perl): SIGTERM, after another empty list.
+      if ! fx_list "$1" || ! fx_empty; then fx_keep_pairs '{occupied} or did not answer pty.list' "$@"; return 0; fi
+      via=sigterm; kill -TERM "$pid" 2>/dev/null
+    fi
     n=0; while fx_alive "$pid" && [ "$n" -lt {stop_secs} ]; do sleep 1; n=$((n+1)); done
-    if fx_alive "$pid"; then fx_keep_pairs 'its helper did not exit after SIGTERM' "$@"; return 0; fi
-    printf 'FERRYX_DRAIN_STOPPED\t%s\n' "$pid"
+    if fx_alive "$pid"; then fx_keep_pairs "its helper did not exit after $via" "$@"; return 0; fi
+    printf 'FERRYX_DRAIN_STOPPED\t%s\t%s\n' "$pid" "$via"
   fi
   while [ $# -ge 2 ]; do fx_remove_root "$1" "$2"; shift 2; done
 }}
 fx_remove_version() {{
+  if [ ! -e "$fx/versions/$1" ] && [ ! -L "$fx/versions/$1" ]; then return 0; fi
   if [ -n "$(ls -A "$fx/r/$1" 2>/dev/null)" ]; then fx_keep "$fx/versions/$1" 'runtime roots remain'; return 0; fi
+  if ! fx_jailed versions "$1"; then fx_keep "$fx/versions/$1" '{not_jailed}'; return 0; fi
   if fx_mentioned "$2"; then fx_keep "$fx/versions/$1" 'a helper runs from it'; return 0; fi
   if rm -rf -- "$fx/versions/$1"; then printf 'FERRYX_DRAIN_VERSION_REMOVED\t%s\n' "$1"; else fx_keep "$fx/versions/$1" 'remove failed'; fi
   rmdir -- "$fx/r/$1" 2>/dev/null; return 0
@@ -1012,6 +1085,8 @@ fx_remove_version() {{
 "#,
             unpublished = UNPUBLISHED,
             occupied = OCCUPIED,
+            not_jailed = NOT_JAILED,
+            retire_client = RETIRE_CLIENT,
             stop_secs = STOP_WAIT_SECS,
         ));
         // Every name below passed `valid_component`, so it needs no quoting beyond the
@@ -1052,10 +1127,17 @@ fx_remove_version() {{
         script.push_str(&format!(
             r#"function FxKeep([string]$what, [string]$why) {{ FxOut ("FERRYX_DRAIN_KEPT`t" + $what + "`t" + $why) }}
 function FxKeepPairs([string[]]$pairs, [string]$why) {{ for ($i = 0; $i -lt $pairs.Length; $i += 2) {{ FxKeep $pairs[$i] $why }} }}
+function FxJailed([string]$base, [string[]]$parts) {{
+  $b = [IO.Path]::GetFullPath((Join-Path $fx $base)); $p = $b
+  foreach ($c in $parts) {{ $p = Join-Path $p $c; if (-not [IO.Directory]::Exists($p) -or (FxLinked $p)) {{ return $false }} }}
+  [IO.Path]::GetFullPath($p) -eq ($b + '\' + ($parts -join '\'))
+}}
 function FxRemoveRoot([string]$root, [string]$re) {{
+  if (-not [IO.Directory]::Exists($root) -and -not [IO.File]::Exists($root)) {{ return }}
+  if (-not (FxJailed 'r' @([IO.Path]::GetFileName([IO.Path]::GetDirectoryName($root)), [IO.Path]::GetFileName($root)))) {{ FxKeep $root '{not_jailed}'; return }}
   if (FxMentioned $re) {{ FxKeep $root '{unpublished}'; return }}
   $ep = FxEp $root; if ($ep -and $ep.pid -and (FxAlive ([int]$ep.pid))) {{ FxKeep $root 'its helper is live'; return }}
-  try {{ Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction Stop; FxOut ("FERRYX_DRAIN_REMOVED`t" + $root) }} catch {{ FxKeep $root ('remove failed: ' + $_.Exception.Message); return }}
+  try {{ [IO.Directory]::Delete($root, $true); FxOut ("FERRYX_DRAIN_REMOVED`t" + $root) }} catch {{ FxKeep $root ('remove failed: ' + $_.Exception.Message); return }}
   $parent = [IO.Path]::GetDirectoryName($root); if (@([IO.Directory]::GetFileSystemEntries($parent)).Count -eq 0) {{ try {{ [IO.Directory]::Delete($parent) }} catch {{}} }}
 }}
 function FxRetire([int]$id, [string[]]$pairs) {{
@@ -1063,23 +1145,29 @@ function FxRetire([int]$id, [string[]]$pairs) {{
     for ($i = 0; $i -lt $pairs.Length; $i += 2) {{ $ep = FxEp $pairs[$i]; if ($ep -and $ep.pid -and [int]$ep.pid -ne $id) {{ FxKeepPairs $pairs 'its endpoint moved to another helper'; return }} }}
     $empty = $false; try {{ $empty = FxEmpty (FxCall $pairs[0] 'pty.list') }} catch {{}}
     if (-not $empty) {{ FxKeepPairs $pairs '{occupied} or did not answer pty.list'; return }}
-    try {{ [void](FxCall $pairs[0] 'retire') }} catch {{ FxKeepPairs $pairs ('retire failed: ' + $_.Exception.Message); return }}
+    $rr = ''; try {{ $f = FxCall $pairs[0] 'retire'; $rr = [Text.Encoding]::UTF8.GetString($f, 4, $f.Length - 4) }} catch {{ FxKeepPairs $pairs ('retire failed: ' + $_.Exception.Message); return }}
+    $ok = $rr -match '"retiring":\s*true'; if ($ok) {{ $ok = $rr -match '"liveSessions":\s*(\d+)' }}
+    if (-not $ok) {{ FxKeepPairs $pairs ('retire refused: ' + ($rr -replace '[\t\r\n]', ' ')); return }}
+    if ([int]$Matches[1] -gt 0) {{ FxKeepPairs $pairs ('its helper is retiring and still serves ' + $Matches[1] + ' session(s)'); return }}
     $p = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($p) {{ [void]$p.WaitForExit({wait_ms}) }}
     if (FxAlive $id) {{ FxKeepPairs $pairs 'its helper did not exit after retire'; return }}
-    FxOut ("FERRYX_DRAIN_STOPPED`t" + $id)
+    FxOut ("FERRYX_DRAIN_STOPPED`t" + $id + "`tretire")
   }}
   for ($i = 0; $i -lt $pairs.Length; $i += 2) {{ FxRemoveRoot $pairs[$i] $pairs[$i + 1] }}
 }}
 function FxRemoveVersion([string]$tag, [string]$re) {{
   $rt = Join-Path (Join-Path $fx 'r') $tag; $vt = Join-Path (Join-Path $fx 'versions') $tag
+  if (-not [IO.Directory]::Exists($vt) -and -not [IO.File]::Exists($vt)) {{ return }}
   if ([IO.Directory]::Exists($rt) -and @([IO.Directory]::GetFileSystemEntries($rt)).Count -gt 0) {{ FxKeep $vt 'runtime roots remain'; return }}
+  if (-not (FxJailed 'versions' @($tag))) {{ FxKeep $vt '{not_jailed}'; return }}
   if (FxMentioned $re) {{ FxKeep $vt 'a helper runs from it'; return }}
-  try {{ Remove-Item -LiteralPath $vt -Recurse -Force -ErrorAction Stop; FxOut ("FERRYX_DRAIN_VERSION_REMOVED`t" + $tag) }} catch {{ FxKeep $vt ('remove failed: ' + $_.Exception.Message); return }}
-  if ([IO.Directory]::Exists($rt)) {{ try {{ [IO.Directory]::Delete($rt) }} catch {{}} }}
+  try {{ [IO.Directory]::Delete($vt, $true); FxOut ("FERRYX_DRAIN_VERSION_REMOVED`t" + $tag) }} catch {{ FxKeep $vt ('remove failed: ' + $_.Exception.Message); return }}
+  if ([IO.Directory]::Exists($rt) -and -not (FxLinked $rt)) {{ try {{ [IO.Directory]::Delete($rt) }} catch {{}} }}
 }}
 "#,
             unpublished = UNPUBLISHED,
             occupied = OCCUPIED,
+            not_jailed = NOT_JAILED,
         ));
         let pair = |id: &RootId| {
             format!(
@@ -1114,7 +1202,7 @@ function FxRemoveVersion([string]$tag, [string]$re) {{
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(ferryx_remote_helper)))]
 #[path = "hygiene_drain_tests.rs"]
 mod drain_tests;
 

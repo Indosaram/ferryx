@@ -89,6 +89,8 @@ fn main() {
         println!("cargo:rustc-link-arg-cdylib={arg}");
     }
     println!("cargo::rustc-check-cfg=cfg(a10_wire_red)");
+    // Set only by remote-helper/build.rs for the standalone helper, which shares ferryx_scope/ssh.
+    println!("cargo::rustc-check-cfg=cfg(ferryx_remote_helper)");
     remote_desktop_rpath();
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
         .map(std::path::PathBuf::from)
