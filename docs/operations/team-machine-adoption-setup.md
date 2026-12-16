@@ -88,8 +88,8 @@ The daemon runs this self-check in the background during its boot staging of the
 
 ### 2.1 How it works
 
-Hook-style agents run `ferryx agent-hook <agent> <event>` (or, on an SSH host,
-`ferryx-remote-helper agent-hook`; both share `ferryx_scope/ssh/agent_hook_core.rs`). On a
+Hook-style agents run `ferryx agent-hook <agent> <event>` (on an SSH host this is the
+target's own `ferryx-cli agent-hook`; both use `ferryx_scope/ssh/agent_hook_core.rs`). On a
 pre-exec event the reporter evaluates the command **locally** with
 `agent_guard_core`: no per-call daemon RPC, no network. The decision is printed before the
 report is sent, so an unreachable daemon cannot turn a deny into an allow.
