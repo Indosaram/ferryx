@@ -1,10 +1,16 @@
 use super::*;
 
+/// `panel.lanes` goes out on the process-wide `PANEL_EVENTS` channel through the process-wide
+/// `PANEL_LANES` dedup slot, so a publish from one test landing inside another's window breaks the
+/// other's frame or dedup assertions. Every test that publishes or asserts `panel.lanes` holds this.
+static PANEL_LANES_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Without this test an unchanged callback could flood the owner channel, or a changed PR
 /// with an unchanged lifecycle revision could be suppressed by comparing revisions only.
 #[tokio::test]
 async fn panel_lanes_suppresses_identical_content_but_publishes_pr_and_settle_changes() {
     use ferryx_hub::lanes::lifecycle::{self, LaneLifecycleModel, LifecycleOp};
+    let _serial = PANEL_LANES_TEST_LOCK.lock().await;
     let pool = ferryx_hub::storage::memory().await.expect("database");
     let now = "2026-11-15T00:00:00Z";
     lifecycle::apply(
@@ -74,6 +80,7 @@ async fn panel_lanes_suppresses_identical_content_but_publishes_pr_and_settle_ch
 /// publishes nothing. The frame is printed so the gate log shows the exact wire.
 #[tokio::test]
 async fn a_lifecycle_apply_through_the_local_hub_publishes_one_panel_lanes_frame() {
+    let _serial = PANEL_LANES_TEST_LOCK.lock().await;
     set_lease_gate(None);
     let pool = ferryx_hub::storage::memory().await.expect("database");
     let effects = CountingEffects::new();

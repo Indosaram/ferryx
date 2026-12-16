@@ -275,10 +275,13 @@ async fn order(State(state): State<HttpState>, Json(body): Json<OrderBody>) -> R
 /// that: a stored row whose `worktree_path` is this identifier's path wins over the derived key,
 /// because it is the row that already carries the owner's state and order.
 ///
-/// When the identifier names a machine-qualified owner ([`lifecycle::identifier_owner`]), only
-/// that owner's rows are candidates, wherever they are stored: a group section can hold two
+/// When the identifier itself names a machine-qualified owner ([`lifecycle::identifier_owner`]),
+/// only that owner's rows are candidates, wherever they are stored: a group section can hold two
 /// machines' checkouts of one path, and a row may still sit in its own section before its first
-/// group reorder. A legacy identifier keeps the section-scoped lookup.
+/// group reorder. Any other identifier (a bare path, a 2-part sortable id) is looked up in the
+/// section it was dragged in first, because a group section's id says nothing about which
+/// machine's row it is; only a qualified section with no such row falls back to its own machine's
+/// rows elsewhere.
 async fn resolve_identifier(
     pool: &SqlitePool,
     workspace_id: &str,
@@ -294,21 +297,21 @@ async fn resolve_identifier(
         return Ok(Some(trimmed.to_owned()));
     }
     let path = lifecycle::identifier_path(trimmed);
-    let stored: Option<String> = match lifecycle::identifier_owner(workspace_id, trimmed) {
-        Some(owner) => {
-            sqlx::query_scalar(
-                "SELECT worktree_key FROM lane_lifecycles
-                  WHERE worktree_path = ?1 AND substr(worktree_key, 3, length(?2) + 1) = ?2 || '/'
-                  ORDER BY CASE WHEN worktree_key LIKE 'w:%' THEN 0 ELSE 1 END, revision DESC
-                  LIMIT 1",
-            )
-            .bind(path)
-            .bind(owner)
-            .fetch_optional(pool)
-            .await?
-        }
+    let owned_by = |owner: &str| {
+        sqlx::query_scalar::<_, String>(
+            "SELECT worktree_key FROM lane_lifecycles
+              WHERE worktree_path = ?1 AND substr(worktree_key, 3, length(?2) + 1) = ?2 || '/'
+              ORDER BY CASE WHEN worktree_key LIKE 'w:%' THEN 0 ELSE 1 END, revision DESC
+              LIMIT 1",
+        )
+        .bind(path)
+        .bind(owner.to_owned())
+        .fetch_optional(pool)
+    };
+    let stored: Option<String> = match lifecycle::identifier_owner(trimmed) {
+        Some(owner) => owned_by(owner).await?,
         None => {
-            sqlx::query_scalar(
+            let in_section = sqlx::query_scalar::<_, String>(
                 "SELECT worktree_key FROM lane_lifecycles
                   WHERE worktree_path = ? AND workspace_id = ?
                   ORDER BY CASE WHEN worktree_key LIKE 'w:%' THEN 0 ELSE 1 END, revision DESC
@@ -317,7 +320,12 @@ async fn resolve_identifier(
             .bind(path)
             .bind(workspace_id)
             .fetch_optional(pool)
-            .await?
+            .await?;
+            match in_section {
+                Some(key) => Some(key),
+                None if lifecycle::is_qualified(workspace_id) => owned_by(workspace_id).await?,
+                None => None,
+            }
         }
     };
     if let Some(key) = stored {
@@ -810,6 +818,78 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 2, "no third row was minted for the shared path");
+    }
+
+    fn rows_in(model: &Value, section: &str) -> Vec<String> {
+        let sections = model["sections"].as_array().unwrap();
+        assert_eq!(sections.len(), 1, "{model}");
+        assert_eq!(sections[0]["workspaceId"], section);
+        sections[0]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["worktreeKey"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    async fn row_count(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM lane_lifecycles")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// A Windows owner's row dragged in a group: the sortable id's drive path does not end its
+    /// qualifier, so the id resolves to that machine's stored row instead of minting a row for the
+    /// group's machine with the `C:` dropped.
+    #[tokio::test]
+    async fn a_drive_path_sortable_id_in_a_group_resolves_to_its_windows_row() {
+        let pool = crate::storage::memory().await.unwrap();
+        let app = mounted(pool.clone());
+        let win = "p:mach-win~ferryx/C:/code/ferryx";
+        let body = json!({
+            "worktreeKey": win, "workspaceId": "mach-win~ferryx",
+            "path": "C:/code/ferryx", "action": "activate",
+        });
+        let (status, answer) = call(&app, "POST", "/apply", &body.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let group = "mach-air~ferryx";
+        let body = json!({
+            "workspaceId": group,
+            "identifiers": [format!("sidebar-worktree:{group}:mach-win~ferryx:C:/code/ferryx")],
+        });
+        let (status, model) = call(&app, "POST", "/order", &body.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{model}");
+        assert_eq!(rows_in(&model, group), [win]);
+        assert_eq!(row_count(&pool).await, 1, "no ghost row for the group's machine");
+    }
+
+    /// A row already in a group section, dragged there again by a 2-part sortable id or a bare
+    /// path: neither names a machine, so the section's own row is found rather than a row minted
+    /// for the group's machine.
+    #[tokio::test]
+    async fn a_two_part_id_in_a_group_section_finds_another_machines_row_there() {
+        let pool = crate::storage::memory().await.unwrap();
+        let app = mounted(pool.clone());
+        let pro = "p:mach-pro~ferryx/code/pro";
+        let body = json!({
+            "worktreeKey": pro, "workspaceId": "mach-pro~ferryx",
+            "path": "/code/pro", "action": "activate",
+        });
+        let (status, answer) = call(&app, "POST", "/apply", &body.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let group = "mach-air~ferryx";
+        for identifier in [
+            format!("sidebar-worktree:{group}:mach-pro~ferryx:/code/pro"),
+            format!("sidebar-worktree:{group}:/code/pro"),
+            "/code/pro".to_owned(),
+        ] {
+            let body = json!({ "workspaceId": group, "identifiers": [identifier] });
+            let (status, model) = call(&app, "POST", "/order", &body.to_string()).await;
+            assert_eq!(status, StatusCode::OK, "{identifier}: {model}");
+            assert_eq!(rows_in(&model, group), [pro], "{identifier}");
+            assert_eq!(row_count(&pool).await, 1, "{identifier}: no ghost row");
+        }
     }
 
     #[tokio::test]

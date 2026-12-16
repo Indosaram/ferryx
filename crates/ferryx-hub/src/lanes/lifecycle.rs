@@ -104,7 +104,7 @@ pub fn key_workspace(key: &str) -> Option<&str> {
 }
 
 /// Whether a workspace segment names its owning machine (key format 2).
-fn is_qualified(workspace: &str) -> bool {
+pub fn is_qualified(workspace: &str) -> bool {
     workspace.contains(MACHINE_SEPARATOR)
 }
 
@@ -859,7 +859,8 @@ pub async fn reconcile_identities(pool: &SqlitePool, rows: &[ListedIdentity]) ->
 /// - No canonical row: the legacy row is copied to the canonical key and section, with its state,
 ///   pins, position and timestamps, and `revision` reset to 0 (the first client write's guard).
 /// - A canonical row still in the default state (`active`, no pinned tabs), e.g. one a reorder
-///   created first: it takes the legacy row's state columns and keeps its own position.
+///   created first: it takes the legacy row's state columns and keeps its own position. Its
+///   revision moves only when that changes a column, so a default legacy row bumps nothing.
 /// - A canonical row with its own state keeps it.
 ///
 /// In every case the `hub_meta` key [`LEGACY_FILL_MARKER`]`<canonicalKey>` is written in the same
@@ -918,15 +919,28 @@ async fn fill_from_legacy(
             .await?;
         }
         Some((state, pinned_tabs)) if state == "active" && pinned_tabs == "[]" => {
+            // A legacy row that holds exactly the canonical row's state changes nothing, so it
+            // must not bump the revision either: a client that read the canonical row before this
+            // listing would otherwise get a spurious 409 on its next guarded write.
             sqlx::query(
                 "UPDATE lane_lifecycles SET
                      (state, pinned_at, settled_at, settle_reason, snoozed_until, archived_at,
                       pinned_tabs) =
                      (SELECT state, pinned_at, settled_at, settle_reason, snoozed_until,
                              archived_at, pinned_tabs
-                        FROM lane_lifecycles WHERE worktree_key = ?),
+                        FROM lane_lifecycles WHERE worktree_key = ?1),
                      revision = revision + 1
-                 WHERE worktree_key = ?",
+                 WHERE worktree_key = ?2
+                   AND NOT EXISTS (
+                       SELECT 1 FROM lane_lifecycles AS legacy
+                        WHERE legacy.worktree_key = ?1
+                          AND legacy.state IS lane_lifecycles.state
+                          AND legacy.pinned_at IS lane_lifecycles.pinned_at
+                          AND legacy.settled_at IS lane_lifecycles.settled_at
+                          AND legacy.settle_reason IS lane_lifecycles.settle_reason
+                          AND legacy.snoozed_until IS lane_lifecycles.snoozed_until
+                          AND legacy.archived_at IS lane_lifecycles.archived_at
+                          AND legacy.pinned_tabs IS lane_lifecycles.pinned_tabs)",
             )
             .bind(legacy)
             .bind(canonical)
@@ -967,20 +981,40 @@ pub async fn reorder(
 ///
 /// Both the drag handler and the pre-server `localStorage` order speak one vocabulary, and only
 /// one of its shapes is a qualifier plus a path: `sidebar-worktree:<group>:<rowWorkspace>:<path>`
-/// sortable ids and `<workspace>:<path>` member keys. Their qualifier ends at the first `:/`.
+/// sortable ids and `<workspace>:<path>` member keys.
 ///
-/// A Windows drive path is the exception that must not be split: `C:/code/ferryx` contains `:/` at
-/// index 1, and one-letter-before-`:/` is a drive, not a qualifier. Splitting it there would drop
-/// the `C:` and key `p:<ws>/code/ferryx` while [`worktree_key`] stores `p:<ws>/C:/code/ferryx` --
-/// the two-writings-one-checkout defect again, one layer up.
+/// A Windows drive path must not be split: `C:/code/ferryx` contains `:/` at index 1, and
+/// one-letter-before-`:/` is a drive, not a qualifier. Splitting it there would drop the `C:` and
+/// key `p:<ws>/code/ferryx` while [`worktree_key`] stores `p:<ws>/C:/code/ferryx` -- the
+/// two-writings-one-checkout defect again, one layer up.
 pub fn identifier_path(identifier: &str) -> &str {
+    split_qualifier(identifier).map_or(identifier, |(_, path)| path)
+}
+
+/// An identifier's qualifier and path. The qualifier ends at the first `:` that is followed by a
+/// path, i.e. a `/` or a drive path, so `sidebar-worktree:g:M~ws:C:/x` splits into
+/// `sidebar-worktree:g:M~ws` and `C:/x` rather than at the drive's own `:/`, and the 2-part
+/// `sidebar-worktree:M~ws:C:/x` a Windows row in its own section sends keeps its `C:` too. A
+/// sortable id always has a group, so its prefix alone is never a qualifier. A bare path, drive
+/// path included, has no qualifier.
+///
+/// The one reading this gives up is a legacy 3-part id whose row workspace is a single letter
+/// (`sidebar-worktree:g:a:/x`), which is read as the drive path `a:/x`: a `<workspace>:<path>`
+/// member key of a one-letter workspace already reads that way, and a format-2 row workspace is
+/// always `<machineId>~<workspaceId>`.
+fn split_qualifier(identifier: &str) -> Option<(&str, &str)> {
     if is_drive_path(identifier) {
-        return identifier;
+        return None;
     }
-    match identifier.find(":/") {
-        Some(at) => &identifier[at + 1..],
-        None => identifier,
-    }
+    identifier
+        .match_indices(':')
+        .map(|(at, _)| at)
+        .filter(|&at| identifier.get(..=at) != Some(SORTABLE_PREFIX))
+        .find(|&at| {
+            let rest = &identifier[at + 1..];
+            rest.starts_with('/') || is_drive_path(rest)
+        })
+        .map(|at| (&identifier[..at], &identifier[at + 1..]))
 }
 
 /// A single ASCII letter, a colon, then a separator: `C:/x` and `c:\x`. Nothing else is a drive.
@@ -1008,29 +1042,32 @@ pub fn key_for_identifier(workspace_id: &str, identifier: &str) -> Option<String
     if valid_key(identifier) {
         return Some(identifier.to_owned());
     }
-    let owner = identifier_owner(workspace_id, identifier).unwrap_or(workspace_id);
+    let owner = identifier_owner(identifier).unwrap_or(workspace_id);
     let derived = worktree_key(owner, identifier_path(identifier), None);
     valid_key(&derived).then_some(derived)
 }
 
-/// The machine-qualified workspace that owns the row an identifier names, when one is known.
+/// The machine-qualified workspace the identifier itself names as its row's owner, if any.
 ///
-/// A sortable id `sidebar-worktree:<group>:<machineId>~<workspaceId>:<path>` names its row's own
-/// qualified workspace, which wins over the section it is ordered under: a group section holds
-/// rows of several machines, so the section alone cannot say which machine a path belongs to. A
-/// qualified section with no qualified row segment is the owner itself. `None` is the legacy form.
-pub fn identifier_owner<'a>(workspace_id: &'a str, identifier: &'a str) -> Option<&'a str> {
-    let identifier = identifier.trim();
-    let qualifier_end = if is_drive_path(identifier) {
-        None
-    } else {
-        identifier.find(":/")
+/// A 3-part sortable id `sidebar-worktree:<group>:<machineId>~<workspaceId>:<path>` and a member
+/// key `<machineId>~<workspaceId>:<path>` name their row's own qualified workspace, which wins over
+/// the section it is ordered under: a group section holds rows of several machines, so the section
+/// alone cannot say which machine a path belongs to. A 2-part sortable id
+/// `sidebar-worktree:<group>:<path>` and a bare path name no owner (`None`), even under a qualified
+/// section: the caller looks the path up in that section rather than assuming the group's machine.
+pub fn identifier_owner(identifier: &str) -> Option<&str> {
+    let (qualifier, _) = split_qualifier(identifier.trim())?;
+    let row_segment = match qualifier.strip_prefix(SORTABLE_PREFIX) {
+        // `<group>:<rowWorkspace>`: the row segment is the last one, and only when it is not the
+        // group itself.
+        Some(sortable) => sortable.rsplit_once(':').map(|(_, row)| row)?,
+        None => qualifier.rsplit(':').next()?,
     };
-    let row_segment = qualifier_end
-        .and_then(|at| identifier[..at].rsplit(':').next())
-        .filter(|segment| is_qualified(segment));
-    row_segment.or_else(|| is_qualified(workspace_id).then_some(workspace_id))
+    is_qualified(row_segment).then_some(row_segment)
 }
+
+/// The prefix of the sidebar drag handler's sortable ids.
+const SORTABLE_PREFIX: &str = "sidebar-worktree:";
 
 /// The `hub_meta` key recording that the desktop's `localStorage` order was already imported.
 pub const IMPORT_MARKER: &str = "lane_lifecycles.imported";
@@ -1696,6 +1733,117 @@ mod tests {
         assert_eq!(
             key_for_identifier("ferryx", "sidebar-worktree:ferryx:ferryx:/code/ferryx").as_deref(),
             Some("p:ferryx/code/ferryx")
+        );
+    }
+
+    /// A Windows owner's sortable id: the drive's `:/` does not end the qualifier, so the row keeps
+    /// its own machine and its `C:` whether the id is 3-part (a group) or 2-part (its own section).
+    #[test]
+    fn a_drive_path_sortable_id_keeps_its_owning_machine() {
+        for id in [
+            "sidebar-worktree:mach-air~ferryx:mach-win~ferryx:C:/code/ferryx",
+            "sidebar-worktree:mach-air~ferryx:mach-win~ferryx:C:\\code\\ferryx",
+            "mach-win~ferryx:C:/code/ferryx",
+        ] {
+            assert_eq!(identifier_owner(id), Some("mach-win~ferryx"), "{id}");
+            assert_eq!(
+                key_for_identifier("mach-air~ferryx", id).as_deref(),
+                Some("p:mach-win~ferryx/C:/code/ferryx"),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            identifier_path("sidebar-worktree:mach-air~ferryx:mach-win~ferryx:C:/code/ferryx"),
+            "C:/code/ferryx"
+        );
+        let own_section = "sidebar-worktree:mach-win~ferryx:C:/code/ferryx";
+        assert_eq!(identifier_path(own_section), "C:/code/ferryx");
+        assert_eq!(
+            key_for_identifier("mach-win~ferryx", own_section).as_deref(),
+            Some("p:mach-win~ferryx/C:/code/ferryx")
+        );
+    }
+
+    /// A 2-part sortable id and a bare path name no owner of their own, even under a qualified
+    /// group section, so the drag path looks them up in that section instead of assuming the
+    /// group's machine. Minting a key for a path nothing holds still uses the section.
+    #[test]
+    fn a_two_part_sortable_id_or_bare_path_names_no_owner() {
+        for id in [
+            "sidebar-worktree:mach-air~ferryx:/code/pro",
+            "sidebar-worktree:mach-air~ferryx:C:/code/pro",
+            "/code/pro",
+            "C:/code/pro",
+            // A legacy group id carries its own `:`; its last segment is still not an owner.
+            "sidebar-worktree:daemon:abc:daemon:abc:/code/pro",
+        ] {
+            assert_eq!(identifier_owner(id), None, "{id}");
+        }
+        assert_eq!(
+            identifier_path("sidebar-worktree:daemon:abc:daemon:abc:/code/pro"),
+            "/code/pro"
+        );
+        // A one-letter group is a group, not a drive.
+        assert_eq!(identifier_path("sidebar-worktree:a:/code/pro"), "/code/pro");
+        assert_eq!(
+            key_for_identifier("mach-air~ferryx", "sidebar-worktree:mach-air~ferryx:/code/pro")
+                .as_deref(),
+            Some("p:mach-air~ferryx/code/pro")
+        );
+    }
+
+    /// A legacy row in the default state changes nothing on a default canonical row, so the
+    /// revision a client read before the listing still guards its next write.
+    #[tokio::test]
+    async fn a_default_legacy_row_fills_without_bumping_the_revision() {
+        let pool = crate::storage::memory().await.expect("memory database");
+        let section = "mach-pro~ferryx";
+        let canonical = "w:mach-pro~ferryx/plain";
+        reorder(&pool, section, &[canonical.into()], NOW)
+            .await
+            .expect("reorder");
+        let before = stored(&pool, canonical).await;
+        written(
+            &pool,
+            "w:ferryx/plain",
+            "ferryx",
+            "/plain",
+            LifecycleOp::Activate,
+        )
+        .await;
+        let listing = [listed(
+            canonical,
+            section,
+            "/plain",
+            Some("w:ferryx/plain"),
+        )];
+        reconcile_identities(&pool, &listing)
+            .await
+            .expect("reconcile");
+        let after = stored(&pool, canonical).await;
+        assert_eq!(after.revision, before.revision, "a no-op fill bumps nothing");
+        assert_eq!(state_of(&after), state_of(&before));
+        let marker = format!("{LEGACY_FILL_MARKER}{canonical}");
+        let marked: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(&marker)
+            .fetch_optional(&pool)
+            .await
+            .expect("marker read");
+        assert_eq!(marked.as_deref(), Some("w:ferryx/plain"), "still filled once");
+        let guarded = apply(
+            &pool,
+            canonical,
+            section,
+            "/plain",
+            &LifecycleOp::Pin { pinned: true },
+            Some(before.revision),
+            NOW,
+        )
+        .await
+        .expect("apply");
+        assert!(
+            matches!(guarded, Applied::Written(_)),
+            "the pre-listing revision still guards the write"
         );
     }
 
