@@ -314,7 +314,7 @@ pub(crate) fn current_generation_key() -> String {
 /// The generation key of `exe`: a daemon running a staged copy under `runtime_root` is keyed by
 /// its generation dir; an unstaged build (a GUI, the detached-fallback daemon) by the key staging
 /// it would produce, so starting.json names the generation it starts. Fallback: the package
-/// version, when there is no stage source to hash (a dev build without the macOS helper bundle,
+/// version, when there is no stage source to hash (a macOS app bundle without its helper bundle,
 /// or an unreadable executable); such a daemon is never a staged generation.
 pub(crate) fn generation_key_for(runtime_root: Option<&Path>, exe: &Path) -> String {
     use crate::daemon::handover_request::generation_key_under;
@@ -1364,9 +1364,9 @@ mod tests {
         );
     }
 
-    /// An unstaged single-file build (Linux, Windows, an AppImage) is keyed like the generation it
-    /// stages: <version>-<first 8 hex of its sha256>, so starting.json names the job it starts.
-    #[cfg(not(target_os = "macos"))]
+    /// An unstaged single-file build (Linux, Windows, an AppImage, a bare macOS `ferryx-cli`) is
+    /// keyed like the generation it stages: <version>-<first 8 hex of its sha256>, so
+    /// starting.json names the job it starts.
     #[test]
     fn generation_key_of_an_unstaged_executable_is_the_key_it_stages() {
         use sha2::{Digest, Sha256};
@@ -1383,7 +1383,7 @@ mod tests {
         );
     }
 
-    /// With no stage source to hash (a dev build without the macOS helper bundle, an unreadable
+    /// With no stage source to hash (a macOS app bundle without its helper bundle, an unreadable
     /// executable) the key falls back to the package version.
     #[test]
     fn generation_key_without_a_stage_source_falls_back_to_the_version() {

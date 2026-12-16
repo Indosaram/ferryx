@@ -545,8 +545,9 @@ mod backend {
         unsafe { libc::getuid() }
     }
 
-    /// Stages this build's signed helper bundle as an immutable runtime generation and describes
-    /// its job. The job always runs the staged copy, never the GUI executable in the app bundle.
+    /// Stages this build's signed helper bundle (or, for a bare `ferryx-cli` outside any app
+    /// bundle, the CLI itself) as an immutable runtime generation and describes its job. The job
+    /// always runs the staged copy, never the GUI executable in the app bundle.
     fn current_job(env: Env<'_>, gui_executable: &Path) -> Result<generation::GenerationJob> {
         let root = crate::daemon::server::daemon_runtime_root()
             .ok_or("Cannot determine the daemon runtime directory")?;

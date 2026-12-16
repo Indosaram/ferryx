@@ -322,6 +322,54 @@ fn macos_helper_source_reports_a_missing_helper_bundle() {
 }
 
 #[test]
+fn a_macos_executable_outside_an_app_bundle_stages_as_a_single_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let cli = temp.path().join(".ferryx/bin/ferryx-cli");
+    write_exe(&cli, b"cli");
+
+    assert_eq!(source_for_target(&cli, true).unwrap(), file_source(&cli));
+    // A `MacOS` dir that is not inside an `.app` is still a bare install.
+    let loose = temp.path().join("Contents/MacOS/ferryx-cli");
+    write_exe(&loose, b"cli");
+    assert_eq!(source_for_target(&loose, true).unwrap(), file_source(&loose));
+}
+
+#[test]
+fn a_macos_executable_inside_an_app_bundle_stages_its_helper_bundle() {
+    let temp = tempfile::tempdir().unwrap();
+    let cli = temp.path().join("Ferryx.app/Contents/MacOS/ferryx-cli");
+    write_exe(&cli, b"cli");
+    let helper = temp
+        .path()
+        .join("Ferryx.app/Contents/Helpers")
+        .join(HELPER_BUNDLE_NAME);
+    let helper_exe = helper.join("Contents/MacOS").join(HELPER_EXECUTABLE);
+    write_exe(&helper_exe, b"helper exe");
+
+    assert_eq!(
+        source_for_target(&cli, true).unwrap(),
+        StageSource::Bundle {
+            bundle: helper,
+            executable: helper_exe,
+        }
+    );
+    // Off macOS the same layout is just a file.
+    assert_eq!(source_for_target(&cli, false).unwrap(), file_source(&cli));
+}
+
+#[test]
+fn a_macos_app_bundle_without_its_helper_is_still_an_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let gui = temp.path().join("Ferryx.app/Contents/MacOS/ferryx");
+    write_exe(&gui, b"gui");
+
+    assert!(matches!(
+        source_for_target(&gui, true).unwrap_err(),
+        RuntimeStageError::HelperMissing { .. }
+    ));
+}
+
+#[test]
 fn a_bundle_source_stages_the_whole_bundle_and_hashes_its_executable() {
     let temp = tempfile::tempdir().unwrap();
     let gui = temp.path().join("Ferryx.app/Contents/MacOS/ferryx");

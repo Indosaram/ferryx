@@ -10,7 +10,9 @@
 //! - macOS: `<root>/<key>/Ferryx Daemon.app`, a byte-for-byte `ditto` copy of the signed helper
 //!   bundle the release ships at `<App>.app/Contents/Helpers/Ferryx Daemon.app`. The staged copy
 //!   must pass `codesign --verify --strict` and carry the same `TeamIdentifier` as the app it ships
-//!   in; nothing here builds or edits a bundle.
+//!   in; nothing here builds or edits a bundle. A bare `ferryx-cli` outside any `.app` (installed
+//!   on an SSH target as `~/.ferryx/bin/ferryx-cli`) has no helper bundle and stages as
+//!   `<root>/<key>/ferryx`, like Linux, with no signature check.
 //! - Linux: `<root>/<key>/ferryx` (source: the AppImage path when running from one).
 //! - Windows: `<root>\\<key>\\ferryx-daemon.exe`.
 //!
@@ -156,16 +158,42 @@ pub fn macos_helper_source(gui_executable: &Path) -> Result<StageSource, Runtime
     Ok(StageSource::Bundle { bundle, executable })
 }
 
-/// The platform's stage source for the running GUI. Linux callers pass
+/// The platform's stage source for the running GUI or CLI. Linux callers pass
 /// `supervisor_linux::daemon_executable` (the AppImage path when running from one).
 pub fn platform_source(source_exe: &Path) -> Result<StageSource, RuntimeStageError> {
-    if cfg!(target_os = "macos") {
+    source_for_target(source_exe, cfg!(target_os = "macos"))
+}
+
+/// [`platform_source`] with the target spelled out, so both macOS branches are testable everywhere.
+/// On macOS an executable inside an app bundle stages that app's helper bundle (a missing helper is
+/// an error, never a silent fallback to the GUI executable); an executable outside any bundle is
+/// staged as a single file, as on Linux.
+pub(crate) fn source_for_target(
+    source_exe: &Path,
+    macos: bool,
+) -> Result<StageSource, RuntimeStageError> {
+    if macos && inside_app_bundle(source_exe) {
         return macos_helper_source(source_exe);
     }
     Ok(StageSource::File {
         executable: source_exe.to_path_buf(),
         file_name: DAEMON_FILE_NAME.to_string(),
     })
+}
+
+/// Whether `executable` sits at `<X>.app/Contents/MacOS/<name>`.
+fn inside_app_bundle(executable: &Path) -> bool {
+    let Some(macos) = executable.parent() else {
+        return false;
+    };
+    let Some(contents) = macos.parent() else {
+        return false;
+    };
+    macos.file_name() == Some(OsStr::new("MacOS"))
+        && contents.file_name() == Some(OsStr::new("Contents"))
+        && contents
+            .parent()
+            .is_some_and(|app| app.extension() == Some(OsStr::new("app")))
 }
 
 /// Stages the runtime for `source_exe` under `root` for this build's version. Blocking: async
