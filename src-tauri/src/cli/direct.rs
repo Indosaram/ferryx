@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::ipc::{IpcError, IpcErrorCode};
 use crate::paired_host::direct_connect::{connect_once, diagnose_nat, DirectAttempt};
-use crate::paired_host::direct_metrics::{percentiles, DirectPathStatusResponse};
+use crate::paired_host::direct_metrics::percentiles;
 use crate::paired_host::inventory::{CredentialLease, HostView};
 use crate::paired_host::secure_http::{SecureHttpSession, CLIENT_BUILD, CLIENT_BUILD_HEADER};
 
@@ -432,7 +432,9 @@ pub fn run_direct_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::paired_host::direct_metrics::{DirectPeerStatus, DirectSide};
+    use crate::paired_host::direct_metrics::{
+        DirectPathStatusResponse, DirectPeerStatus, DirectSide,
+    };
 
     fn argv(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_owned()).collect()
