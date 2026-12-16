@@ -51,7 +51,7 @@ const REASON_TEXT = new Map<string, string>([
   ["signedOut", "signed out"],
   ["accountTooOld", "account server too old"],
   ["accountUnreachable", "account server unreachable"],
-  ["holderUnreachable", "lane holder unreachable"],
+  ["holderUnreachable", "supervisor unreachable"],
   ["rejected", "a change was refused"],
 ]);
 

@@ -61,7 +61,7 @@ import {
 } from "../lib/types";
 import { declaredLaneLifecycleTransport, foldTabPin, importLocalWorktreeOrderOnce, isLaneLifecycleModel, listedLaneIdentity, QUALIFIED_LANE_KEY_FORMAT, worktreeLifecycleIdentity, type LaneLifecycleModel, type LaneLifecycleState, type LaneOwner, type LaneOwnerOf, type LanePullRequestView, type ListedLaneIdentity } from "../lib/sidebarPersistence";
 import { laneOwnerLookup, laneOwnersOf, selfMachineId as defaultSelfMachineId } from "../lib/accountProjectIdentity";
-import { ACCOUNT_SESSION_CHANGED_EVENT } from "../remote/accountSession";
+import { ACCOUNT_SESSION_CHANGED_EVENT, getStoredAccountSessionToken } from "../remote/accountSession";
 import { remoteHostStore } from "./remoteHostStore";
 import { toast } from "../components/ui/sonner";
 import type {
@@ -711,6 +711,13 @@ function renderedLaneOwnerOf(state: Pick<WorkspaceState, "laneKeyFormat" | "lane
 /** How long a lane listing waits for this machine's id before it lists legacy keys; a late id relists. */
 export const SELF_MACHINE_ID_WAIT_MS = 5_000;
 
+/**
+ * While no lane holder answers, how often the listing is sent again. Nothing announces a holder
+ * coming back (a `panel.lanes` frame is published only on a write), so the retry is what clears the
+ * sidebar's not-synced line.
+ */
+export const LANE_HOLDER_RETRY_MS = 30_000;
+
 function settledWithin(ready: Promise<void>, ms: number): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([ready, new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })])
@@ -798,9 +805,9 @@ export type WorkspaceState = {
   /** Each registered project's lane owner by its workspace id (`laneOwnersOf`); absent until one is known. */
   laneOwners?: Record<string, LaneOwner>;
   /**
-   * The last lane listing found no reachable holder (`SUPERVISOR_STANDBY` / `SUPERVISOR_UNAVAILABLE`),
-   * so the sidebar keeps its local order and says it is not synced. Cleared by the next lane answer
-   * or `panel.lanes` frame.
+   * The last lane listing found no reachable holder (`SUPERVISOR_STANDBY`, or `SUPERVISOR_UNAVAILABLE`
+   * while signed in), so the sidebar keeps its local order and says it is not synced. Cleared by the
+   * next lane answer or `panel.lanes` frame, and when there is no lane transport.
    */
   laneHolderUnreachable?: boolean;
   /** Changes still inside their undo window. A cancelled entry is removed with no write. */
@@ -937,7 +944,7 @@ export type WorkspaceAction =
   | { type: "SET_TAB_PINNED"; tabId: string; pinned: boolean }
   | { type: "SET_LANE_LIFECYCLE_MODEL"; rows: Record<string, LaneLifecycleState>; pinnedTabs: Record<string, string[]>; order: Record<string, string[]>; pullRequests?: Record<string, LanePullRequestView | null>; revisions?: Record<string, number>; frameRevisions?: Record<string, number>; keyFormat?: number }
   | { type: "SET_LANE_OWNERS"; owners: Record<string, LaneOwner> | undefined }
-  | { type: "LANE_HOLDER_UNREACHABLE" }
+  | { type: "SET_LANE_HOLDER_UNREACHABLE"; unreachable: boolean }
   | { type: "BEGIN_LANE_LIFECYCLE"; pending: PendingLaneLifecycle }
   | { type: "CANCEL_LANE_LIFECYCLE"; worktreeKey: string }
   | { type: "COMMIT_LANE_LIFECYCLE"; worktreeKey: string; state: LaneLifecycleState; revision: number, pinnedTabs?: string[]; pullRequest?: LanePullRequestView | null }
@@ -3232,15 +3239,17 @@ function useWorkspaceStoreCore({
   laneListingRef.current = { registeredProjects, inactiveProjectWorktrees };
   // This machine's id keys local rows; paired rows are keyed by their host's machine id. A found id
   // is kept for the store's lifetime. None yet (no machine identity before a first sign-in) is not
-  // kept: the next listing asks again, and so does every account session change.
+  // kept: the next listing asks again, and so does every account session change. An id that did not
+  // answer within the bound is waited for once: later listings go out at once until it answers or
+  // the account session changes.
   const resolveSelfMachineId = services.selfMachineId ?? defaultSelfMachineId;
-  const selfMachineRef = useRef<{ settled: boolean; machineId: string | null; ready: Promise<void> } | null>(null);
+  const selfMachineRef = useRef<{ settled: boolean; timedOut: boolean; machineId: string | null; ready: Promise<void> } | null>(null);
   // Lists again when the owners changed; set by the relist effect below.
   const relistRef = useRef<() => void>(() => undefined);
   const selfMachine = useCallback(() => {
     const current = selfMachineRef.current;
     if (current && !(current.settled && current.machineId === null)) return current;
-    const entry = { settled: false, machineId: null as string | null, ready: Promise.resolve() };
+    const entry = { settled: false, timedOut: false, machineId: null as string | null, ready: Promise.resolve() };
     entry.ready = Promise.resolve().then(resolveSelfMachineId).then(
       (machineId) => { entry.machineId = machineId ?? null; },
       // No machine identity yet (or no IPC): local rows keep their legacy key.
@@ -3311,12 +3320,19 @@ function useWorkspaceStoreCore({
     // Only the desktop shell declares a transport. Other surfaces have no lifecycle endpoint, so a
     // read can only fail; they keep the imported order and paint no error for it.
     const transport = declaredLaneLifecycleTransport();
-    if (!transport) return;
+    if (!transport) {
+      // No lifecycle endpoint means no holder to be out of step with.
+      dispatch({ type: "SET_LANE_HOLDER_UNREACHABLE", unreachable: false });
+      return;
+    }
     try {
       const self = selfMachine();
       // Bounded: a daemon that does not answer `cmd_remote_status` must not keep lane state from
       // loading. The listing then uses legacy keys, and the id relists once it arrives.
-      if (!self.settled) await settledWithin(self.ready, SELF_MACHINE_ID_WAIT_MS);
+      if (!self.settled && !self.timedOut) {
+        await settledWithin(self.ready, SELF_MACHINE_ID_WAIT_MS);
+        if (!self.settled) self.timedOut = true;
+      }
       const owners = currentLaneOwners();
       laneListedOwnersRef.current = JSON.stringify(owners ?? null);
       const listing = laneListingRef.current;
@@ -3338,9 +3354,11 @@ function useWorkspaceStoreCore({
           ? (error as { code: string }).code
           : undefined;
       if (code === "SUPERVISOR_STANDBY" || code === "SUPERVISOR_UNAVAILABLE") {
-        // Standby with no reachable holder or local hub stopped: keep the local order, and let the
-        // sidebar footer say it is not synced (no toast: this repeats on every listing).
-        dispatch({ type: "LANE_HOLDER_UNREACHABLE" });
+        // Standby with no reachable holder, or the local hub stopped: keep the local order, and let
+        // the sidebar footer say it is not synced (no toast: this repeats on every listing). A
+        // signed-out desktop whose hub is not running has no holder to be out of step with.
+        const unreachable = code === "SUPERVISOR_STANDBY" || getStoredAccountSessionToken() !== null;
+        dispatch({ type: "SET_LANE_HOLDER_UNREACHABLE", unreachable });
         return;
       }
       console.error("Lane lifecycle read failed.", error);
@@ -3464,11 +3482,19 @@ function useWorkspaceStoreCore({
   useEffect(() => {
     if (state.worktrees.length > 0) void refreshLaneLifecycles();
   }, [state.worktrees, refreshLaneLifecycles]);
+  // While no holder answers, list again on a timer: the first answer clears the not-synced line.
+  const laneHolderUnreachable = state.laneHolderUnreachable === true;
+  useEffect(() => {
+    if (!laneHolderUnreachable) return;
+    const timer = setInterval(() => void refreshLaneLifecycles(), LANE_HOLDER_RETRY_MS);
+    return () => clearInterval(timer);
+  }, [laneHolderUnreachable, refreshLaneLifecycles]);
   // A project added, or a paired host whose machine id becomes known, changes the identities a
   // listing carries: list again so the hub copies those rows' legacy state before they render.
   useEffect(() => {
     const relist = () => {
-      if (!selfMachine().settled) return;
+      const self = selfMachine();
+      if (!self.settled && !self.timedOut) return;
       const owners = JSON.stringify(currentLaneOwners() ?? null);
       if (laneListedOwnersRef.current !== null && laneListedOwnersRef.current !== owners) void refreshLaneLifecycles();
     };
@@ -5119,8 +5145,12 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       return { ...answered, laneLifecycle: rows, lanePinnedTabs: pinnedTabs, laneOrder: order, lanePullRequests: pullRequests, laneRevisions: revisions,
         ...(laneKeyFormat !== undefined ? { laneKeyFormat } : {}) };
     }
-    case "LANE_HOLDER_UNREACHABLE":
-      return state.laneHolderUnreachable ? state : { ...state, laneHolderUnreachable: true };
+    case "SET_LANE_HOLDER_UNREACHABLE": {
+      if (action.unreachable) return state.laneHolderUnreachable ? state : { ...state, laneHolderUnreachable: true };
+      if (!state.laneHolderUnreachable) return state;
+      const { laneHolderUnreachable: _cleared, ...reachable } = state;
+      return reachable;
+    }
     case "SET_LANE_OWNERS": {
       if (JSON.stringify(state.laneOwners ?? null) === JSON.stringify(action.owners ?? null)) return state;
       if (action.owners) return { ...state, laneOwners: action.owners };

@@ -1,4 +1,4 @@
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { sidebarSyncStatus } from "../components/sidebar/sidebarSyncStatus";
@@ -6,10 +6,10 @@ import { toast } from "../components/ui/sonner";
 import { setLaneLifecycleTransport, type LaneLifecycleTransport } from "../lib/sidebarPersistence";
 import type { RegisteredProject } from "../lib/tauri";
 import type { Worktree } from "../lib/types";
-import { ACCOUNT_SESSION_CHANGED_EVENT } from "../remote/accountSession";
+import { ACCOUNT_SESSION_CHANGED_EVENT, clearStoredAccountSessionToken, storeAccountSessionToken } from "../remote/accountSession";
 import { createFakeLaneHub } from "../test/fakeLaneHub";
 import { remoteHostStore } from "./remoteHostStore";
-import { renderedLaneOwners, SELF_MACHINE_ID_WAIT_MS, useWorkspaceStore, type WorkspaceServices } from "./workspaceStore";
+import { LANE_HOLDER_RETRY_MS, renderedLaneOwners, SELF_MACHINE_ID_WAIT_MS, useWorkspaceStore, type WorkspaceServices } from "./workspaceStore";
 
 const ferryx: RegisteredProject = { workspaceId: "ferryx", repoRoot: "/code/ferryx", gitRoot: "/code/ferryx" };
 const root: Worktree = { path: "/code/ferryx", head: "abc", branch: "main", bare: false, detached: false, locked: null, prunable: null };
@@ -28,7 +28,27 @@ function renderStore(selfMachineId: () => Promise<string | null>) {
   }));
 }
 
+/** Lets the mounted store's promise chains run without moving fake time. */
+async function flush() {
+  await act(async () => { for (let round = 0; round < 10; round += 1) await vi.advanceTimersByTimeAsync(0); });
+}
+
+/** A hub whose listing fails with `code` until `reachable` is set. */
+function holderTransport(code: string) {
+  const hub = createFakeLaneHub();
+  const holder = { reachable: false };
+  const transport: LaneLifecycleTransport = {
+    ...hub.transport,
+    reconcileIdentities: async (listed) => {
+      if (!holder.reachable) throw Object.assign(new Error("no reachable holder"), { code });
+      return hub.transport.reconcileIdentities!(listed);
+    },
+  };
+  return { hub, holder, transport };
+}
+
 afterEach(() => {
+  clearStoredAccountSessionToken();
   setLaneLifecycleTransport(null);
   remoteHostStore.reset();
   vi.restoreAllMocks();
@@ -36,17 +56,10 @@ afterEach(() => {
 });
 
 describe("lane holder sync state", () => {
-  it.each(["SUPERVISOR_STANDBY", "SUPERVISOR_UNAVAILABLE"])(
-    "a %s listing flags the holder unreachable without a toast, and the next answer clears it", async (code) => {
-      const hub = createFakeLaneHub();
-      let reachable = false;
-      const transport: LaneLifecycleTransport = {
-        ...hub.transport,
-        reconcileIdentities: async (listed) => {
-          if (!reachable) throw Object.assign(new Error("no reachable holder"), { code });
-          return hub.transport.reconcileIdentities!(listed);
-        },
-      };
+  it.each([["SUPERVISOR_STANDBY", false], ["SUPERVISOR_UNAVAILABLE", true]] as const)(
+    "a %s listing (signed in: %s) flags the holder unreachable without a toast, and the next answer clears it", async (code, signedIn) => {
+      if (signedIn) storeAccountSessionToken("token-a");
+      const { holder, transport } = holderTransport(code);
       setLaneLifecycleTransport(transport);
       const toastError = vi.spyOn(toast, "error");
       const { result, unmount } = renderStore(async () => null);
@@ -56,13 +69,63 @@ describe("lane holder sync state", () => {
       expect(sidebarSyncStatus({ laneHolderUnreachable: result.current.state.laneHolderUnreachable })).toEqual({ reason: "holderUnreachable" });
       expect(toastError).not.toHaveBeenCalled();
 
-      reachable = true;
+      holder.reachable = true;
       await act(async () => { await result.current.refreshLaneLifecycles(); });
       expect(result.current.state.laneHolderUnreachable).toBeUndefined();
       expect(sidebarSyncStatus({ laneHolderUnreachable: result.current.state.laneHolderUnreachable })).toBeUndefined();
       unmount();
     },
   );
+
+  it("a signed-out desktop whose hub is not running shows no line for SUPERVISOR_UNAVAILABLE", async () => {
+    const { transport } = holderTransport("SUPERVISOR_UNAVAILABLE");
+    setLaneLifecycleTransport(transport);
+    const toastError = vi.spyOn(toast, "error");
+    const { result, unmount } = renderStore(async () => null);
+    await act(async () => { await result.current.refreshLaneLifecycles(); });
+
+    expect(result.current.state.laneHolderUnreachable).toBeUndefined();
+    expect(sidebarSyncStatus({ laneHolderUnreachable: result.current.state.laneHolderUnreachable })).toBeUndefined();
+    expect(toastError).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  it("clears the line once the holder answers again, with no worktree change or lanes frame", async () => {
+    vi.useFakeTimers();
+    const { hub, holder, transport } = holderTransport("SUPERVISOR_STANDBY");
+    setLaneLifecycleTransport(transport);
+    const { result, unmount } = renderStore(async () => null);
+    await flush();
+    expect(result.current.state.laneHolderUnreachable).toBe(true);
+
+    holder.reachable = true;
+    const listings = hub.identityCalls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(LANE_HOLDER_RETRY_MS - 1); });
+    expect(result.current.state.laneHolderUnreachable).toBe(true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    await flush();
+    expect(hub.identityCalls.length).toBeGreaterThan(listings);
+    expect(result.current.state.laneHolderUnreachable).toBeUndefined();
+
+    // Answered: no more retries.
+    const answered = hub.identityCalls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(LANE_HOLDER_RETRY_MS); });
+    expect(hub.identityCalls.length).toBe(answered);
+    unmount();
+  });
+
+  it("clears the line when the lane transport goes away", async () => {
+    const { transport } = holderTransport("SUPERVISOR_STANDBY");
+    setLaneLifecycleTransport(transport);
+    const { result, unmount } = renderStore(async () => null);
+    await act(async () => { await result.current.refreshLaneLifecycles(); });
+    expect(result.current.state.laneHolderUnreachable).toBe(true);
+
+    setLaneLifecycleTransport(null);
+    await act(async () => { await result.current.refreshLaneLifecycles(); });
+    expect(result.current.state.laneHolderUnreachable).toBeUndefined();
+    unmount();
+  });
 });
 
 describe("this machine's id for lane keys", () => {
@@ -83,6 +146,7 @@ describe("this machine's id for lane keys", () => {
   });
 
   it("re-reads the id on an account session change and relists so rows converge to qualified keys", async () => {
+    vi.useFakeTimers();
     const hub = createFakeLaneHub();
     setLaneLifecycleTransport(hub.transport);
     let self: string | null = null;
@@ -94,10 +158,11 @@ describe("this machine's id for lane keys", () => {
     // A first sign-in during the session creates the machine identity.
     self = "mach-me";
     await act(async () => { window.dispatchEvent(new CustomEvent(ACCOUNT_SESSION_CHANGED_EVENT)); });
+    await flush();
 
-    await waitFor(() => expect(hub.identityCalls.length).toBeGreaterThan(listings));
+    expect(hub.identityCalls.length).toBeGreaterThan(listings);
     expect(hub.identityCalls.at(-1)?.[0]).toMatchObject(QUALIFIED);
-    await waitFor(() => expect(renderedLaneOwners(result.current.state)?.ferryx).toBeDefined());
+    expect(renderedLaneOwners(result.current.state)?.ferryx).toBeDefined();
     unmount();
   });
 
@@ -122,6 +187,41 @@ describe("this machine's id for lane keys", () => {
     });
     expect(hub.identityCalls.length).toBeGreaterThan(listings);
     expect(hub.identityCalls.at(-1)?.[0]).toMatchObject(QUALIFIED);
+    unmount();
+  });
+
+  it("waits for an id that never answers only once: later listings go out at once until the session changes", async () => {
+    vi.useFakeTimers();
+    const hub = createFakeLaneHub();
+    setLaneLifecycleTransport(hub.transport);
+    const selfMachineId = vi.fn(() => new Promise<string | null>(() => undefined));
+    const { result, unmount } = renderStore(selfMachineId);
+    await act(async () => { await vi.advanceTimersByTimeAsync(SELF_MACHINE_ID_WAIT_MS); });
+    await flush();
+    expect(hub.identityCalls.length).toBeGreaterThan(0);
+    const listings = hub.identityCalls.length;
+
+    let done = false;
+    await act(async () => { void result.current.refreshLaneLifecycles().then(() => { done = true; }); });
+    await flush();
+    expect(done).toBe(true);
+    expect(hub.identityCalls).toHaveLength(listings + 1);
+    expect(hub.identityCalls.at(-1)).toEqual([LEGACY]);
+    expect(selfMachineId).toHaveBeenCalledTimes(1);
+
+    // An account session change asks for the id again, and the next listing waits for it once more.
+    await act(async () => { window.dispatchEvent(new CustomEvent(ACCOUNT_SESSION_CHANGED_EVENT)); });
+    await flush();
+    expect(selfMachineId).toHaveBeenCalledTimes(2);
+    done = false;
+    await act(async () => { void result.current.refreshLaneLifecycles().then(() => { done = true; }); });
+    await flush();
+    expect(done).toBe(false);
+    expect(hub.identityCalls).toHaveLength(listings + 1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(SELF_MACHINE_ID_WAIT_MS); });
+    await flush();
+    expect(done).toBe(true);
+    expect(hub.identityCalls).toHaveLength(listings + 2);
     unmount();
   });
 });

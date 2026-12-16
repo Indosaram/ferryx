@@ -42,7 +42,7 @@ describe("sidebar sync status", () => {
     ["the account server refused this session (401)", { account: account("unauthorized") }, "signedOut", "Not synced: signed out"],
     ["the account server is too old", { account: account("unsupported") }, "accountTooOld", "Not synced: account server too old"],
     ["the account server is unreachable", { account: account("offline") }, "accountUnreachable", "Not synced: account server unreachable"],
-    ["the lane holder is unreachable", { laneHolderUnreachable: true }, "holderUnreachable", "Not synced: lane holder unreachable"],
+    ["the lane holder is unreachable", { laneHolderUnreachable: true }, "holderUnreachable", "Not synced: supervisor unreachable"],
     ["the server rejected a document write", { account: account("synced", "rejected") }, "rejected", "Not synced: a change was refused"],
   ] as const)("names the reason when %s", (_label, input, reason, text) => {
     const status = sidebarSyncStatus(input);
