@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -14,7 +14,6 @@ import {
   daemonEndpoint,
   makeLayout,
   settlePanes,
-  stageSoakDaemon,
   takeBinaryFrames,
 } from '../lib/perf-fixture.mjs';
 import {
@@ -310,33 +309,6 @@ describe('binary attach stream (binaryStreamV1)', () => {
     } finally {
       server.close();
       rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-describe('stageSoakDaemon', () => {
-  // maho-mac, base 229fbc47a binaries driven by a newer harness checkout: the keeper generation must
-  // be the version the measured daemon was built with, not this checkout's, or the daemon refuses the
-  // keeper (scripts/soak-pty-footprint.mjs stages it this way).
-  test('names the keeper generation after the source tree the binaries were built from', () => {
-    const root = mkdtempSync(path.join(os.tmpdir(), 'perf-gate-stage-'));
-    try {
-      const src = path.join(root, 'src');
-      mkdirSync(path.join(src, 'src-tauri'), { recursive: true });
-      mkdirSync(path.join(src, 'crates', 'ferryx-ptykeeper', 'src'), { recursive: true });
-      writeFileSync(path.join(src, 'src-tauri', 'Cargo.toml'), '[package]\nname = "ferryx"\nversion = "2026.1208.1"\n');
-      writeFileSync(path.join(src, 'crates', 'ferryx-ptykeeper', 'Cargo.toml'), '[package]\nname = "ferryx-ptykeeper"\nversion = "0.1.0"\n');
-      writeFileSync(path.join(src, 'crates', 'ferryx-ptykeeper', 'src', 'lib.rs'), 'pub const PROTOCOL_MAJOR: u16 = 3;\npub const PROTOCOL_MINOR: u16 = 1;\n');
-      const bins = fakeBins();
-      const layout = makeLayout(path.join(root, 'run'));
-      const staged = stageSoakDaemon(layout, path.join(bins, `ferryx${EXE}`), path.join(bins, `ferryx-ptykeeper${EXE}`), 'darwin', src);
-      expect(staged).toBe(path.join(layout.root, 'Ferryx.app', 'Contents', 'MacOS', 'ferryx'));
-      const manifest = JSON.parse(readFileSync(path.join(layout.root, 'Ferryx.app', 'Contents', 'Resources', 'keeper', 'keeper.json'), 'utf8'));
-      expect(manifest).toMatchObject({ version: '2026.1208.1', crateVersion: '0.1.0', protocolMajor: 3, protocolMinor: 1 });
-      expect(stageSoakDaemon(layout, path.join(bins, `ferryx${EXE}`), path.join(bins, `ferryx-ptykeeper${EXE}`), 'linux', src)).toBe(path.join(bins, `ferryx${EXE}`));
-      rmSync(bins, { recursive: true, force: true });
-    } finally {
-      rmSync(root, { recursive: true, force: true });
     }
   });
 });

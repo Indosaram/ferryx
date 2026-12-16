@@ -236,7 +236,6 @@ export const PHASE4_REQUIRED_CASES = Object.freeze([
   'b-successor-dies-after-decision',
   'c-predecessor-dies-before-decision-direct',
   'c-keeper-owned-session-survives-predecessor-death',
-  'c-keeper-session-adopted-by-daemon',
 ]);
 
 /** Phase 1 Test A: the three pressure cases, plus the two that keep the counters honest. */

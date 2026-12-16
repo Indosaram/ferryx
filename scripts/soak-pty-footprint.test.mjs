@@ -1344,10 +1344,8 @@ test('signal handlers are registered before the keeper is spawned, so an early S
   const outDir = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'soak-order-')));
   // A fixture that exists on every host. `/bin/true` is Linux-only (macOS keeps it at
   // `/usr/bin/true`), so hardcoding it made this test fail in `parseArgs` before it ever reached the
-  // ordering assertion. `process.execPath` is a real executable on both platforms, and the fixture is
-  // placed under a `Contents/MacOS` parent so `stageSoakDaemon` short-circuits on darwin instead of
-  // trying to build a real app bundle, which needs a keeper protocol this test does not supply.
-  const fixtureDir = path.join(outDir, 'fixture', 'Ferryx.app', 'Contents', 'MacOS');
+  // ordering assertion. `process.execPath` is a real executable on both platforms.
+  const fixtureDir = path.join(outDir, 'fixture');
   mkdirSync(fixtureDir, { recursive: true });
   const fixtureBin = path.join(fixtureDir, 'ferryx');
   symlinkSync(process.execPath, fixtureBin);

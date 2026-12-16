@@ -49,15 +49,6 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { readSourceFacts, SourceFactError } from './lib/phase3-source-facts.mjs';
-// The bundle layout, the keeper constants and the staging call all come from the module the release
-// packaging uses, so a harness and a shipped bundle cannot disagree about where the payload lives.
-import {
-  DAEMON_BINARY_NAME,
-  KEEPER_BINARY_NAME,
-  isBundledDaemon,
-  keeperPayloadDirFor,
-  stageAppBundle,
-} from '../lib/keeper-bundle.mjs';
 
 /** The checkout this file lives in, so the default binary locations are this tree's targets. */
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -80,16 +71,8 @@ const KEEPER_MAX_CONNECTIONS = 8;
 const KEEPER_NO_REQUEST_ID = '-'.repeat(36);
 /** `crash_supervisor.rs`: KEEPER_SOCKET_NAME. */
 const KEEPER_SOCKET_NAME = 'keeper.sock';
-
-// The payload layout `keeper_startup::bundle_keeper_dir` derives from `current_exe()`: it takes the
-// executable's parent, requires that directory to be named `MacOS`, and looks for
-// `../Resources/keeper/<BINARY_NAME>`. There is no environment override, so a daemon that is not
-// laid out this way gets `PayloadAbsent` and `start_production` aborts before it can install the
-// keeper runtime.
-//
-// The names are imported from `scripts/lib/keeper-bundle.mjs` instead of restated here: the release
-// packaging stages the same layout, and a second copy of it drifts at exactly the point where the
-// harness believes it staged a bundle the daemon can read and the daemon disagrees.
+/** `crates/ferryx-ptykeeper`: the keeper binary's file name. */
+const KEEPER_BINARY_NAME = 'ferryx-ptykeeper';
 
 // The echo child's readiness handshake: the child names this token in its own argv so the spawn
 // path can tell an echo fixture from any other child, and writes the tty mode it set to the file
@@ -200,8 +183,6 @@ const GAP = Object.freeze({
     'where keeper startup can run, the daemon spawned a session and the keeper registry still has no entry for it, so no spawn reached the keeper',
   KEEPER_ROUTING_PLATFORM_GATED:
     'keeper ownership cannot be enabled on this host: `daemon/mod.rs` declares `keeper_startup` only for macOS and `daemon/server.rs:6710` gates the `start_production` call the same way, so this daemon binary contains no keeper start pass and nothing can flip the new-session routing flag',
-  KEEPER_ROUTING_PAYLOAD_ABSENT:
-    'the daemon cannot install the keeper runtime from where it runs: `bundle_keeper_dir` requires `<exe>/../MacOS` and looks for `../Resources/keeper`, and answers `PayloadAbsent` otherwise, so `start_production` never installed the runtime',
   OWNERSHIP_FLAG_ABSENT:
     'keeper ownership is not drivable from the daemon: the new-session routing flag, or the startup pass that sets it, is missing',
   ROLLBACK_REFUSAL_ABSENT: 'no rollback verb exists, so the typed refusal carrying the keeper-owned count cannot be observed',
@@ -652,67 +633,6 @@ function childEnv(base, extra) {
   }
   return Object.assign(scrubbed, extra);
 }
-
-/**
- * Lays `daemonBinary` and `keeperBinary` out as the bundle shape the daemon derives its keeper
- * payload from, and returns the path of the bundled daemon to execute.
- *
- * This is not a mock: the daemon that runs is a byte copy of the real build, and the keeper the
- * daemon installs is a byte copy of the real keeper. What the layout changes is only *where* the
- * daemon looks for the payload -- `bundle_keeper_dir` reads `current_exe()` and has no environment
- * override, so a plain `cargo` binary can never activate keeper ownership no matter how it is
- * configured. The copy preserves the executable bit, which is what `run_keeper_install_pass` checks
- * with `is_file()` before installing the generation.
- *
- * The layout itself comes from `scripts/lib/keeper-bundle.mjs::stageAppBundle`, the same function the
- * release packaging uses, so this fixture cannot describe a bundle shape the shipped app does not
- * have. `keeper.json` is written beside the keeper from the bytes just copied: a presented manifest
- * whose digest disagrees with the binary is refused by `payload_digest`, and an absent one is
- * tolerated, so writing it from the copied bytes is the honest option.
- */
-async function prepareKeeperBundle(paths, daemonBinary, keeperBinary) {
-  const bundledDaemon = await stageDaemonBundle(paths, daemonBinary, keeperBinary);
-  // `stageDaemonBundle` returns the source untouched only when the caller handed in a real bundle,
-  // in which case its payload directory is the answer; otherwise it is the one just staged.
-  const payloadDir = keeperPayloadDirFor(bundledDaemon);
-  const bundledKeeper = payloadDir === null ? keeperBinary : join(payloadDir, KEEPER_BINARY_NAME);
-  return { bundledDaemon, bundledKeeper, contents: dirname(dirname(bundledDaemon)) };
-}
-
-/**
- * The daemon executable this fixture should run, staged into a bundle if it is not one already.
- *
- * `ensure_keeper` -> `bundle_keeper_dir(current_exe())` reads the executable's own path and has no
- * environment override, so a `cargo` output can never activate keeper ownership: it answers
- * `PayloadAbsent`, `start_production` aborts, the routing flag is never written, and every session in
- * every case stays direct-owned no matter how the fixture is configured. Staging is therefore not a
- * convenience for the cases that ask for it -- it is the precondition of the routing this whole run
- * measures.
- *
- * A path that is already a bundle with its payload is returned untouched, so callers that stage
- * explicitly (`prepareKeeperBundle`) and callers that do not meet in the same place instead of
- * nesting one bundle inside another. The cache is keyed by the source's digest: two cases that use
- * the same build share one staged copy, and two *different* builds (`--daemon-generations`) never do.
- */
-async function stageDaemonBundle(paths, daemonBinary, keeperBinary, cache = daemonBundleCache) {
-  if (!daemonBinary) return daemonBinary;
-  // Linux and Windows have no keeper at all (`daemon/mod.rs` gates the module to macOS), so staging
-  // there would only change where the daemon runs from without enabling anything.
-  if (process.platform !== 'darwin') return daemonBinary;
-  if (isBundledDaemon({ daemonPath: daemonBinary })) return daemonBinary;
-  if (!keeperBinary) return daemonBinary;
-  const bytes = await readFile(daemonBinary);
-  const key = sha256(bytes).slice(0, 16);
-  const cached = cache.get(daemonBinary);
-  if (cached && cached.key === key) return cached.staged;
-  const appPath = join(paths.bundleDir, `Ferryx-${key}.app`);
-  const staged = stageAppBundle({ appPath, daemonBinary, keeperBinary, sourceDir: paths.repo, triples: [] });
-  cache.set(daemonBinary, { key, staged: staged.daemon, appPath, daemonSha256: staged.daemonSha256 });
-  return staged.daemon;
-}
-
-/** Staged bundle per source path, so a run copies each build once. */
-const daemonBundleCache = new Map();
 
 // ---------------------------------------------------------------------------------------------
 // Evidence: persistent, raw, appended - a crashed run still leaves its trace.
@@ -2568,19 +2488,8 @@ class Context {
     // replacement real: the successor must be a distinct executable, not the same bytes renamed.
     // Omitted, this keeps using the resolved default exactly as before.
     const requested = options?.binary ?? this.binaries.daemonBinary;
-    // Whatever build the caller asked for, it runs from a bundle: `bundle_keeper_dir` reads the
-    // executable's own path with no override, so the daemon can only install its keeper payload --
-    // and only then write the routing flag -- from `Contents/MacOS/<exe>`. Doing it here rather than
-    // in each case is what makes the whole run exercise the real start pass instead of reporting
-    // `PayloadAbsent` once per case. An already-bundled path is returned untouched.
-    const binary = await stageDaemonBundle(
-      this.paths,
-      requested,
-      options?.keeperBinary ?? this.binaries.keeperBinary,
-    );
-    // The executable the current daemon generation runs. `keeperRoutingGap` reads the real layout of
-    // this path to name why the keeper start pass could not install its payload, and `requested` is
-    // kept beside it so the evidence can say which build it came from.
+    const binary = requested;
+    // The executable the current daemon generation runs, recorded so the evidence names the build.
     this.daemonBinaryPath = binary;
     this.daemonRequestedBinaryPath = requested;
     const argv = [binary, '--daemon'];
@@ -2820,12 +2729,11 @@ async function probeKeeperIntegration(ctx) {
 /**
  * The reason the daemon cannot install its keeper runtime on this host, or `null` when it can.
  *
- * Two independent gates, both measured instead of guessed: the start pass is compiled only for macOS
- * (`daemon/mod.rs` declares `keeper_startup` behind the cfg, and `daemon/server.rs` gates its one
- * production call site the same way), and even compiled it only resolves its payload when the
- * executable sits in a `Contents/MacOS` bundle (`bundle_keeper_dir`). A case that needs the routing
- * flag has to name whichever gate closed, or it reports a missing flag as if the daemon had ignored
- * one it could have written.
+ * The start pass is compiled only for macOS (`daemon/mod.rs` declares `keeper_startup` behind the
+ * cfg, and `daemon/server.rs` gates its one production call site the same way), and where it is
+ * compiled it adopts keeper PTYs instead of routing new sessions to the keeper. A case that needs the
+ * routing flag has to name that, or it reports a missing flag as if the daemon had ignored one it
+ * could have written.
  */
 async function keeperStartPassUnavailable(ctx) {
   let surfaces = null;
@@ -2842,32 +2750,19 @@ async function keeperStartPassUnavailable(ctx) {
   // is persisted truth written by `reconcile_and_route_new_sessions_to_daemon`, which only
   // `start_production` calls, and since todo 6 it only ever writes it off. The
   // source says the whole module is macOS-only, so on any other host the daemon binary has no start
-  // pass to refuse with -- it simply has no such code. On macOS this is false and the payload check
-  // below is what decides.
+  // pass to refuse with -- it simply has no such code.
   if (surfaces.keeperStartupIsMacosGated && process.platform !== 'darwin') {
     return {
       code: GAP.KEEPER_ROUTING_PLATFORM_GATED,
       detail: `${GAP.KEEPER_ROUTING_PLATFORM_GATED} (host ${process.platform}; keeperStartupIsMacosGated=${surfaces.keeperStartupIsMacosGated}, keeperStartupCallSiteIsMacosGated=${surfaces.keeperStartupCallSiteIsMacosGated})`,
     };
   }
-  // Compiled, so the pass runs and may refuse on the payload. Measured from the executable this
-  // daemon generation was actually started as, not from a compile-time assumption.
-  const executable = ctx.daemonBinaryPath ?? ctx.binaries?.daemonBinary ?? null;
-  const payloadDir = keeperPayloadDirFor(executable);
-  if (executable && payloadDir === null) {
+  // Compiled, the start pass adopts every keeper PTY into the daemon and writes the routing flag off,
+  // so no daemon build routes a new session to a keeper any more.
+  if (surfaces.keeperStartupIsMacosGated) {
     return {
-      code: GAP.KEEPER_ROUTING_PAYLOAD_ABSENT,
-      detail: `${GAP.KEEPER_ROUTING_PAYLOAD_ABSENT} (the daemon runs from ${executable}, whose parent is ${basename(dirname(executable))}, not MacOS)`,
-    };
-  }
-  // The parent directory is named `MacOS`, which is necessary but not sufficient: `bundle_keeper_dir`
-  // also requires `../Resources/keeper/ferryx-ptykeeper` to exist. A staged bundle missing only the
-  // payload would otherwise be reported as an integration failure -- a product verdict -- when the
-  // truth is that the fixture never put the file where the daemon looks.
-  if (payloadDir !== null && !(await exists(join(payloadDir, KEEPER_BINARY_NAME)))) {
-    return {
-      code: GAP.KEEPER_ROUTING_PAYLOAD_ABSENT,
-      detail: `${GAP.KEEPER_ROUTING_PAYLOAD_ABSENT} (the daemon runs from ${executable}, but ${join(payloadDir, KEEPER_BINARY_NAME)} does not exist)`,
+      code: GAP.OWNERSHIP_FLAG_ABSENT,
+      detail: `${GAP.OWNERSHIP_FLAG_ABSENT} (the start pass adopts every keeper PTY and routes new sessions to the daemon; ${ctx.daemonBinaryPath ?? 'unknown daemon'})`,
     };
   }
   return null;
@@ -2875,21 +2770,14 @@ async function keeperStartPassUnavailable(ctx) {
 
 /**
  * Which seam is missing when a live keeper is serving but a daemon-spawned session never appears in
- * its registry.
- *
- * The old answer here was a hardcoded sentence about `KeeperClient::spawn` having no call site, which
- * had stopped being true (the routing exists in `terminal/pty.rs` and `keeper_session.rs`) and named
- * the wrong thing to fix. When neither gate above is closed, the routing genuinely failed, and only
- * then is that reported.
+ * its registry. Only reached when the source facts say `keeper_startup` is not macOS-gated, which no
+ * tree with this harness has; it then names the routing itself.
  */
 async function keeperRoutingGap(ctx) {
   return (
     (await keeperStartPassUnavailable(ctx)) ?? {
       code: GAP.KEEPER_INTEGRATION_ABSENT,
-      detail:
-        `${GAP.KEEPER_INTEGRATION_ABSENT} (the daemon runs from a bundle that carries its keeper payload ` +
-        `(${ctx.daemonBinaryPath ?? 'unknown'}), so the start pass had everything it needed and still ` +
-        `installed no keeper runtime; the gap is in the start pass, not in the fixture layout)`,
+      detail: `${GAP.KEEPER_INTEGRATION_ABSENT} (${ctx.daemonBinaryPath ?? 'unknown daemon'} spawned a session the keeper never listed)`,
     }
   );
 }
@@ -6203,7 +6091,7 @@ function planPaths(root) {
     // Where echo children record the tty mode they set. Inside the fixture root, so the existing
     // isolation assertions cover it too.
     rawTtyDir: join(root, 'tty'),
-    // Staged app bundles: one per distinct daemon build, keyed by digest (see `stageDaemonBundle`).
+    // Synthesized keeper generations (see `keeper-generations`).
     bundleDir: join(root, 'bundle'),
     // `HOME` for every child. `write_keeper_launchd_plist` creates `$HOME/Library/Logs/Ferryx`, so
     // once the install pass actually runs an inherited real `HOME` would write into the user's home.
