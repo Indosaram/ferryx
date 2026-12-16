@@ -271,7 +271,10 @@ async fn a_live_headless_tab_holds_the_awake_lease_until_it_closes() {
         [opened.browser_id.as_str()]
     );
 
-    backend.close_tab(&opened.browser_id).expect("tab closes");
+    backend
+        .close_tab(&opened.browser_id)
+        .await
+        .expect("tab closes");
     assert_eq!(lease.sockets(), 0);
     assert_eq!(engine.closed.lock().len(), 1);
     assert!(backend
@@ -280,7 +283,7 @@ async fn a_live_headless_tab_holds_the_awake_lease_until_it_closes() {
         .await
         .unwrap()
         .is_empty());
-    let closed_again = backend.close_tab(&opened.browser_id);
+    let closed_again = backend.close_tab(&opened.browser_id).await;
     assert_eq!(
         closed_again,
         Err(RemoteBrowserError::NotFound(opened.browser_id.clone()))
@@ -637,7 +640,7 @@ async fn closing_an_id_the_backend_does_not_own_is_not_found() {
     let backend = HeadlessBrowserBackend::new(engine.clone());
     for browser_id in ["gui-1", "headless-unknown"] {
         assert_eq!(
-            backend.close_tab(browser_id),
+            backend.close_tab(browser_id).await,
             Err(RemoteBrowserError::NotFound(browser_id.into()))
         );
     }
@@ -684,7 +687,7 @@ async fn headless_tabs_outlive_a_desktop_attaching_with_its_own_scope() {
     let own = attached.execute_command(command).await.unwrap();
     assert_eq!(own.value.unwrap()["browserId"], tab.browser_id.as_str());
 
-    headless.close_tab(&tab.browser_id).unwrap();
+    headless.close_tab(&tab.browser_id).await.unwrap();
     assert_eq!(*engine.closed.lock(), [engine.last_tab()]);
     assert_eq!(lease.sockets(), 0);
     let listed = attached.list_sessions(&desktop_scope).await.unwrap();

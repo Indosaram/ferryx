@@ -2122,12 +2122,15 @@ mod tests {
         ));
         let wire = match &events[1] {
             ProviderEvent::Part(PartDraft { payload, .. }) => {
-                serde_json::to_string(payload).unwrap()
+                serde_json::to_value(payload).unwrap()
             }
             _ => unreachable!(),
         };
-        assert!(
-            !wire.contains("\"diff\""),
+        // Only the empty compat `diff` every entry carries for older clients (see
+        // `FileChangeEntry`'s Serialize); never the edit's text.
+        assert_eq!(
+            wire["changes"],
+            json!([{"path": "/tmp/a.rs", "kind": "update", "diff": ""}]),
             "an edit carries no diff text: {wire}"
         );
 

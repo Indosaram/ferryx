@@ -219,6 +219,18 @@ struct Shared {
 }
 
 impl Shared {
+    /// Runs one synchronous engine call on a blocking thread: the engine's calls cross into
+    /// the browser process and must not stall an async worker.
+    async fn on_engine<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&dyn HeadlessEngine) -> Result<T, RemoteBrowserError> + Send + 'static,
+    ) -> Result<T, RemoteBrowserError> {
+        let engine = Arc::clone(&self.engine);
+        crate::ipc::run_blocking(move || Ok(call(engine.as_ref())))
+            .await
+            .unwrap_or_else(|error| Err(RemoteBrowserError::ExecutionFailed(error.message)))
+    }
+
     fn events(self: &Arc<Self>) -> TabEvents {
         let shared: Weak<Self> = Arc::downgrade(self);
         Arc::new(move |event: HeadlessTabEvent| {
@@ -431,7 +443,14 @@ impl HeadlessBrowserBackend {
         .unwrap_or_else(|error| Err(RemoteBrowserError::ExecutionFailed(error.message)));
         if let Err(error) = opened {
             // The engine may have created its side of the tab before the failure: close it too.
-            self.shared.engine.close(&tab);
+            let closing = tab.clone();
+            let _ = self
+                .shared
+                .on_engine(move |engine| {
+                    engine.close(&closing);
+                    Ok(())
+                })
+                .await;
             self.shared.forget(&tab);
             return Err(error);
         }
@@ -449,12 +468,20 @@ impl HeadlessBrowserBackend {
 
     /// Closes a headless tab this backend owns and lets go of its awake lease. Any other id,
     /// a desktop tab's included, is [`RemoteBrowserError::NotFound`].
-    pub fn close_tab(&self, browser_id: &str) -> Result<(), RemoteBrowserError> {
+    pub async fn close_tab(&self, browser_id: &str) -> Result<(), RemoteBrowserError> {
         let tab = is_headless_browser_id(browser_id)
             .then(|| self.shared.tab_of(browser_id))
             .flatten()
             .ok_or_else(|| RemoteBrowserError::NotFound(browser_id.to_string()))?;
-        self.shared.engine.close(&tab);
+        let closing = tab.clone();
+        // A close the blocking pool could not run still forgets the tab: the id is gone either way.
+        let _ = self
+            .shared
+            .on_engine(move |engine| {
+                engine.close(&closing);
+                Ok(())
+            })
+            .await;
         self.shared.forget(&tab);
         Ok(())
     }
@@ -670,7 +697,9 @@ impl Shared {
                     .manager
                     .update_url_with_context(browser_id, url, BrowserSecurityContext::Remote)
                     .map_err(manager_error)?;
-                self.engine.navigate(tab, &url)?;
+                let target = tab.to_owned();
+                self.on_engine(move |engine| engine.navigate(&target, &url))
+                    .await?;
                 let state = self.manager.get_state(browser_id).map_err(manager_error)?;
                 done(Some(serde_json::json!({
                     "browserId": state.browser_id,
@@ -683,14 +712,17 @@ impl Shared {
                 self.manager
                     .begin_history_navigation(browser_id, forward)
                     .map_err(manager_error)?;
-                self.engine.history(tab, forward)?;
+                let target = tab.to_owned();
+                self.on_engine(move |engine| engine.history(&target, forward))
+                    .await?;
                 done(None)
             }
             "reload" => {
                 self.manager
                     .begin_reload(browser_id)
                     .map_err(manager_error)?;
-                self.engine.reload(tab)?;
+                let target = tab.to_owned();
+                self.on_engine(move |engine| engine.reload(&target)).await?;
                 done(None)
             }
             "snapshot" => {
