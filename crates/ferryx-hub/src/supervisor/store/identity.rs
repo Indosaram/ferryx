@@ -274,6 +274,100 @@ pub async fn provision_identity(
     Ok(identity)
 }
 
+/// `name` as an SQL identifier.
+fn quoted_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Moves this installation's one owner identity from `local:<account>` to the Slack owner
+/// `slack:<team>:<user>` once the hub knows both halves, and returns the moved identity.
+///
+/// Setup creates `local:<account>` while it does not know the Slack owner, and the identity is
+/// never created twice, so without this the owner's Slack messages never match a supervisor
+/// owner and are refused (`SUPERVISOR_NOT_SET_UP`) for good. The identity keeps its
+/// `supervisor_id`, so goals, projects and memory stay with it; only the principal text moves,
+/// in every table that carries an `owner_principal` column, in one write transaction.
+///
+/// Writes nothing and returns `None` unless the installation has exactly one identity, that
+/// identity is a `local:` one, and both `slack_team` and `slack_user` are known. A second run,
+/// an existing Slack identity, or any other owner is left as it is.
+pub async fn rekey_local_owner(
+    pool: &SqlitePool,
+    slack_team: Option<&str>,
+    slack_user: Option<&str>,
+) -> Result<Option<SupervisorIdentity>, SupervisorError> {
+    use crate::supervisor::setup::{slack_owner_principal, LOCAL_OWNER_PREFIX};
+    let Some(principal) = slack_owner_principal(slack_team, slack_user) else {
+        return Ok(None);
+    };
+    let mut tx = pool.begin_write().await?;
+    let owners: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT supervisor_id, owner_principal, memory_name, created_at
+         FROM supervisor_identity LIMIT 2",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let [(supervisor_id, previous, memory_name, created_at)] = owners.as_slice() else {
+        return Ok(None);
+    };
+    if !previous.starts_with(LOCAL_OWNER_PREFIX) {
+        return Ok(None);
+    }
+    // (supervisor_id, owner_principal) is the parent key of composite foreign keys (goals,
+    // requests, channel bindings, questions): parent and children move in this transaction,
+    // so the check runs at commit. The pragma ends with the transaction.
+    sqlx::query("PRAGMA defer_foreign_keys = ON")
+        .execute(&mut *tx)
+        .await?;
+    // Every table naming the owner, read from the schema so a table added later moves too.
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) c
+          WHERE m.type = 'table' AND c.name = 'owner_principal' ORDER BY m.name",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    // A trigger on those tables guards state transitions (a terminal goal needs a terminal
+    // lane, migration 0067) and fires on any UPDATE of the row. A principal move is no
+    // transition, and an old terminal goal whose lane the owner later reopened would make it
+    // abort the move on every start. The triggers are dropped and recreated verbatim inside
+    // this transaction, so no other writer ever sees the schema without them.
+    let triggers: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, sql FROM sqlite_master
+          WHERE type = 'trigger' AND sql IS NOT NULL
+            AND tbl_name IN (SELECT value FROM json_each(?))
+          ORDER BY name",
+    )
+    .bind(serde_json::json!(tables).to_string())
+    .fetch_all(&mut *tx)
+    .await?;
+    for (name, _) in &triggers {
+        sqlx::raw_sql(&format!("DROP TRIGGER {}", quoted_identifier(name)))
+            .execute(&mut *tx)
+            .await?;
+    }
+    for table in &tables {
+        sqlx::query(&format!(
+            "UPDATE {} SET owner_principal = ? WHERE owner_principal = ?",
+            quoted_identifier(table)
+        ))
+        .bind(&principal)
+        .bind(previous)
+        .execute(&mut *tx)
+        .await?;
+    }
+    for (_, sql) in &triggers {
+        sqlx::raw_sql(sql).execute(&mut *tx).await?;
+    }
+    let identity = SupervisorIdentity {
+        supervisor_id: supervisor_id.clone(),
+        owner_principal: principal,
+        memory_name: memory_name.clone(),
+        created_at: created_at.clone(),
+    };
+    tx.commit().await?;
+    Ok(Some(identity))
+}
+
 /// Sets up this installation's supervisor in one write transaction: its one owner identity,
 /// the project for `repo_identity` and the project's mapping on `host_id`. Re-running it with
 /// the same arguments changes nothing and returns the same ids.

@@ -621,6 +621,12 @@ pub(super) async fn spawn_generation(
     tasks.push(tokio::spawn(setup::ensure_runtime_on_start(
         launch.hub.pool.clone(),
     )));
+    // An installation set up before the hub knew its Slack owner moves its local owner identity
+    // to the Slack owner, so the owner's Slack messages reach the supervisor after an upgrade.
+    tasks.push(tokio::spawn(setup::rekey_owner_on_start(
+        launch.hub.pool.clone(),
+        launch.config.owner_slack_id.clone(),
+    )));
     // from_env reads the hub env file: off the async runtime threads.
     let mhc_config = match tokio::task::spawn_blocking(
         ferryx_hub::meta::mhc_profile::MhcProfileConfig::from_env,
