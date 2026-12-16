@@ -16,6 +16,16 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+/**
+ * Index of the first differing byte, or -1 when `a` and `b` are equal. `toEqual` walks a typed
+ * array element by element through its generic equality, which costs seconds at 1 MiB.
+ */
+function firstDifference(a: Uint8Array, b: Uint8Array): number {
+  if (a.length !== b.length) return Math.min(a.length, b.length);
+  for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return i;
+  return -1;
+}
+
 function pattern(length: number): Uint8Array {
   const bytes = new Uint8Array(length);
   for (let i = 0; i < length; i += 1) bytes[i] = (i * 31 + 7) & 0xff;
@@ -152,7 +162,7 @@ describe("tunnel carriers", () => {
       expect(rest).toHaveLength(0);
     }
     expect(peer.plaintext[0]).toHaveLength(MAX_ATTACH_FRAME);
-    expect(concatAll(peer.plaintext)).toEqual(payload);
+    expect(firstDifference(concatAll(peer.plaintext), payload)).toBe(-1);
     tunnel.close();
   });
 
@@ -183,7 +193,7 @@ describe("tunnel carriers", () => {
     await peer.until((received) => received.reduce((total, bytes) => total + bytes.length, 0) === upstream.length);
     expect(channel.sent.length).toBeGreaterThan(64);
     expect(Math.max(...channel.sent.map((message) => message.length))).toBeLessThanOrEqual(DATA_CHANNEL_CHUNK_BYTES);
-    expect(concatAll(peer.plaintext)).toEqual(upstream);
+    expect(firstDifference(concatAll(peer.plaintext), upstream)).toBe(-1);
 
     // Host to client: 1 MiB in host-sized frames, cut into 16 KiB messages, reads back intact.
     const downstream = pattern(1024 * 1024).reverse();
@@ -202,7 +212,7 @@ describe("tunnel carriers", () => {
       received.push(chunk);
       total += chunk.length;
     }
-    expect(concatAll(received)).toEqual(downstream);
+    expect(firstDifference(concatAll(received), downstream)).toBe(-1);
 
     // Backpressure: above the high-water mark a write waits for `bufferedamountlow`.
     channel.bufferedAmount = DATA_CHANNEL_HIGH_WATER_BYTES + 1;
