@@ -724,12 +724,19 @@ impl Operation {
                 r.e2e_only = true;
                 // A send runs the holder's harness turn (up to 600 s) before it answers.
                 r.budget_secs = Some(660);
+                // A sent turn answers with up to 8 recalled memories of up to
+                // `MEMORY_CONTENT_MAX_BYTES` each beside the reply and its user turn, past the
+                // 64 KiB machine JSON default; the supervisor read cap holds several times that.
+                r.response_limit = m::SUPERVISOR_READ_JSON_MAX_BYTES;
             }
             Self::SupervisorPeerMemorySync { .. } => {
                 path = "supervisor/peer/memory-sync";
                 r.capability =
                     Some(crate::remote::server::supervisor_api::SUPERVISOR_MEMORY_SYNC_CAPABILITY);
                 r.e2e_only = true;
+                // Each direction carries one exchange page (`EXCHANGE_PAGE_BYTES`) plus its
+                // envelope: the bound the holder's route takes its body with.
+                r.response_limit = ferryx_hub::sync::EXCHANGE_BODY_MAX;
             }
             Self::Directories {
                 path: p,
@@ -1205,10 +1212,13 @@ impl Operation {
             }
             _ => {}
         }
-        if r.body
-            .as_ref()
-            .is_some_and(|b| b.len() > m::MACHINE_JSON_MAX_BYTES)
-        {
+        // A memory exchange pushes one page, which the holder's route accepts up to
+        // `EXCHANGE_BODY_MAX`; every other body stays within the machine JSON bound.
+        let request_limit = match self {
+            Self::SupervisorPeerMemorySync { .. } => ferryx_hub::sync::EXCHANGE_BODY_MAX,
+            _ => m::MACHINE_JSON_MAX_BYTES,
+        };
+        if r.body.as_ref().is_some_and(|b| b.len() > request_limit) {
             return Err(ClientError::local("PAYLOAD_TOO_LARGE"));
         }
         r.idempotent = r.method == Method::GET
