@@ -59,9 +59,56 @@ supply a `Mailer` behind whatever provider you choose. When delivery fails, the 
 | `POST` | `/api/account/v1/machines/enroll/challenge` | `{"machineId": "..."}`. Returns a nonce to sign. |
 | `POST` | `/api/account/v1/machines/enroll` | Signed with the machine's existing Ed25519 key. Consumes the enrollment code. |
 | `POST` | `/api/account/v1/machines/{machineRecordId}/grants` | Bearer-authenticated. Returns a one-time pairing capability, never a device token. |
+| `GET` | `/api/account/v1/sidebar?afterRevision=<n>` | Bearer-authenticated. The account's sidebar document, see below. |
+| `PUT` | `/api/account/v1/sidebar` | Bearer-authenticated. Compare-and-set write of the sidebar document. |
 
 The service stores only hashes of login codes, pairing capabilities, and session bearers. Machine
 private keys never reach it.
+
+## Sidebar document
+
+Each account has one sidebar document that every signed-in desktop reads, so all of them list the
+same projects in the same order with the same collapsed groups:
+
+```json
+{
+  "schemaVersion": 1,
+  "projects": [
+    { "key": "<machineId>/<workspaceId>", "machineId": "...", "workspaceId": "...",
+      "label": "...", "remoteHash": "<optional sha256 hex of the normalized git remote>" }
+  ],
+  "collapsedKeys": ["<key>"],
+  "showWorktrees": null,
+  "importedMachines": ["<machineId>"]
+}
+```
+
+The document names a project only by the owning machine's id and that machine's own workspace id.
+It never carries a local path or a git remote URL, and unknown fields are refused. Ids follow the
+workspace registry rule (nonempty, no `/`, `\`, `~`, whitespace, control characters or leading `-`,
+at most 1024 bytes); Unicode letters are allowed. At most 400 projects, labels at most 200 bytes,
+`remoteHash` exactly 64 lowercase hex characters, unique keys, and `collapsedKeys` must name listed
+projects. A violation answers `400 INVALID_SIDEBAR` (`400 BAD_REQUEST` for malformed JSON or an
+unknown field).
+
+- `PUT` takes `{"expectedRevision": n, "machineId": "...", "document": {...}}`. The first write
+  uses `expectedRevision: 0` and stores revision 1. A wrong revision answers
+  `409 SIDEBAR_CONFLICT` with the stored `{revision, document}` in `details.current`. A body over
+  64 KiB answers `413 SIDEBAR_TOO_LARGE`.
+- `GET` without `afterRevision` answers `{revision, document}` at once, or
+  `{"revision": 0, "document": null}` before the first write. With `afterRevision=<n>` it answers
+  at once when the stored revision differs from `n`; otherwise it waits up to 25 s for a write and
+  then answers `200 {"unchanged": true, "revision": n}`. It never answers `304`, and every answer
+  carries `Cache-Control: no-store`, because the hosted relay sits behind Cloudflare. Deleting the
+  account ends a waiting `GET`.
+- On a read-only standby `PUT` answers `503 ACCOUNT_STORE_READ_ONLY`. A waiting `GET` re-reads
+  the replica every 5 s and answers as soon as its revision moves. A standby replica restored
+  before schema v6 answers `503 SIDEBAR_UNAVAILABLE`.
+
+The standalone `ferryx-account` binary has no CORS layer, so a browser or desktop webview on
+another origin cannot call it directly. The relay embeds the same router behind its CORS
+middleware (`relay_cors_middleware` in `src-tauri/src/remote/relay_server.rs`), which is how the
+desktop app reaches it on `relay.ferryx.dev`.
 
 ## Enrolling a machine
 
