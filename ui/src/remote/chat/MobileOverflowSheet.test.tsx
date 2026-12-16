@@ -148,5 +148,19 @@ describe("MobileOverflowSheet", () => {
     expect(screen.getByTestId("overflow-action-git-commit")).toHaveTextContent("Commit");
     expect(screen.getByTestId("overflow-action-git-push")).toHaveTextContent("Push");
   });
+
+  it("offers Appearance and Chat preferences, which no longer crowd the phone top bar", () => {
+    const onOpenAppearance = vi.fn();
+    const onOpenChatPreferences = vi.fn();
+    const onOpenChange = vi.fn();
+    render(
+      <MobileOverflowSheet open onOpenChange={onOpenChange} onOpenAppearance={onOpenAppearance} onOpenChatPreferences={onOpenChatPreferences} />,
+    );
+    fireEvent.click(screen.getByTestId("overflow-action-appearance"));
+    fireEvent.click(screen.getByTestId("overflow-action-chat-preferences"));
+    expect(onOpenAppearance).toHaveBeenCalledTimes(1);
+    expect(onOpenChatPreferences).toHaveBeenCalledTimes(1);
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
 });
 

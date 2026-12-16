@@ -8417,8 +8417,15 @@ export const RemoteHostConnection: React.FC<{
           onBack={phoneHome ? phoneNav.back : undefined}
         />
           </div>
-          <RemoteAppearanceButton open={appearanceOpen} onOpen={() => setAppearanceOpen(true)} />
-        <button type="button" onClick={() => setChatPreferencesOpen(true)} className="min-h-11 shrink-0 rounded px-2 text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">Chat preferences</button>
+          {/* The phone row has no room beside the top bar's own actions (at 390px they pushed the view
+              switch and More actions out of reach); these live in the overflow sheet instead, and stay
+              here only while the top bar hides its controls. */}
+          {accountPreselection ? (
+            <>
+              <RemoteAppearanceButton open={appearanceOpen} onOpen={() => setAppearanceOpen(true)} />
+              <button type="button" onClick={() => setChatPreferencesOpen(true)} className="min-h-11 shrink-0 rounded px-2 text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">Chat preferences</button>
+            </>
+          ) : null}
         </div>
       )}
       {phoneHome && sessionSupervision && activeMachineId ? (
@@ -8973,6 +8980,8 @@ export const RemoteHostConnection: React.FC<{
         mailReconnecting={mailReconnecting}
         onOpenPhoneAlerts={token && phoneAlertsSupported ? () => setPhoneAlertsOpen(true) : undefined}
         onOpenPreview={token ? () => setPreviewOpen(true) : undefined}
+        onOpenAppearance={() => setAppearanceOpen(true)}
+        onOpenChatPreferences={() => setChatPreferencesOpen(true)}
         onGitAction={canRunGitActions ? setGitAction : undefined}
         onSignOut={isAccountMode ? handleSignOut : undefined}
         connectionLabel={

@@ -10,6 +10,8 @@ import {
   Globe,
   LogOut,
   Mail,
+  MessageSquare,
+  Palette,
   Plus,
   Server,
 } from "lucide-react";
@@ -45,6 +47,10 @@ export interface MobileOverflowSheetProps {
   onOpenPhoneAlerts?: () => void;
   /** Opens the dev-server preview of the connected computer. */
   onOpenPreview?: () => void;
+  /** Opens the appearance (theme) sheet. */
+  onOpenAppearance?: () => void;
+  /** Opens the chat preferences sheet. */
+  onOpenChatPreferences?: () => void;
   /** Starts a confirmed git write (commit, push, PR create, squash merge, Land) on the current worktree. */
   onGitAction?: (action: GitLandingAction) => void;
   onSignOut?: () => void;
@@ -65,6 +71,8 @@ export function MobileOverflowSheet({
   mailReconnecting = false,
   onOpenPhoneAlerts,
   onOpenPreview,
+  onOpenAppearance,
+  onOpenChatPreferences,
   onGitAction,
   onSignOut,
   connectionLabel,
@@ -176,6 +184,30 @@ export function MobileOverflowSheet({
             changeOpen(false);
           }}
           testId="overflow-action-preview"
+        />
+      ) : null}
+
+      {onOpenAppearance ? (
+        <MobileSheetItem
+          icon={Palette}
+          label="Appearance"
+          onSelect={() => {
+            onOpenAppearance();
+            changeOpen(false);
+          }}
+          testId="overflow-action-appearance"
+        />
+      ) : null}
+
+      {onOpenChatPreferences ? (
+        <MobileSheetItem
+          icon={MessageSquare}
+          label="Chat preferences"
+          onSelect={() => {
+            onOpenChatPreferences();
+            changeOpen(false);
+          }}
+          testId="overflow-action-chat-preferences"
         />
       ) : null}
 
