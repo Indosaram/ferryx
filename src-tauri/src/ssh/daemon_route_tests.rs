@@ -372,6 +372,23 @@ fn live_host(alias_var: &str) -> SshHost {
 #[ignore = "requires FERRYX_SSH_INSTALL_QA_HOST (a disposable target without Ferryx), FERRYX_SSH_INSTALL_QA_REPO and FERRYX_ORIGIN"]
 async fn live_route_installs_ferryx_and_opens_a_session() {
     let host = live_host("FERRYX_SSH_INSTALL_QA_HOST");
+    // A pane's SSH host is a saved host: paired operations find their SSH forward through the
+    // daemon's host store. Only an isolated data dir is written.
+    assert!(
+        std::env::var_os("FERRYX_DATA_DIR").is_some(),
+        "set FERRYX_DATA_DIR to a scratch dir: this test writes its SSH host store"
+    );
+    let store = crate::daemon::server::daemon_ssh_store_path();
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    std::fs::write(
+        &store,
+        serde_json::to_vec(&crate::ipc::ssh::SshHostStore {
+            hosts: vec![host.clone()],
+            tombstones: Vec::new(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
     let before = crate::ssh::daemon_probe::probe(&host).await.expect("probe");
     assert!(matches!(before, DaemonProbe::NotInstalled), "{before:?}");
     println!("QA_PROBE_BEFORE={before:?}");
