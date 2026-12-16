@@ -98,6 +98,14 @@ desktop installs its own version without an account: it runs the public `install
 `install`, `service` or `verify`. `FERRYX_ORIGIN` in the desktop daemon's environment overrides
 the download origin (https, or http on loopback).
 
+The desktop then asks the target's daemon for an SSH login grant and attaches through the
+forwarded `gatewayPort`. A freshly installed daemon has remote access `Off`; for the grant it
+starts only the gateway's loopback listener (`127.0.0.1:<gatewayPort>`, never another address)
+without changing or saving the mode, so Settings still shows `Off` and the listener is not
+started again when the daemon restarts until the next grant. Turning on a mode, or `Off`,
+replaces or stops that listener. When the saved mode is LocalNetwork, Tailscale or Relay and its
+gateway is not listening, the grant fails with `REMOTE_GATEWAY_OFF`.
+
 On the other machine, pin those values:
 
 ```

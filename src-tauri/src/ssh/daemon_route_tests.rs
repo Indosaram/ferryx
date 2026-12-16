@@ -404,8 +404,55 @@ async fn live_route_installs_ferryx_and_opens_a_session() {
     .await
     .expect("session opens on the installed daemon");
     println!("QA_SESSION_OK session_id={}", session.target.session_id);
+    let output = live_shell_round_trip(&service, &view, &session.target).await;
+    println!("QA_SHELL_OUTPUT_OK bytes={}", output.len());
     close_session(&service, &view, &session.target).await;
     assert_eq!(install_progress(&host.id), None);
+}
+
+/// Attaches to the target session the way a pane does, types a command and returns the output
+/// once the command's computed result appears (the typed text alone does not contain it).
+async fn live_shell_round_trip(
+    service: &PairedHostService,
+    view: &HostView,
+    target: &crate::remote::machine_protocol::RemoteTerminalTarget,
+) -> String {
+    use crate::terminal::paired_daemon::{Descriptor, Proxy};
+    let hub = Arc::new(crate::terminal::output_hub::TerminalOutputHub::default());
+    let id = crate::remote::machine_protocol::proxy_backend_id(&view.host_id, target).unwrap();
+    let mut output = hub.register_session(&id);
+    let mut proxy = Proxy::new(
+        Descriptor {
+            host_id: view.host_id.clone(),
+            generation: view.generation,
+            target: target.clone(),
+            after_sequence: None,
+        },
+        Arc::clone(&hub),
+    )
+    .expect("proxy");
+    proxy
+        .reattach(&crate::paired_host::client::MachineClient::new(), service)
+        .await
+        .expect("the pane attaches through the daemon route");
+    let generation = proxy.controller().expect("attached as controller");
+    proxy
+        .write(generation, b"echo FERRYX_QA_$((6*7))_DONE\n")
+        .await
+        .expect("input reaches the target shell");
+    let mut seen = String::new();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !seen.contains("FERRYX_QA_42_DONE") {
+            proxy.receive().await.expect("output stream");
+            while let Ok(chunk) = output.try_recv() {
+                seen.push_str(&String::from_utf8_lossy(&chunk.bytes));
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("shell output never showed the command's result: {seen:?}"));
+    proxy.detach().await.expect("detach");
+    seen
 }
 
 /// QA for todo 5: a target with neither curl nor wget on its PATH fails at the download stage.

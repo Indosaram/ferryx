@@ -14543,6 +14543,8 @@ pub struct RemoteServerHandle {
     /// leaves a newer owner's in place.
     published_pairing: Option<(Arc<RemoteGatewayState>, u64)>,
     pub gate_status: DirectGatewayGateStatus,
+    /// Resolves once the loopback listener socket is closed (see [`ListenerReleased`]).
+    listener_released: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl RemoteServerHandle {
@@ -14637,17 +14639,47 @@ impl RemoteServerHandle {
         }
         task
     }
+
+    /// [`Self::stop`], then waits until the loopback listener socket is closed so its port can
+    /// be bound again at once. Connections already accepted may still be draining.
+    pub async fn stop_and_release(mut self) {
+        let released = self.listener_released.take();
+        self.stop();
+        if let Some(released) = released {
+            let _ = released.await;
+        }
+    }
+}
+
+/// Owned by a listener's tap closure, so it is dropped, and signals, exactly when axum drops
+/// the listener after a shutdown signal.
+struct ListenerReleased(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl Drop for ListenerReleased {
+    fn drop(&mut self) {
+        if let Some(released) = self.0.take() {
+            let _ = released.send(());
+        }
+    }
 }
 
 /// Binds a single listener and spawns the axum server loop on it, wiring the
 /// shutdown receiver and `is_running`/`bound_address` bookkeeping. Returns
-/// the bound local address and a shutdown sender for the caller to hold.
+/// the bound local address, a shutdown sender for the caller to hold, and a
+/// receiver that resolves once the listener socket is closed.
 async fn bind_and_serve(
     bind_addr: SocketAddr,
     state: Arc<RemoteGatewayState>,
     router: Router,
     track_bound_address: bool,
-) -> Result<(SocketAddr, tokio::sync::oneshot::Sender<()>), String> {
+) -> Result<
+    (
+        SocketAddr,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ),
+    String,
+> {
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
         .map_err(|e| format!("Failed to bind to {bind_addr}: {e}"))?;
@@ -14658,12 +14690,19 @@ async fn bind_and_serve(
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
-    if track_bound_address {
+    let epoch = track_bound_address.then(|| {
         *state.bound_address.write() = Some(local_addr.to_string());
-    }
+        state
+            .primary_listener_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    });
 
+    let (released_tx, released_rx) = tokio::sync::oneshot::channel::<()>();
+    let released = ListenerReleased(Some(released_tx));
     // Nagle off: terminal echoes and other small frames must not wait on delayed ACKs.
-    let listener = axum::serve::ListenerExt::tap_io(listener, |tcp| {
+    let listener = axum::serve::ListenerExt::tap_io(listener, move |tcp| {
+        let _owned = &released;
         let _ = tcp.set_nodelay(true);
     });
 
@@ -14680,7 +14719,12 @@ async fn bind_and_serve(
         .await
         .ok();
 
-        if track_bound_address {
+        if epoch.is_some_and(|epoch| {
+            state_clone
+                .primary_listener_epoch
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == epoch
+        }) {
             *state_clone.is_running.write() = false;
             *state_clone.bound_address.write() = None;
             // The gateway is no longer serving, so it must stop advertising itself: a stale
@@ -14690,7 +14734,7 @@ async fn bind_and_serve(
         }
     });
 
-    Ok((local_addr, shutdown_tx))
+    Ok((local_addr, shutdown_tx, released_rx))
 }
 
 /// Starts the remote gateway HTTP/WebSocket server.
@@ -14732,9 +14776,43 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
     resolver: Arc<dyn crate::remote::state::InterfaceResolver>,
     allow_insecure_direct: bool,
 ) -> Result<(RemoteServerHandle, SocketAddr), String> {
-    let config = state.config.read().clone();
-    if config.mode == RemoteNetworkMode::Off {
-        return Err("Remote gateway is OFF".into());
+    start_remote_server_inner(state, resolver, allow_insecure_direct, None).await
+}
+
+/// Starts only the baseline loopback listener on `port` while the saved mode stays `Off`, for a
+/// grant to a caller that reaches it through an SSH forward. No external interface, no relay;
+/// the saved config is neither read for a mode nor changed.
+pub async fn start_loopback_only_remote_server(
+    state: Arc<RemoteGatewayState>,
+    port: u16,
+) -> Result<(RemoteServerHandle, SocketAddr), String> {
+    start_remote_server_inner(
+        state,
+        Arc::new(crate::remote::state::SystemInterfaceResolver),
+        false,
+        Some(port),
+    )
+    .await
+}
+
+/// `loopback_only_port`: [`start_loopback_only_remote_server`]; `None` serves the saved mode.
+async fn start_remote_server_inner(
+    state: Arc<RemoteGatewayState>,
+    resolver: Arc<dyn crate::remote::state::InterfaceResolver>,
+    allow_insecure_direct: bool,
+    loopback_only_port: Option<u16>,
+) -> Result<(RemoteServerHandle, SocketAddr), String> {
+    let mut config = state.config.read().clone();
+    match loopback_only_port {
+        Some(port) => {
+            config.mode = RemoteNetworkMode::Off;
+            config.relay_url = None;
+            config.port = port;
+        }
+        None if config.mode == RemoteNetworkMode::Off => {
+            return Err("Remote gateway is OFF".into());
+        }
+        None => {}
     }
 
     let relay_url = config
@@ -14776,7 +14854,7 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
     reference_chat_sweep_recorded_staging(&state);
     ensure_web_login_service().await;
     let router = create_remote_router(Arc::clone(&state));
-    let (primary_local_addr, shutdown_tx) =
+    let (primary_local_addr, shutdown_tx, listener_released) =
         bind_and_serve(loopback_addr, Arc::clone(&state), router, true).await?;
 
     *state.is_running.write() = true;
@@ -14800,7 +14878,11 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
     // Resolution or bind failures abort startup and tear down the loopback
     // listener that was already bound above, rather than ever widening the
     // bind to 0.0.0.0 as a fallback.
-    let resolved = resolver.resolve(config.mode);
+    let resolved = if loopback_only_port.is_some() {
+        Ok(None)
+    } else {
+        resolver.resolve(config.mode)
+    };
     let mut gate_status = DirectGatewayGateStatus::LoopbackOnly;
     match resolved {
         // The baseline loopback listener already covers loopback addresses;
@@ -14854,7 +14936,7 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
                 let extra_bind_addr = external_listener_bind_addr(extra_addr);
                 match bind_and_serve(extra_bind_addr, Arc::clone(&state), extra_router, false).await
                 {
-                    Ok((_extra_local_addr, extra_shutdown_tx)) => {
+                    Ok((_extra_local_addr, extra_shutdown_tx, _)) => {
                         extra_shutdown_txs.push(extra_shutdown_tx);
                     }
                     Err(err) => {
@@ -14964,6 +15046,7 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
             published_pairing,
             _extra_shutdown_txs: extra_shutdown_txs,
             gate_status,
+            listener_released: Some(listener_released),
         },
         primary_local_addr,
     ))
@@ -19150,6 +19233,7 @@ mod tests {
         // 3. First registration via replace_relay publishes coordinator and spawns task.
         let (shutdown_tx, _) = tokio::sync::oneshot::channel();
         let mut handle = RemoteServerHandle {
+            listener_released: None,
             shutdown_tx,
             relay_task: None,
             _extra_shutdown_txs: Vec::new(),
@@ -19242,6 +19326,7 @@ mod tests {
         // 7. Stale epoch isolation: a retired predecessor handle cannot clear newer state.
         let (stale_shutdown_tx, _) = tokio::sync::oneshot::channel();
         let stale_handle = RemoteServerHandle {
+            listener_released: None,
             shutdown_tx: stale_shutdown_tx,
             relay_task: None,
             _extra_shutdown_txs: Vec::new(),
@@ -19416,6 +19501,7 @@ mod tests {
 
         let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
         let handle = RemoteServerHandle {
+            listener_released: None,
             shutdown_tx,
             relay_task: Some(initial_task),
             _extra_shutdown_txs: Vec::new(),
@@ -19626,6 +19712,7 @@ mod tests {
         });
 
         let mut handle = RemoteServerHandle {
+            listener_released: None,
             shutdown_tx,
             relay_task: Some(initial_task),
             _extra_shutdown_txs: Vec::new(),

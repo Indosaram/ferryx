@@ -24,7 +24,9 @@ use crate::daemon::protocol::{
     DAEMON_PROTOCOL_VERSION,
 };
 use crate::remote::auth::DevicePermission;
-use crate::remote::server::{start_remote_server, RemoteServerHandle};
+use crate::remote::server::{
+    start_loopback_only_remote_server, start_remote_server, RemoteServerHandle,
+};
 use crate::remote::state::{
     RemoteGatewayConfig, RemoteGatewayState, RemoteNetworkMode, REMOTE_GATEWAY_PORT,
 };
@@ -14158,23 +14160,37 @@ impl DaemonServer {
     }
 
     /// `RemoteIssueSshGrant` on the owner socket. The caller reaches the gateway through an SSH
-    /// forward to its loopback port, so the grant is refused while the gateway is not listening
-    /// rather than turning relay mode on the way machine pairing codes do.
+    /// forward to its loopback port. While remote access is `Off` and nothing is listening, the
+    /// gateway's loopback listener (127.0.0.1 only, the listener every mode binds) is started for
+    /// the grant; the saved mode stays `Off`, so it is not restarted with the next daemon, and a
+    /// later `configure_gateway` replaces or stops it. A LocalNetwork, Tailscale or Relay
+    /// gateway that is down is refused with `REMOTE_GATEWAY_OFF` rather than restarted here.
     async fn issue_ssh_login_grant(&self, attach_public_key: String) -> DaemonResponse {
-        let gateway_port = self
-            .remote_state
-            .bound_address
-            .read()
-            .as_deref()
-            .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
-            .map(|address| address.port());
-        let Some(gateway_port) = gateway_port.filter(|_| *self.remote_state.is_running.read())
-        else {
-            return DaemonResponse::Error {
-                message: "The remote gateway is not listening on this machine".into(),
-                code: Some("REMOTE_GATEWAY_OFF".into()),
+        match effective_gateway_port() {
+            Ok(port) => self.issue_ssh_login_grant_on(attach_public_key, port).await,
+            Err(message) => DaemonResponse::Error {
+                message,
+                code: Some("SSH_GRANT_FAILED".into()),
                 details: None,
-            };
+            },
+        }
+    }
+
+    /// [`Self::issue_ssh_login_grant`] with the port an `Off` gateway's loopback listener binds.
+    async fn issue_ssh_login_grant_on(
+        &self,
+        attach_public_key: String,
+        loopback_port: u16,
+    ) -> DaemonResponse {
+        let gateway_port = match self.ensure_grant_gateway(loopback_port).await {
+            Ok(port) => port,
+            Err((code, message)) => {
+                return DaemonResponse::Error {
+                    message,
+                    code: Some(code.into()),
+                    details: None,
+                }
+            }
         };
         let auth_manager = Arc::clone(&self.remote_state.auth_manager);
         let issued = crate::ipc::run_blocking(move || {
@@ -14199,6 +14215,42 @@ impl DaemonServer {
                 details: None,
             },
         }
+    }
+
+    /// The listening gateway's port, starting the loopback-only listener when the saved mode is
+    /// `Off` (see [`Self::issue_ssh_login_grant`]).
+    async fn ensure_grant_gateway(
+        &self,
+        loopback_port: u16,
+    ) -> Result<u16, (&'static str, String)> {
+        let _configure = self.remote_configure_lock.lock().await;
+        let listening_port = || {
+            self.remote_state
+                .bound_address
+                .read()
+                .as_deref()
+                .and_then(|address| address.parse::<std::net::SocketAddr>().ok())
+                .map(|address| address.port())
+                .filter(|_| *self.remote_state.is_running.read())
+        };
+        if let Some(port) = listening_port() {
+            return Ok(port);
+        }
+        if self.remote_state.config.read().mode != RemoteNetworkMode::Off {
+            return Err((
+                "REMOTE_GATEWAY_OFF",
+                "The remote gateway is not listening on this machine".into(),
+            ));
+        }
+        let (handle, address) =
+            start_loopback_only_remote_server(Arc::clone(&self.remote_state), loopback_port)
+                .await
+                .map_err(|message| ("SSH_GRANT_FAILED", message))?;
+        if let Some(stale) = self.remote_server_handle.lock().replace(handle) {
+            stale.stop();
+        }
+        tracing::info!(%address, "started the loopback-only gateway for an SSH grant");
+        Ok(address.port())
     }
 
     pub(crate) async fn configure_gateway(
@@ -14248,7 +14300,7 @@ impl DaemonServer {
         if config.mode == RemoteNetworkMode::Off {
             let prev_handle = self.remote_server_handle.lock().take();
             if let Some(handle) = prev_handle {
-                handle.stop();
+                handle.stop_and_release().await;
             }
             *self.remote_state.config.write() = config;
             *self.remote_state.is_running.write() = false;
@@ -14259,6 +14311,16 @@ impl DaemonServer {
             return Ok(());
         }
 
+        // An `Off` gateway that is running is the loopback-only grant listener, which holds the
+        // loopback port the new mode binds: release it first.
+        if prev_config.mode == RemoteNetworkMode::Off {
+            let grant_handle = self.remote_server_handle.lock().take();
+            if let Some(handle) = grant_handle {
+                handle.stop_and_release().await;
+                *self.remote_state.is_running.write() = false;
+                *self.remote_state.bound_address.write() = None;
+            }
+        }
         let prev_running = *self.remote_state.is_running.read();
         let prev_address = self.remote_state.bound_address.read().clone();
         *self.remote_state.config.write() = config.clone();
@@ -22272,5 +22334,183 @@ mod identity_admission_tests {
             .close_session(&session_id)
             .await
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod ssh_grant_gateway_tests {
+    use super::*;
+    use crate::remote::server::{DirectGatewayGateStatus, DIRECT_GATE_TEST_MUTEX};
+    use crate::remote::state::InterfaceResolver;
+
+    fn off_server(dir: &Path) -> DaemonServer {
+        DaemonServer::new_with_paths(
+            Some(dir.join("remote-config.json")),
+            Some(dir.join("remote-auth.json")),
+        )
+    }
+
+    fn mode_config(mode: RemoteNetworkMode, port: u16) -> RemoteGatewayConfig {
+        RemoteGatewayConfig {
+            mode,
+            port,
+            allow_control: true,
+            relay_url: None,
+        }
+    }
+
+    fn bound(server: &DaemonServer) -> Option<std::net::SocketAddr> {
+        server
+            .remote_state
+            .bound_address
+            .read()
+            .as_deref()
+            .map(|address| address.parse().expect("bound address parses"))
+    }
+
+    /// Starts the grant listener on an OS-assigned port and checks it is loopback-only.
+    async fn start_grant_gateway(server: &DaemonServer) -> std::net::SocketAddr {
+        let port = server
+            .ensure_grant_gateway(0)
+            .await
+            .expect("an Off gateway starts its loopback listener for a grant");
+        let address = bound(server).expect("the grant listener records its address");
+        assert_eq!(address.port(), port);
+        assert_eq!(
+            address.ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            "the grant listener binds 127.0.0.1 only"
+        );
+        assert!(*server.remote_state.is_running.read());
+        address
+    }
+
+    #[tokio::test]
+    async fn grant_on_an_off_gateway_starts_only_the_loopback_listener() {
+        let _guard = DIRECT_GATE_TEST_MUTEX.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let server = off_server(dir.path());
+        let config_path = dir.path().join("remote-config.json");
+        let saved_config = std::fs::read(&config_path).ok();
+        assert_eq!(server.remote_state.config.read().mode, RemoteNetworkMode::Off);
+
+        let address = start_grant_gateway(&server).await;
+
+        assert_eq!(
+            server.remote_state.config.read().mode,
+            RemoteNetworkMode::Off,
+            "the saved mode stays Off"
+        );
+        assert_eq!(
+            std::fs::read(&config_path).ok(),
+            saved_config,
+            "the grant listener persists nothing"
+        );
+        assert!(matches!(
+            server
+                .remote_server_handle
+                .lock()
+                .as_ref()
+                .map(|handle| &handle.gate_status),
+            Some(DirectGatewayGateStatus::LoopbackOnly)
+        ));
+        assert!(
+            server.remote_state.published_origins.read().is_empty(),
+            "a loopback-only gateway advertises no direct origin"
+        );
+        tokio::net::TcpStream::connect(address)
+            .await
+            .expect("the grant listener accepts on loopback");
+        if let Ok(lan) = crate::remote::state::SystemInterfaceResolver.local_network_address() {
+            assert!(
+                tokio::net::TcpStream::connect((lan, address.port()))
+                    .await
+                    .is_err(),
+                "the grant listener must not accept on the non-loopback address {lan}"
+            );
+        }
+        assert_eq!(
+            server.ensure_grant_gateway(0).await,
+            Ok(address.port()),
+            "a second grant reuses the running listener"
+        );
+
+        server
+            .configure_gateway(mode_config(RemoteNetworkMode::Off, 0))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn grant_refuses_a_configured_mode_whose_gateway_is_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = off_server(dir.path());
+        for mode in [
+            RemoteNetworkMode::LocalNetwork,
+            RemoteNetworkMode::Tailscale,
+            RemoteNetworkMode::Relay,
+        ] {
+            server.remote_state.config.write().mode = mode;
+            let refused = server.ensure_grant_gateway(0).await;
+            assert!(
+                matches!(refused, Err(("REMOTE_GATEWAY_OFF", _))),
+                "{mode:?}: {refused:?}"
+            );
+            assert!(!*server.remote_state.is_running.read());
+            assert!(server.remote_server_handle.lock().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn configuring_local_network_replaces_the_grant_listener_on_its_port() {
+        let _guard = DIRECT_GATE_TEST_MUTEX.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let server = off_server(dir.path());
+        let grant = start_grant_gateway(&server).await;
+
+        server
+            .configure_gateway(mode_config(RemoteNetworkMode::LocalNetwork, grant.port()))
+            .await
+            .expect("LocalNetwork binds the port the grant listener released");
+
+        assert_eq!(
+            server.remote_state.config.read().mode,
+            RemoteNetworkMode::LocalNetwork
+        );
+        assert!(*server.remote_state.is_running.read());
+        assert_eq!(bound(&server), Some(grant));
+        let persisted = std::fs::read_to_string(dir.path().join("remote-config.json"))
+            .expect("the configured mode is persisted");
+        assert!(persisted.contains("localNetwork"), "{persisted}");
+        tokio::net::TcpStream::connect(grant)
+            .await
+            .expect("the LocalNetwork gateway serves loopback");
+
+        server
+            .configure_gateway(mode_config(RemoteNetworkMode::Off, 0))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn configuring_off_stops_the_grant_listener() {
+        let _guard = DIRECT_GATE_TEST_MUTEX.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let server = off_server(dir.path());
+        let grant = start_grant_gateway(&server).await;
+
+        server
+            .configure_gateway(mode_config(RemoteNetworkMode::Off, 0))
+            .await
+            .unwrap();
+
+        assert!(!*server.remote_state.is_running.read());
+        assert_eq!(bound(&server), None);
+        assert!(server.remote_server_handle.lock().is_none());
+        assert!(
+            tokio::net::TcpStream::connect(grant).await.is_err(),
+            "the grant listener's socket is closed"
+        );
+        assert_eq!(server.remote_state.config.read().mode, RemoteNetworkMode::Off);
     }
 }
