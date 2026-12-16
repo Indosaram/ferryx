@@ -2996,6 +2996,9 @@ impl SpawnConnectionPool {
     }
 }
 
+/// A daemon epoch and the capability set its handshake advertised.
+type EpochCapabilities = (u64, Vec<String>);
+
 #[derive(Clone)]
 pub struct DaemonClient {
     socket_path: PathBuf,
@@ -3011,7 +3014,7 @@ pub struct DaemonClient {
     /// The capability set of the daemon epoch this client last handshook with, as
     /// `(epoch, capabilities)`. A capability check answers from it without the shared
     /// `connection` lock, so a paste never queues behind an unrelated in-flight request.
-    capability_cache: Arc<parking_lot::RwLock<Option<(u64, Vec<String>)>>>,
+    capability_cache: Arc<parking_lot::RwLock<Option<EpochCapabilities>>>,
     upgrade_requested: Arc<AtomicBool>,
     /// Set when an upgrade attempt ended transiently: the latch was released, and no new attempt
     /// is admitted before this instant.
