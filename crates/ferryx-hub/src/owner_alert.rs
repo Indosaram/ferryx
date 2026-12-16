@@ -740,7 +740,7 @@ pub async fn amend_alert(
         .filter(|kept| !kept.starts_with(marker))
         .collect();
     lines.push(line);
-    let text = lines.join("\n");
+    let text = crate::outbound_redact::redact(&lines.join("\n"));
     let updated = if delivered {
         if !edit_posted(&session, channel.as_deref(), ts.as_deref(), &text).await {
             return Ok(false);

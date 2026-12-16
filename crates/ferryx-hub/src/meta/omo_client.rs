@@ -1111,6 +1111,7 @@ pub(crate) struct Lifecycle {
     pending_work: bool,
 }
 impl Lifecycle {
+    #[cfg(feature = "hub-slack")]
     pub(crate) fn unsettled(&self) -> bool {
         self.waiting_on_human_kinds
             .iter()
@@ -1326,6 +1327,7 @@ fn held() -> &'static Mutex<HeldRegistry> {
 }
 /// True while this hub still holds the thread's engine (settling its last run or waiting on
 /// background work): the session has a live owner, whatever its last lifecycle record says.
+#[cfg(feature = "hub-slack")]
 pub(crate) fn is_held(thread: &str) -> bool {
     held()
         .lock()

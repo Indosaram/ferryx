@@ -2658,7 +2658,7 @@ pub async fn queue_outcome(
     sqlx::query("INSERT INTO cron_remediation_outcomes(problem_id, job_id, message, created_at) VALUES(?,?,?,?) ON CONFLICT(problem_id, message) DO NOTHING")
         .bind(problem)
         .bind(job)
-        .bind(redact_token(&scrub(message)))
+        .bind(crate::outbound_redact::redact(&redact_token(&scrub(message))))
         .bind(now_rfc3339())
         .execute(pool)
         .await?;

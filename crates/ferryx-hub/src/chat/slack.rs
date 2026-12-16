@@ -31,7 +31,7 @@ pub fn api_base() -> String {
         .unwrap_or_else(|| "https://slack.com/api".into())
 }
 
-fn is_loopback_api(value: &str) -> bool {
+pub(super) fn is_loopback_api(value: &str) -> bool {
     let rest = value
         .strip_prefix("http://")
         .or_else(|| value.strip_prefix("https://"))
@@ -984,7 +984,7 @@ pub async fn upload_external(
             .get("upload_url")
             .and_then(Value::as_str)
             .ok_or_else(|| HubError::message("slack upload ticket has no upload_url"))?;
-        if !upload_host_allowed(upload_url) {
+        if !file_host_allowed(upload_url) {
             return Err(HubError::message(
                 "slack upload_url host is not slack or loopback",
             ));
@@ -1028,8 +1028,10 @@ pub async fn upload_external(
     slack_method("files.completeUploadExternal", body).await
 }
 
+/// Hosts a Slack file transfer (upload ticket or attachment download) may reach with the bot
+/// token: Slack's API and file hosts, or a loopback stand-in.
 #[cfg(feature = "hub-slack")]
-fn upload_host_allowed(url: &str) -> bool {
+pub(super) fn file_host_allowed(url: &str) -> bool {
     is_loopback_api(url)
         || url.starts_with("https://slack.com/")
         || url.starts_with("https://files.slack.com/")
