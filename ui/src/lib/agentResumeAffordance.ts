@@ -414,7 +414,7 @@ export type InPlaceRestartStartup = {
  * the source process is the one being replaced. The daemon admits it once that owner is closed.
  *
  * A remote pane offers this too, because the owning host runs the resume it is sent: an SSH pane
- * spawns through the remote helper with the argv plan from this same family table, and a paired
+ * spawns through the target's daemon with the argv plan from this same family table, and a paired
  * pane forwards the provider session the host itself published over agent-state. The desktop only
  * relays that session; it never claims the conversation. A paired pane is held to the host's spawn
  * admission - a family it would refuse is offered nothing, because the restart closes the live

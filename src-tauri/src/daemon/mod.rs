@@ -25,7 +25,9 @@ pub mod handover_transaction;
 pub mod handover_wire;
 // Moves every PTY a running keeper still owns into this daemon over the keeper's SCM_RIGHTS handoff,
 // then stops the keeper's job once it owns nothing. The keeper is no longer installed; this is how
-// its sessions survive it.
+// its sessions survive it. Remove keeper_adopt, keeper_client, keeper_launchd, keeper_session,
+// keeper_startup and the crates/ferryx-ptykeeper dependency in the release after
+// `remove-ssh-remote-helper`.
 #[cfg(unix)]
 pub mod keeper_adopt;
 pub mod keeper_client;

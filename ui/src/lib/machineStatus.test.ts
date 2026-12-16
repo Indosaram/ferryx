@@ -16,7 +16,7 @@ const sshHost = (over: Partial<SshHost> = {}): SshHost =>
   ({ id: "s", label: "S", hostname: "s.example", source: "manual", authMethod: "agent", ...over } as SshHost);
 const target = (over: Partial<SshTargetSummary> = {}): SshTargetSummary =>
   ({ host: sshHost({ source: "tailscale" }), reachable: true, checkedAt: 1, helper: "installed", diagnostic: null, ...over } as SshTargetSummary);
-const notInstalled = "missing" as SshTargetSummary["helper"];
+const notInstalled: SshTargetSummary["helper"] = "unknown";
 const s = (over: Partial<SshMachineStatusInput> = {}): SshMachineStatusInput =>
   ({ host: sshHost(), discoveryRefreshing: false, test: null, prepared: false, ...over });
 

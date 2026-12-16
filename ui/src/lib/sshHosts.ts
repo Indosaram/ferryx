@@ -46,7 +46,8 @@ export interface SshRemoteEnvironment {
   git: boolean;
 }
 
-export type SshHelperProbeState = "installed" | "missing" | "unknown";
+/** `ipc/ssh.rs` `TargetSetupState`: whether the target's Ferryx node is set up. */
+export type SshHelperProbeState = "installed" | "unknown";
 
 export interface SshTargetSummary {
   host: SshHost;

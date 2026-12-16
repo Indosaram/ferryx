@@ -33,10 +33,10 @@ ferryx/
 | Remote Gateway & Auth | `src-tauri/src/remote/` | Axum server, 6-digit PIN pairing, active desktop session lock |
 | Cloud Host Sandboxes | `src-tauri/src/cloud_host/` | 6 provider adapters, pinned omo bootstrap, catalog/reaper, relay slots, `ferryx-cli cloud` |
 | Terminal Output Hub & PTY | `src-tauri/src/terminal/` | `portable-pty`, per-session heap `RawLog` recovery ring (512 KiB, `ReplayGap`), `RetainedHistory`, one `ScreenMirror` |
-| PTY Keeper (macOS, legacy) | `crates/ferryx-ptykeeper/` | Serves only sessions an earlier build spawned on it; every new PTY master is opened by the daemon and moves to the successor over SCM_RIGHTS in a rolling handover. `fd-handoff-v1` lets the daemon read a keeper session directly into a shared-memory `RawLog` |
-| Remote SSH Helper | `src-tauri/src/ferryx_scope/ssh/` | One event-loop thread per helper, idle exit, `retire` and in-place `upgrade` |
+| PTY Keeper (retired) | `crates/ferryx-ptykeeper/`, `src-tauri/src/daemon/keeper_*.rs` | No longer shipped or installed. Kept only for `daemon::keeper_adopt`, which moves the PTYs a still-running keeper owns into the daemon over SCM_RIGHTS at startup, and for the `RawLog` record format |
+| SSH Remote Scope | `src-tauri/src/ferryx_scope/ssh/` | Agent hook/guard and git hook/shim staging for SSH targets, plus the drain client for helpers older builds left running; no remote helper is installed |
 | Hub Runtime | `src-tauri/src/hub_runtime.rs` | Supervisor hub; a stopped hub stays parked until `hub start` or a supervisor surface opens it |
-| CPU/Memory Perf Gate | `scripts/perf/perf-gate.mjs` | idle/busy/helper/gui scenarios, `--compare` against baselines; see `docs/perf/README.md` |
+| CPU/Memory Perf Gate | `scripts/perf/perf-gate.mjs` | idle/busy/gui scenarios, `--compare` against baselines; see `docs/perf/README.md` |
 | Native Terminal Engine | `src-tauri/src/native_terminal/` | `libghostty-vt` FFI, WGPU child view rendering across OS targets |
 | Worktree Git Management | `src-tauri/src/worktree/` | `<prefix>/<ws-id>/<slug>` branch allocation (`naming.rs`), root jail safety |
 | Native OS Notifications | `src-tauri/src/notification/` | Rodio audio cues, macOS Cocoa Dock badges, preflight checks |
@@ -78,7 +78,7 @@ ferryx/
   - Cloud sandboxes are the automatic fallback, not a question for the user: a roster line `<name> cloud <provider> slots=<n>` (provider = a configured `ferryx-cli cloud` provider such as `daytona`, `blaxel`, `e2b`, or `auto`) is never probed and is picked only when no real host is idle, first configured line in roster order, at most `<n>` boxes at once. An optional `cli=<path>` (or `FERRYX_CLI`) names the `ferryx-cli` to drive it; a build older than the `cloud exec` dispatch fix is refused, not handed a box. `scripts/build-remote.sh` then acquires a fresh box, provisions it with `scripts/lib/linux-build-provision.sh` (shared with `build-on-sbx.sh`), clones the pushed revision (`FERRYX_BUILD_REV`, default `HEAD`; an unpushed revision is refused) to `~/code/ferryx`, runs the command from `~` detached while streaming its log, and deletes the box on every exit path. Boxes are Linux only and small (measured 2026-12-13: Daytona at most 4 vCPU / 8 GB / 10 GB disk, Blaxel at most 4 GB RAM, E2B's default template 2 vCPU / 512 MB and one hour per box), and at the current account tiers none of them finishes a Ferryx cargo build (Daytona's egress allowlist blocks `deps.files.ghostty.org`, E2B's base box runs out of memory, Blaxel's disk is carved from its 4 GB RAM quota), so keep cloud lines out of the roster until a provider is sized and opened up for it.
   - Exit code 3 means no idle host (of the requested OS, with `--os`) and no free cloud slot: wait and retry, or ask the user before using paid XenoCI. Never start a second build on a host the picker reported as busy or claimed.
 - **Binary Stream Framing**: 20-byte fixed header; stream pumps coalesce bursts (`10ms` interval or `32KB` max). This is the Tauri IPC framing (`src-tauri/src/ipc/`). Daemon attach streams have their own 20-byte binary frame, used only after `AttachOk` acknowledges `binaryOutput` (see `src-tauri/src/daemon/AGENTS.md`).
-- **macOS Is arm64 Only**: Every macOS app, CLI, keeper and FFmpeg build targets `aarch64-apple-darwin` only. Never build `x86_64-apple-darwin` or `universal-apple-darwin` app/CLI slices and never `lipo` them together, in releases, local notarized builds or ad-hoc build scripts. The only x86_64 macOS artifacts serve Intel Macs reached over SSH: the release asset `ferryx-cli-darwin-amd64` (a thin x86_64 `ferryx-cli` built without `remote-desktop`, since an x86_64 FFmpeg build stays forbidden, and signed with the same Developer ID), which replaces the remote helper as this exception, and the bundled remote helper (`src-tauri/resources/helpers/x86_64-apple-darwin`) until the helper is removed.
+- **macOS Is arm64 Only**: Every macOS app, CLI and FFmpeg build targets `aarch64-apple-darwin` only. Never build `x86_64-apple-darwin` or `universal-apple-darwin` app/CLI slices and never `lipo` them together, in releases, local notarized builds or ad-hoc build scripts. The only x86_64 macOS artifact is the release asset `ferryx-cli-darwin-amd64` (a thin x86_64 `ferryx-cli` built without `remote-desktop`, since an x86_64 FFmpeg build stays forbidden, and signed with the same Developer ID), which serves Intel Macs reached over SSH. No remote helper is bundled any more.
 - **Remote Desktop Is Default**: `remote-desktop` (`crates/ferryx-rd`) is in `src-tauri` default features and links LGPL FFmpeg 9 via `FFMPEG_DIR` (`.cargo/config.toml` → `src-tauri/resources/ffmpeg/sdk`, filled by `bun scripts/fetch-ffmpeg.mjs` from the sha256-pinned `pin.json` `sdk` prerelease). Headless bins (`ferryx-cli`, `ferryx-relay`, `ferryx-account`) always build with `--no-default-features`; `ferryx-relay` and `ferryx-account` also need `--features server` (their `required-features`), which keeps them out of the desktop bundle. Never ship GPL/nonfree/OpenH264 FFmpeg; release hosts build FFmpeg from source via `scripts/build-ffmpeg-lgpl.sh`.
 
 ## OUTPUT PATH & EFFICIENCY
@@ -88,12 +88,12 @@ output path. `docs/perf/README.md` has the details and the measurements.
   instance per session. Full attaches, `SubscribeGrid` frames (`gridFramesV1`), titles and the agent
   observer all read it; never add a second private parser for a session.
 - **RawLog everywhere**: the hub's recovery ring is a heap `RawLog` from `ferryx-ptykeeper`. A
-  keeper-owned session uses the same record format in shared memory. `RetainedHistory` is separate
+  session adopted from a retired keeper uses the same record format in shared memory. `RetainedHistory` is separate
   and keeps the longer history a full replay uses.
 - **Binary attach streams**: clients send `Attach { binaryOutput: true }`, and the stream switches
   to binary frames only when `AttachOk` echoes it. Older daemons and legacy-peer routes stay on
   JSON + base64. This needed no protocol version bump.
-- **Keeper fd handoff (macOS, sessions an earlier build spawned on the keeper)**: with
+- **Keeper fd handoff (macOS, sessions an earlier build spawned on the retired keeper)**: with
   `fd-handoff-v1` the daemon gets a duplicate of the PTY master
   (`ACQUIRE_PTY`) and appends every read to the keeper's shared-memory `RawLog` before using it,
   so output does not cross the keeper socket and a daemon crash loses at most one read, which is
@@ -191,4 +191,11 @@ Linux build facts that cost a full experiment to learn — apply them when a rem
   connect, and new clients fall back to it when only a pre-rename daemon is running. Under a
   `FERRYX_RUNTIME_DIR` override the legacy dir exists only if `FERRYX_LEGACY_RUNTIME_DIR` names
   one. Remove `get_legacy_runtime_dir` and its callers in the release after.
+- For one release after `remove-ssh-remote-helper` the tree keeps three retirement paths, each
+  for peers an older build left running: the SSH helper drain client
+  (`ssh/helper_setup.rs` `drain_idle_helpers`, `ferryx_scope/ssh/hygiene.rs` `drain`), the
+  legacy helper mux codec in `ssh/mux_client.rs`, and keeper adoption (`daemon/keeper_adopt.rs`
+  with the other `daemon/keeper_*` modules, `crates/ferryx-ptykeeper` and the keeper rollback
+  floor in `scripts/lib/release-keeper.mjs`). Daemon requests that only served the helper still
+  deserialize and get a typed refusal. Remove all of them in the release after.
 - PTY ring buffer overflow emits `ReplayGap` to signal terminal re-sync requirements.

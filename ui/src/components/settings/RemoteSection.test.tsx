@@ -269,7 +269,7 @@ describe("RemoteSection UX Unification & Review Blockers", () => {
   it("lists an unprovisioned Tailscale host under Discovered and not in Remote machines", async () => {
     const tailnet: SshHost = { ...mockSshHost, id: "tailscale:new", label: "Tailnet Peer", hostname: "100.64.0.9", source: "tailscale" };
     invokeMock.mockImplementation(async (command: string) => {
-      if (command === "cmd_ssh_sync_tailscale") return { hosts: [tailnet], targets: [{ host: tailnet, reachable: true, helper: "missing", checkedAt: 1 }] };
+      if (command === "cmd_ssh_sync_tailscale") return { hosts: [tailnet], targets: [{ host: tailnet, reachable: true, helper: "unknown", checkedAt: 1 }] };
       if (command === "cmd_ssh_list_hosts") return [mockSshHost, tailnet];
       return undefined;
     });
@@ -343,7 +343,7 @@ describe("RemoteSection UX Unification & Review Blockers", () => {
   it("opens the peer's own drawer from Set up instead of re-running discovery for the whole tailnet", async () => {
     const tailnet: SshHost = { ...mockSshHost, id: "tailscale:needs-setup", label: "Setup Peer", hostname: "100.64.0.11", source: "tailscale" };
     invokeMock.mockImplementation(async (command: string) => {
-      if (command === "cmd_ssh_sync_tailscale") return { hosts: [tailnet], targets: [{ host: tailnet, reachable: true, helper: "missing", checkedAt: 1 }] };
+      if (command === "cmd_ssh_sync_tailscale") return { hosts: [tailnet], targets: [{ host: tailnet, reachable: true, helper: "unknown", checkedAt: 1 }] };
       if (command === "cmd_ssh_list_hosts") return [tailnet];
       if (command === "cmd_agent_integration_get") return { enabled: true };
       return undefined;

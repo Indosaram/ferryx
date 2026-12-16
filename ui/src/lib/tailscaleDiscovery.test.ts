@@ -201,7 +201,7 @@ describe("Tailscale discovery lifecycle", () => {
     const target = { host: host("ready"), reachable: true, helper: "installed" as const, checkedAt: 1 };
     expect(isTailscaleProvisioned(target)).toBe(true);
     expect(isTailscaleProvisioned({ ...target, reachable: false })).toBe(false);
-    expect(isTailscaleProvisioned({ ...target, helper: "missing" })).toBe(false);
+    expect(isTailscaleProvisioned({ ...target, helper: "unknown" })).toBe(false);
     expect(isTailscaleProvisioned({ ...target, diagnostic: { code: "AUTH_REQUIRED", message: "Key required" } })).toBe(false);
   });
 });

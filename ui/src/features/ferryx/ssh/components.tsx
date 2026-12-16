@@ -51,7 +51,7 @@ export function HostSettings({ initial, save, test, remove }: HostSettingsProps)
     if (invalid) { setError(invalid); return; }
     setBusy(true); setError(""); setStatus("");
     try {
-      if (action === "test") { const result = await test(host); if (result.protocol !== 1 || result.hostId !== host.id) throw new Error("Remote helper identity or protocol does not match this host."); setStatus("Connected to the configured remote helper."); }
+      if (action === "test") { const result = await test(host); if (result.protocol !== 1 || result.hostId !== host.id) throw new Error("Remote identity or protocol does not match this host."); setStatus("Connected to the configured host."); }
       else if (action === "save") { await save(host); setStatus("Host saved."); }
       else { await remove?.(host.id); setStatus("Host removed. Remote processes remain running."); }
     } catch (error) { setError(error instanceof Error ? error.message : "SSH operation failed. Check the host configuration."); }
@@ -60,7 +60,7 @@ export function HostSettings({ initial, save, test, remove }: HostSettingsProps)
   const fields = [["name", "Name"], ["hostname", "Hostname"], ["user", "User"], ["identityFile", "Identity file"], ["proxyJump", "Proxy jump (optional)"], ["knownHostsFile", "Verified known-hosts file"]] as const;
   return <section data-testid="ssh-host" aria-labelledby={`${id}-heading`} className="space-y-4 text-foreground">
     <h3 id={`${id}-heading`} className="text-sm font-medium">SSH host</h3>
-    <p className="text-sm text-muted-foreground">Install the matching ferryx-remote-helper on this host and run its private daemon before connecting. Host keys are never accepted automatically.</p>
+    <p className="text-sm text-muted-foreground">Host keys are never accepted automatically.</p>
     <form className="space-y-3" onSubmit={event => { event.preventDefault(); void act("save"); }}>
       <fieldset disabled={busy} className="grid gap-3 sm:grid-cols-2">
         {fields.map(([field, label]) => <div key={field} className="space-y-1"><Label htmlFor={`${id}-${field}`}>{label}</Label><Input id={`${id}-${field}`} value={host[field] ?? ""} onChange={event => setHost({ ...host, [field]: event.target.value || (field === "identityFile" || field === "proxyJump" ? null : "") })} autoComplete="off" spellCheck={false} /></div>)}
