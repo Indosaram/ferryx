@@ -722,12 +722,27 @@ export interface DirectRouteStats {
    * (`udp_blocked`, `ice_failed`, `channel_closed`, ...). Null while direct or attempting.
    */
   reason: string | null;
+  /**
+   * The structured cause behind `reason` when one exists, e.g. the `TunnelError` code and HTTP
+   * status of a failed capabilities read (`CAPABILITIES_UNAVAILABLE status=401`). Null otherwise.
+   */
+  reasonDetail: string | null;
   attempts: number;
   successes: number;
   failures: Record<string, number>;
   /** Wall-clock time of the last route change. */
   changedAtMs: number;
   nextRetryAtMs: number | null;
+}
+
+/**
+ * `<code> status=<status>` from a structured error such as `TunnelError`, so a 401 and a transport
+ * drop stay distinguishable; the message for anything unstructured.
+ */
+function describeCapabilitiesError(error: unknown): string {
+  const { code, status, message } = (error ?? {}) as { code?: unknown; status?: unknown; message?: unknown };
+  if (typeof code === "string") return typeof status === "number" ? `${code} status=${status}` : code;
+  return typeof message === "string" ? message : String(error);
 }
 
 /** An authenticated direct path: HTTP and new sockets ride it while it lives. */
@@ -796,6 +811,7 @@ export function createDirectUpgradeController(options: DirectUpgradeOptions): Di
     machineId: options.machineId,
     route: "relay",
     reason: null,
+    reasonDetail: null,
     attempts: 0,
     successes: 0,
     failures: {},
@@ -805,7 +821,9 @@ export function createDirectUpgradeController(options: DirectUpgradeOptions): Di
 
   const publish = (next: Partial<DirectRouteStats>) => {
     const routeChanged = next.route !== undefined && next.route !== stats.route;
-    stats = { ...stats, ...next, ...(routeChanged ? { changedAtMs: now() } : {}) };
+    // A new reason drops the previous reason's detail unless it brings its own.
+    const detail = next.reason !== undefined && next.reasonDetail === undefined ? { reasonDetail: null } : {};
+    stats = { ...stats, ...detail, ...next, ...(routeChanged ? { changedAtMs: now() } : {}) };
     if (options.publishStats && typeof window !== "undefined") window.__ferryxRouteStats = stats;
     for (const listener of listeners) listener(stats);
   };
@@ -880,10 +898,12 @@ export function createDirectUpgradeController(options: DirectUpgradeOptions): Di
     let capabilities: DirectWebRtcCapabilities;
     try {
       capabilities = await options.readCapabilities();
-    } catch {
+    } catch (error) {
       // A transient read error is retried on the same backoff as a failed attempt.
       if (current(gen)) {
-        publish({ reason: "capabilities_failed" });
+        const reasonDetail = describeCapabilitiesError(error);
+        console.warn(`direct path: capabilities read failed: ${reasonDetail}`);
+        publish({ reason: "capabilities_failed", reasonDetail });
         scheduleRetry(gen, begin);
       }
       return;

@@ -970,7 +970,7 @@ describe("WebRTC direct upgrade", () => {
   it("retries a failed capabilities read on the backoff", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const readCapabilities = vi.fn()
-      .mockRejectedValueOnce(new Error("CAPABILITIES_UNAVAILABLE"))
+      .mockRejectedValueOnce(new attachTunnelModule.TunnelError("CAPABILITIES_UNAVAILABLE", "HTTP 401", 401))
       .mockResolvedValue({ webRtc: false, stunServers: [] });
     const controller = createDirectUpgradeController({
       machineId: MACHINE_ID,
@@ -981,10 +981,12 @@ describe("WebRTC direct upgrade", () => {
     controller.start();
     await vi.advanceTimersByTimeAsync(0);
     expect(controller.stats().reason).toBe("capabilities_failed");
+    expect(controller.stats().reasonDetail).toBe("CAPABILITIES_UNAVAILABLE status=401");
     expect(controller.stats().nextRetryAtMs).toBe(Date.now() + DIRECT_RETRY_INITIAL_MS);
     await vi.advanceTimersByTimeAsync(DIRECT_RETRY_INITIAL_MS);
     expect(readCapabilities).toHaveBeenCalledTimes(2);
     expect(controller.stats().reason).toBe("unsupported");
+    expect(controller.stats().reasonDetail).toBeNull();
     controller.dispose();
   });
 
