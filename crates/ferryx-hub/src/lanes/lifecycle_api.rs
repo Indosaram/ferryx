@@ -275,13 +275,9 @@ async fn order(State(state): State<HttpState>, Json(body): Json<OrderBody>) -> R
 /// that: a stored row whose `worktree_path` is this identifier's path wins over the derived key,
 /// because it is the row that already carries the owner's state and order.
 ///
-/// When the identifier itself names a machine-qualified owner ([`lifecycle::identifier_owner`]),
-/// only that owner's rows are candidates, wherever they are stored: a group section can hold two
-/// machines' checkouts of one path, and a row may still sit in its own section before its first
-/// group reorder. Any other identifier (a bare path, a 2-part sortable id) is looked up in the
-/// section it was dragged in first, because a group section's id says nothing about which
-/// machine's row it is; only a qualified section with no such row falls back to its own machine's
-/// rows elsewhere.
+/// An identifier with two readings ([`lifecycle::identifier_readings`], an ambiguous drive letter)
+/// resolves to the first reading that names a stored row, so a one-letter workspace's POSIX path
+/// and a Windows drive path each find the row they name; with none, the preferred reading's key.
 async fn resolve_identifier(
     pool: &SqlitePool,
     workspace_id: &str,
@@ -296,7 +292,32 @@ async fn resolve_identifier(
     if lifecycle::valid_key(trimmed) {
         return Ok(Some(trimmed.to_owned()));
     }
-    let path = lifecycle::identifier_path(trimmed);
+    for reading in lifecycle::identifier_readings(trimmed) {
+        if let Some(key) = stored_for_reading(pool, workspace_id, reading).await? {
+            return Ok(Some(key));
+        }
+    }
+    // Nothing claimed that path yet: the only honest key left is the derived one, which names no
+    // row at all when the path has no segment (a sortable id whose path part is empty) -- that is
+    // dropped rather than turned into a 400 for the whole drag.
+    Ok(lifecycle::key_for_identifier(workspace_id, trimmed))
+}
+
+/// The stored row one reading of a dragged identifier names.
+///
+/// When the reading names a machine-qualified owner ([`lifecycle::IdentifierReading::owner`]),
+/// only that owner's rows are candidates, wherever they are stored: a group section can hold two
+/// machines' checkouts of one path, and a row may still sit in its own section before its first
+/// group reorder. Any other reading (a bare path, a 2-part sortable id) is looked up in the
+/// section it was dragged in first, because a group section's id says nothing about which
+/// machine's row it is; only a qualified section with no such row falls back to its own machine's
+/// rows elsewhere.
+async fn stored_for_reading(
+    pool: &SqlitePool,
+    workspace_id: &str,
+    reading: lifecycle::IdentifierReading<'_>,
+) -> Result<Option<String>> {
+    let path = reading.path();
     let owned_by = |owner: &str| {
         sqlx::query_scalar::<_, String>(
             "SELECT worktree_key FROM lane_lifecycles
@@ -308,33 +329,24 @@ async fn resolve_identifier(
         .bind(owner.to_owned())
         .fetch_optional(pool)
     };
-    let stored: Option<String> = match lifecycle::identifier_owner(trimmed) {
-        Some(owner) => owned_by(owner).await?,
-        None => {
-            let in_section = sqlx::query_scalar::<_, String>(
-                "SELECT worktree_key FROM lane_lifecycles
-                  WHERE worktree_path = ? AND workspace_id = ?
-                  ORDER BY CASE WHEN worktree_key LIKE 'w:%' THEN 0 ELSE 1 END, revision DESC
-                  LIMIT 1",
-            )
-            .bind(path)
-            .bind(workspace_id)
-            .fetch_optional(pool)
-            .await?;
-            match in_section {
-                Some(key) => Some(key),
-                None if lifecycle::is_qualified(workspace_id) => owned_by(workspace_id).await?,
-                None => None,
-            }
-        }
-    };
-    if let Some(key) = stored {
-        return Ok(Some(key));
+    if let Some(owner) = reading.owner() {
+        return Ok(owned_by(owner).await?);
     }
-    // Nothing claimed that path yet: the only honest key left is the derived one, which names no
-    // row at all when the path has no segment (a sortable id whose path part is empty) -- that is
-    // dropped rather than turned into a 400 for the whole drag.
-    Ok(lifecycle::key_for_identifier(workspace_id, trimmed))
+    let in_section = sqlx::query_scalar::<_, String>(
+        "SELECT worktree_key FROM lane_lifecycles
+          WHERE worktree_path = ? AND workspace_id = ?
+          ORDER BY CASE WHEN worktree_key LIKE 'w:%' THEN 0 ELSE 1 END, revision DESC
+          LIMIT 1",
+    )
+    .bind(path)
+    .bind(workspace_id)
+    .fetch_optional(pool)
+    .await?;
+    match in_section {
+        Some(key) => Ok(Some(key)),
+        None if lifecycle::is_qualified(workspace_id) => Ok(owned_by(workspace_id).await?),
+        None => Ok(None),
+    }
 }
 
 /// The default snooze length, so a caller can render "Snoozed until ..." before writing.
@@ -866,6 +878,29 @@ mod tests {
             1,
             "no ghost row for the group's machine"
         );
+    }
+
+    /// D-3a-1 on the legacy drag path: a project whose repo folder has a one-letter name
+    /// (workspace `x`) drags its row by its 3-part sortable id, which resolves to the stored row
+    /// instead of minting a ghost at the drive path `x:/Users/me/x`.
+    #[tokio::test]
+    async fn a_one_letter_workspace_drag_resolves_its_stored_row() {
+        let pool = crate::storage::memory().await.unwrap();
+        let app = mounted(pool.clone());
+        let key = "p:x/Users/me/x";
+        let body = json!({
+            "worktreeKey": key, "workspaceId": "x", "path": "/Users/me/x", "action": "activate",
+        });
+        let (status, answer) = call(&app, "POST", "/apply", &body.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let body = json!({
+            "workspaceId": "x",
+            "identifiers": ["sidebar-worktree:x:x:/Users/me/x"],
+        });
+        let (status, model) = call(&app, "POST", "/order", &body.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{model}");
+        assert_eq!(rows_in(&model, "x"), [key]);
+        assert_eq!(row_count(&pool).await, 1, "no ghost row at x:/Users/me/x");
     }
 
     /// A row already in a group section, dragged there again by a 2-part sortable id or a bare
