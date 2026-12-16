@@ -1,5 +1,6 @@
 // allow: SIZE_OK — Daemon client UDS connection management, retries, and streaming channels
 use crate::daemon::owner_admission;
+use crate::daemon::protocol::restore_segmented_history;
 use crate::daemon::protocol::{
     DaemonRemoteEvent, DaemonRemoteStatus, DaemonRequest, DaemonResponse, DaemonSessionDetails,
     DaemonStreamMessage, SessionSummaryEntry, TerminalStartup, DAEMON_PROTOCOL_VERSION,
@@ -2334,7 +2335,8 @@ impl ActiveConnection {
 }
 
 /// Forwards one attach stream, decoded in the framing its `AttachOk` acknowledged, until the
-/// daemon closes it, the receiver is dropped, or the session exits.
+/// daemon closes it, the receiver is dropped, or the session exits. The attach asked for its
+/// history once, so a lag replay's flat history is rebuilt from its segments here.
 fn spawn_attach_stream_reader(
     mut reader: BufReader<OwnedReadHalf>,
     write_half: OwnedWriteHalf,
@@ -2356,7 +2358,10 @@ fn spawn_attach_stream_reader(
                 read = decoder.read(&mut reader) => read,
             };
             match read {
-                Ok(DaemonStreamRead::Message(msg)) => {
+                Ok(DaemonStreamRead::Message(mut msg)) => {
+                    if let DaemonStreamMessage::Lagged { history, segments, .. } = &mut msg {
+                        restore_segmented_history(history, segments);
+                    }
                     let is_exit = matches!(msg, DaemonStreamMessage::Exit { .. });
                     if tx.send(msg).await.is_err() || is_exit {
                         break;
@@ -3564,6 +3569,7 @@ impl DaemonClient {
                 after_sequence,
                 control_only,
                 binary_output: true,
+                history_as_segments: true,
             },
             None,
             deadline,
@@ -3594,13 +3600,14 @@ impl DaemonClient {
                 start_sequence,
                 end_sequence,
                 gap,
-                history,
+                mut history,
                 pty_cols,
                 pty_rows,
-                history_segments,
+                mut history_segments,
                 remote_generation,
                 binary_output,
             } => {
+                restore_segmented_history(&mut history, &mut history_segments);
                 if resp_session_id != session_id {
                     return Err(IpcError::new(
                         IpcErrorCode::InvalidArgument,
@@ -6654,11 +6661,13 @@ impl DaemonClient {
 
         // Binary frames are asked for unconditionally: the daemon switches only when its
         // `AttachOk` acknowledges them, so an older daemon or a legacy-peer route stays on JSON.
+        // The history is asked for once, as segments; an older daemon sends it flat as well.
         let attach_req = DaemonRequest::Attach {
             session_id: session_id.to_string(),
             after_sequence,
             control_only,
             binary_output: true,
+            history_as_segments: true,
         };
         let mut attach_json = serde_json::to_string(&attach_req).map_err(|e| {
             IpcError::new(
@@ -6702,13 +6711,14 @@ impl DaemonClient {
                 start_sequence,
                 end_sequence,
                 gap,
-                history,
+                mut history,
                 pty_cols,
                 pty_rows,
-                history_segments,
+                mut history_segments,
                 remote_generation,
                 binary_output,
             } => {
+                restore_segmented_history(&mut history, &mut history_segments);
                 let segments = history_segments
                     .into_iter()
                     .map(|wire| crate::terminal::output_hub::HistorySegment {
@@ -11283,6 +11293,112 @@ mod tests {
             assert_eq!(second, exit);
             attachment.stream_task.abort();
         }
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("mock daemon finished")
+            .unwrap();
+    }
+
+    /// The client asks for its history once. A daemon that honours `historyAsSegments` leaves the
+    /// flat history out of the `AttachOk` and of every lag replay, and the client rebuilds it from
+    /// the segments.
+    #[tokio::test]
+    async fn attach_rebuilds_history_left_out_of_a_segmented_answer() {
+        use crate::daemon::protocol::{encode_daemon_stream_message, HistorySegmentWire};
+        let dir = tempdir().unwrap();
+        let socket_path = dir.path().join("segmented_attach.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let segments = || {
+            vec![
+                HistorySegmentWire {
+                    cols: Some(80),
+                    rows: Some(24),
+                    bytes: Bytes::from_static(b"before "),
+                },
+                HistorySegmentWire {
+                    cols: Some(120),
+                    rows: Some(40),
+                    bytes: Bytes::from_static(b"after"),
+                },
+            ]
+        };
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            write_half
+                .write_all(
+                    format!(
+                        "{{\"type\":\"handshakeOk\",\"version\":{DAEMON_PROTOCOL_VERSION},\"pid\":1,\"epoch\":1}}\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(matches!(
+                serde_json::from_str::<DaemonRequest>(line.trim()).unwrap(),
+                DaemonRequest::Attach {
+                    history_as_segments: true,
+                    ..
+                }
+            ));
+            let mut wire = serde_json::to_vec(&DaemonResponse::AttachOk {
+                epoch: 1,
+                session_id: "s1".into(),
+                start_sequence: Some(1),
+                end_sequence: Some(3),
+                gap: None,
+                history: Bytes::new(),
+                pty_cols: None,
+                pty_rows: None,
+                history_segments: segments(),
+                remote_generation: None,
+                binary_output: false,
+            })
+            .unwrap();
+            wire.push(b'\n');
+            let replay = DaemonStreamMessage::Lagged {
+                session_id: "s1".into(),
+                requested_after_sequence: 3,
+                available_from_sequence: 1,
+                start_sequence: Some(1),
+                end_sequence: Some(5),
+                history: Bytes::new(),
+                segments: segments(),
+                replay_is_delta: Some(false),
+            };
+            encode_daemon_stream_message(&replay, false, &mut wire).unwrap();
+            write_half.write_all(&wire).await.unwrap();
+            // Hold the connection open until the client has read everything.
+            let _ = reader.read_line(&mut line).await;
+        });
+
+        let client = DaemonClient::new_with_socket(socket_path);
+        let mut attachment = client.attach("s1", None).await.expect("attach succeeds");
+        assert_eq!(attachment.history.as_ref(), b"before after");
+        let rebuilt: Vec<_> = attachment
+            .history_segments
+            .iter()
+            .map(|segment| (segment.cols, segment.bytes.as_slice()))
+            .collect();
+        assert_eq!(
+            rebuilt,
+            vec![(Some(80), b"before ".as_slice()), (Some(120), b"after".as_slice())]
+        );
+        let replay = tokio::time::timeout(Duration::from_secs(5), attachment.messages.recv())
+            .await
+            .expect("replay within bound")
+            .expect("replay frame");
+        assert!(
+            matches!(&replay, DaemonStreamMessage::Lagged { history, segments, .. } if history.as_ref() == b"before after" && segments.len() == 2),
+            "{replay:?}"
+        );
+        attachment.stream_task.abort();
         tokio::time::timeout(Duration::from_secs(5), server_task)
             .await
             .expect("mock daemon finished")

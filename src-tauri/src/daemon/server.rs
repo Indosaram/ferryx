@@ -5494,11 +5494,26 @@ pub(crate) struct SequencedStream {
     pub(crate) hub: Arc<TerminalOutputHub>,
 }
 
-/// What one attach stream asked for: no output frames, and binary instead of JSON framing.
+/// What one attach stream asked for: no output frames, binary instead of JSON framing, and
+/// replays without their flat history.
 #[derive(Clone, Copy)]
 struct StreamMode {
     control_only: bool,
     binary_output: bool,
+    history_as_segments: bool,
+}
+
+/// Whether `ranges` cover `[0, len)` end to end, so the segments sliced from them carry every byte
+/// of the flat history they were cut from.
+fn ranges_tile(ranges: &[crate::terminal::output_hub::HistoryRange], len: usize) -> bool {
+    let mut next = 0;
+    for range in ranges {
+        if range.start != next || range.end < range.start {
+            return false;
+        }
+        next = range.end;
+    }
+    next == len
 }
 
 /// What `pump_sequenced_stream_inner` streams besides the session output itself.
@@ -5513,6 +5528,9 @@ struct StreamOptions {
     control_only: bool,
     /// Write binary frames instead of JSON lines; set only for an attach whose `AttachOk` said so.
     binary_output: bool,
+    /// Leave a lag replay's flat history out when its segments tile it (see
+    /// `Attach::history_as_segments`).
+    history_as_segments: bool,
     /// Screen readings for a pane that renders the stream (see [`ScreenReadings`]).
     screen: Option<ScreenReadings>,
 }
@@ -11249,6 +11267,7 @@ impl DaemonServer {
                     after_sequence,
                     control_only,
                     binary_output,
+                    history_as_segments,
                 }) => {
                     // Correct a retained identity the pane's process contradicts before the
                     // subscriber's snapshot is taken, so a reloaded `mhc` pane is labelled correctly
@@ -11326,13 +11345,20 @@ impl DaemonServer {
                                         bytes: history_flat.slice(r.start..r.end),
                                     })
                                     .collect();
+                                // A client that asked for the history once gets it as the segments
+                                // alone, provided they carry every byte of it.
+                                let history = if history_as_segments && ranges_tile(&history_ranges, history_flat.len()) {
+                                    Bytes::new()
+                                } else {
+                                    history_flat
+                                };
                                 let resp = DaemonResponse::AttachOk {
                                     epoch: self.epoch,
                                     session_id: session_id.clone(),
                                     start_sequence: attachment.snapshot.history_start_sequence,
                                     end_sequence: attachment.snapshot.history_end_sequence,
                                     gap: attachment.snapshot.gap,
-                                    history: history_flat,
+                                    history,
                                     pty_cols,
                                     pty_rows,
                                     history_segments,
@@ -11365,7 +11391,7 @@ impl DaemonServer {
                                     Some(agent_subscription),
                                     Some(&mut reader),
                                     exit_status,
-                                    StreamMode { control_only, binary_output },
+                                    StreamMode { control_only, binary_output, history_as_segments },
                                 )
                                 .await;
                                 return;
@@ -14500,6 +14526,7 @@ impl DaemonServer {
                 status_source,
                 control_only: mode.control_only,
                 binary_output: mode.binary_output,
+                history_as_segments: mode.history_as_segments,
                 screen,
             },
         )
@@ -14528,6 +14555,7 @@ impl DaemonServer {
                 status_source: None,
                 control_only: false,
                 binary_output: false,
+                history_as_segments: false,
                 screen: None,
             },
         )
@@ -14551,6 +14579,7 @@ impl DaemonServer {
             mut status_source,
             control_only,
             binary_output,
+            history_as_segments,
             mut screen,
         } = options;
         let SequencedStream {
@@ -14980,13 +15009,22 @@ impl DaemonServer {
                                 bytes: lag_history.slice(r.start..r.end),
                             })
                             .collect();
+                        // A client that asked for the history once gets it as the segments alone,
+                        // provided they carry every byte of it.
+                        let history = if history_as_segments
+                            && ranges_tile(&history_ranges, lag_history.len())
+                        {
+                            Bytes::new()
+                        } else {
+                            lag_history
+                        };
                         let msg = DaemonStreamMessage::Lagged {
                             session_id: Cow::Borrowed(&session_id),
                             requested_after_sequence,
                             available_from_sequence,
                             start_sequence: att.snapshot.history_start_sequence,
                             end_sequence: att.snapshot.history_end_sequence,
-                            history: lag_history,
+                            history,
                             segments,
                             replay_is_delta: Some(
                                 requested_cursor.is_some() && att.snapshot.gap.is_none(),
@@ -16925,6 +16963,7 @@ mod tests {
                     after_sequence: None,
                     control_only: false,
                     binary_output: false,
+                    history_as_segments: false,
                 },
             ] {
                 let attaching = matches!(request, DaemonRequest::Attach { .. });
@@ -17234,6 +17273,7 @@ mod tests {
                 status_source: None,
                 control_only: false,
                 binary_output: true,
+                history_as_segments: false,
                 screen: None,
             },
         ));
@@ -17337,6 +17377,7 @@ mod tests {
                 status_source: None,
                 control_only: false,
                 binary_output: true,
+                history_as_segments: false,
                 screen: None,
             },
         )
@@ -19294,6 +19335,7 @@ mod tests {
                     after_sequence: None,
                     control_only: false,
                     binary_output: false,
+                    history_as_segments: false,
                 },
             ] {
                 let mut frame = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
@@ -20455,6 +20497,7 @@ mod tests {
             after_sequence: None,
             control_only: false,
             binary_output: false,
+            history_as_segments: false,
         };
         let mut attach_json = serde_json::to_string(&attach).unwrap();
         attach_json.push('\n');
@@ -20531,6 +20574,7 @@ mod tests {
                 after_sequence: None,
                 control_only: false,
                 binary_output: false,
+                history_as_segments: false,
             })
             .unwrap();
             attach_json.push('\n');
@@ -20631,6 +20675,7 @@ mod tests {
                     after_sequence: None,
                     control_only: false,
                     binary_output: binary,
+                    history_as_segments: false,
                 },
             ] {
                 let mut json = serde_json::to_string(&request).unwrap();
@@ -20697,6 +20742,106 @@ mod tests {
                 .expect("attach task ends")
                 .expect("attach task succeeds");
         }
+    }
+
+    /// An attach that asks for its history once gets an empty flat history and segments that
+    /// carry all of it; an attach that does not ask (an older client) still gets both.
+    #[tokio::test]
+    async fn attach_leaves_the_flat_history_out_only_when_asked() {
+        let server = Arc::new(DaemonServer::new());
+        let repo = init_test_git_repo();
+        server
+            .handle_register_workspace("default", repo.path().to_str().unwrap())
+            .unwrap();
+        let session_id = server
+            .handle_spawn(
+                "req-history-as-segments",
+                "default",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: Some("/bin/sh".to_string()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        // Two geometries, so the replay has two segments.
+        let hub = server.terminal_service().output_hub();
+        hub.publish(&session_id, b"SEGMENT-ONE\r\n".to_vec());
+        hub.record_resize(&session_id, 100, 30);
+        hub.publish(&session_id, b"SEGMENT-TWO\r\n".to_vec());
+
+        for once in [false, true] {
+            let (client_stream, server_stream) = UnixStream::pair().expect("isolated UDS pair");
+            let server_clone = Arc::clone(&server);
+            let server_task = tokio::spawn(async move {
+                server_clone.handle_client(server_stream).await;
+            });
+            let (read_half, mut write_half) = tokio::io::split(client_stream);
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            for request in [
+                DaemonRequest::Handshake {
+                    version: DAEMON_PROTOCOL_VERSION,
+                    token: None,
+                },
+                DaemonRequest::Attach {
+                    session_id: session_id.clone(),
+                    after_sequence: None,
+                    control_only: false,
+                    binary_output: false,
+                    history_as_segments: once,
+                },
+            ] {
+                let mut json = serde_json::to_string(&request).unwrap();
+                json.push('\n');
+                write_half.write_all(json.as_bytes()).await.unwrap();
+                write_half.flush().await.unwrap();
+                line.clear();
+                tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                    .await
+                    .expect("response within bound")
+                    .unwrap();
+            }
+            let response: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
+            let (history, segments) = match response {
+                DaemonResponse::AttachOk {
+                    history,
+                    history_segments,
+                    ..
+                } => (history, history_segments),
+                _ => panic!("once={once}: {line}"),
+            };
+            let tiled: Vec<u8> = segments
+                .iter()
+                .flat_map(|segment| segment.bytes.iter().copied())
+                .collect();
+            let text = String::from_utf8_lossy(&tiled);
+            assert!(
+                text.contains("SEGMENT-ONE") && text.contains("SEGMENT-TWO"),
+                "once={once}: {line}"
+            );
+            assert!(segments.len() >= 2, "once={once}: {line}");
+            if once {
+                assert!(history.is_empty(), "{line}");
+            } else {
+                assert_eq!(history.as_ref(), tiled.as_slice(), "{line}");
+            }
+            drop(reader);
+            drop(write_half);
+            tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .expect("attach task ends")
+                .expect("attach task succeeds");
+        }
+        server
+            .terminal_service()
+            .close_session(&session_id)
+            .await
+            .unwrap();
     }
 
     /// Todo 27: the pane's agent state comes from the daemon. A scripted fake agent on a real PTY,
@@ -20770,6 +20915,7 @@ mod tests {
                 after_sequence: None,
                 control_only: false,
                 binary_output: false,
+                history_as_segments: false,
             },
         ] {
             let mut json = serde_json::to_string(&request).unwrap();
@@ -22324,6 +22470,7 @@ mod instance_lock_deadline_tests {
                     StreamMode {
                         control_only: false,
                         binary_output: false,
+                        history_as_segments: false,
                     },
                 )
                 .await;
