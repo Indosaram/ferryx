@@ -235,7 +235,8 @@ mod tests {
             event.origin_machine_id = Some(origin.to_owned());
             event
         };
-        bus.send(turn("turn_user", "r-desk", "mach-holder")).unwrap();
+        bus.send(turn("turn_user", "r-desk", "mach-holder"))
+            .unwrap();
         bus.send(turn("turn_assistant", "r-desk", "mach-holder"))
             .unwrap();
         let device = ferryx_hub::supervisor_chat::ops::device_origin("dev-1");
@@ -244,7 +245,10 @@ mod tests {
             .unwrap();
         drop(bus);
         tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
-        assert_eq!(received.try_recv().expect("the phone's reply").thread_id, "thr-1");
+        assert_eq!(
+            received.try_recv().expect("the phone's reply").thread_id,
+            "thr-1"
+        );
         assert!(
             received.try_recv().is_err(),
             "the desktop's own send pushed nothing"

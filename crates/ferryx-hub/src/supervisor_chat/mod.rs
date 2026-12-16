@@ -1325,6 +1325,10 @@ mod tests {
             .header("host", "127.0.0.1:4100")
             .body(Body::empty())
             .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
     /// Turns that run in their own task (`send_turn` detaches from its caller).
     #[cfg(unix)]
     mod detached_turns {

@@ -142,11 +142,10 @@ async fn respond(
     mutation: bool,
     op: Result<ChatOp, &'static str>,
 ) -> Response {
-    let device =
-        match agent_control_service::http_device_async(state, headers, mutation).await {
-            Ok(device) => device,
-            Err(response) => return response,
-        };
+    let device = match agent_control_service::http_device_async(state, headers, mutation).await {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
     let op = match op {
         Ok(op) => op,
         Err(message) => return invalid(message),
