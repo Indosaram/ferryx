@@ -21,12 +21,18 @@ pub(crate) mod memory_sync;
 
 /// Daemon start, every lease role: opens this machine's memory store and starts the chat outbox
 /// and memory exchange drivers for the daemon's lifetime.
-pub(crate) fn spawn_chat_runtime(state: Arc<RemoteGatewayState>) {
+pub(crate) fn spawn_chat_runtime(state: &Arc<RemoteGatewayState>) {
+    // Held weakly, as every other task the daemon starts with its gateway: a dropped daemon
+    // drops its gateway (and the machine services the parent-notice watcher waits on).
+    let gateway = Arc::downgrade(state);
     tokio::spawn(async move {
         if let Err(failure) = memory_sync::open_daemon_store().await {
             tracing::debug!(code = %failure.code, "the supervisor memory store was not opened");
         }
-        chat_outbox::spawn_driver(Arc::clone(&state));
+        let Some(state) = gateway.upgrade() else {
+            return;
+        };
+        chat_outbox::spawn_driver(gateway);
         memory_sync::spawn_driver(state);
     });
 }

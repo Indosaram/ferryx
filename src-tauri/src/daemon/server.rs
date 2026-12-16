@@ -6173,7 +6173,7 @@ impl DaemonServer {
             ));
             // Supervisor chat on every lease role: the memory store, the chat outbox driver and
             // the memory exchange driver.
-            crate::hub_runtime::spawn_chat_runtime(Arc::clone(&remote_state));
+            crate::hub_runtime::spawn_chat_runtime(&remote_state);
             // A session's state transition (a new session included) reaches the desktop panel as
             // `panel.session` with its fresh fleet entry, as owner machine sockets get it. It goes
             // straight to the desktop, not the owner channel, which machine sockets also forward.

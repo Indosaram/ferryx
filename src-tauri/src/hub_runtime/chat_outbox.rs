@@ -25,7 +25,7 @@
 //! repeat, a send whose answer was lost **is** sent again. That is the deliberate exception to
 //! `holder_forward`'s "a lost answer is never sent again": the repeat costs nothing on the holder.
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::Weak;
 use std::time::Duration;
 
 use ferryx_hub::supervisor::request::RequestFailure;
@@ -487,14 +487,19 @@ pub(crate) async fn drain(
 }
 
 /// Starts the outbox driver for the daemon's lifetime.
-pub(crate) fn spawn_driver(state: Arc<RemoteGatewayState>) -> tokio::task::JoinHandle<()> {
+/// The gateway is held weakly and upgraded for one pass at a time, so the driver never keeps a
+/// dropped daemon's gateway alive; it ends once the gateway is gone.
+pub(crate) fn spawn_driver(gateway: Weak<RemoteGatewayState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let Some(outbox) = daemon_outbox() else {
             tracing::warn!("no data directory: queued supervisor chat sends cannot be kept");
             return;
         };
-        let events = |event: ChatEvent| super::chat_events::publish(&state, &event);
         loop {
+            let Some(state) = gateway.upgrade() else {
+                return;
+            };
+            let events = |event: ChatEvent| super::chat_events::publish(&state, &event);
             let machine_id = super::lease_machine_id().await;
             let route = super::chat_dispatch::ChatRoute::daemon(outbox, machine_id, &events);
             match drain(&route).await {
@@ -506,6 +511,8 @@ pub(crate) fn spawn_driver(state: Arc<RemoteGatewayState>) -> tokio::task::JoinH
                     tracing::warn!(code = %failure.code, "the supervisor chat outbox could not be read")
                 }
             }
+            drop(route);
+            drop(state);
             tokio::select! {
                 () = outbox.woken() => {}
                 () = tokio::time::sleep(TICK) => {}
