@@ -3896,11 +3896,6 @@ function WorkspaceApp({
     [],
   );
 
-  const handleExplicitSelectProject = useCallback((project: RegisteredProject) => {
-    recordContinuityIntent({ workspaceId: project.workspaceId });
-    handleSelectProject(project);
-  }, [handleSelectProject, recordContinuityIntent]);
-
   const handleReorderProjects = useCallback((orderedWorkspaceIds: string[]) => {
     const account = accountProjectsRef.current;
     if (account.active) {
@@ -7615,7 +7610,6 @@ function WorkspaceApp({
               {...(sidebarSync ? { syncStatus: sidebarSync } : {})}
               onLaneAction={handleLaneAction}
               onRefreshLaneOrder={refreshLaneLifecycles}
-              onSelectProject={handleExplicitSelectProject}
               onReorderProjects={handleReorderProjects}
               onAddProject={handleOpenAddProject}
               onRemoveProject={setPendingProjectRemove}

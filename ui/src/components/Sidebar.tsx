@@ -158,7 +158,6 @@ type SidebarProps = {
    * and the server write live in the store, so a cancelled action never reaches this call.
    */
   onLaneAction?: (worktree: Worktree, action: LaneLifecycleAction) => void;
-  onSelectProject?: (project: RegisteredProject) => void;
   onReorderProjects?: (orderedWorkspaceIds: string[]) => void;
   onAddProject?: () => void;
   onRemoveProject?: (project: RegisteredProject) => void;
@@ -248,7 +247,6 @@ export function Sidebar({
   laneLifecycles,
   laneOwners,
   onLaneAction,
-  onSelectProject = noop,
   onReorderProjects = noop,
   onAddProject = noop,
   onRemoveProject,
@@ -977,19 +975,6 @@ export function Sidebar({
               if (worktree) onSelectWorktree(worktree);
             },
             toggleGroup: toggleProject,
-            selectProject: (node) => {
-              const project = projectById.get(node.primaryWorkspaceId);
-              if (!project) return;
-              // A project whose every listed row is unavailable (paired machine offline, stale list)
-              // must refuse the header click exactly as its rows refuse theirs, not switch into it.
-              const rows = worktreesByProject.get(project.workspaceId) ?? [];
-              const blocked = rows.length > 0 ? rows.map(worktreeUnavailableReason) : [];
-              if (blocked.length > 0 && blocked.every((reason) => reason !== null)) {
-                toast.info(blocked[0]!);
-                return;
-              }
-              onSelectProject(project);
-            },
             addProject: onAddProject,
             hideSidebar: showRailControls && hide ? hide : undefined,
             openSettings: showRailControls && onOpenSettings ? () => onOpenSettings() : undefined,

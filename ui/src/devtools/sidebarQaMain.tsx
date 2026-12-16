@@ -200,7 +200,6 @@ if (root && inbox) {
         statuses={statuses}
         unreadWorktreePaths={unreadWorktreePaths}
         activityByWorktreePath={activityByWorktreePath}
-        onSelectProject={markFixture("fixtureSelectedProject")}
         onSelectWorktree={markFixture("fixtureSelectedWorktree")}
         onCreateWorktree={markFixture("fixtureCreateWorktree")}
         onOpenSettings={() => markFixture("fixtureOpenSettings")()}
@@ -235,7 +234,6 @@ if (root && inbox) {
         activePath={fixture.active.path}
         unreadWorktreePaths={sidebarParityFixture.desktopUnread}
         activityByWorktreePath={sidebarParityFixture.desktopActivity}
-        onSelectProject={markFixture("fixtureSelectedProject")}
         onSelectWorktree={markFixture("fixtureSelectedWorktree")}
         onCreateWorktree={markFixture("fixtureCreateWorktree")}
         onOpenSettings={() => markFixture("fixtureOpenSettings")()}
@@ -283,7 +281,6 @@ if (root && inbox) {
         statuses={statuses}
         unreadWorktreePaths={unreadWorktreePaths}
         activityByWorktreePath={activityByWorktreePath}
-        onSelectProject={markFixture("fixtureSelectedProject")}
         onSelectWorktree={markFixture("fixtureSelectedWorktree")}
         onCreateWorktree={markFixture("fixtureCreateWorktree")}
         onOpenSettings={() => markFixture("fixtureOpenSettings")()}

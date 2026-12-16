@@ -163,16 +163,16 @@ describe("Sidebar drag reorder", () => {
     expect(onReorderProjects).toHaveBeenCalledExactlyOnceWith(["beta", "alpha"]);
   });
 
-  it("keeps project select and accordion toggle clicks usable after a non-dragging pointer press", () => {
-    const onSelectProject = vi.fn();
-    renderSidebar({ onSelectProject });
+  it("keeps project name and chevron toggle clicks usable after a non-dragging pointer press", () => {
+    renderSidebar();
 
     const projectButton = screen.getByRole("button", { name: "alpha" });
     fireEvent.pointerDown(projectButton, { pointerId: 1, button: 0, clientX: 10, clientY: 10 });
     fireEvent.pointerUp(projectButton, { pointerId: 1, button: 0, clientX: 10, clientY: 10 });
     fireEvent.click(projectButton);
-    expect(onSelectProject).toHaveBeenCalledExactlyOnceWith(projects[0]);
-    // IS-14: a name click selects but never collapses; collapsing is the chevron's job.
+    // A name click opens and closes the project, like the chevron.
+    expect(screen.queryByRole("list", { name: "alpha worktrees" })).not.toBeInTheDocument();
+    fireEvent.click(projectButton);
     expect(screen.getByRole("list", { name: "alpha worktrees" })).toBeInTheDocument();
 
     const collapse = screen.getByRole("button", { name: "Collapse alpha" });
@@ -186,7 +186,6 @@ describe("Sidebar drag reorder", () => {
     fireEvent.pointerUp(toggle, { pointerId: 3, button: 0, clientX: 10, clientY: 10 });
     fireEvent.click(toggle);
     expect(screen.getByRole("list", { name: "alpha worktrees" })).toBeInTheDocument();
-    expect(onSelectProject).toHaveBeenCalledTimes(1);
   });
 
   it("persists a worktree drop and reapplies its path order after remount", () => {
