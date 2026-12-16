@@ -742,14 +742,7 @@ pub(crate) fn classify_ssh_ipc_error(err: &IpcError) -> SshWatchFailureKind {
         .and_then(|s| s.as_str())
         .unwrap_or("");
 
-    if err.code == IpcErrorCode::CliExecutableNotFound
-        || stage == "helper_missing"
-        || stage == "helper_permissions"
-        || err.message.contains("FERRYX_ERR_HELPER_MISSING")
-        || err.message.contains("FERRYX_ERR_HELPER_NOT_EXECUTABLE")
-        || stderr.contains("FERRYX_ERR_HELPER_MISSING")
-        || stderr.contains("FERRYX_ERR_HELPER_NOT_EXECUTABLE")
-    {
+    if err.code == IpcErrorCode::CliExecutableNotFound {
         return SshWatchFailureKind::HelperMissing(err.message.clone());
     }
 
@@ -1751,22 +1744,6 @@ mod tests {
         assert_eq!(
             classify_ssh_ipc_error(&err_missing),
             SshWatchFailureKind::HelperMissing("not found".into())
-        );
-
-        // Helper missing by stage
-        let err_stage_missing = IpcError::new(IpcErrorCode::IoError, "missing")
-            .with_details(serde_json::json!({"stage": "helper_missing"}));
-        assert_eq!(
-            classify_ssh_ipc_error(&err_stage_missing),
-            SshWatchFailureKind::HelperMissing("missing".into())
-        );
-
-        // Helper permissions by stage
-        let err_stage_perm = IpcError::new(IpcErrorCode::Unsupported, "permissions")
-            .with_details(serde_json::json!({"stage": "helper_permissions"}));
-        assert_eq!(
-            classify_ssh_ipc_error(&err_stage_perm),
-            SshWatchFailureKind::HelperMissing("permissions".into())
         );
 
         // Authentication by code

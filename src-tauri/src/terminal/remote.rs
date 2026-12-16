@@ -79,9 +79,7 @@ impl RemoteFailure {
                 let stage = details
                     .and_then(|d| d.get("stage"))
                     .and_then(|v| v.as_str());
-                if stage == Some("helper_missing")
-                    || error.code == crate::ipc::IpcErrorCode::CliExecutableNotFound
-                {
+                if error.code == crate::ipc::IpcErrorCode::CliExecutableNotFound {
                     RemoteFailureKind::Missing
                 } else if error.code != crate::ipc::IpcErrorCode::IoError {
                     RemoteFailureKind::Protocol
