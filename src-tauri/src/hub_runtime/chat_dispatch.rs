@@ -80,7 +80,7 @@ pub(crate) async fn handle(
 }
 
 fn device_harness_write(op: &ChatOp, caller: &ChatCaller) -> bool {
-    *caller == ChatCaller::Device
+    matches!(caller, ChatCaller::Device(_))
         && matches!(
             op,
             ChatOp::UpsertHarness { .. } | ChatOp::DeleteHarness { .. }

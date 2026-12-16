@@ -88,6 +88,33 @@ pub(super) fn resolve_command(command: &str) -> Option<PathBuf> {
     resolve_on_path(command, &path, &exts)
 }
 
+/// The program `execute_turn` spawns for a harness command: a bare name as the file this lookup
+/// finds (so `claude` is `claude.cmd` on Windows, as discovery reported it), a path or a name
+/// nothing matches as given.
+pub(super) fn spawn_program(command: &str) -> PathBuf {
+    let path = std::env::var_os("PATH");
+    let exts = executable_extensions(cfg!(windows), std::env::var_os("PATHEXT").as_deref());
+    spawn_program_with(command, path.as_deref(), &exts)
+}
+
+fn spawn_program_with(command: &str, path: Option<&OsStr>, exts: &[OsString]) -> PathBuf {
+    let command = command.trim();
+    if Path::new(command).components().count() == 1 {
+        if let Some(found) = path.and_then(|path| resolve_on_path(command, path, exts)) {
+            return found;
+        }
+    }
+    PathBuf::from(command)
+}
+
+/// Whether `program` is a Windows batch script (`.cmd`/`.bat`), which runs through cmd.exe.
+pub(super) fn is_batch_script(program: &Path) -> bool {
+    program
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
 fn discover_with(
     path: Option<&OsStr>,
     exts: &[OsString],
@@ -280,6 +307,34 @@ mod tests {
         assert_eq!(resolve_on_path("claude.CMD", &path, &exts), Some(expected));
         dir.file("codex", true);
         assert_eq!(resolve_on_path("codex", &path, &exts), None);
+    }
+
+    #[test]
+    fn a_bare_command_spawns_the_shim_discovery_found() {
+        let dir = TempDir::new();
+        let shim = dir.file("claude.CMD", true);
+        let path = joined(&[&dir.0]);
+        let exts = executable_extensions(true, Some(OsStr::new(".EXE;.CMD")));
+        let program = spawn_program_with(" claude ", Some(&path), &exts);
+        assert_eq!(program, shim);
+        assert!(is_batch_script(&program));
+        assert!(is_batch_script(Path::new("codex.bat")));
+        assert!(!is_batch_script(Path::new("claude.exe")));
+        assert!(!is_batch_script(Path::new("claude")));
+        assert_eq!(
+            spawn_program_with("missing", Some(&path), &exts),
+            PathBuf::from("missing")
+        );
+        assert_eq!(
+            spawn_program_with("claude", None, &exts),
+            PathBuf::from("claude")
+        );
+        let explicit = dir.0.join("elsewhere").join("claude");
+        assert_eq!(
+            spawn_program_with(explicit.to_str().unwrap(), Some(&path), &exts),
+            explicit,
+            "a path is spawned as given"
+        );
     }
 
     #[test]

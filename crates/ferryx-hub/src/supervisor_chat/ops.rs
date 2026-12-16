@@ -186,13 +186,20 @@ impl ChatOp {
 }
 
 /// Who asked: the owner at this machine (desktop IPC, the hub's loopback HTTP), a same-account
-/// standby machine over `supervisor/peer/chat` (its lease machine id), or a paired device.
+/// standby machine over `supervisor/peer/chat` (its lease machine id), or a paired device (its
+/// device id; its sends are recorded with the origin [`device_origin`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "machineId", rename_all = "camelCase")]
 pub enum ChatCaller {
     Owner,
     PeerMachine(String),
-    Device,
+    Device(String),
+}
+
+/// The `originMachineId` a paired device's send is recorded with, so it is never mistaken for a
+/// send made at the holder's own desktop.
+pub fn device_origin(device_id: &str) -> String {
+    format!("device:{device_id}")
 }
 
 /// A memory written through chat: the store stamps `originHostId` with the writing machine.
@@ -396,15 +403,22 @@ pub fn require_holder() -> Result<(), RequestFailure> {
 }
 
 /// Marks every turn a dead generation left `running` as `error` (`interrupted`), never re-run.
-/// Returns how many it marked. Called when a generation opens, before it accepts a turn.
+/// A turn a live task of this process still runs (a generation restarted in-process) is left
+/// alone. Returns how many it marked. Called when a generation opens, before it accepts a turn.
 pub async fn fail_interrupted_turns(pool: &SqlitePool) -> Result<u64, RequestFailure> {
     let sweep = async {
         let mut tx = pool.begin_write().await?;
+        // Read under the write lock: every claim committed before it is in the set.
+        let live = serde_json::to_string(&super::in_flight_request_ids())
+            .unwrap_or_else(|_| "[]".to_owned());
         let marked = sqlx::query(
             "UPDATE supervisor_chat_turns SET status = 'error', error = ?
-              WHERE status = 'running'",
+              WHERE status = 'running'
+                AND (request_id IS NULL
+                     OR request_id NOT IN (SELECT value FROM json_each(?)))",
         )
         .bind(INTERRUPTED)
+        .bind(live)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -437,7 +451,7 @@ pub async fn run_op(
     op: ChatOp,
     caller: ChatCaller,
 ) -> Result<Value, RequestFailure> {
-    if caller == ChatCaller::Device
+    if matches!(caller, ChatCaller::Device(_))
         && matches!(
             op,
             ChatOp::UpsertHarness { .. } | ChatOp::DeleteHarness { .. }
@@ -510,19 +524,31 @@ pub async fn run_op(
         ChatOp::SendTurn { thread_id, input } => {
             let origin = match caller {
                 ChatCaller::PeerMachine(machine_id) => machine_id,
-                ChatCaller::Owner | ChatCaller::Device => installed_machine_id(),
+                ChatCaller::Device(device_id) => device_origin(&device_id),
+                ChatCaller::Owner => installed_machine_id(),
             };
             to_value(&super::send_turn(pool, memory, &thread_id, input, &origin).await?)
         }
         ChatOp::ListHarnesses {} => {
             let harnesses = harness::list_harnesses(pool).await.map_err(hub_failure)?;
-            let views: Vec<_> = harnesses.iter().map(|h| h.to_view()).collect();
+            // `to_view` looks each command up on PATH: filesystem work, off the async workers.
+            let views = tokio::task::spawn_blocking(move || {
+                harnesses.iter().map(|h| h.to_view()).collect::<Vec<_>>()
+            })
+            .await
+            .map_err(|error| RequestFailure::new("INTERNAL", error.to_string()))?;
             Ok(json!({ "harnesses": views }))
         }
-        ChatOp::DiscoverHarnesses {} => to_value(&harness::HarnessDiscovery {
-            candidates: harness::discover_local_harnesses(),
-            machine_id: installed_machine_id(),
-        }),
+        ChatOp::DiscoverHarnesses {} => {
+            let machine_id = installed_machine_id();
+            let candidates = tokio::task::spawn_blocking(harness::discover_local_harnesses)
+                .await
+                .map_err(|error| RequestFailure::new("INTERNAL", error.to_string()))?;
+            to_value(&harness::HarnessDiscovery {
+                candidates,
+                machine_id,
+            })
+        }
         ChatOp::UpsertHarness { input } => {
             let profile = harness::upsert_harness(pool, input)
                 .await
@@ -752,6 +778,11 @@ mod tests {
             serde_json::to_value(ChatCaller::PeerMachine("mach-b".into())).unwrap(),
             json!({"kind": "peerMachine", "machineId": "mach-b"})
         );
+        assert_eq!(
+            serde_json::to_value(ChatCaller::Device("dev-1".into())).unwrap(),
+            json!({"kind": "device", "machineId": "dev-1"})
+        );
+        assert_eq!(device_origin("dev-1"), "device:dev-1");
         let queued = DeferredTurn::Queued {
             request_id: "r1".into(),
             holder_machine_id: None,
@@ -794,7 +825,7 @@ mod tests {
             ChatOp::DeleteHarness {
                 harness_id: "h".into(),
             },
-            ChatCaller::Device,
+            ChatCaller::Device("dev-1".into()),
         )
         .await
         .unwrap_err();

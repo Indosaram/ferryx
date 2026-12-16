@@ -583,7 +583,7 @@ async fn a_device_cannot_write_harnesses_even_through_the_holder() {
     let refused = dispatch(
         &fixture.route(),
         op(json!({"op": "deleteHarness", "harnessId": "h-1"})),
-        ChatCaller::Device,
+        ChatCaller::Device("dev-1".into()),
     )
     .await
     .expect_err("refused");

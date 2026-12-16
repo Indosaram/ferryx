@@ -4,10 +4,11 @@
 //! A generation-scoped task reads the hub's chat bus and pairs each user turn with its reply
 //! through [`ChatReplyWatch`]: one notification per completed assistant turn, opening
 //! [`supervisor_chat_deep_link`](ferryx_hub::supervisor::push_policy::supervisor_chat_deep_link)
-//! for its thread. A reply pushes only while no client shows the panel (the focused holder
-//! desktop, or a phone or browser with the panel in front), so a send made at the holder's own
-//! desktop stays quiet while a send from a phone, CarPlay, another machine or an outbox reaches
-//! the phone once the person has looked away. It is a `finished` alert: each subscription's
+//! for its thread. Only a turn sent from elsewhere pushes: a paired device (phone, CarPlay; its
+//! origin is `device:<id>`), another machine or an outbox delivering for one. A send made at the
+//! holder's own desktop (origin = this machine) never does. A reply also stays quiet while a
+//! client shows the panel (the focused holder desktop, or a phone or browser with the panel in
+//! front). It is a `finished` alert: each subscription's
 //! finished-turn setting decides with the measured turn length, so the default "long turns only"
 //! does not repeat a short reply CarPlay already spoke.
 //!
@@ -40,6 +41,8 @@ pub(crate) fn spawn(
 trait ChatPushSink: Send + Sync {
     /// Whether a client shows the panel at `now`; `None` once the gateway is gone.
     fn panel_shown(&self, now: Instant) -> Option<bool>;
+    /// This machine's id as the hub stamps a send made at its own desktop.
+    fn local_origin(&self) -> String;
     /// Sends `push` to every subscription that wants it; returns the sends made.
     fn deliver(&self, push: ChatReplyPush) -> impl Future<Output = usize> + Send;
 }
@@ -59,7 +62,7 @@ async fn forward(mut events: broadcast::Receiver<ChatStreamEvent>, sink: impl Ch
         let Some(panel_shown) = sink.panel_shown(now) else {
             return;
         };
-        if let Some(push) = watch.observe(&event, now, panel_shown) {
+        if let Some(push) = watch.observe(&event, now, panel_shown, &sink.local_origin()) {
             sink.deliver(push).await;
         }
     }
@@ -70,6 +73,10 @@ struct GatewaySink(Weak<RemoteGatewayState>);
 impl ChatPushSink for GatewaySink {
     fn panel_shown(&self, now: Instant) -> Option<bool> {
         self.0.upgrade().map(|state| state.panel_shown(now))
+    }
+
+    fn local_origin(&self) -> String {
+        ferryx_hub::supervisor_chat::ops::installed_machine_id()
     }
 
     async fn deliver(&self, push: ChatReplyPush) -> usize {
@@ -177,6 +184,10 @@ mod tests {
             Some(self.panel_shown)
         }
 
+        fn local_origin(&self) -> String {
+            "mach-holder".to_owned()
+        }
+
         async fn deliver(&self, push: ChatReplyPush) -> usize {
             let _ = self.pushes.send(push);
             1
@@ -204,6 +215,39 @@ mod tests {
         assert!(
             received.try_recv().is_err(),
             "a second reply without a user turn is quiet"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_to_a_send_at_the_holders_desktop_is_not_forwarded() {
+        let (bus, events) = broadcast::channel(16);
+        let (pushes, mut received) = mpsc::unbounded_channel();
+        let task = tokio::spawn(forward(
+            events,
+            Recorder {
+                panel_shown: false,
+                pushes,
+            },
+        ));
+        let turn = |kind: &str, request: &str, origin: &str| {
+            let mut event = chat_event(kind, "thr-1");
+            event.request_id = Some(request.to_owned());
+            event.origin_machine_id = Some(origin.to_owned());
+            event
+        };
+        bus.send(turn("turn_user", "r-desk", "mach-holder")).unwrap();
+        bus.send(turn("turn_assistant", "r-desk", "mach-holder"))
+            .unwrap();
+        let device = ferryx_hub::supervisor_chat::ops::device_origin("dev-1");
+        bus.send(turn("turn_user", "r-phone", &device)).unwrap();
+        bus.send(turn("turn_assistant", "r-phone", "mach-holder"))
+            .unwrap();
+        drop(bus);
+        tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+        assert_eq!(received.try_recv().expect("the phone's reply").thread_id, "thr-1");
+        assert!(
+            received.try_recv().is_err(),
+            "the desktop's own send pushed nothing"
         );
     }
 

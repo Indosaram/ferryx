@@ -548,29 +548,44 @@ pub async fn list_runtime_stamps(
             .await?
         }
     };
-    rows.into_iter()
-        .map(|row| {
-            Ok(RuntimeStamp {
-                stamp_id: row.0,
-                thread_id: row.1,
-                turn_id: row.2,
-                harness_id: row.3,
-                harness_kind: HarnessKind::parse(&row.4)?,
-                cli_binary: row.5,
-                cli_version: row.6,
-                model: row.7,
-                host_id: row.8,
-                byok: ByokStatus {
-                    provider: row.9,
-                    env_var: row.10,
-                    configured: row.11 != 0,
-                },
-                permission_mode: PermissionMode::parse(&row.12)?,
-                workspace_path: row.13,
-                created_at: row.14,
-            })
-        })
-        .collect()
+    rows.into_iter().map(stamp_from_row).collect()
+}
+
+/// The runtime stamp `stamp_id`, however old.
+pub async fn get_runtime_stamp(pool: &SqlitePool, stamp_id: &str) -> Result<Option<RuntimeStamp>> {
+    let row: Option<StampRow> = sqlx::query_as(
+        "SELECT stamp_id, thread_id, turn_id, harness_id, harness_kind, cli_binary,
+                cli_version, model, host_id, byok_provider, byok_env_var, byok_configured,
+                permission_mode, workspace_path, created_at
+           FROM supervisor_runtime_stamps
+          WHERE stamp_id = ?",
+    )
+    .bind(stamp_id)
+    .fetch_optional(pool)
+    .await?;
+    row.map(stamp_from_row).transpose()
+}
+
+fn stamp_from_row(row: StampRow) -> Result<RuntimeStamp> {
+    Ok(RuntimeStamp {
+        stamp_id: row.0,
+        thread_id: row.1,
+        turn_id: row.2,
+        harness_id: row.3,
+        harness_kind: HarnessKind::parse(&row.4)?,
+        cli_binary: row.5,
+        cli_version: row.6,
+        model: row.7,
+        host_id: row.8,
+        byok: ByokStatus {
+            provider: row.9,
+            env_var: row.10,
+            configured: row.11 != 0,
+        },
+        permission_mode: PermissionMode::parse(&row.12)?,
+        workspace_path: row.13,
+        created_at: row.14,
+    })
 }
 
 /// Executes one supervisor/worker turn through the selected BYO harness profile, recording an
@@ -651,28 +666,21 @@ async fn execute_cli_subprocess(
     permission: PermissionMode,
     byok_env_var: Option<&str>,
 ) -> Result<(String, i32)> {
-    let mut uses_prompt_placeholder = false;
-    let resolved_args: Vec<String> = profile
-        .args
-        .iter()
-        .map(|arg| {
-            let mut out = arg.clone();
-            if out.contains("{prompt}") {
-                uses_prompt_placeholder = true;
-                out = out.replace("{prompt}", &req.prompt);
-            }
-            if out.contains("{model}") {
-                out = out.replace("{model}", model.unwrap_or("default"));
-            }
-            if out.contains("{workspace}") {
-                out = out.replace("{workspace}", req.workspace_path.as_deref().unwrap_or("."));
-            }
-            out
-        })
-        .collect();
+    // A bare name is spawned as the file discovery found (`claude.cmd` on Windows): `Command`
+    // alone looks only for `.exe`, so an npm shim shown as installed would fail to start.
+    let program = discovery::spawn_program(&profile.command);
+    let (resolved_args, prompt_on_stdin) = render_args(
+        &profile.args,
+        &req.prompt,
+        model,
+        req.workspace_path.as_deref(),
+        discovery::is_batch_script(&program),
+    );
 
-    let mut cmd = Command::new(&profile.command);
+    let mut cmd = Command::new(&program);
     cmd.args(&resolved_args)
+        // A turn abandoned by its task (timeout, generation end) never leaves the CLI running.
+        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -704,7 +712,7 @@ async fn execute_cli_subprocess(
         .spawn()
         .map_err(|e| HubError::message(format!("spawn harness '{}': {e}", profile.command)))?;
 
-    if !uses_prompt_placeholder {
+    if prompt_on_stdin {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(req.prompt.as_bytes()).await;
             let _ = stdin.shutdown().await;
@@ -737,6 +745,45 @@ async fn execute_cli_subprocess(
     Ok((stdout, code))
 }
 
+/// The harness arguments with `{prompt}`, `{model}` and `{workspace}` filled in, and whether the
+/// prompt goes to stdin (no `{prompt}` placeholder). cmd.exe re-parses a batch script's
+/// arguments, so for a `.cmd`/`.bat` program the placeholder is dropped and the prompt goes to
+/// stdin: a prompt is never passed to cmd.exe as an argument.
+fn render_args(
+    args: &[String],
+    prompt: &str,
+    model: Option<&str>,
+    workspace: Option<&str>,
+    batch_script: bool,
+) -> (Vec<String>, bool) {
+    let mut prompt_in_args = false;
+    let rendered = args
+        .iter()
+        .filter_map(|arg| {
+            let mut out = arg.clone();
+            if out.contains("{prompt}") {
+                if batch_script {
+                    out = out.replace("{prompt}", "");
+                    if out.is_empty() {
+                        return None;
+                    }
+                } else {
+                    prompt_in_args = true;
+                    out = out.replace("{prompt}", prompt);
+                }
+            }
+            if out.contains("{model}") {
+                out = out.replace("{model}", model.unwrap_or("default"));
+            }
+            if out.contains("{workspace}") {
+                out = out.replace("{workspace}", workspace.unwrap_or("."));
+            }
+            Some(out)
+        })
+        .collect();
+    (rendered, !prompt_in_args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,6 +791,26 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
+    #[test]
+    fn a_batch_shim_gets_its_prompt_on_stdin_never_as_an_argument() {
+        let args: Vec<String> = ["run", "{prompt}", "--model={model}", "--ask={prompt}"]
+            .map(str::to_owned)
+            .to_vec();
+        let (plain, on_stdin) = render_args(&args, "hi\n\"there\"", Some("m1"), None, false);
+        assert_eq!(
+            plain,
+            ["run", "hi\n\"there\"", "--model=m1", "--ask=hi\n\"there\""]
+        );
+        assert!(!on_stdin);
+        let (batch, on_stdin) = render_args(&args, "hi\n\"there\"", Some("m1"), None, true);
+        assert_eq!(batch, ["run", "--model=m1", "--ask="]);
+        assert!(on_stdin, "a batch shim reads the prompt from stdin");
+        let (none, on_stdin) = render_args(&["-p".to_owned()], "x", None, None, false);
+        assert_eq!(none, ["-p"]);
+        assert!(on_stdin);
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn harness_crud_redacts_byok_and_rejects_raw_secrets() {
         let pool = crate::storage::memory().await.unwrap();
@@ -796,6 +863,7 @@ mod tests {
         assert!(list_harnesses(&pool).await.unwrap().is_empty());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn execute_turn_runs_cli_harness_and_records_runtime_stamp() {
         let pool = crate::storage::memory().await.unwrap();
@@ -852,6 +920,11 @@ mod tests {
             .unwrap();
         assert_eq!(stamps.len(), 1);
         assert_eq!(stamps[0].stamp_id, out.stamp.stamp_id);
+        assert_eq!(
+            get_runtime_stamp(&pool, &out.stamp.stamp_id).await.unwrap(),
+            Some(stamps[0].clone())
+        );
+        assert_eq!(get_runtime_stamp(&pool, "stamp-none").await.unwrap(), None);
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 //! The paired-device routes of supervisor chat, for the phone and CarPlay (plan
 //! `goat-supervisor-lease-chat-ui` rev 4, lane 6). Each route maps to one `ChatOp` run through
-//! `crate::hub_runtime::chat_dispatch::handle` as `ChatCaller::Device`.
+//! `crate::hub_runtime::chat_dispatch::handle` as `ChatCaller::Device` with the calling device's
+//! id, so its sends are recorded as coming from that device.
 //!
 //! The holder serves them. A standby answers `409 SUPERVISOR_STANDBY` with
 //! `{holderMachineId, holderLabel}` except for `POST .../turns` (the dispatcher forwards it to
@@ -57,12 +58,16 @@ pub(crate) trait DeviceDispatch: Send + Sync {
     async fn run(&self, op: ChatOp) -> Result<serde_json::Value, RequestFailure>;
 }
 
-struct DaemonDispatch(Arc<RemoteGatewayState>);
+struct DaemonDispatch {
+    state: Arc<RemoteGatewayState>,
+    device_id: String,
+}
 
 #[async_trait::async_trait]
 impl DeviceDispatch for DaemonDispatch {
     async fn run(&self, op: ChatOp) -> Result<serde_json::Value, RequestFailure> {
-        crate::hub_runtime::chat_dispatch::handle(&self.0, op, ChatCaller::Device).await
+        let caller = ChatCaller::Device(self.device_id.clone());
+        crate::hub_runtime::chat_dispatch::handle(&self.state, op, caller).await
     }
 }
 
@@ -80,12 +85,19 @@ pub(crate) fn dispatch_for_test(dispatch: Option<(Arc<dyn DeviceDispatch>, Durat
     TEST_DISPATCH.with(|slot| *slot.borrow_mut() = dispatch);
 }
 
-fn dispatcher(state: &Arc<RemoteGatewayState>) -> (Arc<dyn DeviceDispatch>, Duration) {
+fn dispatcher(
+    state: &Arc<RemoteGatewayState>,
+    device_id: &str,
+) -> (Arc<dyn DeviceDispatch>, Duration) {
     #[cfg(test)]
     if let Some(seam) = TEST_DISPATCH.with(|slot| slot.borrow().clone()) {
         return seam;
     }
-    (Arc::new(DaemonDispatch(state.clone())), TURN_WAIT)
+    let dispatch = DaemonDispatch {
+        state: state.clone(),
+        device_id: device_id.to_owned(),
+    };
+    (Arc::new(dispatch), TURN_WAIT)
 }
 
 /// Where a device op is answered.
@@ -130,15 +142,16 @@ async fn respond(
     mutation: bool,
     op: Result<ChatOp, &'static str>,
 ) -> Response {
-    if let Err(response) = agent_control_service::http_device_async(state, headers, mutation).await
-    {
-        return response;
-    }
+    let device =
+        match agent_control_service::http_device_async(state, headers, mutation).await {
+            Ok(device) => device,
+            Err(response) => return response,
+        };
     let op = match op {
         Ok(op) => op,
         Err(message) => return invalid(message),
     };
-    let (dispatch, turn_wait) = dispatcher(state);
+    let (dispatch, turn_wait) = dispatcher(state, &device.id);
     match placement(&op) {
         Placement::Holder => {
             if let Some(refusal) = crate::hub_runtime::standby_refusal() {
