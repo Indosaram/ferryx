@@ -471,6 +471,10 @@ pub mod drain {
     pub const STOP_WAIT_SECS: u64 = 10;
     /// Bytes of a `pty.list` reply the survey reports; a longer reply lists sessions anyway.
     const LIST_REPLY_LIMIT: usize = 4096;
+    /// Bytes a survey or action may print. A root reports at most its hex-encoded `pty.list`
+    /// reply plus its names, and each helper process one line, so this covers 128 occupied roots;
+    /// the 16 KiB probe limit is exceeded by two of them.
+    pub const OUTPUT_LIMIT: usize = 128 * (2 * LIST_REPLY_LIMIT + 1024);
 
     /// The only replies the host-side re-check accepts as "no session": the helper's whole
     /// `pty.list` answer with an empty list, in either key order serde_json may emit. The host has

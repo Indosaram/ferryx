@@ -935,7 +935,7 @@ pub(crate) async fn drain_idle_helpers(host: &SshHost) -> Result<drain::DrainOut
     let env = runtime::detect(host).await?;
     drain_idle_helpers_with(&env, |executor, script, timeout| async move {
         let plan = direct::ssh_plan(host, executor.command(&script), false)?;
-        direct::bounded_output(&plan, timeout).await
+        direct::bounded_output_with_limit(&plan, timeout, drain::OUTPUT_LIMIT).await
     })
     .await
 }
