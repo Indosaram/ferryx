@@ -500,6 +500,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
       <ImageActionsProvider actions={imageActions}>
         <article
           ref={articleRef}
+          data-message-role="assistant"
           aria-label={turnLabel}
           className={cn("flex flex-col items-start gap-1 my-2 w-full", className)}
         >

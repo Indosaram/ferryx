@@ -231,7 +231,7 @@ export function InboxPopover({
         {items.length === 0 ? (
           <div data-testid="inbox-empty" className="flex flex-col items-center px-4 py-6 text-center">
             {caughtUp ? <SuccessCheck animate className="mb-2 size-6 text-status-success" /> : null}
-            <p className="text-[12.5px] font-semibold text-foreground">Nothing is waiting on you.</p>
+            <p className="text-[12px] font-semibold text-foreground">Nothing is waiting on you.</p>
             <p className="mt-1.5 max-w-[260px] leading-relaxed text-muted-foreground">
               Agents show up here when they need your input or finish their work.
             </p>
@@ -258,16 +258,16 @@ export function InboxPopover({
                           onClick={() => focus(item)}
                         >
                           <span className="flex min-w-0 items-center gap-1.5">
-                            <span className={cn("shrink-0 rounded px-1.5 py-px text-[10.5px] font-semibold", KIND_STYLE[item.kind])}>
+                            <span className={cn("shrink-0 rounded px-1.5 py-px text-[10px] font-semibold", KIND_STYLE[item.kind])}>
                               {KIND_LABEL[item.kind]}
                             </span>
-                            {!item.decision ? <span className="min-w-0 truncate text-[12.5px] font-semibold text-foreground">{item.title}</span> : null}
-                            {!item.decision && item.hostLabel ? <span className="shrink-0 rounded bg-muted px-1 text-[10.5px] text-muted-foreground">{item.hostLabel}</span> : null}
-                            <time className="ml-auto shrink-0 text-[10.5px] tabular-nums text-muted-foreground">{formatAttentionTime(item.returnAtMs, tick)}</time>
+                            {!item.decision ? <span className="min-w-0 truncate text-[12px] font-semibold text-foreground">{item.title}</span> : null}
+                            {!item.decision && item.hostLabel ? <span className="shrink-0 rounded bg-muted px-1 text-[10px] text-muted-foreground">{item.hostLabel}</span> : null}
+                            <time className="ml-auto shrink-0 text-[10px] tabular-nums text-muted-foreground">{formatAttentionTime(item.returnAtMs, tick)}</time>
                           </span>
                           {item.locationLabel ? <span className="mt-0.5 min-w-0 truncate text-[11px] text-muted-foreground">{item.locationLabel}</span> : null}
                           {!item.decision && item.reason ? (
-                            <span title={item.reason} className="mt-1 line-clamp-2 min-w-0 break-words rounded border border-border/60 bg-background/40 px-1.5 py-0.5 font-mono text-[10.5px] leading-snug text-foreground/85">
+                            <span title={item.reason} className="mt-1 line-clamp-2 min-w-0 break-words rounded border border-border/60 bg-background/40 px-1.5 py-0.5 font-mono text-[10px] leading-snug text-foreground/85">
                               {item.reason}
                             </span>
                           ) : null}

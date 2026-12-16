@@ -48,9 +48,12 @@ export interface SessionRowExtraProps {
   readonly snoozedLabel?: string | null;
   readonly delivery?: DeliveryPillView | null;
   readonly heldDraft?: HeldDraftControls | null;
+  readonly trailing?: ReactNode;
+  readonly testId?: string;
+  readonly className?: string;
 }
 
-const PILL = 'inline-flex shrink-0 items-center rounded-full px-1.5 py-px text-[11px] font-medium';
+const PILL = 'inline-flex shrink-0 items-center rounded-full px-1.5 py-px text-xs font-medium';
 
 const DELIVERY_TONE: Record<DeliveryPillView['tone'], string> = {
   sent: 'bg-secondary text-muted-foreground',
@@ -134,6 +137,9 @@ export function SessionRow({
   snoozedLabel,
   delivery,
   heldDraft,
+  trailing,
+  testId,
+  className,
 }: SessionRowProps & SessionRowExtraProps) {
   const pills = snoozedLabel || delivery ? (
     <span className="mt-0.5 flex flex-wrap gap-1">
@@ -145,7 +151,7 @@ export function SessionRow({
     <button
       type="button"
       onClick={onOpen}
-      data-testid="session-row"
+      data-testid={testId ? undefined : 'session-row'}
       data-state={state}
       aria-current={selected ? 'true' : undefined}
       className={cn(ROW_BASE, 'w-full', touch && 'min-h-11 py-2 text-sm', selected && 'bg-worktree-sidebar-accent')}
@@ -171,24 +177,27 @@ export function SessionRow({
       ? [{ label: goal.paused ? SUPERVISOR_COPY.resume : SUPERVISOR_COPY.pause, disabled: goal.pending, onSelect: goal.onTogglePaused }]
       : []),
   ];
-  if (items.length === 0 && !heldDraft) return button;
+  if (items.length === 0 && !heldDraft && !trailing && !testId && !className) return button;
   const row = (
     <div className="flex items-start gap-1">
       {button}
-      <OverflowMenu
-        label={`Actions for ${title}`}
-        touch={touch}
-        trigger={<span aria-hidden="true">⋯</span>}
-        triggerClassName={cn('rounded-md px-2', touch ? 'min-h-11 min-w-11 text-base' : 'min-h-8 min-w-8 text-sm')}
-        items={items}
-      />
+      {trailing}
+      {items.length > 0 ? (
+        <OverflowMenu
+          label={`Actions for ${title}`}
+          touch={touch}
+          trigger={<span aria-hidden="true">⋯</span>}
+          triggerClassName={cn('rounded-md px-2', touch ? 'min-h-11 min-w-11 text-base' : 'min-h-8 min-w-8 text-sm')}
+          items={items}
+        />
+      ) : null}
     </div>
   );
-  if (!heldDraft) return row;
+  if (!heldDraft && !testId && !className) return row;
   return (
-    <div className="flex flex-col gap-1">
+    <div data-testid={testId} data-state={testId ? state : undefined} className={cn('flex flex-col gap-1', className)}>
       {row}
-      <HeldDraftIndicator heldDraft={heldDraft} touch={touch} />
+      {heldDraft ? <HeldDraftIndicator heldDraft={heldDraft} touch={touch} /> : null}
     </div>
   );
 }
@@ -278,7 +287,7 @@ export function HeldRowList<T>({
     >
       {held.pendingUrgentCount > 0 ? (
         <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex justify-center">
-          <span role="status" data-testid="pending-urgent" className="rounded-full bg-primary px-2.5 py-0.5 text-[11px] font-semibold text-primary-foreground shadow-sm">
+          <span role="status" data-testid="pending-urgent" className="rounded-full bg-primary px-2.5 py-0.5 text-xs font-semibold text-primary-foreground shadow-sm">
             {`${held.pendingUrgentCount} new ${held.pendingUrgentCount === 1 ? 'needs' : 'need'} you`}
           </span>
         </div>

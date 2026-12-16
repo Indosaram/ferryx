@@ -20,8 +20,7 @@ import { getHostPlatform } from "../../lib/platform";
 import { setChromiumEngineAvailable } from "../../lib/browserSettings";
 import { isStructuredIpcError } from "../../lib/tauri";
 import { Badge } from "../ui/badge";
-import { Button } from "../ui/button";
-import { SettingRow, SettingsGroup } from "./primitives";
+import { MicroButton, SettingRow, SettingsGroup } from "./primitives";
 
 export const BROWSER_ENGINE_INSTALL_PROGRESS_EVENT = "browser_engine_install_progress";
 
@@ -263,26 +262,23 @@ export function BrowserEngineGroup() {
               <span className="truncate">{stateLabel}</span>
             </Badge>
             {previous ? (
-              <Button
+              <MicroButton
                 type="button"
                 variant="outline"
-                size="sm"
                 disabled={busy}
                 onClick={() => run("rollback")}
-                className="h-7 px-2 text-[11px]"
                 title="Go back to the engine that was installed before this one"
                 data-testid="browser-engine-rollback"
               >
                 {busyAction === "rollback" ? "Switching..." : `Use ${previous}`}
-              </Button>
+              </MicroButton>
             ) : null}
-            <Button
+            <MicroButton
               type="button"
               variant="outline"
-              size="sm"
               disabled={busy || status == null}
               onClick={() => (installed ? setConfirmingRemove(true) : run("install"))}
-              className="h-7 gap-1.5 px-2 text-[11px]"
+              className="gap-1.5"
               data-testid="browser-engine-action"
             >
               {installed ? (
@@ -291,7 +287,7 @@ export function BrowserEngineGroup() {
                 <Download className="size-3.5" aria-hidden="true" />
               )}
               {installed ? "Remove" : "Download"}
-            </Button>
+            </MicroButton>
           </div>
         </SettingRow>
 
@@ -350,26 +346,22 @@ export function BrowserEngineGroup() {
               Remove engine? Open Chromium tabs keep running until closed.
             </p>
             <div className="flex items-center gap-2">
-              <Button
+              <MicroButton
                 type="button"
                 variant="destructive"
-                size="sm"
-                className="h-7 px-2 text-[11px]"
                 onClick={() => run("remove")}
                 data-testid="browser-engine-remove-confirm-yes"
               >
                 Remove
-              </Button>
-              <Button
+              </MicroButton>
+              <MicroButton
                 type="button"
                 variant="outline"
-                size="sm"
-                className="h-7 px-2 text-[11px]"
                 onClick={() => setConfirmingRemove(false)}
                 data-testid="browser-engine-remove-confirm-cancel"
               >
                 Cancel
-              </Button>
+              </MicroButton>
             </div>
           </div>
         ) : null}
@@ -390,18 +382,17 @@ export function BrowserEngineGroup() {
                 </p>
               </div>
             </div>
-            <Button
+            <MicroButton
               type="button"
               variant="outline"
-              size="sm"
               disabled={busy}
               onClick={retry}
-              className="h-7 shrink-0 gap-1.5 px-2 text-[11px]"
+              className="shrink-0 gap-1.5"
               data-testid="browser-engine-retry"
             >
               <RotateCcw className="size-3.5" aria-hidden="true" />
               Retry
-            </Button>
+            </MicroButton>
           </div>
         ) : null}
       </SettingsGroup>

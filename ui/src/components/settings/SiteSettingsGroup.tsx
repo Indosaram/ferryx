@@ -8,8 +8,7 @@ import {
   sitePermissionErrorCode,
   type SitePermission,
 } from "../../lib/browserSitePermissions";
-import { Button } from "../ui/button";
-import { SettingRow, SettingsGroup } from "./primitives";
+import { AlertText, MicroButton, SettingRow, SettingsGroup } from "./primitives";
 
 interface SiteEntry {
   profile: string;
@@ -78,9 +77,9 @@ export function SiteSettingsGroup() {
       description="Camera, microphone, screen sharing, notifications, location and clipboard decisions you asked Ferryx to remember. Sites without a decision are asked every time."
     >
       {error ? (
-        <div role="alert" className="px-3 py-2 text-[11px] text-destructive">
+        <AlertText className="px-3 py-2">
           {error}
-        </div>
+        </AlertText>
       ) : null}
       {entries !== null && sites.length === 0 ? (
         <div className="px-3 py-2 text-[11px] text-muted-foreground" data-testid="site-settings-empty">
@@ -109,16 +108,14 @@ export function SiteSettingsGroup() {
               </span>
             }
           >
-            <Button
+            <MicroButton
               type="button"
               variant="outline"
-              size="sm"
               onClick={() => revoke({ profile: site.profile, origin: site.origin })}
-              className="h-7 px-2 text-[11px]"
               aria-label={`Reset permissions for ${site.origin}`}
             >
               Reset
-            </Button>
+            </MicroButton>
           </SettingRow>
         </div>
       ))}

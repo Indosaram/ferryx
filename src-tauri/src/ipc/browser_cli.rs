@@ -2452,6 +2452,16 @@ fn remote_browser_error_to_ipc(e: crate::remote::browser_backend::RemoteBrowserE
             format!("A JavaScript {kind} dialog is blocking the page: {message}"),
         )
         .with_details(serde_json::json!({ "type": kind, "message": message })),
+        error @ (RemoteBrowserError::EngineNotInstalled { .. }
+        | RemoteBrowserError::EngineOffscreenUnsupported { .. }) => {
+            let (code, _, _) = crate::remote::browser_ws::map_remote_browser_error(&error);
+            let details = crate::remote::browser_ws::remote_browser_error_details(&error);
+            let ipc = IpcError::new(IpcErrorCode::Custom(code.into()), error.to_string());
+            match details {
+                Some(details) => ipc.with_details(details),
+                None => ipc,
+            }
+        }
     }
 }
 
@@ -5249,7 +5259,7 @@ mod tests {
         let socket_path = temp_dir.path().join("browser.sock");
         let token_path = token_path_for(&socket_path);
         // An exited holder leaves its socket node behind.
-        drop(std::os::unix::net::UnixListener::bind(&socket_path).expect("bind stale socket"));
+        crate::test_support::stale_unix_socket(&socket_path);
         let stale_inode = fs::symlink_metadata(&socket_path)
             .expect("stale socket metadata")
             .ino();

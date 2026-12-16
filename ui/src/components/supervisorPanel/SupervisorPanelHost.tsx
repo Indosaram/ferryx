@@ -487,6 +487,7 @@ export function SupervisorPanelHost({
         holder={holderBanner('strip')}
         menuItems={holderShown ? holderMenuItems(hub.hub, lease) : undefined}
         readOnly={holderFailure !== null}
+        visible={isVisible}
       />
     );
   }

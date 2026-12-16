@@ -96,7 +96,7 @@ import { MahoTabSwitcher, type MahoTabSwitcherDirection } from "./MahoTabSwitche
 import { activateMahoTab, closeMahoTab, tabNeedsSession } from "./mahoBrowserTabActions";
 import { sharedClosedTabStack } from "../../../lib/closedTabStack";
 import { useBrowserAutoArchive } from "./mahoAutoArchive";
-import { useAppearanceSettings, useResolvedTheme } from "../../../lib/appearanceSettings";
+import { useResolvedTheme } from "../../../lib/appearanceSettings";
 import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
 import { tidyTodayTabs } from "./mahoTabTidy";
 
@@ -308,8 +308,7 @@ export function useMahoBrowserShell({
     [state.miniBrowserId, state.tabs],
   );
   const miniBrowserId = state.miniBrowserId;
-  const { settings: appearance } = useAppearanceSettings();
-  const scheme: MahoScheme = useResolvedTheme(appearance.theme) === "light" ? "light" : "dark";
+  const scheme: MahoScheme = useResolvedTheme();
   const spaceColor = state.spaces[state.activeSpaceId]?.color;
 
   const [width, setWidth] = useState(() => loadSidebarWidthForMode("browser"));
@@ -925,8 +924,7 @@ export type MahoBrowserMiniPaneProps = {
  */
 export function MahoBrowserMiniPane({ visible, store = browserStore }: MahoBrowserMiniPaneProps) {
   const miniBrowserId = useBrowserStore((snapshot) => snapshot.miniBrowserId, store);
-  const { settings: appearance } = useAppearanceSettings();
-  const scheme: MahoScheme = useResolvedTheme(appearance.theme) === "light" ? "light" : "dark";
+  const scheme: MahoScheme = useResolvedTheme();
   if (!visible || !miniBrowserId) return null;
   return (
     <div data-testid="maho-mini-slot" className="contents">

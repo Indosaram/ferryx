@@ -17,6 +17,10 @@ use serde::Serialize;
 use url::Url;
 
 use super::direct::bridge::bridge_tcp_listener_to_quic;
+use super::direct::candidates::{
+    bind_v6_socket, gather_candidates, punch_and_handshake, HandshakePlan, HandshakeSide,
+    CANDIDATE_GATHER_BUDGET,
+};
 use super::direct::cert::generate_ephemeral_cert;
 use super::direct::datagram::{spawn_datagram_reader, DatagramMux};
 use super::direct::offer::{DirectConnectionOffer, DirectRole};
@@ -28,14 +32,21 @@ use super::direct::stun::{
 use super::direct_metrics::{DirectFailureReason, DirectSide};
 use super::direct_route::{DirectGuard, DirectRoutes, RETRY_BASE};
 use super::direct_wire::{
-    check_answer, offer_session_id, DirectAnswerEnvelope, DirectOfferEnvelope, DIRECT_OFFER_PATH,
-    MAX_DIRECT_BODY_BYTES,
+    check_answer, check_answer_v2, offer_session_id, offer_v2_enabled, unix_now_ms,
+    DirectAnswerEnvelope, DirectAnswerEnvelopeV2, DirectOfferEnvelope, DirectOfferEnvelopeV2,
+    DirectOfferV2, DIRECT_OFFER_PATH, MAX_DIRECT_BODY_BYTES,
 };
 
 /// Whole negotiation budget: STUN, offer round trip, punch and QUIC handshake.
 pub const DIRECT_ATTEMPT_BUDGET: Duration = Duration::from_secs(3);
 const PUNCH_BUDGET: Duration = Duration::from_millis(1200);
 const QUIC_SERVER_NAME: &str = "ferryx-direct";
+/// Budget for reading the host's capabilities before choosing the offer version.
+const CAPABILITIES_BUDGET: Duration = Duration::from_millis(1000);
+/// Largest capabilities document read while choosing the offer version.
+const MAX_CAPABILITIES_BYTES: usize = 64 * 1024;
+/// Machine error code of a v2 offer the host refused because both ends are symmetric NAT.
+pub const DIRECT_SYMMETRIC_NAT_CODE: &str = "DIRECT_SYMMETRIC_NAT";
 pub const DEFAULT_STUN_SERVERS: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -248,8 +259,13 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
             tokio::time::sleep(RETRY_BASE).await;
             continue;
         };
-        metrics.record_attempt(DirectSide::Client, host_id);
-        match tokio::time::timeout(DIRECT_ATTEMPT_BUDGET, negotiate(http, attempt)).await {
+        let outcome = tokio::time::timeout(DIRECT_ATTEMPT_BUDGET, negotiate(http, attempt)).await;
+        // A symmetric-NAT skip is a predicted relay outcome (D1.14), not an attempt: M5 counts
+        // it apart from real failures.
+        if !matches!(outcome, Ok(Err(DirectConnectError::SymmetricNat))) {
+            metrics.record_attempt(DirectSide::Client, host_id);
+        }
+        match outcome {
             Ok(Ok((origin, conn, guard))) => {
                 if !routes.publish(host_id, epoch, origin, guard) {
                     continue;
@@ -262,11 +278,12 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
                 routes.mark_disconnected(host_id, epoch, Instant::now());
             }
             Ok(Err(err @ (DirectConnectError::Unsupported | DirectConnectError::SymmetricNat))) => {
-                metrics.record_failure(
-                    DirectSide::Client,
-                    host_id,
-                    DirectFailureReason::from_connect_error(&err),
-                );
+                let reason = DirectFailureReason::from_connect_error(&err);
+                if err == DirectConnectError::SymmetricNat {
+                    metrics.record_skip(DirectSide::Client, host_id, reason);
+                } else {
+                    metrics.record_failure(DirectSide::Client, host_id, reason);
+                }
                 log_attempt_failure(host_id, &err, failures.saturating_add(1));
                 routes.fail(host_id, epoch, Instant::now());
                 failures = failures.max(6);
@@ -334,13 +351,82 @@ pub(crate) async fn connect_once(
 }
 
 pub(crate) fn offer_url(base_url: &str) -> Result<Url, DirectConnectError> {
+    api_url(base_url, &DIRECT_OFFER_PATH)
+}
+
+fn api_url(base_url: &str, route: &[&str]) -> Result<Url, DirectConnectError> {
     let mut url = Url::parse(base_url).map_err(transport)?;
     url.path_segments_mut()
         .map_err(|_| transport("base url cannot be a base"))?
         .pop_if_empty()
         .extend(["api", "v1"])
-        .extend(DIRECT_OFFER_PATH);
+        .extend(route);
     Ok(url)
+}
+
+/// What the host's `/api/v1/capabilities` says about direct offers. Every field defaults, so an
+/// old host (no field, or no readable document) gets v1 and reads as NAT class unknown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostDirectCapabilities {
+    #[serde(default)]
+    pub direct_offer_v2: bool,
+    #[serde(default)]
+    pub direct_nat_class: NatClass,
+}
+
+/// The offer this client sends: v2 only to a host that advertised it, and only while
+/// `FERRYX_DIRECT_OFFER_V2` is not `0` here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OfferVersion {
+    V1,
+    V2 { host_nat_class: NatClass },
+}
+
+pub(crate) async fn select_offer_version(
+    http: &reqwest::Client,
+    attempt: &DirectAttempt,
+    v2_enabled: bool,
+) -> OfferVersion {
+    if !v2_enabled {
+        return OfferVersion::V1;
+    }
+    let capabilities =
+        tokio::time::timeout(CAPABILITIES_BUDGET, host_direct_capabilities(http, attempt))
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+    if capabilities.direct_offer_v2 {
+        OfferVersion::V2 {
+            host_nat_class: capabilities.direct_nat_class,
+        }
+    } else {
+        OfferVersion::V1
+    }
+}
+
+async fn host_direct_capabilities(
+    http: &reqwest::Client,
+    attempt: &DirectAttempt,
+) -> Option<HostDirectCapabilities> {
+    let mut response = http
+        .get(api_url(&attempt.base_url, &["capabilities"]).ok()?)
+        .bearer_auth(&attempt.bearer)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len() + chunk.len() > MAX_CAPABILITIES_BYTES {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).ok()
 }
 
 async fn stun_servers() -> Vec<SocketAddr> {
@@ -357,6 +443,16 @@ async fn stun_servers() -> Vec<SocketAddr> {
 }
 
 async fn negotiate(
+    http: &reqwest::Client,
+    attempt: &DirectAttempt,
+) -> Result<(String, quinn::Connection, DirectGuard), DirectConnectError> {
+    match select_offer_version(http, attempt, offer_v2_enabled()).await {
+        OfferVersion::V1 => negotiate_v1(http, attempt).await,
+        OfferVersion::V2 { host_nat_class } => negotiate_v2(http, attempt, host_nat_class).await,
+    }
+}
+
+async fn negotiate_v1(
     http: &reqwest::Client,
     attempt: &DirectAttempt,
 ) -> Result<(String, quinn::Connection, DirectGuard), DirectConnectError> {
@@ -384,7 +480,7 @@ async fn negotiate(
         ),
     };
 
-    let answer = post_offer(http, attempt, &envelope).await?;
+    let answer: DirectAnswerEnvelope = post_offer(http, attempt, &envelope).await?;
     check_answer(&envelope.offer, &answer, &attempt.host_key)
         .map_err(|_| DirectConnectError::Untrusted)?;
     let peer: SocketAddrV4 = answer.answer.public_endpoint;
@@ -410,7 +506,76 @@ async fn negotiate(
         .map_err(transport)?
         .await
         .map_err(transport)?;
+    expose_on_loopback(conn, endpoint).await
+}
 
+/// D1.2: publish every candidate (LAN, server-reflexive, IPv6) with this side's NAT class,
+/// skip a pair whose both ends are endpoint-dependent before any offer, and race the punch and
+/// pinned QUIC handshake over every candidate pair.
+async fn negotiate_v2(
+    http: &reqwest::Client,
+    attempt: &DirectAttempt,
+    host_nat_class: NatClass,
+) -> Result<(String, quinn::Connection, DirectGuard), DirectConnectError> {
+    let socket = crate::paired_host::direct::bind_direct_socket(
+        crate::paired_host::direct::preferred_local_port(),
+    )
+    .await
+    .map_err(transport)?;
+    let socket_v6 = bind_v6_socket().await;
+    let stun: Vec<String> = DEFAULT_STUN_SERVERS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    let gathered =
+        gather_candidates(&socket, socket_v6.as_ref(), &stun, CANDIDATE_GATHER_BUDGET).await;
+    check_nat_pair(gathered.nat_class, host_nat_class)?;
+    if gathered.candidates.is_empty() {
+        return Err(transport("no direct candidate address"));
+    }
+    let cert = generate_ephemeral_cert().map_err(transport)?;
+    let punch_nonce: [u8; 32] = rand::random();
+    let envelope = DirectOfferEnvelopeV2 {
+        version: 2,
+        source_machine_id: attempt.own_machine_id.clone(),
+        target_machine_id: attempt.host_machine_id.clone(),
+        offer: DirectOfferV2::new_at(
+            offer_session_id(&attempt.own_machine_id, &attempt.host_machine_id),
+            gathered.candidates,
+            cert.cert_der.clone(),
+            punch_nonce,
+            unix_now_ms(),
+            gathered.nat_class,
+            &attempt.signing_key,
+        ),
+    };
+
+    let answer: DirectAnswerEnvelopeV2 = post_offer(http, attempt, &envelope).await?;
+    check_answer_v2(&envelope.offer, &answer, &attempt.host_key)
+        .map_err(|_| DirectConnectError::Untrusted)?;
+    let sockets: Vec<tokio::net::UdpSocket> = std::iter::once(socket).chain(socket_v6).collect();
+    let (conn, endpoint) = punch_and_handshake(
+        sockets,
+        &answer.answer.candidates,
+        HandshakePlan {
+            cert: &cert,
+            peer_cert_der: &answer.answer.cert_der,
+            local_nonce: punch_nonce,
+            peer_nonce: answer.answer.punch_nonce,
+            punch_budget: PUNCH_BUDGET,
+            side: HandshakeSide::Client(QUIC_SERVER_NAME),
+        },
+    )
+    .await
+    .map_err(transport)?;
+    expose_on_loopback(conn, endpoint).await
+}
+
+/// Serves the verified QUIC connection on a loopback-only listener and returns its origin.
+async fn expose_on_loopback(
+    conn: quinn::Connection,
+    endpoint: quinn::Endpoint,
+) -> Result<(String, quinn::Connection, DirectGuard), DirectConnectError> {
     // Loopback only: the adapter must never be reachable from the network.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -425,11 +590,15 @@ async fn negotiate(
     Ok((origin, conn, guard))
 }
 
-pub(crate) async fn post_offer(
+pub(crate) async fn post_offer<Offer, Answer>(
     http: &reqwest::Client,
     attempt: &DirectAttempt,
-    envelope: &DirectOfferEnvelope,
-) -> Result<DirectAnswerEnvelope, DirectConnectError> {
+    envelope: &Offer,
+) -> Result<Answer, DirectConnectError>
+where
+    Offer: Serialize,
+    Answer: serde::de::DeserializeOwned,
+{
     let mut response = http
         .post(offer_url(&attempt.base_url)?)
         .bearer_auth(&attempt.bearer)
@@ -459,6 +628,17 @@ pub(crate) async fn post_offer(
             "relay refused the direct offer; staying on relay"
         );
         return Err(DirectConnectError::Unsupported);
+    }
+    if status.as_u16() == 409 {
+        // A v2 host refuses an offer whose both ends are endpoint-dependent NAT (D1.14).
+        let body = response.text().await.unwrap_or_default();
+        let code = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|value| value["error"]["code"].as_str().map(str::to_owned));
+        if code.as_deref() == Some(DIRECT_SYMMETRIC_NAT_CODE) {
+            return Err(DirectConnectError::SymmetricNat);
+        }
+        return Err(transport(format!("offer rejected: {status}")));
     }
     if !status.is_success() {
         return Err(transport(format!("offer rejected: {status}")));

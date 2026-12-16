@@ -971,7 +971,7 @@ export function Sidebar({
           onPointerDown={startResize}
           onLostPointerCapture={endResize}
           onKeyDown={resizeWithKeyboard}
-          className="no-drag absolute inset-y-0 right-0 z-30 w-1.5 cursor-col-resize touch-none"
+          className="group no-drag absolute inset-y-0 right-0 z-30 w-1.5 cursor-col-resize touch-none"
         >
           <span className="pointer-events-none absolute inset-y-0 right-0 w-px bg-worktree-sidebar-border transition-colors group-hover:bg-ring/45" />
         </div>

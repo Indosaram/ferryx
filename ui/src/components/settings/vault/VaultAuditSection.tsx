@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ShieldCheck } from "lucide-react";
 
-import { Button } from "../../ui/button";
+import { AlertText, MicroButton } from "../primitives";
 import {
   extractVaultError,
   getVaultAudit,
@@ -63,17 +63,16 @@ export function VaultAuditSection() {
         <p className="text-[11px] text-muted-foreground" data-testid="vault-audit-count">
           {entries.length === 0 ? "No audit events yet." : `${entries.length} recorded events, newest first.`}
         </p>
-        <Button
+        <MicroButton
           type="button"
           variant="outline"
-          size="sm"
           onClick={verify}
           disabled={busy}
           data-testid="vault-audit-verify"
-          className="h-7 px-3 text-[11px]"
+          className="px-3"
         >
           <ShieldCheck className="size-3" /> {busy ? "Verifying..." : "Verify chain"}
-        </Button>
+        </MicroButton>
       </div>
 
       {state.status === "ok" ? (
@@ -120,9 +119,9 @@ export function VaultAuditSection() {
       ) : null}
 
       {error ? (
-        <p role="alert" className="text-[11px] text-destructive">
+        <AlertText>
           {error}
-        </p>
+        </AlertText>
       ) : null}
     </div>
   );

@@ -112,7 +112,7 @@ describe('the supervisor mark, glyphs and setup', () => {
 
   it('turns the working glyph slowly, and only when motion is welcome', () => {
     const { container } = render(<StatusGlyph state="working" />);
-    expect(container.querySelector('circle')?.getAttribute('class')).toContain('motion-safe:animate-[spin_3s_linear_infinite]');
+    expect(container.querySelector('circle')?.getAttribute('class')).toContain('motion-safe:animate-spin-slow');
   });
 
   it('says what the supervisor never does on its own before it is turned on', () => {

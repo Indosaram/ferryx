@@ -140,6 +140,25 @@ pub struct NativeTerminalFocusPayload {
     pub session_id: String,
 }
 
+/// Why a native terminal's output stream ended, so the pane can tell a shell that exited from a
+/// daemon that went away. A daemon killed outright sends no frame at all: its end of the attach
+/// stream just closes, and that is the only evidence a client gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NativeTerminalStreamEndCause {
+    /// The daemon reported the session's exit.
+    Exited,
+    /// The stream closed with no exit report: the daemon died or dropped the connection.
+    DaemonDisconnected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTerminalStreamEndedPayload {
+    pub session_id: String,
+    pub cause: NativeTerminalStreamEndCause,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeTerminalTitlePayload {
@@ -5900,8 +5919,9 @@ impl NativeTerminalSurfaceHostState {
                                     app,
                                     &session_id_owned,
                                     "native_terminal_stream_ended",
-                                    NativeTerminalFocusPayload {
+                                    NativeTerminalStreamEndedPayload {
                                         session_id: session_id_owned.clone(),
+                                        cause: NativeTerminalStreamEndCause::DaemonDisconnected,
                                     },
                                 ) {
                                     tracing::warn!(session_id = %session_id_owned, %error, "Failed to notify terminal stream disconnect");
@@ -6472,8 +6492,9 @@ impl NativeTerminalSurfaceHostState {
                                     app,
                                     &session_id_owned,
                                     "native_terminal_stream_ended",
-                                    NativeTerminalFocusPayload {
+                                    NativeTerminalStreamEndedPayload {
                                         session_id: session_id_owned.clone(),
+                                        cause: NativeTerminalStreamEndCause::Exited,
                                     },
                                 ) {
                                     tracing::warn!(session_id = %session_id_owned, %error, "Failed to notify terminal stream disconnect");
@@ -10040,6 +10061,54 @@ mod tests {
         assert_eq!(payload["generation"], 9);
         assert!(payload["descriptor"].is_null());
         harness._app.unlisten(listener);
+    }
+
+    async fn stream_end_cause(
+        harness: &DirectRenderHarness,
+        end: impl std::future::Future,
+    ) -> String {
+        use tauri::Listener;
+        let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let listener = harness
+            ._app
+            .listen("native_terminal_stream_ended", move |event| {
+                sender.send(event.payload().to_string()).unwrap();
+            });
+        end.await;
+        let payload = tokio::time::timeout(std::time::Duration::from_secs(3), received.recv())
+            .await
+            .expect("the pump reports the end of the stream")
+            .unwrap();
+        harness._app.unlisten(listener);
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["sessionId"], harness.request.session_id);
+        payload["cause"].as_str().expect("a typed cause").to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_stream_closed_without_an_exit_reports_the_daemon_disconnected() {
+        let mut harness = DirectRenderHarness::new(vec![]);
+        // A killed daemon sends nothing; its end of the attach stream just closes.
+        let (closed, _) = tokio::sync::mpsc::channel(1);
+        let original = std::mem::replace(&mut harness._output, closed);
+        let close = async move { drop(original) };
+        assert_eq!(
+            stream_end_cause(&harness, close).await,
+            "daemonDisconnected"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exit_frame_ends_the_stream_with_the_exited_cause() {
+        let harness = DirectRenderHarness::new(vec![]);
+        let exit = DaemonStreamMessage::Exit {
+            session_id: harness.request.session_id.clone().into(),
+            exit_code: Some(0),
+            incarnation: None,
+        };
+        let output = harness._output.clone();
+        let send = async move { output.send(exit).await.unwrap() };
+        assert_eq!(stream_end_cause(&harness, send).await, "exited");
     }
 
     #[tokio::test]

@@ -247,7 +247,7 @@ pub async fn observe(
             tracing::warn!(
                 role = %health.role,
                 code = ROLE_FAILING,
-                last_error = ?health.last_error,
+                last_error = ?health.last_error.as_deref().map(crate::outbound_redact::redact),
                 failing_since = ?health.failing_since,
                 failures = health.consecutive_failures,
                 "a supervisor role's model calls are failing"

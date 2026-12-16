@@ -338,6 +338,8 @@ pub fn publish_panel_prs(lane: &ferryx_hub::supervisor::pr_lane::PrLane) {
         changed
     };
     if changed {
+        // The digest reads PR checks and reviews from this lane.
+        ferryx_hub::supervisor::assistant::nudge();
         let _ = PANEL_EVENTS.send(json!({ "type": PANEL_PRS_EVENT, "lane": lane.feed() }));
     }
 }

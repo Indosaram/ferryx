@@ -7,6 +7,8 @@ import {
 } from "./accountAttach";
 import {
   openAccountTunnel,
+  type FetchLikeInit,
+  type TunnelResponse,
   type TunnelTransport,
   type TunnelWebSocket,
 } from "./attachTunnel";
@@ -531,6 +533,34 @@ export function storeAccountSessionToken(token: string, origin: string = getConf
   dispatchAccountSessionChanged(issuer);
 }
 
+function isIosTauriShell(): boolean {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return false;
+  const nav = typeof navigator !== "undefined" ? navigator : null;
+  const ua = nav?.userAgent ?? "";
+  const platform = nav?.platform ?? "";
+  return /iPhone|iPad|iPod/i.test(ua) || /iPhone|iPad|iPod/i.test(platform);
+}
+
+/**
+ * Mirrors the connected supervisor host's gateway base URL and device bearer token into
+ * the iOS CarPlay credentials file (`Application Support/Ferryx/carplay-credentials.json`).
+ * Never pass an account session token: the host gateway only accepts a device bearer token.
+ */
+export function writeCarPlayCredentials(baseUrl: string, token: string): void {
+  if (!baseUrl || !token || !isIosTauriShell()) return;
+  void import("@tauri-apps/api/core")
+    .then(({ invoke }) => invoke("write_carplay_credentials", { baseUrl, token }))
+    .catch(() => {});
+}
+
+/** Clears the iOS CarPlay credentials file. No-op outside the iOS Tauri shell. */
+export function clearCarPlayCredentials(): void {
+  if (!isIosTauriShell()) return;
+  void import("@tauri-apps/api/core")
+    .then(({ invoke }) => invoke("clear_carplay_credentials"))
+    .catch(() => {});
+}
+
 export function clearStoredAccountSessionToken(): void {
   const storage = typeof window !== "undefined" ? window.localStorage : null;
   const issuer = storage?.getItem(ACCOUNT_TOKEN_ORIGIN_KEY) ?? null;
@@ -542,6 +572,7 @@ export function clearStoredAccountSessionToken(): void {
     clearAccountLastSelectedTarget();
   }
   if (issuer) clearStoredAccountEntitlementSnapshot(issuer);
+  clearCarPlayCredentials();
   dispatchAccountSessionChanged(issuer ?? getConfiguredAccountOrigin());
 }
 
@@ -1547,6 +1578,11 @@ export interface AccountConnection {
   readonly machine: AccountMachineView;
   readonly deviceToken: string;
   openWebSocket(pathAndQuery: string): Promise<TunnelWebSocket>;
+  /**
+   * One request the host may hold open (a long-poll), on a tunnel of its own so it never stalls
+   * the shared HTTP stream. The tunnel opens on first use and reopens once it closes.
+   */
+  fetchHeld(pathAndQuery: string, init?: FetchLikeInit): Promise<TunnelResponse>;
   close(): void;
   /** True once this connection or its tunnel transport has closed (for example a relay idle drop). */
   readonly isClosed: boolean;
@@ -1566,6 +1602,29 @@ export function createAccountConnection(params: {
   // resolves after the connection closed never leaves its tunnel open.
   const pendingTunnels = new Set<() => void>();
   let isClosed = false;
+  let heldTunnel: { transport: TunnelTransport; close: () => void } | null = null;
+  let heldOpening: Promise<{ transport: TunnelTransport; close: () => void }> | null = null;
+
+  const openHeldTunnel = async (): Promise<{ transport: TunnelTransport; close: () => void }> => {
+    const attachKey = params.attachKey ?? (await getOrCreateAttachKey());
+    if (!attachKey) throw new AccountSessionError("ATTACH_KEY_UNSUPPORTED", "Failed to get or create attach key");
+    if (isClosed) throw connectionClosed();
+    const session = await allocateSession(params.relayUrl, params.accountSessionToken, params.machine.machineId);
+    if (isClosed) throw connectionClosed();
+    const opened = await openTunnel({
+      relayOrigin: params.machine.relayOrigin || params.relayUrl,
+      machineId: params.machine.machineId,
+      enrollmentEpoch: params.machine.enrollmentEpoch,
+      machineAttachPublicKey: params.machine.attachPublicKey,
+      localKeyPair: attachKey,
+      sessionId: session.sessionId,
+    });
+    if (isClosed) {
+      opened.close();
+      throw connectionClosed();
+    }
+    return opened;
+  };
 
   return {
     transport: params.httpTransport,
@@ -1614,10 +1673,29 @@ export function createAccountConnection(params: {
       };
       return ws;
     },
+    async fetchHeld(pathAndQuery: string, init?: FetchLikeInit): Promise<TunnelResponse> {
+      if (isClosed) throw connectionClosed();
+      if (!heldTunnel || heldTunnel.transport.isClosed === true) {
+        heldTunnel = null;
+        heldOpening ??= openHeldTunnel()
+          .then((opened) => {
+            heldTunnel = opened;
+            return opened;
+          })
+          .finally(() => {
+            heldOpening = null;
+          });
+        await heldOpening;
+      }
+      if (!heldTunnel) throw connectionClosed();
+      return heldTunnel.transport.fetchLike(pathAndQuery, init);
+    },
     close() {
       if (isClosed) return;
       isClosed = true;
       params.httpClose();
+      heldTunnel?.close();
+      heldTunnel = null;
       for (const ws of Array.from(openSockets)) {
         try {
           ws.close();

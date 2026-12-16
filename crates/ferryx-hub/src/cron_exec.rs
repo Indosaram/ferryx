@@ -804,9 +804,8 @@ async fn job_script(
         })?;
     if run.exit_code != Some(0) {
         return Err(HubError::message(format!(
-            "cron script failed on {name} with {:?}: {}",
-            run.exit_code,
-            run.stderr.trim()
+            "cron script failed on {name} with {}",
+            script_failure(run.exit_code, &run.stderr, &run.stdout)
         )));
     }
     if let Some(line) =
@@ -817,6 +816,35 @@ async fn job_script(
         )));
     }
     Ok(run.stdout)
+}
+
+/// `exit code N: <detail>` (or `signal: <detail>`) for a failed script, where the detail is
+/// its stderr, else its stdout: a script that logs its failure to stdout or to a file used to
+/// surface as the opaque `Some(N): ` with nothing after it.
+fn script_failure(code: Option<i32>, stderr: &str, stdout: &str) -> String {
+    let detail = [stderr.trim(), stdout.trim()]
+        .into_iter()
+        .find(|text| !text.is_empty())
+        .unwrap_or("(no stderr/stdout output)");
+    match code {
+        Some(code) => format!("exit code {code}: {detail}"),
+        None => format!("signal: {detail}"),
+    }
+}
+
+/// Splits a `cron script failed [on HOST] with STATUS: DETAIL` error into its status and
+/// detail. STATUS is `exit code N` or `signal`, or the `Some(N)`/`None` that runs recorded
+/// before 2026-12; both are accepted because stored problems and run rows keep the old text.
+pub(crate) fn split_script_failure(error: &str) -> Option<(&str, &str)> {
+    let rest = error.trim_start().strip_prefix("cron script failed ")?;
+    let rest = match rest.strip_prefix("with ") {
+        Some(rest) => rest,
+        None => rest.strip_prefix("on ")?.split_once(" with ")?.1,
+    };
+    Some(match rest.split_once(':') {
+        Some((status, detail)) => (status.trim(), detail.trim()),
+        None => (rest.trim(), ""),
+    })
 }
 
 async fn run_script(
@@ -894,10 +922,10 @@ async fn run_script(
         if let Some(fault) = failed_run_fault(script, &stderr, cwd) {
             return Err(fault.error());
         }
+        let stdout = String::from_utf8_lossy(&output.stdout);
         return Err(HubError::message(format!(
-            "cron script failed with {:?}: {}",
-            output.status.code(),
-            stderr.trim()
+            "cron script failed with {}",
+            script_failure(output.status.code(), &stderr, &stdout)
         )));
     }
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1460,7 +1488,7 @@ mod tests {
         .await
         .unwrap_err()
         .to_string();
-        assert!(failed.contains("cron script failed with Some(3)"));
+        assert!(failed.contains("cron script failed with exit code 3: nope"));
         let skipped = run_payload(
             &pool,
             "empty-script",
@@ -1641,7 +1669,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(
-            error.contains("cron script failed on maho-mac with Some(3): no token"),
+            error.contains("cron script failed on maho-mac with exit code 3: no token"),
             "{error}"
         );
     }

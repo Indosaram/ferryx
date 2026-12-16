@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { Switch } from "../../ui/switch";
-import { Button } from "../../ui/button";
+import { AlertText, MicroButton } from "../primitives";
 import {
   extractVaultError,
   getVaultMcpRegistrations,
@@ -67,17 +67,16 @@ export function VaultMcpSection() {
         <div data-testid="vault-mcp-unloaded" className="text-[11px]">
           {error ? (
             <>
-              <p role="alert" className="break-words text-destructive">{error}</p>
-              <Button
+              <AlertText className="break-words">{error}</AlertText>
+              <MicroButton
                 type="button"
                 variant="outline"
-                size="sm"
                 onClick={load}
                 data-testid="vault-mcp-retry"
-                className="mt-1 h-7 px-2 text-[11px]"
+                className="mt-1"
               >
                 Try again
-              </Button>
+              </MicroButton>
             </>
           ) : (
             <p className="py-3 text-center text-muted-foreground">Reading agent registrations...</p>
@@ -116,9 +115,9 @@ export function VaultMcpSection() {
         })
       )}
       {loaded && error ? (
-        <p role="alert" className="text-[11px] text-destructive">
+        <AlertText>
           {error}
-        </p>
+        </AlertText>
       ) : null}
     </div>
   );

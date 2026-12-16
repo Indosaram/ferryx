@@ -486,6 +486,49 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     tauriListen.mockImplementation(async () => () => undefined);
   });
 
+  it.each([
+    ["exited", "Terminal process exited"],
+    ["daemonDisconnected", "Terminal daemon disconnected"],
+  ] as const)("shows a %s stream end as its own state until a reattach succeeds", async (cause, label) => {
+    // Given: the stream listener is registered and the first attach completed.
+    let ended: ((event: { payload: { sessionId: string; cause: string } }) => void) | undefined;
+    const registered = deferred(); const attached = deferred(); const reattaching = deferred(); const reattach = deferred();
+    let attaches = 0;
+    tauriListen.mockImplementation(async (event, handler) => {
+      if (event === "native_terminal_stream_ended") { ended = handler; registered.resolve(); }
+      return () => undefined;
+    });
+    tauriInvoke.mockImplementation(async command => {
+      if (command === "cmd_native_terminal_attach" && ++attaches === 1) attached.resolve();
+      else if (command === "cmd_native_terminal_attach") { reattaching.resolve(); await reattach.promise; }
+      return command === "cmd_native_terminal_set_bounds" ? PRESENTED : undefined;
+    });
+    const id = `stream-end-${cause}`;
+    const view = render(<NativeTerminalPane session={session(id)} active={false} />);
+    try {
+      await act(async () => { await registered.promise; await attached.promise; });
+      expect(view.queryByTestId("native-terminal-stream-ended")).toBeNull();
+
+      // When: the stream ends with this cause and the reattach is still in flight.
+      await act(async () => { ended!({ payload: { sessionId: id, cause } }); await reattaching.promise; });
+
+      // Then: the pane names the cause, and it is a status rather than the attach error banner.
+      const state = view.getByTestId("native-terminal-stream-ended");
+      expect(state.getAttribute("data-cause")).toBe(cause);
+      expect(state.getAttribute("role")).toBe("status");
+      expect(state.textContent).toBe(label);
+      expect(view.queryByRole("alert")).toBeNull();
+      expect(view.container.textContent).not.toContain("SESSION_NOT_FOUND");
+
+      // And: a reattach that succeeds clears it.
+      await act(async () => { reattach.resolve(); });
+      await waitFor(() => expect(view.queryByTestId("native-terminal-stream-ended")).toBeNull());
+    } finally {
+      await act(async () => { view.unmount(); });
+      tauriListen.mockImplementation(async () => () => undefined);
+    }
+  });
+
   it("preserves paired blocked admission reason and stops attachment retries", async () => {
     // Given: stream and admission signals are registered before triggering recovery.
     vi.useFakeTimers();

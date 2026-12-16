@@ -7,18 +7,20 @@ import {
   loadAnnounceLevel,
   loadToolCallVisibility,
   saveAnnounceLevel,
+  saveRenderMath,
   saveToolCallVisibility,
   TOOL_CALL_VISIBILITIES,
   type ToolCallVisibility,
 } from "../../lib/paneChatPreferences";
 import type { AnnounceLevel } from "../../remote/chat/messages/announcer";
 import { SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
+import { usePaneChatPreferences } from "../../lib/usePaneChatPreferences";
 
 /**
- * Settings -> Chat: the two pane-chat preferences the transcript reads (t3code
+ * Settings -> Chat: the pane-chat preferences the transcript reads (t3code
  * docs/user/activity-log.md, "Hide tool calls" and "Screen reader announcements").
  *
- * Both are device-local, like the reference: they live under `ferryx.*` keys in this window's
+ * These are device-local, like the reference: they live under `ferryx.*` keys in this window's
  * storage, and a mounted pane re-reads them the moment one changes. The copy is the reference's
  * own wording, because the promise it makes ("approvals, questions, and errors always show") is
  * what the transcript implements.
@@ -51,6 +53,7 @@ const ANNOUNCE_LEVEL_DESCRIPTION: Record<AnnounceLevel, string> = {
 };
 
 export function ChatSection() {
+  const { renderMath } = usePaneChatPreferences();
   const [toolCallVisibility, setToolCallVisibility] = useState<ToolCallVisibility>(() =>
     loadToolCallVisibility(),
   );
@@ -75,6 +78,18 @@ export function ChatSection() {
       <h2 id="settings-chat-heading" className="sr-only">
         Chat
       </h2>
+
+      <SettingsGroup title="Chat display" description="Applies to this browser or device only.">
+        <SettingRow label="Render math in chat" description="Display formulas in assistant messages as formatted math.">
+          <input
+            type="checkbox"
+            aria-label="Render math in chat"
+            className="size-4"
+            checked={renderMath}
+            onChange={(event) => saveRenderMath(event.target.checked)}
+          />
+        </SettingRow>
+      </SettingsGroup>
 
       <SettingsGroup
         title="Tool calls in chat"

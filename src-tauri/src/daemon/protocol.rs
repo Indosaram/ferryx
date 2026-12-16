@@ -1850,9 +1850,14 @@ pub enum DaemonRequest {
     },
     /// The owner's project decisions for a new agent session working in `cwd` (the local hook
     /// reporter asks on SessionStart). Empty when the project's switch is off, nothing applies,
-    /// or the hub is not open here. Gated by `agentMemoryBlockV1`.
+    /// or the hub is not open here. Gated by `agentMemoryBlockV1`. `session_id` is the asking pane's
+    /// `FERRYX_SESSION_ID`, left out of the project picture's session list; an older hook sends
+    /// none, and then no session is left out.
+    #[serde(rename_all = "camelCase")]
     AgentMemoryBlock {
         cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
     },
     /// The prompt an agent pane is asking right now, read from its reconstructed screen.
     /// `registry_id` names the pane's agent when the caller knows it; otherwise the daemon
@@ -4206,6 +4211,7 @@ mod tests {
                 attempts: 3,
                 successes: 1,
                 failures: [("transport".to_owned(), 2)].into_iter().collect(),
+                skips: Default::default(),
                 route: Some(HostRouteState::Direct),
                 last_change_unix_ms: Some(1_700_000_000_000),
                 rtt_samples: 1,

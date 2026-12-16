@@ -372,7 +372,7 @@ pub struct BootFacts {
     /// The variable that would set the home platform's missing owner id
     /// ([`crate::hub::Hub::missing_owner_variable`]); `None` when an owner is set.
     pub owner_missing: Option<&'static str>,
-    /// The supervisor's pane workspace resolved, or why it did not.
+    /// The supervisor pane's workspace resolved, or why it did not; `Ok` when no pane is armed.
     pub workspace: std::result::Result<(), String>,
     /// This daemon's supervisor lease; `None` for an unleased hub.
     pub lease: Option<crate::control::LiveLease>,

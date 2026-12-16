@@ -281,27 +281,47 @@ impl GenerationEffects for DaemonEffects {
     }
 
     async fn self_check(&self, launch: &HubLaunch) {
-        let cwd = launch
-            .config
-            .supervisor_cwd
-            .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let workspace = launch
-            .bridge
-            .lane_workspace(&cwd.to_string_lossy())
-            .await
-            .map(drop)
-            .map_err(|error| error.to_string());
-        let facts = ferryx_hub::readiness::BootFacts {
-            owner_missing: launch.hub.missing_owner_variable(),
-            workspace,
-            lease: lease_gate().map(|gate| lease_status(Some(gate.as_ref()))),
-        };
+        let facts = boot_facts(launch).await;
         let home = launch.hub.home_session().storage_key();
         if let Err(error) = ferryx_hub::readiness::self_check(&launch.hub.pool, &home, &facts).await
         {
             tracing::warn!(%error, "hub start self-check did not run");
         }
+    }
+}
+
+/// The directory the supervisor pane launches in, `None` when no pane is armed: the configured
+/// supervisor cwd, else the daemon's own working directory.
+fn supervisor_pane_cwd(config: &HubConfig) -> Option<std::path::PathBuf> {
+    if !config.supervisor_pane {
+        return None;
+    }
+    let cwd = config
+        .supervisor_cwd
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    Some(cwd)
+}
+
+/// What the start self-check knows that the hub database does not. The workspace is resolved
+/// only for an armed supervisor pane, the one launch that goes into a directory of the daemon's
+/// choosing: lanes launch in their own repositories and Slack turns need no pane. Without a
+/// pane, resolving the daemon's working directory (`/` under launchd) would report a workspace
+/// nothing launches in.
+pub(super) async fn boot_facts(launch: &HubLaunch) -> ferryx_hub::readiness::BootFacts {
+    let workspace = match supervisor_pane_cwd(&launch.config) {
+        Some(cwd) => launch
+            .bridge
+            .lane_workspace(&cwd.to_string_lossy())
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string()),
+        None => Ok(()),
+    };
+    ferryx_hub::readiness::BootFacts {
+        owner_missing: launch.hub.missing_owner_variable(),
+        workspace,
+        lease: lease_gate().map(|gate| lease_status(Some(gate.as_ref()))),
     }
 }
 
@@ -311,15 +331,8 @@ impl GenerationEffects for DaemonEffects {
 pub(super) async fn open_generation(launch: &HubLaunch) -> Generation {
     launch.effects.refresh_directives(launch).await;
     launch.effects.flush_pending(&launch.hub.pool).await;
-    if launch.config.supervisor_pane {
-        let preset = ferryx_hub::meta::pane::SupervisorPanePreset::from_parts(
-            launch
-                .config
-                .supervisor_cwd
-                .clone()
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
-            Vec::new(),
-        );
+    if let Some(cwd) = supervisor_pane_cwd(&launch.config) {
+        let preset = ferryx_hub::meta::pane::SupervisorPanePreset::from_parts(cwd, Vec::new());
         tracing::info!(title = %preset.title, "supervisor pane preset is armed");
         if !preset.command.is_empty() {
             launch

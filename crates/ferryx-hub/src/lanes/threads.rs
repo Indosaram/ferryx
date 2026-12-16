@@ -1,6 +1,5 @@
-//! Slack lane thread refs. The lane stores `slack:<channel>:<root_ts>` and a
-//! status post carries the working, waiting, verifying, done, or failed emoji. A claimed done is
-//! only verifying; done is shown once the claim is verified.
+//! Slack lane thread refs. The lane stores `slack:<channel>:<root_ts>`; an owner line about a
+//! lane opens with its status emoji ([`ThreadStatus::prefix`]).
 use sqlx::SqlitePool;
 
 use crate::error::Result;
@@ -19,14 +18,6 @@ pub enum ThreadStatus {
 }
 
 impl ThreadStatus {
-    pub const ALL: [ThreadStatus; 5] = [
-        Self::Working,
-        Self::Waiting,
-        Self::Verifying,
-        Self::Done,
-        Self::Failed,
-    ];
-
     pub fn prefix(self) -> &'static str {
         match self {
             Self::Working => "🔄 ",
@@ -35,28 +26,6 @@ impl ThreadStatus {
             Self::Done => "✅ ",
             Self::Failed => "⛔ ",
         }
-    }
-
-    pub fn reaction(self) -> &'static str {
-        match self {
-            Self::Working => "arrows_counterclockwise",
-            Self::Waiting => "double_vertical_bar",
-            Self::Verifying => "mag",
-            Self::Done => "white_check_mark",
-            Self::Failed => "x",
-        }
-    }
-
-    /// What the status means, in the owner's language.
-    pub fn owner_text(self) -> String {
-        let (korean, english) = match self {
-            Self::Working => ("진행 중", "working"),
-            Self::Waiting => ("대기 중", "waiting"),
-            Self::Verifying => ("완료 보고됨, 확인 중", "reported done, verifying"),
-            Self::Done => ("완료", "done"),
-            Self::Failed => ("실패", "failed"),
-        };
-        crate::locale::text(korean, english)
     }
 }
 
@@ -78,55 +47,6 @@ fn is_channel_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-}
-
-pub const DISCORD_THREAD_NAME_MAX_CHARS: usize = 100;
-
-pub fn strip_status_prefix(title: &str) -> &str {
-    let trimmed = title.trim();
-    for status in ThreadStatus::ALL {
-        if let Some(rest) = trimmed.strip_prefix(status.prefix().trim_end()) {
-            return rest.strip_prefix(' ').unwrap_or(rest).trim();
-        }
-    }
-    trimmed
-}
-
-/// Discord thread titles carry the same status emoji and stop at 100 characters.
-pub fn discord_thread_name(status: ThreadStatus, title: &str) -> String {
-    let clean = strip_status_prefix(title);
-    let base = if clean.is_empty() { "lane" } else { clean };
-    let full = format!("{}{base}", status.prefix());
-    full.chars().take(DISCORD_THREAD_NAME_MAX_CHARS).collect()
-}
-
-pub fn thread_status_for_lane(status: crate::lanes::state::LaneStatus) -> ThreadStatus {
-    use crate::lanes::state::LaneStatus;
-    match status {
-        LaneStatus::Working => ThreadStatus::Working,
-        LaneStatus::Queued | LaneStatus::Blocked | LaneStatus::NotDone => ThreadStatus::Waiting,
-        LaneStatus::DoneClaimed => ThreadStatus::Verifying,
-        LaneStatus::VerifiedDone | LaneStatus::Closed => ThreadStatus::Done,
-        LaneStatus::Failed => ThreadStatus::Failed,
-    }
-}
-
-pub fn starter_text(status: ThreadStatus, key: &str, title: &str) -> String {
-    let title = escape(title.trim());
-    let key = escape(key.trim());
-    if key.is_empty() {
-        format!("{}lane: {title}", status.prefix())
-    } else {
-        format!("{}lane {key}: {title}", status.prefix())
-    }
-}
-
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace("<!", "&lt;!")
-        .replace("<@", "&lt;@")
 }
 
 pub async fn bind_lane_thread(pool: &SqlitePool, lane_key: &str, bot_id: &str) -> Result<()> {
@@ -156,75 +76,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_slack_ref_parses_and_a_status_post_names_the_lane() {
+    fn a_slack_ref_parses_and_a_status_names_its_emoji() {
         let thread = thread_ref("C0123", "1700.0001");
         assert_eq!(parse_ref(&thread), Some(("C0123", "1700.0001")));
         assert!(parse_ref("slack:nope:1").is_none());
-        assert_eq!(
-            starter_text(ThreadStatus::Working, "gate", "Ship <it>"),
-            "🔄 lane gate: Ship &lt;it&gt;"
-        );
-        assert_eq!(ThreadStatus::Done.reaction(), "white_check_mark");
-        assert_eq!(ThreadStatus::Waiting.reaction(), "double_vertical_bar");
-        assert_eq!(
-            discord_thread_name(ThreadStatus::Done, "🔄 Ship it"),
-            "✅ Ship it"
-        );
-        let long = discord_thread_name(ThreadStatus::Working, &"x".repeat(200));
-        assert_eq!(long.chars().count(), DISCORD_THREAD_NAME_MAX_CHARS);
-        assert!(long.starts_with("🔄 "));
-        assert_eq!(
-            thread_status_for_lane(crate::lanes::state::LaneStatus::Blocked),
-            ThreadStatus::Waiting
-        );
-    }
-
-    #[test]
-    fn a_claimed_done_is_verifying_and_only_a_verified_lane_is_done() {
-        use crate::lanes::state::LaneStatus;
-        let shown: Vec<_> = LaneStatus::ALL
-            .into_iter()
-            .map(|status| (status, thread_status_for_lane(status)))
-            .collect();
-        assert_eq!(
-            shown,
-            vec![
-                (LaneStatus::Queued, ThreadStatus::Waiting),
-                (LaneStatus::Working, ThreadStatus::Working),
-                (LaneStatus::Blocked, ThreadStatus::Waiting),
-                (LaneStatus::DoneClaimed, ThreadStatus::Verifying),
-                (LaneStatus::NotDone, ThreadStatus::Waiting),
-                (LaneStatus::VerifiedDone, ThreadStatus::Done),
-                (LaneStatus::Closed, ThreadStatus::Done),
-                (LaneStatus::Failed, ThreadStatus::Failed),
-            ]
-        );
         assert_eq!(ThreadStatus::Verifying.prefix(), "🔎 ");
-        assert_eq!(ThreadStatus::Verifying.reaction(), "mag");
-        assert_eq!(ThreadStatus::Verifying.owner_text(), "완료 보고됨, 확인 중");
         assert_eq!(ThreadStatus::Failed.prefix(), "⛔ ");
-        assert_eq!(ThreadStatus::Failed.reaction(), "x");
-        assert_eq!(
-            crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
-                ThreadStatus::Verifying.owner_text()
-            }),
-            "reported done, verifying"
-        );
-        // A Discord title moves between every pair of statuses without stacking emoji.
-        for from in ThreadStatus::ALL {
-            for to in ThreadStatus::ALL {
-                let renamed = discord_thread_name(to, &discord_thread_name(from, "Ship it"));
-                assert_eq!(
-                    renamed,
-                    format!("{}Ship it", to.prefix()),
-                    "{from:?} -> {to:?}"
-                );
-            }
-        }
-        assert_eq!(
-            discord_thread_name(ThreadStatus::Verifying, "✅ Ship it"),
-            "🔎 Ship it"
-        );
     }
 
     #[tokio::test]

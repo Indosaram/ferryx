@@ -1,8 +1,8 @@
 use crate::{
     codec::{checked_bytes, push_i32, push_u16, push_u32, usize_to_u16, Decoder},
-    Capabilities, ClipboardImageChunk, CodecError, GuestPermissions, HostStatus, PairingTrustGrant,
-    PairingTrustRequest, RttProbe, SecureAttentionRequest, SecureAttentionResponse, SessionEnded,
-    WireCodec,
+    Capabilities, ClipboardImageChunk, ClipboardTextChunk, CodecError, GuestPermissions,
+    HostStatus, PairingTrustGrant, PairingTrustRequest, RttProbe, SecureAttentionRequest,
+    SecureAttentionResponse, SessionEnded, UnicodeText, WireCodec,
 };
 
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 4096;
@@ -52,10 +52,12 @@ pub enum ControlMessageType {
     DirectPathOffer = 35,
     DirectPathCandidates = 36,
     DirectPathSwitch = 37,
+    ClipboardTextChunk = 38,
+    UnicodeText = 39,
 }
 
 impl ControlMessageType {
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 40] = [
         Self::RequestKeyFrame,
         Self::StartStream,
         Self::StopStream,
@@ -94,6 +96,8 @@ impl ControlMessageType {
         Self::DirectPathOffer,
         Self::DirectPathCandidates,
         Self::DirectPathSwitch,
+        Self::ClipboardTextChunk,
+        Self::UnicodeText,
     ];
 
     /// Additional capability required on both peers for parity extensions.
@@ -119,6 +123,8 @@ impl ControlMessageType {
             Self::DirectPathOffer | Self::DirectPathCandidates | Self::DirectPathSwitch => {
                 Some(Capabilities::DIRECT_PATH)
             }
+            Self::ClipboardTextChunk => Some(Capabilities::CLIPBOARD_TEXT_CHUNK),
+            Self::UnicodeText => Some(Capabilities::UNICODE_TEXT),
             _ => None,
         }
     }
@@ -175,6 +181,8 @@ impl TryFrom<u8> for ControlMessageType {
             35 => Ok(Self::DirectPathOffer),
             36 => Ok(Self::DirectPathCandidates),
             37 => Ok(Self::DirectPathSwitch),
+            38 => Ok(Self::ClipboardTextChunk),
+            39 => Ok(Self::UnicodeText),
             unknown => Err(CodecError::UnknownControlMessageType(unknown)),
         }
     }
@@ -1115,6 +1123,8 @@ pub enum ControlMessage {
     DirectPathOffer(crate::DirectPathCandidates),
     DirectPathCandidates(crate::DirectPathCandidates),
     DirectPathSwitch(crate::DirectPathSwitch),
+    ClipboardTextChunk(ClipboardTextChunk),
+    UnicodeText(UnicodeText),
 }
 
 impl ControlMessage {
@@ -1158,6 +1168,8 @@ impl ControlMessage {
             Self::DirectPathOffer(_) => ControlMessageType::DirectPathOffer,
             Self::DirectPathCandidates(_) => ControlMessageType::DirectPathCandidates,
             Self::DirectPathSwitch(_) => ControlMessageType::DirectPathSwitch,
+            Self::ClipboardTextChunk(_) => ControlMessageType::ClipboardTextChunk,
+            Self::UnicodeText(_) => ControlMessageType::UnicodeText,
         }
     }
 }
@@ -1201,6 +1213,8 @@ impl WireCodec for ControlMessage {
             Self::DisplayModeResult(value) => value.encode()?,
             Self::DirectPathOffer(value) | Self::DirectPathCandidates(value) => value.encode()?,
             Self::DirectPathSwitch(value) => value.encode()?,
+            Self::ClipboardTextChunk(value) => value.encode()?,
+            Self::UnicodeText(value) => value.encode()?,
         };
         output.extend_from_slice(&body);
         Ok(output)
@@ -1315,6 +1329,10 @@ impl WireCodec for ControlMessage {
             ControlMessageType::DirectPathSwitch => Ok(Self::DirectPathSwitch(
                 crate::DirectPathSwitch::decode(body)?,
             )),
+            ControlMessageType::ClipboardTextChunk => {
+                Ok(Self::ClipboardTextChunk(ClipboardTextChunk::decode(body)?))
+            }
+            ControlMessageType::UnicodeText => Ok(Self::UnicodeText(UnicodeText::decode(body)?)),
         }
     }
 }

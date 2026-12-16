@@ -112,6 +112,18 @@ pub enum RemoteBrowserError {
     /// travel as the `{type, message}` details of `BROWSER_DIALOG_BLOCKING`.
     #[error("A JavaScript {kind} dialog is blocking the page: {message}")]
     DialogBlocking { kind: String, message: String },
+    /// A headless tab needs the Chromium engine, which is not installed. `installable`: an
+    /// explicit `POST /api/v1/browser/engine/install` can install one this host can use.
+    #[error("The Chromium browser engine is not installed")]
+    EngineNotInstalled { installable: bool },
+    /// The engine installed here (`installed`, or the published one when none is) cannot paint
+    /// tabs off screen on this OS, so no headless tab can open. `required` is the first engine
+    /// version that can.
+    #[error("The Chromium browser engine cannot render headless tabs here: requires engine >= {required}")]
+    EngineOffscreenUnsupported {
+        installed: Option<String>,
+        required: String,
+    },
 }
 
 impl RemoteBrowserError {

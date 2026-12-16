@@ -180,6 +180,7 @@ pub const MODEL_EGRESS: &[(&str, ModelEgress)] = &[
     ("blaxel", ModelEgress::Direct),
     ("codespaces", ModelEgress::Direct),
     ("daytona", ModelEgress::Bridge),
+    ("daytona-alt", ModelEgress::Bridge),
     ("e2b", ModelEgress::Direct),
     ("freestyle", ModelEgress::Direct),
     ("instabox", ModelEgress::Direct),
@@ -742,6 +743,12 @@ pub fn registry_from_env() -> ProviderRegistry {
         std::sync::Arc::new(CodespacesProvider::from_env()),
     );
     registry.insert("daytona", std::sync::Arc::new(DaytonaProvider::from_env()));
+    // A second Daytona organization. Its own name keeps its catalog rows apart: a sweep that
+    // listed them with the other organization's key would see a 404 and tombstone live boxes.
+    registry.insert(
+        "daytona-alt",
+        std::sync::Arc::new(DaytonaProvider::from_key_var("DAYTONA_ALT_API_KEY")),
+    );
     registry.insert("e2b", std::sync::Arc::new(E2bProvider::from_env()));
     registry.insert(
         "freestyle",
@@ -4345,6 +4352,7 @@ mod tests {
                 "blaxel",
                 "codespaces",
                 "daytona",
+                "daytona-alt",
                 "e2b",
                 "freestyle",
                 "instabox",
@@ -4376,6 +4384,7 @@ mod housekeeping_tests {
         assert_eq!(MODEL_EGRESS.len(), registry.names().len());
         // Daytona is the one provider the spike proved blocked, and the only bridge candidate.
         assert_eq!(model_egress("daytona"), ModelEgress::Bridge);
+        assert_eq!(model_egress("daytona-alt"), ModelEgress::Bridge);
         assert_eq!(model_egress("e2b"), ModelEgress::Direct);
         // A row from an older build, or a provider this build dropped, renders as Direct.
         assert_eq!(

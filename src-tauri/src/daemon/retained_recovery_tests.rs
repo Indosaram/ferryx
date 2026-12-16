@@ -19,7 +19,7 @@ fn dead_socket(dir: &Path) -> PathBuf {
     let pid = process.id();
     process.wait().unwrap();
     let path = dir.join(format!("legacy-{pid}-1.sock"));
-    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    crate::test_support::stale_unix_socket(&path);
     path
 }
 

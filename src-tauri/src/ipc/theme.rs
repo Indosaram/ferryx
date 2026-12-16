@@ -2,6 +2,7 @@ use base64::Engine as _;
 use serde::Serialize;
 
 use crate::ipc::error::{IpcError, IpcErrorCode};
+use crate::ipc::preferences::THEME_SYNC;
 use crate::ipc::run_blocking;
 use crate::theme::{
     clear_environment_theme_in, default_theme_settings_path, default_themes_dir,
@@ -33,6 +34,7 @@ pub async fn cmd_theme_set_environment(
     target: Option<String>,
     appearance: Option<String>,
 ) -> Result<EnvironmentThemesSnapshot, IpcError> {
+    let _theme_sync = THEME_SYNC.lock().await;
     run_blocking(move || {
         set_environment_theme_in(
             &default_themes_dir(),
@@ -47,6 +49,7 @@ pub async fn cmd_theme_set_environment(
 
 #[tauri::command]
 pub async fn cmd_theme_clear_environment() -> Result<EnvironmentThemesSnapshot, IpcError> {
+    let _theme_sync = THEME_SYNC.lock().await;
     run_blocking(move || {
         clear_environment_theme_in(&default_themes_dir(), &default_theme_settings_path())
             .map_err(IpcError::internal)

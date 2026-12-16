@@ -259,7 +259,7 @@ function TouchWorktreeSection({
       {model && live ? (
         model.emptyState === "noProjects" ? (
           <div className="px-4 py-2">
-            <p className="rounded-[14px] bg-chat-surface-raised px-4 py-3 text-sm leading-relaxed text-chat-foreground-secondary">
+            <p className="rounded-xl bg-chat-surface-raised px-4 py-3 text-sm leading-relaxed text-chat-foreground-secondary">
               {SIDEBAR_EMPTY_TEXT.noProjects}
             </p>
           </div>
@@ -276,7 +276,7 @@ function TouchWorktreeSection({
                       aria-expanded={!isCollapsed}
                       data-testid="remote-sidebar-group-toggle"
                       onClick={() => toggleGroup(project.groupId)}
-                      className="flex min-w-0 items-center gap-1 rounded py-0.5 text-left text-[12.5px] font-medium uppercase tracking-[0.02em] text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      className="flex min-h-11 min-w-0 items-center gap-1 rounded py-0.5 text-left text-phone-label font-medium uppercase tracking-[0.02em] text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                     >
                       {isCollapsed ? (
                         <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 opacity-70" />
@@ -295,7 +295,7 @@ function TouchWorktreeSection({
                   <div
                     role="list"
                     aria-label={`${project.groupId} worktrees`}
-                    className="overflow-hidden rounded-[14px] bg-chat-surface-raised"
+                    className="overflow-hidden rounded-xl bg-chat-surface-raised"
                   >
                     {rows.length === 0 ? (
                       <div role="status" className="px-4 py-3 text-sm text-chat-foreground-secondary">
@@ -351,14 +351,14 @@ function TouchWorktreeSection({
                                 <span
                                   id={`${rowIdBase}-${groupIdx}-${rowIdx}`}
                                   className={cn(
-                                    "block truncate text-[16.5px] leading-[21px] text-chat-foreground",
+                                    "block truncate text-phone-input text-chat-foreground",
                                     rowLive.active && "font-semibold",
                                   )}
                                 >
                                   {node.label}
                                 </span>
                                 {node.hostLabel || subtitle ? (
-                                  <span className="flex min-w-0 items-center gap-1 truncate text-[13.5px] leading-[18px] text-chat-foreground-secondary">
+                                  <span className="flex min-w-0 items-center gap-1 truncate text-phone-label text-chat-foreground-secondary">
                                     {node.hostLabel ? (
                                       <>
                                         <MachinePlatformMark platform={node.hostPlatform ?? "unknown"} className="size-3 shrink-0" />
@@ -375,7 +375,7 @@ function TouchWorktreeSection({
                                   data-testid="worktree-outcome-mark"
                                   data-outcome={rowLive.outcome}
                                   className={cn(
-                                    "shrink-0 text-[13.5px] font-medium",
+                                    "shrink-0 text-phone-label font-medium",
                                     rowLive.outcome === "error" ? "text-destructive" : "text-status-success",
                                   )}
                                 >
@@ -385,7 +385,7 @@ function TouchWorktreeSection({
                               {busy || statusText ? (
                                 <span
                                   data-testid="worktree-row-reason"
-                                  className="inline-flex shrink-0 items-center gap-1 text-[13.5px] text-chat-foreground-secondary"
+                                  className="inline-flex shrink-0 items-center gap-1 text-phone-label text-chat-foreground-secondary"
                                 >
                                   {busy ? <LoaderCircle aria-hidden="true" className="size-3.5 animate-spin motion-reduce:animate-none" /> : null}
                                   <span>{busy ? "Opening…" : statusText}</span>
@@ -393,7 +393,7 @@ function TouchWorktreeSection({
                               ) : rowLive.supervisorTyping ? (
                                 <span
                                   data-testid="worktree-supervisor-slot"
-                                  className="inline-flex shrink-0 items-center gap-1 text-[13.5px] text-chat-foreground"
+                                  className="inline-flex shrink-0 items-center gap-1 text-phone-label text-chat-foreground"
                                 >
                                   <Eye aria-hidden="true" className="size-3.5" />
                                   <span>Supervisor typing</span>
@@ -403,7 +403,7 @@ function TouchWorktreeSection({
                                   data-testid="worktree-status-dot"
                                   data-slot-state={rowLive.slot ?? undefined}
                                   {...(outcomeInSlot ? { "data-outcome": rowLive.outcome } : {})}
-                                  className={cn("shrink-0 text-[13.5px] font-medium", slot.tone)}
+                                  className={cn("shrink-0 text-phone-label font-medium", slot.tone)}
                                 >
                                   {slot.text}
                                 </span>
@@ -435,7 +435,7 @@ function TouchWorktreeSection({
                                     void openExternalUrl(node.pullRequest!.url);
                                   }
                                 }}
-                                className="mr-3 shrink-0 rounded-md px-2 py-1 text-[12.5px] font-medium text-chat-link hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                                className="mr-3 inline-flex min-h-11 shrink-0 items-center rounded-md px-2 py-1 text-phone-label font-medium text-chat-link hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                               >
                                 #{node.pullRequest.prNumber}
                               </a>
@@ -512,7 +512,7 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
       {first ? sidebar.status : null}
       <SectionState section={section} sidebar={sidebar} />
       {model && live ? (
-        <div className={cn(touch && "mx-3 mb-2 overflow-hidden rounded-[14px] bg-chat-surface-raised py-1")}>
+        <div className={cn(touch && "mx-3 mb-2 overflow-hidden rounded-xl bg-chat-surface-raised py-1")}>
         <SidebarView
           model={model}
           live={live}
@@ -620,7 +620,7 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
             aria-selected={activeMachineFilter === "all"}
             onClick={() => setSelectedMachineId("all")}
             className={cn(
-              "inline-flex h-[30px] shrink-0 items-center rounded-full px-3 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              "inline-flex min-h-11 shrink-0 items-center rounded-full px-3 text-phone-label font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
               activeMachineFilter === "all"
                 ? "bg-primary/15 font-semibold text-status-working"
                 : "bg-chat-surface-raised text-chat-foreground-secondary",
@@ -638,7 +638,7 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
                 aria-selected={selected}
                 onClick={() => setSelectedMachineId(section.machineId)}
                 className={cn(
-                  "inline-flex h-[30px] shrink-0 items-center rounded-full px-3 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                  "inline-flex min-h-11 shrink-0 items-center rounded-full px-3 text-phone-label font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                   selected
                     ? "bg-primary/15 font-semibold text-status-working"
                     : "bg-chat-surface-raised text-chat-foreground-secondary",

@@ -247,14 +247,14 @@ export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose 
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               placeholder="Search messages"
-              className="h-11 w-full rounded-lg border border-chat-border bg-chat-surface-raised px-3 text-[0.9375rem] text-chat-foreground placeholder:text-chat-foreground-secondary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="h-11 w-full rounded-lg border border-chat-border bg-chat-surface-raised px-3 text-phone-input text-chat-foreground placeholder:text-chat-foreground-secondary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             />
             <div className="flex flex-wrap items-center gap-2">
               <select
                 aria-label="Provider"
                 value={provider ?? ""}
                 onChange={(event) => setProvider(event.target.value === "" ? null : event.target.value as AgentHistoryProvider)}
-                className="h-11 rounded-lg border border-chat-border bg-chat-surface-raised px-2 text-sm text-chat-foreground"
+                className="h-11 rounded-lg border border-chat-border bg-chat-surface-raised px-2 text-phone-input text-chat-foreground"
               >
                 <option value="">All providers</option>
                 {AGENT_HISTORY_PROVIDERS.map((id) => (
@@ -272,7 +272,7 @@ export function RemoteSearchSheet({ open, available, search, onOpenHit, onClose 
                 value={tag}
                 onChange={(event) => setTag(event.target.value)}
                 placeholder="Tag"
-                className="h-11 w-28 rounded-lg border border-chat-border bg-chat-surface-raised px-2 text-sm text-chat-foreground placeholder:text-chat-foreground-secondary"
+                className="h-11 w-28 rounded-lg border border-chat-border bg-chat-surface-raised px-2 text-phone-input text-chat-foreground placeholder:text-chat-foreground-secondary"
               />
               <button
                 type="submit"

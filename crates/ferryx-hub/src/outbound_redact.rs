@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 
 use crate::error::Result;
@@ -456,6 +457,31 @@ pub fn redact_slack_body(method: &str, body: &mut Value) {
 /// How many stored rows one [`scrub_stored`] transaction reads and rewrites at most.
 const SCRUB_BATCH: i64 = 500;
 
+/// Version of the rules [`scrub_stored`] applies. Bump it whenever [`redact`] or
+/// `cron_remediate::redact_token` starts masking something it did not mask before, so the next
+/// hub start rescans the stored copies once.
+const SCRUB_VERSION: u32 = 1;
+
+/// `hub_meta` key of the [`scrub_marker`] the last complete [`scrub_stored`] pass ran under.
+const SCRUB_MARKER_KEY: &str = "outbound_scrub_marker";
+
+/// The rule set a scrub pass ran under: [`SCRUB_VERSION`] plus a digest of the owner's
+/// [`PII_LITERALS_ENV`] literals (order, blanks and repeats ignored), since a new literal also
+/// needs one more pass.
+fn scrub_marker(literals: &str) -> String {
+    let mut kept: Vec<&str> = literals
+        .split(',')
+        .map(str::trim)
+        .filter(|literal| !literal.is_empty())
+        .collect();
+    kept.sort_unstable();
+    kept.dedup();
+    format!(
+        "v{SCRUB_VERSION}:{:x}",
+        Sha256::digest(kept.join(",").as_bytes())
+    )
+}
+
 /// How a stored outbound copy is laid out in its column.
 #[derive(Clone, Copy)]
 enum StoredShape {
@@ -490,9 +516,20 @@ const STORED_COPIES: [(&str, &str, &str, StoredShape); 5] = [
 /// Builds before outbound redaction kept codes, tokens and personal data in the outbox, the
 /// assistant transcript and the cron outcome lines (and builds before 2026.1028.1 kept one-time
 /// `--owner-token` values there). Rewrites every stored copy through [`redact`] plus
-/// `cron_remediate::redact_token`, 500 rows per transaction in rowid order. Runs at every hub
-/// start; the second run changes nothing. Returns how many rows changed.
+/// `cron_remediate::redact_token`, 500 rows per transaction in rowid order. Runs at hub start,
+/// once per rule set ([`scrub_marker`], kept in `hub_meta`): every later write of these columns
+/// is masked before it is stored, so a restart under the same rules skips the scan. Returns how
+/// many rows changed.
 pub async fn scrub_stored(pool: &SqlitePool) -> Result<u64> {
+    let literals = crate::hub_env::var(PII_LITERALS_ENV).unwrap_or_default();
+    let marker = scrub_marker(&literals);
+    let done: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(SCRUB_MARKER_KEY)
+        .fetch_optional(pool)
+        .await?;
+    if done.as_deref() == Some(marker.as_str()) {
+        return Ok(0);
+    }
     let mut changed = 0;
     for (table, column, filter, shape) in STORED_COPIES {
         let select = format!(
@@ -510,7 +547,7 @@ pub async fn scrub_stored(pool: &SqlitePool) -> Result<u64> {
                 break;
             };
             for (rowid, stored) in &rows {
-                let Some(clean) = scrub_copy(stored, shape) else {
+                let Some(clean) = scrub_copy(stored, shape, &literals) else {
                     continue;
                 };
                 // `OR IGNORE`: an outcome line can mask to one already stored for the same
@@ -537,13 +574,21 @@ pub async fn scrub_stored(pool: &SqlitePool) -> Result<u64> {
             after = last;
         }
     }
+    sqlx::query(
+        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(SCRUB_MARKER_KEY)
+    .bind(&marker)
+    .execute(pool)
+    .await?;
     Ok(changed)
 }
 
 /// The masked form of one stored value, or `None` when it is already clean (or is JSON this
 /// build cannot read, which is left as it is rather than broken).
-fn scrub_copy(stored: &str, shape: StoredShape) -> Option<String> {
-    let text = |raw: &str| redact(&crate::cron_remediate::redact_token(raw));
+fn scrub_copy(stored: &str, shape: StoredShape, literals: &str) -> Option<String> {
+    let text = |raw: &str| redact_with(&crate::cron_remediate::redact_token(raw), literals);
     match shape {
         StoredShape::Text => Some(text(stored)).filter(|clean| clean != stored),
         StoredShape::Chunks => {
@@ -813,6 +858,57 @@ mod tests {
                 .unwrap();
         assert_eq!(lines, vec!["job: token [redacted]".to_owned()]);
         assert_eq!(scrub_stored(&pool).await.unwrap(), 0);
+    }
+
+    /// A pass is recorded under its rule set: a restart under the same rules skips the scan, and
+    /// a new rule version (or a new owner literal) scans once more.
+    #[tokio::test]
+    async fn scrub_stored_scans_once_per_rule_set() {
+        let pool = crate::storage::memory().await.unwrap();
+        let dirty = "INSERT INTO chat_outbox(session_key, platform, text, created_at)
+            VALUES ('slack:C1', 'slack', '인증번호 483920', '2026-12-14')";
+        seed(&pool, dirty).await;
+        assert_eq!(scrub_stored(&pool).await.unwrap(), 1);
+        let marker: String = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(SCRUB_MARKER_KEY)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(
+            marker.starts_with(&format!("v{SCRUB_VERSION}:")),
+            "{marker}"
+        );
+
+        // A row this scan never saw stays as it is: under the same rules nothing is rescanned.
+        seed(&pool, dirty).await;
+        assert_eq!(scrub_stored(&pool).await.unwrap(), 0);
+
+        sqlx::query("UPDATE hub_meta SET value = 'v0:older-rules' WHERE key = ?")
+            .bind(SCRUB_MARKER_KEY)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            scrub_stored(&pool).await.unwrap(),
+            1,
+            "new rules scan again"
+        );
+        let raw: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM chat_outbox WHERE text != '인증번호 [redacted]'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(raw, 0);
+        assert_eq!(scrub_stored(&pool).await.unwrap(), 0);
+    }
+
+    #[test]
+    fn the_scrub_marker_names_the_version_and_the_literal_set() {
+        assert_eq!(scrub_marker(" b, a,,a "), scrub_marker("a,b"));
+        assert_ne!(scrub_marker("a"), scrub_marker("a,b"));
+        assert_ne!(scrub_marker(""), scrub_marker("a"));
+        assert!(scrub_marker("a").starts_with(&format!("v{SCRUB_VERSION}:")));
     }
 
     /// Audit samples (banners, handoff blocks, tags, reasoning blocks) lose their scaffolding,

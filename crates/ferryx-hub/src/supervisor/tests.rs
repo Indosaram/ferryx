@@ -18,7 +18,9 @@
 //! `work_list` covers the panel's list of supervisor goals (plan todo 16).
 //! `behaviour` runs the supervisor behaviour scenarios s01-s20 (plan todo 20).
 //! `paired_lane` covers supervisor lanes on a paired host: launch, refusals and an unreachable host.
+//! `assistant` runs the project assistant scenarios S1-S10 end to end (project assistant todo 11).
 mod admission;
+mod assistant;
 mod auto_retry;
 mod behaviour;
 mod bound_session;

@@ -154,9 +154,8 @@ pub async fn is_cron_lane(pool: &SqlitePool, lane_key: &str) -> Result<bool, sql
 }
 
 /// The supervisor project and host whose checkout contains a cron job's working directory
-/// `cwd`, by [`project_of`] on this machine (`local`): checkouts on this machine first, then any
-/// host's; within that set the deepest checkout wins, then host id order. `None` when no project
-/// contains it.
+/// `cwd`: the deepest checkout wins, and of one checkout mapped on several hosts this machine's
+/// (`local`) is taken, else the first by host id. `None` when no project contains it.
 pub async fn cron_project(
     pool: &SqlitePool,
     cwd: &str,
@@ -167,8 +166,23 @@ pub async fn cron_project(
     )
     .fetch_all(pool)
     .await?;
-    Ok(project_of(&hosts, crate::agent_control::LOCAL_HOST_ID, cwd)
-        .map(|(project, host)| (project.to_owned(), host.to_owned())))
+    Ok(
+        deepest_checkout(&hosts, crate::agent_control::LOCAL_HOST_ID, cwd)
+            .map(|(project, host)| (project.to_owned(), host.to_owned())),
+    )
+}
+
+/// [`cron_project`]'s pick among the checkouts holding `cwd`: the deepest first, then
+/// `host_id`'s own row, then host id order.
+fn deepest_checkout<'a>(
+    hosts: &'a [(String, String, String)],
+    host_id: &str,
+    cwd: &str,
+) -> Option<(&'a str, &'a str)> {
+    checkouts_holding(hosts, host_id, cwd)
+        .into_iter()
+        .min_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)).then(a.3.cmp(b.3)))
+        .map(|(_, _, project, host)| (project.as_str(), host.as_str()))
 }
 
 /// The `(project_id, host_id)` whose checkout holds `cwd` on `host_id`, from
@@ -180,6 +194,20 @@ pub(crate) fn project_of<'a>(
     host_id: &str,
     cwd: &str,
 ) -> Option<(&'a str, &'a str)> {
+    checkouts_holding(hosts, host_id, cwd)
+        .into_iter()
+        // This host first, then the deepest checkout, then host id order.
+        .min_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.3.cmp(b.3)))
+        .map(|(_, _, project, host)| (project.as_str(), host.as_str()))
+}
+
+/// The rows whose checkout holds `cwd`, each as (not on `host_id`, checkout root length,
+/// project, host).
+fn checkouts_holding<'a>(
+    hosts: &'a [(String, String, String)],
+    host_id: &str,
+    cwd: &str,
+) -> Vec<(bool, usize, &'a String, &'a String)> {
     let cwd = comparable_path(cwd);
     hosts
         .iter()
@@ -187,9 +215,7 @@ pub(crate) fn project_of<'a>(
             let root = comparable_path(&admission::checkout_root(git_common_dir));
             admission::within(&root, &cwd).then_some((host != host_id, root.len(), project, host))
         })
-        // This host first, then the deepest checkout, then host id order.
-        .min_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.3.cmp(b.3)))
-        .map(|(_, _, project, host)| (project.as_str(), host.as_str()))
+        .collect()
 }
 
 /// `path` with `/` separators, lowercased when it is a Windows-style (drive letter) path.
@@ -525,6 +551,25 @@ pub(crate) mod tests {
             Some(("p2", "host-b"))
         );
         assert_eq!(project_of(&hosts, "local", "/ab"), None);
+    }
+
+    #[test]
+    fn a_cron_job_takes_the_deepest_checkout_then_this_host() {
+        let hosts = vec![
+            ("p1".to_owned(), "local".to_owned(), "/a/.git".to_owned()),
+            ("p2".to_owned(), "host-b".to_owned(), "/a/b/.git".to_owned()),
+            ("p3".to_owned(), "host-a".to_owned(), "/a/b/.git".to_owned()),
+        ];
+        // A session prefers its own host's checkout; a cron job the deepest one.
+        assert_eq!(project_of(&hosts, "local", "/a/b/c"), Some(("p1", "local")));
+        assert_eq!(
+            deepest_checkout(&hosts, "local", "/a/b/c"),
+            Some(("p3", "host-a"))
+        );
+        assert_eq!(
+            deepest_checkout(&hosts, "host-b", "/a/b/c"),
+            Some(("p2", "host-b"))
+        );
     }
 
     async fn count(pool: &SqlitePool, sql: &str) -> i64 {

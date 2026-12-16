@@ -635,40 +635,89 @@ pub fn is_audio_attachment(content_type: Option<&str>, filename: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
-async fn download(url: &str, dest: &Path) -> Result<(), String> {
-    let token = super::slack::bot_token().ok_or("SLACK_BOT_TOKEN is not set")?;
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(120));
-    if url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") {
+/// Why a Slack attachment was not downloaded.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DownloadError {
+    /// The file URL (or a redirect it led to) is not a Slack file host, so the bot token is
+    /// never sent there.
+    #[error("not a Slack file host")]
+    HostNotAllowed,
+    #[error("SLACK_BOT_TOKEN is not set")]
+    MissingToken,
+    #[error("file is larger than 50 MB")]
+    TooLarge,
+    #[error("http {0}")]
+    Status(u16),
+    #[error("{0}")]
+    Transport(String),
+    #[error("{0}")]
+    Io(String),
+}
+
+impl From<reqwest::Error> for DownloadError {
+    /// A refused redirect surfaces as the typed refusal the redirect policy raised.
+    fn from(error: reqwest::Error) -> Self {
+        let mut cause = std::error::Error::source(&error);
+        while let Some(inner) = cause {
+            if let Some(typed) = inner.downcast_ref::<DownloadError>() {
+                return typed.clone();
+            }
+            cause = inner.source();
+        }
+        Self::Transport(error.without_url().to_string())
+    }
+}
+
+/// Downloads one attachment with the bot token: only from a Slack file host
+/// ([`super::slack::file_host_allowed`]), following redirects only to such hosts, and at most
+/// [`MAX_DOWNLOAD_BYTES`] whatever the response claims.
+async fn download(url: &str, dest: &Path) -> Result<(), DownloadError> {
+    if !super::slack::file_host_allowed(url) {
+        return Err(DownloadError::HostNotAllowed);
+    }
+    super::slack::refuse_live_endpoint(url)
+        .map_err(|error| DownloadError::Transport(error.to_string()))?;
+    let token = super::slack::bot_token().ok_or(DownloadError::MissingToken)?;
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.error(DownloadError::Transport("too many redirects".into()))
+            } else if super::slack::file_host_allowed(attempt.url().as_str()) {
+                attempt.follow()
+            } else {
+                attempt.error(DownloadError::HostNotAllowed)
+            }
+        }));
+    if super::slack::is_loopback_api(url) {
         builder = builder.no_proxy();
     }
-    let client = builder.build().map_err(|e| e.to_string())?;
-    let response = client
-        .get(url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let client = builder.build()?;
+    let mut response = client.get(url).bearer_auth(token).send().await?;
     if !response.status().is_success() {
-        return Err(format!("http {}", response.status()));
+        return Err(DownloadError::Status(response.status().as_u16()));
     }
     if response
         .content_length()
         .is_some_and(|len| len > MAX_DOWNLOAD_BYTES)
     {
-        return Err("file is larger than 50 MB".into());
+        return Err(DownloadError::TooLarge);
     }
-    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
-        return Err("file is larger than 50 MB".into());
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if (bytes.len() + chunk.len()) as u64 > MAX_DOWNLOAD_BYTES {
+            return Err(DownloadError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
     }
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| DownloadError::Io(e.to_string()))?;
     }
     tokio::fs::write(dest, &bytes)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| DownloadError::Io(e.to_string()))
 }
 
 async fn run_bounded(
@@ -974,5 +1023,80 @@ mod tests {
         assert!(!is_text_attachment("x.png", Some("image/png")));
         assert!(is_audio_attachment(None, "voice.m4a"));
         assert_eq!(safe_component("../a/b"), ".._a_b");
+    }
+
+    /// The bot token goes only to a Slack file host: a foreign URL and a redirect to a foreign
+    /// host are refused before any request reaches them, and a body past the cap is dropped.
+    #[tokio::test]
+    async fn an_attachment_downloads_only_from_a_slack_file_host_within_the_cap() {
+        use axum::http::{header, HeaderMap, StatusCode};
+        use axum::routing::get;
+
+        let app = axum::Router::new()
+            .route(
+                "/files/a.txt",
+                get(|headers: HeaderMap| async move {
+                    headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned()
+                }),
+            )
+            .route(
+                "/files/away",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "http://evil.example/steal")],
+                    )
+                }),
+            )
+            .route(
+                "/files/huge",
+                get(|| async {
+                    let chunks = (0..=MAX_DOWNLOAD_BYTES / (1024 * 1024))
+                        .map(|_| Ok::<_, std::io::Error>(vec![0_u8; 1024 * 1024]));
+                    axum::body::Body::from_stream(futures_util::stream::iter(chunks))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let dir =
+            std::env::temp_dir().join(format!("ferryx-slack-download-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fetch = |url: String, name: &str| {
+            let dest = dir.join(name);
+            let base = base.clone();
+            async move {
+                let result = crate::chat::slack::with_test_api(
+                    base,
+                    "xoxb-test".into(),
+                    download(&url, &dest),
+                )
+                .await;
+                (result, dest)
+            }
+        };
+
+        let (result, dest) = fetch("https://evil.example/a.txt".into(), "foreign").await;
+        assert_eq!(result, Err(DownloadError::HostNotAllowed));
+        assert!(!dest.exists());
+
+        let (result, dest) = fetch(format!("{base}/files/a.txt"), "a.txt").await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "Bearer xoxb-test");
+
+        let (result, dest) = fetch(format!("{base}/files/away"), "away").await;
+        assert_eq!(result, Err(DownloadError::HostNotAllowed));
+        assert!(!dest.exists());
+
+        let (result, dest) = fetch(format!("{base}/files/huge"), "huge").await;
+        assert_eq!(result, Err(DownloadError::TooLarge));
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

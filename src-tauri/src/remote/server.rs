@@ -7,9 +7,9 @@ pub(crate) mod supervisor_api;
 #[path = "voice_api.rs"]
 pub(crate) mod voice_api;
 use crate::remote::auth::{AuthError, DeviceAccessScope, DeviceInfo, DevicePermission};
-#[cfg(test)]
-use crate::remote::backend::RemoteSessionDetails;
-use crate::remote::backend::{RecoveryStream, RemoteRecoveryStatus, RemoteSessionBackend};
+use crate::remote::backend::{
+    RecoveryStream, RemoteRecoveryStatus, RemoteSessionBackend, RemoteSessionDetails,
+};
 use crate::remote::browser_admission::AdmissionController;
 use crate::remote::browser_backend::{DesktopScope, RemoteBrowserBackend, RemoteBrowserError};
 use crate::remote::browser_protocol::ServerMessage;
@@ -316,6 +316,13 @@ impl RequestCredential {
             Self::Bearer(token) => Some(token),
             Self::WebSession { .. } => None,
         }
+    }
+
+    /// Whether a paired device's bearer sent this, as opposed to the loopback browser session
+    /// (`web_login.rs`), which only a browser on this machine can hold. Only a remote client keeps
+    /// the host awake, so the awake lease asks this before it counts a request or socket.
+    fn is_remote_device(&self) -> bool {
+        matches!(self, Self::Bearer(_))
     }
 
     fn into_ticket_value(self) -> String {
@@ -2408,6 +2415,7 @@ async fn ws_events_handler(
 ) -> Result<Response, (StatusCode, String)> {
     let credential = socket_credential(&state, &headers, &query, "/api/v1/events")
         .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
+    let remote = credential.is_remote_device();
     let device = credential
         .device_async(&state.auth_manager)
         .await
@@ -2435,6 +2443,7 @@ async fn ws_events_handler(
         // not merged and the inventory is reported partial.
         let token = credential.into_bearer().unwrap_or_default();
         return Ok(ws.on_upgrade(move |socket| async move {
+            let _awake = remote.then(|| state.activity_lease.attach());
             let _ = while_device_authorized(
                 &mut revocation,
                 super::machine_events::serve(socket, state, receiver, device, token),
@@ -2450,6 +2459,7 @@ async fn ws_events_handler(
     let history_rx = state.agent_events.subscribe_history();
     let active_selection = state.active_selection();
     Ok(ws.on_upgrade(move |socket| async move {
+        let _awake = remote.then(|| state.activity_lease.attach());
         let _ = while_device_authorized(
             &mut revocation,
             handle_events_socket(
@@ -2544,6 +2554,15 @@ async fn handle_events_socket(
     let mut history_open = true;
     loop {
         let msg = tokio::select! {
+            // The socket is read as well as written: a client that leaves (a close frame, or the
+            // connection ending) ends the socket at once, not at the next event it would be sent.
+            // An idle host may publish nothing for hours, and until this future returns the
+            // socket keeps holding its awake lease.
+            incoming = socket.recv() => match incoming {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                // Clients send nothing on this socket; reading answers their pings.
+                Some(Ok(_)) => continue,
+            },
             event = rx.recv() => match event {
                 Ok(msg) => msg,
                 Err(_) => break,
@@ -2626,6 +2645,7 @@ async fn ws_terminal_handler(
         &format!("/api/v1/terminal/{requested_session_id}"),
     )
     .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
+    let remote = credential.is_remote_device();
     let device = credential
         .device_async(&state.auth_manager)
         .await
@@ -2669,6 +2689,7 @@ async fn ws_terminal_handler(
             revocation,
             state,
             json_refusal,
+            remote,
         )
         .await;
     }
@@ -2761,6 +2782,7 @@ async fn ws_terminal_handler(
     .map_err(|_| (StatusCode::NOT_FOUND, "Session not found".into()))?;
 
     Ok(ws.on_upgrade(move |socket| async move {
+        let _awake = remote.then(|| state.activity_lease.attach());
         let resized = Arc::new(std::sync::atomic::AtomicBool::new(initial_resized));
         let _ = while_device_authorized(
             &mut revocation,
@@ -2771,6 +2793,7 @@ async fn ws_terminal_handler(
                 GatewaySocketContext {
                     device,
                     state: Arc::clone(&state),
+                    remote,
                 },
                 TerminalSocketOptions {
                     render_grid,
@@ -2878,6 +2901,7 @@ fn machine_socket_error(code: &str) -> (StatusCode, String) {
     (status, code.into())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn machine_terminal_upgrade(
     ws: WebSocketUpgrade,
     id: String,
@@ -2886,6 +2910,7 @@ async fn machine_terminal_upgrade(
     mut revoked: tokio::sync::watch::Receiver<bool>,
     state: Arc<RemoteGatewayState>,
     json_refusal: bool,
+    remote: bool,
 ) -> Result<Response, (StatusCode, String)> {
     use crate::daemon::session_service::DaemonSessionService;
     if device.permission != DevicePermission::Control {
@@ -3007,6 +3032,7 @@ async fn machine_terminal_upgrade(
         .max_write_buffer_size(1024 * 1024)
         .write_buffer_size(0)
         .on_upgrade(move |socket| async move {
+            let _awake = remote.then(|| state.activity_lease.attach());
             let session_id = session.target.session_id.clone();
             let device_id = device.id.clone();
             let generation = lease.generation;
@@ -3023,6 +3049,7 @@ async fn machine_terminal_upgrade(
                 GatewaySocketContext {
                     device,
                     state: Arc::clone(&state),
+                    remote,
                 },
                 MachineSocketScope {
                     generation,
@@ -3294,6 +3321,9 @@ where
 struct GatewaySocketContext {
     device: DeviceInfo,
     state: Arc<RemoteGatewayState>,
+    /// A paired device's bearer opened the socket ([`RequestCredential::is_remote_device`]);
+    /// only then does its input keep the host awake. The loopback browser session is local use.
+    remote: bool,
 }
 
 /// The admitted machine socket's identity and options: the generations it speaks for, the fence
@@ -3321,7 +3351,11 @@ async fn handle_machine_terminal_socket(
         resized,
         render_grid,
     } = scope;
-    let GatewaySocketContext { device, state } = context;
+    let GatewaySocketContext {
+        device,
+        state,
+        remote,
+    } = context;
     use crate::remote::protocol::MachineTerminalControl;
     use crate::remote::terminal_wire::{encode_frame, Metadata, ReplayGap};
     use crate::scoped_contracts::Epoch;
@@ -3769,6 +3803,7 @@ async fn handle_machine_terminal_socket(
                 }
                 match message {
                     Message::Binary(bytes) if bytes.len() <= 64 * 1024 => {
+                        note_remote_input(&state, remote, &bytes);
                         // Typing here makes this viewer the size driver, so its size takes over.
                         if !crate::daemon::session_service::is_terminal_report(&bytes)
                             && services.sessions.claim_remote_size(
@@ -4116,7 +4151,11 @@ async fn handle_terminal_socket(
     context: GatewaySocketContext,
     options: TerminalSocketOptions,
 ) {
-    let GatewaySocketContext { device, state } = context;
+    let GatewaySocketContext {
+        device,
+        state,
+        remote,
+    } = context;
     let TerminalSocketOptions {
         render_grid,
         requested_geometry,
@@ -4182,7 +4221,11 @@ async fn handle_terminal_socket(
             socket,
             session_id,
             attachment,
-            GatewaySocketContext { device, state },
+            GatewaySocketContext {
+                device,
+                state,
+                remote,
+            },
             recovery,
             recovery_state,
             TerminalSocketOptions {
@@ -4290,6 +4333,7 @@ async fn handle_terminal_socket(
                         )
                     });
                     if can_control && !is_outage && !is_ssh {
+                        note_remote_input(&read_state, remote, &bytes);
                         agent_control_service::note_raw_write(&input_marks, &session_id_clone);
                         agent_control_service::note_human_keystrokes_bytes(
                             &session_id_clone,
@@ -4306,13 +4350,14 @@ async fn handle_terminal_socket(
                 Message::Text(text) => {
                     if let Ok(ctrl) = serde_json::from_str::<ClientControlMessage>(&text) {
                         if is_ssh {
-                            if can_control
-                                && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
-                            {
-                                agent_control_service::note_raw_write(
-                                    &input_marks,
-                                    &session_id_clone,
-                                );
+                            if let ClientControlMessage::RemoteWrite { data, .. } = &ctrl {
+                                if can_control {
+                                    note_remote_input(&read_state, remote, data.as_bytes());
+                                    agent_control_service::note_raw_write(
+                                        &input_marks,
+                                        &session_id_clone,
+                                    );
+                                }
                             }
                             if input_ack
                                 && can_control
@@ -4369,7 +4414,8 @@ async fn handle_terminal_socket(
                             && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
                         {
                             if let Some(answer) =
-                                local_remote_write(&read_state, &session_id_clone, &ctrl).await
+                                local_remote_write(&read_state, &session_id_clone, &ctrl, remote)
+                                    .await
                             {
                                 if input_answer_tx.send(answer).await.is_err() {
                                     break;
@@ -4491,6 +4537,15 @@ async fn next_recovery(stream: &mut Option<RecoveryStream>) -> Option<RemoteReco
     match stream {
         Some(stream) => stream.next().await,
         None => std::future::pending().await,
+    }
+}
+
+/// Records remote keyboard input on the awake lease. Only a paired device's input (`remote`)
+/// counts: the loopback browser session is local use. A terminal report (a focus, cursor or colour
+/// answer) is the client's terminal replying to the pane, not the user typing, so it does not.
+fn note_remote_input(state: &RemoteGatewayState, remote: bool, bytes: &[u8]) {
+    if remote && !crate::daemon::session_service::is_terminal_report(bytes) {
+        state.activity_lease.touch();
     }
 }
 
@@ -4785,6 +4840,7 @@ async fn local_remote_write(
     state: &RemoteGatewayState,
     session_id: &str,
     control: &ClientControlMessage,
+    remote: bool,
 ) -> Option<Message> {
     use super::input_ack::RemoteWriteRoute;
     let (data, sequenced) = match super::input_ack::route_remote_write(control, session_id)? {
@@ -4818,6 +4874,7 @@ async fn local_remote_write(
     };
     agent_control_service::note_raw_write(&state.agent_events, session_id);
     agent_control_service::note_human_keystrokes_bytes(session_id, data.as_bytes());
+    note_remote_input(state, remote, data.as_bytes());
     let answer = match &sequenced {
         None => {
             let _ = state
@@ -4916,7 +4973,11 @@ async fn handle_terminal_grid_socket(
     recovery_state: Arc<parking_lot::RwLock<Option<RemoteRecoveryStatus>>>,
     options: TerminalSocketOptions,
 ) {
-    let GatewaySocketContext { device, state } = context;
+    let GatewaySocketContext {
+        device,
+        state,
+        remote,
+    } = context;
     let TerminalSocketOptions {
         input_ack, resized, ..
     } = options;
@@ -5358,6 +5419,7 @@ async fn handle_terminal_grid_socket(
                         )
                     });
                     if can_control && !is_outage && !is_ssh {
+                        note_remote_input(&read_state, remote, &bytes);
                         agent_control_service::note_raw_write(&input_marks, &session_id_clone);
                         agent_control_service::note_human_keystrokes_bytes(
                             &session_id_clone,
@@ -5374,13 +5436,14 @@ async fn handle_terminal_grid_socket(
                 Message::Text(text) => {
                     if let Ok(ctrl) = serde_json::from_str::<ClientControlMessage>(&text) {
                         if is_ssh {
-                            if can_control
-                                && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
-                            {
-                                agent_control_service::note_raw_write(
-                                    &input_marks,
-                                    &session_id_clone,
-                                );
+                            if let ClientControlMessage::RemoteWrite { data, .. } = &ctrl {
+                                if can_control {
+                                    note_remote_input(&read_state, remote, data.as_bytes());
+                                    agent_control_service::note_raw_write(
+                                        &input_marks,
+                                        &session_id_clone,
+                                    );
+                                }
                             }
                             if input_ack
                                 && can_control
@@ -5451,7 +5514,8 @@ async fn handle_terminal_grid_socket(
                             && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
                         {
                             if let Some(answer) =
-                                local_remote_write(&read_state, &session_id_clone, &ctrl).await
+                                local_remote_write(&read_state, &session_id_clone, &ctrl, remote)
+                                    .await
                             {
                                 if !send_bounded_grid_message(&recv_tx, answer).await {
                                     break;
@@ -6131,6 +6195,14 @@ pub(super) fn authenticate_machine_request(
         .ok_or_else(|| Box::new(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")))
 }
 
+/// Whether the request in scope came from a paired remote device: a device bearer, not the
+/// loopback browser session and not the desktop's own chat running in-process under
+/// [`DESKTOP_REFERENCE_TRUST`]. Only such a request starts a turn that keeps the host awake.
+fn request_is_remote_device(headers: &HeaderMap) -> bool {
+    DESKTOP_REFERENCE_TRUST.try_with(|_| ()).is_err()
+        && RequestCredential::of(headers).is_some_and(|credential| credential.is_remote_device())
+}
+
 pub(super) async fn authenticate_machine_request_async(
     state: &RemoteGatewayState,
     headers: &HeaderMap,
@@ -6444,6 +6516,17 @@ mod gateway_capability_name_tests {
     }
 }
 
+/// [`super::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY`] for a device that may open
+/// headless tabs: a Control device of a gateway that serves them. A phone without it keeps the
+/// plain "no browser open" view instead of offering a tab the host cannot open.
+fn headless_browser_capability(
+    serves_headless: bool,
+    permission: DevicePermission,
+) -> Option<&'static str> {
+    (serves_headless && permission == DevicePermission::Control)
+        .then_some(super::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY)
+}
+
 async fn get_capabilities(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -6472,6 +6555,9 @@ async fn get_capabilities(
             .is_some_and(|services| services.workspaces.catalog().is_ok()),
         crate::hub_runtime::supervisor_available(),
     );
+    // A Control device may open headless tabs on a daemon that serves them.
+    let headless = state.headless_browser().is_some();
+    capability_names.extend(headless_browser_capability(headless, device.permission));
     // Sealed remote leases are offered only by a master that holds the vault writer lock, and
     // only to a machine peer that may control it. A peer that does not see this answers
     // `VAULT_REMOTE_UNSUPPORTED` before building any lease request.
@@ -6500,7 +6586,7 @@ async fn get_capabilities(
         capability_names.push(crate::daemon::mail_service::MAIL_CAPABILITY);
     }
     let mut document = serde_json::json!({
-        "apiVersion": 1,
+        "apiVersion": super::api_catalog::GATEWAY_API_VERSION,
         "schemaMajor": super::machine_protocol::SCHEMA_MAJOR,
         "schemaFingerprint": super::machine_protocol::schema_fingerprint(),
         "daemonEpoch": state.daemon_epoch.load(std::sync::atomic::Ordering::Acquire).to_string(),
@@ -6533,6 +6619,22 @@ async fn get_capabilities(
                 serde_json::to_value(origins).unwrap_or(serde_json::Value::Null),
             );
         }
+        // Direct offer v2 and this host's NAT class (D1.2, D1.14), only to a caller that may
+        // send a direct offer.
+        if device.access_scope == DeviceAccessScope::Machine
+            && device.permission == DevicePermission::Control
+        {
+            fields.extend(super::direct_api::direct_capability_fields(
+                crate::paired_host::direct_wire::offer_v2_enabled(),
+                super::direct_api::host_nat_class(),
+            ));
+        }
+        // The WebRTC direct carrier (D1.3) serves every paired device, browsers included; the
+        // offer route itself still admits only a caller inside an attach session (D1.12).
+        fields.extend(super::webrtc_direct::webrtc_capability_fields(
+            super::webrtc_direct::webrtc_direct_enabled(),
+            &state.webrtc_direct.config().stun_servers,
+        ));
     }
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(document)).into_response())
 }
@@ -7445,23 +7547,36 @@ async fn ensure_file_read_session_is_host_local(
     let Some(id) = req.session_id.as_deref() else {
         return Ok(());
     };
+    session_is_host_local(backend, id)
+        .await
+        .map(|_| ())
+        .map_err(|(status, code)| machine_error(status, code).into())
+}
+
+/// Whether a terminal session's shell runs on this host. A session relayed from another
+/// paired host or projected from an SSH remote runs on a different machine; a session this
+/// host cannot describe cannot be proven local and is refused.
+async fn session_is_host_local(
+    backend: &dyn crate::remote::backend::RemoteSessionBackend,
+    id: &str,
+) -> Result<RemoteSessionDetails, (StatusCode, &'static str)> {
     // A session relayed from another paired host runs its shell on a third machine.
     if crate::terminal::paired_runtime::Runtime::owns(id) {
-        return Err(machine_error(StatusCode::BAD_REQUEST, "UNSUPPORTED_PATH").into());
+        return Err((StatusCode::BAD_REQUEST, "UNSUPPORTED_PATH"));
     }
     // Fail closed: a session this host cannot describe cannot be proven host-local.
     let details = backend
         .describe_session(id)
         .await
-        .map_err(|_| machine_error(StatusCode::NOT_FOUND, "SESSION_NOT_FOUND"))?;
+        .map_err(|_| (StatusCode::NOT_FOUND, "SESSION_NOT_FOUND"))?;
     if details
         .workspace_id
         .as_deref()
         .is_some_and(workspace_runs_off_host)
     {
-        return Err(machine_error(StatusCode::BAD_REQUEST, "UNSUPPORTED_PATH").into());
+        return Err((StatusCode::BAD_REQUEST, "UNSUPPORTED_PATH"));
     }
-    Ok(())
+    Ok(details)
 }
 
 /// Where a relative file-read path anchors. The session's live shell cwd wins: it is
@@ -7817,6 +7932,131 @@ mod file_read_session_base_tests {
             None
         );
     }
+
+    async fn terminal_cwd_code(
+        backend: &dyn RemoteSessionBackend,
+        terminal: &str,
+    ) -> (StatusCode, String) {
+        let response = match structured_chat_terminal_cwd(backend, terminal).await {
+            Err(refusal) => refusal.into_response(),
+            Ok(cwd) => panic!("{terminal} must be refused, resolved to {cwd}"),
+        };
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        (
+            status,
+            body["error"]["code"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_structured_chat_beside_a_terminal_runs_in_that_shells_directory() {
+        let worktree = std::env::temp_dir().join("wt");
+        let live = worktree.join("sub");
+        let backend = LiveCwdBackend {
+            worktree: worktree.clone(),
+            live: Some(live.clone()),
+        };
+        assert_eq!(
+            structured_chat_terminal_cwd(&backend, "s1").await.ok(),
+            Some(live.to_string_lossy().into_owned()),
+            "the shell's live cwd wins"
+        );
+        let backend = LiveCwdBackend {
+            worktree: worktree.clone(),
+            live: None,
+        };
+        assert_eq!(
+            structured_chat_terminal_cwd(&backend, "s1").await.ok(),
+            Some(worktree.to_string_lossy().into_owned()),
+            "with no live cwd the session's worktree is the directory"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_terminal_on_another_machine_falls_back_to_the_sent_worktree_cwd() {
+        let worktree = std::env::temp_dir().join("wt");
+        let sent = worktree.to_string_lossy().into_owned();
+        let body = |terminal: &str, cwd: &str| -> CreateSessionBody {
+            serde_json::from_value(serde_json::json!({
+                "provider": "codex", "cwd": cwd, "terminalSessionId": terminal,
+            }))
+            .unwrap()
+        };
+        let ssh = SshWorkspace(LiveCwdBackend {
+            worktree: worktree.clone(),
+            live: None,
+        });
+        let local = LiveCwdBackend {
+            worktree: worktree.clone(),
+            live: None,
+        };
+        for (backend, terminal) in [
+            (&ssh as &dyn RemoteSessionBackend, "s1"),
+            (&local as &dyn RemoteSessionBackend, "gone"),
+        ] {
+            let mut fallback = body(terminal, "/repo/external-wt");
+            assert!(structured_chat_bind_terminal(backend, &mut fallback)
+                .await
+                .is_ok());
+            assert_eq!(fallback.cwd, "/repo/external-wt");
+            assert_eq!(
+                fallback.terminal_session_id, None,
+                "an unresolvable terminal is not bound"
+            );
+        }
+        // With no cwd to fall back on the refusal stands; a local terminal binds and wins.
+        assert!(structured_chat_bind_terminal(&ssh, &mut body("s1", ""))
+            .await
+            .is_err());
+        let mut bound = body("s1", "/elsewhere");
+        assert!(structured_chat_bind_terminal(&local, &mut bound)
+            .await
+            .is_ok());
+        assert_eq!(
+            (bound.cwd.as_str(), bound.terminal_session_id.as_deref()),
+            (sent.as_str(), Some("s1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_structured_chat_never_runs_beside_a_terminal_on_another_machine() {
+        let worktree = std::env::temp_dir().join("wt");
+        let backend = LiveCwdBackend {
+            worktree: worktree.clone(),
+            live: Some(worktree.clone()),
+        };
+        assert_eq!(
+            terminal_cwd_code(&backend, "gone").await,
+            (StatusCode::NOT_FOUND, "NOT_FOUND".to_owned())
+        );
+        assert_eq!(
+            terminal_cwd_code(&backend, "daemon-session:abc").await,
+            (StatusCode::BAD_REQUEST, "INVALID_REQUEST".to_owned())
+        );
+        let ssh = SshWorkspace(LiveCwdBackend {
+            worktree: worktree.clone(),
+            live: None,
+        });
+        assert_eq!(
+            terminal_cwd_code(&ssh, "s1").await,
+            (StatusCode::BAD_REQUEST, "INVALID_REQUEST".to_owned())
+        );
+        let relative = LiveCwdBackend {
+            worktree: PathBuf::from("relative/wt"),
+            live: None,
+        };
+        assert_eq!(
+            terminal_cwd_code(&relative, "s1").await,
+            (StatusCode::BAD_REQUEST, "INVALID_REQUEST".to_owned())
+        );
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -7833,9 +8073,15 @@ pub struct BrowserSessionsQuery {
 /// workspace lists every session on the in-process backends. The only scope that
 /// may be used is the one the desktop itself published as its active selection.
 /// Absent selection yields `None`, which fences discovery and attachment closed
-/// instead of falling back to "everything".
+/// instead of falling back to "everything". A daemon serving headless tabs
+/// ([`super::headless_browser_backend`]) shares those under their own fixed scope while no
+/// desktop selection is published, so a machine with no desktop app still has one.
 fn derive_desktop_scope(state: &RemoteGatewayState) -> Option<DesktopScope> {
-    let selection = state.active_selection()?;
+    let Some(selection) = state.active_selection() else {
+        return state
+            .headless_browser()
+            .map(|_| super::headless_browser_backend::headless_scope());
+    };
     let workspace_id = selection.workspace_id?;
     if workspace_id.is_empty() {
         return None;
@@ -7844,6 +8090,20 @@ fn derive_desktop_scope(state: &RemoteGatewayState) -> Option<DesktopScope> {
         workspace_id,
         worktree_slug: selection.worktree_slug.unwrap_or_default(),
     })
+}
+
+/// The scope a socket or call on `browser_id` is admitted under: a headless tab's own fixed
+/// scope, which no desktop selection changes, and the desktop's published scope for its tabs.
+pub(super) fn browser_scope_of(
+    state: &RemoteGatewayState,
+    browser_id: &str,
+) -> Option<DesktopScope> {
+    if state.headless_browser().is_some()
+        && super::headless_browser_backend::is_headless_browser_id(browser_id)
+    {
+        return Some(super::headless_browser_backend::headless_scope());
+    }
+    derive_desktop_scope(state)
 }
 
 /// The shared inventory the current desktop scope authorizes, as browser IDs.
@@ -7917,79 +8177,116 @@ fn sanitize_session_summary(
     }
 }
 
-/// Maps a backend error onto a sanitized public HTTP response (R4-17).
-fn browser_http_error(err: RemoteBrowserError) -> (StatusCode, String) {
+/// A backend error as the public surface names it (R4-17): the HTTP status, the typed code
+/// (`None` for an untyped fault) and the sanitized message.
+fn browser_error_parts(err: RemoteBrowserError) -> (StatusCode, Option<&'static str>, String) {
+    use RemoteBrowserError as E;
     match err {
-        RemoteBrowserError::Unavailable(msg) => (
+        E::Unavailable(msg) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            format!("BROWSER_UNAVAILABLE: {}", sanitize_public_string(&msg)),
+            Some("BROWSER_UNAVAILABLE"),
+            sanitize_public_string(&msg),
         ),
-        RemoteBrowserError::Forbidden(msg) => (
+        E::Forbidden(msg) => (
             StatusCode::FORBIDDEN,
-            format!("BROWSER_FORBIDDEN: {}", sanitize_public_string(&msg)),
+            Some("BROWSER_FORBIDDEN"),
+            sanitize_public_string(&msg),
         ),
-        RemoteBrowserError::NotFound(msg) => (
+        E::NotFound(msg) => (
             StatusCode::NOT_FOUND,
-            format!("BROWSER_NOT_FOUND: {}", sanitize_public_string(&msg)),
+            Some("BROWSER_NOT_FOUND"),
+            sanitize_public_string(&msg),
         ),
-        RemoteBrowserError::InvalidRequest(msg) => (
+        E::InvalidRequest(msg) => (
             StatusCode::BAD_REQUEST,
-            format!("BROWSER_INVALID_REQUEST: {}", sanitize_public_string(&msg)),
+            Some("BROWSER_INVALID_REQUEST"),
+            sanitize_public_string(&msg),
         ),
         // A typed input refusal is a client-side capability limit, never a server fault.
-        RemoteBrowserError::InputRefused(explanation) => (
+        E::InputRefused(explanation) => (
             StatusCode::BAD_REQUEST,
-            format!(
-                "UNSUPPORTED: {}",
-                sanitize_public_string(&explanation.reason)
-            ),
+            Some("UNSUPPORTED"),
+            sanitize_public_string(&explanation.reason),
         ),
         // Both are retryable refusals of the driver lease, never server faults.
-        RemoteBrowserError::DriverBusy(msg) => (
+        E::DriverBusy(msg) => (
             StatusCode::CONFLICT,
-            format!("BROWSER_DRIVER_BUSY: {}", sanitize_public_string(&msg)),
+            Some("BROWSER_DRIVER_BUSY"),
+            sanitize_public_string(&msg),
         ),
         // The caller's lease names a recreated tab or an old document: a conflict, not a fault.
-        RemoteBrowserError::StaleIdentity(msg) => (
+        E::StaleIdentity(msg) => (
             StatusCode::CONFLICT,
-            format!("BROWSER_STALE_IDENTITY: {}", sanitize_public_string(&msg)),
+            Some("BROWSER_STALE_IDENTITY"),
+            sanitize_public_string(&msg),
         ),
         // The page navigated since the caller read its generation; the lease still holds.
-        RemoteBrowserError::StaleGeneration(msg) => (
+        E::StaleGeneration(msg) => (
             StatusCode::CONFLICT,
-            format!("BROWSER_STALE_GENERATION: {}", sanitize_public_string(&msg)),
+            Some("BROWSER_STALE_GENERATION"),
+            sanitize_public_string(&msg),
         ),
         // The page changed after the caller's snapshot; the lease still holds.
-        RemoteBrowserError::StaleRef(msg) => (
+        E::StaleRef(msg) => (
             StatusCode::CONFLICT,
-            format!("BROWSER_STALE_REF: {}", sanitize_public_string(&msg)),
+            Some("BROWSER_STALE_REF"),
+            sanitize_public_string(&msg),
         ),
         // A URL policy refusal of one command, not of the lease.
-        RemoteBrowserError::SchemeDenied(msg) => (
+        E::SchemeDenied(msg) => (
             StatusCode::FORBIDDEN,
-            format!(
-                "BROWSER_URL_SCHEME_DENIED: {}",
-                sanitize_public_string(&msg)
-            ),
+            Some("BROWSER_URL_SCHEME_DENIED"),
+            sanitize_public_string(&msg),
         ),
-        RemoteBrowserError::RateLimited(msg) => (
+        E::RateLimited(msg) => (
             StatusCode::TOO_MANY_REQUESTS,
-            format!("RATE_LIMITED: {}", sanitize_public_string(&msg)),
+            Some("RATE_LIMITED"),
+            sanitize_public_string(&msg),
         ),
         // A native dialog holds the page: the caller sets a dialog policy, then retries. The
-        // second segment is the dialog type, so a paired client can keep it without the text.
-        RemoteBrowserError::DialogBlocking { kind, message } => (
+        // first segment is the dialog type, so a paired client can keep it without the text.
+        E::DialogBlocking { kind, message } => (
             StatusCode::CONFLICT,
+            Some("BROWSER_DIALOG_BLOCKING"),
             format!(
-                "BROWSER_DIALOG_BLOCKING: {}: {}",
+                "{}: {}",
                 sanitize_public_string(&kind),
                 sanitize_public_string(&message)
             ),
         ),
+        // An install can fix the first; this host cannot run headless tabs at all for the second.
+        E::EngineNotInstalled { installable } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("BROWSER_ENGINE_NOT_INSTALLED"),
+            format!(
+                "{}; {}",
+                E::EngineNotInstalled { installable },
+                if installable {
+                    "install it with POST /api/v1/browser/engine/install"
+                } else {
+                    "none is published for this platform"
+                }
+            ),
+        ),
+        unsupported @ E::EngineOffscreenUnsupported { .. } => (
+            StatusCode::NOT_IMPLEMENTED,
+            Some("BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED"),
+            unsupported.to_string(),
+        ),
         other => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            None,
             sanitize_public_string(&other.to_string()),
         ),
+    }
+}
+
+/// Maps a backend error onto a sanitized public `CODE: message` text response (R4-17), the
+/// form `ferryx-cli browser` and paired hosts read.
+fn browser_http_error(err: RemoteBrowserError) -> (StatusCode, String) {
+    match browser_error_parts(err) {
+        (status, Some(code), message) => (status, format!("{code}: {message}")),
+        (status, None, message) => (status, message),
     }
 }
 
@@ -8270,6 +8567,234 @@ struct BrowserCommandBody {
 /// serve.
 pub const BROWSER_REMOTE_CAPABILITY: &str = "browserRemoteV1";
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenHeadlessTabBody {
+    url: String,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+}
+
+/// A headless browser route's refusal as the gateway's structured machine error envelope
+/// (`{error: {code, message, retryable, requestId, details}}`), never `CODE: message` text. An
+/// engine refusal's details say whether an install can fix it (`installable`) and which engine
+/// versions are involved (`installedVersion`, `requiredVersion`).
+fn headless_browser_refusal(err: RemoteBrowserError) -> Refusal {
+    let mut details = serde_json::Map::new();
+    match &err {
+        RemoteBrowserError::EngineNotInstalled { installable } => {
+            details.insert("installable".into(), serde_json::json!(installable));
+            details.insert("installedVersion".into(), serde_json::Value::Null);
+        }
+        RemoteBrowserError::EngineOffscreenUnsupported {
+            installed,
+            required,
+        } => {
+            details.insert("installable".into(), serde_json::json!(false));
+            details.insert("installedVersion".into(), serde_json::json!(installed));
+            details.insert("requiredVersion".into(), serde_json::json!(required));
+        }
+        _ => {}
+    }
+    let (status, code, message) = browser_error_parts(err);
+    let code = code.unwrap_or("BROWSER_EXECUTION_FAILED");
+    machine_error_with_details(status, code, &message, details).into()
+}
+
+/// A structured refusal of a headless browser route that is not a backend error.
+fn headless_route_refusal(status: StatusCode, code: &str, message: &str) -> Refusal {
+    machine_error_with_details(status, code, message, serde_json::Map::new()).into()
+}
+
+/// The daemon's headless browser, for a Control device: browser tabs are driven input.
+async fn headless_browser_for_control(
+    state: &RemoteGatewayState,
+    headers: &HeaderMap,
+) -> Result<Arc<super::headless_browser_backend::HeadlessBrowserBackend>, Refusal> {
+    let device = authenticate_bearer_or_cookie(state, headers)
+        .await
+        .map_err(|(status, message)| headless_route_refusal(status, "UNAUTHORIZED", &message))?;
+    if device.permission != DevicePermission::Control {
+        return Err(headless_route_refusal(
+            StatusCode::FORBIDDEN,
+            "BROWSER_FORBIDDEN",
+            "opening or installing a browser needs a Control device",
+        ));
+    }
+    state.headless_browser().ok_or_else(|| {
+        headless_route_refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "BROWSER_UNAVAILABLE",
+            "this host serves no headless browser",
+        )
+    })
+}
+
+/// Opens a headless tab, shared whatever scope the desktop publishes. A paired device's tab keeps
+/// the host awake while it is open; the lease is taken only once the tab has opened.
+async fn open_headless_browser_session(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: Result<Json<OpenHeadlessTabBody>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response, Refusal> {
+    let headless = headless_browser_for_control(&state, &headers).await?;
+    let Json(body) = body.map_err(|rejection| {
+        headless_route_refusal(
+            StatusCode::BAD_REQUEST,
+            "BROWSER_INVALID_REQUEST",
+            &rejection.body_text(),
+        )
+    })?;
+    let (default_width, default_height) = super::headless_browser_backend::DEFAULT_VIEWPORT;
+    let viewport = (
+        body.width.unwrap_or(default_width),
+        body.height.unwrap_or(default_height),
+    );
+    // Only a paired device's tab keeps the host awake; the loopback session is desktop use.
+    let awake = request_is_remote_device(&headers).then_some(&state.activity_lease);
+    let session = headless
+        .open_tab(&body.url, viewport, awake)
+        .await
+        .map_err(headless_browser_refusal)?;
+    Ok((StatusCode::CREATED, Json(sanitize_session_summary(session))).into_response())
+}
+
+/// Closes a headless tab. Only the id of a tab the headless browser opened is accepted: any other
+/// id, a desktop tab's included, is `BROWSER_NOT_FOUND`.
+async fn close_headless_browser_session(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    AxumPath(browser_id): AxumPath<String>,
+) -> Result<Response, Refusal> {
+    let headless = headless_browser_for_control(&state, &headers).await?;
+    headless
+        .close_tab(&browser_id)
+        .map_err(headless_browser_refusal)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// The `browserEngineInstallFinished` payload of an install outcome.
+fn engine_install_finished_payload(
+    result: Result<(), crate::browser::engine_install::InstallError>,
+) -> serde_json::Value {
+    match result {
+        Ok(()) => serde_json::json!({ "ok": true }),
+        Err(error) => serde_json::json!({
+            "ok": false,
+            "code": "BROWSER_ENGINE_INSTALL_FAILED",
+            "message": error.to_string(),
+            "details": error,
+        }),
+    }
+}
+
+/// Where the engine install stands: `{ready, installing, lastInstall}`, where `lastInstall` is the
+/// last install's `browserEngineInstallFinished` payload or `null`. A client whose events socket
+/// dropped, or never carried the install events, reads the outcome here.
+async fn headless_browser_engine_status(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let headless = headless_browser_for_control(&state, &headers).await?;
+    let ready = headless.readiness().await.is_ok();
+    let status = headless.install_status();
+    Ok(Json(serde_json::json!({
+        "ready": ready,
+        "installing": status.installing,
+        "lastInstall": status.last.map(engine_install_finished_payload),
+    }))
+    .into_response())
+}
+
+/// Which tenth (0-10) of the download `received` of `total` bytes has reached; 0 while the total
+/// is unknown.
+fn install_progress_tenth(received: u64, total: u64) -> u64 {
+    if total == 0 {
+        return 0;
+    }
+    (u128::from(received.min(total)) * 10 / u128::from(total)) as u64
+}
+
+#[cfg(test)]
+mod install_progress_tests {
+    use super::install_progress_tenth;
+
+    #[test]
+    fn a_download_reaches_the_machine_events_at_most_eleven_times() {
+        let total = 1_000_000;
+        let mut published = Vec::new();
+        for received in (0..=total).step_by(997).chain([total]) {
+            let tenth = install_progress_tenth(received, total);
+            if published.last() != Some(&tenth) {
+                published.push(tenth);
+            }
+        }
+        assert_eq!(published, (0..=10).collect::<Vec<_>>());
+        assert_eq!(install_progress_tenth(5, 0), 0);
+        assert_eq!(install_progress_tenth(u64::MAX, u64::MAX), 10);
+    }
+}
+
+/// Installs the published engine, only when asked: opening a tab never downloads it.
+/// Progress and the outcome arrive on the events socket, both the mirror's and the machine one.
+async fn install_headless_browser_engine(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    use super::headless_browser_backend::{
+        ENGINE_INSTALL_FINISHED_EVENT, ENGINE_INSTALL_PROGRESS_EVENT,
+    };
+    let headless = headless_browser_for_control(&state, &headers).await?;
+    match headless.readiness().await {
+        Ok(()) => {
+            return Ok(
+                Json(serde_json::json!({ "installed": true, "started": false })).into_response(),
+            )
+        }
+        Err(RemoteBrowserError::EngineNotInstalled { installable: true }) => {}
+        Err(error) => return Err(headless_browser_refusal(error)),
+    }
+    let progress_state = Arc::clone(&state);
+    let finished_state = Arc::clone(&state);
+    // The mirror hears every progress report; the machine domain, whose replay ring and fleet
+    // watchers every machine event shares, only the first and each further tenth. A phone polls
+    // the install status between them.
+    let mut published_tenth = None;
+    let started = headless.start_install(
+        Box::new(move |received: u64, total: u64| {
+            let payload = serde_json::json!({ "receivedBytes": received, "totalBytes": total });
+            let tenth = install_progress_tenth(received, total);
+            if published_tenth != Some(tenth) {
+                published_tenth = Some(tenth);
+                progress_state.emit_machine_event(ENGINE_INSTALL_PROGRESS_EVENT, payload.clone());
+            }
+            progress_state.emit_desktop_event(ENGINE_INSTALL_PROGRESS_EVENT, payload);
+        }),
+        Box::new(
+            move |result: Result<(), crate::browser::engine_install::InstallError>| {
+                finished_state.emit_remote_event(
+                    ENGINE_INSTALL_FINISHED_EVENT,
+                    engine_install_finished_payload(result),
+                );
+            },
+        ),
+    );
+    match started {
+        Ok(()) => Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "installed": false, "started": true })),
+        )
+            .into_response()),
+        Err(error) => Err(headless_route_refusal(
+            StatusCode::CONFLICT,
+            "BROWSER_ENGINE_INSTALL_BUSY",
+            &error.to_string(),
+        )),
+    }
+}
+
 async fn list_browser_sessions(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -8345,8 +8870,10 @@ async fn ws_browser_handler(
     if !valid_socket_target(&target) {
         return Err((StatusCode::BAD_REQUEST, "Invalid browser target".into()));
     }
-    let device = socket_credential(&state, &headers, &query, &target)
-        .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?
+    let credential = socket_credential(&state, &headers, &query, &target)
+        .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
+    let remote = credential.is_remote_device();
+    let device = credential
         .device_async(&state.auth_manager)
         .await
         .ok_or((StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
@@ -8379,12 +8906,14 @@ async fn ws_browser_handler(
         .max_message_size(4 * 1024 * 1024)
         .max_frame_size(4 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
+            let _awake = remote.then(|| auth_state.activity_lease.attach());
             run_browser_ws_session(
                 socket,
                 browser_id,
                 GatewaySocketContext {
                     device,
                     state: auth_state,
+                    remote,
                 },
                 service_epoch,
                 backend,
@@ -8393,6 +8922,19 @@ async fn ws_browser_handler(
             )
             .await;
         }))
+}
+
+/// Heartbeats and frame acks are sent by the client on its own; every other frame is the user's.
+fn browser_frame_is_client_input(text: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Kind<'a> {
+        #[serde(rename = "type", borrow)]
+        kind: std::borrow::Cow<'a, str>,
+    }
+    let Ok(frame) = serde_json::from_str::<Kind>(text) else {
+        return false;
+    };
+    !matches!(frame.kind.as_ref(), "browserHeartbeat" | "browserFrameAck")
 }
 
 async fn run_browser_ws_session(
@@ -8404,12 +8946,18 @@ async fn run_browser_ws_session(
     admission: Arc<AdmissionController>,
     mut revocation: tokio::sync::watch::Receiver<bool>,
 ) {
-    let GatewaySocketContext { device, state } = context;
+    let GatewaySocketContext {
+        device,
+        state,
+        remote,
+    } = context;
     let connection_id = format!("conn_{}", uuid::Uuid::new_v4());
     // The scope this socket was admitted under. A later desktop scope change
-    // invalidates the socket rather than silently re-targeting it (R4-4).
-    let admitted_scope = derive_desktop_scope(&state);
+    // invalidates the socket rather than silently re-targeting it (R4-4). A headless tab's
+    // scope is its own, so a desktop app attaching never cuts a phone off one.
+    let admitted_scope = browser_scope_of(&state, &browser_id);
     let state_scope_checker = Arc::clone(&state);
+    let scope_browser_id = browser_id.clone();
     let admitted_scope_val = admitted_scope.clone();
     let mut session = BrowserWsSession::new(
         connection_id,
@@ -8420,7 +8968,7 @@ async fn run_browser_ws_session(
     )
     .with_sharing_registry(admission.sharing_registry())
     .with_scope_validator(Arc::new(move || {
-        derive_desktop_scope(&state_scope_checker) == admitted_scope_val
+        browser_scope_of(&state_scope_checker, &scope_browser_id) == admitted_scope_val
     }));
 
     admission.ensure_connected_remote_service();
@@ -8503,7 +9051,7 @@ async fn run_browser_ws_session(
         if *revocation.borrow() {
             break;
         }
-        let current_scope = derive_desktop_scope(&state);
+        let current_scope = browser_scope_of(&state, &browser_id);
         if current_scope != admitted_scope {
             let revoked_epoch = session.mark_driver_revoked("desktop_scope_changed");
             let _ = server_msg_tx
@@ -8541,7 +9089,7 @@ async fn run_browser_ws_session(
                 }
             }
             _ = selection_rx.changed() => {
-                let current_scope = derive_desktop_scope(&state);
+                let current_scope = browser_scope_of(&state, &browser_id);
                 if current_scope != admitted_scope {
                     session.cancel_token.cancel();
                     session.abort_all_command_tasks();
@@ -8581,7 +9129,7 @@ async fn run_browser_ws_session(
                     None => std::future::pending().await,
                 }
             } => {
-                let current_scope = derive_desktop_scope(&state);
+                let current_scope = browser_scope_of(&state, &browser_id);
                 if current_scope != admitted_scope {
                     session.cancel_token.cancel();
                     session.abort_all_command_tasks();
@@ -8652,7 +9200,7 @@ async fn run_browser_ws_session(
             }
             ws_msg = ws_stream.next() => {
                 let Some(msg) = ws_msg else { break; };
-                let current_scope = derive_desktop_scope(&state);
+                let current_scope = browser_scope_of(&state, &browser_id);
                 if current_scope != admitted_scope {
                     session.cancel_token.cancel();
                     session.abort_all_command_tasks();
@@ -8667,10 +9215,13 @@ async fn run_browser_ws_session(
                 }
                 match msg {
                     Ok(Message::Text(text)) => {
+                        if remote && browser_frame_is_client_input(&text) {
+                            state.activity_lease.touch();
+                        }
                         let cancel_token = session.cancel_token.clone();
                         let (scope_interrupted, dispatch_res) = tokio::select! {
                             _ = selection_rx.changed() => {
-                                let current_scope = derive_desktop_scope(&state);
+                                let current_scope = browser_scope_of(&state, &browser_id);
                                 (current_scope != admitted_scope, None)
                             }
                             _ = revocation.changed() => {
@@ -8704,7 +9255,7 @@ async fn run_browser_ws_session(
                         }
 
                         // R6-4: Post-await scope revalidation across all paths
-                        let current_scope = derive_desktop_scope(&state);
+                        let current_scope = browser_scope_of(&state, &browser_id);
                         if current_scope != admitted_scope {
                             session.cancel_token.cancel();
                             session.abort_all_command_tasks();
@@ -10872,6 +11423,8 @@ pub(crate) async fn reference_chat_submit_with_clock(
             "a view-only device cannot type into a pane",
         );
     }
+    let remote_turn = request_is_remote_device(&headers);
+    let turn_session = session_id.clone();
     // The pane's OWN bracketed-paste mode, as this host's output hub recorded it: the shaping in
     // input.rs is normative and must not assume a mode the pane never enabled.
     let hub = state.terminal_service.output_hub();
@@ -10960,15 +11513,33 @@ pub(crate) async fn reference_chat_submit_with_clock(
         let probe = || reference_chat_blocked_prompt(&state, &target, registry_id);
         // Marks the pane's input ledger as each byte goes out, so no supervisor delivery
         // attributes this message's turn to itself.
-        let writer = reference_input::ReferenceSessionWriter::new(
-            state.session_backend.as_ref(),
-            &state.agent_events,
-            &body.request_id,
-        );
+        let writer = TypingObserver {
+            inner: reference_input::ReferenceSessionWriter::new(
+                state.session_backend.as_ref(),
+                &state.agent_events,
+                &body.request_id,
+            ),
+            typed: std::sync::atomic::AtomicBool::new(false),
+        };
         let outcome = runtime
             .input
             .submit_with_probe(&submit, probe, &writer, clock.as_ref())
             .await;
+        // Only a submit this call actually typed starts a turn: a refused one typed nothing, and a
+        // replayed request id returns its recorded outcome without writing again.
+        if remote_turn
+            && outcome.is_typed()
+            && writer.typed.load(std::sync::atomic::Ordering::Acquire)
+        {
+            let gateway = Arc::downgrade(&state);
+            let session = turn_session;
+            state.activity_lease.hold_during_turn(move || {
+                let working = gateway.upgrade().is_some_and(|state| {
+                    reference_chat_agent_status(&state, &session).as_deref() == Some("working")
+                });
+                async move { working }
+            });
+        }
         let mut staged = runtime.staged.lock();
         for key in reserved {
             if let Some(entry) = staged.get_mut(&key) {
@@ -10982,6 +11553,24 @@ pub(crate) async fn reference_chat_submit_with_clock(
         outcome
     });
     reference_chat_transaction_response(&request_id, transaction.await)
+}
+
+/// A reference-chat writer that remembers whether it wrote, so the submit can tell a message it
+/// typed from a refused or replayed one.
+struct TypingObserver<'a> {
+    inner: reference_input::ReferenceSessionWriter<'a>,
+    typed: std::sync::atomic::AtomicBool,
+}
+
+impl reference_input::ReferenceInputWriter for TypingObserver<'_> {
+    fn write<'a>(
+        &'a self,
+        session_id: &'a str,
+        data: &'a [u8],
+    ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
+        self.typed.store(true, std::sync::atomic::Ordering::Release);
+        self.inner.write(session_id, data)
+    }
 }
 
 /// POST /api/v1/reference-chat/{sessionId}/stop
@@ -12050,7 +12639,8 @@ async fn structured_chat_create(
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
     structured_chat_admit_mutation(&state, &headers).await?;
-    let body: CreateSessionBody = structured_chat_body(request).await?;
+    let mut body: CreateSessionBody = structured_chat_body(request).await?;
+    structured_chat_bind_terminal(state.session_backend.as_ref(), &mut body).await?;
     let store = structured_chat_store().await?;
     let workspaces = state
         .machine_services
@@ -12089,6 +12679,63 @@ async fn structured_chat_create(
     ))
 }
 
+/// The directory a chat opened beside a host terminal runs in: the shell's live cwd, else the
+/// session's worktree. A remote client names the terminal, never a host path, so this is where
+/// the path comes from. A terminal whose shell runs on another machine is refused, because its
+/// cwd names a directory on that machine.
+async fn structured_chat_terminal_cwd(
+    backend: &dyn RemoteSessionBackend,
+    terminal: &str,
+) -> Result<String, Refusal> {
+    use crate::structured_chat::StructuredChatError;
+    let refuse = |error: StructuredChatError| Refusal::from(structured_chat_error(error));
+    let details = session_is_host_local(backend, terminal)
+        .await
+        .map_err(|(status, _)| {
+            refuse(if status == StatusCode::NOT_FOUND {
+                StructuredChatError::NotFound
+            } else {
+                StructuredChatError::InvalidRequest(
+                    "this terminal runs on another machine; structured chat runs beside a terminal on this host".into(),
+                )
+            })
+        })?;
+    let cwd = match backend
+        .live_cwd(terminal)
+        .await
+        .filter(|path| path.is_absolute())
+    {
+        Some(live) => live,
+        None => details
+            .worktree_path
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| {
+                refuse(StructuredChatError::InvalidRequest(
+                    "this terminal's working directory is unknown".into(),
+                ))
+            })?,
+    };
+    Ok(cwd.to_string_lossy().into_owned())
+}
+
+/// Binds a chat to the terminal it names only when that shell's cwd is local and resolvable. A
+/// terminal on another machine (SSH, relayed) or one this host cannot describe keeps the cwd the
+/// client sent (its worktree), unbound, so it opens exactly as it did before terminal binding.
+async fn structured_chat_bind_terminal(
+    backend: &dyn RemoteSessionBackend,
+    body: &mut CreateSessionBody,
+) -> Result<(), Refusal> {
+    let Some(terminal) = body.terminal_session_id.clone() else {
+        return Ok(());
+    };
+    match structured_chat_terminal_cwd(backend, &terminal).await {
+        Ok(cwd) => body.cwd = cwd,
+        Err(refusal) if body.cwd.is_empty() => return Err(refusal),
+        Err(_) => body.terminal_session_id = None,
+    }
+    Ok(())
+}
+
 /// GET /api/v1/structured-chat/sessions
 async fn structured_chat_list_sessions(
     State(state): State<Arc<RemoteGatewayState>>,
@@ -12111,12 +12758,21 @@ async fn structured_chat_turn(
     request: axum::extract::Request,
 ) -> Result<Response, Refusal> {
     structured_chat_admit_mutation(&state, &headers).await?;
+    let remote_turn = request_is_remote_device(&headers);
     let body: TurnBody = structured_chat_body(request).await?;
     let store = structured_chat_store().await?;
     let seq = store
         .start_turn(&session_id, &body)
         .await
         .map_err(|error| Refusal::from(structured_chat_error(error)))?;
+    if remote_turn {
+        let store = Arc::clone(store);
+        state.activity_lease.hold_during_turn(move || {
+            let store = Arc::clone(&store);
+            let session_id = session_id.clone();
+            async move { store.turn_in_flight(&session_id).await }
+        });
+    }
     Ok(structured_chat_ok(serde_json::json!({"seq": seq})))
 }
 
@@ -12854,9 +13510,26 @@ static WEB_LOGIN_SERVICE: std::sync::OnceLock<Arc<super::web_login::WebLoginServ
 
 /// The web login service whose tickets and cookies this process's gateway honours, once the
 /// gateway has loaded it. A ticket is redeemable only if it was minted here.
-#[cfg(any(test, feature = "desktop"))]
+#[cfg(feature = "desktop")]
 pub(crate) fn shared_web_login_service() -> Option<Arc<super::web_login::WebLoginService>> {
     WEB_LOGIN_SERVICE.get().map(Arc::clone)
+}
+
+/// The process's web login service for a test, loaded from a key under `data_dir` unless an
+/// earlier test already loaded one: the service is process-wide, as in the gateway.
+#[cfg(test)]
+pub(crate) fn install_test_web_login_service(
+    data_dir: &std::path::Path,
+) -> Arc<super::web_login::WebLoginService> {
+    Arc::clone(WEB_LOGIN_SERVICE.get_or_init(|| {
+        Arc::new(
+            super::web_login::WebLoginService::load_or_create(
+                super::web_login::web_login_hmac_path(data_dir),
+                Arc::new(super::web_login::SystemWebLoginClock),
+            )
+            .expect("web login key"),
+        )
+    }))
 }
 
 /// Loads the web login service once from the signing key in the Ferryx data directory, the same
@@ -12926,15 +13599,15 @@ pub(super) fn ipc_refusal(error: crate::ipc::IpcError) -> Response {
 fn machine_control_device(
     state: &RemoteGatewayState,
     headers: &HeaderMap,
-) -> Result<DeviceInfo, Response> {
-    let device = authenticate_machine_request(state, headers).map_err(|response| *response)?;
+) -> Result<DeviceInfo, Box<Response>> {
+    let device = authenticate_machine_request(state, headers)?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {
-        return Err(machine_error(
+        return Err(Box::new(machine_error(
             StatusCode::FORBIDDEN,
             "MACHINE_ACCESS_REQUIRED",
-        ));
+        )));
     }
     Ok(device)
 }
@@ -13170,7 +13843,7 @@ async fn worktree_commit_route(
     body: TeamBody,
 ) -> Response {
     if let Err(response) = machine_control_device(&state, &headers) {
-        return response;
+        return *response;
     }
     let (workspace_id, slug, request) = match worktree_write_target(body) {
         Ok(target) => target,
@@ -13201,7 +13874,7 @@ async fn worktree_push_route(
     body: TeamBody,
 ) -> Response {
     if let Err(response) = machine_control_device(&state, &headers) {
-        return response;
+        return *response;
     }
     let (workspace_id, slug, request) = match worktree_write_target(body) {
         Ok(target) => target,
@@ -13410,7 +14083,7 @@ async fn worktree_land_route(
 ) -> Response {
     let device = match machine_control_device(&state, &headers) {
         Ok(device) => device,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let (workspace_id, slug, request): (_, _, RemoteConfirmedWriteBody) =
         match worktree_write_target(body) {
@@ -13450,7 +14123,7 @@ async fn github_pr_create_route(
 ) -> Response {
     let device = match machine_control_device(&state, &headers) {
         Ok(device) => device,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let (workspace_id, slug, request): (_, _, RemotePrCreateBody) =
         match worktree_write_target(body) {
@@ -13499,7 +14172,7 @@ async fn github_pr_merge_route(
 ) -> Response {
     let device = match machine_control_device(&state, &headers) {
         Ok(device) => device,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let (workspace_id, slug, request): (_, _, RemoteConfirmedWriteBody) =
         match worktree_write_target(body) {
@@ -13572,7 +14245,7 @@ async fn agent_account_toggle_route(
     body: Result<Json<AccountToggleBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     if let Err(response) = machine_control_device(&state, &headers) {
-        return response;
+        return *response;
     }
     let Ok(Json(AccountToggleBody {
         account_id,
@@ -13603,6 +14276,14 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .expose_headers([axum::http::HeaderName::from_static(ROTATED_TOKEN_HEADER)]);
 
     let mut router = Router::new()
+        .route(
+            super::api_catalog::LLMS_TXT_PATH,
+            get(super::api_catalog::llms_txt),
+        )
+        .route(
+            super::api_catalog::API_HELP_PATH,
+            get(super::api_catalog::api_help),
+        )
         .route("/api/v1/health", get(health_check))
         .route("/api/v1/capabilities", get(get_capabilities))
         .route(
@@ -13611,6 +14292,12 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                 axum::extract::DefaultBodyLimit::max(
                     crate::paired_host::direct_wire::MAX_DIRECT_BODY_BYTES,
                 ),
+            ),
+        )
+        .route(
+            "/api/v1/direct/webrtc/offer",
+            post(super::webrtc_direct::webrtc_offer_handler).layer(
+                axum::extract::DefaultBodyLimit::max(super::webrtc_direct::MAX_WEBRTC_OFFER_BYTES),
             ),
         )
         .route(
@@ -14188,7 +14875,22 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route("/api/v1/socket-ticket", post(issue_socket_ticket))
         .route("/api/v1/events", get(ws_events_handler))
         .route("/api/v1/terminal/{sessionId}", get(ws_terminal_handler))
-        .route("/api/v1/browser/sessions", get(list_browser_sessions))
+        .route(
+            "/api/v1/browser/sessions",
+            get(list_browser_sessions).post(open_headless_browser_session),
+        )
+        .route(
+            "/api/v1/browser/sessions/{browserId}",
+            delete(close_headless_browser_session),
+        )
+        .route(
+            "/api/v1/browser/engine",
+            get(headless_browser_engine_status),
+        )
+        .route(
+            "/api/v1/browser/engine/install",
+            post(install_headless_browser_engine),
+        )
         .route("/api/v1/browser/command", post(browser_command))
         .route("/api/v1/browser/identify", get(identify_browser_session))
         .route("/api/v1/browser/{browserId}", get(ws_browser_handler))
@@ -14328,6 +15030,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         let deps = Arc::new(crate::remote::attach_router::AttachRouterDeps {
             gateway_addr: format!("127.0.0.1:{gateway_port}"),
             authorize: Arc::new(move |key| auth.authorizes_attach_key_bytes(key)),
+            attach_peers: Arc::clone(&state.attach_peers),
         });
         router = router.merge(crate::remote::attach_router::attach_router(deps));
     }
@@ -14338,9 +15041,69 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
 /// Response header carrying the replacement bearer token after a transparent rotation.
 pub const ROTATED_TOKEN_HEADER: &str = "x-ferryx-rotated-token";
 
+/// Whether a remote device's request is the user acting, which extends the awake lease.
+///
+/// Reads (GET, HEAD, OPTIONS) never count: the phone polls chat history and prompts every few
+/// seconds and refreshes capabilities on its own, so counting them would keep the host awake for
+/// as long as the app stays open. Writes count, except the ones a client sends by itself: the
+/// reconnect socket ticket, push registration and the panel-presence heartbeat, device log
+/// uploads, read acknowledgements, and the supervisor traffic machines exchange on their own (a
+/// new lease holder's fence, a standby's observation reports and its reads of the holder's
+/// supervisor). Open sockets are counted by their attach and their input.
+fn is_user_activity(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+    let writes = matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+    let automatic = path == "/api/v1/socket-ticket"
+        || path.starts_with("/api/v1/push/")
+        || path.starts_with("/api/push/")
+        || path == super::device_logs::DEVICE_LOGS_PATH
+        || path.ends_with("/acknowledge-outcome")
+        || is_automatic_supervisor_route(path);
+    writes && !automatic
+}
+
+/// The supervisor POSTs a machine sends without its user (`paired_host::client::Operation`): a
+/// new lease holder raising its fence (`SupervisorFence`), a standby's observation reports
+/// (`SupervisorObserve`, from `hub_runtime::lease`) and its reads of the holder's supervisor
+/// (`SupervisorRead`, from `hub_runtime::holder_forward`).
+fn is_automatic_supervisor_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/v1/supervisor/fence" | "/api/v1/supervisor/observe" | "/api/v1/supervisor/peer/read"
+    )
+}
+
 /// The routes a client calls when it (re)connects; only these rotate a token near its expiry.
 fn is_reconnect_route(path: &str) -> bool {
     matches!(path, "/api/v1/capabilities" | "/api/v1/socket-ticket")
+}
+
+#[cfg(test)]
+mod user_activity_tests {
+    use super::is_user_activity;
+    use axum::http::Method;
+
+    #[test]
+    fn supervisor_traffic_a_machine_sends_by_itself_is_not_user_activity() {
+        for path in [
+            "/api/v1/supervisor/fence",
+            "/api/v1/supervisor/observe",
+            "/api/v1/supervisor/peer/read",
+        ] {
+            assert!(!is_user_activity(&Method::POST, path), "{path}");
+        }
+        // The user's own supervisor requests still keep the host awake.
+        for path in [
+            "/api/v1/supervisor/request",
+            "/api/v1/supervisor/peer/converse",
+        ] {
+            assert!(is_user_activity(&Method::POST, path), "{path}");
+        }
+        assert!(!is_user_activity(&Method::GET, "/api/v1/supervisor"));
+    }
 }
 
 /// A request the gateway middleware authenticated by the loopback browser session cookie, with
@@ -14393,6 +15156,11 @@ async fn token_lifetime_middleware(
         return machine_error(StatusCode::UNAUTHORIZED, "TOKEN_EXPIRED");
     }
     let rotates = is_reconnect_route(request.uri().path());
+    // The loopback browser session is local desktop use and never counts.
+    let user_activity = is_user_activity(request.method(), request.uri().path())
+        && token
+            .as_deref()
+            .is_some_and(|token| state.auth_manager.token_is_known(token));
     let mut response = match cookie_device {
         Some(device) => {
             request.extensions_mut().insert(device.clone());
@@ -14402,6 +15170,14 @@ async fn token_lifetime_middleware(
         }
         None => next.run(request).await,
     };
+    if user_activity
+        && !matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        )
+    {
+        state.activity_lease.touch();
+    }
     let Some(token) = token.filter(|token| {
         rotates && response.status().is_success() && state.auth_manager.token_near_expiry(token)
     }) else {
@@ -14542,9 +15318,70 @@ pub struct RemoteServerHandle {
     /// coordinator's identity. Retained so stopping clears its own coordinator and
     /// leaves a newer owner's in place.
     published_pairing: Option<(Arc<RemoteGatewayState>, u64)>,
+    /// Every socket this gateway listens on, closed by `stop` itself.
+    listeners: Vec<GatewayListener>,
     pub gate_status: DirectGatewayGateStatus,
-    /// Resolves once the loopback listener socket is closed (see [`ListenerReleased`]).
-    listener_released: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+/// A gateway listening socket shared by its accept loop and the handle that owns the gateway,
+/// so stopping closes the socket at once instead of whenever the serve task next runs. A
+/// handover predecessor exits right after its commit: a close left to that task never happened,
+/// and the successor found the port still bound.
+#[derive(Clone)]
+struct GatewayListener {
+    socket: Arc<parking_lot::Mutex<Option<tokio::net::TcpListener>>>,
+    local_addr: SocketAddr,
+}
+
+impl GatewayListener {
+    fn new(listener: tokio::net::TcpListener, local_addr: SocketAddr) -> Self {
+        Self {
+            socket: Arc::new(parking_lot::Mutex::new(Some(listener))),
+            local_addr,
+        }
+    }
+
+    fn close(&self) {
+        drop(self.socket.lock().take());
+    }
+}
+
+impl axum::serve::Listener for GatewayListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let accepted = std::future::poll_fn(|cx| match self.socket.lock().as_ref() {
+                Some(listener) => listener.poll_accept(cx).map(Some),
+                None => std::task::Poll::Ready(None),
+            })
+            .await;
+            match accepted {
+                Some(Ok(connection)) => return connection,
+                // As axum's own TcpListener: a failed connection is skipped, any other error
+                // (descriptor exhaustion) is retried after a pause instead of spinning.
+                Some(Err(error)) => {
+                    if !matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::ConnectionReset
+                    ) {
+                        tracing::error!(%error, "remote gateway accept failed");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+                // Closed by its handle, which also signals the graceful shutdown that ends
+                // the serve loop waiting here.
+                None => std::future::pending::<()>().await,
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        Ok(self.local_addr)
+    }
 }
 
 impl RemoteServerHandle {
@@ -14633,40 +15470,20 @@ impl RemoteServerHandle {
                 *state.relay_client.write() = None;
             }
         }
+        for listener in &self.listeners {
+            listener.close();
+        }
         let _ = self.shutdown_tx.send(());
         for tx in self._extra_shutdown_txs {
             let _ = tx.send(());
         }
         task
     }
-
-    /// [`Self::stop`], then waits until the loopback listener socket is closed so its port can
-    /// be bound again at once. Connections already accepted may still be draining.
-    pub async fn stop_and_release(mut self) {
-        let released = self.listener_released.take();
-        self.stop();
-        if let Some(released) = released {
-            let _ = released.await;
-        }
-    }
-}
-
-/// Owned by a listener's tap closure, so it is dropped, and signals, exactly when axum drops
-/// the listener after a shutdown signal.
-struct ListenerReleased(Option<tokio::sync::oneshot::Sender<()>>);
-
-impl Drop for ListenerReleased {
-    fn drop(&mut self) {
-        if let Some(released) = self.0.take() {
-            let _ = released.send(());
-        }
-    }
 }
 
 /// Binds a single listener and spawns the axum server loop on it, wiring the
 /// shutdown receiver and `is_running`/`bound_address` bookkeeping. Returns
-/// the bound local address, a shutdown sender for the caller to hold, and a
-/// receiver that resolves once the listener socket is closed.
+/// the bound local address, a shutdown sender and the listener for the caller to hold.
 async fn bind_and_serve(
     bind_addr: SocketAddr,
     state: Arc<RemoteGatewayState>,
@@ -14676,7 +15493,7 @@ async fn bind_and_serve(
     (
         SocketAddr,
         tokio::sync::oneshot::Sender<()>,
-        tokio::sync::oneshot::Receiver<()>,
+        GatewayListener,
     ),
     String,
 > {
@@ -14698,11 +15515,10 @@ async fn bind_and_serve(
             + 1
     });
 
-    let (released_tx, released_rx) = tokio::sync::oneshot::channel::<()>();
-    let released = ListenerReleased(Some(released_tx));
+    let listener = GatewayListener::new(listener, local_addr);
+    let closer = listener.clone();
     // Nagle off: terminal echoes and other small frames must not wait on delayed ACKs.
-    let listener = axum::serve::ListenerExt::tap_io(listener, move |tcp| {
-        let _owned = &released;
+    let listener = axum::serve::ListenerExt::tap_io(listener, |tcp| {
         let _ = tcp.set_nodelay(true);
     });
 
@@ -14734,7 +15550,7 @@ async fn bind_and_serve(
         }
     });
 
-    Ok((local_addr, shutdown_tx, released_rx))
+    Ok((local_addr, shutdown_tx, closer))
 }
 
 /// Starts the remote gateway HTTP/WebSocket server.
@@ -14854,8 +15670,9 @@ async fn start_remote_server_inner(
     reference_chat_sweep_recorded_staging(&state);
     ensure_web_login_service().await;
     let router = create_remote_router(Arc::clone(&state));
-    let (primary_local_addr, shutdown_tx, listener_released) =
+    let (primary_local_addr, shutdown_tx, primary_listener) =
         bind_and_serve(loopback_addr, Arc::clone(&state), router, true).await?;
+    let mut listeners = vec![primary_listener];
 
     *state.is_running.write() = true;
     *state.bound_address.write() = Some(primary_local_addr.to_string());
@@ -14936,10 +15753,14 @@ async fn start_remote_server_inner(
                 let extra_bind_addr = external_listener_bind_addr(extra_addr);
                 match bind_and_serve(extra_bind_addr, Arc::clone(&state), extra_router, false).await
                 {
-                    Ok((_extra_local_addr, extra_shutdown_tx, _)) => {
+                    Ok((_extra_local_addr, extra_shutdown_tx, extra_listener)) => {
                         extra_shutdown_txs.push(extra_shutdown_tx);
+                        listeners.push(extra_listener);
                     }
                     Err(err) => {
+                        for listener in &listeners {
+                            listener.close();
+                        }
                         let _ = shutdown_tx.send(());
                         *state.is_running.write() = false;
                         *state.bound_address.write() = None;
@@ -14950,6 +15771,9 @@ async fn start_remote_server_inner(
         }
         Ok(None) => {}
         Err(err) => {
+            for listener in &listeners {
+                listener.close();
+            }
             let _ = shutdown_tx.send(());
             *state.is_running.write() = false;
             *state.bound_address.write() = None;
@@ -15045,8 +15869,8 @@ async fn start_remote_server_inner(
             relay_task,
             published_pairing,
             _extra_shutdown_txs: extra_shutdown_txs,
+            listeners,
             gate_status,
-            listener_released: Some(listener_released),
         },
         primary_local_addr,
     ))
@@ -15161,6 +15985,10 @@ mod p19_insecure_direct_tests;
 #[cfg(test)]
 #[path = "p20_insecure_relay_tests.rs"]
 mod p20_insecure_relay_tests;
+
+#[cfg(test)]
+#[path = "events_socket_lease_tests.rs"]
+mod events_socket_lease_tests;
 
 #[cfg(test)]
 #[path = "token_lifetime_tests.rs"]
@@ -15828,6 +16656,182 @@ mod tests {
             .unwrap();
         let json: serde_json::Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
         json["ticket"].as_str().expect("ticket").to_string()
+    }
+
+    /// The awake lease counts a remote device's socket attach and its user writes. Reads, the
+    /// client's own timed writes (socket tickets, the panel-presence heartbeat) and refused
+    /// requests never move the idle deadline, so an open app alone cannot keep the host awake.
+    #[tokio::test]
+    async fn only_user_writes_and_socket_attach_from_a_remote_device_extend_the_awake_lease() {
+        use futures_util::StreamExt;
+
+        let state = Arc::new(RemoteGatewayState::new(
+            Arc::new(TerminalService::default()),
+            WorkspaceRegistry::new(),
+        ));
+        state.set_active_selection(RemoteActiveDesktopSelection {
+            workspace_id: Some("ws1".into()),
+            worktree_slug: Some("main".into()),
+            ..Default::default()
+        });
+        let pair = |permission, name: &str| {
+            let pin = state.auth_manager.create_pairing_code(permission);
+            state
+                .auth_manager
+                .exchange_pairing_code(&pin, name)
+                .unwrap()
+                .0
+        };
+        let token = pair(DevicePermission::Control, "awake-lease");
+        let viewer = pair(DevicePermission::View, "awake-viewer");
+        let (addr, stop_tx, task) = spawn_browser_test_gateway(Arc::clone(&state)).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+        let bearer = format!("Bearer {token}");
+        let lease = &state.activity_lease;
+
+        client
+            .get(format!("{base}/api/v1/capabilities"))
+            .header("Authorization", "Bearer not-a-device-token")
+            .send()
+            .await
+            .unwrap();
+        let resp = client
+            .post(format!("{base}/api/v1/socket-ticket"))
+            .header("Authorization", &bearer)
+            .json(&serde_json::json!({ "target": "/api/v1/events" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(
+            !lease.wanted(),
+            "an unknown bearer and a reconnect ticket must not keep the host awake"
+        );
+
+        let ticket: serde_json::Value = resp.json().await.unwrap();
+        let ticket = ticket["ticket"].as_str().expect("ticket");
+        let (mut ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/events?ticket={ticket}"))
+                .await
+                .expect("ws upgrade");
+        ws.next().await.expect("snapshot").expect("snapshot frame");
+        assert_eq!(lease.sockets(), 1);
+        assert!(lease.wanted());
+        let attached = lease.last_activity().expect("the attach is activity");
+
+        // What the phone sends on its own while the app is open: chat polls, a capabilities
+        // refresh, the panel-presence heartbeat and a reconnect ticket.
+        for path in [
+            "/api/v1/capabilities",
+            "/api/v1/reference-chat/sess-1/history",
+            "/api/v1/reference-chat/sess-1/prompt",
+        ] {
+            client
+                .get(format!("{base}{path}"))
+                .header("Authorization", &bearer)
+                .send()
+                .await
+                .unwrap();
+        }
+        let heartbeat = client
+            .post(format!("{base}/api/v1/push/panel-presence"))
+            .header("Authorization", &bearer)
+            .json(&serde_json::json!({ "visible": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(heartbeat.status(), reqwest::StatusCode::UNAUTHORIZED);
+        client
+            .post(format!("{base}/api/v1/socket-ticket"))
+            .header("Authorization", &bearer)
+            .json(&serde_json::json!({ "target": "/api/v1/events" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            lease.last_activity(),
+            Some(attached),
+            "polls and heartbeats must not extend the idle release"
+        );
+
+        // A known token whose write is refused does not count either.
+        let refused = client
+            .post(format!(
+                "{base}/api/v1/structured-chat/sessions/sess-1/turns"
+            ))
+            .header("Authorization", format!("Bearer {viewer}"))
+            .json(&serde_json::json!({ "text": "hi" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+        state.auth_manager.set_test_clock(
+            unix_now_secs() + crate::remote::auth::TOKEN_ABSOLUTE_LIFETIME_SECS + 60,
+        );
+        let expired = client
+            .post(format!("{base}/api/v1/workspace/select"))
+            .header("Authorization", &bearer)
+            .json(&serde_json::json!({ "workspaceId": "ws1", "worktreeSlug": "main" }))
+            .send()
+            .await
+            .unwrap();
+        state.auth_manager.set_test_clock(0);
+        assert_eq!(expired.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            lease.last_activity(),
+            Some(attached),
+            "a 401 or 403 answer must not extend the idle release"
+        );
+
+        let selected = client
+            .post(format!("{base}/api/v1/workspace/select"))
+            .header("Authorization", &bearer)
+            .json(&serde_json::json!({ "workspaceId": "ws1", "worktreeSlug": "main" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(!matches!(
+            selected.status(),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ));
+        assert!(
+            lease.last_activity().is_some_and(|at| at > attached),
+            "a user write from the device extends the idle release"
+        );
+
+        drop(ws);
+        let _ = stop_tx.send(());
+        task.abort();
+    }
+
+    /// Only a device bearer starts an awake turn: the desktop's own chat (in-process under
+    /// DESKTOP_REFERENCE_TRUST) and the loopback browser session are local use.
+    #[tokio::test]
+    async fn the_desktop_bridge_and_the_loopback_session_never_start_an_awake_turn() {
+        let mut bearer = HeaderMap::new();
+        bearer.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer device-token"),
+        );
+        assert!(request_is_remote_device(&bearer));
+        assert!(!request_is_remote_device(&HeaderMap::new()));
+        let desktop = DESKTOP_REFERENCE_TRUST
+            .scope(desktop_reference_device(), async {
+                request_is_remote_device(&bearer)
+            })
+            .await;
+        assert!(
+            !desktop,
+            "the desktop bridge is local use even with a bearer"
+        );
+        let cookie = COOKIE_AUTHENTICATED_DEVICE
+            .scope(
+                CookieAuthenticatedDevice(desktop_reference_device()),
+                async { request_is_remote_device(&HeaderMap::new()) },
+            )
+            .await;
+        assert!(!cookie, "the loopback browser session is local use");
     }
 
     /// R4-3: the desktop scope is derived server-side from the authenticated
@@ -19233,10 +20237,10 @@ mod tests {
         // 3. First registration via replace_relay publishes coordinator and spawns task.
         let (shutdown_tx, _) = tokio::sync::oneshot::channel();
         let mut handle = RemoteServerHandle {
-            listener_released: None,
             shutdown_tx,
             relay_task: None,
             _extra_shutdown_txs: Vec::new(),
+            listeners: Vec::new(),
             published_pairing: None,
             gate_status: DirectGatewayGateStatus::LoopbackOnly,
         };
@@ -19326,10 +20330,10 @@ mod tests {
         // 7. Stale epoch isolation: a retired predecessor handle cannot clear newer state.
         let (stale_shutdown_tx, _) = tokio::sync::oneshot::channel();
         let stale_handle = RemoteServerHandle {
-            listener_released: None,
             shutdown_tx: stale_shutdown_tx,
             relay_task: None,
             _extra_shutdown_txs: Vec::new(),
+            listeners: Vec::new(),
             published_pairing: Some((Arc::clone(&state), epoch_1)), // stale epoch!
             gate_status: DirectGatewayGateStatus::LoopbackOnly,
         };
@@ -19501,10 +20505,10 @@ mod tests {
 
         let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
         let handle = RemoteServerHandle {
-            listener_released: None,
             shutdown_tx,
             relay_task: Some(initial_task),
             _extra_shutdown_txs: Vec::new(),
+            listeners: Vec::new(),
             published_pairing: Some((Arc::clone(&state), initial_epoch)),
             gate_status: DirectGatewayGateStatus::LoopbackOnly,
         };
@@ -19712,10 +20716,10 @@ mod tests {
         });
 
         let mut handle = RemoteServerHandle {
-            listener_released: None,
             shutdown_tx,
             relay_task: Some(initial_task),
             _extra_shutdown_txs: Vec::new(),
+            listeners: Vec::new(),
             published_pairing: Some((Arc::clone(&state), initial_epoch)),
             gate_status: DirectGatewayGateStatus::LoopbackOnly,
         };
@@ -19795,21 +20799,9 @@ mod tests {
     /// needed for a read, a write still needs the CSRF header, and revoking the device ends it.
     #[tokio::test]
     async fn web_login_cookie_authenticates_handlers_as_its_live_device() {
-        use crate::remote::web_login::{
-            session_cookie_name, web_login_hmac_path, SystemWebLoginClock, WebLoginService,
-            WEB_EXCHANGE_PATH,
-        };
+        use crate::remote::web_login::{session_cookie_name, WEB_EXCHANGE_PATH};
         let dir = tempfile::tempdir().unwrap();
-        WEB_LOGIN_SERVICE.get_or_init(|| {
-            Arc::new(
-                WebLoginService::load_or_create(
-                    web_login_hmac_path(dir.path()),
-                    Arc::new(SystemWebLoginClock),
-                )
-                .expect("web login key"),
-            )
-        });
-        let service = shared_web_login_service().expect("the gateway's web login service");
+        let service = install_test_web_login_service(dir.path());
         let state = Arc::new(RemoteGatewayState::new_with_paths(
             Arc::new(TerminalService::default()),
             WorkspaceRegistry::new(),
@@ -19919,6 +20911,55 @@ mod tests {
             .and_then(|credential| credential.device(&state.auth_manager))
             .expect("the ticket redeems as the session's live device");
         assert_eq!(redeemed.id, device.id);
+
+        // The loopback browser session is desktop use: neither its writes nor its sockets keep
+        // the host awake.
+        state.set_active_selection(RemoteActiveDesktopSelection {
+            workspace_id: Some("ws1".into()),
+            worktree_slug: Some("main".into()),
+            ..Default::default()
+        });
+        let cookie_write = client
+            .post(format!("{base}/api/v1/workspace/select"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .header(reqwest::header::ORIGIN, &base)
+            .header(crate::remote::web_login::CSRF_HEADER, &csrf)
+            .json(&serde_json::json!({ "workspaceId": "ws1", "worktreeSlug": "main" }))
+            .send()
+            .await
+            .unwrap();
+        assert!(!matches!(
+            cookie_write.status(),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        ));
+        let events_ticket: serde_json::Value = client
+            .post(format!("{base}/api/v1/socket-ticket"))
+            .header(reqwest::header::COOKIE, &cookie)
+            .header(reqwest::header::ORIGIN, &base)
+            .header(crate::remote::web_login::CSRF_HEADER, &csrf)
+            .json(&serde_json::json!({ "target": "/api/v1/events" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let events_ticket = events_ticket["ticket"].as_str().expect("events ticket");
+        let (mut events, _) = tokio_tungstenite::connect_async(format!(
+            "ws://{addr}/api/v1/events?ticket={events_ticket}"
+        ))
+        .await
+        .expect("cookie session events upgrade");
+        futures_util::StreamExt::next(&mut events)
+            .await
+            .expect("snapshot")
+            .expect("snapshot frame");
+        assert_eq!(state.activity_lease.sockets(), 0);
+        assert!(
+            !state.activity_lease.wanted(),
+            "the loopback browser session must not keep the host awake"
+        );
+        drop(events);
 
         let cookie_mint = client
             .post(format!(
@@ -20149,21 +21190,9 @@ mod tests {
     /// same credentials; a revoked device's ticket fails closed.
     #[tokio::test]
     async fn web_session_socket_tickets_redeem_on_machine_sockets_as_the_live_device() {
-        use crate::remote::web_login::{
-            session_cookie_name, web_login_hmac_path, SystemWebLoginClock, WebLoginService,
-            CSRF_HEADER, WEB_EXCHANGE_PATH,
-        };
+        use crate::remote::web_login::{session_cookie_name, CSRF_HEADER, WEB_EXCHANGE_PATH};
         let dir = tempfile::tempdir().unwrap();
-        WEB_LOGIN_SERVICE.get_or_init(|| {
-            Arc::new(
-                WebLoginService::load_or_create(
-                    web_login_hmac_path(dir.path()),
-                    Arc::new(SystemWebLoginClock),
-                )
-                .expect("web login key"),
-            )
-        });
-        let service = shared_web_login_service().expect("the gateway's web login service");
+        let service = install_test_web_login_service(dir.path());
         let state = Arc::new(RemoteGatewayState::new_with_paths(
             Arc::new(TerminalService::default()),
             WorkspaceRegistry::new(),

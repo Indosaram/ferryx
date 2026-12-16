@@ -49,8 +49,8 @@ mod mmcss;
 /// Command-line front end of the host, run as `ferryx rd-host`.
 #[cfg(feature = "cli")]
 pub mod standalone;
-// macOS posts the physical modifier key itself, so only these hosts track sides.
-#[cfg(any(target_os = "windows", target_os = "linux", test))]
+// Shared side-aware modifier key tracker used by macOS, Windows, and Linux injectors.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 mod modifier_keys;
 #[cfg(feature = "maho-relay")]
 pub mod relay;
