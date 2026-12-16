@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatOutageDuration, recoveryReasonCode, recoveryReasonCopy } from "./recoveryReasonCopy";
+import { formatOutageDuration, recoveryReasonCode, recoveryReasonCopy, spawnFailureReason } from "./recoveryReasonCopy";
 
 describe("recoveryReasonCopy", () => {
   it("maps known wire codes to readable sentences and exposes code only via recoveryReasonCode", () => {
@@ -13,6 +13,22 @@ describe("recoveryReasonCopy", () => {
     expect(recoveryReasonCode("SOME_FUTURE_ERROR_CODE")).toBe("SOME_FUTURE_ERROR_CODE");
     expect(recoveryReasonCopy("Owner daemon unavailable")).toBe("Owner daemon unavailable");
     expect(recoveryReasonCode("Owner daemon unavailable")).toBeNull();
+  });
+
+  it("turns SSH route codes into plain copy and keeps every other spawn message", () => {
+    for (const code of ["SSH_DAEMON_NOT_INSTALLED", "SSH_DAEMON_UPGRADE_REQUIRED", "SSH_DAEMON_NOT_RUNNING"]) {
+      const reason = spawnFailureReason({ code, message: code });
+      expect(reason).not.toContain(code);
+      expect(recoveryReasonCopy(reason)).toBe(reason);
+    }
+    const outdated = spawnFailureReason({
+      code: "SSH_DAEMON_UPGRADE_REQUIRED",
+      message: "raw",
+      details: { runningVersion: "2026.1216.1", installedVersion: "2026.1217.1" },
+    });
+    expect(outdated).toContain("2026.1216.1");
+    expect(outdated).toContain("2026.1217.1");
+    expect(spawnFailureReason({ code: "IO_ERROR", message: "Disk full" })).toBe("Disk full");
   });
 
   it("formats outage durations compactly", () => {
