@@ -250,6 +250,7 @@ export function RemoteGitConfirmSheet({
   const [baseBranch, setBaseBranch] = useState(initialBase);
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
+  const [message, setMessage] = useState(commitMessage);
   const [prNumberText, setPrNumberText] = useState(initialPrNumber ? String(initialPrNumber) : "");
   const prNumber = /^\d+$/.test(prNumberText.trim()) ? Number(prNumberText.trim()) : null;
   const e2eReady = relayE2EFor(baseUrl) !== null;
@@ -273,11 +274,11 @@ export function RemoteGitConfirmSheet({
     isWriteAction(action) ? baseBranch.trim() : null,
     action === "prMergeSquash" ? prNumber : null,
     action === "prCreate" ? [title, body] : null,
-    action === "commit" ? commitMessage : null,
+    action === "commit" ? message : null,
   ]);
   const { requestId, phase, submit, canSubmit } = useGitWriteAttempt(key);
   const blocker = e2eReady
-    ? confirmBlocker({ action, head, slug, baseBranch, prNumber, title, message: commitMessage })
+    ? confirmBlocker({ action, head, slug, baseBranch, prNumber, title, message })
     : "Git writes need the paired end-to-end channel.";
 
   const confirmation = useMemo<WriteConfirmation | null>(() => {
@@ -313,7 +314,7 @@ export function RemoteGitConfirmSheet({
           slug,
           requestId: id,
           head: { head: head.head, branch },
-          commitMessage,
+          commitMessage: message,
           title,
           body,
           confirmation,
@@ -354,7 +355,17 @@ export function RemoteGitConfirmSheet({
         />
 
         {action === "commit" ? (
-          <div className="rounded-md border border-border px-3 py-2 font-mono text-sm whitespace-pre-wrap break-words">{commitMessage}</div>
+          <label className="flex flex-col gap-1 text-sm text-muted-foreground">
+            Commit message
+            <textarea
+              aria-label="Commit message"
+              value={message}
+              rows={3}
+              disabled={submitting}
+              onChange={(event) => setMessage(event.target.value)}
+              className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 font-mono text-phone-input outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            />
+          </label>
         ) : null}
         {isWriteAction(action) ? (
           <label className="flex flex-col gap-1 text-sm text-muted-foreground">

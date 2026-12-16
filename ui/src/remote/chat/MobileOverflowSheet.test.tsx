@@ -139,10 +139,14 @@ describe("MobileOverflowSheet", () => {
     expect(onOpenPreview).toHaveBeenCalledTimes(1);
     expect(onOpenChange).toHaveBeenCalledWith(false);
 
+    fireEvent.click(screen.getByTestId("overflow-action-git-commit"));
+    fireEvent.click(screen.getByTestId("overflow-action-git-push"));
     fireEvent.click(screen.getByTestId("overflow-action-git-prCreate"));
     fireEvent.click(screen.getByTestId("overflow-action-git-prMergeSquash"));
     fireEvent.click(screen.getByTestId("overflow-action-git-land"));
-    expect(onGitAction.mock.calls.map(([action]) => action)).toEqual(["prCreate", "prMergeSquash", "land"]);
+    expect(onGitAction.mock.calls.map(([action]) => action)).toEqual(["commit", "push", "prCreate", "prMergeSquash", "land"]);
+    expect(screen.getByTestId("overflow-action-git-commit")).toHaveTextContent("Commit");
+    expect(screen.getByTestId("overflow-action-git-push")).toHaveTextContent("Push");
   });
 });
 

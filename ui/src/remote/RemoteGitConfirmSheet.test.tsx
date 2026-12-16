@@ -213,6 +213,54 @@ describe("RemoteGitConfirmSheet", () => {
     expect(confirmButton("Retry land")).not.toBeDisabled();
   });
 
+  it("commits with the message typed on the phone, fenced to the head shown", async () => {
+    transport.remoteFetchE2E.mockResolvedValue(
+      reply(200, { requestId: "r", op: "commit", repoId: "ws-1/ws-1/feature", branch: BRANCH, expectedHead: HEAD, resultingHead: HEAD2, status: "applied", recordedAtMs: 1 }),
+    );
+    renderSheet({ action: "commit", prNumber: null, approvalReceiptId: null });
+    expect(screen.getByTestId("git-write-blocker")).toHaveTextContent("The commit message is empty.");
+    expect(confirmButton("Confirm commit")).toBeDisabled();
+
+    fireEvent.change(screen.getByLabelText("Commit message"), { target: { value: "fix: phone commit" } });
+    fireEvent.click(confirmButton("Confirm commit"));
+    expect((await screen.findByTestId("git-write-receipt")).getAttribute("data-outcome")).toBe("commit");
+
+    const [{ path, body }] = posted();
+    expect(path).toBe("/api/v1/worktrees/commit");
+    expect(body).toEqual({
+      workspaceId: "ws-1",
+      slug: "feature",
+      requestId: body.requestId,
+      expectedHead: HEAD,
+      expectedBranch: BRANCH,
+      message: "fix: phone commit",
+    });
+    expect(typeof body.requestId).toBe("string");
+  });
+
+  it("pushes through the fenced push route with ids and the fence only", async () => {
+    transport.remoteFetchE2E.mockResolvedValue(
+      reply(200, { requestId: "r", op: "push", repoId: "ws-1/ws-1/feature", branch: BRANCH, expectedHead: HEAD, remoteRef: "origin:refs/heads/feature", status: "applied", recordedAtMs: 1 }),
+    );
+    renderSheet({ action: "push", prNumber: null, approvalReceiptId: null });
+    expect(screen.queryByLabelText("Commit message")).not.toBeInTheDocument();
+    fireEvent.click(confirmButton("Confirm push"));
+    expect((await screen.findByTestId("git-write-receipt")).getAttribute("data-outcome")).toBe("push");
+
+    const [{ path, body }] = posted();
+    expect(path).toBe("/api/v1/worktrees/push");
+    expect(body).toEqual({ workspaceId: "ws-1", slug: "feature", requestId: body.requestId, expectedHead: HEAD, expectedBranch: BRANCH });
+  });
+
+  it("shows a push the remote rejected as GIT_PUSH_REJECTED", async () => {
+    transport.remoteFetchE2E.mockResolvedValue(
+      reply(200, { requestId: "r", op: "push", repoId: "ws-1/ws-1/feature", branch: BRANCH, expectedHead: HEAD, status: "rejected", recordedAtMs: 1 }),
+    );
+    renderSheet({ action: "push", prNumber: null, approvalReceiptId: null });
+    fireEvent.click(confirmButton("Confirm push"));
+    expect((await screen.findByTestId("git-write-error")).getAttribute("data-error-code")).toBe("GIT_PUSH_REJECTED");
+  });
+
   it("builds commit and push bodies from ids and the fence only, never a path", () => {
     const base = {
       workspaceId: "ws-1",
