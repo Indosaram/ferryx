@@ -171,6 +171,11 @@ export async function nativeQaEnabled(): Promise<boolean> {
   return qaCapability;
 }
 
+/** True once the capability probe answered that QA is off, so hot paths can skip QA work synchronously. */
+export function nativeQaKnownOff(): boolean {
+  return qaKnownOff;
+}
+
 export function resetNativeQaCapabilityForTest(): void {
   qaCapability = undefined;
   qaKnownOff = false;

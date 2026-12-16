@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import type { TerminalSession } from "../lib/types";
 import type { TerminalActivity } from "../lib/activity";
 import { resetAgentOutcomeAcksForTest } from "../lib/agentOutcomeAck";
+import { nativeQaKnownOff, resetNativeQaCapabilityForTest } from "../lib/nativeQaReceipts";
 import {
   resetNativeTerminalLifecycleForTest,
 } from "../lib/nativeTerminalLifecycle";
@@ -999,6 +1000,36 @@ describe("NativeTerminalPane geometry reporting contract", () => {
     // Then: the query follows the new density once.
     expect(queries()).toHaveLength(mounted + 1);
     expect(queries().at(-1)).toBe("(resolution: 1.5dppx)");
+  });
+
+  it.each([
+    { qa: "on", measured: true },
+    { qa: "off", measured: false },
+  ])("measures the QA geometry snapshot on a bounds update only while QA is $qa", async ({ qa, measured }) => {
+    resetNativeQaCapabilityForTest();
+    onTestFinished(resetNativeQaCapabilityForTest);
+    tauriCoreMocks.invoke.mockImplementation(async (command) =>
+      command === "cmd_native_qa_enabled" ? qa === "on" : undefined,
+    );
+    const session = createSession("term-session-qa-snapshot");
+    const { getByTestId } = await renderNative(<NativeTerminalPane sessionId="term-session-qa-snapshot" session={session} />);
+    await act(async () => undefined);
+    expect(nativeQaKnownOff()).toBe(qa === "off");
+    const measuredRect = HTMLElement.prototype.getBoundingClientRect;
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      return { ...measuredRect.call(this), width: 900, right: 910, toJSON: () => ({}) } as DOMRect;
+    };
+    const measureInput = vi.spyOn(getByTestId("native-terminal-focus-sink"), "getBoundingClientRect");
+    tauriCoreMocks.invoke.mockClear();
+
+    // When: the pane is resized and sends its new bounds.
+    act(() => { window.dispatchEvent(new Event("resize")); });
+
+    // Then: the input is measured for the snapshot only when QA can consume it.
+    expect(tauriCoreMocks.invoke).toHaveBeenCalledWith("cmd_native_terminal_set_bounds", expect.objectContaining({
+      bounds: expect.objectContaining({ width: 900 }),
+    }));
+    expect(measureInput.mock.calls.length > 0).toBe(measured);
   });
 
   it("omits geometry in cmd_native_terminal_attach when viewport has zero-area dimensions on mount", async () => {

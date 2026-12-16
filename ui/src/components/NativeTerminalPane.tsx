@@ -8,7 +8,7 @@ import { toast } from "sonner";
 import { cn } from "../lib/cn";
 import { matchesAttachTuple } from "../lib/localSplitContract";
 import { persistNativeBinding } from "../lib/localSplitLifecycle";
-import { appendNativeRecoveryEvent, nativeQaEnabled, observeNativeOutput, recordNativeBindingPersisted, writeNativeRecoverySnapshot, registerNativeSnapshotPane, installNativeSnapshotObserver, type NativeRecoverySnapshot } from "../lib/nativeQaReceipts";
+import { appendNativeRecoveryEvent, nativeQaEnabled, nativeQaKnownOff, observeNativeOutput, recordNativeBindingPersisted, writeNativeRecoverySnapshot, registerNativeSnapshotPane, installNativeSnapshotObserver, type NativeRecoverySnapshot } from "../lib/nativeQaReceipts";
 import type { PaneAttachTuple, PanePresentationReceipt } from "../lib/types";
 import type { LocalRecoveryAdmissionResult } from "../state/workspaceStore";
 import type { TerminalActivity } from "../lib/activity";
@@ -3189,8 +3189,8 @@ export function NativeTerminalPane({
       const dispatchedTuple = getDurableNativeBinding(targetSessionId);
       if (!dispatchedTuple) return;
       // The QA recovery snapshot measures the pane again, so it is only taken for geometry that
-      // is actually sent, never for a measurement the dedupe drops.
-      if (currentOwner.live) {
+      // is actually sent, never for a measurement the dedupe drops, and never once QA is known off.
+      if (currentOwner.live && !nativeQaKnownOff()) {
         const snapshot = writeCurrentNativeSnapshot();
         if (snapshot && matchesAttachTuple(snapshot.attachTuple, dispatchedTuple)) {
           void writeNativeRecoverySnapshot(snapshot).catch(() => {});
