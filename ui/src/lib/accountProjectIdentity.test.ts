@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createAccountProjectIdentity,
+  INVENTORY_ATTEMPT_TIMEOUT_MS,
   INVENTORY_RETRY_OFFSETS_MS,
   isAccountIdentitySegment,
   type AccountInventoryRow,
@@ -210,6 +211,48 @@ describe("account project identity", () => {
     expect(hostProjects).toHaveBeenCalledTimes(1 + INVENTORY_RETRY_OFFSETS_MS.length);
     expect(await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 2))
       .toMatchObject({ unavailable: "pendingInventory" });
+  });
+
+  it("opens a peer entry through the ready host when its machine is listed under two host ids", async () => {
+    const stale = host(PEER, { online: false });
+    const live = host(PEER, { relayOrigin: "https://relay-2.test", hostId: remoteHostKey("https://relay-2.test", PEER) });
+    const { identity, deps } = setup({ hostProjects: vi.fn(async () => [inventoryRow(live.hostId, "ferryx", "/home/b/code/ferryx")]) });
+    const answered = nextChange(identity);
+    await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(stale, live));
+    await answered;
+    const project = await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(stale, live));
+    expect(project).toMatchObject({
+      workspaceId: MINTED, repoRoot: "/home/b/code/ferryx", target: { kind: "pairedDaemon", hostId: live.hostId },
+    });
+    expect(deps.pairedDesktopWorkspaceId).toHaveBeenCalledWith(live.hostId, "ferryx");
+    expect(deps.hostProjects).toHaveBeenCalledWith(expect.objectContaining({ hostId: live.hostId }));
+  });
+
+  it("counts a hung inventory retry as a miss and still reaches notOnHost", async () => {
+    vi.useFakeTimers();
+    const peer = host(PEER);
+    let calls = 0;
+    const hostProjects = vi.fn(async (): Promise<readonly AccountInventoryRow[]> => {
+      calls += 1;
+      if (calls === 1) return [inventoryRow(peer.hostId, "other", "/home/b/other")];
+      return new Promise<readonly AccountInventoryRow[]>(() => {});
+    });
+    const { identity } = setup({ hostProjects });
+    const loaded = nextChange(identity);
+    await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 4);
+    await loaded;
+    expect(await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 4))
+      .toMatchObject({ unavailable: "pendingInventory" });
+    await vi.advanceTimersByTimeAsync(LAST_RETRY_MS);
+    expect(hostProjects).toHaveBeenCalledTimes(2);
+    expect(await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 4))
+      .toMatchObject({ unavailable: "pendingInventory" });
+    const settled = nextChange(identity);
+    await vi.advanceTimersByTimeAsync(INVENTORY_ATTEMPT_TIMEOUT_MS);
+    await settled;
+    expect(hostProjects).toHaveBeenCalledTimes(2);
+    expect(await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 4))
+      .toMatchObject({ unavailable: "notOnHost", label: "ferryx" });
   });
 
   it("opens a self entry from the local list first, else from the daemon catalog and keeps it", async () => {
