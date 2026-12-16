@@ -28,8 +28,9 @@ use url::Url;
 
 /// Wall-clock ceiling for one `gh pr view` invocation.
 pub const PR_TIMEOUT: Duration = Duration::from_secs(20);
-/// A larger response is rejected, never silently cut. A PR view is a few hundred bytes.
-pub const PR_MAX_STDOUT_BYTES: usize = 64 * 1024;
+/// A larger response is rejected, never silently cut. Each check in the rollup is a few hundred
+/// bytes, and a PR may carry hundreds of them.
+pub const PR_MAX_STDOUT_BYTES: usize = 1024 * 1024;
 pub const PR_MAX_STDERR_BYTES: usize = 32 * 1024;
 /// Ceiling on the PR title handed to the UI.
 pub const PR_TITLE_MAX_CHARS: usize = 300;
@@ -39,7 +40,8 @@ const GH_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const GH_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
 /// The `--json` field list. Every name is a field `gh pr view` documents.
-const PR_JSON_FIELDS: &str = "number,state,url,title,headRefName,isDraft";
+const PR_JSON_FIELDS: &str =
+    "number,state,url,title,headRefName,headRefOid,statusCheckRollup,isDraft";
 
 /// The Tauri command's request body. Only the command takes one: the hub's sync reads from a lane
 /// directory through [`GhPrSource`] and never builds this.
@@ -66,6 +68,10 @@ pub struct LanePullRequestView {
     pub is_draft: bool,
     /// Canonical `owner/repository` the PR was read from.
     pub repository: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_state: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +186,8 @@ impl ferryx_hub::lanes::pull_request::PrSource for GhPrSource {
             head_branch: pr.head_branch,
             // Stamped by `record` with the read time it is given.
             observed_at: String::new(),
+            head_sha: pr.head_sha,
+            checks_state: pr.checks_state,
         }))
     }
 }
@@ -330,7 +338,30 @@ fn fetch_pr(program: &Path, target: &PrTarget) -> Result<Option<LanePullRequestV
         head_branch: pr.head_ref_name,
         is_draft: pr.is_draft,
         repository: target.repository.full_name(),
+        head_sha: pr
+            .head_ref_oid
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        checks_state: summarize_checks_state(pr.status_check_rollup.as_deref().unwrap_or_default()),
     }))
+}
+
+/// The PR's checks in one word: any failure is `failing`, else anything unfinished is `pending`,
+/// else `passing`. `None` when the PR has no checks.
+fn summarize_checks_state(rollup: &[GhCheck]) -> Option<String> {
+    if rollup.is_empty() {
+        return None;
+    }
+    let mut summary = "passing";
+    for check in rollup {
+        match check.outcome() {
+            "SUCCESS" | "NEUTRAL" | "SKIPPED" => {}
+            "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED"
+            | "STARTUP_FAILURE" => return Some("failing".to_string()),
+            _ => summary = "pending",
+        }
+    }
+    Some(summary.to_string())
 }
 
 /// GitHub reports `OPEN` / `CLOSED` / `MERGED`; the projection stores the lowercase form.
@@ -355,8 +386,33 @@ struct GhPrResponse {
     title: String,
     #[serde(rename = "headRefName", default)]
     head_ref_name: String,
+    #[serde(rename = "headRefOid", default)]
+    head_ref_oid: Option<String>,
+    #[serde(rename = "statusCheckRollup", default)]
+    status_check_rollup: Option<Vec<GhCheck>>,
     #[serde(rename = "isDraft", default)]
     is_draft: bool,
+}
+
+/// One rollup entry: a check run (`status`, then `conclusion` once completed) or a commit status
+/// (`state`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct GhCheck {
+    status: Option<String>,
+    conclusion: Option<String>,
+    state: Option<String>,
+}
+
+impl GhCheck {
+    fn outcome(&self) -> &str {
+        match self.status.as_deref() {
+            Some("COMPLETED") => self.conclusion.as_deref(),
+            Some(status) => Some(status),
+            None => self.state.as_deref(),
+        }
+        .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -770,7 +826,7 @@ pub(crate) mod tests {
                 "--repo",
                 "acme/widgets",
                 "--json",
-                "number,state,url,title,headRefName,isDraft"
+                "number,state,url,title,headRefName,headRefOid,statusCheckRollup,isDraft"
             ]
         );
     }
@@ -861,6 +917,45 @@ pub(crate) mod tests {
             normalize_state("DRAFT").unwrap_err().code,
             IpcErrorCode::ParseError
         );
+    }
+
+    /// `gh` answers `null`, not `[]`, for a PR without checks; that must not fail the whole read.
+    #[test]
+    fn checks_roll_up_to_the_projection_names() {
+        let run = |status: &str, conclusion: &str| serde_json::json!({"status": status, "conclusion": conclusion});
+        let passed = run("COMPLETED", "SUCCESS");
+        for (rollup, expected) in [
+            (serde_json::Value::Null, None),
+            (serde_json::json!([]), None),
+            (
+                serde_json::json!([passed, run("COMPLETED", "SKIPPED"), {"state": "SUCCESS"}]),
+                Some("passing"),
+            ),
+            (
+                serde_json::json!([passed, run("IN_PROGRESS", "")]),
+                Some("pending"),
+            ),
+            (
+                serde_json::json!([passed, {"state": "PENDING"}]),
+                Some("pending"),
+            ),
+            (
+                serde_json::json!([run("QUEUED", ""), run("COMPLETED", "FAILURE")]),
+                Some("failing"),
+            ),
+            (serde_json::json!([{"state": "ERROR"}]), Some("failing")),
+        ] {
+            let response: GhPrResponse = serde_json::from_value(serde_json::json!({
+                "number": 12, "state": "OPEN", "url": "", "statusCheckRollup": rollup.clone(),
+            }))
+            .unwrap();
+            assert_eq!(
+                summarize_checks_state(response.status_check_rollup.as_deref().unwrap_or_default())
+                    .as_deref(),
+                expected,
+                "{rollup}"
+            );
+        }
     }
 
     #[test]
