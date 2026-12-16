@@ -524,6 +524,12 @@ pub const SUPERVISOR_READ_CAPABILITY: &str = "supervisorReadV1";
 /// Lifecycle storage on this daemon's own hub only (never forwards). Used by remote
 /// endpoints (`POST /api/v1/supervisor/lane-lifecycle`, `GET /api/v1/workspace/sidebar`) so a
 /// forwarded request never loops back out of a standby.
+///
+/// A successful write (`apply`, `order`, `pin-tabs`, `identities`) publishes the fresh model as
+/// `panel.lanes`, so every desktop sees it at once instead of at the next PR sync pass: the
+/// holder's own desktop through the panel relay, owner peers over the machine events socket, and
+/// a standby's desktop through its holder events relay. A stale (409) or refused write changed
+/// nothing and publishes nothing.
 pub async fn lane_lifecycle_local(
     operation: &str,
     body: Value,
@@ -538,7 +544,17 @@ pub async fn lane_lifecycle_local(
             "the supervisor hub is not open in this daemon",
         ));
     };
-    Ok(ferryx_hub::lanes::lifecycle_api::desktop_request(hub.pool.clone(), operation, body).await)
+    let answer =
+        ferryx_hub::lanes::lifecycle_api::desktop_request(hub.pool.clone(), operation, body).await;
+    let writes = matches!(operation, "apply" | "order" | "pin-tabs" | "identities");
+    if writes && answer.0 == 200 {
+        let now = ferryx_hub::lanes::lifecycle::now();
+        match ferryx_hub::lanes::lifecycle::model(&hub.pool, &now).await {
+            Ok(model) => publish_panel_lanes(&model),
+            Err(error) => tracing::warn!(%error, "lane lifecycle publication failed"),
+        }
+    }
+    Ok(answer)
 }
 
 pub(super) async fn forward_lane_lifecycle_with(
