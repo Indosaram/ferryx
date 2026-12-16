@@ -33,7 +33,8 @@
 //! `[PROJECT_BRIEF]` turn in the same conversation, from the open record and the held brief
 //! items, and only when there is something to say: a held item, or open blockers and risks that
 //! differ from those the last delivered brief of the same kind (morning or extra window) was
-//! written from (todo 12). The secretary timer sends it.
+//! written from (todo 12). A brief turn answered with silence counts as delivered (todo 14). The
+//! secretary timer sends it.
 //!
 //! [`record_view`] is the owner's read of a project's record (`ferryx-cli supervisor assistant
 //! record`); the owner's switch and limits are [`settings::set_assistant`].
@@ -96,8 +97,8 @@ pub const BRIEF_TAG: &str = "[PROJECT_BRIEF]";
 pub const BRIEF_CAUSE: &str = "project_brief";
 /// Most held brief items one brief carries; the rest wait for the next.
 pub const MAX_BRIEF_ITEMS: usize = 30;
-/// `secretary_state` key prefix of the inputs the last delivered Projects section of a brief
-/// kind was written from ([`briefed_key`]).
+/// `secretary_state` key prefix of the inputs the last delivered (or silently answered) Projects
+/// section of a brief kind was written from ([`briefed_key`]).
 const BRIEFED_PREFIX: &str = "assistant-briefed:";
 
 /// The process-wide wake of [`AssistantLoop::serve`]; a nudge with no tick waiting is kept for
@@ -931,7 +932,10 @@ impl AssistantLoop {
 /// ([`brief_message`]). It costs no model call when there is no such project, while the
 /// supervisor is paused or disabled or the assistant is off, or when no item is held and the open
 /// blockers and risks are those the last delivered brief of the same kind carried
-/// ([`standing_hash`]).
+/// ([`standing_hash`]). A turn answered with silence counts as delivered: its held items are
+/// marked and its open blockers and risks kept, so the same inputs ask nothing again. A failed
+/// turn keeps nothing and is asked again only at a later window: the secretary asks once per
+/// window occurrence, at most three a day (the morning brief and two extra windows).
 pub struct AssistantBrief {
     pool: SqlitePool,
     supervisor: MhcSupervisor,
@@ -951,7 +955,8 @@ impl AssistantBrief {
 
     /// The section, or `None` when nothing may or needs to be said. The reply comes through
     /// [`MhcSupervisor::converse_in_turn`], so it never carries a record block; an explicit
-    /// silence, an empty reply or a failed turn (logged) is `None`.
+    /// silence or an empty reply is `None` and kept as delivered ([`ProjectBrief::delivered`]),
+    /// a failed turn (logged) is `None` and kept as nothing.
     async fn section(
         &self,
         kind: ProjectBriefKind,
@@ -1014,14 +1019,18 @@ impl AssistantBrief {
             }
         };
         let text = reply.trim();
-        if text.is_empty() || is_explicit_silence(text) {
-            return Ok(None);
-        }
-        Ok(Some(ProjectSection {
+        let section = ProjectSection {
             text: text.to_owned(),
             item_ids,
             inputs_hash: Some(standing),
-        }))
+        };
+        if text.is_empty() || is_explicit_silence(text) {
+            // The model saw these inputs and found nothing to say: they are briefed, as a sent
+            // section's are, or every later window would ask the same again.
+            self.delivered(kind, &section, now).await.map_err(storage)?;
+            return Ok(None);
+        }
+        Ok(Some(section))
     }
 }
 
@@ -3092,7 +3101,8 @@ mod brief_tests {
         assert!(app_lines(pool).await.is_empty());
         assert!(claimed(pool).await.is_empty());
 
-        // Held items the supervisor finds nothing in: one prompt, nothing sent, items kept.
+        // Held items the supervisor finds nothing in: one prompt, nothing sent, and the items
+        // count as briefed (todo 14).
         hold(pool, &rig.project, "opportunity", "SAY_NOTHING about this").await;
         let next = one_pm() + TimeDelta::days(1);
         for now in [
@@ -3105,7 +3115,7 @@ mod brief_tests {
         assert_eq!(prompts(&rig.harness).len(), 1, "a window asks once");
         assert!(app_lines(pool).await.is_empty());
         assert!(claimed(pool).await.is_empty());
-        assert_eq!(undelivered(pool).await, ["SAY_NOTHING about this"]);
+        assert!(undelivered(pool).await.is_empty());
     }
 
     #[tokio::test]
