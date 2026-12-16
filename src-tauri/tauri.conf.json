@@ -48,8 +48,7 @@
     "active": true,
     "createUpdaterArtifacts": true,
     "resources": {
-      "../ui/dist": "ui/dist",
-      "resources/helpers": "helpers"
+      "../ui/dist": "ui/dist"
     },
     "targets": [
       "dmg",

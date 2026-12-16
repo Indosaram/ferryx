@@ -3266,7 +3266,6 @@ dependencies = [
  "parking_lot",
  "pbkdf2",
  "png 0.18.1",
- "polling",
  "pollster",
  "portable-pty",
  "postcard",

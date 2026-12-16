@@ -854,8 +854,7 @@ pub async fn prepare_integration(
     prepare_integration_targets_with(environment.platform, |_target, script, bytes| async move {
         run_integration_script(host, environment, &script, bytes, "integration").await
     })
-    .await?;
-    super::remote_hooks::install(host, environment).await
+    .await
 }
 
 async fn remove_integration_targets_with<F, Fut>(

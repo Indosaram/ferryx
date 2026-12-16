@@ -77,10 +77,19 @@ pub struct SshTargetSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub environment: Option<crate::ssh::runtime::RemoteEnvironment>,
+    /// Whether a discovered target is set up (runs an attach-capable Ferryx daemon). The wire
+    /// name predates the daemon route and stays for the UI.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub helper: Option<crate::ssh::helper_setup::HelperProbeState>,
+    pub helper: Option<TargetSetupState>,
     pub diagnostic: Option<IpcError>,
     pub checked_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TargetSetupState {
+    Installed,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -478,7 +487,7 @@ mod tailscale_sync_tests {
                     reachable: true,
                     last_error: None,
                     environment: None,
-                    helper: Some(crate::ssh::helper_setup::HelperProbeState::Installed),
+                    helper: Some(TargetSetupState::Installed),
                     diagnostic: None,
                     checked_at: 1,
                 })
@@ -788,7 +797,7 @@ mod tailscale_sync_tests {
         assert!(failed.reachable);
         assert_eq!(
             failed.helper,
-            Some(crate::ssh::helper_setup::HelperProbeState::Unknown)
+            Some(TargetSetupState::Unknown)
         );
         assert!(failed.diagnostic.is_some());
         let ready =
@@ -797,7 +806,7 @@ mod tailscale_sync_tests {
                 .unwrap();
         assert_eq!(
             ready.helper,
-            Some(crate::ssh::helper_setup::HelperProbeState::Installed)
+            Some(TargetSetupState::Installed)
         );
         assert!(ready.diagnostic.is_none());
     }
@@ -1174,18 +1183,12 @@ pub async fn ssh_test_connection_summary(host: SshHost) -> SshTargetSummary {
         Ok(environment) => (Some(environment), None),
         Err(error) => (None, Some(error)),
     };
-    // Non-installing helper check, only when the host is reachable. Any probe
-    // failure (timeout, transport error) classifies to Unknown, never an Err.
-    let helper = match &environment {
-        Some(environment) => Some(crate::ssh::helper_setup::probe_ready(&host, environment).await),
-        None => None,
-    };
     SshTargetSummary {
         host,
         reachable,
         last_error: diagnostic.as_ref().map(|e| e.message.clone()),
         environment,
-        helper,
+        helper: None,
         diagnostic,
         checked_at: now_millis(),
     }
@@ -1302,36 +1305,6 @@ async fn clear_password_in_daemon(
             "Daemon does not support SSH password credentials",
         )),
     }
-}
-
-#[cfg(feature = "desktop")]
-/// Explicit user-selected artifact installation; no build or download is performed.
-#[tauri::command]
-pub async fn cmd_ssh_install_project_helper<R: Runtime>(
-    app: AppHandle<R>,
-    workspace_id: String,
-    local_binary: PathBuf,
-) -> Result<crate::ssh::helper_setup::HelperLocation, IpcError> {
-    let store = get_ssh_store_path(&app)?;
-    let (_, host) =
-        super::run_blocking(move || crate::ssh::projects::resolve(&store, &workspace_id)).await?;
-    let environment = crate::ssh::runtime::detect(&host).await?;
-    let location = crate::ssh::helper_setup::qualified_location(
-        &host,
-        &environment,
-        crate::ssh::helper_runtime::process::HELPER_VERSION,
-    )?;
-    crate::ssh::daemon_route::helper_install_with(
-        &host.id,
-        || crate::ssh::daemon_probe::probe(&host),
-        || async {
-            crate::ssh::helper_setup::install(&host, &environment, &location, &local_binary)
-                .await?;
-            crate::ssh::helper_setup::ensure_started(&host, &environment, &location).await
-        },
-    )
-    .await?;
-    Ok(location)
 }
 
 #[cfg(feature = "desktop")]
@@ -1806,7 +1779,7 @@ where
                 reachable: false,
                 last_error: Some(diagnostic.message.clone()),
                 environment: None,
-                helper: Some(crate::ssh::helper_setup::HelperProbeState::Unknown),
+                helper: Some(TargetSetupState::Unknown),
                 diagnostic: Some(diagnostic),
                 checked_at: now_millis(),
             };
@@ -1901,7 +1874,7 @@ async fn sync_tailscale_target(
                 reachable: false,
                 last_error: Some("Unsupported Tailscale peer operating system".into()),
                 environment: None,
-                helper: Some(crate::ssh::helper_setup::HelperProbeState::Unknown),
+                helper: Some(TargetSetupState::Unknown),
                 diagnostic: Some(
                     IpcError::new(
                         IpcErrorCode::Unsupported,
@@ -1957,14 +1930,14 @@ where
         }
     };
     let helper = match provision(environment.clone()).await {
-        Ok(()) => Some(crate::ssh::helper_setup::HelperProbeState::Installed),
+        Ok(()) => Some(TargetSetupState::Installed),
         Err(error) => {
             return Ok(SshTargetSummary {
                 host,
                 reachable: true,
                 last_error: Some(error.message.clone()),
                 environment: Some(environment),
-                helper: Some(crate::ssh::helper_setup::HelperProbeState::Unknown),
+                helper: Some(TargetSetupState::Unknown),
                 diagnostic: Some(error),
                 checked_at: now_millis(),
             });
@@ -2218,28 +2191,6 @@ pub struct HelperUpdateState {
     pub host_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
-}
-
-#[cfg(feature = "desktop")]
-#[tauri::command]
-pub async fn cmd_ssh_provision_helper(
-    host: SshHost,
-    local_binary: PathBuf,
-) -> Result<crate::ssh::helper_setup::HelperLocation, IpcError> {
-    let environment = crate::ssh::runtime::detect(&host).await?;
-    crate::ssh::daemon_route::helper_install_with(
-        &host.id,
-        || crate::ssh::daemon_probe::probe(&host),
-        || {
-            crate::ssh::helper_setup::provision_qualified(
-                &host,
-                &environment,
-                &local_binary,
-                crate::ssh::helper_runtime::process::HELPER_VERSION,
-            )
-        },
-    )
-    .await
 }
 
 #[cfg(feature = "desktop")]

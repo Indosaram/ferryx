@@ -26,7 +26,6 @@ pub mod dag;
 pub mod hub_runtime;
 pub mod supervisor_checkpoint;
 pub mod supervisor_move;
-pub use dag::journal as dag_journal;
 pub mod agent_history;
 pub mod host_boot;
 pub mod ipc;
@@ -65,7 +64,6 @@ pub mod vault;
 #[cfg(feature = "desktop")]
 pub mod window_registry;
 pub mod worktree;
-pub use worktree::naming as worktree_naming;
 #[cfg(feature = "desktop")]
 pub mod watchdog;
 pub mod webview_recovery;
@@ -2680,8 +2678,6 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         ipc::ssh::cmd_ssh_clear_password,
         ipc::ssh::cmd_ssh_prepare_integration,
         ipc::ssh::cmd_ssh_remove_integration,
-        ipc::ssh::cmd_ssh_install_project_helper,
-        ipc::ssh::cmd_ssh_provision_helper,
         ipc::ssh::cmd_ssh_install_ferryx_node,
         ipc::ssh::cmd_ssh_helper_update_state,
         ipc::ssh::cmd_ssh_paste_clipboard_image,

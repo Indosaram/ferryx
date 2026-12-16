@@ -5,7 +5,7 @@ use super::transport_windows::{ChildSpec, TransportChild, TransportOwner, Transp
 use crate::ipc::IpcError;
 use crate::scoped_contracts::{Epoch, TargetRef};
 use crate::ssh::direct;
-use crate::ssh::helper_setup::{self, HelperLocation};
+use crate::ssh::helper_setup::HelperLocation;
 use crate::ssh::runtime::RemoteEnvironment;
 #[cfg(unix)]
 use crate::ssh::transport_unix;
@@ -36,13 +36,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// Interval at which an otherwise idle control connection sends a no-op request.
 ///
-/// The remote `bridge --stdio` exits after `BRIDGE_IDLE_TIMEOUT` without a request, which is
-/// what reaps bridges whose client vanished; this keeps a live but quiet session well inside it.
+/// The remote `bridge --stdio` exits after 180 s without a request, which is what reaps bridges
+/// whose client vanished; this keeps a live but quiet session well inside it.
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
-const _: () = assert!(
-    KEEPALIVE_INTERVAL.as_secs() * 2
-        < crate::ssh::helper_runtime::process::BRIDGE_IDLE_TIMEOUT.as_secs()
-);
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 
 /// Remote process identifier on the SSH host.
@@ -412,24 +408,20 @@ async fn open_dual_handshaked(
     Ok((control, handshake, reader, reader_handshake))
 }
 
-async fn open_dual_with_stale_mux_recovery<T, F, Fut, E, EFut, Inv>(
-    skipped_ensure_started: bool,
+async fn open_dual_with_stale_mux_recovery<T, F, Fut, Inv>(
+    used_live_mux: bool,
     mut open_pair: F,
-    mut ensure_started: E,
     mut invalidate_mux: Inv,
 ) -> Result<T, BridgeError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, BridgeError>>,
-    E: FnMut() -> EFut,
-    EFut: std::future::Future<Output = Result<(), BridgeError>>,
     Inv: FnMut(),
 {
     match open_pair().await {
         Ok(pair) => Ok(pair),
-        Err(err) if skipped_ensure_started && is_stale_mux_recoverable(&err) => {
+        Err(err) if used_live_mux && is_stale_mux_recoverable(&err) => {
             invalidate_mux();
-            ensure_started().await?;
             open_pair().await
         }
         Err(err) => Err(err),
@@ -2098,8 +2090,8 @@ impl SshBridgeClient {
         });
     }
 
-    /// Connects to the remote helper over SSH, starting the daemon if necessary,
-    /// establishing dual independent transport connections and validating identity. Only a new
+    /// Connects to an already running remote helper over SSH, establishing dual independent
+    /// transport connections and validating identity. Only a new
     /// helper session (transport QA, tests) connects without a target; a restore names one.
     #[cfg(any(test, feature = "local-split-qa"))]
     pub async fn connect(
@@ -2118,26 +2110,15 @@ impl SshBridgeClient {
         location: &HelperLocation,
         target: Option<&TargetRef>,
     ) -> Result<Self, BridgeError> {
-        // Ensure remote helper daemon is started (idempotent, no silent build/trust modifications).
-        // A live host mux already reaches that daemon, so the extra round trip is skipped.
-        // If that live mux turns out to be stale (the remote helper daemon crashed or restarted
-        // with a rotated token while `bridge --mux` stayed alive), invalidate the mux, run
-        // `ensure_started`, and retry once so new tabs recover on the first attempt.
-        let skipped_ensure_started =
+        // Ferryx no longer installs or starts helpers: a helper that still owns a session is
+        // already running. If a live host mux turns out to be stale (the helper restarted with a
+        // rotated token while `bridge --mux` stayed alive), invalidate it and retry once.
+        let used_live_mux =
             super::mux_client::enabled() && super::mux_client::is_live(host, location);
-        if !skipped_ensure_started {
-            helper_setup::ensure_started(host, env, location).await?;
-        }
-
         let (mut control, handshake, mut reader, reader_handshake) =
             open_dual_with_stale_mux_recovery(
-                skipped_ensure_started,
+                used_live_mux,
                 || open_dual_handshaked(host, env, location),
-                || async {
-                    helper_setup::ensure_started(host, env, location)
-                        .await
-                        .map_err(BridgeError::from)
-                },
                 || super::mux_client::invalidate(host, location),
             )
             .await?;
@@ -3171,10 +3152,9 @@ mod transfer_tests {
     }
 
     #[tokio::test]
-    async fn stale_mux_recovery_invalidates_ensures_started_and_retries_once() {
+    async fn stale_mux_recovery_invalidates_and_retries_once() {
         for err_kind in ["closed", "unauthorized"] {
             let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let ensures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let invalidations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
             let result = open_dual_with_stale_mux_recovery(
@@ -3195,30 +3175,21 @@ mod transfer_tests {
                     }
                 },
                 || {
-                    let ensures = Arc::clone(&ensures);
-                    async move {
-                        ensures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        Ok(())
-                    }
-                },
-                || {
                     invalidations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 },
             )
             .await
-            .expect("stale mux error must recover after invalidating and calling ensure_started");
+            .expect("stale mux error must recover after invalidating the mux");
 
             assert_eq!(result, "recovered");
             assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 2);
-            assert_eq!(ensures.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert_eq!(invalidations.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
     }
 
     #[tokio::test]
-    async fn stale_mux_recovery_skips_retry_when_ensure_started_already_ran() {
+    async fn stale_mux_recovery_skips_retry_without_a_live_mux() {
         let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let ensures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let invalidations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let err = open_dual_with_stale_mux_recovery(
@@ -3231,29 +3202,20 @@ mod transfer_tests {
                 }
             },
             || {
-                let ensures = Arc::clone(&ensures);
-                async move {
-                    ensures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok(())
-                }
-            },
-            || {
                 invalidations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             },
         )
         .await
-        .expect_err("must not retry when ensure_started already ran");
+        .expect_err("must not retry when no live mux was used");
 
         assert!(matches!(err, BridgeError::ConnectionClosed));
         assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(ensures.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(invalidations.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn stale_mux_recovery_skips_non_recoverable_errors() {
         let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let ensures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let invalidations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let err = open_dual_with_stale_mux_recovery(
@@ -3266,13 +3228,6 @@ mod transfer_tests {
                 }
             },
             || {
-                let ensures = Arc::clone(&ensures);
-                async move {
-                    ensures.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok(())
-                }
-            },
-            || {
                 invalidations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             },
         )
@@ -3281,7 +3236,6 @@ mod transfer_tests {
 
         assert!(matches!(err, BridgeError::SshPlan(_)));
         assert_eq!(opens.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(ensures.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(invalidations.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

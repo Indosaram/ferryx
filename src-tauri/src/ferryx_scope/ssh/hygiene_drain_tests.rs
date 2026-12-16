@@ -426,11 +426,7 @@ while (accept(my $c, $l)) {
         }
     }
 
-    /// Every child of this test is spawned under `FORK_GUARD`, as anything in this module that forks
-    /// is: until it execs, a child holds copies of every descriptor, such as another test's
-    /// helper lock and listener.
     fn spawn(command: &mut Command) -> Child {
-        let _fork = super::FORK_GUARD.lock();
         command.spawn().expect("spawn")
     }
 

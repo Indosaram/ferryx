@@ -26,9 +26,6 @@ pub(crate) const SSH_DAEMON_NOT_INSTALLED: &str = "SSH_DAEMON_NOT_INSTALLED";
 /// The target's `ferryx-cli` predates the identity fields and must be upgraded (todo 5).
 pub(crate) const SSH_DAEMON_UPGRADE_REQUIRED: &str = "SSH_DAEMON_UPGRADE_REQUIRED";
 
-/// The target already runs a Ferryx daemon, so the remote helper must not be installed there.
-pub(crate) const SSH_DAEMON_TARGET: &str = "SSH_DAEMON_TARGET";
-
 pub(crate) fn not_installed_error(host_id: &str) -> IpcError {
     IpcError::new(
         IpcErrorCode::Custom(SSH_DAEMON_NOT_INSTALLED.into()),
@@ -61,33 +58,6 @@ pub(crate) fn require_daemon(host_id: &str, probe: DaemonProbe) -> Result<(), Ip
         DaemonProbe::Incompatible { version } => {
             Err(upgrade_required_error(host_id, version.as_deref()))
         }
-    }
-}
-
-/// Runs `install` (a remote helper install or start) only when the probe finds no Ferryx on the
-/// target. A daemon target is served by its daemon and an outdated CLI needs an upgrade; neither
-/// gets a helper. Every helper install entry point goes through here.
-pub(crate) async fn helper_install_with<T, P, PF, I, IF>(
-    host_id: &str,
-    probe: P,
-    install: I,
-) -> Result<T, IpcError>
-where
-    P: FnOnce() -> PF,
-    PF: Future<Output = Result<DaemonProbe, IpcError>>,
-    I: FnOnce() -> IF,
-    IF: Future<Output = Result<T, IpcError>>,
-{
-    match probe().await? {
-        DaemonProbe::NotInstalled => install().await,
-        DaemonProbe::Incompatible { version } => {
-            Err(upgrade_required_error(host_id, version.as_deref()))
-        }
-        DaemonProbe::Daemon { .. } => Err(IpcError::new(
-            IpcErrorCode::Custom(SSH_DAEMON_TARGET.into()),
-            format!("SSH host '{host_id}' runs a Ferryx daemon; the remote helper is not installed there"),
-        )
-        .with_details(serde_json::json!({ "hostId": host_id }))),
     }
 }
 

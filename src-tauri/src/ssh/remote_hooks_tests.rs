@@ -700,15 +700,3 @@ fn helper_commands_are_recognised_as_ferryx_entries() {
         None
     );
 }
-
-/// Hooks are installed only for a staged helper whose own `--capabilities` lists `agentHookV1`; an
-/// older build at the same version path, or garbage output, gets none.
-#[test]
-fn only_a_helper_advertising_agent_hook_gets_remote_hooks() {
-    let current = crate::ssh::helper_runtime::process::capabilities_report();
-    assert!(advertises_agent_hook(format!("{current}\n").as_bytes()));
-    let older = r#"{"protocol":1,"helperVersion":"2026.1017.1","capabilities":["sshHelperV1","dagStreamingV1","dagSubscribeV1","agentStateV1"]}"#;
-    assert!(!advertises_agent_hook(older.as_bytes()));
-    assert!(!advertises_agent_hook(b"usage: ferryx-remote-helper\n"));
-    assert!(!advertises_agent_hook(b""));
-}

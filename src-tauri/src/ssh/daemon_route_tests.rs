@@ -272,62 +272,6 @@ async fn absent_daemon_text_without_its_code_does_not_start_the_daemon() {
     assert_eq!((calls.link.get(), calls.start.get()), (1, 0));
 }
 
-async fn install_answering(probe: DaemonProbe, installs: &Cell<u32>) -> Result<(), IpcError> {
-    helper_install_with(
-        "host-b",
-        || std::future::ready(Ok(probe)),
-        || {
-            installs.set(installs.get() + 1);
-            std::future::ready(Ok(()))
-        },
-    )
-    .await
-}
-
-#[tokio::test]
-async fn helper_install_is_never_called_on_a_daemon_target() {
-    let installs = Cell::new(0);
-    let error = install_answering(daemon(), &installs).await.unwrap_err();
-    assert_eq!(custom_code(&error), Some(SSH_DAEMON_TARGET));
-    assert_eq!(installs.get(), 0);
-}
-
-#[tokio::test]
-async fn helper_install_is_never_called_on_an_incompatible_target() {
-    let installs = Cell::new(0);
-    let error = install_answering(DaemonProbe::Incompatible { version: None }, &installs)
-        .await
-        .unwrap_err();
-    assert_eq!(custom_code(&error), Some(SSH_DAEMON_UPGRADE_REQUIRED));
-    assert_eq!(installs.get(), 0);
-}
-
-#[tokio::test]
-async fn helper_install_runs_only_without_ferryx() {
-    let installs = Cell::new(0);
-    install_answering(DaemonProbe::NotInstalled, &installs)
-        .await
-        .unwrap();
-    assert_eq!(installs.get(), 1);
-}
-
-#[tokio::test]
-async fn probe_failure_reaches_neither_install_nor_link() {
-    let installs = Cell::new(0);
-    let error = helper_install_with(
-        "host-b",
-        || std::future::ready(Err(IpcError::internal("ssh failed"))),
-        || {
-            installs.set(installs.get() + 1);
-            std::future::ready(Ok(()))
-        },
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.message, "ssh failed");
-    assert_eq!(installs.get(), 0);
-}
-
 #[test]
 fn require_daemon_maps_each_probe() {
     assert!(require_daemon("host-b", daemon()).is_ok());

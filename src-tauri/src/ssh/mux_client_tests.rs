@@ -1,115 +1,53 @@
 #![cfg(unix)]
 use super::*;
-use crate::ssh::bridge::{BridgeConnection, PROTOCOL_VERSION};
-use crate::ssh::helper_runtime::process::mux::bridge_mux_with_idle_timeout;
-use crate::ssh::helper_runtime::process::serve_test_daemon;
+use crate::ssh::bridge::BridgeConnection;
 use std::time::Duration;
 
 const BOUND: Duration = Duration::from_secs(10);
 
-fn private_tempdir() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    crate::ssh::helper_runtime::private_file(dir.path()).unwrap();
-    dir
+/// A mux with no transport behind it whose frames go to `outbound`.
+fn idle_mux(outbound: mpsc::Sender<MuxFrame>) -> Arc<HostMux> {
+    Arc::new(HostMux {
+        outbound,
+        channels: std::sync::Mutex::new(Channels {
+            next_id: 1,
+            inbound: HashMap::new(),
+            open_streams: 0,
+            dead: false,
+            idle_since: None,
+            last_inbound: Instant::now(),
+        }),
+        _transport: std::sync::Mutex::new(None),
+    })
 }
 
-struct Peer {
-    mux: Arc<HostMux>,
-    _helper: std::thread::JoinHandle<Result<(), String>>,
-    /// The daemon stops serving when its runtime is dropped.
-    _daemon: Arc<crate::ssh::helper_runtime::helper::Runtime>,
-    _dir: tempfile::TempDir,
-}
-
-async fn peer(host: &str) -> Peer {
-    let dir = private_tempdir();
-    let daemon = serve_test_daemon(dir.path(), host);
-    let (client_read, helper_write) = std::io::pipe().unwrap();
-    let (helper_read, client_write) = std::io::pipe().unwrap();
-    let root = dir.path().to_path_buf();
-    let helper = std::thread::spawn(move || {
-        bridge_mux_with_idle_timeout(&root, helper_read, helper_write, Duration::from_secs(60))
+#[test]
+fn mux_frames_encode_length_channel_and_kind() {
+    let bytes = encode_mux_frame(&MuxFrame {
+        channel: 7,
+        kind: MuxKind::Data,
+        payload: vec![1, 2, 3],
     });
-    let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(client_read.into()).unwrap();
-    let writer = tokio::net::unix::pipe::Sender::from_owned_fd(client_write.into()).unwrap();
-    let mut reader = tokio::io::BufReader::new(reader);
-    let hello = tokio::time::timeout(BOUND, read_frame_async(&mut reader))
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!((hello.channel, hello.kind), (0, MuxKind::Hello));
-    let mux = HostMux::start(writer, reader, None);
-    Peer {
-        mux,
-        _helper: helper,
-        _daemon: daemon,
-        _dir: dir,
-    }
-}
-
-async fn connection(peer: &Peer) -> BridgeConnection {
-    BridgeConnection::from_mux_stream(peer.mux.open_stream().await.unwrap())
+    assert_eq!(bytes, [0, 0, 0, 8, 0, 0, 0, 7, 3, 1, 2, 3]);
 }
 
 #[tokio::test]
-async fn bridge_connections_over_one_mux_reach_the_helper() {
-    let peer = peer("qa-mux-client").await;
-    let mut first = connection(&peer).await;
-    let mut second = connection(&peer).await;
-    let a = tokio::time::timeout(BOUND, first.handshake())
-        .await
-        .unwrap()
-        .unwrap();
-    let b = tokio::time::timeout(BOUND, second.handshake())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(a.protocol, PROTOCOL_VERSION);
-    assert_eq!(a.host_id, "qa-mux-client");
-    assert_eq!(
-        (b.host_id, b.owner_id, b.epoch),
-        (a.host_id, a.owner_id, a.epoch)
-    );
-}
-
-#[tokio::test]
-async fn many_channels_share_one_transport_concurrently() {
-    let peer = peer("qa-mux-fanout").await;
-    let mut tasks = Vec::new();
-    for _ in 0..40 {
-        let mut connection = connection(&peer).await;
-        tasks.push(tokio::spawn(async move {
-            tokio::time::timeout(BOUND, connection.handshake())
-                .await
-                .unwrap()
-                .unwrap()
-                .host_id
-        }));
-    }
-    for task in tasks {
-        assert_eq!(task.await.unwrap(), "qa-mux-fanout");
-    }
-    assert!(peer.mux.alive());
-}
-
-#[tokio::test]
-async fn a_dropped_connection_does_not_disturb_its_neighbours() {
-    let peer = peer("qa-mux-drop").await;
-    let first = connection(&peer).await;
-    let mut second = connection(&peer).await;
-    drop(first);
-    let reply = tokio::time::timeout(BOUND, second.handshake())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(reply.host_id, "qa-mux-drop");
+async fn mux_frames_round_trip_through_the_reader() {
+    let frame = MuxFrame {
+        channel: 3,
+        kind: MuxKind::Close,
+        payload: b"bye".to_vec(),
+    };
+    let bytes = encode_mux_frame(&frame);
+    let mut reader = bytes.as_slice();
+    assert_eq!(read_frame_async(&mut reader).await.unwrap(), Some(frame));
+    assert_eq!(read_frame_async(&mut reader).await.unwrap(), None);
+    let mut unknown = &[0, 0, 0, 5, 0, 0, 0, 1, 9][..];
+    assert!(read_frame_async(&mut unknown).await.is_err());
 }
 
 #[tokio::test]
 async fn transport_loss_fails_every_open_connection() {
-    let dir = private_tempdir();
-    let _daemon = serve_test_daemon(dir.path(), "qa-mux-loss");
     let (client_read, helper_write) = std::io::pipe().unwrap();
     let (helper_read, client_write) = std::io::pipe().unwrap();
     let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(client_read.into()).unwrap();
@@ -140,42 +78,6 @@ async fn transport_loss_fails_every_open_connection() {
     ));
 }
 
-#[tokio::test]
-async fn large_replies_arrive_intact_through_segmentation() {
-    let peer = peer("qa-mux-large").await;
-    let mut connection = connection(&peer).await;
-    tokio::time::timeout(BOUND, connection.handshake())
-        .await
-        .unwrap()
-        .unwrap();
-    let project = tempfile::tempdir().unwrap();
-    let name = "x".repeat(200 * 1024);
-    let file = project.path().join("big.txt");
-    std::fs::write(&file, &name).unwrap();
-    let registered = tokio::time::timeout(
-        BOUND,
-        connection.project_register("p", &project.path().to_string_lossy()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(registered, "p");
-    let oversized = tokio::time::timeout(
-        BOUND,
-        connection.request(
-            "project.register",
-            serde_json::json!({"id": name, "path": project.path().to_string_lossy()}),
-            BOUND,
-        ),
-    )
-    .await
-    .unwrap();
-    assert!(
-        oversized.is_ok() || matches!(oversized, Err(BridgeError::Remote(_))),
-        "a 200 KiB request travels as several segments and gets a framed answer: {oversized:?}"
-    );
-}
-
 #[test]
 fn only_a_usage_error_without_mux_means_unsupported() {
     assert!(is_unsupported_mux(
@@ -186,37 +88,6 @@ fn only_a_usage_error_without_mux_means_unsupported() {
     ));
     assert!(!is_unsupported_mux("Permission denied (publickey)."));
     assert!(!is_unsupported_mux(""));
-}
-
-#[tokio::test]
-async fn idle_grace_keeps_a_mux_with_no_streams_alive() {
-    let peer = peer("qa-mux-grace").await;
-    let first = peer.mux.open_stream().await.unwrap();
-    drop(first);
-    assert!(
-        peer.mux.alive(),
-        "closing the last stream must not end the transport"
-    );
-    let mut again = connection(&peer).await;
-    let reply = tokio::time::timeout(BOUND, again.handshake())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(reply.host_id, "qa-mux-grace");
-}
-
-#[tokio::test]
-async fn channel_ids_are_not_reused_while_open() {
-    let peer = peer("qa-mux-ids").await;
-    let mut streams = Vec::with_capacity(64);
-    for _ in 0..64 {
-        streams.push(peer.mux.open_stream().await.unwrap());
-    }
-    let mut ids: Vec<u32> = streams.iter().map(MuxStream::channel).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    assert_eq!(ids.len(), 64);
-    assert!(!ids.contains(&0), "channel 0 is reserved");
 }
 
 fn test_key(name: &str) -> MuxKey {
@@ -237,44 +108,6 @@ fn test_key(name: &str) -> MuxKey {
         }),
         root: format!("/tmp/{name}"),
     }
-}
-
-#[tokio::test]
-async fn concurrent_opens_dial_once_and_share_the_mux() {
-    let peer = peer("qa-mux-coalesce").await;
-    let key = test_key("coalesce");
-    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (release, released) = tokio::sync::oneshot::channel::<()>();
-    let released = Arc::new(Mutex::new(Some(released)));
-    let mut tasks = Vec::new();
-    for _ in 0..8 {
-        let (key, dials, released, mux) = (
-            key.clone(),
-            Arc::clone(&dials),
-            Arc::clone(&released),
-            Arc::clone(&peer.mux),
-        );
-        tasks.push(tokio::spawn(async move {
-            open_stream_with(key, || async move {
-                dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if let Some(wait) = released.lock().await.take() {
-                    let _ = wait.await;
-                }
-                Ok(mux)
-            })
-            .await
-        }));
-    }
-    tokio::task::yield_now().await;
-    release.send(()).unwrap();
-    for task in tasks {
-        assert!(matches!(task.await.unwrap(), Ok(Acquired::Stream(_))));
-    }
-    assert_eq!(
-        dials.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "one dial serves every caller"
-    );
 }
 
 #[tokio::test]
@@ -316,60 +149,6 @@ async fn callers_queued_behind_a_failed_dial_share_its_error() {
 }
 
 #[tokio::test]
-async fn open_stream_evicts_a_dead_cached_mux_and_redials() {
-    let key = test_key("dead-cached-mux");
-    // Construct a cached mux whose outbound channel is already closed while `dead` is still false:
-    // this reproduces the exact race where `is_alive()` returns true just before `open()` fails.
-    let (outbound, outbound_rx) = mpsc::channel(1);
-    drop(outbound_rx);
-    let broken_mux = Arc::new(HostMux {
-        outbound,
-        channels: std::sync::Mutex::new(Channels {
-            next_id: 1,
-            inbound: HashMap::new(),
-            open_streams: 0,
-            dead: false,
-            idle_since: None,
-            last_inbound: Instant::now(),
-        }),
-        _transport: std::sync::Mutex::new(None),
-    });
-    REGISTRY
-        .slots
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(key.clone(), Slot::Live(Arc::clone(&broken_mux)));
-
-    let fresh = peer("qa-mux-redial").await;
-    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let dials_for_cb = Arc::clone(&dials);
-    let fresh_mux = Arc::clone(&fresh.mux);
-
-    let acquired = open_stream_with(key.clone(), || async move {
-        dials_for_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(fresh_mux)
-    })
-    .await
-    .expect("must evict the dead cached mux and redial transparently");
-
-    assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(
-        !broken_mux.alive(),
-        "evicted broken mux must be marked dead"
-    );
-    let Acquired::Stream(stream) = acquired else {
-        panic!("expected a live mux stream after redial");
-    };
-    let mut conn = BridgeConnection::from_mux_stream(stream);
-    let reply = tokio::time::timeout(BOUND, conn.handshake())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(reply.host_id, "qa-mux-redial");
-    invalidate_key(&key);
-}
-
-#[tokio::test]
 async fn open_waits_for_outbound_backpressure_and_release_delivers_close() {
     let (outbound, mut outbound_rx) = mpsc::channel(1);
     // Saturate the bounded outbound queue to simulate bursty traffic from other panes.
@@ -382,18 +161,7 @@ async fn open_waits_for_outbound_backpressure_and_release_delivers_close() {
         .await
         .unwrap();
 
-    let mux = Arc::new(HostMux {
-        outbound: outbound.clone(),
-        channels: std::sync::Mutex::new(Channels {
-            next_id: 1,
-            inbound: HashMap::new(),
-            open_streams: 0,
-            dead: false,
-            idle_since: None,
-            last_inbound: Instant::now(),
-        }),
-        _transport: std::sync::Mutex::new(None),
-    });
+    let mux = idle_mux(outbound.clone());
 
     let opener = {
         let mux = Arc::clone(&mux);
@@ -448,16 +216,17 @@ async fn open_waits_for_outbound_backpressure_and_release_delivers_close() {
 #[tokio::test]
 async fn invalidate_key_evicts_live_mux_and_preserves_legacy() {
     let live_key = test_key("invalidate-live");
-    let peer = peer("qa-mux-invalidate").await;
+    let (outbound, _outbound_rx) = mpsc::channel(1);
+    let mux = idle_mux(outbound);
     REGISTRY
         .slots
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .insert(live_key.clone(), Slot::Live(Arc::clone(&peer.mux)));
-    assert!(peer.mux.alive());
+        .insert(live_key.clone(), Slot::Live(Arc::clone(&mux)));
+    assert!(mux.alive());
 
     invalidate_key(&live_key);
-    assert!(!peer.mux.alive(), "invalidated mux must be marked dead");
+    assert!(!mux.alive(), "invalidated mux must be marked dead");
     assert!(existing_slot(&live_key).is_none());
 
     let legacy_key = test_key("invalidate-legacy");
