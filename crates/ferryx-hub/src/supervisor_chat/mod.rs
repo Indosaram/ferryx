@@ -1332,316 +1332,317 @@ mod tests {
     /// Turns that run in their own task (`send_turn` detaches from its caller).
     #[cfg(unix)]
     mod detached_turns {
-    use super::*;
+        use super::*;
 
-    const BUS_WAIT: Duration = Duration::from_secs(30);
+        const BUS_WAIT: Duration = Duration::from_secs(30);
 
-    /// Runs `future` as the lease holder `mach-holder`, whatever another test installed.
-    async fn as_holder<F: std::future::Future>(future: F) -> F::Output {
-        crate::holder::scope(
-            std::sync::Arc::new(|| true),
-            crate::holder::scope_standby(
-                None,
-                ops::scope_machine_id("mach-holder".to_owned(), future),
-            ),
-        )
-        .await
-    }
-
-    /// A thread whose harness is `/bin/sh` with `args`, the prompt on stdin.
-    async fn thread_running(pool: &SqlitePool, args: Vec<String>) -> String {
-        as_holder(async {
-            harness::upsert_harness(
-                pool,
-                HarnessUpsert {
-                    id: Some("sh".to_owned()),
-                    name: "Shell".to_owned(),
-                    kind: HarnessKind::Custom,
-                    command: "/bin/sh".to_owned(),
-                    args,
-                    default_model: None,
-                    byok_provider: None,
-                    byok_env_var: None,
-                    permission_mode: PermissionMode::Supervised,
-                    enabled: true,
-                },
+        /// Runs `future` as the lease holder `mach-holder`, whatever another test installed.
+        async fn as_holder<F: std::future::Future>(future: F) -> F::Output {
+            crate::holder::scope(
+                std::sync::Arc::new(|| true),
+                crate::holder::scope_standby(
+                    None,
+                    ops::scope_machine_id("mach-holder".to_owned(), future),
+                ),
             )
             .await
-            .unwrap();
-            create_thread(
-                pool,
-                CreateThreadInput {
-                    thread_id: None,
-                    parent_thread_id: None,
-                    title: Some("Chat".to_owned()),
-                    project_binding: None,
-                    workspace_path: None,
-                    host_id: None,
-                    harness_id: Some("sh".to_owned()),
-                    model_override: None,
-                    permission_mode: None,
-                },
-            )
-            .await
-            .unwrap()
-            .thread_id
-        })
-        .await
-    }
-
-    /// `cat` once `release` exists: the turn runs until the test lets it finish.
-    fn gated_cat(release: &std::path::Path) -> Vec<String> {
-        vec![
-            "-c".to_owned(),
-            "while [ ! -e \"$0\" ]; do sleep 0.05; done; cat".to_owned(),
-            release.to_string_lossy().into_owned(),
-        ]
-    }
-
-    fn send_input(request_id: &str) -> SendTurnInput {
-        SendTurnInput {
-            request_id: Some(request_id.to_owned()),
-            prompt: "hello".to_owned(),
-            harness_id: None,
-            model_override: None,
-            permission_override: None,
-            system_context: None,
-            host_id: None,
-            timeout_secs: Some(60),
-            recall_memories: false,
-        }
-    }
-
-    async fn bus_event(
-        bus: &mut broadcast::Receiver<ChatStreamEvent>,
-        event_type: &str,
-        request_id: &str,
-    ) {
-        tokio::time::timeout(BUS_WAIT, async {
-            loop {
-                match bus.recv().await {
-                    Ok(event)
-                        if event.event_type == event_type
-                            && event.request_id.as_deref() == Some(request_id) =>
-                    {
-                        return;
-                    }
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => panic!("chat bus closed"),
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("no {event_type} for {request_id}"));
-    }
-
-    async fn user_status(pool: &SqlitePool, request_id: &str) -> String {
-        sqlx::query_scalar(
-            "SELECT status FROM supervisor_chat_turns WHERE request_id = ? AND role = 'user'",
-        )
-        .bind(request_id)
-        .fetch_one(pool)
-        .await
-        .unwrap()
-    }
-
-    struct Release(std::path::PathBuf);
-
-    impl Release {
-        fn new() -> Self {
-            Self(std::env::temp_dir().join(format!("ferryx-chat-release-{}", uuid::Uuid::new_v4())))
         }
 
-        fn open(&self) {
-            std::fs::write(&self.0, b"").unwrap();
-        }
-    }
-
-    impl Drop for Release {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_dropped_caller_detaches_and_its_turn_still_settles() {
-        let pool = test_pool().await;
-        let memory = test_memory().await;
-        let release = Release::new();
-        let thread_id = thread_running(&pool, gated_cat(&release.0)).await;
-        let request_id = format!("req-{}", uuid::Uuid::new_v4());
-        let mut bus = chat_bus().subscribe();
-        let caller = tokio::spawn({
-            let (pool, memory, request_id) = (pool.clone(), memory.clone(), request_id.clone());
-            async move {
-                as_holder(send_turn(
-                    &pool,
-                    &memory,
-                    &thread_id,
-                    send_input(&request_id),
-                    "mach-holder",
-                ))
+        /// A thread whose harness is `/bin/sh` with `args`, the prompt on stdin.
+        async fn thread_running(pool: &SqlitePool, args: Vec<String>) -> String {
+            as_holder(async {
+                harness::upsert_harness(
+                    pool,
+                    HarnessUpsert {
+                        id: Some("sh".to_owned()),
+                        name: "Shell".to_owned(),
+                        kind: HarnessKind::Custom,
+                        command: "/bin/sh".to_owned(),
+                        args,
+                        default_model: None,
+                        byok_provider: None,
+                        byok_env_var: None,
+                        permission_mode: PermissionMode::Supervised,
+                        enabled: true,
+                    },
+                )
                 .await
-            }
-        });
-        bus_event(&mut bus, "turn_user", &request_id).await;
-        caller.abort();
-        assert!(caller.await.unwrap_err().is_cancelled());
-
-        release.open();
-        bus_event(&mut bus, "turn_assistant", &request_id).await;
-        assert_eq!(user_status(&pool, &request_id).await, "completed");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_generation_opening_beside_a_live_turn_sweeps_only_dead_ones() {
-        let pool = test_pool().await;
-        let memory = test_memory().await;
-        let release = Release::new();
-        let thread_id = thread_running(&pool, gated_cat(&release.0)).await;
-        let request_id = format!("req-{}", uuid::Uuid::new_v4());
-        let mut bus = chat_bus().subscribe();
-        let caller = tokio::spawn({
-            let (pool, memory, request_id, thread_id) = (
-                pool.clone(),
-                memory.clone(),
-                request_id.clone(),
-                thread_id.clone(),
-            );
-            async move {
-                as_holder(send_turn(
-                    &pool,
-                    &memory,
-                    &thread_id,
-                    send_input(&request_id),
-                    "mach-holder",
-                ))
+                .unwrap();
+                create_thread(
+                    pool,
+                    CreateThreadInput {
+                        thread_id: None,
+                        parent_thread_id: None,
+                        title: Some("Chat".to_owned()),
+                        project_binding: None,
+                        workspace_path: None,
+                        host_id: None,
+                        harness_id: Some("sh".to_owned()),
+                        model_override: None,
+                        permission_mode: None,
+                    },
+                )
                 .await
-            }
-        });
-        bus_event(&mut bus, "turn_user", &request_id).await;
-        let dead = format!("req-dead-{}", uuid::Uuid::new_v4());
-        sqlx::query(
-            "INSERT INTO supervisor_chat_turns
-                (turn_id, thread_id, role, content, status, created_at, request_id)
-             VALUES (?, ?, 'user', 'left running', 'running', '2026-12-16T00:00:00Z', ?)",
-        )
-        .bind(format!("turn-{dead}"))
-        .bind(&thread_id)
-        .bind(&dead)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        assert_eq!(ops::fail_interrupted_turns(&pool).await.unwrap(), 1);
-        assert_eq!(user_status(&pool, &dead).await, "error");
-        assert_eq!(user_status(&pool, &request_id).await, "running");
-
-        release.open();
-        let result = tokio::time::timeout(BUS_WAIT, caller)
+                .unwrap()
+                .thread_id
+            })
             .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(result.status, TurnStatus::Completed);
-        assert_eq!(user_status(&pool, &request_id).await, "completed");
-        assert!(!in_flight_request_ids().contains(&request_id));
-    }
+        }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_thread_is_bound_to_the_holder_whatever_host_the_request_names() {
-        let pool = test_pool().await;
-        let parent_id = thread_running(&pool, vec!["-c".into(), "cat".into()]).await;
-        let (thread, child) = as_holder(async {
-            let input = |parent: Option<&str>| CreateThreadInput {
-                thread_id: None,
-                parent_thread_id: parent.map(str::to_owned),
-                title: None,
-                project_binding: None,
-                workspace_path: None,
-                host_id: Some("mach-elsewhere".to_owned()),
+        /// `cat` once `release` exists: the turn runs until the test lets it finish.
+        fn gated_cat(release: &std::path::Path) -> Vec<String> {
+            vec![
+                "-c".to_owned(),
+                "while [ ! -e \"$0\" ]; do sleep 0.05; done; cat".to_owned(),
+                release.to_string_lossy().into_owned(),
+            ]
+        }
+
+        fn send_input(request_id: &str) -> SendTurnInput {
+            SendTurnInput {
+                request_id: Some(request_id.to_owned()),
+                prompt: "hello".to_owned(),
                 harness_id: None,
                 model_override: None,
-                permission_mode: None,
-            };
-            (
-                create_thread(&pool, input(None)).await.unwrap(),
-                create_thread(&pool, input(Some(&parent_id))).await.unwrap(),
-            )
-        })
-        .await;
-        assert_eq!(thread.host_id, "mach-holder");
-        assert_eq!(child.host_id, "mach-holder", "a child keeps its parent's host");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_replay_finds_its_stamp_however_many_stamps_followed() {
-        let pool = test_pool().await;
-        let memory = test_memory().await;
-        let thread_id = thread_running(&pool, vec!["-c".into(), "cat".into()]).await;
-        let stamp = |stamp_id: String, created_at: &str| RuntimeStamp {
-            stamp_id,
-            thread_id: thread_id.clone(),
-            turn_id: "turn-a".to_owned(),
-            harness_id: "sh".to_owned(),
-            harness_kind: HarnessKind::Custom,
-            cli_binary: "/bin/sh".to_owned(),
-            cli_version: None,
-            model: None,
-            host_id: "mach-holder".to_owned(),
-            byok: harness::ByokStatus {
-                provider: None,
-                env_var: None,
-                configured: false,
-            },
-            permission_mode: PermissionMode::Supervised,
-            workspace_path: None,
-            created_at: created_at.to_owned(),
-        };
-        let old = stamp("stamp-old".to_owned(), "2026-01-01T00:00:00Z");
-        harness::record_runtime_stamp(&pool, &old).await.unwrap();
-        for index in 0..200 {
-            harness::record_runtime_stamp(
-                &pool,
-                &stamp(format!("stamp-{index}"), "2026-12-16T00:00:00Z"),
-            )
-            .await
-            .unwrap();
+                permission_override: None,
+                system_context: None,
+                host_id: None,
+                timeout_secs: Some(60),
+                recall_memories: false,
+            }
         }
-        for (turn_id, role, stamp_id) in [
-            ("turn-u", "user", None),
-            ("turn-a", "assistant", Some("stamp-old")),
-        ] {
+
+        async fn bus_event(
+            bus: &mut broadcast::Receiver<ChatStreamEvent>,
+            event_type: &str,
+            request_id: &str,
+        ) {
+            tokio::time::timeout(BUS_WAIT, async {
+                loop {
+                    match bus.recv().await {
+                        Ok(event)
+                            if event.event_type == event_type
+                                && event.request_id.as_deref() == Some(request_id) =>
+                        {
+                            return;
+                        }
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => panic!("chat bus closed"),
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no {event_type} for {request_id}"));
+        }
+
+        async fn user_status(pool: &SqlitePool, request_id: &str) -> String {
+            sqlx::query_scalar(
+                "SELECT status FROM supervisor_chat_turns WHERE request_id = ? AND role = 'user'",
+            )
+            .bind(request_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        }
+
+        struct Release(std::path::PathBuf);
+
+        impl Release {
+            fn new() -> Self {
+                let name = format!("ferryx-chat-release-{}", uuid::Uuid::new_v4());
+                Self(std::env::temp_dir().join(name))
+            }
+
+            fn open(&self) {
+                std::fs::write(&self.0, b"").unwrap();
+            }
+        }
+
+        impl Drop for Release {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_dropped_caller_detaches_and_its_turn_still_settles() {
+            let pool = test_pool().await;
+            let memory = test_memory().await;
+            let release = Release::new();
+            let thread_id = thread_running(&pool, gated_cat(&release.0)).await;
+            let request_id = format!("req-{}", uuid::Uuid::new_v4());
+            let mut bus = chat_bus().subscribe();
+            let caller = tokio::spawn({
+                let (pool, memory, request_id) = (pool.clone(), memory.clone(), request_id.clone());
+                async move {
+                    as_holder(send_turn(
+                        &pool,
+                        &memory,
+                        &thread_id,
+                        send_input(&request_id),
+                        "mach-holder",
+                    ))
+                    .await
+                }
+            });
+            bus_event(&mut bus, "turn_user", &request_id).await;
+            caller.abort();
+            assert!(caller.await.unwrap_err().is_cancelled());
+
+            release.open();
+            bus_event(&mut bus, "turn_assistant", &request_id).await;
+            assert_eq!(user_status(&pool, &request_id).await, "completed");
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_generation_opening_beside_a_live_turn_sweeps_only_dead_ones() {
+            let pool = test_pool().await;
+            let memory = test_memory().await;
+            let release = Release::new();
+            let thread_id = thread_running(&pool, gated_cat(&release.0)).await;
+            let request_id = format!("req-{}", uuid::Uuid::new_v4());
+            let mut bus = chat_bus().subscribe();
+            let caller = tokio::spawn({
+                let (pool, memory, request_id, thread_id) = (
+                    pool.clone(),
+                    memory.clone(),
+                    request_id.clone(),
+                    thread_id.clone(),
+                );
+                async move {
+                    as_holder(send_turn(
+                        &pool,
+                        &memory,
+                        &thread_id,
+                        send_input(&request_id),
+                        "mach-holder",
+                    ))
+                    .await
+                }
+            });
+            bus_event(&mut bus, "turn_user", &request_id).await;
+            let dead = format!("req-dead-{}", uuid::Uuid::new_v4());
             sqlx::query(
                 "INSERT INTO supervisor_chat_turns
-                    (turn_id, thread_id, role, content, status, stamp_id, created_at, request_id)
-                 VALUES (?, ?, ?, 'hello', 'completed', ?, '2026-01-01T00:00:00Z', 'req-old')",
+                    (turn_id, thread_id, role, content, status, created_at, request_id)
+                 VALUES (?, ?, 'user', 'left running', 'running', '2026-12-16T00:00:00Z', ?)",
             )
-            .bind(turn_id)
+            .bind(format!("turn-{dead}"))
             .bind(&thread_id)
-            .bind(role)
-            .bind(stamp_id)
+            .bind(&dead)
             .execute(&pool)
             .await
             .unwrap();
+
+            assert_eq!(ops::fail_interrupted_turns(&pool).await.unwrap(), 1);
+            assert_eq!(user_status(&pool, &dead).await, "error");
+            assert_eq!(user_status(&pool, &request_id).await, "running");
+
+            release.open();
+            let result = tokio::time::timeout(BUS_WAIT, caller)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.status, TurnStatus::Completed);
+            assert_eq!(user_status(&pool, &request_id).await, "completed");
+            assert!(!in_flight_request_ids().contains(&request_id));
         }
 
-        let replayed = as_holder(send_turn(
-            &pool,
-            &memory,
-            &thread_id,
-            send_input("req-old"),
-            "mach-holder",
-        ))
-        .await
-        .unwrap();
-        assert!(replayed.replayed);
-        assert_eq!(replayed.stamp, Some(old.clone()));
-        assert_eq!(replayed.assistant_turn.unwrap().stamp, Some(old));
-    }
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_thread_is_bound_to_the_holder_whatever_host_the_request_names() {
+            let pool = test_pool().await;
+            let parent_id = thread_running(&pool, vec!["-c".into(), "cat".into()]).await;
+            let (thread, child) = as_holder(async {
+                let input = |parent: Option<&str>| CreateThreadInput {
+                    thread_id: None,
+                    parent_thread_id: parent.map(str::to_owned),
+                    title: None,
+                    project_binding: None,
+                    workspace_path: None,
+                    host_id: Some("mach-elsewhere".to_owned()),
+                    harness_id: None,
+                    model_override: None,
+                    permission_mode: None,
+                };
+                (
+                    create_thread(&pool, input(None)).await.unwrap(),
+                    create_thread(&pool, input(Some(&parent_id))).await.unwrap(),
+                )
+            })
+            .await;
+            assert_eq!(thread.host_id, "mach-holder");
+            assert_eq!(child.host_id, "mach-holder", "a child keeps its parent's host");
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_replay_finds_its_stamp_however_many_stamps_followed() {
+            let pool = test_pool().await;
+            let memory = test_memory().await;
+            let thread_id = thread_running(&pool, vec!["-c".into(), "cat".into()]).await;
+            let stamp = |stamp_id: String, created_at: &str| RuntimeStamp {
+                stamp_id,
+                thread_id: thread_id.clone(),
+                turn_id: "turn-a".to_owned(),
+                harness_id: "sh".to_owned(),
+                harness_kind: HarnessKind::Custom,
+                cli_binary: "/bin/sh".to_owned(),
+                cli_version: None,
+                model: None,
+                host_id: "mach-holder".to_owned(),
+                byok: harness::ByokStatus {
+                    provider: None,
+                    env_var: None,
+                    configured: false,
+                },
+                permission_mode: PermissionMode::Supervised,
+                workspace_path: None,
+                created_at: created_at.to_owned(),
+            };
+            let old = stamp("stamp-old".to_owned(), "2026-01-01T00:00:00Z");
+            harness::record_runtime_stamp(&pool, &old).await.unwrap();
+            for index in 0..200 {
+                harness::record_runtime_stamp(
+                    &pool,
+                    &stamp(format!("stamp-{index}"), "2026-12-16T00:00:00Z"),
+                )
+                .await
+                .unwrap();
+            }
+            for (turn_id, role, stamp_id) in [
+                ("turn-u", "user", None),
+                ("turn-a", "assistant", Some("stamp-old")),
+            ] {
+                sqlx::query(
+                    "INSERT INTO supervisor_chat_turns
+                        (turn_id, thread_id, role, content, status, stamp_id, created_at, request_id)
+                     VALUES (?, ?, ?, 'hello', 'completed', ?, '2026-01-01T00:00:00Z', 'req-old')",
+                )
+                .bind(turn_id)
+                .bind(&thread_id)
+                .bind(role)
+                .bind(stamp_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+
+            let replayed = as_holder(send_turn(
+                &pool,
+                &memory,
+                &thread_id,
+                send_input("req-old"),
+                "mach-holder",
+            ))
+            .await
+            .unwrap();
+            assert!(replayed.replayed);
+            assert_eq!(replayed.stamp, Some(old.clone()));
+            assert_eq!(replayed.assistant_turn.unwrap().stamp, Some(old));
+        }
     }
 }

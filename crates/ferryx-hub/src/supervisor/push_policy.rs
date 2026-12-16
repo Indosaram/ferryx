@@ -106,6 +106,8 @@ const TRACKED_TURNS_PER_THREAD: usize = 16;
 #[derive(Debug, Default)]
 pub struct ChatReplyWatch {
     pending: HashMap<String, VecDeque<PendingTurn>>,
+    /// This machine's id as the hub stamps a send made at its own desktop.
+    local_origin: String,
 }
 
 #[derive(Debug)]
@@ -121,15 +123,22 @@ impl ChatReplyWatch {
         Self::default()
     }
 
-    /// Feeds one chat event seen at `now`; `local_origin` is this machine's id as the hub stamps
-    /// a send made here. Returns the push for a reply that should alert, `None` for everything
-    /// else (including a reply while a client already shows the panel).
+    /// A watch on the holder `local_origin`: the machine id the hub stamps a send made at its own
+    /// desktop with (`supervisor_chat::ops::installed_machine_id`).
+    pub fn for_machine(local_origin: impl Into<String>) -> Self {
+        Self {
+            local_origin: local_origin.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Feeds one chat event seen at `now`. Returns the push for a reply that should alert, `None`
+    /// for everything else (including a reply while a client already shows the panel).
     pub fn observe(
         &mut self,
         event: &crate::supervisor_chat::ChatStreamEvent,
         now: Instant,
         panel_shown: bool,
-        local_origin: &str,
     ) -> Option<ChatReplyPush> {
         if event.parent_thread_id.is_some() {
             return None;
@@ -148,7 +157,7 @@ impl ChatReplyWatch {
                 turns.push_back(PendingTurn {
                     request_id: event.request_id.clone(),
                     asked_at: now,
-                    remote: event.origin_machine_id.as_deref() != Some(local_origin),
+                    remote: event.origin_machine_id.as_deref() != Some(self.local_origin.as_str()),
                 });
                 None
             }
@@ -896,47 +905,42 @@ mod tests {
         .unwrap()
     }
 
-    /// This machine's id as the hub stamps a send made at its own desktop.
-    const LOCAL: &str = "mach-holder";
-
     fn chat_turn(
         kind: &str,
-        thread_id: &str,
         request_id: &str,
-        origin: Option<&str>,
+        origin: &str,
     ) -> crate::supervisor_chat::ChatStreamEvent {
-        let mut event = chat_event(kind, thread_id, None);
+        let mut event = chat_event(kind, "thr", None);
         event.request_id = Some(request_id.to_owned());
-        event.origin_machine_id = origin.map(str::to_owned);
+        event.origin_machine_id = Some(origin.to_owned());
         event
     }
 
     #[test]
     fn only_a_turn_sent_from_another_device_or_machine_pushes_its_reply() {
-        let mut watch = ChatReplyWatch::new();
+        let mut watch = ChatReplyWatch::for_machine("mach-holder");
         let t0 = Instant::now();
         let device = crate::supervisor_chat::ops::device_origin("dev-1");
-        watch.observe(&chat_turn("turn_user", "thr", "r-desk", Some(LOCAL)), t0, false, LOCAL);
-        watch.observe(&chat_turn("turn_user", "thr", "r-phone", Some(&device)), t0, false, LOCAL);
-        watch.observe(&chat_turn("turn_user", "thr", "r-peer", Some("mach-b")), t0, false, LOCAL);
+        let mut feed = |kind: &str, request_id: &str, origin: &str, shown: bool| {
+            watch.observe(&chat_turn(kind, request_id, origin), t0, shown)
+        };
+        feed("turn_user", "r-desk", "mach-holder", false);
+        feed("turn_user", "r-phone", &device, false);
+        feed("turn_user", "r-peer", "mach-b", false);
         // The phone's reply lands first: it is paired by requestId, not with the desk's turn.
-        assert!(watch
-            .observe(&chat_turn("turn_assistant", "thr", "r-phone", Some(LOCAL)), t0, false, LOCAL)
-            .is_some());
+        assert!(feed("turn_assistant", "r-phone", "mach-holder", false).is_some());
         assert_eq!(
-            watch.observe(&chat_turn("turn_assistant", "thr", "r-desk", Some(LOCAL)), t0, false, LOCAL),
+            feed("turn_assistant", "r-desk", "mach-holder", false),
             None,
             "a send at the holder's own desktop stays quiet even when it is not focused"
         );
         assert!(
-            watch
-                .observe(&chat_turn("turn_assistant", "thr", "r-peer", Some(LOCAL)), t0, false, LOCAL)
-                .is_some(),
+            feed("turn_assistant", "r-peer", "mach-holder", false).is_some(),
             "a send from another machine or its outbox pushes"
         );
-        watch.observe(&chat_turn("turn_user", "thr", "r-2", Some(&device)), t0, false, LOCAL);
+        feed("turn_user", "r-2", &device, false);
         assert_eq!(
-            watch.observe(&chat_turn("turn_assistant", "thr", "r-2", Some(LOCAL)), t0, true, LOCAL),
+            feed("turn_assistant", "r-2", "mach-holder", true),
             None,
             "a shown panel still suppresses a device's reply"
         );
@@ -947,7 +951,7 @@ mod tests {
         let mut watch = ChatReplyWatch::new();
         let t0 = Instant::now();
         assert_eq!(
-            watch.observe(&chat_event("turn_user", "thr-123", None), t0, false, LOCAL),
+            watch.observe(&chat_event("turn_user", "thr-123", None), t0, false),
             None
         );
         let push = watch
@@ -961,7 +965,7 @@ mod tests {
         assert_eq!(push.thread_id, "thr-123");
         assert_eq!(push.turn, Duration::from_secs(75));
         assert_eq!(
-            watch.observe(&chat_event("turn_assistant", "thr-123", None), t0, false, LOCAL),
+            watch.observe(&chat_event("turn_assistant", "thr-123", None), t0, false),
             None,
             "the same user turn never pushes twice"
         );
@@ -974,8 +978,7 @@ mod tests {
             watch.observe(
                 &chat_event("turn_assistant", "thr-1", None),
                 Instant::now(),
-                false,
-                LOCAL
+                false
             ),
             None
         );
@@ -985,34 +988,33 @@ mod tests {
     fn chat_replies_stay_quiet_while_the_panel_shows_for_children_and_after_errors() {
         let mut watch = ChatReplyWatch::new();
         let t0 = Instant::now();
-        watch.observe(&chat_event("turn_user", "thr-1", None), t0, false, LOCAL);
+        watch.observe(&chat_event("turn_user", "thr-1", None), t0, false);
         assert_eq!(
-            watch.observe(&chat_event("turn_assistant", "thr-1", None), t0, true, LOCAL),
+            watch.observe(&chat_event("turn_assistant", "thr-1", None), t0, true),
             None,
             "a client shows the panel"
         );
         assert_eq!(
-            watch.observe(&chat_event("turn_assistant", "thr-1", None), t0, false, LOCAL),
+            watch.observe(&chat_event("turn_assistant", "thr-1", None), t0, false),
             None,
             "the suppressed reply spent its user turn"
         );
 
-        watch.observe(&chat_event("turn_user", "thr-c", Some("thr-1")), t0, false, LOCAL);
+        watch.observe(&chat_event("turn_user", "thr-c", Some("thr-1")), t0, false);
         assert_eq!(
             watch.observe(
                 &chat_event("turn_assistant", "thr-c", Some("thr-1")),
                 t0,
-                false,
-                LOCAL
+                false
             ),
             None,
             "a delegated child thread never pushes"
         );
 
-        watch.observe(&chat_event("turn_user", "thr-2", None), t0, false, LOCAL);
-        watch.observe(&chat_event("turn_error", "thr-2", None), t0, false, LOCAL);
+        watch.observe(&chat_event("turn_user", "thr-2", None), t0, false);
+        watch.observe(&chat_event("turn_error", "thr-2", None), t0, false);
         assert_eq!(
-            watch.observe(&chat_event("turn_assistant", "thr-2", None), t0, false, LOCAL),
+            watch.observe(&chat_event("turn_assistant", "thr-2", None), t0, false),
             None,
             "a failed turn is not answered by a later stray reply"
         );
@@ -1023,7 +1025,7 @@ mod tests {
         let mut watch = ChatReplyWatch::new();
         let t0 = Instant::now();
         for _ in 0..(TRACKED_TURNS_PER_THREAD + 4) {
-            watch.observe(&chat_event("turn_user", "thr-busy", None), t0, false, LOCAL);
+            watch.observe(&chat_event("turn_user", "thr-busy", None), t0, false);
         }
         assert_eq!(watch.pending["thr-busy"].len(), TRACKED_TURNS_PER_THREAD);
         for index in 0..TRACKED_CHAT_THREADS {
@@ -1031,7 +1033,6 @@ mod tests {
                 &chat_event("turn_user", &format!("thr-{index}"), None),
                 t0,
                 false,
-                LOCAL
             );
         }
         assert!(watch.pending.len() <= TRACKED_CHAT_THREADS);
@@ -1764,3 +1765,5 @@ mod tests {
         assert_eq!(SESSION_PANEL_DEEP_LINK, "/?panel=session");
     }
 }
+
+[Showing lines 303-1693 of 1693; earlier output dropped]

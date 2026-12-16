@@ -48,7 +48,7 @@ trait ChatPushSink: Send + Sync {
 }
 
 async fn forward(mut events: broadcast::Receiver<ChatStreamEvent>, sink: impl ChatPushSink) {
-    let mut watch = ChatReplyWatch::new();
+    let mut watch = ChatReplyWatch::for_machine(sink.local_origin());
     loop {
         let event = match events.recv().await {
             Ok(event) => event,
@@ -62,7 +62,7 @@ async fn forward(mut events: broadcast::Receiver<ChatStreamEvent>, sink: impl Ch
         let Some(panel_shown) = sink.panel_shown(now) else {
             return;
         };
-        if let Some(push) = watch.observe(&event, now, panel_shown, &sink.local_origin()) {
+        if let Some(push) = watch.observe(&event, now, panel_shown) {
             sink.deliver(push).await;
         }
     }
