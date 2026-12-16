@@ -2004,6 +2004,11 @@ pub enum DaemonRequest {
     PairedHostSshRoute {
         host: crate::ssh::SshHost,
     },
+    /// The install phase `ssh::daemon_route` is in for an SSH host, if it is installing Ferryx.
+    #[serde(rename_all = "camelCase")]
+    SshInstallProgress {
+        host_id: String,
+    },
     PairedHostPair {
         request: crate::paired_host::service::PairRequest,
     },
@@ -2609,6 +2614,10 @@ pub enum DaemonResponse {
     },
     PairedHostReadOk {
         host: crate::paired_host::inventory::HostView,
+    },
+    SshInstallProgressOk {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        phase: Option<String>,
     },
     PairedHostReconcileOk {
         report: crate::paired_host::account_reconcile::ReconcileReport,

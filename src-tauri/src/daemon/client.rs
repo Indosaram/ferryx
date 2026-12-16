@@ -1589,6 +1589,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::PairedTcpForwardAttach { .. } => "pairedTcpForwardAttach",
         DaemonRequest::PairedHostRead { .. } => "pairedHostRead",
         DaemonRequest::PairedHostSshRoute { .. } => "pairedHostSshRoute",
+        DaemonRequest::SshInstallProgress { .. } => "sshInstallProgress",
         DaemonRequest::PairedHostPair { .. } => "pairedHostPair",
         DaemonRequest::PairedHostMigrateLegacy { .. } => "pairedHostMigrateLegacy",
         DaemonRequest::PairedHostRedeemGrant { .. } => "pairedHostRedeemGrant",
@@ -2108,6 +2109,9 @@ const REMOTE_DESKTOP_SET_TIMEOUT: std::time::Duration = std::time::Duration::fro
 const VAULT_OWNER_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(150);
 /// Outlasts the reference input queue's 45 s submit deadline so the daemon reports the outcome.
 const REFERENCE_CHAT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// `ssh::daemon_route::route`: two probes, a Ferryx install (installer 180 s, then `service
+/// install` up to 70 s), and the SSH pairing handshake. Outlasts them so the daemon answers.
+const SSH_DAEMON_ROUTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(420);
 /// A layout long-poll parks for 25 s in the daemon; the reply must outlast that park.
 const LAYOUT_LONG_POLL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 
@@ -2174,8 +2178,12 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
             host_id: Some(_), ..
         } => DaemonClient::PAIRED_MUTATION_OUTER_TIMEOUT,
         DaemonRequest::HostCapabilities { .. } => DaemonClient::PAIRED_QUERY_OUTER_TIMEOUT,
-        // A probe, an optional `service install` and the SSH pairing handshake.
-        DaemonRequest::PairedHostSshRoute { .. } => DaemonClient::PAIRED_MUTATION_OUTER_TIMEOUT,
+        // Routing an SSH host, alone or inside a new SSH pane's spawn, may install Ferryx there
+        // first: see `SSH_DAEMON_ROUTE_TIMEOUT`.
+        DaemonRequest::PairedHostSshRoute { .. } => SSH_DAEMON_ROUTE_TIMEOUT,
+        DaemonRequest::Spawn { workspace_id, .. } if workspace_id.starts_with("ssh:") => {
+            SSH_DAEMON_ROUTE_TIMEOUT
+        }
         _ => DEFAULT_REQUEST_TIMEOUT,
     }
 }
@@ -4179,6 +4187,19 @@ impl DaemonClient {
             DaemonResponse::WorktreeError { error } => Err(error),
             _ => Err(IpcError::internal(
                 "Daemon does not support SSH daemon routing",
+            )),
+        }
+    }
+    /// The phase of a Ferryx install the daemon is running on SSH host `host_id`, if any.
+    pub async fn ssh_install_progress(&self, host_id: String) -> Result<Option<String>, IpcError> {
+        match self
+            .send_request(DaemonRequest::SshInstallProgress { host_id })
+            .await?
+        {
+            DaemonResponse::SshInstallProgressOk { phase } => Ok(phase),
+            DaemonResponse::WorktreeError { error } => Err(error),
+            _ => Err(IpcError::internal(
+                "Daemon does not report SSH install progress",
             )),
         }
     }

@@ -25,6 +25,8 @@ fn absent() -> IpcError {
 }
 
 struct Calls {
+    probe: Cell<u32>,
+    install: Cell<u32>,
     link: Cell<u32>,
     start: Cell<u32>,
 }
@@ -32,22 +34,43 @@ struct Calls {
 impl Calls {
     fn new() -> Self {
         Self {
+            probe: Cell::new(0),
+            install: Cell::new(0),
             link: Cell::new(0),
             start: Cell::new(0),
         }
     }
+
+    fn counts(&self) -> (u32, u32, u32, u32) {
+        (
+            self.probe.get(),
+            self.install.get(),
+            self.link.get(),
+            self.start.get(),
+        )
+    }
 }
 
-async fn route_answering(
-    probe: DaemonProbe,
+/// Routes with scripted answers: one probe result per probe call, then the install result.
+async fn route_scripted(
+    probes: Vec<DaemonProbe>,
+    install_result: Result<(), IpcError>,
     calls: &Calls,
     link_results: Vec<Result<u32, IpcError>>,
     start_result: Result<(), IpcError>,
 ) -> Result<u32, IpcError> {
+    let probes = std::cell::RefCell::new(probes.into_iter());
     let results = std::cell::RefCell::new(link_results.into_iter());
     route_with(
         "host-b",
-        || std::future::ready(Ok(probe)),
+        || {
+            calls.probe.set(calls.probe.get() + 1);
+            std::future::ready(Ok(probes.borrow_mut().next().expect("probe result")))
+        },
+        || {
+            calls.install.set(calls.install.get() + 1);
+            std::future::ready(install_result)
+        },
         |identity| {
             assert_eq!(identity.machine_id, "machine-b");
             assert_eq!(identity.gateway_port, 43821);
@@ -62,32 +85,125 @@ async fn route_answering(
     .await
 }
 
-#[tokio::test]
-async fn not_installed_never_links_or_starts() {
-    let calls = Calls::new();
-    let error = route_answering(DaemonProbe::NotInstalled, &calls, Vec::new(), Ok(()))
-        .await
-        .unwrap_err();
-    assert_eq!(custom_code(&error), Some(SSH_DAEMON_NOT_INSTALLED));
-    assert_eq!((calls.link.get(), calls.start.get()), (0, 0));
+async fn route_answering(
+    probe: DaemonProbe,
+    calls: &Calls,
+    link_results: Vec<Result<u32, IpcError>>,
+    start_result: Result<(), IpcError>,
+) -> Result<u32, IpcError> {
+    route_scripted(vec![probe], Ok(()), calls, link_results, start_result).await
+}
+
+fn install_failed(stage: &str) -> IpcError {
+    IpcError::new(
+        IpcErrorCode::Custom(crate::ipc::ssh::SSH_NODE_INSTALL_FAILED.into()),
+        "install failed",
+    )
+    .with_details(serde_json::json!({ "stage": stage }))
 }
 
 #[tokio::test]
-async fn incompatible_is_an_upgrade_and_never_links_or_starts() {
+async fn not_installed_is_installed_probed_again_and_linked() {
     let calls = Calls::new();
-    let error = route_answering(
-        DaemonProbe::Incompatible {
-            version: Some("2026.11.1".into()),
-        },
+    let linked = route_scripted(
+        vec![DaemonProbe::NotInstalled, daemon()],
+        Ok(()),
+        &calls,
+        vec![Ok(5)],
+        Ok(()),
+    )
+    .await;
+    assert_eq!(linked.unwrap(), 5);
+    assert_eq!(calls.counts(), (2, 1, 1, 0));
+}
+
+#[tokio::test]
+async fn incompatible_cli_is_upgraded_probed_again_and_linked() {
+    let calls = Calls::new();
+    let linked = route_scripted(
+        vec![
+            DaemonProbe::Incompatible {
+                version: Some("2026.11.1".into()),
+            },
+            daemon(),
+        ],
+        Ok(()),
+        &calls,
+        vec![Err(absent()), Ok(6)],
+        Ok(()),
+    )
+    .await;
+    assert_eq!(linked.unwrap(), 6);
+    assert_eq!(calls.counts(), (2, 1, 2, 1));
+}
+
+#[tokio::test]
+async fn failed_install_keeps_its_stage_and_never_probes_again_or_links() {
+    let calls = Calls::new();
+    let error = route_scripted(
+        vec![DaemonProbe::NotInstalled],
+        Err(install_failed("download")),
         &calls,
         Vec::new(),
         Ok(()),
     )
     .await
     .unwrap_err();
-    assert_eq!(custom_code(&error), Some(SSH_DAEMON_UPGRADE_REQUIRED));
-    assert_eq!(error.details.as_ref().unwrap()["version"], "2026.11.1");
-    assert_eq!((calls.link.get(), calls.start.get()), (0, 0));
+    assert_eq!(
+        custom_code(&error),
+        Some(crate::ipc::ssh::SSH_NODE_INSTALL_FAILED)
+    );
+    assert_eq!(error.details.as_ref().unwrap()["stage"], "download");
+    assert_eq!(calls.counts(), (1, 1, 0, 0));
+}
+
+#[tokio::test]
+async fn install_that_leaves_no_usable_cli_fails_at_verify() {
+    for second in [
+        DaemonProbe::NotInstalled,
+        DaemonProbe::Incompatible {
+            version: Some("2026.11.1".into()),
+        },
+    ] {
+        let calls = Calls::new();
+        let error = route_scripted(
+            vec![DaemonProbe::NotInstalled, second],
+            Ok(()),
+            &calls,
+            Vec::new(),
+            Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            custom_code(&error),
+            Some(crate::ipc::ssh::SSH_NODE_INSTALL_FAILED)
+        );
+        assert_eq!(error.details.as_ref().unwrap()["stage"], "verify");
+        assert_eq!(calls.counts(), (2, 1, 0, 0));
+    }
+}
+
+#[tokio::test]
+async fn daemon_target_is_never_installed() {
+    let calls = Calls::new();
+    route_answering(daemon(), &calls, vec![Ok(1)], Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(calls.counts(), (1, 0, 1, 0));
+}
+
+#[test]
+fn install_progress_is_visible_only_while_the_entry_lives() {
+    assert_eq!(install_progress("host-progress"), None);
+    {
+        let entry = ProgressEntry("host-progress");
+        entry.set("installing");
+        assert_eq!(install_progress("host-progress"), Some("installing"));
+        entry.set("starting");
+        assert_eq!(install_progress("host-progress"), Some("starting"));
+    }
+    assert_eq!(install_progress("host-progress"), None);
 }
 
 #[tokio::test]
@@ -231,4 +347,82 @@ fn derived_request_ids_are_stable_valid_and_purpose_bound() {
     assert_ne!(register, derived_request_id("client-2", "register"));
     let parsed = uuid::Uuid::parse_str(&register).unwrap();
     assert_eq!(parsed.get_version_num(), 4);
+}
+
+fn live_host(alias_var: &str) -> SshHost {
+    SshHost {
+        os: None,
+        id: format!("install-live-{alias_var}"),
+        label: "SSH install live QA".into(),
+        hostname: std::env::var(alias_var).expect("explicit SSH QA host alias"),
+        username: None,
+        port: None,
+        identity_file: None,
+        jump_host: None,
+        source: crate::ssh::SshHostSource::Manual,
+        auth_method: crate::ssh::SshAuthMethod::Agent,
+        disabled: None,
+        shell: None,
+    }
+}
+
+/// QA for todo 5 on a disposable POSIX target with no Ferryx: the first route installs the
+/// pinned `ferryx-cli` from `FERRYX_ORIGIN`, starts its service, links, and opens a session.
+#[tokio::test]
+#[ignore = "requires FERRYX_SSH_INSTALL_QA_HOST (a disposable target without Ferryx), FERRYX_SSH_INSTALL_QA_REPO and FERRYX_ORIGIN"]
+async fn live_route_installs_ferryx_and_opens_a_session() {
+    let host = live_host("FERRYX_SSH_INSTALL_QA_HOST");
+    let before = crate::ssh::daemon_probe::probe(&host).await.expect("probe");
+    assert!(matches!(before, DaemonProbe::NotInstalled), "{before:?}");
+    println!("QA_PROBE_BEFORE={before:?}");
+    let dir = tempfile::tempdir().unwrap();
+    let service = PairedHostService::open(dir.path().to_path_buf());
+    let view = route(&service, &host)
+        .await
+        .expect("route installs and links");
+    println!(
+        "QA_ROUTE_OK host_id={} generation={}",
+        view.host_id, view.generation.0
+    );
+    let after = crate::ssh::daemon_probe::probe(&host).await.expect("probe");
+    println!("QA_PROBE_AFTER={after:?}");
+    assert!(
+        matches!(after, DaemonProbe::Daemon { ref version, .. } if version.contains(crate::ipc::ssh::node_install_version()))
+    );
+    let session = create_session(
+        &service,
+        &view,
+        DaemonSessionRequest {
+            client_request_id: uuid::Uuid::new_v4().to_string(),
+            repo_path: std::env::var("FERRYX_SSH_INSTALL_QA_REPO").expect("target repo path"),
+            cwd_relative: None,
+            cols: 120,
+            rows: 30,
+            startup: crate::ipc::terminal::paired_resume_startup(None),
+        },
+    )
+    .await
+    .expect("session opens on the installed daemon");
+    println!("QA_SESSION_OK session_id={}", session.target.session_id);
+    close_session(&service, &view, &session.target).await;
+    assert_eq!(install_progress(&host.id), None);
+}
+
+/// QA for todo 5: a target with neither curl nor wget on its PATH fails at the download stage.
+#[tokio::test]
+#[ignore = "requires FERRYX_SSH_NOFETCH_QA_HOST (a target whose PATH has no curl or wget)"]
+async fn live_route_without_curl_or_wget_fails_at_download() {
+    let host = live_host("FERRYX_SSH_NOFETCH_QA_HOST");
+    let dir = tempfile::tempdir().unwrap();
+    let service = PairedHostService::open(dir.path().to_path_buf());
+    let error = route(&service, &host).await.expect_err("no fetch tool");
+    println!(
+        "QA_NOFETCH_ERROR={}",
+        serde_json::to_string(&error).unwrap()
+    );
+    assert_eq!(
+        custom_code(&error),
+        Some(crate::ipc::ssh::SSH_NODE_INSTALL_FAILED)
+    );
+    assert_eq!(error.details.as_ref().unwrap()["stage"], "download");
 }

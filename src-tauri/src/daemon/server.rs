@@ -11692,6 +11692,9 @@ impl DaemonServer {
                         Err(error) => DaemonResponse::WorktreeError { error },
                     }
                 }
+                Ok(DaemonRequest::SshInstallProgress { host_id }) => DaemonResponse::SshInstallProgressOk {
+                    phase: crate::ssh::daemon_route::install_progress(&host_id).map(str::to_string),
+                },
                 Ok(DaemonRequest::PairedHostList) => match self.paired_hosts.list().await {
                     Ok(hosts) => DaemonResponse::PairedHostListOk { hosts },
                     Err(error) => DaemonResponse::PairedHostError { error },

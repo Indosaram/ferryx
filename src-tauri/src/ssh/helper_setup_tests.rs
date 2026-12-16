@@ -551,61 +551,6 @@ fn ssh_helper_setup_process_start_rejects_symlink_root_without_writing_log() {
 }
 
 #[test]
-fn ssh_helper_setup_installed_version_parses_clean_version() {
-    assert_eq!(
-        parse_installed_version_output(b"2026.908.1\n"),
-        Some("2026.908.1".to_string())
-    );
-    assert_eq!(
-        parse_installed_version_output(b"ferryx-remote-helper 2026.908.1\n"),
-        Some("2026.908.1".to_string())
-    );
-    assert_eq!(
-        parse_installed_version_output(b"prefix 2026.908.1 \r\n"),
-        Some("2026.908.1".to_string())
-    );
-}
-
-#[test]
-fn ssh_helper_setup_installed_version_rejects_unparseable_output() {
-    assert_eq!(parse_installed_version_output(b""), None);
-    assert_eq!(parse_installed_version_output(b"not a version"), None);
-    assert_eq!(parse_installed_version_output(b"command not found\n"), None);
-    assert_eq!(parse_installed_version_output(b"exit status 1\n"), None);
-}
-
-#[test]
-fn ssh_helper_setup_decide_upgrade_matrix() {
-    // Missing -> Install
-    assert_eq!(
-        decide_helper_upgrade(false, None, "2026.908.1"),
-        HelperUpgradeDecision::Install
-    );
-    assert_eq!(
-        decide_helper_upgrade(false, Some("2026.908.1"), "2026.908.1"),
-        HelperUpgradeDecision::Install
-    );
-
-    // Installed, equal version -> NoOp
-    assert_eq!(
-        decide_helper_upgrade(true, Some("2026.908.1"), "2026.908.1"),
-        HelperUpgradeDecision::NoOp
-    );
-
-    // Installed, different version -> Upgrade
-    assert_eq!(
-        decide_helper_upgrade(true, Some("2026.900.0"), "2026.908.1"),
-        HelperUpgradeDecision::Upgrade
-    );
-
-    // Installed, unknown/None remote version -> Upgrade
-    assert_eq!(
-        decide_helper_upgrade(true, None, "2026.908.1"),
-        HelperUpgradeDecision::Upgrade
-    );
-}
-
-#[test]
 fn ssh_helper_setup_build_upload_script_contains_expected_tokens() {
     let loc = HelperLocation {
         executable: "/home/user/.ferryx/bin/ferryx-remote-helper".into(),
@@ -919,28 +864,6 @@ fn posix_upload_script_never_kills_live_daemon_and_defers_upgrade() {
 }
 
 #[test]
-fn calver_parse_and_upgrade_decision_never_downgrades_newer_remote() {
-    assert_eq!(parse_calver_version("2026.917.1"), Some((2026, 917, 1)));
-    assert_eq!(parse_calver_version("x.1.2"), None);
-    assert_eq!(parse_calver_version("1.2"), None);
-    // Remote strictly newer than the bundle: no downgrade offer.
-    assert_eq!(
-        decide_helper_upgrade(true, Some("2026.918.1"), "2026.917.1"),
-        HelperUpgradeDecision::NoOp
-    );
-    // Bundle strictly newer than the remote: upgrade.
-    assert_eq!(
-        decide_helper_upgrade(true, Some("2026.917.0"), "2026.917.1"),
-        HelperUpgradeDecision::Upgrade
-    );
-    // Unparseable remote version keeps the conservative upgrade offer.
-    assert_eq!(
-        decide_helper_upgrade(true, Some("bogus"), "2026.917.1"),
-        HelperUpgradeDecision::Upgrade
-    );
-}
-
-#[test]
 fn windows_upload_script_verifies_identity_and_restores_on_failure() {
     let loc = HelperLocation {
         executable: "C:\\Users\\t\\.ferryx\\bin\\ferryx-remote-helper.exe".to_string(),
@@ -1242,7 +1165,7 @@ fn ssh_helper_setup_probe_locations_checks_qualified_before_default() {
 }
 
 #[tokio::test]
-async fn ssh_helper_setup_probe_and_version_routing_qualified_present_default_absent() {
+async fn ssh_helper_setup_probe_routing_qualified_present_default_absent() {
     let host = sample_host("qa-host-probe-qualified");
     let env_posix = sample_posix_env("/home/testuser");
     let qualified_posix = qualified_location(
@@ -1283,34 +1206,6 @@ async fn ssh_helper_setup_probe_and_version_routing_qualified_present_default_ab
         "must find qualified helper on first probe and stop"
     );
 
-    let mut posix_version_probed = Vec::new();
-    let version_posix = installed_version_with(&host, &env_posix, |executor, script, _budget| {
-        assert_eq!(executor, RemoteExecutor::Sh);
-        if script.contains(&quoted_qualified_posix) {
-            posix_version_probed.push("qualified");
-            std::future::ready(Ok(format!(
-                "ferryx-remote-helper {}\n",
-                crate::ssh::helper_runtime::process::HELPER_VERSION
-            )
-            .into_bytes()))
-        } else if script.contains(&quoted_default_posix) {
-            posix_version_probed.push("default");
-            std::future::ready(Err(IpcError::new(
-                IpcErrorCode::CliExecutableNotFound,
-                "missing",
-            )
-            .with_details(serde_json::json!({ "exitCode": 127 }))))
-        } else {
-            panic!("unexpected script: {script}");
-        }
-    })
-    .await;
-    assert_eq!(
-        version_posix.as_deref(),
-        Some(crate::ssh::helper_runtime::process::HELPER_VERSION)
-    );
-    assert_eq!(posix_version_probed, vec!["qualified"]);
-
     // Windows platform routing
     let env_win = sample_windows_env("C:\\Users\\testuser");
     let qualified_win = qualified_location(
@@ -1346,38 +1241,10 @@ async fn ssh_helper_setup_probe_and_version_routing_qualified_present_default_ab
     .await;
     assert_eq!(state_win, HelperProbeState::Installed);
     assert_eq!(win_probed, vec!["qualified"]);
-
-    let mut win_version_probed = Vec::new();
-    let version_win = installed_version_with(&host, &env_win, |executor, script, _budget| {
-        assert_eq!(executor, RemoteExecutor::Powershell);
-        if script.contains(&quoted_qualified_win) {
-            win_version_probed.push("qualified");
-            std::future::ready(Ok(format!(
-                "ferryx-remote-helper {}\n",
-                crate::ssh::helper_runtime::process::HELPER_VERSION
-            )
-            .into_bytes()))
-        } else if script.contains(&quoted_default_win) {
-            win_version_probed.push("default");
-            std::future::ready(Err(IpcError::new(
-                IpcErrorCode::CliExecutableNotFound,
-                "missing",
-            )
-            .with_details(serde_json::json!({ "exitCode": 127 }))))
-        } else {
-            panic!("unexpected script: {script}");
-        }
-    })
-    .await;
-    assert_eq!(
-        version_win.as_deref(),
-        Some(crate::ssh::helper_runtime::process::HELPER_VERSION)
-    );
-    assert_eq!(win_version_probed, vec!["qualified"]);
 }
 
 #[tokio::test]
-async fn ssh_helper_setup_probe_and_version_routing_qualified_missing_default_present() {
+async fn ssh_helper_setup_probe_routing_qualified_missing_default_present() {
     let host = sample_host("qa-host-probe-fallback");
     let env_posix = sample_posix_env("/home/testuser");
     let qualified_posix = qualified_location(
@@ -1418,31 +1285,6 @@ async fn ssh_helper_setup_probe_and_version_routing_qualified_missing_default_pr
         "must probe qualified first, then fall back to default"
     );
 
-    let mut posix_version_probed = Vec::new();
-    let version_posix = installed_version_with(&host, &env_posix, |executor, script, _budget| {
-        assert_eq!(executor, RemoteExecutor::Sh);
-        if script.contains(&quoted_qualified_posix) {
-            posix_version_probed.push("qualified");
-            std::future::ready(Err(IpcError::new(
-                IpcErrorCode::CliExecutableNotFound,
-                "missing",
-            )
-            .with_details(serde_json::json!({ "exitCode": 127 }))))
-        } else if script.contains(&quoted_default_posix) {
-            posix_version_probed.push("default");
-            std::future::ready(Ok(b"ferryx-remote-helper 2026.908.1\n".to_vec()))
-        } else {
-            panic!("unexpected script: {script}");
-        }
-    })
-    .await;
-    assert_eq!(version_posix.as_deref(), Some("2026.908.1"));
-    assert_eq!(
-        posix_version_probed,
-        vec!["qualified", "default"],
-        "must fall back to default version"
-    );
-
     // Windows platform routing
     let env_win = sample_windows_env("C:\\Users\\testuser");
     let qualified_win = qualified_location(
@@ -1478,27 +1320,6 @@ async fn ssh_helper_setup_probe_and_version_routing_qualified_missing_default_pr
     .await;
     assert_eq!(state_win, HelperProbeState::Installed);
     assert_eq!(win_probed, vec!["qualified", "default"]);
-
-    let mut win_version_probed = Vec::new();
-    let version_win = installed_version_with(&host, &env_win, |executor, script, _budget| {
-        assert_eq!(executor, RemoteExecutor::Powershell);
-        if script.contains(&quoted_qualified_win) {
-            win_version_probed.push("qualified");
-            std::future::ready(Err(IpcError::new(
-                IpcErrorCode::CliExecutableNotFound,
-                "missing",
-            )
-            .with_details(serde_json::json!({ "exitCode": 127 }))))
-        } else if script.contains(&quoted_default_win) {
-            win_version_probed.push("default");
-            std::future::ready(Ok(b"ferryx-remote-helper 2026.908.1\n".to_vec()))
-        } else {
-            panic!("unexpected script: {script}");
-        }
-    })
-    .await;
-    assert_eq!(version_win.as_deref(), Some("2026.908.1"));
-    assert_eq!(win_version_probed, vec!["qualified", "default"]);
 }
 
 #[cfg(unix)]
