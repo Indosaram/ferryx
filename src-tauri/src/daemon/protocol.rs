@@ -53,9 +53,9 @@ pub const DAEMON_PROTOCOL_VERSION: u32 = 7;
 /// so a `qa-protocol-next` build differs from a default build in the protocol revision and nothing
 /// else. Neither default nor release builds enable it, and it implies no other feature.
 ///
-/// The arms keep bare integer literals and the default arm stays first: `scripts/qa/lib/phase3-source-facts.mjs`
-/// and `scripts/qa/win-daemon-e2e.mjs` read this constant with a digits-only regex and take the first
-/// match as the revision a normal build speaks.
+/// The arms keep bare integer literals and the default arm stays first: `scripts/qa/win-daemon-e2e.mjs`
+/// reads this constant with a digits-only regex and takes the first match as the revision a normal
+/// build speaks.
 #[cfg(feature = "qa-protocol-next")]
 pub const DAEMON_PROTOCOL_VERSION: u32 = 7;
 /// Advertised only by local transports with SSH tunnel support.
