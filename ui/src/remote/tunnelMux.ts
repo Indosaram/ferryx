@@ -18,6 +18,13 @@ export const RELAY_MUX_PING_INTERVAL_MS = 15_000;
 /** No inbound frame for this long means the carrier is gone even if it never said so. */
 export const RELAY_MUX_SILENCE_LIMIT_MS = 45_000;
 export const RELAY_MUX_HELLO_TIMEOUT_MS = 10_000;
+/**
+ * Unread bytes one channel may hold, the host's `INBOUND_HIGH_WATER` (`webrtc_direct.rs`) for the
+ * same direction. FXMUX1 has no credit window and DataChannel `message` events cannot be paused,
+ * so a channel whose reader falls this far behind is closed with `MUX_CHANNEL_OVERFLOW` instead of
+ * buffering without bound; the other channels and the session carry on.
+ */
+export const RELAY_MUX_CHANNEL_HIGH_WATER = 1024 * 1024;
 
 const MUX_HEADER_BYTES = 5;
 
@@ -51,9 +58,12 @@ export interface TunnelMux {
 
 interface ChannelState {
   queue: Uint8Array[];
+  queuedBytes: number;
   waiter: { resolve: (bytes: Uint8Array) => void; reject: (error: Error) => void } | null;
   remoteClosed: boolean;
   localClosed: boolean;
+  /** Set when the channel was closed for overflowing its queue; `read` rejects with it. */
+  error: Error | null;
 }
 
 function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
@@ -139,13 +149,26 @@ export async function openTunnelMux(stream: TunnelByteStream, options: TunnelMux
     void send(encodeMuxFrame(0, MuxKind.Ping)).catch(() => {});
   }, pingIntervalMs);
 
-  const deliver = (state: ChannelState, bytes: Uint8Array) => {
+  const deliver = (id: number, state: ChannelState, bytes: Uint8Array) => {
+    if (state.error) return;
     if (state.waiter) {
       const waiter = state.waiter;
       state.waiter = null;
       waiter.resolve(bytes);
+    } else if (state.queuedBytes + bytes.length > RELAY_MUX_CHANNEL_HIGH_WATER) {
+      // Close the channel on both sides rather than drop bytes from the middle of its stream.
+      state.queue = [];
+      state.queuedBytes = 0;
+      state.error = new TunnelError(
+        "MUX_CHANNEL_OVERFLOW",
+        `channel ${id} held more than ${RELAY_MUX_CHANNEL_HIGH_WATER} unread bytes`,
+      );
+      state.remoteClosed = true;
+      if (state.localClosed) channels.delete(id);
+      else void send(encodeMuxFrame(id, MuxKind.Close)).catch(() => {});
     } else {
       state.queue.push(bytes);
+      state.queuedBytes += bytes.length;
     }
   };
 
@@ -170,10 +193,10 @@ export async function openTunnelMux(stream: TunnelByteStream, options: TunnelMux
         const state = channels.get(frame.channel);
         if (!state) continue;
         if (frame.kind === MuxKind.Data) {
-          if (!state.remoteClosed && frame.payload.length > 0) deliver(state, frame.payload);
+          if (!state.remoteClosed && frame.payload.length > 0) deliver(frame.channel, state, frame.payload);
         } else if (frame.kind === MuxKind.Close) {
           state.remoteClosed = true;
-          deliver(state, new Uint8Array(0));
+          deliver(frame.channel, state, new Uint8Array(0));
           if (state.localClosed) channels.delete(frame.channel);
         }
       }
@@ -187,7 +210,14 @@ export async function openTunnelMux(stream: TunnelByteStream, options: TunnelMux
       if (ended) throw endError ?? new TunnelError("STREAM_CLOSED", "mux session closed");
       const id = nextChannel;
       nextChannel += 1;
-      const state: ChannelState = { queue: [], waiter: null, remoteClosed: false, localClosed: false };
+      const state: ChannelState = {
+        queue: [],
+        queuedBytes: 0,
+        waiter: null,
+        remoteClosed: false,
+        localClosed: false,
+        error: null,
+      };
       channels.set(id, state);
       void send(encodeMuxFrame(id, MuxKind.Open)).catch(() => {});
       const closeLocal = () => {
@@ -210,7 +240,11 @@ export async function openTunnelMux(stream: TunnelByteStream, options: TunnelMux
         },
         read(): Promise<Uint8Array> {
           const queued = state.queue.shift();
-          if (queued) return Promise.resolve(queued);
+          if (queued) {
+            state.queuedBytes -= queued.length;
+            return Promise.resolve(queued);
+          }
+          if (state.error && !state.localClosed) return Promise.reject(state.error);
           if (state.localClosed || state.remoteClosed) {
             return endError && !state.localClosed ? Promise.reject(endError) : Promise.resolve(new Uint8Array(0));
           }
