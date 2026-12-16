@@ -430,7 +430,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("index.html"), "<h1>tracker</h1>").unwrap();
-        let app = router(pool.clone(), root.clone());
+        let app = router(
+            pool.clone(),
+            crate::sync::MemoryStore::from_hub_pool(pool.clone()),
+            root.clone(),
+        );
         let health = app
             .clone()
             .oneshot(
@@ -570,7 +574,11 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at) VALUES('omon-playstore-daily-publish','0 0 * * *','{}',0,'2099-01-01T00:00:00Z')")
             .execute(&pool).await.unwrap();
-        let app = router(pool.clone(), std::env::temp_dir());
+        let app = router(
+            pool.clone(),
+            crate::sync::MemoryStore::from_hub_pool(pool.clone()),
+            std::env::temp_dir(),
+        );
         for (id, want) in [
             ("omon-playstore-daily-publish", StatusCode::CONFLICT),
             ("missing", StatusCode::NOT_FOUND),
@@ -601,7 +609,11 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at) VALUES('paused','0 0 * * *','{\"command\":\"true\"}',0,'2099-01-01T00:00:00Z'), ('live','0 0 * * *','{\"command\":\"true\"}',1,'2099-01-01T00:00:00Z')")
             .execute(&pool).await.unwrap();
-        let app = router(pool.clone(), std::env::temp_dir());
+        let app = router(
+            pool.clone(),
+            crate::sync::MemoryStore::from_hub_pool(pool.clone()),
+            std::env::temp_dir(),
+        );
         for (id, want) in [("paused", StatusCode::CONFLICT), ("live", StatusCode::OK)] {
             let response = app
                 .clone()
