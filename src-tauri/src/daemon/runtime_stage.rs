@@ -14,9 +14,8 @@
 //! - Linux: `<root>/<key>/ferryx` (source: the AppImage path when running from one).
 //! - Windows: `<root>\\<key>\\ferryx-daemon.exe`.
 //!
-//! Next to the executable, every generation also carries copies of the app's remote helper
-//! assets (`<key>/helpers`) and its bundled mhc payload (`<key>/mhc/<triple>`), so the staged
-//! daemon never reaches back into the app install for them.
+//! Next to the executable, every generation also carries a copy of the app's bundled mhc payload
+//! (`<key>/mhc/<triple>`), so the staged daemon never reaches back into the app install for it.
 
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
