@@ -2,11 +2,13 @@ import { TerminalSearchOverlay } from "./TerminalSearchOverlay";
 import { filePreviewController } from "../lib/filePreview";
 import * as switchDebugModule from "../lib/switchDebug";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import type { TerminalSession } from "../lib/types";
 import type { TerminalActivity } from "../lib/activity";
 import { resetAgentOutcomeAcksForTest } from "../lib/agentOutcomeAck";
+import { nativeQaKnownOff, resetNativeQaCapabilityForTest } from "../lib/nativeQaReceipts";
 import {
   resetNativeTerminalLifecycleForTest,
 } from "../lib/nativeTerminalLifecycle";
@@ -973,6 +975,65 @@ describe("NativeTerminalPane geometry reporting contract", () => {
     });
   });
 
+  it("rebuilds the resolution query only when the pixel density changes", async () => {
+    const matchMedia = vi.spyOn(window, "matchMedia");
+    const session = createSession("term-session-dpr-query");
+    await renderNative(<NativeTerminalPane sessionId="term-session-dpr-query" session={session} />);
+    const queries = () => matchMedia.mock.calls
+      .map(([query]) => query)
+      .filter((query) => query.startsWith("(resolution:"));
+    const mounted = queries().length;
+    expect(queries().at(-1)).toBe("(resolution: 2dppx)");
+
+    // When: the window is dragged to a new size at the same density.
+    act(() => {
+      for (let event = 0; event < 5; event += 1) window.dispatchEvent(new Event("resize"));
+    });
+
+    // Then: the existing query keeps watching that density.
+    expect(queries()).toHaveLength(mounted);
+
+    // When: the window lands on a monitor with another density.
+    Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: 1.5 });
+    act(() => { window.dispatchEvent(new Event("resize")); });
+
+    // Then: the query follows the new density once.
+    expect(queries()).toHaveLength(mounted + 1);
+    expect(queries().at(-1)).toBe("(resolution: 1.5dppx)");
+  });
+
+  it.each([
+    { qa: "on", measured: true },
+    { qa: "off", measured: false },
+  ])("measures the QA geometry snapshot on a bounds update only while QA is $qa", async ({ qa, measured }) => {
+    resetNativeQaCapabilityForTest();
+    onTestFinished(resetNativeQaCapabilityForTest);
+    // A QA run keeps an output listener on the pane; its byte channel is outside this contract.
+    vi.spyOn(terminalEventBus, "subscribeOutput").mockReturnValue(() => undefined);
+    tauriCoreMocks.invoke.mockImplementation(async (command) =>
+      command === "cmd_native_qa_enabled" ? qa === "on" : undefined,
+    );
+    const session = createSession("term-session-qa-snapshot");
+    const { getByTestId } = await renderNative(<NativeTerminalPane sessionId="term-session-qa-snapshot" session={session} />);
+    await act(async () => undefined);
+    expect(nativeQaKnownOff()).toBe(qa === "off");
+    const measuredRect = HTMLElement.prototype.getBoundingClientRect;
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      return { ...measuredRect.call(this), width: 900, right: 910, toJSON: () => ({}) } as DOMRect;
+    };
+    const measureInput = vi.spyOn(getByTestId("native-terminal-focus-sink"), "getBoundingClientRect");
+    tauriCoreMocks.invoke.mockClear();
+
+    // When: the pane is resized and sends its new bounds.
+    act(() => { window.dispatchEvent(new Event("resize")); });
+
+    // Then: the input is measured for the snapshot only when QA can consume it.
+    expect(tauriCoreMocks.invoke).toHaveBeenCalledWith("cmd_native_terminal_set_bounds", expect.objectContaining({
+      bounds: expect.objectContaining({ width: 900 }),
+    }));
+    expect(measureInput.mock.calls.length > 0).toBe(measured);
+  });
+
   it("omits geometry in cmd_native_terminal_attach when viewport has zero-area dimensions on mount", async () => {
     HTMLElement.prototype.getBoundingClientRect = function () {
       return {
@@ -1359,6 +1420,9 @@ describe("NativeTerminalPane geometry reporting contract", () => {
       );
     });
 
+    // The hidden track draws the refreshed metrics once it is revealed.
+    await act(async () => undefined);
+    fireEvent.pointerEnter(getByTestId("native-terminal-scrollbar-track"));
     await waitFor(() => {
       expect(thumb).toHaveStyle({ height: "20%" });
     });
@@ -1874,6 +1938,38 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
       expect(textarea.style.left).toBe("50px");
       expect(textarea.style.top).toBe("120px");
     });
+  });
+
+  it("does not re-render for input receipts that leave the IME anchor in place", async () => {
+    const session = createSession("term-session-ime-still");
+    let commits = 0;
+    const { getByTestId } = await renderNative(
+      <Profiler id="native-pane" onRender={() => { commits += 1; }}>
+        <NativeTerminalPane sessionId="term-session-ime-still" session={session} />
+      </Profiler>,
+    );
+    const textarea = getByTestId("native-terminal-focus-sink") as HTMLTextAreaElement;
+    await waitFor(() => {
+      expect(nativeTerminalEventMocks.inputReceiptListeners.length).toBeGreaterThan(0);
+    });
+    const emitReceipt = () => {
+      for (const listener of nativeTerminalEventMocks.inputReceiptListeners) {
+        listener({ sessionId: "term-session-ime-still", presented: true, cursorCol: 5, cursorRow: 6, cellWidthPx: 10, cellHeightPx: 20 });
+      }
+    };
+    act(emitReceipt);
+    const anchored = textarea.style.cssText;
+    expect(anchored).toContain("left");
+    const committed = commits;
+
+    // When: every keystroke answers with a receipt for the same cursor cell.
+    act(() => {
+      for (let keystroke = 0; keystroke < 10; keystroke += 1) emitReceipt();
+    });
+
+    // Then: the pane does not re-render for an anchor that did not move.
+    expect(commits).toBe(committed);
+    expect(textarea.style.cssText).toBe(anchored);
   });
 
   it("records an intercepted pointer even when pane input is disabled", () => {
@@ -5050,6 +5146,9 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
         len: 20,
       });
     });
+    // A hidden track keeps metrics out of React state; revealing it shows the latest.
+    expect(track).toHaveAttribute("aria-valuenow", "0");
+    fireEvent.pointerEnter(track);
     expect(track).toHaveAttribute("aria-valuenow", "90");
     expect(thumb).toHaveStyle({ top: "50%" });
 
@@ -5084,6 +5183,45 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
       rafSpy.mockRestore();
     }
     fireEvent.pointerUp(window, { clientY: 620, pointerId: 8 });
+  });
+
+  it("keeps hidden-scrollbar metrics out of React until the track is revealed", async () => {
+    const session = createSession("term-session-hidden-metrics");
+    tauriCoreMocks.invoke.mockImplementation(async (command) =>
+      command === "cmd_native_terminal_scrollbar" ? { total: 200, offset: 0, len: 20 } : undefined,
+    );
+    let commits = 0;
+    const { getByRole, getByTestId } = await renderNative(
+      <Profiler id="native-pane" onRender={() => { commits += 1; }}>
+        <NativeTerminalPane sessionId="term-session-hidden-metrics" session={session} />
+      </Profiler>,
+    );
+    const track = await waitFor(() => getByRole("scrollbar", { name: "Terminal scrollback" }));
+    await act(async () => undefined);
+    const committed = commits;
+    const addListener = vi.spyOn(window, "addEventListener");
+
+    // When: output grows the scrollback batch by batch while the track is hidden.
+    act(() => {
+      for (let batch = 1; batch <= 20; batch += 1) {
+        nativeTerminalEventMocks.scrollbarListener?.({
+          sessionId: "term-session-hidden-metrics",
+          total: 200 + batch,
+          offset: batch,
+          len: 20,
+        });
+      }
+    });
+
+    // Then: the pane neither re-renders nor re-subscribes its document pointer listeners.
+    expect(commits).toBe(committed);
+    expect(addListener.mock.calls.filter(([type]) => type === "pointermove")).toHaveLength(0);
+    expect(track).toHaveAttribute("aria-valuenow", "0");
+
+    // And: revealing the track commits the latest metrics.
+    fireEvent.wheel(getByTestId("native-terminal-pane"), { deltaY: -20 });
+    expect(track).toHaveAttribute("aria-valuemax", "200");
+    expect(track).toHaveAttribute("aria-valuenow", "20");
   });
 
   it("hides native scrollbar track by default, reveals on wheel, and fades out after hide timer", async () => {

@@ -42,6 +42,12 @@ const KEEP_VISIBLE_SELECTOR = '[data-native-terminal-keep-visible="true"]';
 // full-window backdrop that is not itself the dialog element.
 const RECT_OCCLUDER_SELECTOR = '[data-radix-popper-content-wrapper], [data-native-terminal-occlusion="rect"]';
 
+// The surfaces getOverlayState scans. Every other selector is read through closest() from one
+// of them, so a subtree added or removed without one inside cannot change the overlay state.
+const SCANNED_SURFACE_SELECTOR = [
+  YIELDING_SURFACE_SELECTOR, INPUT_OWNER_SELECTOR, WHEEL_OWNER_SELECTOR,
+].join(", ");
+
 type OcclusionRect = Readonly<{ left: number; top: number; right: number; bottom: number }>;
 type Occluder = OcclusionRect | "viewport";
 
@@ -150,10 +156,28 @@ function updateOverlayState(): void {
   for (const subscriber of overlaySubscribers) subscriber(next);
 }
 
+function holdsScannedSurface(node: Node): boolean {
+  // Removed subtrees are detached but still queryable.
+  return node instanceof Element &&
+    (node.matches(SCANNED_SURFACE_SELECTOR) || node.querySelector(SCANNED_SURFACE_SELECTOR) !== null);
+}
+
+/** Whether a mutation can change what getOverlayState reports; any other DOM churn is skipped. */
+function affectsOverlayState(record: MutationRecord): boolean {
+  if (record.type === "attributes") return true;
+  // Content changing inside a surface can resize the box it occludes.
+  if (record.target instanceof Element && record.target.closest(SCANNED_SURFACE_SELECTOR) !== null) return true;
+  for (const node of record.addedNodes) if (holdsScannedSurface(node)) return true;
+  for (const node of record.removedNodes) if (holdsScannedSurface(node)) return true;
+  return false;
+}
+
 function subscribeOverlayState(subscriber: (state: OverlayState) => void): () => void {
   overlaySubscribers.add(subscriber);
   if (!overlayObserver) {
-    overlayObserver = new MutationObserver(updateOverlayState);
+    overlayObserver = new MutationObserver((records) => {
+      if (records.some(affectsOverlayState)) updateOverlayState();
+    });
     overlayObserver.observe(document.body, {
       childList: true, subtree: true, attributes: true,
       attributeFilter: [

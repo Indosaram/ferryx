@@ -602,6 +602,21 @@ export function emitNativeTerminalPresentation(
   return delivered;
 }
 
+/**
+ * Whether a positive presentation receipt for `tuple` would still change anything here: a
+ * detachment held for this surface, an unfinished startup budget, or a matching subscriber.
+ * A pane that already consumed the same tuple skips the receipt when none is left.
+ */
+export function nativeTerminalPresentationPending(tuple: PaneAttachTuple): boolean {
+  if (detachmentsWaitingForPresentation.has(tuple.backendSessionId)) return true;
+  const budget = durableBindings.get(tuple.backendSessionId)?.budget;
+  if (budget && !budget.isExpired()) return true;
+  for (const { subscription } of presentationSubscriptions.values()) {
+    if (presentationMatches(subscription, tuple)) return true;
+  }
+  return false;
+}
+
 function matchesSettledNativeTerminalExit(
   frontendSessionId: string,
   expected: Pick<PaneAttachTuple, "backendSessionId" | "incarnation" | "daemonEpoch" | "bindingKey" | "attemptGeneration">,

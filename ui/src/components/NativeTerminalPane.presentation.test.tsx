@@ -5,6 +5,7 @@ import { resetNativeTerminalLifecycleForTest, subscribeNativeTerminalPresentatio
 import type { TerminalSession } from "../lib/types";
 import { deserializeWorkspaceState, WORKSPACE_SESSION_VERSION } from "../lib/sessionPersistence";
 import * as shortcuts from "../lib/shortcuts";
+import * as switchDebugModule from "../lib/switchDebug";
 
 const bridge = vi.hoisted(() => ({
   invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
@@ -416,6 +417,50 @@ describe("native terminal presentation retention", () => {
     // Then: only the live binding's completion lifts the opaque cover, with no click or resize.
     expect(pane).toHaveAttribute("data-native-terminal-presented", "true");
     expect(commands("cmd_native_terminal_set_bounds")).toHaveLength(1);
+  });
+
+  it("does no work for a repeated receipt of a consumed tuple until bounds are re-sent or a waiter needs it", async () => {
+    // Given: a pane whose first frame was announced by a receipt after a deferred set_bounds.
+    bridge.invoke.mockImplementation(async (command) =>
+      command === "cmd_native_terminal_set_bounds" ? { ...PRESENTED, presented: false, renderDeferred: true } : undefined,
+    );
+    const debug = vi.spyOn(switchDebugModule, "switchDebug");
+    const view = render(<NativeTerminalPane session={session()} />);
+    await act(async () => {});
+    const tuple = commands("cmd_native_terminal_set_bounds")[0][1]?.attachTuple as Record<string, unknown>;
+    const emit = () => {
+      for (const handler of bridge.listeners.get("pane_presentation_receipt") ?? []) {
+        handler({ payload: { attachTuple: tuple, presented: true } });
+      }
+    };
+    const presents = () => debug.mock.calls.filter(([event]) => event === "terminal.lifecycle.present").length;
+    await act(async () => { emit(); });
+    expect(view.getByTestId("native-terminal-pane")).toHaveAttribute("data-native-terminal-presented", "true");
+    const consumed = presents();
+    expect(consumed).toBeGreaterThan(0);
+
+    // When: the backend repeats the receipt for the tuple the pane already consumed.
+    await act(async () => { emit(); emit(); });
+
+    // Then: nothing is released or emitted again.
+    expect(presents()).toBe(consumed);
+
+    // When: a waiter subscribes for that presentation, the next receipt still reaches it.
+    const waiter = vi.fn();
+    const unsubscribe = subscribeNativeTerminalPresentation({ backendSessionId: "backend-a" }, waiter);
+    await act(async () => { emit(); });
+    expect(waiter).toHaveBeenCalledTimes(1);
+    unsubscribe();
+
+    // When: bounds are sent again and that frame also outlives the set_bounds wait.
+    const beforeResize = presents();
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(10, 20, 900, 600));
+    await act(async () => { window.dispatchEvent(new Event("resize")); });
+    expect(commands("cmd_native_terminal_set_bounds")).toHaveLength(2);
+    await act(async () => { emit(); });
+
+    // Then: the receipt announcing it is consumed again.
+    expect(presents()).toBe(beforeResize + 1);
   });
 
   it("does not take keyboard focus when a background pane rebinds after resume", async () => {
