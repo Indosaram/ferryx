@@ -2,6 +2,7 @@ import { TerminalSearchOverlay } from "./TerminalSearchOverlay";
 import { filePreviewController } from "../lib/filePreview";
 import * as switchDebugModule from "../lib/switchDebug";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import type { TerminalSession } from "../lib/types";
@@ -5050,6 +5051,9 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
         len: 20,
       });
     });
+    // A hidden track keeps metrics out of React state; revealing it shows the latest.
+    expect(track).toHaveAttribute("aria-valuenow", "0");
+    fireEvent.pointerEnter(track);
     expect(track).toHaveAttribute("aria-valuenow", "90");
     expect(thumb).toHaveStyle({ top: "50%" });
 
@@ -5084,6 +5088,45 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
       rafSpy.mockRestore();
     }
     fireEvent.pointerUp(window, { clientY: 620, pointerId: 8 });
+  });
+
+  it("keeps hidden-scrollbar metrics out of React until the track is revealed", async () => {
+    const session = createSession("term-session-hidden-metrics");
+    tauriCoreMocks.invoke.mockImplementation(async (command) =>
+      command === "cmd_native_terminal_scrollbar" ? { total: 200, offset: 0, len: 20 } : undefined,
+    );
+    let commits = 0;
+    const { getByRole, getByTestId } = await renderNative(
+      <Profiler id="native-pane" onRender={() => { commits += 1; }}>
+        <NativeTerminalPane sessionId="term-session-hidden-metrics" session={session} />
+      </Profiler>,
+    );
+    const track = await waitFor(() => getByRole("scrollbar", { name: "Terminal scrollback" }));
+    await act(async () => undefined);
+    const committed = commits;
+    const addListener = vi.spyOn(window, "addEventListener");
+
+    // When: output grows the scrollback batch by batch while the track is hidden.
+    act(() => {
+      for (let batch = 1; batch <= 20; batch += 1) {
+        nativeTerminalEventMocks.scrollbarListener?.({
+          sessionId: "term-session-hidden-metrics",
+          total: 200 + batch,
+          offset: batch,
+          len: 20,
+        });
+      }
+    });
+
+    // Then: the pane neither re-renders nor re-subscribes its document pointer listeners.
+    expect(commits).toBe(committed);
+    expect(addListener.mock.calls.filter(([type]) => type === "pointermove")).toHaveLength(0);
+    expect(track).toHaveAttribute("aria-valuenow", "0");
+
+    // And: revealing the track commits the latest metrics.
+    fireEvent.wheel(getByTestId("native-terminal-pane"), { deltaY: -20 });
+    expect(track).toHaveAttribute("aria-valuemax", "200");
+    expect(track).toHaveAttribute("aria-valuenow", "20");
   });
 
   it("hides native scrollbar track by default, reveals on wheel, and fades out after hide timer", async () => {
