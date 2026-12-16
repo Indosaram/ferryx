@@ -350,6 +350,7 @@ import {
   phoneFleetInvoke,
   usePhoneFleetAccounts,
 } from "./phoneMachineTools";
+import { COMMIT_STAGE_ALL_CAPABILITY } from "./RemoteGitConfirmSheet";
 import type { GitLandingAction } from "../lib/gitWriteTypes";
 import { raceNativeDirectRoute, type TunnelTransport, type TunnelWebSocket } from "./attachTunnel";
 import { getOrCreateAttachKey } from "./accountAttach";
@@ -8998,6 +8999,7 @@ export const RemoteHostConnection: React.FC<{
           workspaceId={gitWorktree.workspaceId}
           slug={gitWorktree.slug}
           action={gitAction}
+          commitStageAllSupported={chatGateway?.capabilities.includes(COMMIT_STAGE_ALL_CAPABILITY) === true}
           onClose={() => setGitAction(null)}
         />
       ) : null}

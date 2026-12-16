@@ -6366,6 +6366,7 @@ fn gateway_capability_names(
         capabilities.push(super::machine_protocol::LAYOUT_SYNC_CAPABILITY);
         capabilities.push(super::repo_discovery::REPO_DISCOVERY_CAPABILITY);
         capabilities.push(super::resources_api::RESOURCE_USAGE_CAPABILITY);
+        capabilities.push(crate::ipc::worktree::COMMIT_STAGE_ALL_CAPABILITY);
         if terminal_ready {
             capabilities.push("terminalCreateV1");
             capabilities.push("terminalStreamV1");
