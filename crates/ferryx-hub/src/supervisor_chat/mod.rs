@@ -586,6 +586,8 @@ pub async fn send_turn(
     let pool = pool.clone();
     let memory = memory.clone();
     let origin_machine_id = origin_machine_id.to_owned();
+    let settle_pool = pool.clone();
+    let settle_turn_id = user_turn.turn_id.clone();
     let turn = ops::scope_machine_id(ops::installed_machine_id(), async move {
         let _in_flight = in_flight;
         let user_turn_id = user_turn.turn_id.clone();
@@ -610,7 +612,8 @@ pub async fn send_turn(
         }
         outcome
     });
-    tokio::spawn(crate::holder::carry_scope(turn))
+    let run = tokio::spawn(crate::holder::carry_scope(turn));
+    tokio::spawn(settle_turn_task(settle_pool, settle_turn_id, run))
         .await
         .unwrap_or_else(|join| {
             Err(RequestFailure::new(
@@ -618,6 +621,31 @@ pub async fn send_turn(
                 format!("the supervisor chat turn stopped before it settled: {join}"),
             ))
         })
+}
+
+/// Awaits the task running the claimed turn `turn_id`, itself in a detached task so a caller that
+/// goes away does not skip it. A panic unwinds past the turn's own error path and its `InFlight`
+/// entry (dropped by the unwind), so the turn would stay `running` until the next generation's
+/// sweep: it is settled as failed here.
+async fn settle_turn_task(
+    pool: SqlitePool,
+    turn_id: String,
+    run: tokio::task::JoinHandle<std::result::Result<SendTurnResult, RequestFailure>>,
+) -> std::result::Result<SendTurnResult, RequestFailure> {
+    match run.await {
+        Ok(outcome) => outcome,
+        Err(join) => {
+            let message = format!("the supervisor chat turn stopped before it settled: {join}");
+            if let Err(error) = mark_turn_error(&pool, &turn_id, &message).await {
+                tracing::warn!(
+                    turn_id = %turn_id,
+                    %error,
+                    "a supervisor chat turn that stopped could not be marked error"
+                );
+            }
+            Err(RequestFailure::new("INTERNAL", message))
+        }
+    }
 }
 
 /// `requestId`s whose turn a task of this process claimed and has not settled yet. A generation
@@ -1493,6 +1521,37 @@ mod tests {
             release.open();
             bus_event(&mut bus, "turn_assistant", &request_id).await;
             assert_eq!(user_status(&pool, &request_id).await, "completed");
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_panicking_turn_settles_as_failed_and_leaves_the_live_set() {
+            fn explode() -> std::result::Result<SendTurnResult, RequestFailure> {
+                panic!("the harness turn exploded")
+            }
+            let pool = test_pool().await;
+            let thread_id = thread_running(&pool, vec!["-c".to_owned(), "cat".to_owned()]).await;
+            let thread = get_thread(&pool, &thread_id).await.unwrap().unwrap();
+            let request_id = format!("req-{}", uuid::Uuid::new_v4());
+            let in_flight = InFlight::enter(&request_id);
+            let Claim::Inserted(turn) =
+                claim_request(&pool, &thread, &request_id, "hello", "mach-holder")
+                    .await
+                    .unwrap()
+            else {
+                panic!("a fresh requestId inserts its turn");
+            };
+            let run = tokio::spawn(async move {
+                let _in_flight = in_flight;
+                explode()
+            });
+
+            let failure = settle_turn_task(pool.clone(), turn.turn_id, run)
+                .await
+                .expect_err("a panicked turn fails");
+            assert_eq!(failure.code, "INTERNAL");
+            assert_eq!(user_status(&pool, &request_id).await, "error");
+            assert!(!in_flight_request_ids().contains(&request_id));
         }
 
         #[cfg(unix)]
