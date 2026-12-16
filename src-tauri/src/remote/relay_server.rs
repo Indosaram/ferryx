@@ -9532,8 +9532,8 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&body).expect("the forwarder's JSON");
         assert_eq!(body["error"]["code"], "E2E_REQUIRED");
     }
-    use crate::remote::protocol::{DAEMON_WS_BRIDGE_CAPABILITIES, DAEMON_WS_BRIDGE_CAPABILITY};
     use super::*;
+    use crate::remote::protocol::{DAEMON_WS_BRIDGE_CAPABILITIES, DAEMON_WS_BRIDGE_CAPABILITY};
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message as TMessage;
 
