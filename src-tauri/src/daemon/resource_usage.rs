@@ -127,6 +127,8 @@ struct PlatformReading {
     process_cpu: bool,
 }
 
+use super::process_growth_breaker::{BreakerStatus, ProcessGrowthBreaker};
+
 #[derive(Debug, Clone, Default)]
 struct SampleState {
     counters: Option<CpuCounters>,
@@ -135,6 +137,8 @@ struct SampleState {
     /// Per pid: CPU time and the share last reported, from the sample at `processes_sampled_at`.
     process_cpu_baseline: HashMap<u32, (u64, f32)>,
     processes_sampled_at: Option<Instant>,
+    /// Tracks sustained descendant process growth across daemon-owned sessions.
+    process_growth_breaker: ProcessGrowthBreaker,
 }
 
 #[derive(Default)]
@@ -145,6 +149,16 @@ pub struct ResourceSampler {
 impl ResourceSampler {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Current state of the daemon's process-growth circuit breaker.
+    pub fn process_growth_status(&self) -> BreakerStatus {
+        self.state.lock().process_growth_breaker.status().clone()
+    }
+
+    /// Whether the process-growth circuit breaker is currently tripped.
+    pub fn is_process_growth_tripped(&self) -> bool {
+        self.state.lock().process_growth_breaker.is_tripped()
     }
 
     /// `disk_path` is the volume whose free space matters (the runtime dir). Blocking: the
@@ -252,7 +266,7 @@ impl ResourceSampler {
         if !reading.process_cpu {
             unavailable.push("sessionCpuPercent".to_string());
         }
-        let sessions = match processes {
+        let sessions: Vec<SessionResourceUsage> = match processes {
             Some(rows) => probes
                 .iter()
                 .map(|probe| session_usage(probe, &rows, reading.process_cpu))
@@ -270,8 +284,20 @@ impl ResourceSampler {
                 .collect(),
         };
 
+        let sampled_at_ms = wall_time_ms();
+        let total_session_descendants: u32 = sessions
+            .iter()
+            .filter_map(|s| s.process_count)
+            .fold(0u32, u32::saturating_add);
+        if !sessions.is_empty() && sessions.iter().any(|s| s.process_count.is_some()) {
+            self.state
+                .lock()
+                .process_growth_breaker
+                .observe(sampled_at_ms, total_session_descendants);
+        }
+
         HostResourceSnapshot {
-            sampled_at_ms: wall_time_ms(),
+            sampled_at_ms,
             platform: std::env::consts::OS.to_string(),
             cpu_count: std::thread::available_parallelism()
                 .map(|value| value.get() as u32)
