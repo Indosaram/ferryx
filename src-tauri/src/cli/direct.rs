@@ -289,12 +289,25 @@ pub(crate) async fn probe_direct(
     let (origin, guard) = connect_once(http, &attempt)
         .await
         .map_err(|(reason, message)| failure(ProbeRoute::Direct, reason.as_str(), message))?;
-    let url = format!("{origin}{PROBE_PATH}");
+    let measured = sample_direct(http, &format!("{origin}{PROBE_PATH}"), bearer, samples).await;
+    // The probe exits right after this returns: close and flush now, or the host keeps this
+    // session's slot until the QUIC idle timeout and the next probe gets 429.
+    guard.shutdown().await;
+    ProbeReport::from_samples(ProbeRoute::Direct, &measured?)
+        .ok_or_else(|| failure(ProbeRoute::Direct, "no_samples", "no sample was taken"))
+}
+
+async fn sample_direct(
+    http: &reqwest::Client,
+    url: &str,
+    bearer: &str,
+    samples: usize,
+) -> Result<Vec<f64>, ProbeFailure> {
     let mut rtts = Vec::with_capacity(samples);
     for _ in 0..samples {
         let started = Instant::now();
         let response = http
-            .get(&url)
+            .get(url)
             .bearer_auth(bearer)
             .header(CLIENT_BUILD_HEADER, CLIENT_BUILD)
             .send()
@@ -314,9 +327,7 @@ pub(crate) async fn probe_direct(
         }
         rtts.push(elapsed_ms(started));
     }
-    drop(guard);
-    ProbeReport::from_samples(ProbeRoute::Direct, &rtts)
-        .ok_or_else(|| failure(ProbeRoute::Direct, "no_samples", "no sample was taken"))
+    Ok(rtts)
 }
 
 async fn probe(
@@ -367,6 +378,14 @@ async fn probe(
     }
 }
 
+/// The runtime every `ferryx-cli direct` command runs on; dropped as the process exits.
+pub(crate) fn direct_cli_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+}
+
 pub fn run_direct_cli(args: &[String]) -> i32 {
     let command = match parse_direct_cli(args) {
         Ok(command) => command,
@@ -375,11 +394,7 @@ pub fn run_direct_cli(args: &[String]) -> i32 {
             return EXIT_USAGE;
         }
     };
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-    {
+    let runtime = match direct_cli_runtime() {
         Ok(runtime) => runtime,
         Err(error) => {
             println!(

@@ -105,6 +105,48 @@ async fn garbage_answer_is_untrusted() {
 }
 
 #[tokio::test]
+async fn full_host_pool_means_capacity_not_transport() {
+    // The host answers 429 CAPACITY_EXCEEDED when every direct session slot is taken.
+    let router = Router::new().route(
+        "/host/abc/api/v1/direct/offer",
+        post(|| async {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({ "error": { "code": "CAPACITY_EXCEEDED" } })),
+            )
+        }),
+    );
+    let base = serve(router).await;
+    let err =
+        post_offer::<_, DirectAnswerEnvelope>(&reqwest::Client::new(), &attempt(base), &envelope())
+            .await
+            .unwrap_err();
+    assert_eq!(DirectFailureReason::from_connect_error(&err).as_str(), "capacity", "{err}");
+}
+
+#[tokio::test]
+async fn relay_rate_limit_429_stays_transport_and_names_its_code() {
+    let router = Router::new().route(
+        "/host/abc/api/v1/direct/offer",
+        post(|| async {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(serde_json::json!({ "error": { "code": "RATE_LIMITED" } })),
+            )
+        }),
+    );
+    let base = serve(router).await;
+    let err =
+        post_offer::<_, DirectAnswerEnvelope>(&reqwest::Client::new(), &attempt(base), &envelope())
+            .await
+            .unwrap_err();
+    assert_eq!(
+        err,
+        DirectConnectError::Transport("offer rejected: 429 Too Many Requests RATE_LIMITED".into())
+    );
+}
+
+#[tokio::test]
 async fn unreachable_host_is_a_transport_error() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

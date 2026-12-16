@@ -10,7 +10,7 @@ use crate::paired_host::direct::{
     bind_v6_socket, gather_candidates, generate_ephemeral_cert, symmetric_nat_skip,
     DirectConnectionAnswer, NatClass, CANDIDATE_GATHER_BUDGET,
 };
-use crate::paired_host::direct_connect::DIRECT_SYMMETRIC_NAT_CODE;
+use crate::paired_host::direct_connect::{DIRECT_CAPACITY_CODE, DIRECT_SYMMETRIC_NAT_CODE};
 use crate::paired_host::direct_metrics::{DirectFailureReason, DirectSide};
 use crate::paired_host::direct_trust::{trusted_key, DirectTrustStore};
 use crate::paired_host::direct_wire::{
@@ -439,7 +439,7 @@ async fn answer_offer(
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
     let permit = Arc::clone(&manager.permits)
         .try_acquire_owned()
-        .map_err(|_| machine_error(StatusCode::TOO_MANY_REQUESTS, "CAPACITY_EXCEEDED"))?;
+        .map_err(|_| machine_error(StatusCode::TOO_MANY_REQUESTS, DIRECT_CAPACITY_CODE))?;
 
     manager.udp_binds.fetch_add(1, Ordering::AcqRel);
     let socket = crate::paired_host::direct::bind_direct_socket(

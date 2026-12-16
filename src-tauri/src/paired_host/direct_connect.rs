@@ -47,6 +47,8 @@ const CAPABILITIES_BUDGET: Duration = Duration::from_millis(1000);
 const MAX_CAPABILITIES_BYTES: usize = 64 * 1024;
 /// Machine error code of a v2 offer the host refused because both ends are symmetric NAT.
 pub const DIRECT_SYMMETRIC_NAT_CODE: &str = "DIRECT_SYMMETRIC_NAT";
+/// Machine error code of an offer the host refused because its direct session pool is full.
+pub const DIRECT_CAPACITY_CODE: &str = "CAPACITY_EXCEEDED";
 pub const DEFAULT_STUN_SERVERS: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -61,6 +63,10 @@ pub enum DirectConnectError {
     /// side will see. Skipped without a punch (D1.14); not a fault of either host.
     #[error("both ends are behind endpoint-dependent (symmetric) NAT; staying on relay")]
     SymmetricNat,
+    /// The host answered 429 `CAPACITY_EXCEEDED`: every direct session slot is taken. The host
+    /// is reachable; the pair stays on the relay until a slot frees.
+    #[error("host has no free direct session slot (429 {DIRECT_CAPACITY_CODE}); staying on relay")]
+    Capacity,
 }
 
 /// Applies the one skip rule ([`symmetric_nat_skip`]) before any offer or punch: only a pair
@@ -420,6 +426,10 @@ async fn host_direct_capabilities(
 }
 
 async fn stun_servers() -> Vec<SocketAddr> {
+    #[cfg(test)]
+    if let Ok(servers) = TEST_STUN_SERVERS.try_with(Clone::clone) {
+        return servers;
+    }
     let mut out = Vec::new();
     let lookups = DEFAULT_STUN_SERVERS.into_iter().map(|name| {
         tokio::time::timeout(Duration::from_millis(1500), tokio::net::lookup_host(name))
@@ -613,14 +623,23 @@ where
     }
     if status.as_u16() == 409 {
         // A v2 host refuses an offer whose both ends are endpoint-dependent NAT (D1.14).
-        let body = response.text().await.unwrap_or_default();
-        let code = serde_json::from_str::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|value| value["error"]["code"].as_str().map(str::to_owned));
+        let code = error_code(response).await;
         if code.as_deref() == Some(DIRECT_SYMMETRIC_NAT_CODE) {
             return Err(DirectConnectError::SymmetricNat);
         }
         return Err(transport(format!("offer rejected: {status}")));
+    }
+    if status.as_u16() == 429 {
+        // The host's session pool is full. Any other 429 (the relay's admission answers
+        // `RATE_LIMITED`) stays a transport failure, named by its code.
+        let code = error_code(response).await;
+        if code.as_deref() == Some(DIRECT_CAPACITY_CODE) {
+            return Err(DirectConnectError::Capacity);
+        }
+        return Err(transport(format!(
+            "offer rejected: {status} {}",
+            code.unwrap_or_default()
+        )));
     }
     if !status.is_success() {
         return Err(transport(format!("offer rejected: {status}")));
@@ -633,6 +652,19 @@ where
         body.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&body).map_err(|_| DirectConnectError::Untrusted)
+}
+
+/// The machine error code (`error.code`) of a refusal body, if it has one.
+async fn error_code(response: reqwest::Response) -> Option<String> {
+    let body = response.text().await.ok()?;
+    let value = serde_json::from_str::<serde_json::Value>(&body).ok()?;
+    value["error"]["code"].as_str().map(str::to_owned)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// STUN servers a test negotiation uses instead of the public ones, scoped to one task.
+    pub(crate) static TEST_STUN_SERVERS: Vec<SocketAddr>;
 }
 
 #[cfg(test)]
