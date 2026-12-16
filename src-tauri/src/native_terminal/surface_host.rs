@@ -10069,9 +10069,11 @@ mod tests {
     ) -> String {
         use tauri::Listener;
         let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
-        let listener = harness._app.listen("native_terminal_stream_ended", move |event| {
-            sender.send(event.payload().to_string()).unwrap();
-        });
+        let listener = harness
+            ._app
+            .listen("native_terminal_stream_ended", move |event| {
+                sender.send(event.payload().to_string()).unwrap();
+            });
         end.await;
         let payload = tokio::time::timeout(std::time::Duration::from_secs(3), received.recv())
             .await
@@ -10090,7 +10092,10 @@ mod tests {
         let (closed, _) = tokio::sync::mpsc::channel(1);
         let original = std::mem::replace(&mut harness._output, closed);
         let close = async move { drop(original) };
-        assert_eq!(stream_end_cause(&harness, close).await, "daemonDisconnected");
+        assert_eq!(
+            stream_end_cause(&harness, close).await,
+            "daemonDisconnected"
+        );
     }
 
     #[tokio::test]
