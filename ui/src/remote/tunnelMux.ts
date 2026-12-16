@@ -156,7 +156,9 @@ export async function openTunnelMux(stream: TunnelByteStream, options: TunnelMux
       state.waiter = null;
       waiter.resolve(bytes);
     } else if (state.queuedBytes + bytes.length > RELAY_MUX_CHANNEL_HIGH_WATER) {
-      // Close the channel on both sides rather than drop bytes from the middle of its stream.
+      // Fail this channel locally rather than drop bytes from the middle of its stream, and send
+      // Close. FXMUX1 Close is a half-close on the host (it stops writing to the gateway), so Data
+      // the host still sends for this channel is discarded here, not buffered.
       state.queue = [];
       state.queuedBytes = 0;
       state.error = new TunnelError(

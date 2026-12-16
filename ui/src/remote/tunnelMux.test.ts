@@ -72,12 +72,21 @@ function dataFrames(channel: number, total: number): Uint8Array[] {
 }
 
 describe("tunnelMux inbound bound", () => {
-  it("holds up to the high-water mark of unread bytes for a channel", async () => {
+  it("holds exactly the high-water mark of unread bytes for a channel", async () => {
     const { carrier, mux } = await openMux();
     const channel = mux.openChannel();
+    const marker = mux.openChannel();
     for (const frame of dataFrames(1, RELAY_MUX_CHANNEL_HIGH_WATER)) carrier.push(frame);
-    carrier.push(encodeMuxFrame(1, MuxKind.Close));
+    // Frames are decoded in order, so once the marker channel reads its byte, channel 1 holds all
+    // RELAY_MUX_CHANNEL_HIGH_WATER bytes unread.
+    carrier.push(encodeMuxFrame(2, MuxKind.Data, new Uint8Array([1])));
+    expect(Array.from(await marker.read())).toEqual([1]);
+    const kinds = () => carrier.written.slice(1).map((bytes) => decodeMuxFrame(bytes)?.kind);
+    // Only the hello and the two Opens went out: a full queue did not close the channel.
+    expect(carrier.written[0]).toEqual(RELAY_MUX_HELLO);
+    expect(kinds()).toEqual([MuxKind.Open, MuxKind.Open]);
 
+    carrier.push(encodeMuxFrame(1, MuxKind.Close));
     let received = 0;
     for (;;) {
       const bytes = await channel.read();
@@ -85,9 +94,7 @@ describe("tunnelMux inbound bound", () => {
       received += bytes.length;
     }
     expect(received).toBe(RELAY_MUX_CHANNEL_HIGH_WATER);
-    // Only the hello and the Open went out: the channel was never closed for overflowing.
-    expect(carrier.written[0]).toEqual(RELAY_MUX_HELLO);
-    expect(carrier.written.slice(1).map((bytes) => decodeMuxFrame(bytes)?.kind)).toEqual([MuxKind.Open]);
+    expect(kinds()).toEqual([MuxKind.Open, MuxKind.Open]);
     mux.close();
   });
 

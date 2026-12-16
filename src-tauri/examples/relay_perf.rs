@@ -803,12 +803,7 @@ fn cpu_seconds(samples: &[ProcSample], start: u64, end: u64, clk_tck: f64) -> Op
 }
 
 /// [`cpu_seconds`] of the gateway thread alone, over the same window samples.
-fn gateway_cpu_seconds(
-    samples: &[ProcSample],
-    start: u64,
-    end: u64,
-    clk_tck: f64,
-) -> Option<f64> {
+fn gateway_cpu_seconds(samples: &[ProcSample], start: u64, end: u64, clk_tck: f64) -> Option<f64> {
     let before = samples.iter().rev().find(|sample| sample.ms <= start)?;
     let after = samples.iter().find(|sample| sample.ms >= end)?;
     Some(after.gateway_ticks?.saturating_sub(before.gateway_ticks?) as f64 / clk_tck)
