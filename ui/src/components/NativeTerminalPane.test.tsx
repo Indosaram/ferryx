@@ -1418,6 +1418,9 @@ describe("NativeTerminalPane geometry reporting contract", () => {
       );
     });
 
+    // The hidden track draws the refreshed metrics once it is revealed.
+    await act(async () => undefined);
+    fireEvent.pointerEnter(getByTestId("native-terminal-scrollbar-track"));
     await waitFor(() => {
       expect(thumb).toHaveStyle({ height: "20%" });
     });
