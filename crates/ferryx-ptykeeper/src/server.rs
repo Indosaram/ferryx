@@ -159,24 +159,11 @@ struct Attachment {
 pub struct ServerState {
     pub keeper: Arc<Keeper>,
     pub uid: u32,
-    /// Run once an accepted `RETIRE` has been answered. The binary passes one that removes the
-    /// socket and exits 0; an in-process keeper has none and only stops accepting spawns.
-    retire_hook: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl ServerState {
     pub fn new(keeper: Arc<Keeper>, uid: u32) -> Self {
-        Self {
-            keeper,
-            uid,
-            retire_hook: None,
-        }
-    }
-
-    /// Sets what runs after an accepted `RETIRE` reached the peer.
-    pub fn with_retire_hook(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
-        self.retire_hook = Some(Box::new(hook));
-        self
+        Self { keeper, uid }
     }
 
     pub fn keeper(&self) -> &Keeper {
@@ -536,7 +523,6 @@ fn dispatch_verb(state: &ServerState, frame: &Frame) -> KeeperResult<Reply> {
                         crate::CAPABILITY_EPOCH_FENCED_CHECKPOINT,
                         crate::CAPABILITY_FD_HANDOFF,
                         crate::CAPABILITY_CHECKPOINT_FD,
-                        crate::CAPABILITY_RETIRE,
                     ],
                 }),
             )]))
@@ -977,17 +963,9 @@ fn dispatch_verb(state: &ServerState, frame: &Frame) -> KeeperResult<Reply> {
             )]))
         }
 
-        Kind::Retire => {
-            // Answered first and acted on by `serve_connection` once the echo is written, so the
-            // peer always learns the keeper accepted before its socket closes.
-            keeper.retire_if_empty()?;
-            Ok(Reply::free(vec![acked(frame, serde_json::json!({}))]))
-        }
-
-        // `ACQUIRE_PTY` / `RELEASE_PTY` / `RELINQUISH_PTY` belong to the connection that sent them
-        // (the PTY returns to the keeper when that connection closes), so `serve_connection` answers
-        // them, never `dispatch`.
-        Kind::AcquirePty | Kind::ReleasePty | Kind::RelinquishPty => {
+        // `ACQUIRE_PTY` / `RELEASE_PTY` belong to the connection that sent them (the PTY returns to the
+        // keeper when that connection closes), so `serve_connection` answers them, never `dispatch`.
+        Kind::AcquirePty | Kind::ReleasePty => {
             Err(bad(format!("{:?} is served per connection", frame.kind)))
         }
 
@@ -1719,10 +1697,7 @@ fn serve_connection(state: Arc<ServerState>, stream: UnixStream) -> io::Result<(
             // keeper itself is unaffected and keeps serving the others.
             Err(_) => return Ok(()),
         };
-        if matches!(
-            frame.kind,
-            Kind::AcquirePty | Kind::ReleasePty | Kind::RelinquishPty
-        ) {
+        if matches!(frame.kind, Kind::AcquirePty | Kind::ReleasePty) {
             // The ack carries descriptors, which ride `sendmsg` with the header.
             if protocol::send_frame(fd, &handoffs.serve(&frame)).is_err() {
                 return Ok(());
@@ -1745,14 +1720,7 @@ fn serve_connection(state: Arc<ServerState>, stream: UnixStream) -> io::Result<(
         // The reply owns its charge, so it is held for as long as the frames are being written and
         // returned by `reply`'s drop after the last socket call - whether that call succeeded or not.
         let written = write_run(fd, reply.frames());
-        let retired = frame.kind == Kind::Retire
-            && reply.frames().first().map(|reply| reply.kind) == Some(Kind::Retire);
         drop(reply);
-        if retired {
-            if let Some(hook) = &state.retire_hook {
-                hook();
-            }
-        }
         if written.is_err() {
             return Ok(());
         }
@@ -1786,13 +1754,6 @@ impl<'a> PtyHandoffs<'a> {
 
     fn serve_verb(&mut self, frame: &Frame) -> KeeperResult<Frame> {
         let session_id = required_str(&frame.payload, "sessionId")?;
-        if frame.kind == Kind::RelinquishPty {
-            self.keeper.relinquish_pty(&session_id, self.holder)?;
-            // The session is no longer the keeper's, so this connection's drop has nothing to take
-            // back for it.
-            self.sessions.retain(|held| *held != session_id);
-            return Ok(acked(frame, serde_json::json!({ "sessionId": session_id })));
-        }
         if frame.kind == Kind::ReleasePty {
             let released = self.keeper.release_pty(&session_id, self.holder);
             // A session `KILL` retired while this connection held its PTY is gone from the
@@ -3004,8 +2965,7 @@ mod tests {
             serde_json::json!([
                 crate::CAPABILITY_EPOCH_FENCED_CHECKPOINT,
                 crate::CAPABILITY_FD_HANDOFF,
-                crate::CAPABILITY_CHECKPOINT_FD,
-                crate::CAPABILITY_RETIRE
+                crate::CAPABILITY_CHECKPOINT_FD
             ]),
             "the handshake advertises exactly the capabilities this keeper serves: {:?}",
             reply.payload

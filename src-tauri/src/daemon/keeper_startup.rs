@@ -1,16 +1,12 @@
 //! Production keeper startup: adopt every PTY a running keeper still owns, then retire it.
 //!
 //! The keeper only ever served sessions an earlier build spawned on it; this daemon opens every new
-//! master itself. On every start this pass discovers what a keeper still holds, moves each of those
-//! PTYs into this daemon ([`super::keeper_adopt`]), and asks the keeper to exit once it owns
-//! nothing. Only after the keeper accepted `RETIRE` are its LaunchAgent plist and its
-//! `~/.ferryx/keeper` generations deleted. A session that could not move stays with the keeper and
-//! is attached through the keeper runtime as before, so it keeps working, and the keeper is left
-//! running with its files in place.
-//!
-//! No `launchctl` call is made: nothing is bootstrapped, kickstarted or booted out. A keeper that
-//! exits 0 is not restarted by its `KeepAlive { SuccessfulExit = false }` job, and with the plist
-//! gone it is not loaded at the next login either.
+//! master itself. On every start this pass discovers what a keeper still holds and moves every one of
+//! those PTYs into this daemon ([`super::keeper_adopt`]). Once all of them moved, the keeper's
+//! LaunchAgent plist is deleted, its job is booted out, and after its pid has exited its
+//! `~/.ferryx/keeper` generations are deleted. If any session cannot move, none does: every session
+//! stays with the keeper and is attached through the keeper runtime as before, so it keeps working,
+//! and the keeper is left running with its files in place.
 
 use super::keeper_session::{KeeperSessionHost, KeeperSessionView, StartupDiscovery};
 
@@ -52,12 +48,12 @@ pub struct KeeperStartupReport {
     pub adopted: Vec<String>,
     /// Sessions the keeper still owns, so it stays running.
     pub kept: Vec<String>,
-    /// Whether the keeper accepted `RETIRE`.
+    /// Whether the keeper job was stopped and its process is gone.
     pub retired: bool,
     /// The [`super::keeper_adopt::KEEPER_ADOPT_PARTIAL`] line when the keeper stays running.
     pub partial: Option<String>,
-    /// What retirement removed from disk.
-    pub removed: Option<super::keeper_launchd::RetiredKeeperFiles>,
+    /// Keeper generations deleted once the keeper exited.
+    pub removed_generations: Vec<String>,
     /// `None` when the routing flag could not be written. `Some(outcome)` is always
     /// `Suppressed`: new sessions are owned by the daemon, and the outcome names how many
     /// keeper-held sessions this pass still serves through the keeper.
@@ -97,7 +93,7 @@ pub fn reconcile(
 }
 
 /// The whole production startup pass: reconcile what a live keeper holds, move every PTY it owns
-/// into this daemon, retire the keeper once it owns nothing, and pin new sessions to the daemon.
+/// into this daemon, stop the keeper once it owns nothing, and pin new sessions to the daemon.
 ///
 /// A keeper whose socket is absent is not proof that its sessions are gone (launchd may still be
 /// starting it), so the durable table is left as it is and only the routing flag is written.
@@ -190,11 +186,18 @@ pub fn start_production(
     let runtime = std::sync::Arc::new(runtime);
     terminal_service.install_keeper(std::sync::Arc::clone(&runtime));
 
+    let job = super::keeper_launchd::LaunchdKeeperJob::for_runtime(
+        crate::daemon::server::is_dev_runtime(),
+        runtime_is_isolated(),
+        &|key| std::env::var_os(key),
+    );
     let adoption = super::keeper_adopt::adopt_and_retire(
         &terminal_service,
         &runtime_dir,
         &discovery.sessions,
         runtime.ownership().store(),
+        job.as_ref()
+            .map(|job| job as &dyn super::keeper_adopt::KeeperRetirement),
     )
     .unwrap_or_else(|error| super::keeper_adopt::KeeperAdoption {
         kept: discovery
@@ -209,6 +212,7 @@ pub fn start_production(
     report.adopted = adoption.adopted.clone();
     report.kept = adoption.kept.iter().map(|(id, _)| id.clone()).collect();
     report.retired = adoption.retired;
+    report.removed_generations = adoption.removed_generations.clone();
     report.partial = adoption.partial_report();
     if let Some(partial) = &report.partial {
         tracing::warn!(target: "keeper", "{partial}");
@@ -247,10 +251,6 @@ pub fn start_production(
              retried on the next startup pass"
         );
     }
-    if report.retired {
-        report.removed = retire_keeper_files();
-    }
-
     // The flag is written last, after the recovered sessions have a pump here. The outcome is
     // reported, never assumed.
     match outcome {
@@ -271,28 +271,6 @@ pub fn start_production(
         }
     }
     Ok(report)
-}
-
-/// Deletes the retired keeper's plist and generations, when this runtime may touch them.
-fn retire_keeper_files() -> Option<super::keeper_launchd::RetiredKeeperFiles> {
-    let (plist, root) = super::keeper_launchd::retirement_paths(
-        crate::daemon::server::is_dev_runtime(),
-        runtime_is_isolated(),
-        &|key| std::env::var_os(key),
-    )?;
-    match super::keeper_launchd::remove_retired_keeper(&plist, &root) {
-        Ok(removed) => {
-            tracing::info!(
-                ?removed,
-                "removed the retired keeper's plist and generations"
-            );
-            Some(removed)
-        }
-        Err(error) => {
-            tracing::warn!(%error, "the retired keeper's files could not all be removed");
-            None
-        }
-    }
 }
 
 fn runtime_is_isolated() -> bool {

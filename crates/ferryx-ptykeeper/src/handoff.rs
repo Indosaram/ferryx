@@ -157,12 +157,13 @@ impl HandoffClient {
             .any(|c| c == crate::CAPABILITY_FD_HANDOFF)
     }
 
-    /// Whether the keeper serves `RELINQUISH_PTY` and `RETIRE`, so its sessions can move into the
-    /// daemon for good and the keeper can then be told to exit.
-    pub fn supports_retire(&self) -> bool {
-        self.capabilities
-            .iter()
-            .any(|c| c == crate::CAPABILITY_RETIRE)
+    /// The pid of the process at the other end of this connection, as the kernel reports it. A
+    /// caller compares it with [`Self::keeper_pid`] before acting on that pid.
+    pub fn peer_pid(&self) -> Option<u32> {
+        protocol::peer_credentials(self.stream.as_raw_fd())
+            .ok()?
+            .pid
+            .and_then(|pid| u32::try_from(pid).ok())
     }
 
     fn call(&mut self, kind: Kind, payload: Value) -> Result<Frame, HandoffError> {
@@ -243,20 +244,6 @@ impl HandoffClient {
     pub fn release(&mut self, session_id: &str) -> Result<bool, HandoffError> {
         let reply = self.call(Kind::ReleasePty, json!({ "sessionId": session_id }))?;
         Ok(reply.payload["gapWritten"].as_bool().unwrap_or(false))
-    }
-
-    /// Keeps an acquired PTY for good (`RELINQUISH_PTY`): the keeper forgets the session and leaves
-    /// its child running. Call only once the caller reads the master itself.
-    pub fn relinquish(&mut self, session_id: &str) -> Result<(), HandoffError> {
-        self.call(Kind::RelinquishPty, json!({ "sessionId": session_id }))?;
-        Ok(())
-    }
-
-    /// Asks a keeper that owns no session to exit 0 (`RETIRE`). Refused with `RETIRE_REFUSED`
-    /// while it still owns one.
-    pub fn retire(&mut self) -> Result<(), HandoffError> {
-        self.call(Kind::Retire, json!({}))?;
-        Ok(())
     }
 }
 

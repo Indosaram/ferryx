@@ -179,14 +179,6 @@ pub enum Kind {
     AcquirePtyAck = 0x00a1,
     /// `{sessionId}` -- the caller stopped reading; the keeper resumes. Echoed on success.
     ReleasePty = 0x00a2,
-    /// `{sessionId}` (`keeper-retire-v1`) -- the connection that holds the session's PTY keeps it
-    /// for good. The keeper forgets the session without signalling its child and without sending
-    /// the master EOF, so the child keeps running under the caller. Echoed on success.
-    RelinquishPty = 0x00a3,
-    /// `{}` (`keeper-retire-v1`) -- the keeper exits 0 once the echo is written, and only when it
-    /// owns no session; otherwise `ERROR RETIRE_REFUSED` and nothing changes. A keeper that
-    /// accepted refuses every later spawn.
-    Retire = 0x00b0,
     /// `{code, message, offset?}`.
     Error = 0x00f0,
     /// The keeper is about to exit; the peer should reconnect after it is replaced.
@@ -228,8 +220,6 @@ impl Kind {
             0x00a0 => AcquirePty,
             0x00a1 => AcquirePtyAck,
             0x00a2 => ReleasePty,
-            0x00a3 => RelinquishPty,
-            0x00b0 => Retire,
             0x00f0 => Error,
             0x00f1 => Shutdown,
             _ => return None,
@@ -772,11 +762,21 @@ pub fn peer_credentials(fd: RawFd) -> Result<PeerCredentials, WireError> {
         if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
             return Err(WireError::Io(io::Error::last_os_error()));
         }
-        Ok(PeerCredentials {
-            uid,
-            gid,
-            pid: None,
-        })
+        // `LOCAL_PEERPID` names the process that connected (or, for a socketpair, created) the
+        // peer end. It is optional here: the uid check above is what admission needs.
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        let pid = (unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                &mut pid as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        } == 0)
+            .then_some(pid);
+        Ok(PeerCredentials { uid, gid, pid })
     }
     #[cfg(target_os = "linux")]
     {
@@ -935,5 +935,6 @@ mod tests {
         let creds = peer_credentials(sender.as_raw_fd()).expect("credentials");
         assert_eq!(creds.uid, unsafe { libc::getuid() });
         assert_eq!(creds.gid, unsafe { libc::getgid() });
+        assert_eq!(creds.pid, Some(unsafe { libc::getpid() }));
     }
 }

@@ -811,17 +811,6 @@ impl ChildReaper {
         self.stopping.load(Ordering::Acquire)
     }
 
-    /// Lets go of the child without signalling or waiting for it: it now belongs to the daemon that
-    /// adopted its PTY. With the handle gone, every teardown path finds no pid and leaves it alone.
-    fn relinquish(&self) {
-        let child = lock(&self.child).take();
-        self.stopping.store(true, Ordering::Release);
-        self.exited.store(true, Ordering::Release);
-        // Dropping the handle neither kills nor waits; the keeper simply stops being the parent
-        // that can collect it.
-        drop(child);
-    }
-
     /// Marks the session as exited without reaping: used by the pump's EOF arm, which then reaps
     /// through [`Self::reap_if_exited`].
     fn mark_exited(&self) {
@@ -1841,84 +1830,6 @@ impl Keeper {
         let gap = reclaim_pty(session_id, &session)?;
         *pty_holder = None;
         Ok(gap)
-    }
-
-    /// Gives the session's PTY to `holder` for good (`RELINQUISH_PTY`): the keeper forgets the
-    /// session without signalling its child and without writing EOF to the master, so the child keeps
-    /// running under the daemon that already reads it.
-    ///
-    /// Only the connection that acquired the PTY may relinquish it, so the keeper's pump is parked
-    /// and no keeper read is in flight. The registry entry, the epoch fence and the checkpoints go in
-    /// the same critical section `retire` uses, so a reused id still starts above this epoch.
-    pub fn relinquish_pty(&self, session_id: &str, holder: u64) -> KeeperResult<()> {
-        let session = self.session(session_id)?;
-        {
-            let _ownership = lock(&session.ownership);
-            if *lock(&session.pty_holder) != Some(holder) {
-                return Err(KeeperError::new(
-                    KeeperErrorCode::PtyHandoffRefused,
-                    format!("session {session_id}: connection {holder} does not hold the PTY"),
-                ));
-            }
-            let mut retired = lock(&self.retired);
-            let mut epochs = lock(&self.epochs);
-            {
-                // Cleared under the registry guard, as `retire` does, so a successor published
-                // under the same id cannot lose a checkpoint to this incarnation's removal.
-                let mut sessions = lock(&self.sessions);
-                match sessions.get(session_id) {
-                    Some(current) if Arc::ptr_eq(current, &session) => {
-                        lock(&self.checkpoints).forget_session(session_id);
-                        sessions.remove(session_id);
-                    }
-                    _ => {
-                        return Err(KeeperError::new(
-                            KeeperErrorCode::UnknownSession,
-                            format!(
-                                "session {session_id} was replaced before it could be relinquished"
-                            ),
-                        ));
-                    }
-                }
-            }
-            if let Some(newest) = epochs.newest(session_id) {
-                retired.record(session_id, newest);
-            }
-            epochs.forget(session_id);
-        }
-        // The child handle leaves first, so no later teardown (the pump's EOF arm, the session's
-        // own drop) can find a pid to signal. The writer is leaked rather than dropped: its drop
-        // writes a newline and VEOF to the master, which the adopted shell would read as EOF.
-        session.reaper.relinquish();
-        let writer = std::mem::replace(&mut *lock(&session.writer), Box::new(std::io::sink()));
-        std::mem::forget(writer);
-        session.output_wakers.notify();
-        session.interrupt_reader();
-        session.join_pump();
-        drop(session);
-        Ok(())
-    }
-
-    /// Accepts `RETIRE` only when the keeper owns no session and is creating none. From then on every
-    /// spawn is refused, so the registry stays empty until the process exits.
-    pub fn retire_if_empty(&self) -> KeeperResult<()> {
-        let admissions = lock(&self.admissions);
-        let sessions = lock(&self.sessions);
-        if !sessions.is_empty() || !admissions.is_empty() {
-            return Err(KeeperError::new(
-                KeeperErrorCode::RetireRefused,
-                format!(
-                    "the keeper still owns {} session(s); {} spawn admission key(s) are open",
-                    sessions.len(),
-                    admissions.len()
-                ),
-            ));
-        }
-        self.shutting_down.store(true, Ordering::SeqCst);
-        drop(sessions);
-        drop(admissions);
-        self.admission_done.notify_all();
-        Ok(())
     }
 
     /// Registers a live-output tap waker on `session_id` so the tap is woken immediately when the
@@ -4427,60 +4338,6 @@ mod tests {
             .acquire_pty("s1", 2, 9)
             .expect("the PTY can be acquired again");
         keeper.kill("s1").expect("kill");
-    }
-
-    /// A relinquished session leaves the keeper without its child being signalled, and only an empty
-    /// keeper accepts `RETIRE`.
-    #[cfg(unix)]
-    #[test]
-    fn a_relinquished_pty_keeps_its_child_and_only_an_empty_keeper_retires() {
-        let keeper = keeper();
-        let pid = keeper
-            .spawn(request("s1"))
-            .expect("spawn")
-            .pid
-            .expect("pid");
-        keeper.attach("s1", 2, 0).expect("attach");
-        assert_eq!(
-            keeper
-                .retire_if_empty()
-                .expect_err("a keeper that owns a session refuses to retire")
-                .code,
-            KeeperErrorCode::RetireRefused
-        );
-        assert_eq!(
-            keeper
-                .relinquish_pty("s1", 7)
-                .expect_err("only the acquiring connection may keep the PTY")
-                .code,
-            KeeperErrorCode::PtyHandoffRefused
-        );
-        let acquired = keeper.acquire_pty("s1", 2, 7).expect("acquire");
-        keeper.relinquish_pty("s1", 7).expect("relinquish");
-        assert_eq!(keeper.session_count(), 0, "the session left the registry");
-        assert_eq!(
-            unsafe { libc::kill(pid as libc::pid_t, 0) },
-            0,
-            "the child survived the relinquish"
-        );
-        let line = b"kept\n";
-        let fd = std::os::fd::AsRawFd::as_raw_fd(&acquired.master);
-        assert_eq!(
-            unsafe { libc::write(fd, line.as_ptr().cast(), line.len()) },
-            line.len() as isize,
-            "the master still takes input"
-        );
-        keeper.retire_if_empty().expect("an empty keeper retires");
-        assert_eq!(
-            keeper
-                .spawn(request("s2"))
-                .expect_err("no spawn after RETIRE")
-                .code,
-            KeeperErrorCode::ShuttingDown
-        );
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
-        let mut status = 0;
-        unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
     }
 
     #[test]

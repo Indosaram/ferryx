@@ -24,14 +24,12 @@
 //! into the plist would let the two disagree, and would point an isolated runtime's keeper at the
 //! user's socket.
 //!
-//! Nothing here loads, unloads, bootstraps or kicks a job, and nothing here spawns `launchctl`: it
-//! only renders, writes and deletes files, which launchd reads at the next login.
-//!
 //! The keeper binary lived in immutable `~/.ferryx/keeper/<version>/` generations outside the app
 //! bundle. This build no longer installs one: the daemon adopts a running keeper's PTYs at startup
-//! (`daemon::keeper_adopt`), and once that keeper accepted `RETIRE`, [`remove_retired_keeper`]
-//! deletes its plist and generations. The job rendering stays for the acceptance harness that still
-//! drives a real keeper under launchd.
+//! (`daemon::keeper_adopt`), and [`LaunchdKeeperJob`] then stops that keeper's job for good: it
+//! deletes the plist, runs `launchctl bootout`, waits for the keeper pid to exit, and only then
+//! deletes the generations. Nothing here bootstraps or kicks a job. The job rendering stays for the
+//! acceptance harness that still drives a real keeper under launchd.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -410,61 +408,12 @@ fn generations_in(root: &Path) -> Result<Vec<KeeperGeneration>, KeeperServiceErr
     Ok(found)
 }
 
-/// What deleting a retired keeper's files removed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RetiredKeeperFiles {
-    /// The LaunchAgent plist, when one was present.
-    pub plist: Option<PathBuf>,
-    /// The generation directories that were deleted, newest first.
-    pub generations: Vec<String>,
-}
-
-/// The keeper plist and install root this runtime may delete once its keeper retired.
+/// Deletes every keeper generation under `root`, newest first, and returns their versions.
 ///
-/// `None` for a dev or isolated runtime that names no keeper of its own: such a runtime must never
-/// delete the user's production keeper files. An isolated runtime that sets both
-/// [`PLIST_PATH_ENV`] and [`INSTALL_ROOT_ENV`] names its own fixture, so it gets those paths.
-pub fn retirement_paths(
-    dev_runtime: bool,
-    isolated_runtime: bool,
-    env: &dyn Fn(&str) -> Option<OsString>,
-) -> Option<(PathBuf, PathBuf)> {
-    let explicit = |key: &str| {
-        env(key)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
-    if dev_runtime || isolated_runtime {
-        return Some((explicit(PLIST_PATH_ENV)?, explicit(INSTALL_ROOT_ENV)?));
-    }
-    let service = keeper_service_for(false, false, env).ok()?;
-    let root =
-        default_keeper_install_root_for(env(INSTALL_ROOT_ENV).as_deref(), env("HOME").as_deref())?;
-    Some((service.plist_path, root))
-}
-
-/// Deletes a retired keeper's plist and every generation under `root`.
-///
-/// Call only after the keeper accepted `RETIRE`, which it does only while it owns no session, so no
-/// generation here can still hold one. Nothing is unloaded: the keeper already exited 0, which its
-/// `KeepAlive { SuccessfulExit = false }` job does not restart, and without the plist launchd does
-/// not load it at the next login. The plist goes first, so an interrupted removal can never leave a
-/// job programming a binary that was already deleted. Entries that are not generations (logs, lock
-/// files) are left alone.
-pub fn remove_retired_keeper(
-    plist: &Path,
-    root: &Path,
-) -> Result<RetiredKeeperFiles, KeeperServiceError> {
-    let mut removed = RetiredKeeperFiles::default();
-    match fs::remove_file(plist) {
-        Ok(()) => removed.plist = Some(plist.to_path_buf()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(KeeperServiceError::Remove {
-                detail: format!("cannot remove {}: {error}", plist.display()),
-            })
-        }
-    }
+/// Call only once the keeper process is gone, so no generation here can still be running. Entries
+/// that are not generations (logs, lock files) are left alone.
+pub fn remove_generations(root: &Path) -> Result<Vec<String>, KeeperServiceError> {
+    let mut removed = Vec::new();
     for generation in generations_in(root)? {
         let path = generation.dir();
         let gone = if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
@@ -475,9 +424,178 @@ pub fn remove_retired_keeper(
         gone.map_err(|error| KeeperServiceError::Remove {
             detail: format!("cannot remove generation {}: {error}", path.display()),
         })?;
-        removed.generations.push(generation.version);
+        removed.push(generation.version);
     }
     Ok(removed)
+}
+
+/// How long a booted-out keeper may take to exit. It has no SIGTERM handler, so it dies on the
+/// signal itself; this only bounds a process the kernel is slow to tear down.
+const KEEPER_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The keeper's launchd job, as [`crate::daemon::keeper_adopt::adopt_and_retire`] stops it: the
+/// plist is deleted first so nothing loads it at the next login, then `launchctl bootout` stops the
+/// job so `KeepAlive` cannot relaunch it. A bootout that fails puts the plist back.
+pub struct LaunchdKeeperJob {
+    label: String,
+    plist: PathBuf,
+    root: PathBuf,
+    uid: u32,
+    launchctl: Box<dyn generation::Launchctl + Send + Sync>,
+    saved_plist: std::sync::Mutex<Option<Vec<u8>>>,
+}
+
+impl LaunchdKeeperJob {
+    /// The production keeper job, or `None` for a dev or isolated runtime: only a production daemon
+    /// may stop a keeper, and it only ever addresses [`PLIST_LABEL`]. A QA or private label is never
+    /// stopped here, so a fixture's keeper keeps its sessions and is attached as before.
+    pub fn for_runtime(
+        dev_runtime: bool,
+        isolated_runtime: bool,
+        env: &dyn Fn(&str) -> Option<OsString>,
+    ) -> Option<Self> {
+        if dev_runtime || isolated_runtime {
+            return None;
+        }
+        let service = keeper_service_for(false, false, env).ok()?;
+        let root = default_keeper_install_root_for(
+            env(INSTALL_ROOT_ENV).as_deref(),
+            env("HOME").as_deref(),
+        )?;
+        Some(Self::new(PLIST_LABEL.to_string(), service.plist_path, root))
+    }
+
+    /// The job `label`, defined by `plist`, with generations under `root`.
+    pub fn new(label: String, plist: PathBuf, root: PathBuf) -> Self {
+        Self::with_launchctl(label, plist, root, Box::new(generation::SystemLaunchctl))
+    }
+
+    pub(crate) fn with_launchctl(
+        label: String,
+        plist: PathBuf,
+        root: PathBuf,
+        launchctl: Box<dyn generation::Launchctl + Send + Sync>,
+    ) -> Self {
+        Self {
+            label,
+            plist,
+            root,
+            // SAFETY: `getuid` takes no arguments and cannot fail.
+            uid: unsafe { libc::getuid() },
+            launchctl,
+            saved_plist: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn put_plist_back(&self) -> Result<(), String> {
+        let saved = self
+            .saved_plist
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        match saved {
+            Some(bytes) => fs::write(&self.plist, bytes)
+                .map_err(|error| format!("cannot restore {}: {error}", self.plist.display())),
+            None => Ok(()),
+        }
+    }
+}
+
+impl crate::daemon::keeper_adopt::KeeperRetirement for LaunchdKeeperJob {
+    fn job_pid(&self) -> Result<Option<u32>, String> {
+        match generation::print_job(self.launchctl.as_ref(), self.uid, &self.label) {
+            generation::JobState::Running { pid } => Ok(Some(pid)),
+            generation::JobState::NotRegistered | generation::JobState::RegisteredIdle => Ok(None),
+            generation::JobState::Unverifiable { detail } => Err(detail),
+        }
+    }
+
+    fn stop(&self) -> Result<(), String> {
+        match fs::read(&self.plist) {
+            Ok(bytes) => {
+                *self
+                    .saved_plist
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bytes);
+                fs::remove_file(&self.plist)
+                    .map_err(|error| format!("cannot remove {}: {error}", self.plist.display()))?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot read {}: {error}", self.plist.display())),
+        }
+        let target = format!("gui/{}/{}", self.uid, self.label);
+        let refusal = match self.launchctl.run(&["bootout", target.as_str()]) {
+            Ok(output) if output.success => return Ok(()),
+            Ok(output) => format!("launchctl bootout {target}: {}", output.stderr.trim()),
+            Err(error) => format!("launchctl bootout {target} could not run: {error}"),
+        };
+        // A bootout can report an error for a job it did remove; only a job that is still loaded
+        // counts as a failure.
+        if generation::print_job(self.launchctl.as_ref(), self.uid, &self.label)
+            == generation::JobState::NotRegistered
+        {
+            return Ok(());
+        }
+        match self.put_plist_back() {
+            Ok(()) => Err(refusal),
+            Err(restore) => Err(format!("{refusal}; {restore}")),
+        }
+    }
+
+    fn restore(&self) -> Result<(), String> {
+        self.put_plist_back()
+    }
+
+    fn wait_gone(&self, pid: u32) -> bool {
+        wait_for_exit(pid, KEEPER_EXIT_WAIT)
+    }
+
+    fn remove_generations(&self) -> Result<Vec<String>, String> {
+        remove_generations(&self.root).map_err(|error| error.to_string())
+    }
+}
+
+/// Waits for `pid` to exit, on the kernel's `EVFILT_PROC`/`NOTE_EXIT` event, for at most
+/// `budget`. `true` once the process is gone, including when it was gone before the call.
+pub fn wait_for_exit(pid: u32, budget: std::time::Duration) -> bool {
+    let Ok(ident) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `kqueue` takes no arguments; the descriptor is owned and closed below.
+    let queue = unsafe { libc::kqueue() };
+    if queue < 0 {
+        return false;
+    }
+    // SAFETY: `queue` was just returned by `kqueue` and nothing else owns it.
+    let queue = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(queue) };
+    let raw = std::os::fd::AsRawFd::as_raw_fd(&queue);
+    // SAFETY: an all-zero `kevent` is a valid value; the fields that matter are set below.
+    let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+    change.ident = ident as libc::uintptr_t;
+    change.filter = libc::EVFILT_PROC;
+    change.flags = libc::EV_ADD | libc::EV_ONESHOT;
+    change.fflags = libc::NOTE_EXIT;
+    // SAFETY: one valid change, no events requested, a valid queue descriptor.
+    let registered =
+        unsafe { libc::kevent(raw, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+    if registered < 0 {
+        // ESRCH: the pid no longer names a process, which is the state being waited for.
+        return io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    }
+    let timeout = libc::timespec {
+        tv_sec: budget.as_secs() as libc::time_t,
+        tv_nsec: budget.subsec_nanos() as libc::c_long,
+    };
+    // SAFETY: an all-zero `kevent` is a valid output buffer.
+    let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+    loop {
+        // SAFETY: room for one event, a valid timeout and a valid queue descriptor.
+        let ready = unsafe { libc::kevent(raw, std::ptr::null(), 0, &mut event, 1, &timeout) };
+        if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return ready > 0 && event.fflags & libc::NOTE_EXIT != 0;
+    }
 }
 
 #[cfg(test)]
@@ -785,64 +903,140 @@ mod tests {
     }
 
     #[test]
-    fn a_retired_keepers_plist_and_generations_are_deleted_and_nothing_else() {
+    fn a_retired_keepers_generations_are_deleted_and_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
-        let plist = dir
-            .path()
-            .join("LaunchAgents")
-            .join(format!("{PLIST_LABEL}.plist"));
-        fs::create_dir_all(plist.parent().unwrap()).unwrap();
-        fs::write(&plist, "<plist/>").unwrap();
         let root = dir.path().join("keeper");
         plant(&root, "2026.1101.1", b"old");
         plant(&root, "2026.1201.1", b"new");
         fs::write(root.join(".keeper-install.lock"), "").unwrap();
         fs::create_dir_all(root.join("logs")).unwrap();
 
-        let removed = remove_retired_keeper(&plist, &root).expect("remove the retired keeper");
+        let removed = remove_generations(&root).expect("remove the retired keeper");
 
-        assert_eq!(removed.plist.as_deref(), Some(plist.as_path()));
-        assert_eq!(removed.generations, vec!["2026.1201.1", "2026.1101.1"]);
-        assert!(!plist.exists(), "the LaunchAgent plist is gone");
+        assert_eq!(removed, vec!["2026.1201.1", "2026.1101.1"]);
         assert!(!root.join("2026.1101.1").exists() && !root.join("2026.1201.1").exists());
         assert!(
             root.join(".keeper-install.lock").exists() && root.join("logs").is_dir(),
             "entries that are not generations are left alone"
         );
-        let again = remove_retired_keeper(&plist, &root).expect("a second pass is a no-op");
-        assert_eq!(again, RetiredKeeperFiles::default());
+        assert!(remove_generations(&root).unwrap().is_empty(), "a second pass is a no-op");
+    }
+
+    /// A scripted `launchctl`: `print` answers from `prints` in order, `bootout` answers `bootout`.
+    struct ScriptedLaunchctl {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        prints: std::sync::Mutex<Vec<generation::LaunchctlOutput>>,
+        bootout: bool,
+    }
+
+    impl generation::Launchctl for ScriptedLaunchctl {
+        fn run(&self, args: &[&str]) -> io::Result<generation::LaunchctlOutput> {
+            self.calls.lock().unwrap().push(args.join(" "));
+            if args[0] == "print" {
+                let mut prints = self.prints.lock().unwrap();
+                return Ok(if prints.is_empty() {
+                    generation::LaunchctlOutput {
+                        success: false,
+                        stdout: String::new(),
+                        stderr: "Could not find service".into(),
+                    }
+                } else {
+                    prints.remove(0)
+                });
+            }
+            Ok(generation::LaunchctlOutput {
+                success: self.bootout,
+                stdout: String::new(),
+                stderr: if self.bootout { String::new() } else { "Operation not permitted".into() },
+            })
+        }
+    }
+
+    fn running(pid: u32) -> generation::LaunchctlOutput {
+        generation::LaunchctlOutput {
+            success: true,
+            stdout: format!("state = running\n\tpid = {pid}\n"),
+            stderr: String::new(),
+        }
+    }
+
+    fn scripted_job(
+        dir: &Path,
+        prints: Vec<generation::LaunchctlOutput>,
+        bootout: bool,
+    ) -> (LaunchdKeeperJob, std::sync::Arc<std::sync::Mutex<Vec<String>>>, PathBuf) {
+        let plist = dir.join(format!("{PLIST_LABEL}.plist"));
+        fs::write(&plist, "<plist/>").unwrap();
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let job = LaunchdKeeperJob::with_launchctl(
+            PLIST_LABEL.into(),
+            plist.clone(),
+            dir.join("keeper"),
+            Box::new(ScriptedLaunchctl {
+                calls: std::sync::Arc::clone(&calls),
+                prints: std::sync::Mutex::new(prints),
+                bootout,
+            }),
+        );
+        (job, calls, plist)
     }
 
     #[test]
-    fn only_a_production_runtime_or_a_fully_named_fixture_may_delete_keeper_files() {
-        let home = [("HOME", "/Users/someone")];
-        let (plist, root) =
-            retirement_paths(false, false, &env_of(&home)).expect("a production runtime");
+    fn stopping_the_job_deletes_the_plist_before_the_bootout() {
+        use crate::daemon::keeper_adopt::KeeperRetirement as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (job, calls, plist) = scripted_job(dir.path(), vec![running(4321)], true);
+        assert_eq!(job.job_pid(), Ok(Some(4321)));
+        job.stop().expect("the bootout succeeds");
+        assert!(!plist.exists(), "the plist is gone");
+        let uid = unsafe { libc::getuid() };
         assert_eq!(
-            plist,
-            PathBuf::from(format!(
-                "/Users/someone/Library/LaunchAgents/{PLIST_LABEL}.plist"
-            ))
+            calls.lock().unwrap().last().map(String::as_str),
+            Some(format!("bootout gui/{uid}/{PLIST_LABEL}").as_str())
         );
-        assert_eq!(root, PathBuf::from("/Users/someone/.ferryx/keeper"));
-        for (dev, isolated) in [(true, false), (false, true)] {
-            assert_eq!(
-                retirement_paths(dev, isolated, &env_of(&home)),
-                None,
-                "a dev or isolated runtime never deletes the user's keeper files"
-            );
-            assert_eq!(
-                retirement_paths(
-                    dev,
-                    isolated,
-                    &env_of(&[
-                        ("HOME", "/Users/someone"),
-                        (PLIST_PATH_ENV, "/qa/k.plist"),
-                        (INSTALL_ROOT_ENV, "/qa/keeper"),
-                    ])
-                ),
-                Some((PathBuf::from("/qa/k.plist"), PathBuf::from("/qa/keeper")))
-            );
+        // A keeper that then fails to exit gets its plist back.
+        job.restore().unwrap();
+        assert_eq!(fs::read_to_string(&plist).unwrap(), "<plist/>");
+    }
+
+    #[test]
+    fn a_refused_bootout_of_a_loaded_job_puts_the_plist_back() {
+        use crate::daemon::keeper_adopt::KeeperRetirement as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (job, _calls, plist) = scripted_job(dir.path(), vec![running(4321)], false);
+        let error = job.stop().expect_err("the job is still loaded");
+        assert!(error.contains("Operation not permitted"), "{error}");
+        assert_eq!(fs::read_to_string(&plist).unwrap(), "<plist/>");
+    }
+
+    #[test]
+    fn only_a_production_runtime_stops_a_keeper_and_only_the_production_label() {
+        let env = env_of(&[
+            ("HOME", "/Users/someone"),
+            (PLIST_PATH_ENV, "/qa/k.plist"),
+            (INSTALL_ROOT_ENV, "/qa/keeper"),
+        ]);
+        for (dev, isolated) in [(true, false), (false, true), (true, true)] {
+            assert!(LaunchdKeeperJob::for_runtime(dev, isolated, &env).is_none());
         }
+        let job = LaunchdKeeperJob::for_runtime(false, false, &env_of(&[("HOME", "/Users/someone")]))
+            .expect("a production runtime");
+        assert_eq!(job.label, PLIST_LABEL);
+        assert_eq!(
+            job.plist,
+            PathBuf::from(format!("/Users/someone/Library/LaunchAgents/{PLIST_LABEL}.plist"))
+        );
+        assert_eq!(job.root, PathBuf::from("/Users/someone/.ferryx/keeper"));
+    }
+
+    #[test]
+    fn an_exited_pid_is_reported_gone_by_its_exit_event() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        assert!(!wait_for_exit(pid, std::time::Duration::from_millis(50)), "still running");
+        child.kill().unwrap();
+        assert!(wait_for_exit(pid, std::time::Duration::from_secs(10)), "the exit is an event");
+        child.wait().unwrap();
+        assert!(wait_for_exit(pid, std::time::Duration::from_millis(1)), "a reaped pid is gone");
     }
 }
