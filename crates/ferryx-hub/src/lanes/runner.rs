@@ -100,23 +100,27 @@ impl LaneRunner {
             // A build lane waits while this machine already runs its limit of build lanes:
             // concurrent cargo builds starve every pane on the host. The slot is held until the
             // lane is `working`, so a concurrent drive counts it.
-            let cap = self.thresholds.build_lanes_max;
+            let cap = super::guard::effective_build_lanes_cap_live(self.thresholds.build_lanes_max);
             let _build_slot =
-                if cap > 0 && super::guard::lane_mentions_build(&title, &brief_path).await {
-                    let slot = super::guard::build_launch_slot().await;
-                    let working = super::guard::working_build_lanes(&self.pool, None).await?;
-                    if working >= cap {
-                        tracing::info!(
-                            lane = key,
-                            working,
-                            cap,
-                            "build lane stays queued at the build lane limit"
-                        );
-                        let reason = super::guard::build_lanes_full(key, working, cap);
-                        super::guard::set_queued_reason(&self.pool, key, Some(&reason)).await?;
-                        return Err(HubError::message(reason));
+                if let Some(cap) = cap {
+                    if super::guard::lane_mentions_build(&title, &brief_path).await {
+                        let slot = super::guard::build_launch_slot().await;
+                        let working = super::guard::working_build_lanes(&self.pool, None).await?;
+                        if working >= cap {
+                            tracing::info!(
+                                lane = key,
+                                working,
+                                cap,
+                                "build lane stays queued at the build lane limit"
+                            );
+                            let reason = super::guard::build_lanes_full(key, working, cap);
+                            super::guard::set_queued_reason(&self.pool, key, Some(&reason)).await?;
+                            return Err(HubError::message(reason));
+                        }
+                        Some(slot)
+                    } else {
+                        None
                     }
-                    Some(slot)
                 } else {
                     None
                 };

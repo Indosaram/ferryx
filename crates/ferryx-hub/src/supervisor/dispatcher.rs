@@ -952,18 +952,20 @@ impl Dispatcher {
         // slot is held until the claim moves this goal to `dispatching`, where it is counted.
         let mut build_slot = None;
         if binding.provider_session_id.is_none() && binding.host_id == self.local_host_id {
-            let cap = crate::lanes::guard::GuardThresholds::from_env().build_lanes_max;
-            if cap > 0 && self.names_build(&goal, dispatch).await? {
-                let slot = crate::lanes::guard::build_launch_slot().await;
-                let working =
-                    crate::lanes::guard::working_build_lanes(&self.pool, Some(&self.local_host_id))
-                        .await
-                        .map_err(|error| SupervisorError::Storage(error.to_string()))?;
-                if working >= cap {
-                    self.note_build_wait(&goal, working, cap).await?;
-                    return Ok(skipped(request_id, crate::lanes::guard::BUILD_LANES_FULL));
+            let configured = crate::lanes::guard::GuardThresholds::from_env().build_lanes_max;
+            if let Some(cap) = crate::lanes::guard::effective_build_lanes_cap_live(configured) {
+                if self.names_build(&goal, dispatch).await? {
+                    let slot = crate::lanes::guard::build_launch_slot().await;
+                    let working =
+                        crate::lanes::guard::working_build_lanes(&self.pool, Some(&self.local_host_id))
+                            .await
+                            .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+                    if working >= cap {
+                        self.note_build_wait(&goal, working, cap).await?;
+                        return Ok(skipped(request_id, crate::lanes::guard::BUILD_LANES_FULL));
+                    }
+                    build_slot = Some(slot);
                 }
-                build_slot = Some(slot);
             }
         }
         let claimed = match claim_dispatch(
