@@ -1,4 +1,15 @@
-import type { ReactNode } from "react";
+import {
+  forwardRef,
+  type ComponentPropsWithoutRef,
+  type ElementRef,
+  type HTMLAttributes,
+  type LabelHTMLAttributes,
+  type ReactNode,
+} from "react";
+
+import { cn } from "../../lib/cn";
+import { Button, type ButtonProps } from "../ui/button";
+import { SelectTrigger } from "../ui/select";
 
 export function SettingsHeading({
   icon,
@@ -69,3 +80,64 @@ export function SettingRow({
     </div>
   );
 }
+
+export const FieldSelectTrigger = forwardRef<
+  ElementRef<typeof SelectTrigger>,
+  ComponentPropsWithoutRef<typeof SelectTrigger>
+>(({ className, ...props }, ref) => (
+  <SelectTrigger
+    ref={ref}
+    className={cn("h-8 w-[180px] text-[11px]", className)}
+    {...props}
+  />
+));
+FieldSelectTrigger.displayName = "FieldSelectTrigger";
+
+export const MicroButton = forwardRef<HTMLButtonElement, ButtonProps>(
+  ({ className, size = "sm", ...props }, ref) => (
+    <Button
+      ref={ref}
+      size={size}
+      className={cn("h-7 px-2 text-[11px]", className)}
+      {...props}
+    />
+  ),
+);
+MicroButton.displayName = "MicroButton";
+
+export const FieldLabel = forwardRef<
+  HTMLLabelElement,
+  LabelHTMLAttributes<HTMLLabelElement>
+>(({ className, ...props }, ref) => (
+  <label
+    ref={ref}
+    className={cn("text-[12px] font-medium text-foreground", className)}
+    {...props}
+  />
+));
+FieldLabel.displayName = "FieldLabel";
+
+export const AlertText = forwardRef<
+  HTMLParagraphElement,
+  HTMLAttributes<HTMLParagraphElement>
+>(({ className, role = "alert", ...props }, ref) => (
+  <p
+    ref={ref}
+    role={role}
+    className={cn("text-[11px] text-destructive", className)}
+    {...props}
+  />
+));
+AlertText.displayName = "AlertText";
+
+export const SubsectionHeading = forwardRef<
+  HTMLHeadingElement,
+  HTMLAttributes<HTMLHeadingElement>
+>(({ className, ...props }, ref) => (
+  <h4
+    ref={ref}
+    className={cn("text-[12px] font-semibold text-foreground", className)}
+    {...props}
+  />
+));
+SubsectionHeading.displayName = "SubsectionHeading";

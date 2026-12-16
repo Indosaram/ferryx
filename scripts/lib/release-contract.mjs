@@ -101,6 +101,30 @@ export const KIND_DEFINITIONS = Object.freeze({
     stableAlias: "ferryx-cli-darwin-arm64.tar.gz",
     allowedExtensions: ["ferryx-cli-darwin-arm64.tar.gz"],
   },
+  // The daemon for SSH targets on the platforms no desktop build covers. Each is one
+  // self-contained binary built without `remote-desktop`, so there is no FFmpeg bundle beside it.
+  "cli-linux-arm64": {
+    permittedHost: "omaki",
+    isUpdater: false,
+    expectedTargets: [],
+    stableAlias: "ferryx-cli-linux-arm64",
+    allowedExtensions: ["ferryx-cli-linux-arm64"],
+  },
+  // Intel Macs: the one x86_64 macOS artifact (AGENTS.md "macOS Is arm64 Only").
+  "cli-darwin-amd64": {
+    permittedHost: "macbook",
+    isUpdater: false,
+    expectedTargets: [],
+    stableAlias: "ferryx-cli-darwin-amd64",
+    allowedExtensions: ["ferryx-cli-darwin-amd64"],
+  },
+  "cli-windows-amd64": {
+    permittedHost: "maho-win",
+    isUpdater: false,
+    expectedTargets: [],
+    stableAlias: "ferryx-cli-windows-amd64.exe",
+    allowedExtensions: ["ferryx-cli-windows-amd64.exe"],
+  },
   // The remote-desktop client: remote hosts need it to drive a GUI over the paired tunnel.
   "rd-client-linux-amd64": {
     permittedHost: "omaki",
@@ -483,6 +507,9 @@ export function requiredKinds(plan) {
     "cli-bundle-linux-amd64",
     "cli-darwin-arm64",
     "cli-bundle-darwin-arm64",
+    "cli-linux-arm64",
+    "cli-darwin-amd64",
+    "cli-windows-amd64",
     "rd-client-linux-amd64",
     "rd-client-darwin-arm64",
     "rd-client-windows-amd64",

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Fingerprint, ShieldAlert } from "lucide-react";
 
-import { Button } from "../../ui/button";
+import { AlertText, MicroButton } from "../primitives";
 import {
   approveVaultDeviceJoin,
   extractVaultError,
@@ -89,18 +89,17 @@ export function VaultDevicesSection() {
         <div data-testid="vault-devices-unloaded" className="flex items-start gap-2 text-[11px] text-destructive">
           <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
           <div className="min-w-0">
-            {error ? <p role="alert" className="break-words">{error}</p> : <p>Reading paired devices...</p>}
+            {error ? <AlertText className="break-words">{error}</AlertText> : <p>Reading paired devices...</p>}
             {error ? (
-              <Button
+              <MicroButton
                 type="button"
                 variant="outline"
-                size="sm"
                 onClick={load}
                 data-testid="vault-devices-retry"
-                className="mt-1 h-7 px-2 text-[11px]"
+                className="mt-1"
               >
                 Try again
-              </Button>
+              </MicroButton>
             ) : null}
           </div>
         </div>
@@ -146,19 +145,18 @@ export function VaultDevicesSection() {
                 <span>Codes match on both screens</span>
               </label>
               <div className="mt-2 flex justify-end">
-                <Button
+                <MicroButton
                   type="button"
-                  size="sm"
                   disabled={
                     sasConfirmed[join.deviceId] !== true ||
                     !(typedSas[join.deviceId] ?? "").trim()
                   }
                   onClick={() => approveJoin(join.deviceId)}
                   data-testid="vault-join-approve"
-                  className="h-7 px-3 text-[11px]"
+                  className="px-3"
                 >
                   Approve device
-                </Button>
+                </MicroButton>
               </div>
             </div>
           ))}
@@ -178,16 +176,14 @@ export function VaultDevicesSection() {
                   <div className="truncate font-medium">{device.name ?? device.deviceId}</div>
                   <div className="truncate font-mono text-muted-foreground">{device.deviceId}</div>
                 </div>
-                <Button
+                <MicroButton
                   type="button"
                   variant="outline"
-                  size="sm"
                   onClick={() => remove(device.deviceId)}
                   data-testid="vault-device-remove"
-                  className="h-7 px-2 text-[11px]"
                 >
                   Remove
-                </Button>
+                </MicroButton>
               </div>
             ))
           )}
@@ -200,10 +196,10 @@ export function VaultDevicesSection() {
         </p>
       ) : null}
       {loaded && error ? (
-        <p role="alert" className="flex items-start gap-1.5 text-[11px] text-destructive">
+        <AlertText className="flex items-start gap-1.5">
           <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
           {error}
-        </p>
+        </AlertText>
       ) : null}
     </div>
   );

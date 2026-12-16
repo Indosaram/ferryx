@@ -247,6 +247,482 @@ fn pixels_to_wheel_units(pixels: f32) -> i32 {
     }
 }
 
+/// Fractional wheel-unit accumulator for Win32 `SendInput` scroll injection.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct WindowsWheelRemainder {
+    vertical: f32,
+    horizontal: f32,
+}
+
+impl WindowsWheelRemainder {
+    pub fn reset(&mut self) {
+        self.vertical = 0.0;
+        self.horizontal = 0.0;
+    }
+
+    /// Converts wire scroll deltas (+dy down, +dx right) to Win32 `SendInput`
+    /// wheel data `(vertical, horizontal)`.
+    ///
+    /// - `discrete == true`: emits exact non-zero multiples of `WHEEL_DELTA`
+    ///   (120) so discrete mouse wheel notches are never dropped by Win32 /
+    ///   Electron apps that discard sub-120 values.
+    /// - `discrete == false`: accumulates fractional wheel units across pixel /
+    ///   trackpad events so slow scrolls never stall.
+    pub fn convert(
+        &mut self,
+        scroll_dx: f32,
+        scroll_dy: f32,
+        discrete: bool,
+        host_reversed: bool,
+    ) -> (i32, i32) {
+        let sign = if host_reversed { -1.0 } else { 1.0 };
+        let vertical_pixels = -scroll_dy * sign;
+        let horizontal_pixels = scroll_dx * sign;
+        if discrete {
+            (
+                discrete_wheel_units(vertical_pixels),
+                discrete_wheel_units(horizontal_pixels),
+            )
+        } else {
+            (
+                accumulate_pixel_wheel(&mut self.vertical, vertical_pixels),
+                accumulate_pixel_wheel(&mut self.horizontal, horizontal_pixels),
+            )
+        }
+    }
+}
+
+fn discrete_wheel_units(pixels: f32) -> i32 {
+    if !pixels.is_finite() || pixels == 0.0 {
+        return 0;
+    }
+    let notches = (pixels / PIXELS_PER_WHEEL_NOTCH).round() as i32;
+    let notches = if notches == 0 {
+        pixels.signum() as i32
+    } else {
+        notches
+    };
+    let max_notches = i32::from(i16::MAX) / 120;
+    notches.clamp(-max_notches, max_notches) * 120
+}
+
+fn accumulate_pixel_wheel(remainder: &mut f32, pixels: f32) -> i32 {
+    if !pixels.is_finite() || pixels == 0.0 {
+        return 0;
+    }
+    let total = (*remainder + pixels * WHEEL_DELTA / PIXELS_PER_WHEEL_NOTCH)
+        .clamp(-(i16::MAX as f32), i16::MAX as f32);
+    let whole = total.trunc();
+    *remainder = total - whole;
+    whole as i32
+}
+
+/// One element of an atomic Win32 `SendInput` batch for Unicode text injection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsUnicodeStep {
+    ModifierRelease(u16),
+    ModifierPress(u16),
+    UnicodeDown(u16),
+    UnicodeUp(u16),
+}
+
+fn is_non_shift_modifier_key(key_code: u16) -> bool {
+    matches!(key_code, 54 | 55 | 58 | 59 | 61 | 62)
+}
+
+/// Encodes a UTF-8 string into one atomic Win32 `SendInput` sequence, releasing
+/// any held non-Shift modifiers (`Ctrl`/`Alt`/`Win`) around the batch and
+/// ordering UTF-16 surrogate pairs as `[high_down, low_down, high_up, low_up]`.
+pub fn build_windows_unicode_text_steps(
+    text: &str,
+    held_modifier_keys: &[u16],
+) -> Vec<WindowsUnicodeStep> {
+    let mut unicode_steps = Vec::new();
+    let mut buf = [0_u16; 2];
+    for ch in text.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        let encoded = ch.encode_utf16(&mut buf);
+        if encoded.len() == 2 {
+            unicode_steps.push(WindowsUnicodeStep::UnicodeDown(encoded[0]));
+            unicode_steps.push(WindowsUnicodeStep::UnicodeDown(encoded[1]));
+            unicode_steps.push(WindowsUnicodeStep::UnicodeUp(encoded[0]));
+            unicode_steps.push(WindowsUnicodeStep::UnicodeUp(encoded[1]));
+        } else {
+            unicode_steps.push(WindowsUnicodeStep::UnicodeDown(encoded[0]));
+            unicode_steps.push(WindowsUnicodeStep::UnicodeUp(encoded[0]));
+        }
+    }
+    wrap_with_non_shift_modifiers(unicode_steps, held_modifier_keys)
+}
+
+/// Buffers UTF-16 high surrogates and returns an atomic `SendInput` sequence
+/// once a BMP code unit or matching low surrogate arrives.
+pub fn build_windows_unicode_char_steps(
+    pending_surrogate: &mut Option<u16>,
+    code_unit: u16,
+    held_modifier_keys: &[u16],
+) -> Vec<WindowsUnicodeStep> {
+    let unicode_steps = if (0xD800..=0xDBFF).contains(&code_unit) {
+        *pending_surrogate = Some(code_unit);
+        return Vec::new();
+    } else if (0xDC00..=0xDFFF).contains(&code_unit) {
+        let Some(high) = pending_surrogate.take() else {
+            return Vec::new();
+        };
+        vec![
+            WindowsUnicodeStep::UnicodeDown(high),
+            WindowsUnicodeStep::UnicodeDown(code_unit),
+            WindowsUnicodeStep::UnicodeUp(high),
+            WindowsUnicodeStep::UnicodeUp(code_unit),
+        ]
+    } else {
+        *pending_surrogate = None;
+        if code_unit == 0 {
+            return Vec::new();
+        }
+        vec![
+            WindowsUnicodeStep::UnicodeDown(code_unit),
+            WindowsUnicodeStep::UnicodeUp(code_unit),
+        ]
+    };
+    wrap_with_non_shift_modifiers(unicode_steps, held_modifier_keys)
+}
+
+fn wrap_with_non_shift_modifiers(
+    unicode_steps: Vec<WindowsUnicodeStep>,
+    held_modifier_keys: &[u16],
+) -> Vec<WindowsUnicodeStep> {
+    if unicode_steps.is_empty() {
+        return Vec::new();
+    }
+    let non_shift: Vec<u16> = held_modifier_keys
+        .iter()
+        .copied()
+        .filter(|&k| is_non_shift_modifier_key(k))
+        .collect();
+    let mut steps = Vec::with_capacity(unicode_steps.len() + non_shift.len() * 2);
+    for &key in &non_shift {
+        steps.push(WindowsUnicodeStep::ModifierRelease(key));
+    }
+    steps.extend(unicode_steps);
+    for &key in non_shift.iter().rev() {
+        steps.push(WindowsUnicodeStep::ModifierPress(key));
+    }
+    steps
+}
+
+/// Maximum decoded RGBA byte count accepted when converting Win32 DIB <-> PNG.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub const MAX_DIB_DECODED_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn read_le_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(
+        bytes.get(offset..offset + 2)?.try_into().ok()?,
+    ))
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn read_le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        bytes.get(offset..offset + 4)?.try_into().ok()?,
+    ))
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn read_le_i32(bytes: &[u8], offset: usize) -> Option<i32> {
+    Some(i32::from_le_bytes(
+        bytes.get(offset..offset + 4)?.try_into().ok()?,
+    ))
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn extract_bitfield_channel(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max_val = mask >> shift;
+    if max_val == 0 {
+        return 0;
+    }
+    let raw = (pixel & mask) >> shift;
+    if max_val == 255 {
+        raw as u8
+    } else {
+        ((u64::from(raw) * 255 + u64::from(max_val) / 2) / u64::from(max_val)).min(255) as u8
+    }
+}
+
+/// Converts a Win32 `CF_DIB` (`BITMAPINFOHEADER`) or `CF_DIBV5` (`BITMAPV5HEADER`)
+/// buffer (24-bit BGR or 32-bit BGRA/`BI_BITFIELDS`, bottom-up or top-down) into
+/// a lossless PNG byte buffer.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub fn dib_to_png(dib: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io;
+    let invalid = |msg: &'static str| io::Error::new(io::ErrorKind::InvalidData, msg);
+
+    if dib.len() < 40 {
+        return Err(invalid("DIB header too small"));
+    }
+    let header_size = read_le_u32(dib, 0).ok_or_else(|| invalid("DIB size"))? as usize;
+    if header_size < 40 || header_size > dib.len() {
+        return Err(invalid("invalid DIB header size"));
+    }
+    let raw_width = read_le_i32(dib, 4).ok_or_else(|| invalid("DIB width"))?;
+    let raw_height = read_le_i32(dib, 8).ok_or_else(|| invalid("DIB height"))?;
+    let planes = read_le_u16(dib, 12).ok_or_else(|| invalid("DIB planes"))?;
+    let bit_count = read_le_u16(dib, 14).ok_or_else(|| invalid("DIB bit count"))?;
+    let compression = read_le_u32(dib, 16).ok_or_else(|| invalid("DIB compression"))?;
+    let clr_used = read_le_u32(dib, 32).ok_or_else(|| invalid("DIB clr_used"))? as usize;
+
+    if raw_width <= 0 || raw_height == 0 || raw_height == i32::MIN || planes != 1 {
+        return Err(invalid("unsupported DIB dimensions or planes"));
+    }
+    let width = raw_width as usize;
+    let height = raw_height.unsigned_abs() as usize;
+    let bottom_up = raw_height > 0;
+
+    let decoded_rgba_bytes = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| invalid("DIB dimensions overflow"))?;
+    if decoded_rgba_bytes > MAX_DIB_DECODED_BYTES {
+        return Err(invalid("DIB decoded size exceeds limit"));
+    }
+
+    const BI_RGB: u32 = 0;
+    const BI_BITFIELDS: u32 = 3;
+
+    let (pixel_offset, bitfields) = match (bit_count, compression) {
+        (24, BI_RGB) | (32, BI_RGB) => {
+            let offset = header_size
+                .checked_add(clr_used.saturating_mul(4))
+                .ok_or_else(|| invalid("DIB offset overflow"))?;
+            (offset, None)
+        }
+        (32, BI_BITFIELDS) => {
+            let (masks_offset, extra_mask_bytes, alpha_mask) = if header_size == 40 {
+                (40usize, 12usize, 0u32)
+            } else if header_size >= 52 {
+                let alpha = if header_size >= 56 {
+                    read_le_u32(dib, 52).unwrap_or(0)
+                } else {
+                    0
+                };
+                (40usize, 0usize, alpha)
+            } else {
+                return Err(invalid("invalid BI_BITFIELDS header size"));
+            };
+            let red = read_le_u32(dib, masks_offset).ok_or_else(|| invalid("DIB red mask"))?;
+            let green =
+                read_le_u32(dib, masks_offset + 4).ok_or_else(|| invalid("DIB green mask"))?;
+            let blue =
+                read_le_u32(dib, masks_offset + 8).ok_or_else(|| invalid("DIB blue mask"))?;
+            let offset = header_size
+                .checked_add(extra_mask_bytes)
+                .and_then(|o| o.checked_add(clr_used.saturating_mul(4)))
+                .ok_or_else(|| invalid("DIB offset overflow"))?;
+            (offset, Some((red, green, blue, alpha_mask)))
+        }
+        _ => return Err(invalid("unsupported DIB bit depth or compression")),
+    };
+
+    let row_stride = ((width
+        .checked_mul(usize::from(bit_count))
+        .and_then(|bits| bits.checked_add(31))
+        .ok_or_else(|| invalid("DIB stride overflow"))?)
+        / 32)
+        * 4;
+    let pixel_bytes = row_stride
+        .checked_mul(height)
+        .ok_or_else(|| invalid("DIB pixel size overflow"))?;
+    let pixels = dib
+        .get(pixel_offset..pixel_offset.saturating_add(pixel_bytes))
+        .ok_or_else(|| invalid("DIB pixel buffer truncated"))?;
+
+    let mut png_bytes = Vec::new();
+    match (bit_count, bitfields) {
+        (24, None) => {
+            let mut rgb = vec![0_u8; width * height * 3];
+            for dst_y in 0..height {
+                let src_y = if bottom_up { height - 1 - dst_y } else { dst_y };
+                let src_row = &pixels[src_y * row_stride..src_y * row_stride + width * 3];
+                let dst_row = &mut rgb[dst_y * width * 3..(dst_y + 1) * width * 3];
+                for (src_px, dst_px) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(3)) {
+                    dst_px[0] = src_px[2];
+                    dst_px[1] = src_px[1];
+                    dst_px[2] = src_px[0];
+                }
+            }
+            let mut encoder = png::Encoder::new(&mut png_bytes, width as u32, height as u32);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().map_err(io::Error::other)?;
+            writer.write_image_data(&rgb).map_err(io::Error::other)?;
+        }
+        (32, None) => {
+            let mut rgba = vec![0_u8; width * height * 4];
+            let mut any_alpha = false;
+            for dst_y in 0..height {
+                let src_y = if bottom_up { height - 1 - dst_y } else { dst_y };
+                let src_row = &pixels[src_y * row_stride..src_y * row_stride + width * 4];
+                let dst_row = &mut rgba[dst_y * width * 4..(dst_y + 1) * width * 4];
+                for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    dst_px[0] = src_px[2];
+                    dst_px[1] = src_px[1];
+                    dst_px[2] = src_px[0];
+                    dst_px[3] = src_px[3];
+                    any_alpha |= src_px[3] != 0;
+                }
+            }
+            let mut encoder = png::Encoder::new(&mut png_bytes, width as u32, height as u32);
+            encoder.set_depth(png::BitDepth::Eight);
+            if any_alpha {
+                encoder.set_color(png::ColorType::Rgba);
+                let mut writer = encoder.write_header().map_err(io::Error::other)?;
+                writer.write_image_data(&rgba).map_err(io::Error::other)?;
+            } else {
+                // Win32 GDI 32-bit BI_RGB often leaves the 4th byte zeroed for opaque BGRX.
+                let mut rgb = Vec::with_capacity(width * height * 3);
+                for px in rgba.chunks_exact(4) {
+                    rgb.extend_from_slice(&px[..3]);
+                }
+                encoder.set_color(png::ColorType::Rgb);
+                let mut writer = encoder.write_header().map_err(io::Error::other)?;
+                writer.write_image_data(&rgb).map_err(io::Error::other)?;
+            }
+        }
+        (32, Some((r_mask, g_mask, b_mask, a_mask))) => {
+            let mut rgba = vec![0_u8; width * height * 4];
+            let mut any_alpha = false;
+            for dst_y in 0..height {
+                let src_y = if bottom_up { height - 1 - dst_y } else { dst_y };
+                let src_row = &pixels[src_y * row_stride..src_y * row_stride + width * 4];
+                let dst_row = &mut rgba[dst_y * width * 4..(dst_y + 1) * width * 4];
+                for (src_px, dst_px) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    let word = u32::from_le_bytes([src_px[0], src_px[1], src_px[2], src_px[3]]);
+                    dst_px[0] = extract_bitfield_channel(word, r_mask);
+                    dst_px[1] = extract_bitfield_channel(word, g_mask);
+                    dst_px[2] = extract_bitfield_channel(word, b_mask);
+                    let alpha = if a_mask != 0 {
+                        extract_bitfield_channel(word, a_mask)
+                    } else {
+                        0
+                    };
+                    dst_px[3] = alpha;
+                    any_alpha |= alpha != 0;
+                }
+            }
+            let mut encoder = png::Encoder::new(&mut png_bytes, width as u32, height as u32);
+            encoder.set_depth(png::BitDepth::Eight);
+            if a_mask != 0 && any_alpha {
+                encoder.set_color(png::ColorType::Rgba);
+                let mut writer = encoder.write_header().map_err(io::Error::other)?;
+                writer.write_image_data(&rgba).map_err(io::Error::other)?;
+            } else {
+                let mut rgb = Vec::with_capacity(width * height * 3);
+                for px in rgba.chunks_exact(4) {
+                    rgb.extend_from_slice(&px[..3]);
+                }
+                encoder.set_color(png::ColorType::Rgb);
+                let mut writer = encoder.write_header().map_err(io::Error::other)?;
+                writer.write_image_data(&rgb).map_err(io::Error::other)?;
+            }
+        }
+        _ => return Err(invalid("unsupported DIB format")),
+    }
+
+    if png_bytes.len() > crate::clipboard_image::LIMIT {
+        return Err(invalid("converted PNG exceeds clipboard limit"));
+    }
+    Ok(png_bytes)
+}
+
+/// Converts a validated PNG image into a bottom-up 32-bit BGRA Win32 `CF_DIB`
+/// (`BITMAPINFOHEADER` + pixel data) buffer for apps that do not read `"PNG"`.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub fn png_to_dib(png_bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io;
+    let mut decoder = png::Decoder::new(io::Cursor::new(png_bytes));
+    decoder.set_limits(png::Limits {
+        bytes: MAX_DIB_DECODED_BYTES,
+    });
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().map_err(io::Error::other)?;
+    let size = reader.output_buffer_size();
+    if size > MAX_DIB_DECODED_BYTES {
+        return Err(io::Error::other("PNG decoded size exceeds limit"));
+    }
+    let mut raw = vec![0_u8; size];
+    let info = reader.next_frame(&mut raw).map_err(io::Error::other)?;
+    let width = info.width as usize;
+    let height = info.height as usize;
+    let pixel_bytes = width
+        .checked_mul(height)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| io::Error::other("DIB dimensions overflow"))?;
+    if width == 0 || height == 0 || pixel_bytes > MAX_DIB_DECODED_BYTES {
+        return Err(io::Error::other("invalid PNG dimensions for DIB"));
+    }
+
+    let mut dib = Vec::with_capacity(40 + pixel_bytes);
+    dib.extend_from_slice(&40_u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&(width as i32).to_le_bytes()); // biWidth
+    dib.extend_from_slice(&(height as i32).to_le_bytes()); // biHeight (positive = bottom-up)
+    dib.extend_from_slice(&1_u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32_u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0_u32.to_le_bytes()); // biCompression = BI_RGB
+    dib.extend_from_slice(&(pixel_bytes as u32).to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0_i32.to_le_bytes()); // biXPelsPerMeter
+    dib.extend_from_slice(&0_i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0_u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0_u32.to_le_bytes()); // biClrImportant
+
+    let src = &raw[..info.buffer_size()];
+    match info.color_type {
+        png::ColorType::Rgba => {
+            let stride = width * 4;
+            for src_y in (0..height).rev() {
+                let row = &src[src_y * stride..(src_y + 1) * stride];
+                for px in row.chunks_exact(4) {
+                    dib.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                }
+            }
+        }
+        png::ColorType::Rgb => {
+            let stride = width * 3;
+            for src_y in (0..height).rev() {
+                let row = &src[src_y * stride..(src_y + 1) * stride];
+                for px in row.chunks_exact(3) {
+                    dib.extend_from_slice(&[px[2], px[1], px[0], 0xFF]);
+                }
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let stride = width * 2;
+            for src_y in (0..height).rev() {
+                let row = &src[src_y * stride..(src_y + 1) * stride];
+                for px in row.chunks_exact(2) {
+                    dib.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+                }
+            }
+        }
+        png::ColorType::Grayscale => {
+            for src_y in (0..height).rev() {
+                let row = &src[src_y * width..(src_y + 1) * width];
+                for &g in row {
+                    dib.extend_from_slice(&[g, g, g, 0xFF]);
+                }
+            }
+        }
+        _ => return Err(io::Error::other("unsupported PNG color type for DIB")),
+    }
+    Ok(dib)
+}
+
 /// Stable FNV-1a clipboard hash used for content-level dedup.
 pub fn clipboard_content_hash(text: &str) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
@@ -608,6 +1084,165 @@ mod tests {
         // Huge deltas saturate instead of wrapping the 16-bit wheel delta.
         assert_eq!(wheel_data_from_scroll(0.0, 1.0e6, false), (-32767, 0));
         assert_eq!(wheel_data_from_scroll(-1.0e6, 0.0, false), (0, -32767));
+    }
+
+    #[test]
+    fn windows_wheel_discrete_emits_exact_120_multiples_and_pixel_accumulates() {
+        let mut wheel = WindowsWheelRemainder::default();
+        // Discrete wheel always emits exact ±120 multiples (even for small ticks like 5..14px).
+        assert_eq!(wheel.convert(0.0, 100.0, true, false), (-120, 0));
+        assert_eq!(wheel.convert(0.0, 120.0, true, false), (-120, 0));
+        assert_eq!(wheel.convert(0.0, 8.0, true, false), (-120, 0));
+        assert_eq!(wheel.convert(0.0, -5.0, true, false), (120, 0));
+        assert_eq!(wheel.convert(10.0, 0.0, true, false), (0, 120));
+        assert_eq!(wheel.convert(0.0, 240.0, true, false), (-240, 0));
+        // Saturation stays an exact multiple of 120 and fits in i16.
+        let (sat_v, _) = wheel.convert(0.0, 1.0e6, true, false);
+        assert_eq!(sat_v % 120, 0);
+        assert!(sat_v < 0 && sat_v >= i32::from(i16::MIN));
+
+        // Pixel scrolling accumulates sub-unit remainders cleanly without stalling.
+        assert_eq!(wheel.convert(0.0, 0.5, false, false), (0, 0)); // -0.6 carried
+        assert_eq!(wheel.convert(0.0, 0.5, false, false), (-1, 0)); // -1.2 -> -1, -0.2 carried
+        let sum: i32 = (0..10)
+            .map(|_| wheel.convert(0.0, 1.0, false, false).0)
+            .sum();
+        assert_eq!(sum, -12);
+        wheel.reset();
+        assert_eq!(wheel.convert(0.0, 0.5, false, false), (0, 0));
+    }
+
+    #[test]
+    fn windows_unicode_steps_group_surrogates_and_temporarily_release_non_shift_modifiers() {
+        use WindowsUnicodeStep::*;
+        // Held: LShift (56), LCtrl (59), RAlt (61). Shift stays held; Ctrl & Alt are released/restored.
+        let held = [56_u16, 59, 61];
+        let steps = build_windows_unicode_text_steps("한🚀", &held);
+        assert_eq!(
+            steps,
+            vec![
+                ModifierRelease(59),
+                ModifierRelease(61),
+                UnicodeDown(0xD55C),
+                UnicodeUp(0xD55C),
+                UnicodeDown(0xD83D),
+                UnicodeDown(0xDE80),
+                UnicodeUp(0xD83D),
+                UnicodeUp(0xDE80),
+                ModifierPress(61),
+                ModifierPress(59),
+            ]
+        );
+
+        let mut pending = None;
+        assert!(build_windows_unicode_char_steps(&mut pending, 0xD83D, &held).is_empty());
+        assert_eq!(
+            build_windows_unicode_char_steps(&mut pending, 0xDE80, &held),
+            vec![
+                ModifierRelease(59),
+                ModifierRelease(61),
+                UnicodeDown(0xD83D),
+                UnicodeDown(0xDE80),
+                UnicodeUp(0xD83D),
+                UnicodeUp(0xDE80),
+                ModifierPress(61),
+                ModifierPress(59),
+            ]
+        );
+        // Unpaired low surrogate is ignored cleanly.
+        assert!(build_windows_unicode_char_steps(&mut pending, 0xDE80, &held).is_empty());
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn cf_dib_and_png_round_trip_for_32bpp_24bpp_and_dibv5_bitfields() {
+        // 2x2 RGBA PNG -> CF_DIB -> PNG preserves dimensions and pixel values.
+        let mut src_png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut src_png, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            // Top row: red (opaque), green (half alpha); Bottom row: blue (opaque), white (opaque)
+            writer
+                .write_image_data(&[
+                    255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 255, 255, 255, 255,
+                ])
+                .unwrap();
+        }
+        let dib = png_to_dib(&src_png).unwrap();
+        assert_eq!(read_le_u32(&dib, 0), Some(40));
+        assert_eq!(read_le_i32(&dib, 4), Some(2));
+        assert_eq!(read_le_i32(&dib, 8), Some(2));
+        assert_eq!(read_le_u16(&dib, 14), Some(32));
+
+        let roundtripped = dib_to_png(&dib).unwrap();
+        crate::clipboard_image::validate_png(&roundtripped).unwrap();
+        let decoder = png::Decoder::new(std::io::Cursor::new(&roundtripped));
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!((info.width, info.height), (2, 2));
+        assert_eq!(
+            &buf[..info.buffer_size()],
+            &[255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 255, 255, 255, 255]
+        );
+
+        // 24bpp 1x1 bottom-up BGR with row padding to 4 bytes.
+        let mut dib24 = vec![0_u8; 40 + 4];
+        dib24[0..4].copy_from_slice(&40_u32.to_le_bytes());
+        dib24[4..8].copy_from_slice(&1_i32.to_le_bytes());
+        dib24[8..12].copy_from_slice(&1_i32.to_le_bytes());
+        dib24[12..14].copy_from_slice(&1_u16.to_le_bytes());
+        dib24[14..16].copy_from_slice(&24_u16.to_le_bytes());
+        dib24[40..43].copy_from_slice(&[0x33, 0x22, 0x11]); // B=0x33, G=0x22, R=0x11
+        let png24 = dib_to_png(&dib24).unwrap();
+        let mut reader24 = png::Decoder::new(std::io::Cursor::new(&png24))
+            .read_info()
+            .unwrap();
+        let mut buf24 = vec![0; reader24.output_buffer_size()];
+        let info24 = reader24.next_frame(&mut buf24).unwrap();
+        assert_eq!(info24.color_type, png::ColorType::Rgb);
+        assert_eq!(&buf24[..3], &[0x11, 0x22, 0x33]);
+
+        // CF_DIBV5 (124-byte header) top-down (-1 height) with BI_BITFIELDS (3).
+        let mut dibv5 = vec![0_u8; 124 + 4];
+        dibv5[0..4].copy_from_slice(&124_u32.to_le_bytes());
+        dibv5[4..8].copy_from_slice(&1_i32.to_le_bytes());
+        dibv5[8..12].copy_from_slice(&(-1_i32).to_le_bytes());
+        dibv5[12..14].copy_from_slice(&1_u16.to_le_bytes());
+        dibv5[14..16].copy_from_slice(&32_u16.to_le_bytes());
+        dibv5[16..20].copy_from_slice(&3_u32.to_le_bytes()); // BI_BITFIELDS
+        dibv5[40..44].copy_from_slice(&0x00FF_0000_u32.to_le_bytes()); // R
+        dibv5[44..48].copy_from_slice(&0x0000_FF00_u32.to_le_bytes()); // G
+        dibv5[48..52].copy_from_slice(&0x0000_00FF_u32.to_le_bytes()); // B
+        dibv5[52..56].copy_from_slice(&0xFF00_0000_u32.to_le_bytes()); // A
+        dibv5[124..128].copy_from_slice(&0x80_11_22_33_u32.to_le_bytes());
+        let pngv5 = dib_to_png(&dibv5).unwrap();
+        let mut readerv5 = png::Decoder::new(std::io::Cursor::new(&pngv5))
+            .read_info()
+            .unwrap();
+        let mut bufv5 = vec![0; readerv5.output_buffer_size()];
+        let infov5 = readerv5.next_frame(&mut bufv5).unwrap();
+        assert_eq!(infov5.color_type, png::ColorType::Rgba);
+        assert_eq!(&bufv5[..4], &[0x11, 0x22, 0x33, 0x80]);
+
+        // 32bpp BI_RGB with all-zero alpha bytes (Win32 opaque BGRX) encodes as opaque RGB.
+        let mut dib32_zero_alpha = vec![0_u8; 40 + 4];
+        dib32_zero_alpha[0..4].copy_from_slice(&40_u32.to_le_bytes());
+        dib32_zero_alpha[4..8].copy_from_slice(&1_i32.to_le_bytes());
+        dib32_zero_alpha[8..12].copy_from_slice(&1_i32.to_le_bytes());
+        dib32_zero_alpha[12..14].copy_from_slice(&1_u16.to_le_bytes());
+        dib32_zero_alpha[14..16].copy_from_slice(&32_u16.to_le_bytes());
+        dib32_zero_alpha[40..44].copy_from_slice(&[0x44, 0x55, 0x66, 0x00]);
+        let png32 = dib_to_png(&dib32_zero_alpha).unwrap();
+        let mut reader32 = png::Decoder::new(std::io::Cursor::new(&png32))
+            .read_info()
+            .unwrap();
+        let mut buf32 = vec![0; reader32.output_buffer_size()];
+        let info32 = reader32.next_frame(&mut buf32).unwrap();
+        assert_eq!(info32.color_type, png::ColorType::Rgb);
+        assert_eq!(&buf32[..3], &[0x66, 0x55, 0x44]);
     }
 
     #[test]

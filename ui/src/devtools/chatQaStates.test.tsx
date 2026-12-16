@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { MobileChatWorkspace } from "../remote/chat/MobileChatWorkspace";
@@ -77,7 +77,7 @@ describe("mobile chat QA states", () => {
     seedAppearanceQaState(state, "dark");
     render(<AppearanceQaFixture state={state} />);
     expect(screen.getByTestId(`qa-${state}`)).toBeInTheDocument();
-    if (state === "appearance-preview" || state === "custom-css-active") {
+    if (state === "appearance-preview") {
       expect(screen.getByTestId("appearance-chat-preview")).toBeInTheDocument();
     }
     if (state === "theme-import-error") expect(screen.getByRole("alert")).toBeInTheDocument();
@@ -93,7 +93,7 @@ describe("mobile chat QA states", () => {
     expect(settings.theme).toBe(theme);
     expect(settings.activeCustomThemeId).toBeNull();
     expect(settings.customThemes).toHaveLength(1);
-    expect(settings.customThemes[0].base).toBe(theme);
+    expect(settings.customThemes[0].appearance).toBe(theme);
   });
 
   it("retains rejected theme data and falls back to the built-in palette", () => {
@@ -102,17 +102,7 @@ describe("mobile chat QA states", () => {
     expect(loadAppearanceSettings().customThemes).toEqual([]);
     expect(loadAppearanceSettings().activeCustomThemeId).toBeNull();
     expect(screen.getByRole("alert").textContent).toContain("version:");
-    expect(JSON.parse(window.localStorage.getItem(APPEARANCE_SETTINGS_STORAGE_KEY)!).customThemes[0].version).toBe(2);
-  });
-
-  it("keeps the CSS recovery control outside chat and removes the seeded stylesheet", () => {
-    seedAppearanceQaState("custom-css-active", "dark");
-    render(<AppearanceQaFixture state="custom-css-active" />);
-    expect(loadAppearanceSettings().customCss).not.toBe("");
-    const recovery = screen.getByRole("button", { name: "Remove custom CSS" });
-    expect(recovery.closest("[data-chat-scope]")).toBeNull();
-    fireEvent.click(recovery);
-    expect(loadAppearanceSettings().customCss).toBe("");
+    expect(JSON.parse(window.localStorage.getItem(APPEARANCE_SETTINGS_STORAGE_KEY)!).invalidThemes[0].raw.version).toBe(2);
   });
 
   it("renders a fallback for an unknown appearance state without creating a fixture", () => {

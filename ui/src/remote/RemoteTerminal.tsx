@@ -1064,6 +1064,10 @@ export function RemoteTerminal({
     sendPayload(sequencedWriteFrame(generation, clientInstanceIdRef.current, stream, frame));
   }, [holdDroppedInput, sendPayload]);
 
+  // True while the user has panned the clipped viewport above the cursor under an open keyboard;
+  // streaming frames then leave the scroll position alone until the next input.
+  const localScrollPinnedRef = useRef<boolean>(false);
+
   const sendInput = useCallback((payload: string | Uint8Array) => {
     // Pre-readiness user input is rejected rather than carried into the next generation; desired geometry is retained separately.
     if (!isTerminalReadyRef.current) {
@@ -1074,6 +1078,7 @@ export function RemoteTerminal({
       holdDroppedInput(text, byteLength);
       return;
     }
+    localScrollPinnedRef.current = false;
     if (generationRef.current !== null) {
       const data = typeof payload === "string" ? payload : new TextDecoder().decode(payload);
       const stream = inputStreamRef.current;
@@ -1189,18 +1194,35 @@ export function RemoteTerminal({
   const touchGestureRef = useRef<"scroll" | "swipe" | null>(null);
   const accumulatedScrollDeltaYRef = useRef<number>(0);
   const lastScrollTimeRef = useRef<number>(0);
+  const lastTouchMoveTimeRef = useRef<number>(0);
+  const touchVelocityYRef = useRef<number>(0);
+  const momentumFrameRef = useRef<number | null>(null);
   const pinchStartRef = useRef<{ readonly distance: number; readonly initialFontSize: number } | null>(null);
   const isPinchActiveRef = useRef<boolean>(false);
+
+  const stopMomentumScroll = useCallback(() => {
+    if (momentumFrameRef.current !== null) {
+      cancelAnimationFrame(momentumFrameRef.current);
+      momentumFrameRef.current = null;
+    }
+    touchVelocityYRef.current = 0;
+  }, []);
 
   useEffect(() => {
     void refreshNativePreferences();
   }, [refreshNativePreferences]);
 
   useEffect(() => {
-    const resetWheel = () => { wheelRemainderRowsRef.current = 0; };
+    const resetWheel = () => {
+      wheelRemainderRowsRef.current = 0;
+      stopMomentumScroll();
+    };
     document.addEventListener("visibilitychange", resetWheel);
-    return () => document.removeEventListener("visibilitychange", resetWheel);
-  }, []);
+    return () => {
+      document.removeEventListener("visibilitychange", resetWheel);
+      stopMomentumScroll();
+    };
+  }, [stopMomentumScroll]);
 
   const focusInput = useCallback(() => {
     // In line mode a tap on the terminal opens the visible line editor, not the raw key sink.
@@ -1230,6 +1252,8 @@ export function RemoteTerminal({
 
   useLayoutEffect(() => {
     // A held tail belongs to the session that was on screen; never leak it into the next one.
+    stopMomentumScroll();
+    localScrollPinnedRef.current = false;
     resetSinkState();
     outboundBufferRef.current = [];
     outboundBytesRef.current = 0;
@@ -1240,7 +1264,7 @@ export function RemoteTerminal({
     setHeldDroppedInput("");
     setLineDraft("");
     setDockModifiers(NO_DOCK_MODIFIERS);
-  }, [sessionId, activeTabId]);
+  }, [sessionId, activeTabId, stopMomentumScroll]);
 
   useLayoutEffect(() => {
     // The sequenced-input stream belongs to one PTY session; another session starts its own.
@@ -1361,15 +1385,23 @@ export function RemoteTerminal({
   }, [sessionId, settings.fontFamily, activeFontSize, token, followHostSize, showKeyDock]);
 
   useLayoutEffect(() => {
-    // With the host size held under an open keyboard, keep the cursor row in view.
+    // With the host size held under an open keyboard, keep the cursor row in view
+    // unless the user deliberately panned upward inside the clipped viewport.
     const surface = surfaceRef.current;
     if (!surface || followHostSize) return;
     if (!keyboardOpen || !grid || cellMetrics.height <= 0) {
+      localScrollPinnedRef.current = false;
       surface.scrollTop = 0;
       return;
     }
+    if (localScrollPinnedRef.current) return;
     const visibleHeight = surface.clientHeight;
-    surface.scrollTop = Math.max(0, (grid.cursor.y + 1) * cellMetrics.height - visibleHeight);
+    if (visibleHeight <= 0) return;
+    const maxLocalTop = Math.max(0, grid.rows * cellMetrics.height - visibleHeight);
+    surface.scrollTop = Math.min(
+      maxLocalTop,
+      Math.max(0, (grid.cursor.y + 1) * cellMetrics.height - visibleHeight),
+    );
   }, [keyboardOpen, grid, cellMetrics.height, followHostSize]);
 
   useEffect(() => {
@@ -2285,7 +2317,27 @@ export function RemoteTerminal({
     }
   };
 
+  /// Pans the locally clipped viewport (host size held under an open keyboard) by `deltaY`
+  /// pixels and returns the part of the delta it could not absorb, which scrolls the host.
+  const panClippedViewport = (deltaY: number): number => {
+    if (deltaY === 0 || !keyboardOpen || followHostSize || !grid || cellMetrics.height <= 0) return deltaY;
+    const surface = surfaceRef.current;
+    const visibleHeight = surface?.clientHeight ?? 0;
+    const maxLocalTop = visibleHeight > 0 ? Math.max(0, grid.rows * cellMetrics.height - visibleHeight) : 0;
+    if (!surface || maxLocalTop <= 0) return deltaY;
+    const currentTop = surface.scrollTop;
+    const nextTop = Math.min(maxLocalTop, Math.max(0, currentTop - deltaY));
+    surface.scrollTop = nextTop;
+    const cursorTargetTop = Math.min(
+      maxLocalTop,
+      Math.max(0, (grid.cursor.y + 1) * cellMetrics.height - visibleHeight),
+    );
+    localScrollPinnedRef.current = nextTop < cursorTargetTop - 1;
+    return deltaY - (currentTop - nextTop);
+  };
+
   const handleTouchStart = (event: React.TouchEvent<HTMLDivElement>) => {
+    stopMomentumScroll();
     if (event.touches.length >= 2) {
       isPinchActiveRef.current = true;
       touchStartRef.current = null;
@@ -2306,6 +2358,7 @@ export function RemoteTerminal({
       touchGestureRef.current = null;
       accumulatedScrollDeltaYRef.current = 0;
       lastScrollTimeRef.current = 0;
+      lastTouchMoveTimeRef.current = Date.now();
     }
   };
 
@@ -2330,19 +2383,38 @@ export function RemoteTerminal({
       const stepDeltaY = touch.clientY - touchLastRef.current.y;
       touchLastRef.current = { x: touch.clientX, y: touch.clientY };
 
+      const now = Date.now();
+      const moveDt = now - lastTouchMoveTimeRef.current;
+      let scrollDeltaY = 0;
+
       if (touchGestureRef.current === null) {
         if (Math.abs(totalDeltaY) > 8 && Math.abs(totalDeltaY) > Math.abs(totalDeltaX)) {
           touchGestureRef.current = "scroll";
-          accumulatedScrollDeltaYRef.current = totalDeltaY;
+          scrollDeltaY = totalDeltaY;
         } else if (Math.abs(totalDeltaX) > 8 && Math.abs(totalDeltaX) > Math.abs(totalDeltaY)) {
           touchGestureRef.current = "swipe";
         }
       } else if (touchGestureRef.current === "scroll") {
-        accumulatedScrollDeltaYRef.current += stepDeltaY;
+        scrollDeltaY = stepDeltaY;
       }
 
+      if (touchGestureRef.current === "scroll") {
+        // Velocity follows the finger, not the remote remainder, so a fling that starts while
+        // the clipped viewport absorbs the drag still carries on into host scrollback.
+        if (moveDt > 0 && moveDt < 100) {
+          const instantVelocity = scrollDeltaY / moveDt;
+          touchVelocityYRef.current =
+            touchVelocityYRef.current === 0
+              ? instantVelocity
+              : touchVelocityYRef.current * 0.35 + instantVelocity * 0.65;
+        } else if (moveDt >= 100) {
+          touchVelocityYRef.current = 0;
+        }
+        accumulatedScrollDeltaYRef.current += panClippedViewport(scrollDeltaY);
+      }
+      lastTouchMoveTimeRef.current = now;
+
       if (touchGestureRef.current === "scroll" && cellMetrics.height > 0) {
-        const now = Date.now();
         if (now - lastScrollTimeRef.current >= 33) {
           const rawRows = Math.trunc(-accumulatedScrollDeltaYRef.current / cellMetrics.height);
           if (rawRows !== 0) {
@@ -2361,9 +2433,13 @@ export function RemoteTerminal({
 
   const handleTouchEnd = (event: React.TouchEvent<HTMLDivElement>) => {
     if (event.touches.length === 0) {
+      const releaseNow = Date.now();
+      const releaseVelocity = touchVelocityYRef.current;
+      const wasScrollGesture = touchGestureRef.current === "scroll";
+
       // A fast final move can fall inside the throttle window. Drain whole rows
       // before resetting the gesture, using the same bounded wire messages.
-      if (touchGestureRef.current === "scroll" && cellMetrics.height > 0) {
+      if (wasScrollGesture && cellMetrics.height > 0) {
         let remaining = Math.trunc(-accumulatedScrollDeltaYRef.current / cellMetrics.height);
         const socket = socketRef.current;
         while (remaining !== 0 && socket?.readyState === WebSocket.OPEN) {
@@ -2372,7 +2448,7 @@ export function RemoteTerminal({
           remaining -= rows;
         }
       }
-      if (!isPinchActiveRef.current && touchStartRef.current && touchGestureRef.current !== "scroll") {
+      if (!isPinchActiveRef.current && touchStartRef.current && !wasScrollGesture) {
         const changedTouch = event.changedTouches[0];
         const endX = changedTouch ? changedTouch.clientX : (touchLastRef.current?.x ?? touchStartRef.current.x);
         const endY = changedTouch ? changedTouch.clientY : (touchLastRef.current?.y ?? touchStartRef.current.y);
@@ -2398,16 +2474,71 @@ export function RemoteTerminal({
       touchLastRef.current = null;
       touchGestureRef.current = null;
       accumulatedScrollDeltaYRef.current = 0;
+      touchVelocityYRef.current = 0;
       const pinchEnded = isPinchActiveRef.current;
       pinchStartRef.current = null;
       isPinchActiveRef.current = false;
       if (pinchEnded) requestResizeRef.current();
+
+      // Inertial scroll: a fast flick keeps scrolling with exponential decay, first panning the
+      // clipped viewport and then emitting the same bounded host scroll messages.
+      const shouldFling =
+        wasScrollGesture &&
+        !pinchEnded &&
+        cellMetrics.height > 0 &&
+        releaseNow - lastTouchMoveTimeRef.current <= 80 &&
+        Math.abs(releaseVelocity) >= 0.35 &&
+        socketRef.current?.readyState === WebSocket.OPEN &&
+        !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
+      if (shouldFling) {
+        let velocity = releaseVelocity;
+        let prevFrameMs = releaseNow;
+        let lastEmitMs = releaseNow;
+        let remainderPx = 0;
+        const cellHeight = cellMetrics.height;
+        const stepMomentum = () => {
+          const socket = socketRef.current;
+          if (!socket || socket.readyState !== WebSocket.OPEN) {
+            momentumFrameRef.current = null;
+            return;
+          }
+          const now = Date.now();
+          const dt = Math.min(64, Math.max(1, now - prevFrameMs));
+          prevFrameMs = now;
+          const stepPx = velocity * dt;
+          velocity *= Math.pow(0.94, dt / 16.67);
+          remainderPx += panClippedViewport(stepPx);
+
+          if (now - lastEmitMs >= 33) {
+            const rawRows = Math.trunc(-remainderPx / cellHeight);
+            if (rawRows !== 0) {
+              const rows = Math.min(10, Math.max(-10, rawRows));
+              sendScroll(rows);
+              remainderPx += rows * cellHeight;
+              lastEmitMs = now;
+            }
+          }
+
+          if (Math.abs(velocity) < 0.08) {
+            const tailRows = Math.trunc(-remainderPx / cellHeight);
+            if (tailRows !== 0) {
+              sendScroll(Math.min(10, Math.max(-10, tailRows)));
+            }
+            momentumFrameRef.current = null;
+            return;
+          }
+          momentumFrameRef.current = requestAnimationFrame(stepMomentum);
+        };
+        momentumFrameRef.current = requestAnimationFrame(stepMomentum);
+      }
     } else if (event.touches.length === 1) {
       pinchStartRef.current = null;
     }
   };
 
   const handleTouchCancel = () => {
+    stopMomentumScroll();
     touchStartRef.current = null;
     touchLastRef.current = null;
     touchGestureRef.current = null;
@@ -3188,6 +3319,9 @@ export function RemoteTerminal({
             data-testid="remote-terminal-line-send"
             aria-label="Send line"
             title="Send line"
+            // The press must not take focus from the line: its blur un-compacts the key dock, which
+            // moves this button before the release lands, so the click (and the line) is lost.
+            onMouseDown={(event) => event.preventDefault()}
             className="flex min-h-11 min-w-11 items-center justify-center rounded border border-chat-primary bg-chat-primary px-2 text-chat-primary-foreground transition-colors hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             <SendHorizontal className="size-4" aria-hidden="true" />

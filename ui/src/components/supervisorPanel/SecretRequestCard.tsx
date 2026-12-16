@@ -138,7 +138,7 @@ export function SecretRequestCard({ itemId, machineId, hostLabel, secretMeta, on
       aria-label={`Secret request: ${secretMeta.name}`}
       className={cn(
         "flex flex-col gap-3 rounded-lg border border-border bg-card text-card-foreground",
-        touch ? "p-4 text-[15px]" : "p-3 text-sm",
+        touch ? "p-4 text-phone-body" : "p-3 text-sm",
       )}
     >
       <header className="flex items-start gap-2">
@@ -188,7 +188,7 @@ export function SecretRequestCard({ itemId, machineId, hostLabel, secretMeta, on
                 onChange={(event) => setHasValue(event.currentTarget.value.length > 0)}
                 className={cn(
                   "rounded-md border border-input bg-background px-2.5 font-mono text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50",
-                  touch ? "min-h-11 text-[15px]" : "h-8 text-sm",
+                  touch ? "min-h-11 text-phone-input" : "h-8 text-sm",
                 )}
               />
             </label>

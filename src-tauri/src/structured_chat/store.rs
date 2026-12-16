@@ -81,6 +81,8 @@ enum JournalRecord {
         session_id: String,
         provider: String,
         cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_session_id: Option<String>,
         thread_id: Option<String>,
         settings: SessionSettings,
         state: SessionState,
@@ -132,16 +134,17 @@ struct SessionInner {
 }
 
 impl SessionInner {
-    fn summary(&self, session_id: &str, provider: &str, cwd: &Path) -> SessionSummary {
+    fn summary(&self, handle: &SessionHandle) -> SessionSummary {
         SessionSummary {
-            session_id: session_id.to_owned(),
-            provider: provider.to_owned(),
-            cwd: cwd.to_string_lossy().to_string(),
+            session_id: handle.session_id.clone(),
+            provider: handle.provider_id.clone(),
+            cwd: handle.cwd.to_string_lossy().to_string(),
             state: self.state,
             settings: self.settings.clone(),
             // The in-flight turn, so a client enables Stop from the session row instead of
             // guessing from history.
             active_turn_id: self.active_turn.clone(),
+            terminal_session_id: handle.terminal_session_id.clone(),
         }
     }
 
@@ -193,6 +196,7 @@ impl SessionInner {
             session_id: handle.session_id.clone(),
             provider: handle.provider_id.clone(),
             cwd: handle.cwd.to_string_lossy().to_string(),
+            terminal_session_id: handle.terminal_session_id.clone(),
             thread_id: self.thread_id.clone(),
             settings: self.settings.clone(),
             state: self.state,
@@ -285,6 +289,8 @@ pub struct SessionHandle {
     session_id: String,
     provider_id: String,
     cwd: PathBuf,
+    /// The host terminal session this chat was opened beside, when it was.
+    terminal_session_id: Option<String>,
     inner: tokio::sync::Mutex<SessionInner>,
     journal: tokio::sync::Mutex<SessionJournal>,
 }
@@ -586,6 +592,7 @@ impl StructuredChatStore {
             session_id: session_id.clone(),
             provider_id: provider_id.to_owned(),
             cwd: cwd.clone(),
+            terminal_session_id: body.terminal_session_id.clone(),
             inner: tokio::sync::Mutex::new(SessionInner {
                 provider: Some(provider),
                 thread_id: Some(thread_id.clone()),
@@ -607,10 +614,7 @@ impl StructuredChatStore {
             journal: tokio::sync::Mutex::new(SessionJournal::new(journal_path)),
         });
         spawn_event_pump(Arc::clone(&handle), events_rx);
-        let summary = {
-            let inner = handle.inner.lock().await;
-            inner.summary(&session_id, provider_id, &cwd)
-        };
+        let summary = handle.inner.lock().await.summary(&handle);
         handle.rewrite_journal_snapshot().await?;
         self.sessions
             .write()
@@ -1351,7 +1355,7 @@ impl StructuredChatStore {
         let mut rows = Vec::new();
         for handle in sessions.values() {
             let inner = handle.inner.lock().await;
-            rows.push(inner.summary(&handle.session_id, &handle.provider_id, &handle.cwd));
+            rows.push(inner.summary(handle));
         }
         rows.sort_by(|a, b| a.session_id.cmp(&b.session_id));
         rows
@@ -1467,6 +1471,8 @@ enum JournalHeaderPeek {
         session_id: String,
         provider: String,
         cwd: String,
+        #[serde(default)]
+        terminal_session_id: Option<String>,
         thread_id: Option<String>,
         settings: SessionSettings,
     },
@@ -1479,6 +1485,17 @@ enum JournalHeaderPeek {
 struct JournalPartSeq {
     seq: u64,
 }
+
+/// A journal's last meta record: session id, provider, cwd, terminal session id, thread id and
+/// settings.
+type JournalMetaFields = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    SessionSettings,
+);
 
 fn scan_ended_sessions(journal_dir: &Path) -> Vec<(String, Arc<SessionHandle>)> {
     use std::io::BufRead;
@@ -1496,7 +1513,7 @@ fn scan_ended_sessions(journal_dir: &Path) -> Vec<(String, Arc<SessionHandle>)> 
         };
         let mut reader = std::io::BufReader::new(file);
         let mut line = String::new();
-        let mut meta: Option<(String, String, String, Option<String>, SessionSettings)> = None;
+        let mut meta: Option<JournalMetaFields> = None;
         let mut latest_seq = 0u64;
         loop {
             line.clear();
@@ -1513,15 +1530,26 @@ fn scan_ended_sessions(journal_dir: &Path) -> Vec<(String, Arc<SessionHandle>)> 
                     session_id,
                     provider,
                     cwd,
+                    terminal_session_id,
                     thread_id,
                     settings,
-                } => meta = Some((session_id, provider, cwd, thread_id, settings)),
+                } => {
+                    meta = Some((
+                        session_id,
+                        provider,
+                        cwd,
+                        terminal_session_id,
+                        thread_id,
+                        settings,
+                    ))
+                }
                 JournalHeaderPeek::Part { part } => {
                     latest_seq = latest_seq.max(part.seq);
                 }
             }
         }
-        let Some((session_id, provider, cwd, thread_id, settings)) = meta else {
+        let Some((session_id, provider, cwd, terminal_session_id, thread_id, settings)) = meta
+        else {
             continue;
         };
         let (events_tx, _events_rx) = watch::channel(latest_seq);
@@ -1529,6 +1557,7 @@ fn scan_ended_sessions(journal_dir: &Path) -> Vec<(String, Arc<SessionHandle>)> 
             session_id: session_id.clone(),
             provider_id: provider,
             cwd: PathBuf::from(&cwd),
+            terminal_session_id,
             inner: tokio::sync::Mutex::new(SessionInner {
                 provider: None,
                 thread_id,
@@ -1982,6 +2011,7 @@ mod tests {
             session_id: session_id.clone(),
             provider_id: "fake".to_owned(),
             cwd: temp.to_path_buf(),
+            terminal_session_id: None,
             inner: tokio::sync::Mutex::new(SessionInner {
                 provider: None,
                 thread_id: Some("th-fake".into()),
@@ -2599,6 +2629,7 @@ mod tests {
             session_id: "s-refuse".into(),
             provider_id: "fake".into(),
             cwd: temp.clone(),
+            terminal_session_id: None,
             inner: tokio::sync::Mutex::new(SessionInner {
                 provider: Some(Arc::new(NoResumeProvider)),
                 thread_id: Some("th-fake".into()),
@@ -2766,6 +2797,7 @@ mod tests {
             session_id: "s-unordered".into(),
             provider: "fake".into(),
             cwd: temp.to_string_lossy().to_string(),
+            terminal_session_id: Some("pty-unordered".into()),
             thread_id: Some("th-unordered".into()),
             settings: SessionSettings::default(),
             state: SessionState::Ended,
@@ -2799,6 +2831,14 @@ mod tests {
         // `has_parts_after` work on the defensively sorted parts, and `flushed_seq` tracks `6`.
         let reloaded = store_in(&temp);
         reloaded.reload_ended_sessions();
+        // The terminal binding rides the meta line, so a restarted gateway still answers a
+        // client looking for the chat it opened beside that terminal.
+        let rows = reloaded.list_sessions().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].terminal_session_id.as_deref(),
+            Some("pty-unordered")
+        );
         let after_3 = reloaded
             .history(
                 "s-unordered",

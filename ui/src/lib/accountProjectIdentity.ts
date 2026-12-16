@@ -1,7 +1,14 @@
 import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } from "./pairedDaemonProject";
-import { accountRemoteHash } from "./projectGrouping";
-import { getMigratedItem, PROJECTS_STORAGE_KEY } from "./storageKeys";
-import { getRemoteStatus, listCatalogProjects, pairedDesktopWorkspaceId, type RegisteredProject } from "./tauri";
+import { storedProjects } from "./effectiveProjects";
+import { accountRemoteHash, repoFolderName } from "./projectGrouping";
+import {
+  getRemoteStatus,
+  listCatalogProjects,
+  pairedDesktopWorkspaceId,
+  projectCloseSessionsSupported,
+  toIpcError,
+  type RegisteredProject,
+} from "./tauri";
 import { persistProjects } from "./appShellPersistence";
 import { qualifiedLaneWorkspaceId, type LaneOwner, type LaneOwnerOf } from "./sidebarPersistence";
 import { resolveSshHostToPairedHost } from "../components/sidebar/sidebarDedup";
@@ -21,6 +28,7 @@ export type AccountProjectEntry = {
 
 export type AccountProjectUnavailable =
   | "notOnThisMachine"
+  | "serviceTooOld"
   | "notPaired"
   | "machineOffline"
   | "pendingInventory"
@@ -78,7 +86,7 @@ function clampUtf8(value: string, maxBytes: number): string {
  */
 export function accountProjectEntry(project: RegisteredProject, key: string): AccountProjectEntry {
   const separator = key.indexOf("/");
-  const folder = project.repoRoot.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).at(-1);
+  const folder = repoFolderName(project.repoRoot);
   const remoteHash = project.gitRemoteHash ?? accountRemoteHash(project.gitRemote);
   return {
     key,
@@ -91,10 +99,14 @@ export function accountProjectEntry(project: RegisteredProject, key: string): Ac
 
 export type AccountInventoryRow = Awaited<ReturnType<PairedDaemonProjectAdapter["projects"]>>["projects"][number];
 
+export type AccountCatalogRow = { workspaceId: string; repoRoot: string };
+
 export interface AccountProjectIdentityDependencies {
   remoteStatus(): Promise<{ machineId?: string | null }>;
   pairedDesktopWorkspaceId(hostId: string, remoteWorkspaceId: string): Promise<string>;
-  catalogProjects(): Promise<readonly { workspaceId: string; repoRoot: string }[]>;
+  catalogProjects(): Promise<readonly AccountCatalogRow[]>;
+  /** Whether this machine's daemon serves the account sidebar's requests (`closeWorkspaceSessionsV1`). */
+  closeSessionsSupported(): Promise<boolean>;
   hostProjects(host: HostEndpoint & { generation: string }): Promise<readonly AccountInventoryRow[]>;
   localProjects(): RegisteredProject[];
   addLocalProject(project: RegisteredProject): void;
@@ -117,15 +129,6 @@ function withinTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<bo
   });
 }
 
-function storedProjects(): RegisteredProject[] {
-  try {
-    const stored: unknown = JSON.parse(getMigratedItem(PROJECTS_STORAGE_KEY) ?? "[]");
-    return Array.isArray(stored) ? stored : [];
-  } catch {
-    return [];
-  }
-}
-
 // The IPC functions are read when called, not when this module loads, so a test double of
 // `./tauri` that leaves them out can still import every module that reaches this one.
 /** Production dependencies; App replaces the local-list pair with its own state. */
@@ -133,6 +136,7 @@ export const desktopAccountProjectIdentityDependencies: AccountProjectIdentityDe
   remoteStatus: async () => getRemoteStatus(),
   pairedDesktopWorkspaceId: (hostId, remoteWorkspaceId) => pairedDesktopWorkspaceId(hostId, remoteWorkspaceId),
   catalogProjects: () => listCatalogProjects(),
+  closeSessionsSupported: () => projectCloseSessionsSupported(),
   async hostProjects(host) {
     const adapter = createPairedDaemonProjectAdapter({ hostId: host.hostId, generation: host.generation });
     await adapter.capabilities();
@@ -141,7 +145,7 @@ export const desktopAccountProjectIdentityDependencies: AccountProjectIdentityDe
   localProjects: storedProjects,
   addLocalProject(project) {
     const current = storedProjects();
-    if (current.some((row) => row?.workspaceId === project.workspaceId)) return;
+    if (current.some((row) => row.workspaceId === project.workspaceId)) return;
     persistProjects([...current, project]);
   },
 };
@@ -227,6 +231,29 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
       return selfMachine;
     },
 
+    /** Drops the cached machine id, so the next `selfMachineId` reads it again. */
+    forgetSelfMachineId(): void {
+      selfMachine = null;
+    },
+
+    /**
+     * Whether this machine's daemon predates the account sidebar: it cannot list its catalog or
+     * end a removed project's sessions. An unanswered question is not an older daemon.
+     */
+    async serviceTooOld(): Promise<boolean> {
+      try {
+        return !(await deps.closeSessionsSupported());
+      } catch {
+        return false;
+      }
+    },
+
+    /** One catalog read shared by every entry of a resolve pass (`projectFromAccountEntry`). */
+    catalogOnce(): () => Promise<readonly AccountCatalogRow[]> {
+      let rows: Promise<readonly AccountCatalogRow[]> | null = null;
+      return () => (rows ??= deps.catalogProjects());
+    },
+
     /** Called whenever an entry may resolve differently: an inventory answered or its retries ran out. */
     subscribe(listener: () => void): () => void {
       listeners.add(listener);
@@ -268,30 +295,32 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
 
     /**
      * What this desktop opens for one document entry. The root of a self-owned entry comes from
-     * this machine (its own list, else its daemon catalog), and a peer's root from that peer's
-     * inventory; the document itself never carries a path.
+     * this machine (its own list, else its daemon catalog, read through `catalog`), and a peer's
+     * root from that peer's inventory; the document itself never carries a path.
      */
     async projectFromAccountEntry(
       entry: AccountProjectEntry,
       self: string,
       remoteState: RemoteHostState,
       revision = 0,
+      catalog: () => Promise<readonly AccountCatalogRow[]> = () => deps.catalogProjects(),
     ): Promise<AccountProjectResolution> {
       const placeholder = (unavailable: AccountProjectUnavailable): AccountProjectPlaceholder => ({
         key: entry.key, machineId: entry.machineId, workspaceId: entry.workspaceId, label: entry.label, unavailable,
       });
       if (entry.machineId === self) {
         const local = deps.localProjects().find((project) =>
-          project?.workspaceId === entry.workspaceId && (!project.target || project.target.kind === "local"));
+          project.workspaceId === entry.workspaceId && (!project.target || project.target.kind === "local"));
         if (local) return local;
-        let catalog: readonly { workspaceId: string; repoRoot: string }[];
+        let rows: readonly AccountCatalogRow[];
         try {
-          catalog = await deps.catalogProjects();
-        } catch {
-          // An older daemon does not know the request; the entry stays a placeholder.
-          return placeholder("notOnThisMachine");
+          rows = await catalog();
+        } catch (error) {
+          // The entry stays a placeholder; a daemon that predates the request says so rather than
+          // claiming the project left this machine.
+          return placeholder(toIpcError(error).code === "DAEMON_UPGRADE_REQUIRED" ? "serviceTooOld" : "notOnThisMachine");
         }
-        const row = catalog.find((candidate) => candidate.workspaceId === entry.workspaceId);
+        const row = rows.find((candidate) => candidate.workspaceId === entry.workspaceId);
         if (!row) return placeholder("notOnThisMachine");
         const project: RegisteredProject = { workspaceId: row.workspaceId, repoRoot: row.repoRoot, gitRoot: null };
         deps.addLocalProject(project);
@@ -336,11 +365,10 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
 
 export type AccountProjectIdentity = ReturnType<typeof createAccountProjectIdentity>;
 
+// The one cache of this machine's id for every reader in this window.
 const desktopIdentity = createAccountProjectIdentity();
 export const selfMachineId = desktopIdentity.selfMachineId;
-export const accountProjectKey = desktopIdentity.accountProjectKey;
-export const projectFromAccountEntry = desktopIdentity.projectFromAccountEntry;
-export const subscribeAccountProjectIdentity = desktopIdentity.subscribe;
+export const forgetSelfMachineId = desktopIdentity.forgetSelfMachineId;
 
 /**
  * The owner a project's lane rows are keyed by: the machine and that machine's own workspace id,

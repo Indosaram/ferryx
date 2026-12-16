@@ -67,6 +67,48 @@ pub(crate) fn file_modes_are_enforced() -> bool {
     })
 }
 
+/// Leaves a socket node at `path` that nobody listens on, as an exited daemon leaves behind.
+///
+/// The socket is bound but never put into the listening state. Binding a `UnixListener` and
+/// dropping it is not the same: it listens from the bind, and a parallel test's `fork` inherits
+/// that descriptor until the child execs, so the socket keeps accepting connections after the drop.
+/// A liveness probe that runs in that window connects instead of being refused, and the next write
+/// fails with `EPIPE` once the child execs (the same inherited-descriptor class as
+/// [`stage_executable`]). A socket that never listened refuses every connect wherever its
+/// descriptor is.
+#[cfg(unix)]
+pub(crate) fn stale_unix_socket(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: `sockaddr_un` is plain old data; all-zero bytes are a valid (empty) address.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let bytes = path.as_os_str().as_bytes();
+    assert!(
+        bytes.len() < address.sun_path.len(),
+        "socket path too long: {}",
+        path.display()
+    );
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    // SAFETY: a plain syscall with constant arguments; the result is checked before use.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+    // SAFETY: `address` is a valid, NUL-terminated `sockaddr_un` that outlives the call, and the
+    // length passed is its size.
+    let bound = unsafe {
+        libc::bind(
+            fd,
+            std::ptr::addr_of!(address).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    let error = std::io::Error::last_os_error();
+    // SAFETY: `fd` is the descriptor `socket` returned above and nothing else owns it.
+    unsafe { libc::close(fd) };
+    assert_eq!(bound, 0, "bind {}: {error}", path.display());
+}
+
 fn cli_next_to_test(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
     let profile = if dir.ends_with("deps") {

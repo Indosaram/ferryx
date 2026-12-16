@@ -3,6 +3,7 @@ import {
   AccountSessionError,
   getAccountSidebar,
   isAccountProjectEntry,
+  isStringList,
   parseAccountSidebarState,
   putAccountSidebar,
   type AccountSidebarAnswer,
@@ -168,10 +169,6 @@ export function applySidebarIntent(
   }
 }
 
-function isStringList(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every((item) => typeof item === "string");
-}
-
 function parseIntent(raw: string | null): AccountSidebarIntent | null {
   let parsed: unknown;
   try {
@@ -300,7 +297,8 @@ interface Session {
   parkedGet: AbortController | null;
 }
 
-const SIGNED_OUT: AccountSidebarSnapshot = {
+/** The snapshot of a store with no account session, and of a window that runs no store. */
+export const ACCOUNT_SIDEBAR_SIGNED_OUT: AccountSidebarSnapshot = {
   document: null, confirmed: null, revision: 0, received: false, status: "signedOut", reason: null, pending: [], importRefused: false,
 };
 
@@ -315,14 +313,14 @@ export function createAccountSidebarSync(options: AccountSidebarSyncOptions) {
   const self = options.self;
   const listeners = new Set<() => void>();
   let session: Session | null = null;
-  let snapshot = SIGNED_OUT;
+  let snapshot = ACCOUNT_SIDEBAR_SIGNED_OUT;
   let snapshotJson = JSON.stringify(snapshot);
   let lastQueuedMs = 0;
   let disposed = false;
 
   function refresh() {
     const s = session;
-    let next = SIGNED_OUT;
+    let next = ACCOUNT_SIDEBAR_SIGNED_OUT;
     if (s) {
       const pending = pendingEntries(storage, s.account.accountId).flatMap((entry) => entry.intent ? [entry.intent] : []);
       const document = s.base === null && pending.length === 0

@@ -241,6 +241,8 @@ export interface PhoneGitActionSheetProps {
   readonly workspaceId: string;
   readonly slug: string;
   readonly action: GitLandingAction;
+  /** The computer accepts `stageAll` on a commit (`COMMIT_STAGE_ALL_CAPABILITY`). */
+  readonly commitStageAllSupported?: boolean;
   readonly onClose: () => void;
 }
 
@@ -248,7 +250,7 @@ export interface PhoneGitActionSheetProps {
  * Reads the worktree first, then shows the confirmation sheet with that HEAD and checkout path,
  * so a PR write, merge or Land asks the computer for its approval receipt before it is sent.
  */
-export function PhoneGitActionSheet({ baseUrl, token, workspaceId, slug, action, onClose }: PhoneGitActionSheetProps) {
+export function PhoneGitActionSheet({ baseUrl, token, workspaceId, slug, action, commitStageAllSupported = false, onClose }: PhoneGitActionSheetProps) {
   const [state, setState] = useState<
     { kind: "reading" } | { kind: "ready"; worktree: RemoteWorktreeHead } | { kind: "failed"; message: string }
   >({ kind: "reading" });
@@ -281,6 +283,7 @@ export function PhoneGitActionSheet({ baseUrl, token, workspaceId, slug, action,
         workspaceId={workspaceId}
         slug={slug}
         action={action}
+        commitStageAllSupported={commitStageAllSupported}
         head={state.worktree.head}
         worktreePath={state.worktree.worktreePath}
         refreshGitState={refreshGitState}

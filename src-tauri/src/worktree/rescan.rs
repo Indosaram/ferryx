@@ -660,16 +660,7 @@ where
         }
     };
 
-    scanned.retain(|row| {
-        !super::naming::all_worktree_dirs().any(|dir| {
-            let managed = manager.repo_root().join(dir);
-            row.path
-                .starts_with(managed.join(super::naming::WORKTREE_ARCHIVE_DIR))
-                || row
-                    .path
-                    .starts_with(managed.join(super::naming::WORKTREE_TRASH_DIR))
-        })
-    });
+    scanned.retain(|row| !super::naming::is_retired_checkout(manager.repo_root(), &row.path));
     let mut entries = cache.entries.lock();
     match entries.get_mut(workspace_id) {
         Some(entry) => {

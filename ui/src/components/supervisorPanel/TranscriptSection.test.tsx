@@ -84,7 +84,7 @@ describe('PanelSurface transcript', () => {
       );
       expect(screen.getAllByTestId('decision-card')).toHaveLength(2);
       expect(screen.getByTestId('rules-line')).toBeInTheDocument();
-      expect(screen.getByRole('combobox', { name: 'Tell the supervisor anything' })).toBeInTheDocument();
+      expect(screen.getByRole('textbox', { name: 'Tell the supervisor anything' })).toBeInTheDocument();
       expect(screen.getByText('Retry every 5 min')).toBeInTheDocument();
       expect(screen.getByText('Done: retrying every 5 min.')).toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'Export transcript' })).toBeInTheDocument();

@@ -379,7 +379,7 @@ async fn predecessor_dying_before_the_decision_admits_no_successor_and_hands_ove
         runtime.join("legacy.sock"),
         "the decision record belongs beside the legacy socket this predecessor prepared"
     );
-    drop(std::os::unix::net::UnixListener::bind(&legacy).expect("bind the predecessor's socket"));
+    crate::test_support::stale_unix_socket(&legacy);
     assert_eq!(
         predecessor.handover_manager.status(),
         HandoverStatus::Prepared

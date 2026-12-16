@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { ShieldCheck } from "lucide-react";
 
-import { Button } from "../../ui/button";
 import { Input } from "../../ui/input";
-import { Label } from "../../ui/label";
+import { AlertText, FieldLabel, MicroButton } from "../primitives";
 import {
   describePin,
   extractVaultError,
@@ -168,9 +167,9 @@ export function VaultRemotePinsSection() {
             <li key={pin.name} className="rounded-md border p-3">
               <div className="flex items-start justify-between gap-3">
                 <pre className="overflow-x-auto whitespace-pre-wrap text-[11px]">{describePin(pin)}</pre>
-                <Button variant="outline" size="sm" disabled={busy} onClick={() => void remove(pin.name)}>
+                <MicroButton variant="outline" disabled={busy} onClick={() => void remove(pin.name)}>
                   Remove
-                </Button>
+                </MicroButton>
               </div>
             </li>
           ))}
@@ -179,15 +178,15 @@ export function VaultRemotePinsSection() {
 
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="space-y-1">
-          <Label htmlFor="pin-name">Name</Label>
+          <FieldLabel htmlFor="pin-name">Name</FieldLabel>
           <Input id="pin-name" value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} />
         </div>
         <div className="space-y-1">
-          <Label htmlFor="pin-env">Secret env var</Label>
+          <FieldLabel htmlFor="pin-env">Secret env var</FieldLabel>
           <Input id="pin-env" value={draft.envName} onChange={(event) => setDraft({ ...draft, envName: event.target.value })} />
         </div>
         <div className="space-y-1 sm:col-span-2">
-          <Label htmlFor="pin-program">Program path</Label>
+          <FieldLabel htmlFor="pin-program">Program path</FieldLabel>
           <div className="flex gap-2">
             <Input
               id="pin-program"
@@ -197,42 +196,42 @@ export function VaultRemotePinsSection() {
                 setDigest(null);
               }}
             />
-            <Button variant="outline" onClick={() => void hashPath()}>Hash</Button>
+            <MicroButton variant="outline" onClick={() => void hashPath()}>Hash</MicroButton>
           </div>
           {digest ? <p className="text-[11px] text-muted-foreground">sha256: {digest}</p> : null}
         </div>
         <div className="space-y-1 sm:col-span-2">
-          <Label htmlFor="pin-argv">Arguments (one per line; use {"{param}"} for params)</Label>
+          <FieldLabel htmlFor="pin-argv">Arguments (one per line; use {"{param}"} for params)</FieldLabel>
           <textarea id="pin-argv" className="min-h-20 w-full rounded-md border bg-transparent p-2 text-[11px]" value={draft.argv} onChange={(event) => setDraft({ ...draft, argv: event.target.value })} />
         </div>
         <div className="space-y-1 sm:col-span-2">
-          <Label htmlFor="pin-params">Params (one per line: name or name:^[regex]$)</Label>
+          <FieldLabel htmlFor="pin-params">Params (one per line: name or name:^[regex]$)</FieldLabel>
           <textarea id="pin-params" className="min-h-16 w-full rounded-md border bg-transparent p-2 text-[11px]" value={draft.params} onChange={(event) => setDraft({ ...draft, params: event.target.value })} />
         </div>
         <div className="space-y-1">
-          <Label htmlFor="pin-items">Item ids</Label>
+          <FieldLabel htmlFor="pin-items">Item ids</FieldLabel>
           <textarea id="pin-items" className="min-h-16 w-full rounded-md border bg-transparent p-2 text-[11px]" value={draft.items} onChange={(event) => setDraft({ ...draft, items: event.target.value })} />
         </div>
         <div className="space-y-1">
-          <Label htmlFor="pin-machine">Machine id (blank for any)</Label>
+          <FieldLabel htmlFor="pin-machine">Machine id (blank for any)</FieldLabel>
           <Input id="pin-machine" value={draft.machine} onChange={(event) => setDraft({ ...draft, machine: event.target.value })} />
         </div>
       </div>
 
       {review ? (
-        <div className="space-y-2 rounded-md border border-amber-500/40 p-3">
+        <div className="space-y-2 rounded-md border border-status-warning-border p-3">
           <p className="text-[11px] font-medium">The vault machine will ask you to confirm exactly this:</p>
           <pre className="overflow-x-auto whitespace-pre-wrap text-[11px]">{describePin(review)}</pre>
           <div className="flex gap-2">
-            <Button size="sm" disabled={busy} onClick={() => void approve()}>Approve and confirm</Button>
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => setReview(null)}>Cancel</Button>
+            <MicroButton disabled={busy} onClick={() => void approve()}>Approve and confirm</MicroButton>
+            <MicroButton variant="outline" disabled={busy} onClick={() => setReview(null)}>Cancel</MicroButton>
           </div>
         </div>
       ) : (
-        <Button size="sm" disabled={busy} onClick={prepare}>Review pin</Button>
+        <MicroButton disabled={busy} onClick={prepare}>Review pin</MicroButton>
       )}
 
-      {error ? <p role="alert" className="text-[11px] text-destructive">{error}</p> : null}
+      {error ? <AlertText>{error}</AlertText> : null}
     </div>
   );
 }

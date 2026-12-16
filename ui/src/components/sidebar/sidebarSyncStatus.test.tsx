@@ -43,6 +43,12 @@ describe("sidebar sync status", () => {
     ["the account server is too old", { account: account("unsupported") }, "accountTooOld", "Not synced: account server too old"],
     ["the account server is unreachable", { account: account("offline") }, "accountUnreachable", "Not synced: account server unreachable"],
     ["the lane holder is unreachable", { laneHolderUnreachable: true }, "holderUnreachable", "Not synced: supervisor unreachable"],
+    [
+      "this machine's daemon or the lane holder predates the account sidebar",
+      { account: account("synced"), serviceTooOld: true },
+      "serviceTooOld",
+      "Not synced: background service needs an update",
+    ],
     ["the server rejected a document write", { account: account("synced", "rejected") }, "rejected", "Not synced: a change was refused"],
   ] as const)("names the reason when %s", (_label, input, reason, text) => {
     const status = sidebarSyncStatus(input);
@@ -69,7 +75,16 @@ describe("sidebar sync status", () => {
     expect(screen.getByTestId("sidebar-status-footer")).toBeTruthy();
   });
 
+  it("keeps an older background service quiet while no account is in use", () => {
+    expect(sidebarSyncStatus({ serviceTooOld: true })).toBeUndefined();
+    expect(sidebarSyncStatus({ account: null, serviceTooOld: true })).toBeUndefined();
+    expect(sidebarSyncStatus({ account: account("signedOut"), serviceTooOld: true })).toBeUndefined();
+    expect(sidebarSyncStatus({ account: account("connecting"), serviceTooOld: true })).toEqual({ reason: "serviceTooOld" });
+  });
+
   it("names one reason, the one affecting the most rows first", () => {
+    expect(sidebarSyncStatus({ account: account("synced", "rejected"), serviceTooOld: true })).toEqual({ reason: "serviceTooOld" });
+    expect(sidebarSyncStatus({ account: account("synced"), laneHolderUnreachable: true, serviceTooOld: true })).toEqual({ reason: "holderUnreachable" });
     expect(sidebarSyncStatus({ account: account("offline", "rejected"), laneHolderUnreachable: true })).toEqual({ reason: "accountUnreachable" });
     expect(sidebarSyncStatus({ account: account("synced", "rejected"), laneHolderUnreachable: true })).toEqual({ reason: "holderUnreachable" });
   });

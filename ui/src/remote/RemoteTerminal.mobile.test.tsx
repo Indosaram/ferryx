@@ -516,6 +516,26 @@ describe("mobile terminal input lifecycle", () => {
       fireEvent.keyDown(line, { key: "Enter" });
       expect(sent()).toEqual(["ls\r"]);
     });
+
+    it("keeps the line focused when Send is pressed, so the key dock never shifts under the press", () => {
+      localStorage.setItem("ferryx.remote.terminalInputMode", "line");
+      render(<RemoteTerminal sessionId="a" token="token-a" />);
+      establishReady();
+      const line = screen.getByTestId("remote-terminal-line-input");
+      act(() => line.focus());
+      expect(screen.queryByTestId("mobile-key-dock-navigation")).not.toBeInTheDocument();
+      fireEvent.change(line, { target: { value: "echo f3 > proof.txt" } });
+
+      const send = screen.getByTestId("remote-terminal-line-send");
+      // A press that took focus would blur the line and expand the dock before the release.
+      expect(fireEvent.mouseDown(send)).toBe(false);
+      expect(line).toHaveFocus();
+      expect(screen.queryByTestId("mobile-key-dock-navigation")).not.toBeInTheDocument();
+      fireEvent.mouseUp(send);
+      fireEvent.click(send);
+      expect(sent()).toEqual(["echo f3 > proof.txt\r"]);
+      expect(line).toHaveValue("");
+    });
   });
 
   describe("keep screen on", () => {
@@ -624,6 +644,47 @@ describe("mobile terminal input lifecycle", () => {
 
     // Then: the new size is sent
     expect(Socket.latest.send).toHaveBeenCalledWith(JSON.stringify({ type: "resize", cols: 80, rows: 30 }));
+  });
+
+  it("lets touch drag inspect upper rows clipped by an open soft keyboard, holds position across streaming frames, and resumes cursor follow on input", () => {
+    const listeners = new Set<() => void>();
+    const viewport = {
+      height: 300,
+      addEventListener: (_: string, listener: () => void) => listeners.add(listener),
+      removeEventListener: (_: string, listener: () => void) => listeners.delete(listener),
+    };
+    vi.stubGlobal("visualViewport", viewport);
+    vi.stubGlobal("innerHeight", 800);
+
+    render(<RemoteTerminal sessionId="a" token="token-a" />);
+    const surfaceEl = grid();
+    Object.defineProperty(surfaceEl, "clientHeight", { configurable: true, get: () => 200 });
+
+    establishReady(19);
+    // 20 rows * 20px = 400px total height inside 200px visible height -> cursor at y=19 pins scrollTop=200.
+    expect(surfaceEl.scrollTop).toBe(200);
+
+    // Drag downward (+120px) to inspect hidden upper rows: pans local scrollTop from 200 -> 80 without remote scroll.
+    fireEvent.touchStart(surfaceEl, { touches: touch(100) });
+    fireEvent.touchMove(surfaceEl, { touches: touch(220) });
+    fireEvent.touchEnd(surfaceEl, { touches: [], changedTouches: touch(220) });
+
+    expect(surfaceEl.scrollTop).toBe(80);
+    expect(Socket.latest.send).not.toHaveBeenCalledWith(expect.stringMatching(/"type":"scroll"/));
+
+    // A streaming grid update at cursor y=19 does not yank scrollTop away from the user's inspection position.
+    frame(19);
+    expect(surfaceEl.scrollTop).toBe(80);
+
+    // Typing resumes following the cursor above the keyboard.
+    fireEvent.input(sink(), { target: { value: "a" }, inputType: "insertText" });
+    frame(19);
+    expect(surfaceEl.scrollTop).toBe(200);
+
+    // Closing the keyboard resets scrollTop to 0.
+    viewport.height = 800;
+    act(() => listeners.forEach((listener) => listener()));
+    expect(surfaceEl.scrollTop).toBe(0);
   });
 
   it("copies the visible screen text from the options sheet", async () => {

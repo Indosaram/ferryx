@@ -11,7 +11,7 @@ Standalone background daemon managing persistent terminal PTY processes, session
 | UDS client & reconnect logic | `client.rs` | Connection retry classification, streaming channels, request proxy |
 | UDS server & concurrency | `server.rs` | Socket listener, `flock` lockfile, UID validation, session registry |
 | Wire protocol serialization | `protocol.rs` | Wire schemas v6 (`DaemonRequest`/`Response`), capability names, JSON-line and binary stream frame codecs |
-| Keeper-owned sessions (Unix; keeper launched on macOS) | `keeper_session.rs`, `keeper_client.rs` | Durable per-session owner, checkpoints, the `KeeperPump` (direct `fd-handoff-v1` reads or `REPLAY` paging) |
+| Keeper-owned sessions (Unix; keeper launched on macOS) | `keeper_session.rs`, `keeper_client.rs` | Sessions an earlier build spawned on the keeper: durable per-session owner, checkpoints, the `KeeperPump` (direct `fd-handoff-v1` reads or `REPLAY` paging). No new spawn goes to the keeper; `keeper_startup` attaches what it holds and writes the routing flag off |
 | Agent state from the screen | `agent_observer.rs` | One task per live PTY; reads the hub's `ScreenMirror` (`visible_screen_text`), parses nothing itself |
 | Title / cwd metadata events | `session_metadata_events.rs` | Titles come from the mirror's title signal (`screen_title`); output chunks only wake it |
 | macOS launchd ownership | `launchd.rs` | One job per runtime generation, `com.ferryx.daemon.<generation key>`, running the staged runtime; `RunAtLoad` only for the newest |
@@ -43,6 +43,9 @@ Standalone background daemon managing persistent terminal PTY processes, session
 - **NEVER Forcibly Kill or Restart Daemon on App Replacement**: When deploying release bundles, replacing `/Applications/Ferryx.app`, or relaunching the GUI, never terminate `ferryx --daemon` unless strictly required (e.g. breaking daemon protocol mismatch). Daemon death drops PTY master file descriptors in the kernel and immediately terminates all running terminal processes and agent tasks.
 
 ## KEEPER DATA PATH
+- The daemon opens every new PTY master itself (`terminal/pty.rs`), and a rolling handover moves
+  it to the successor over SCM_RIGHTS (`handover_socket.rs`). The keeper only serves sessions an
+  earlier build spawned on it.
 - A keeper-owned session's bytes reach the hub through `KeeperPump`. With `fd-handoff-v1` it sends
   `ACQUIRE_PTY` and reads the duplicated master itself, appending every read to the keeper's
   shared-memory `RawLog` before forwarding it. Without the capability (an older keeper, a handover

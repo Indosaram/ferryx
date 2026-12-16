@@ -55,7 +55,8 @@ use super::session_transport::{
 use super::state::RemoteGatewayState;
 use crate::paired_host::direct::{
     discover_public_endpoint, discover_public_endpoint_v6, is_host_candidate_ip,
-    is_transient_recv_error, STUN_BINDING_RESPONSE, STUN_MAGIC_COOKIE,
+    is_transient_recv_error, list_interface_ips, resolve_stun_names, STUN_BINDING_RESPONSE,
+    STUN_MAGIC_COOKIE,
 };
 use crate::paired_host::direct_connect::DEFAULT_STUN_SERVERS;
 
@@ -404,7 +405,8 @@ async fn load_attach_context(state: &RemoteGatewayState) -> Result<AttachContext
         })
     })
     .await
-    .map_err(|_| {
+    .map_err(|error| {
+        tracing::warn!("webrtc direct: attach context unavailable: {error}");
         Refusal::from(machine_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "MACHINE_SERVICE_UNAVAILABLE",
@@ -489,19 +491,7 @@ fn add_candidate<E: std::fmt::Debug>(rtc: &mut Rtc, candidate: Result<Candidate,
 
 /// Usable interface addresses (no loopback, link-local or multicast), a few per family.
 async fn interface_ips(deadline: tokio::time::Instant) -> Vec<IpAddr> {
-    let listed = crate::ipc::run_blocking(|| {
-        Ok(if_addrs::get_if_addrs()
-            .map(|interfaces| interfaces.iter().map(if_addrs::Interface::ip).collect())
-            .unwrap_or_else(|error| {
-                tracing::debug!("webrtc direct: interface enumeration failed: {error}");
-                Vec::new()
-            }))
-    });
-    let mut usable: Vec<IpAddr> = tokio::time::timeout_at(deadline, listed)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+    let mut usable = list_interface_ips(deadline).await;
     usable.retain(|ip| is_host_candidate_ip(*ip));
     usable.sort();
     usable.dedup();
@@ -533,14 +523,8 @@ async fn bind_ice_sockets(ips: &[IpAddr]) -> Vec<IceSocket> {
 
 /// One address per STUN server name and family, as the QUIC path resolves them.
 async fn resolve_stun_servers(names: &[String], deadline: tokio::time::Instant) -> Vec<SocketAddr> {
-    let lookups = names.iter().map(|name| async move {
-        match tokio::time::timeout_at(deadline, tokio::net::lookup_host(name.as_str())).await {
-            Ok(Ok(addrs)) => addrs.collect::<Vec<_>>(),
-            _ => Vec::new(),
-        }
-    });
     let mut servers = Vec::new();
-    for addrs in futures_util::future::join_all(lookups).await {
+    for addrs in resolve_stun_names(names, deadline).await {
         servers.extend(addrs.iter().copied().find(SocketAddr::is_ipv4));
         servers.extend(addrs.iter().copied().find(SocketAddr::is_ipv6));
     }
@@ -693,11 +677,14 @@ async fn run_session(plan: SessionPlan) {
             }
         };
         tracing::info!(session = %session_id, "webrtc direct: attached");
-        let _ = serve_secure_gateway(secure, move || {
+        if let Err(error) = serve_secure_gateway(secure, move || {
             let registry = Arc::clone(&registry);
             async move { connect_registered_gateway(gateway, device_key, &registry).await }
         })
-        .await;
+        .await
+        {
+            tracing::debug!(session = %session_id, "webrtc direct: session ended: {error}");
+        }
     };
     tokio::select! {
         () = served => {}

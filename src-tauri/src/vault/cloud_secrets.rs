@@ -124,6 +124,7 @@ pub trait KeyringBackend: Send + Sync {
 pub fn provider_for_key(key: &str) -> Option<&'static str> {
     match key {
         "DAYTONA_API_KEY" => Some("daytona"),
+        "DAYTONA_ALT_API_KEY" => Some("daytona-alt"),
         "E2B_API_KEY" => Some("e2b"),
         "FREESTYLE_API_KEY" => Some("freestyle"),
         "BL_API_KEY" | "BL_WORKSPACE" => Some("blaxel"),

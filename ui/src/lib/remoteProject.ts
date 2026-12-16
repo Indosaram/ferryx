@@ -1,6 +1,5 @@
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
-import { getEffectiveProjects } from "./effectiveProjects";
-import { getMigratedItem, PROJECTS_STORAGE_KEY } from "./storageKeys";
+import { findListedProject } from "./effectiveProjects";
 import type { RegisteredProject, SpawnTerminalRequest } from "./tauri";
 import type { BranchDeletionPreview, Worktree } from "./types";
 
@@ -42,21 +41,14 @@ export function isRemoteWorkspaceId(workspaceId: string | null | undefined): boo
 
 export function resolvePairedStartup(workspaceId: string): SpawnTerminalRequest["startup"] {
   if (workspaceId.startsWith("daemon:")) {
-    try {
-      // The shown list first: a peer's project known only from the account document is never in
-      // this machine's own `ferryx.projects`.
-      const listed: unknown = getEffectiveProjects() ?? JSON.parse(getMigratedItem(PROJECTS_STORAGE_KEY) ?? "[]");
-      if (Array.isArray(listed)) {
-        const found = listed.find((p: RegisteredProject) => p?.workspaceId === workspaceId);
-        if (found?.target?.kind === "pairedDaemon" && found.remoteWorkspaceId) {
-          return {
-            kind: "pairedDaemon",
-            hostId: found.target.hostId,
-            remoteWorkspaceId: found.remoteWorkspaceId,
-          };
-        }
-      }
-    } catch {}
+    const found = findListedProject(workspaceId);
+    if (found?.target?.kind === "pairedDaemon" && found.remoteWorkspaceId) {
+      return {
+        kind: "pairedDaemon",
+        hostId: found.target.hostId,
+        remoteWorkspaceId: found.remoteWorkspaceId,
+      };
+    }
   }
   return null;
 }

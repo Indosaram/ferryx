@@ -370,6 +370,10 @@ export function createAccountConnection(params: {
       if (isClosed) throw new AccountSessionError("CONNECTION_CLOSED", "Account connection has been closed");
       return params.httpTransport.openWebSocket(pathAndQuery, { Authorization: `Bearer ${params.deviceToken}` });
     },
+    async fetchHeld(pathAndQuery: string, init?: FetchLikeInit) {
+      if (isClosed) throw new AccountSessionError("CONNECTION_CLOSED", "Account connection has been closed");
+      return params.httpTransport.fetchLike(pathAndQuery, init);
+    },
     close() {
       if (isClosed) return;
       isClosed = true;
@@ -378,5 +382,8 @@ export function createAccountConnection(params: {
     get isClosed(): boolean {
       return isClosed || params.httpTransport.isClosed === true;
     },
+    routeStats: () => null,
+    subscribeRoute: () => () => {},
+    refreshDirectPath: () => {},
   };
 }

@@ -36,6 +36,11 @@ export const REMOTE_GIT_WRITE_PATH: Record<GitLandingAction, string> = {
   prMergeSquash: "/api/v1/github/pr/merge",
 };
 
+/** A host that advertises this accepts `stageAll` on a commit; an older host refuses the field. */
+export const COMMIT_STAGE_ALL_CAPABILITY = "worktreeCommitStageAllV1";
+/** Committing every change needs a newer computer; the phone cannot stage files itself. */
+export const COMMIT_STAGE_ALL_UNSUPPORTED = "Update Ferryx on your computer to commit unstaged changes from the phone.";
+
 /** Records the owner's approval of one exact confirmation digest and answers its receipt id. */
 export const APPROVAL_ISSUE_PATH = "/api/v1/approvals/issue";
 /** The approval could not be obtained; nothing was written, so the person may simply retry. */
@@ -105,6 +110,8 @@ export interface RemoteGitWriteInput {
   readonly requestId: string;
   readonly head: GitHeadState & { readonly branch: string };
   readonly commitMessage: string;
+  /** Commit: stage every change first. Sent only when true, so an older host never sees it. */
+  readonly stageAll?: boolean;
   readonly title: string;
   readonly body: string;
   readonly confirmation: WriteConfirmation | null;
@@ -118,7 +125,7 @@ export function remoteGitWriteBody(input: RemoteGitWriteInput): Record<string, u
   const approval = input.approvalReceiptId ? { approvalReceiptId: input.approvalReceiptId } : {};
   switch (input.action) {
     case "commit":
-      return { ...target, ...fence, message: input.commitMessage };
+      return { ...target, ...fence, message: input.commitMessage, ...(input.stageAll ? { stageAll: true } : {}) };
     case "push":
       return { ...target, ...fence };
     case "prCreate":
@@ -211,6 +218,8 @@ export interface RemoteGitConfirmSheetProps {
   head: GitHeadState;
   baseBranch?: string;
   commitMessage?: string;
+  /** The computer advertises `COMMIT_STAGE_ALL_CAPABILITY`, so a commit may include all changes. */
+  commitStageAllSupported?: boolean;
   prNumber?: number | null;
   /** The owner approval of this exact confirmation that a phone PR write, merge or Land needs. */
   approvalReceiptId?: string | null;
@@ -226,7 +235,7 @@ export interface RemoteGitConfirmSheetProps {
 }
 
 const INPUT_CLASS =
-  "min-h-11 w-full rounded-md border border-input bg-transparent px-3 text-sm outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring";
+  "min-h-11 w-full rounded-md border border-input bg-transparent px-3 text-phone-input outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring";
 
 export function RemoteGitConfirmSheet({
   baseUrl,
@@ -237,6 +246,7 @@ export function RemoteGitConfirmSheet({
   head: initialHead,
   baseBranch: initialBase = "main",
   commitMessage = "",
+  commitStageAllSupported = false,
   prNumber: initialPrNumber = null,
   approvalReceiptId = null,
   worktreePath = null,
@@ -250,6 +260,8 @@ export function RemoteGitConfirmSheet({
   const [baseBranch, setBaseBranch] = useState(initialBase);
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
+  const [message, setMessage] = useState(commitMessage);
+  const [includeAll, setIncludeAll] = useState(true);
   const [prNumberText, setPrNumberText] = useState(initialPrNumber ? String(initialPrNumber) : "");
   const prNumber = /^\d+$/.test(prNumberText.trim()) ? Number(prNumberText.trim()) : null;
   const e2eReady = relayE2EFor(baseUrl) !== null;
@@ -273,12 +285,14 @@ export function RemoteGitConfirmSheet({
     isWriteAction(action) ? baseBranch.trim() : null,
     action === "prMergeSquash" ? prNumber : null,
     action === "prCreate" ? [title, body] : null,
-    action === "commit" ? commitMessage : null,
+    action === "commit" ? [message, includeAll] : null,
   ]);
   const { requestId, phase, submit, canSubmit } = useGitWriteAttempt(key);
-  const blocker = e2eReady
-    ? confirmBlocker({ action, head, slug, baseBranch, prNumber, title, message: commitMessage })
-    : "Git writes need the paired end-to-end channel.";
+  const blocker = !e2eReady
+    ? "Git writes need the paired end-to-end channel."
+    : action === "commit" && includeAll && !commitStageAllSupported
+      ? COMMIT_STAGE_ALL_UNSUPPORTED
+      : confirmBlocker({ action, head, slug, baseBranch, prNumber, title, message });
 
   const confirmation = useMemo<WriteConfirmation | null>(() => {
     if (!isWriteAction(action) || !head.branch || blocker) return null;
@@ -313,7 +327,8 @@ export function RemoteGitConfirmSheet({
           slug,
           requestId: id,
           head: { head: head.head, branch },
-          commitMessage,
+          commitMessage: message,
+          stageAll: action === "commit" && includeAll,
           title,
           body,
           confirmation,
@@ -354,7 +369,30 @@ export function RemoteGitConfirmSheet({
         />
 
         {action === "commit" ? (
-          <div className="rounded-md border border-border px-3 py-2 font-mono text-sm whitespace-pre-wrap break-words">{commitMessage}</div>
+          <label className="flex flex-col gap-1 text-sm text-muted-foreground">
+            Commit message
+            <textarea
+              aria-label="Commit message"
+              value={message}
+              rows={3}
+              disabled={submitting}
+              onChange={(event) => setMessage(event.target.value)}
+              className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 font-mono text-phone-input outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            />
+          </label>
+        ) : null}
+        {action === "commit" ? (
+          <label className="flex min-h-11 items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              aria-label="Include all changes"
+              checked={includeAll}
+              disabled={submitting}
+              onChange={(event) => setIncludeAll(event.target.checked)}
+              className="size-4"
+            />
+            Include all changes
+          </label>
         ) : null}
         {isWriteAction(action) ? (
           <label className="flex flex-col gap-1 text-sm text-muted-foreground">
@@ -376,7 +414,7 @@ export function RemoteGitConfirmSheet({
                 rows={3}
                 disabled={submitting}
                 onChange={(event) => setBody(event.target.value)}
-                className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-phone-input outline-none focus-visible:ring-1 focus-visible:ring-ring"
               />
             </label>
           </>

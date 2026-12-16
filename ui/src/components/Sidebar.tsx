@@ -873,16 +873,10 @@ export function Sidebar({
       // The group's section, not the viewer's primary id: a mixed-machine group has a different
       // primary on each viewer, and the section is the one id they share.
       const workspaceId = laneScopes.get(active.workspaceId)?.section ?? active.workspaceId;
-      const nextLaneOrder = (nextOrder[active.workspaceId] ?? []).flatMap((id) => {
-        const row = rows.find((worktree) =>
-          worktreeSortableId(active.workspaceId, worktree.path, worktree.workspaceId) === id);
-        if (row) return [worktreeLifecycleKey(row, active.workspaceId, laneOwnerOf)];
-        // Unreachable: every id in `nextOrder[active.workspaceId]` was taken from `rows` (the prune
-        // keeps only this group's sortable ids), so `row` is always found. Were one ever missing, a
-        // qualified section would drop it, because a viewer-relative id names no machine; a legacy
-        // section passes it through as before key format 2.
-        return laneOwnerOf ? [] : [id];
-      });
+      // Every id in `nextOrder[active.workspaceId]` is one of `paths` (it is their reordering, which
+      // the prune only shortens), so each indexes its own row.
+      const nextLaneOrder = (nextOrder[active.workspaceId] ?? []).map((id) =>
+        worktreeLifecycleKey(rows[paths.indexOf(id)], active.workspaceId, laneOwnerOf));
       const generation = (laneOrderGeneration.current.get(workspaceId) ?? 0) + 1;
       laneOrderGeneration.current.set(workspaceId, generation);
       setOptimisticLaneOrder((current) => ({ ...current, [workspaceId]: nextLaneOrder }));
@@ -1052,7 +1046,7 @@ export function Sidebar({
           onPointerDown={startResize}
           onLostPointerCapture={endResize}
           onKeyDown={resizeWithKeyboard}
-          className="no-drag absolute inset-y-0 right-0 z-30 w-1.5 cursor-col-resize touch-none"
+          className="group no-drag absolute inset-y-0 right-0 z-30 w-1.5 cursor-col-resize touch-none"
         >
           <span className="pointer-events-none absolute inset-y-0 right-0 w-px bg-worktree-sidebar-border transition-colors group-hover:bg-ring/45" />
         </div>

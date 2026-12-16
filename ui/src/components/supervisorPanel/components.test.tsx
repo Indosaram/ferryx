@@ -232,7 +232,7 @@ describe('Composer', () => {
     { sessionRef: 'win:b', title: 'Build', computer: 'maho-win' },
     { sessionRef: 'win:roblox', title: 'Roblox build', computer: 'maho-win' },
   ];
-  const input = () => screen.getByRole('combobox', { name: 'Tell the supervisor anything' });
+  const input = () => screen.getByRole('textbox', { name: 'Tell the supervisor anything' });
   const type = (value: string) => fireEvent.change(input(), { target: { value, selectionStart: value.length } });
 
   it('sends the sessions named by free-typed text, with a unique prefix resolving', async () => {
@@ -307,14 +307,39 @@ describe('Composer', () => {
 
   it('points aria-activedescendant at the highlighted option and follows the arrows', () => {
     render(<Composer sessions={sessions} onSend={vi.fn()} />);
+    expect(input()).not.toHaveAttribute('role', 'combobox');
+    expect(input()).not.toHaveAttribute('aria-haspopup');
+    expect(input()).not.toHaveAttribute('aria-expanded');
     expect(input()).not.toHaveAttribute('aria-activedescendant');
     type('@build');
     const options = screen.getAllByRole('option');
     expect(options).toHaveLength(3);
+    expect(input()).toHaveAttribute('aria-haspopup', 'listbox');
+    expect(input()).toHaveAttribute('aria-expanded', 'true');
     expect(input()).toHaveAttribute('aria-activedescendant', options[0].id);
     fireEvent.keyDown(input(), { key: 'ArrowDown' });
     expect(input()).toHaveAttribute('aria-activedescendant', screen.getAllByRole('option')[1].id);
     expect(screen.getAllByRole('option')[1]).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('auto-grows for multi-line input and caps height at 8 lines', () => {
+    render(<Composer sessions={sessions} onSend={vi.fn()} />);
+    const textarea = input() as HTMLTextAreaElement;
+    expect(textarea).toHaveClass('max-h-48', 'overflow-y-auto');
+
+    let height = 84;
+    Object.defineProperty(textarea, 'scrollHeight', { configurable: true, get: () => height });
+
+    type('line 1\nline 2\nline 3');
+    expect(textarea.style.height).toBe('84px');
+
+    height = 280;
+    type('1\n2\n3\n4\n5\n6\n7\n8\n9');
+    expect(textarea.style.height).toBe('192px');
+
+    height = 360;
+    type('1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12');
+    expect(textarea.style.height).toBe('192px');
   });
 
   it('keeps the text and shows the reason when the send is refused', async () => {

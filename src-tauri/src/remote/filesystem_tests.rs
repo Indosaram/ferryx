@@ -659,6 +659,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "layoutSyncV1",
             "repoDiscoveryV1",
             "resourceUsageV1",
+            "worktreeCommitStageAllV1",
             "terminalCreateV1",
             "terminalStreamV1",
             "externalWorktreeSpawnV1",
@@ -679,6 +680,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "supervisorFenceV1",
             "agentControlSpawnV1",
             "panelSessionEventsV1",
+            "machineEventsHeartbeatV1",
             "browserRemoteV1",
         ];
         #[cfg(feature = "remote-desktop")]

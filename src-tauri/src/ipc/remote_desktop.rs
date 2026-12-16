@@ -37,6 +37,8 @@ pub mod wire {
     pub const FRAME_KIND_NATIVE_PRESENTED: u8 = 0x07;
     /// `0x08` then raw PNG bytes of a remote clipboard image.
     pub const FRAME_KIND_CLIPBOARD_IMAGE: u8 = 0x08;
+    /// `0x09` then UTF-8 JSON `{"level": "error" | "info", "message": "..."}`.
+    pub const FRAME_KIND_NOTICE: u8 = 0x09;
     /// Stream bridge channels (byte 0) and the TCP chunk cap of the gateway contract.
     pub const BRIDGE_TCP: u8 = 0x01;
     pub const BRIDGE_UDP: u8 = 0x02;
@@ -126,6 +128,9 @@ pub mod wire {
         pub display_modes: Vec<RdDisplayModes>,
         /// The host's refusal of the latest display mode request, if it refused.
         pub display_mode_error: Option<String>,
+        /// Remote host OS (`"macos"`, `"windows"`, `"linux"`), if known from handshake.
+        #[serde(default)]
+        pub host_os: Option<String>,
     }
 
     #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -169,6 +174,7 @@ pub mod wire {
         let key = |code: &str, down: bool| RdInputEvent::Key {
             code: code.to_owned(),
             down,
+            modifiers: None,
         };
         let chord = |mods: &[&str], main: &str| {
             let mut events = Vec::with_capacity(mods.len() * 2 + 2);
@@ -264,6 +270,17 @@ pub mod wire {
         message
     }
 
+    /// `0x09` then UTF-8 JSON `{"level": "error" | "info", "message": "..."}`.
+    pub fn encode_notice_message(level: &str, message: &str) -> Vec<u8> {
+        let mut frame = vec![FRAME_KIND_NOTICE];
+        frame.extend_from_slice(
+            serde_json::json!({ "level": level, "message": message })
+                .to_string()
+                .as_bytes(),
+        );
+        frame
+    }
+
     pub fn encode_bridge_frame(channel: u8, payload: &[u8]) -> Vec<u8> {
         let mut frame = Vec::with_capacity(payload.len() + 1);
         frame.push(channel);
@@ -293,12 +310,16 @@ pub mod wire {
             down: bool,
         },
         Wheel {
-            dx: f64,
-            dy: f64,
+            dx: f32,
+            dy: f32,
+            #[serde(default)]
+            discrete: bool,
         },
         Key {
             code: String,
             down: bool,
+            #[serde(default)]
+            modifiers: Option<u16>,
         },
         /// Pointer-locked motion: raw pixel deltas, no absolute position.
         RelativeMove {
@@ -399,8 +420,8 @@ pub mod wire {
             "Backquote" => 50,
             "Backspace" => 51,
             "Escape" => 53,
-            "MetaRight" => 54,
-            "MetaLeft" => 55,
+            "MetaRight" | "OSRight" => 54,
+            "MetaLeft" | "OSLeft" => 55,
             "ShiftLeft" => 56,
             "CapsLock" => 57,
             "AltLeft" => 58,
@@ -433,13 +454,18 @@ pub mod wire {
             "F20" => 90,
             "Numpad8" => 91,
             "Numpad9" => 92,
+            "IntlYen" => 93,
+            "IntlRo" => 94,
+            "NumpadComma" => 95,
             "F5" => 96,
             "F6" => 97,
             "F7" => 98,
             "F3" => 99,
             "F8" => 100,
             "F9" => 101,
+            "NonConvert" => 102,
             "F11" => 103,
+            "Convert" | "KanaMode" => 104,
             "F13" => 105,
             "F16" => 106,
             "F14" => 107,
@@ -447,7 +473,7 @@ pub mod wire {
             "ContextMenu" => 110,
             "F12" => 111,
             "F15" => 113,
-            "Insert" => 114,
+            "Insert" | "Help" => 114,
             "Home" => 115,
             "PageUp" => 116,
             "Delete" => 117,
@@ -467,8 +493,8 @@ pub mod wire {
             "PrintScreen" => PRINT_SCREEN,
             "ScrollLock" => SCROLL_LOCK,
             "Pause" => PAUSE,
-            "Lang1" => HANGUL,
-            "Lang2" => HANJA,
+            "Lang1" | "HangulMode" => HANGUL,
+            "Lang2" | "HanjaMode" => HANJA,
             "MediaPlayPause" => MEDIA_PLAY_PAUSE,
             "MediaTrackNext" => MEDIA_NEXT,
             "MediaTrackPrevious" => MEDIA_PREVIOUS,
@@ -494,8 +520,55 @@ pub mod wire {
         }
     }
 
+    fn modifier_sibling(key: u16) -> Option<u16> {
+        match key {
+            56 => Some(60),
+            60 => Some(56),
+            59 => Some(62),
+            62 => Some(59),
+            58 => Some(61),
+            61 => Some(58),
+            55 => Some(54),
+            54 => Some(55),
+            _ => None,
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CmdCtrlRemap {
+        None,
+        MacToPc,
+        PcToMac,
+    }
+
+    fn has_primary_clipboard_modifier(modifiers: Modifiers, host_os: Option<&str>) -> bool {
+        match host_os {
+            Some("macos") => {
+                modifiers.contains(Modifiers::COMMAND) && !modifiers.contains(Modifiers::CONTROL)
+            }
+            Some("windows" | "linux") => {
+                modifiers.contains(Modifiers::CONTROL) && !modifiers.contains(Modifiers::COMMAND)
+            }
+            _ => modifiers.contains(Modifiers::CONTROL) || modifiers.contains(Modifiers::COMMAND),
+        }
+    }
+
+    /// True when `event` is a paste keydown chord (`KeyV` with the remote host's primary modifier).
+    pub fn is_paste_chord(event: &InputEvent, host_os: Option<&str>) -> bool {
+        event.event_type == InputEventType::KeyDown
+            && event.key_code == 9
+            && has_primary_clipboard_modifier(event.modifiers, host_os)
+    }
+
+    /// True when `event` is a copy (`KeyC`) or cut (`KeyX`) keydown chord for the remote host.
+    pub fn is_copy_or_cut_chord(event: &InputEvent, host_os: Option<&str>) -> bool {
+        event.event_type == InputEventType::KeyDown
+            && matches!(event.key_code, 7 | 8)
+            && has_primary_clipboard_modifier(event.modifiers, host_os)
+    }
+
     /// Per-session input state: pointer position, held buttons and modifiers.
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     pub struct InputMapper {
         x: f32,
         y: f32,
@@ -503,9 +576,105 @@ pub mod wire {
         right: bool,
         caps_lock: bool,
         held_modifiers: BTreeSet<u16>,
+        remap_cmd_to_ctrl: bool,
+        host_os: Option<&'static str>,
+        supports_wheel_unit: bool,
+        local_is_macos: bool,
+    }
+
+    impl Default for InputMapper {
+        fn default() -> Self {
+            Self {
+                x: 0.0,
+                y: 0.0,
+                left: false,
+                right: false,
+                caps_lock: false,
+                held_modifiers: BTreeSet::new(),
+                remap_cmd_to_ctrl: false,
+                host_os: None,
+                supports_wheel_unit: false,
+                local_is_macos: cfg!(target_os = "macos"),
+            }
+        }
     }
 
     impl InputMapper {
+        pub fn set_remap_cmd_to_ctrl(&mut self, enabled: bool) {
+            self.remap_cmd_to_ctrl = enabled;
+        }
+
+        pub fn set_host_os(&mut self, host_os: Option<&'static str>) {
+            self.host_os = host_os;
+        }
+
+        pub fn set_supports_wheel_unit(&mut self, supported: bool) {
+            self.supports_wheel_unit = supported;
+        }
+
+        #[cfg(test)]
+        pub fn set_local_is_macos(&mut self, is_macos: bool) {
+            self.local_is_macos = is_macos;
+        }
+
+        pub fn pointer_pos(&self) -> (f32, f32) {
+            (self.x, self.y)
+        }
+
+        fn remap_mode(&self) -> CmdCtrlRemap {
+            if !self.remap_cmd_to_ctrl {
+                return CmdCtrlRemap::None;
+            }
+            match (self.local_is_macos, self.host_os) {
+                (true, Some("windows" | "linux")) => CmdCtrlRemap::MacToPc,
+                (false, Some("macos")) => CmdCtrlRemap::PcToMac,
+                _ => CmdCtrlRemap::None,
+            }
+        }
+
+        fn remap_key_code(&self, key: u16) -> u16 {
+            match self.remap_mode() {
+                CmdCtrlRemap::None => key,
+                // Keep physical ControlLeft/ControlRight as Control so terminal Ctrl+C still works.
+                CmdCtrlRemap::MacToPc => match key {
+                    55 => 59, // MetaLeft -> ControlLeft
+                    54 => 62, // MetaRight -> ControlRight
+                    other => other,
+                },
+                CmdCtrlRemap::PcToMac => match key {
+                    59 => 55, // ControlLeft -> MetaLeft
+                    62 => 54, // ControlRight -> MetaRight
+                    55 => 59, // MetaLeft -> ControlLeft
+                    54 => 62, // MetaRight -> ControlRight
+                    other => other,
+                },
+            }
+        }
+
+        fn remap_modifiers(&self, raw: Modifiers) -> Modifiers {
+            match self.remap_mode() {
+                CmdCtrlRemap::None => raw,
+                CmdCtrlRemap::MacToPc => {
+                    let mut bits = raw.bits() & !Modifiers::COMMAND.bits();
+                    if raw.contains(Modifiers::COMMAND) {
+                        bits |= Modifiers::CONTROL.bits();
+                    }
+                    Modifiers::from_bits_retain(bits)
+                }
+                CmdCtrlRemap::PcToMac => {
+                    let mut bits =
+                        raw.bits() & !(Modifiers::CONTROL.bits() | Modifiers::COMMAND.bits());
+                    if raw.contains(Modifiers::CONTROL) {
+                        bits |= Modifiers::COMMAND.bits();
+                    }
+                    if raw.contains(Modifiers::COMMAND) {
+                        bits |= Modifiers::CONTROL.bits();
+                    }
+                    Modifiers::from_bits_retain(bits)
+                }
+            }
+        }
+
         fn modifiers(&self) -> Modifiers {
             let mut modifiers = Modifiers::empty();
             for key in &self.held_modifiers {
@@ -531,88 +700,147 @@ pub mod wire {
             }
         }
 
+        fn sync_held_modifiers(
+            &mut self,
+            target: Modifiers,
+            skip_bit: Option<Modifiers>,
+        ) -> Vec<InputEvent> {
+            const SPECS: [(Modifiers, u16, u16); 4] = [
+                (Modifiers::SHIFT, 56, 60),
+                (Modifiers::CONTROL, 59, 62),
+                (Modifiers::OPTION, 58, 61),
+                (Modifiers::COMMAND, 55, 54),
+            ];
+            let mut events = Vec::new();
+            for (bit, left_key, right_key) in SPECS {
+                if skip_bit == Some(bit) {
+                    continue;
+                }
+                let have = self.modifiers().contains(bit);
+                let want = target.contains(bit);
+                if want && !have {
+                    self.held_modifiers.insert(left_key);
+                    events.push(self.event(InputEventType::FlagsChanged, left_key, 0.0, 0.0));
+                } else if !want && have {
+                    let mut released_key = None;
+                    if self.held_modifiers.remove(&left_key) {
+                        released_key = Some(left_key);
+                    }
+                    if self.held_modifiers.remove(&right_key) {
+                        released_key.get_or_insert(right_key);
+                    }
+                    if let Some(key) = released_key {
+                        events.push(self.event(InputEventType::FlagsChanged, key, 0.0, 0.0));
+                    }
+                }
+            }
+            events
+        }
+
+        fn map_key_code(
+            &mut self,
+            raw_key: u16,
+            down: bool,
+            raw_modifiers: Option<u16>,
+            apply_remap: bool,
+        ) -> Vec<InputEvent> {
+            let key = if apply_remap {
+                self.remap_key_code(raw_key)
+            } else {
+                raw_key
+            };
+            let target_mods = raw_modifiers.map(|bits| {
+                let raw = Modifiers::from_bits_retain(bits);
+                if apply_remap {
+                    self.remap_modifiers(raw)
+                } else {
+                    raw
+                }
+            });
+            if key == 57 {
+                // Caps Lock toggles on press; the release carries no state.
+                if !down {
+                    return Vec::new();
+                }
+                let mut out = target_mods
+                    .map(|target| self.sync_held_modifiers(target, None))
+                    .unwrap_or_default();
+                self.caps_lock = !self.caps_lock;
+                out.push(self.event(InputEventType::FlagsChanged, key, 0.0, 0.0));
+                return out;
+            }
+            if let Some(mod_bit) = modifier_of(key) {
+                let mut out = target_mods
+                    .map(|target| self.sync_held_modifiers(target, Some(mod_bit)))
+                    .unwrap_or_default();
+                let changed = if down {
+                    self.held_modifiers.insert(key)
+                } else if target_mods.is_some_and(|target| target.contains(mod_bit)) {
+                    // Another physical key still holds this effective modifier bit
+                    // (for example physical Control held while remapped Meta is released).
+                    false
+                } else {
+                    let mut removed = self.held_modifiers.remove(&key);
+                    if target_mods.is_some() {
+                        if let Some(sibling) = modifier_sibling(key) {
+                            removed |= self.held_modifiers.remove(&sibling);
+                        }
+                    }
+                    removed
+                };
+                if changed {
+                    out.push(self.event(InputEventType::FlagsChanged, key, 0.0, 0.0));
+                }
+                return out;
+            }
+            let mut out = target_mods
+                .map(|target| self.sync_held_modifiers(target, None))
+                .unwrap_or_default();
+            let event_type = if down {
+                InputEventType::KeyDown
+            } else {
+                InputEventType::KeyUp
+            };
+            out.push(self.event(event_type, key, 0.0, 0.0));
+            out
+        }
+
+        /// Maps a native macOS virtual key code directly (bypassing DOM code string lookup),
+        /// applying modifier sync and cross-OS Cmd/Ctrl remapping.
+        pub fn map_mac_key(
+            &mut self,
+            mac_key_code: u16,
+            down: bool,
+            modifiers_bits: u16,
+        ) -> Vec<InputEvent> {
+            self.map_key_code(mac_key_code, down, Some(modifiers_bits), true)
+        }
+
+        /// Maps a renderer event literally without cross-OS Cmd/Ctrl remapping
+        /// (used for toolbar special keys like `Win`/`Meta`, `Alt+Tab`, `Cmd+Tab`).
+        pub fn map_literal(&mut self, input: &RdInputEvent) -> Vec<InputEvent> {
+            match input {
+                RdInputEvent::Key {
+                    code,
+                    down,
+                    modifiers,
+                } => dom_code_to_key(code)
+                    .map(|key| self.map_key_code(key, *down, *modifiers, false))
+                    .unwrap_or_default(),
+                other => self.map_events(other),
+            }
+        }
+
         /// Maps one renderer event; unknown keys or buttons and non-finite values map to
         /// nothing. Coordinates are normalized to the remote frame; the protocol's y axis
         /// runs bottom-up, so y is inverted here as every ferryx-rd client does.
         pub fn map(&mut self, input: &RdInputEvent) -> Option<InputEvent> {
             match input {
-                RdInputEvent::MouseMove { x, y } => {
-                    if !x.is_finite() || !y.is_finite() {
-                        return None;
-                    }
-                    self.x = x.clamp(0.0, 1.0) as f32;
-                    self.y = 1.0 - y.clamp(0.0, 1.0) as f32;
-                    let event_type = if self.left {
-                        InputEventType::LeftMouseDragged
-                    } else if self.right {
-                        InputEventType::RightMouseDragged
-                    } else {
-                        InputEventType::MouseMove
-                    };
-                    Some(self.event(event_type, 0, 0.0, 0.0))
-                }
-                RdInputEvent::MouseButton { button, down } => {
-                    let event_type = match (button, down) {
-                        (0, true) => InputEventType::LeftMouseDown,
-                        (0, false) => InputEventType::LeftMouseUp,
-                        (1, true) => InputEventType::MiddleMouseDown,
-                        (1, false) => InputEventType::MiddleMouseUp,
-                        (2, true) => InputEventType::RightMouseDown,
-                        (2, false) => InputEventType::RightMouseUp,
-                        _ => return None,
-                    };
-                    match button {
-                        0 => self.left = *down,
-                        2 => self.right = *down,
-                        _ => {}
-                    }
-                    Some(self.event(event_type, 0, 0.0, 0.0))
-                }
-                RdInputEvent::Wheel { dx, dy } => {
-                    if !dx.is_finite() || !dy.is_finite() {
-                        return None;
-                    }
-                    Some(self.event(InputEventType::ScrollWheel, 0, *dx as f32, *dy as f32))
-                }
-                RdInputEvent::RelativeMove { dx, dy } => {
-                    // Hosts carry relative deltas in the scroll fields and reject non-finite
-                    // values; an f64 beyond f32 range would arrive as infinity.
-                    let (dx, dy) = (*dx as f32, *dy as f32);
-                    if !dx.is_finite() || !dy.is_finite() {
-                        return None;
-                    }
-                    Some(self.event(InputEventType::RelativeMove, 0, dx, dy))
-                }
-                RdInputEvent::Key { code, down } => {
-                    let key = dom_code_to_key(code)?;
-                    if key == 57 {
-                        // Caps Lock toggles on press; the release carries no state.
-                        if !down {
-                            return None;
-                        }
-                        self.caps_lock = !self.caps_lock;
-                        return Some(self.event(InputEventType::FlagsChanged, key, 0.0, 0.0));
-                    }
-                    if modifier_of(key).is_some() {
-                        let changed = if *down {
-                            self.held_modifiers.insert(key)
-                        } else {
-                            self.held_modifiers.remove(&key)
-                        };
-                        return changed
-                            .then(|| self.event(InputEventType::FlagsChanged, key, 0.0, 0.0));
-                    }
-                    let event_type = if *down {
-                        InputEventType::KeyDown
-                    } else {
-                        InputEventType::KeyUp
-                    };
-                    Some(self.event(event_type, key, 0.0, 0.0))
-                }
                 RdInputEvent::UnicodeText { text } => text
                     .encode_utf16()
                     .next()
                     .map(|unit| InputEvent::unicode_char(unit, self.x, self.y)),
+                other => self.map_events(other).into_iter().last(),
             }
         }
 
@@ -625,18 +853,80 @@ pub mod wire {
                 .collect()
         }
 
-        /// Maps one renderer event into zero or more protocol events. `UnicodeText` expands the
+        /// Maps one renderer event into zero or more protocol events. `Key` events with
+        /// `modifiers: Some(...)` emit synthetic `FlagsChanged` transitions before the key
+        /// event whenever `held_modifiers` diverged from DOM state. `UnicodeText` expands the
         /// first chunk returned by [`split_unicode_text_chunks`] at [`MAX_UNICODE_TEXT_UNITS`]
         /// so single-call callers never emit an unpaired trailing high surrogate.
         pub fn map_events(&mut self, input: &RdInputEvent) -> Vec<InputEvent> {
             match input {
+                RdInputEvent::MouseMove { x, y } => {
+                    if !x.is_finite() || !y.is_finite() {
+                        return Vec::new();
+                    }
+                    self.x = x.clamp(0.0, 1.0) as f32;
+                    self.y = 1.0 - y.clamp(0.0, 1.0) as f32;
+                    let event_type = if self.left {
+                        InputEventType::LeftMouseDragged
+                    } else if self.right {
+                        InputEventType::RightMouseDragged
+                    } else {
+                        InputEventType::MouseMove
+                    };
+                    vec![self.event(event_type, 0, 0.0, 0.0)]
+                }
+                RdInputEvent::MouseButton { button, down } => {
+                    let event_type = match (button, down) {
+                        (0, true) => InputEventType::LeftMouseDown,
+                        (0, false) => InputEventType::LeftMouseUp,
+                        (1, true) => InputEventType::MiddleMouseDown,
+                        (1, false) => InputEventType::MiddleMouseUp,
+                        (2, true) => InputEventType::RightMouseDown,
+                        (2, false) => InputEventType::RightMouseUp,
+                        _ => return Vec::new(),
+                    };
+                    match button {
+                        0 => self.left = *down,
+                        2 => self.right = *down,
+                        _ => {}
+                    }
+                    vec![self.event(event_type, 0, 0.0, 0.0)]
+                }
+                RdInputEvent::Wheel { dx, dy, discrete } => {
+                    if !dx.is_finite() || !dy.is_finite() {
+                        return Vec::new();
+                    }
+                    vec![InputEvent::scroll_wheel(
+                        self.x,
+                        self.y,
+                        *dx,
+                        *dy,
+                        self.modifiers(),
+                        *discrete && self.supports_wheel_unit,
+                    )]
+                }
+                RdInputEvent::RelativeMove { dx, dy } => {
+                    // Hosts carry relative deltas in the scroll fields and reject non-finite
+                    // values; an f64 beyond f32 range would arrive as infinity.
+                    let (dx, dy) = (*dx as f32, *dy as f32);
+                    if !dx.is_finite() || !dy.is_finite() {
+                        return Vec::new();
+                    }
+                    vec![self.event(InputEventType::RelativeMove, 0, dx, dy)]
+                }
+                RdInputEvent::Key {
+                    code,
+                    down,
+                    modifiers,
+                } => dom_code_to_key(code)
+                    .map(|key| self.map_key_code(key, *down, *modifiers, true))
+                    .unwrap_or_default(),
                 RdInputEvent::UnicodeText { text } => {
                     split_unicode_text_chunks(text, MAX_UNICODE_TEXT_UNITS)
                         .first()
                         .map(|chunk| self.map_unicode_chunk(chunk))
                         .unwrap_or_default()
                 }
-                other => self.map(other).into_iter().collect(),
             }
         }
     }
@@ -777,7 +1067,8 @@ pub mod wire {
                 events[3],
                 RdInputEvent::Key {
                     code: "KeyA".into(),
-                    down: false
+                    down: false,
+                    modifiers: None,
                 }
             );
         }
@@ -831,10 +1122,12 @@ pub mod wire {
                 .map(&RdInputEvent::Wheel {
                     dx: 4.0,
                     dy: -120.0,
+                    discrete: false,
                 })
                 .unwrap();
             assert_eq!(wheel.event_type, InputEventType::ScrollWheel);
             assert_eq!((wheel.scroll_dx, wheel.scroll_dy), (4.0, -120.0));
+            assert!(!wheel.is_discrete_wheel());
         }
 
         #[test]
@@ -843,6 +1136,7 @@ pub mod wire {
             let key = |code: &str, down| RdInputEvent::Key {
                 code: code.into(),
                 down,
+                modifiers: None,
             };
             let shift = mapper.map(&key("ShiftLeft", true)).unwrap();
             assert_eq!(shift.event_type, InputEventType::FlagsChanged);
@@ -918,6 +1212,7 @@ pub mod wire {
                     modes: vec![],
                 }],
                 display_mode_error: None,
+                host_os: Some("macos".to_owned()),
             };
             let encoded_meta = encode_meta_message(&meta);
             assert_eq!(encoded_meta[0], FRAME_KIND_META);
@@ -988,19 +1283,23 @@ pub mod wire {
                 vec![
                     RdInputEvent::Key {
                         code: "MetaLeft".to_owned(),
-                        down: true
+                        down: true,
+                        modifiers: None
                     },
                     RdInputEvent::Key {
                         code: "KeyT".to_owned(),
-                        down: true
+                        down: true,
+                        modifiers: None
                     },
                     RdInputEvent::Key {
                         code: "KeyT".to_owned(),
-                        down: false
+                        down: false,
+                        modifiers: None
                     },
                     RdInputEvent::Key {
                         code: "MetaLeft".to_owned(),
-                        down: false
+                        down: false,
+                        modifiers: None
                     },
                 ]
             );
@@ -1009,19 +1308,23 @@ pub mod wire {
                 vec![
                     RdInputEvent::Key {
                         code: "MetaLeft".to_owned(),
-                        down: true
+                        down: true,
+                        modifiers: None
                     },
                     RdInputEvent::Key {
                         code: "KeyN".to_owned(),
-                        down: true
+                        down: true,
+                        modifiers: None
                     },
                     RdInputEvent::Key {
                         code: "KeyN".to_owned(),
-                        down: false
+                        down: false,
+                        modifiers: None
                     },
                     RdInputEvent::Key {
                         code: "MetaLeft".to_owned(),
-                        down: false
+                        down: false,
+                        modifiers: None
                     },
                 ]
             );
@@ -1081,6 +1384,196 @@ pub mod wire {
                 ferryx_rd_proto::MAX_CLIPBOARD_TEXT_BYTES
             );
             assert_eq!(MAX_CLIPBOARD_BYTES, 4096);
+        }
+
+        #[test]
+        fn dom_modifier_sync_emits_synthetic_flags_changed_before_key() {
+            let mut mapper = InputMapper::default();
+            // Shift was pressed before focus entered canvas: mapper missed ShiftLeft down.
+            let events = mapper.map_events(&RdInputEvent::Key {
+                code: "KeyA".into(),
+                down: true,
+                modifiers: Some(Modifiers::SHIFT.bits()),
+            });
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].event_type, InputEventType::FlagsChanged);
+            assert_eq!(events[0].key_code, 56);
+            assert!(events[0].modifiers.contains(Modifiers::SHIFT));
+            assert_eq!(events[1].event_type, InputEventType::KeyDown);
+            assert_eq!(events[1].key_code, 0);
+            assert!(events[1].modifiers.contains(Modifiers::SHIFT));
+
+            // Shift was released while unfocused: mapper still thought Shift was held.
+            let events = mapper.map_events(&RdInputEvent::Key {
+                code: "KeyB".into(),
+                down: true,
+                modifiers: Some(0),
+            });
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].event_type, InputEventType::FlagsChanged);
+            assert_eq!(events[0].key_code, 56);
+            assert!(!events[0].modifiers.contains(Modifiers::SHIFT));
+            assert_eq!(events[1].event_type, InputEventType::KeyDown);
+            assert_eq!(events[1].key_code, 11);
+            assert_eq!(events[1].modifiers, Modifiers::empty());
+        }
+
+        #[test]
+        fn cross_os_cmd_ctrl_remap_handles_macos_to_pc_and_pc_to_macos() {
+            // macOS client -> Windows host: Meta maps to Control, physical Control stays Control.
+            let mut mac_to_win = InputMapper::default();
+            mac_to_win.set_local_is_macos(true);
+            mac_to_win.set_host_os(Some("windows"));
+            mac_to_win.set_remap_cmd_to_ctrl(true);
+
+            let meta_down = mac_to_win.map_events(&RdInputEvent::Key {
+                code: "MetaLeft".into(),
+                down: true,
+                modifiers: Some(Modifiers::COMMAND.bits()),
+            });
+            assert_eq!(meta_down.len(), 1);
+            assert_eq!(meta_down[0].event_type, InputEventType::FlagsChanged);
+            assert_eq!(meta_down[0].key_code, 59); // ControlLeft
+            assert!(meta_down[0].modifiers.contains(Modifiers::CONTROL));
+            assert!(!meta_down[0].modifiers.contains(Modifiers::COMMAND));
+
+            let v_down = mac_to_win.map_events(&RdInputEvent::Key {
+                code: "KeyV".into(),
+                down: true,
+                modifiers: Some(Modifiers::COMMAND.bits()),
+            });
+            assert_eq!(v_down.len(), 1);
+            assert_eq!(v_down[0].event_type, InputEventType::KeyDown);
+            assert_eq!(v_down[0].key_code, 9);
+            assert!(v_down[0].modifiers.contains(Modifiers::CONTROL));
+            assert!(!v_down[0].modifiers.contains(Modifiers::COMMAND));
+            assert!(is_paste_chord(&v_down[0], Some("windows")));
+
+            // Release MetaLeft, then test physical ControlLeft stays Control (terminal Ctrl+C).
+            let _ = mac_to_win.map_events(&RdInputEvent::Key {
+                code: "MetaLeft".into(),
+                down: false,
+                modifiers: Some(0),
+            });
+            let ctrl_down = mac_to_win.map_events(&RdInputEvent::Key {
+                code: "ControlLeft".into(),
+                down: true,
+                modifiers: Some(Modifiers::CONTROL.bits()),
+            });
+            assert_eq!(ctrl_down.len(), 1);
+            assert_eq!(ctrl_down[0].key_code, 59);
+            assert!(ctrl_down[0].modifiers.contains(Modifiers::CONTROL));
+
+            // Literal special-key mapping bypasses remapping so toolbar Meta stays MetaLeft.
+            let _ = mac_to_win.map_events(&RdInputEvent::Key {
+                code: "ControlLeft".into(),
+                down: false,
+                modifiers: Some(0),
+            });
+            let literal = mac_to_win.map_literal(&RdInputEvent::Key {
+                code: "MetaLeft".into(),
+                down: true,
+                modifiers: None,
+            });
+            assert_eq!(literal.len(), 1);
+            assert_eq!(literal[0].key_code, 55);
+            assert!(literal[0].modifiers.contains(Modifiers::COMMAND));
+
+            // Windows/Linux client -> macOS host: Control <-> Meta swapped both ways.
+            let mut pc_to_mac = InputMapper::default();
+            pc_to_mac.set_local_is_macos(false);
+            pc_to_mac.set_host_os(Some("macos"));
+            pc_to_mac.set_remap_cmd_to_ctrl(true);
+
+            let ctrl_as_cmd = pc_to_mac.map_events(&RdInputEvent::Key {
+                code: "ControlLeft".into(),
+                down: true,
+                modifiers: Some(Modifiers::CONTROL.bits()),
+            });
+            assert_eq!(ctrl_as_cmd.len(), 1);
+            assert_eq!(ctrl_as_cmd[0].key_code, 55); // MetaLeft
+            assert!(ctrl_as_cmd[0].modifiers.contains(Modifiers::COMMAND));
+            assert!(!ctrl_as_cmd[0].modifiers.contains(Modifiers::CONTROL));
+
+            let c_down = pc_to_mac.map_events(&RdInputEvent::Key {
+                code: "KeyC".into(),
+                down: true,
+                modifiers: Some(Modifiers::CONTROL.bits()),
+            });
+            assert_eq!(c_down.len(), 1);
+            assert!(c_down[0].modifiers.contains(Modifiers::COMMAND));
+            assert!(is_copy_or_cut_chord(&c_down[0], Some("macos")));
+
+            let _ = pc_to_mac.map_events(&RdInputEvent::Key {
+                code: "ControlLeft".into(),
+                down: false,
+                modifiers: Some(0),
+            });
+            let meta_as_ctrl = pc_to_mac.map_events(&RdInputEvent::Key {
+                code: "MetaRight".into(),
+                down: true,
+                modifiers: Some(Modifiers::COMMAND.bits()),
+            });
+            assert_eq!(meta_as_ctrl.len(), 1);
+            assert_eq!(meta_as_ctrl[0].key_code, 62); // ControlRight
+            assert!(meta_as_ctrl[0].modifiers.contains(Modifiers::CONTROL));
+        }
+
+        #[test]
+        fn extended_dom_codes_and_wheel_units_and_notice_frame_encode() {
+            assert_eq!(dom_code_to_key("OSLeft"), Some(55));
+            assert_eq!(dom_code_to_key("OSRight"), Some(54));
+            assert_eq!(
+                dom_code_to_key("HangulMode"),
+                Some(ferryx_rd_proto::extended_keys::HANGUL)
+            );
+            assert_eq!(
+                dom_code_to_key("HanjaMode"),
+                Some(ferryx_rd_proto::extended_keys::HANJA)
+            );
+            assert_eq!(dom_code_to_key("IntlYen"), Some(93));
+            assert_eq!(dom_code_to_key("IntlRo"), Some(94));
+            assert_eq!(dom_code_to_key("NumpadComma"), Some(95));
+            assert_eq!(dom_code_to_key("NonConvert"), Some(102));
+            assert_eq!(dom_code_to_key("Convert"), Some(104));
+            assert_eq!(dom_code_to_key("KanaMode"), Some(104));
+            assert_eq!(dom_code_to_key("Help"), Some(114));
+
+            let mut mapper = InputMapper::default();
+            // Legacy peer (supports_wheel_unit == false) always emits pixel wheel unit.
+            let legacy_wheel = mapper
+                .map(&RdInputEvent::Wheel {
+                    dx: 0.0,
+                    dy: -120.0,
+                    discrete: true,
+                })
+                .unwrap();
+            assert!(!legacy_wheel.is_discrete_wheel());
+
+            // Modern peer (supports_wheel_unit == true) preserves discrete vs pixel flag.
+            mapper.set_supports_wheel_unit(true);
+            let discrete = mapper
+                .map(&RdInputEvent::Wheel {
+                    dx: 0.0,
+                    dy: -120.0,
+                    discrete: true,
+                })
+                .unwrap();
+            assert!(discrete.is_discrete_wheel());
+            let pixel = mapper
+                .map(&RdInputEvent::Wheel {
+                    dx: 2.5,
+                    dy: -12.0,
+                    discrete: false,
+                })
+                .unwrap();
+            assert!(!pixel.is_discrete_wheel());
+
+            let notice = encode_notice_message("error", "Clipboard exceeds 4 KiB limit");
+            assert_eq!(notice[0], FRAME_KIND_NOTICE);
+            let parsed: serde_json::Value = serde_json::from_slice(&notice[1..]).unwrap();
+            assert_eq!(parsed["level"], "error");
+            assert_eq!(parsed["message"], "Clipboard exceeds 4 KiB limit");
         }
     }
 }
@@ -1258,6 +1751,7 @@ pub mod viewer {
                 audio_muted,
                 display_modes,
                 display_mode_error,
+                host_os: session.host_os().map(str::to_owned),
             }
         }
 
@@ -1269,6 +1763,15 @@ pub mod viewer {
                 .frames
                 .send(Response::new(wire::encode_meta_message(&meta)));
             meta
+        }
+
+        /// Emits a `FRAME_KIND_NOTICE` (`0x09`) payload to the viewer frontend.
+        pub fn emit_notice(&self, level: &str, message: &str) {
+            emit_notice_on(&self.frames, level, message);
+        }
+
+        pub(super) fn frames_channel(&self) -> &Channel<Response> {
+            &self.frames
         }
     }
 
@@ -1431,6 +1934,71 @@ pub mod viewer {
         tx: mpsc::Sender<ferryx_rd_proto::SecureAttentionResult>,
     }
 
+    struct ClipboardPollerState {
+        stopped: bool,
+        fast_until: Option<Instant>,
+    }
+
+    /// Controls `ferryx-rd-clipboard` wakeup cadence: normally 500 ms, switching to
+    /// 75 ms for 600 ms after a copy/cut chord so clipboard changes sync immediately.
+    pub struct ClipboardPollerControl {
+        state: std::sync::Mutex<ClipboardPollerState>,
+        cvar: std::sync::Condvar,
+    }
+
+    impl Default for ClipboardPollerControl {
+        fn default() -> Self {
+            Self {
+                state: std::sync::Mutex::new(ClipboardPollerState {
+                    stopped: false,
+                    fast_until: None,
+                }),
+                cvar: std::sync::Condvar::new(),
+            }
+        }
+    }
+
+    impl ClipboardPollerControl {
+        pub fn trigger_fast_poll(&self) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.fast_until = Some(Instant::now() + FAST_CLIPBOARD_POLL_WINDOW);
+            self.cvar.notify_all();
+        }
+
+        pub fn stop(&self) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.stopped = true;
+            self.cvar.notify_all();
+        }
+
+        fn wait_next(&self, stop: &AtomicBool) -> bool {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.stopped || stop.load(Ordering::SeqCst) {
+                return true;
+            }
+            let now = Instant::now();
+            let timeout = if guard.fast_until.is_some_and(|until| until > now) {
+                FAST_CLIPBOARD_POLL_INTERVAL
+            } else {
+                LOCAL_CLIPBOARD_POLL_INTERVAL
+            };
+            let (next, _) = self
+                .cvar
+                .wait_timeout(guard, timeout)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            next.stopped || stop.load(Ordering::SeqCst)
+        }
+    }
+
     /// State shared by the receive thread, the decode thread and the session's commands.
     #[derive(Clone)]
     pub struct ViewerShared {
@@ -1444,6 +2012,8 @@ pub mod viewer {
         pub session_handle: Arc<Mutex<Option<Arc<ClientSession>>>>,
         /// Built lazily on a std thread; clipboard calls block on OS I/O.
         pub clipboard_bridge: Arc<Mutex<Option<RdClipboardBridge>>>,
+        /// Wakes `ferryx-rd-clipboard` on shutdown or post-copy fast-poll bursts.
+        pub clipboard_poller: Arc<ClipboardPollerControl>,
         /// At most one in-flight Secure Attention (Ctrl+Alt+Del) request waiter.
         pub sas_waiter: Arc<Mutex<Option<SasWaiter>>>,
         /// The viewing window's refresh rate; changes live with the monitor.
@@ -1482,6 +2052,7 @@ pub mod viewer {
                 ))),
                 session_handle: Arc::new(Mutex::new(None)),
                 clipboard_bridge: Arc::new(Mutex::new(None)),
+                clipboard_poller: Arc::new(ClipboardPollerControl::default()),
                 sas_waiter: Arc::new(Mutex::new(None)),
                 target_fps: Arc::new(AtomicU32::new(target_fps)),
                 jpeg_quality: Arc::new(AtomicU32::new(DEFAULT_JPEG_QUALITY)),
@@ -1879,6 +2450,18 @@ pub mod viewer {
         let _ = frames.send(Response::new(wire::encode_status_message(state, reason)));
     }
 
+    pub(super) fn emit_notice_on(frames: &Channel<Response>, level: &str, message: &str) {
+        let _ = frames.send(Response::new(wire::encode_notice_message(level, message)));
+    }
+
+    pub(super) fn clipboard_oversized_notice_message(limit: usize) -> String {
+        if limit >= ferryx_rd_proto::MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES as usize {
+            "Clipboard text exceeds the 2 MiB remote desktop limit".to_owned()
+        } else {
+            "Clipboard text exceeds the 4 KiB remote desktop limit for this host".to_owned()
+        }
+    }
+
     /// Flags crossing between receive, decode and clipboard threads.
     struct PipelineSignals {
         /// Codec, size or host session changed: rebuild the decoder from the next keyframe.
@@ -1889,20 +2472,155 @@ pub mod viewer {
         connected: AtomicBool,
         /// Transport reconnect is currently in flight.
         reconnecting: AtomicBool,
-        /// Wakes `ferryx-rd-clipboard` immediately when the session shuts down.
-        clipboard_stop: (std::sync::Mutex<bool>, std::sync::Condvar),
-    }
-
-    impl PipelineSignals {
-        fn stop_clipboard(&self) {
-            let (lock, cvar) = &self.clipboard_stop;
-            let mut stopped = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            *stopped = true;
-            cvar.notify_all();
-        }
     }
 
     const LOCAL_CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(500);
+    const FAST_CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(75);
+    const FAST_CLIPBOARD_POLL_WINDOW: Duration = Duration::from_millis(600);
+
+    enum RemoteClipboardWrite {
+        Text(String),
+        Image(Vec<u8>),
+    }
+
+    #[derive(Default)]
+    struct RemoteClipboardWriterState {
+        pending: Option<RemoteClipboardWrite>,
+        stopped: bool,
+    }
+
+    /// Single-slot coalescing remote clipboard applier so slow OS clipboard subprocesses
+    /// (e.g. Linux `wl-copy`/`xclip`) never block `ferryx-rd-recv`.
+    #[derive(Default)]
+    struct RemoteClipboardWriter {
+        state: std::sync::Mutex<RemoteClipboardWriterState>,
+        cvar: std::sync::Condvar,
+    }
+
+    impl RemoteClipboardWriter {
+        fn push(&self, item: RemoteClipboardWrite) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !guard.stopped {
+                guard.pending = Some(item);
+                self.cvar.notify_one();
+            }
+        }
+
+        fn stop(&self) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.stopped = true;
+            guard.pending = None;
+            self.cvar.notify_all();
+        }
+
+        fn take_next(&self) -> Option<RemoteClipboardWrite> {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                if guard.stopped {
+                    return None;
+                }
+                if let Some(item) = guard.pending.take() {
+                    return Some(item);
+                }
+                guard = self
+                    .cvar
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+    }
+
+    fn remote_clipboard_writer_loop(
+        session: Arc<ClientSession>,
+        shared: ViewerShared,
+        writer: Arc<RemoteClipboardWriter>,
+    ) {
+        while let Some(item) = writer.take_next() {
+            let allow = session.clipboard_allowed().unwrap_or(false);
+            if !allow {
+                continue;
+            }
+            let mut bridge_guard = shared.clipboard_bridge.lock();
+            let bridge = bridge_guard.get_or_insert_with(RdClipboardBridge::new);
+            match item {
+                RemoteClipboardWrite::Text(text) => bridge.apply_remote_text(&text, allow),
+                RemoteClipboardWrite::Image(png) => {
+                    if let Err(err) = bridge.apply_remote_image(&png, allow) {
+                        tracing::debug!(%err, "remote desktop local clipboard image write skipped");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads local clipboard text/image via `RdClipboardBridge` and immediately pushes any
+    /// new local selection onto the session TCP stream (emitting `FRAME_KIND_NOTICE` if text
+    /// exceeds the peer's negotiated limit).
+    pub(super) fn poll_and_push_local_clipboard(
+        session: &ClientSession,
+        shared: &ViewerShared,
+        frames: &Channel<Response>,
+        include_pre_connect: bool,
+    ) {
+        if !session.clipboard_allowed().unwrap_or(false) {
+            return;
+        }
+        let chunked = session.supports_clipboard_text_chunk();
+        let supports_image = session.supports_clipboard_image();
+        let (text_decision, local_image) = {
+            let mut guard = shared.clipboard_bridge.lock();
+            let bridge = guard.get_or_insert_with(RdClipboardBridge::new);
+            bridge.set_chunked_text_supported(chunked);
+            let decision = if include_pre_connect {
+                bridge.poll_local_text_for_paste(true)
+            } else {
+                bridge.poll_local_text_decision(true)
+            };
+            let image = if matches!(decision, ferryx_rd_app::ClipboardDecision::Send(_)) {
+                bridge.mark_image_change_count_seen();
+                None
+            } else if supports_image {
+                if include_pre_connect {
+                    bridge.poll_local_image_for_paste(true)
+                } else {
+                    bridge.poll_local_image(true)
+                }
+            } else {
+                None
+            };
+            (decision, image)
+        };
+        match text_decision {
+            ferryx_rd_app::ClipboardDecision::Send(text) => {
+                if let Err(error) = session.send_clipboard_text(text) {
+                    if let ferryx_rd_app::SessionError::Oversized { limit, .. } = error {
+                        emit_notice_on(frames, "error", &clipboard_oversized_notice_message(limit));
+                    } else {
+                        tracing::debug!(%error, "remote desktop local clipboard push skipped");
+                    }
+                }
+            }
+            ferryx_rd_app::ClipboardDecision::Oversized => {
+                let limit = session.max_clipboard_text_bytes();
+                emit_notice_on(frames, "error", &clipboard_oversized_notice_message(limit));
+            }
+            _ => {}
+        }
+        if let Some(png) = local_image {
+            if let Err(error) = session.send_clipboard_image(&png) {
+                tracing::debug!(%error, "remote desktop local clipboard image push skipped");
+            }
+        }
+    }
 
     /// Polls the viewer's local clipboard off `ferryx-rd-recv` so blocking OS pasteboard calls
     /// (notably `wl-paste` / `xclip` on Linux) never stall UDP video or audio ingress.
@@ -1910,40 +2628,17 @@ pub mod viewer {
         session: Arc<ClientSession>,
         shared: ViewerShared,
         signals: Arc<PipelineSignals>,
+        frames: Channel<Response>,
         stop: Arc<AtomicBool>,
     ) {
-        let (lock, cvar) = &signals.clipboard_stop;
-        loop {
-            let stopped = {
-                let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if *guard || stop.load(Ordering::SeqCst) {
-                    true
-                } else {
-                    let (next, _) = cvar
-                        .wait_timeout(guard, LOCAL_CLIPBOARD_POLL_INTERVAL)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    *next || stop.load(Ordering::SeqCst)
-                }
-            };
-            if stopped {
-                break;
-            }
+        while !shared.clipboard_poller.wait_next(&stop) {
             if !signals.connected.load(Ordering::SeqCst)
                 || signals.reconnecting.load(Ordering::SeqCst)
                 || !session.clipboard_allowed().unwrap_or(false)
             {
                 continue;
             }
-            let local_text = shared
-                .clipboard_bridge
-                .lock()
-                .get_or_insert_with(RdClipboardBridge::new)
-                .poll_local_text(true);
-            if let Some(text) = local_text {
-                if let Err(error) = session.send_clipboard_text(text) {
-                    tracing::debug!(%error, "remote desktop local clipboard push skipped");
-                }
-            }
+            poll_and_push_local_clipboard(&session, &shared, &frames, false);
         }
     }
 
@@ -1973,16 +2668,26 @@ pub mod viewer {
             viewer_closed: AtomicBool::new(false),
             connected: AtomicBool::new(false),
             reconnecting: AtomicBool::new(false),
-            clipboard_stop: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
         });
+        let remote_clipboard_writer = Arc::new(RemoteClipboardWriter::default());
+        let remote_clipboard_thread = {
+            let session = Arc::clone(&session);
+            let shared = shared.clone();
+            let writer = Arc::clone(&remote_clipboard_writer);
+            std::thread::Builder::new()
+                .name("ferryx-rd-clip-write".to_owned())
+                .spawn(move || remote_clipboard_writer_loop(session, shared, writer))
+                .ok()
+        };
         let clipboard_poller = {
             let session = Arc::clone(&session);
             let shared = shared.clone();
             let signals = Arc::clone(&signals);
+            let frames = frames.clone();
             let stop = Arc::clone(&stop);
             std::thread::Builder::new()
                 .name("ferryx-rd-clipboard".to_owned())
-                .spawn(move || clipboard_poll_loop(session, shared, signals, stop))
+                .spawn(move || clipboard_poll_loop(session, shared, signals, frames, stop))
                 .ok()
         };
         let decode = {
@@ -2009,6 +2714,7 @@ pub mod viewer {
                     &shared,
                     &signals,
                     &codec_policy,
+                    &remote_clipboard_writer,
                 );
                 shared.frame_queue.close();
                 if decode.join().is_err() {
@@ -2019,10 +2725,16 @@ pub mod viewer {
             Err(error) => Some(format!("Remote desktop decoder could not start: {error}")),
         };
         shared.frame_queue.close();
-        signals.stop_clipboard();
+        shared.clipboard_poller.stop();
+        remote_clipboard_writer.stop();
         if let Some(handle) = clipboard_poller {
             if handle.join().is_err() {
                 tracing::warn!("remote desktop clipboard thread panicked");
+            }
+        }
+        if let Some(handle) = remote_clipboard_thread {
+            if handle.join().is_err() {
+                tracing::warn!("remote desktop remote clipboard writer thread panicked");
             }
         }
         shared.clear_sas();
@@ -2057,18 +2769,6 @@ pub mod viewer {
             clip(host),
             clip(reason.unwrap_or("none")),
         )
-    }
-
-    fn apply_remote_clipboard(session: &ClientSession, shared: &ViewerShared, text: &str) {
-        let allow = session.clipboard_allowed().unwrap_or(false);
-        if !allow {
-            return;
-        }
-        shared
-            .clipboard_bridge
-            .lock()
-            .get_or_insert_with(RdClipboardBridge::new)
-            .apply_remote_text(text, allow);
     }
 
     /// Restarts the decode chain after a host session change: fresh queue (the host
@@ -2107,6 +2807,7 @@ pub mod viewer {
         shared: &ViewerShared,
         signals: &PipelineSignals,
         codec_policy: &Mutex<RdCodecPolicy>,
+        remote_clipboard_writer: &RemoteClipboardWriter,
     ) -> Option<String> {
         let frames = &runtime.frames;
         status(frames, "connecting", None);
@@ -2223,7 +2924,7 @@ pub mod viewer {
                         shared.resolve_sas(response);
                     }
                     Ok(SessionEvent::Clipboard(text)) => {
-                        apply_remote_clipboard(session, shared, &text);
+                        remote_clipboard_writer.push(RemoteClipboardWrite::Text(text.clone()));
                         if frames
                             .send(Response::new(wire::encode_clipboard_message(&text)))
                             .is_err()
@@ -2247,9 +2948,7 @@ pub mod viewer {
             };
             if let Ok(Some(png)) = clipboard_image {
                 if session.clipboard_allowed().unwrap_or(false) {
-                    if let Err(err) = crate::clipboard_image::write_clipboard_image_png(&png) {
-                        tracing::debug!(%err, "remote desktop local clipboard image write skipped");
-                    }
+                    remote_clipboard_writer.push(RemoteClipboardWrite::Image(png.clone()));
                     if frames
                         .send(Response::new(wire::encode_clipboard_image_message(&png)))
                         .is_err()
@@ -3014,6 +3713,118 @@ pub mod viewer {
     }
 }
 
+/// Active remote-desktop keyboard shortcut capture target for a desktop window.
+#[cfg(feature = "remote-desktop")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RdCaptureTarget {
+    pub window_label: String,
+    pub session_id: String,
+    pub capture_shortcuts: bool,
+    pub remap_cmd_to_ctrl: bool,
+}
+
+/// Tauri-managed state coordinating native OS shortcut capture and clipboard flushing
+/// with active remote desktop sessions.
+#[cfg(feature = "remote-desktop")]
+#[derive(Clone, Default)]
+pub struct RemoteDesktopState {
+    active_capture: std::sync::Arc<parking_lot::RwLock<Option<RdCaptureTarget>>>,
+}
+
+#[cfg(feature = "remote-desktop")]
+impl RemoteDesktopState {
+    pub fn set_capture(
+        &self,
+        window_label: String,
+        session_id: Option<String>,
+        capture_shortcuts: bool,
+        remap_cmd_to_ctrl: bool,
+    ) {
+        let mut guard = self.active_capture.write();
+        match session_id {
+            Some(session_id) => {
+                *guard = Some(RdCaptureTarget {
+                    window_label,
+                    session_id,
+                    capture_shortcuts,
+                    remap_cmd_to_ctrl,
+                });
+            }
+            None => {
+                if guard
+                    .as_ref()
+                    .is_some_and(|target| target.window_label == window_label)
+                {
+                    *guard = None;
+                }
+            }
+        }
+    }
+
+    pub fn clear_session(&self, session_id: &str) {
+        let mut guard = self.active_capture.write();
+        if guard
+            .as_ref()
+            .is_some_and(|target| target.session_id == session_id)
+        {
+            *guard = None;
+        }
+    }
+
+    pub fn clear_window(&self, window_label: &str) {
+        let mut guard = self.active_capture.write();
+        if guard
+            .as_ref()
+            .is_some_and(|target| target.window_label == window_label)
+        {
+            *guard = None;
+        }
+    }
+
+    pub fn is_window_capturing(&self, window_label: &str) -> bool {
+        let guard = self.active_capture.read();
+        guard.as_ref().is_some_and(|target| {
+            target.capture_shortcuts
+                && target.window_label == window_label
+                && commands::has_live_session(&target.session_id)
+        })
+    }
+
+    /// Reads current local clipboard text/image via `RdClipboardBridge` and immediately
+    /// pushes any new local selection onto the session TCP stream before a paste chord.
+    pub fn flush_local_clipboard_before_paste(&self, session_id: &str) {
+        commands::flush_local_clipboard_before_paste(session_id);
+    }
+
+    /// Forwards a captured native macOS key event directly to the active remote desktop
+    /// session for `window_label`. Returns `true` when the key was handled and dispatched.
+    pub fn handle_macos_captured_key(
+        &self,
+        window_label: &str,
+        mac_key_code: u16,
+        down: bool,
+        modifiers_bits: u16,
+    ) -> bool {
+        let target = {
+            let guard = self.active_capture.read();
+            guard
+                .as_ref()
+                .filter(|target| target.capture_shortcuts && target.window_label == window_label)
+                .map(|target| (target.session_id.clone(), target.remap_cmd_to_ctrl))
+        };
+        let Some((session_id, remap_cmd_to_ctrl)) = target else {
+            return false;
+        };
+        commands::handle_macos_captured_key(
+            &session_id,
+            remap_cmd_to_ctrl,
+            mac_key_code,
+            down,
+            modifiers_bits,
+        )
+    }
+}
+
 /// Registered in `lib.rs` by full path so tauri's per-command macros resolve.
 #[cfg(feature = "remote-desktop")]
 pub mod commands {
@@ -3151,7 +3962,20 @@ pub mod commands {
         pub byte_length: usize,
     }
 
+    enum RdInputOp {
+        FlushClipboard,
+        Events(Vec<InputEvent>),
+        UnicodeText { text: String, x: f32, y: f32 },
+        TriggerFastClipboardPoll,
+    }
+
+    struct RdInputJob {
+        ops: Vec<RdInputOp>,
+        reply: Option<tokio::sync::oneshot::Sender<Result<(), IpcError>>>,
+    }
+
     struct RdSession {
+        session_id: String,
         session: ClientSession,
         target: RdTransferTarget,
         mapper: Mutex<InputMapper>,
@@ -3163,15 +3987,79 @@ pub mod commands {
         shared: viewer::ViewerShared,
         /// `ferryx-rd-recv`; it joins `ferryx-rd-decode` itself before exiting.
         recv_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+        /// Ordered FIFO input/clipboard-flush channel shared by `cmd_rd_input` and native
+        /// macOS shortcut capture so key events and pre-paste flushes never reorder.
+        input_tx: Mutex<Option<std::sync::mpsc::Sender<RdInputJob>>>,
+        input_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+        /// Attached Tauri-managed capture state, cleared automatically when the session ends.
+        capture_state: Mutex<Option<super::RemoteDesktopState>>,
+    }
+
+    fn map_input_session_error(error: ferryx_rd_app::SessionError) -> IpcError {
+        match error {
+            ferryx_rd_app::SessionError::PermissionDenied => rd_error(
+                RD_PERMISSION_REQUIRED,
+                "The host does not allow input from this session",
+            ),
+            other => rd_error(RD_CONNECT_FAILED, other.to_string()),
+        }
+    }
+
+    fn execute_input_ops(
+        session: &ClientSession,
+        shared: &viewer::ViewerShared,
+        runtime: &ViewerRuntime,
+        ops: Vec<RdInputOp>,
+    ) -> Result<(), IpcError> {
+        for op in ops {
+            match op {
+                RdInputOp::FlushClipboard => {
+                    viewer::poll_and_push_local_clipboard(
+                        session,
+                        shared,
+                        runtime.frames_channel(),
+                        true,
+                    );
+                }
+                RdInputOp::Events(batch) => {
+                    if !batch.is_empty() {
+                        session
+                            .send_inputs(&batch)
+                            .map_err(map_input_session_error)?;
+                    }
+                }
+                RdInputOp::UnicodeText { text, x, y } => {
+                    session
+                        .send_unicode_text_at(&text, x, y)
+                        .map_err(map_input_session_error)?;
+                }
+                RdInputOp::TriggerFastClipboardPoll => {
+                    shared.clipboard_poller.trigger_fast_poll();
+                }
+            }
+        }
+        Ok(())
     }
 
     impl RdSession {
-        /// Stops both pipeline threads and releases the presenter and audio. Blocks while
+        /// Stops pipeline threads and releases capture state, presenter and audio. Blocks while
         /// the receive thread winds down, so async callers run it on a blocking thread.
         fn shutdown(&self) {
+            if let Some(state) = self.capture_state.lock().take() {
+                state.clear_session(&self.session_id);
+            }
             self.stop.store(true, Ordering::SeqCst);
-            // Wakes a decoder parked on an empty queue.
+            // Wakes a decoder parked on an empty queue and closes the FIFO input worker.
             self.shared.frame_queue.close();
+            self.shared.clipboard_poller.stop();
+            self.input_tx.lock().take();
+            if let Some(input_thread) = self.input_thread.lock().take() {
+                if input_thread.thread().id() != std::thread::current().id()
+                    && input_thread.join().is_err()
+                {
+                    tracing::warn!("remote desktop input worker thread panicked");
+                }
+            }
             self.session.interrupt();
             self.bridge_stop.send_replace(true);
             let recv = self.recv_thread.lock().take();
@@ -3200,6 +4088,73 @@ pub mod commands {
             .lock()
             .as_ref()
             .and_then(|sessions| sessions.get(id).cloned())
+    }
+
+    pub(super) fn has_live_session(id: &str) -> bool {
+        SESSIONS
+            .lock()
+            .as_ref()
+            .is_some_and(|sessions| sessions.contains_key(id))
+    }
+
+    pub(super) fn flush_local_clipboard_before_paste(session_id: &str) {
+        let Some(entry) = find_session(session_id) else {
+            return;
+        };
+        viewer::poll_and_push_local_clipboard(
+            &entry.session,
+            &entry.shared,
+            entry.runtime.frames_channel(),
+            true,
+        );
+    }
+
+    pub(super) fn handle_macos_captured_key(
+        session_id: &str,
+        remap_cmd_to_ctrl: bool,
+        mac_key_code: u16,
+        down: bool,
+        modifiers_bits: u16,
+    ) -> bool {
+        let Some(entry) = find_session(session_id) else {
+            return false;
+        };
+        let host_os = entry.session.host_os();
+        let mapped = {
+            let mut mapper = entry.mapper.lock();
+            mapper.set_host_os(host_os);
+            mapper.set_remap_cmd_to_ctrl(remap_cmd_to_ctrl);
+            mapper.map_mac_key(mac_key_code, down, modifiers_bits)
+        };
+        if mapped.is_empty() {
+            return true;
+        }
+        let mut ops = Vec::new();
+        let mut pending = Vec::new();
+        for ev in mapped {
+            if wire::is_paste_chord(&ev, host_os) {
+                if !pending.is_empty() {
+                    ops.push(RdInputOp::Events(std::mem::take(&mut pending)));
+                }
+                ops.push(RdInputOp::FlushClipboard);
+                pending.push(ev);
+            } else {
+                let copy_or_cut = wire::is_copy_or_cut_chord(&ev, host_os);
+                pending.push(ev);
+                if copy_or_cut {
+                    ops.push(RdInputOp::Events(std::mem::take(&mut pending)));
+                    ops.push(RdInputOp::TriggerFastClipboardPoll);
+                }
+            }
+        }
+        if !pending.is_empty() {
+            ops.push(RdInputOp::Events(pending));
+        }
+        let tx = entry.input_tx.lock().clone();
+        match tx {
+            Some(tx) => tx.send(RdInputJob { ops, reply: None }).is_ok(),
+            None => false,
+        }
     }
 
     /// The GUI reads the same paired-host inventory the daemon owns, under the same data dir.
@@ -3471,7 +4426,29 @@ pub mod commands {
             },
             transport::BridgeKind::Ssh { host, .. } => RdTransferTarget::Ssh(host.clone()),
         };
+        let (input_tx, input_rx) = std::sync::mpsc::channel::<RdInputJob>();
+        let input_session = session.clone();
+        let input_shared = shared.clone();
+        let input_runtime = Arc::clone(&runtime);
+        let input_thread = std::thread::Builder::new()
+            .name("ferryx-rd-input".to_owned())
+            .spawn(move || {
+                while let Ok(job) = input_rx.recv() {
+                    let result =
+                        execute_input_ops(&input_session, &input_shared, &input_runtime, job.ops);
+                    if let Some(reply) = job.reply {
+                        let _ = reply.send(result);
+                    }
+                }
+            })
+            .map_err(|error| {
+                rd_error(
+                    RD_CONNECT_FAILED,
+                    format!("Could not start the remote desktop input worker: {error}"),
+                )
+            })?;
         let entry = Arc::new(RdSession {
+            session_id: rd_session_id.clone(),
             session: session.clone(),
             target: transfer_target,
             mapper: Mutex::new(InputMapper::default()),
@@ -3480,6 +4457,9 @@ pub mod commands {
             bridge_stop,
             shared: shared.clone(),
             recv_thread: Mutex::new(None),
+            input_tx: Mutex::new(Some(input_tx)),
+            input_thread: Mutex::new(Some(input_thread)),
+            capture_state: Mutex::new(None),
         });
         SESSIONS
             .lock()
@@ -3583,54 +4563,131 @@ pub mod commands {
                 }
             }
         }
-        let batches: Vec<Vec<InputEvent>> = {
+        let host_os = entry.session.host_os();
+        let supports_wheel_unit = entry.session.supports_wheel_unit();
+        let ops: Vec<RdInputOp> = {
             let mut mapper = entry.mapper.lock();
-            let mut batches = Vec::new();
+            mapper.set_host_os(host_os);
+            mapper.set_supports_wheel_unit(supports_wheel_unit);
+            let mut ops = Vec::new();
             let mut pending = Vec::new();
             for event in slice {
                 match event {
                     RdInputEvent::UnicodeText { text } => {
-                        let chunks =
-                            wire::split_unicode_text_chunks(text, wire::MAX_UNICODE_TEXT_UNITS);
-                        if chunks.is_empty() {
+                        if text.is_empty() {
                             continue;
                         }
                         if !pending.is_empty() {
-                            batches.push(std::mem::take(&mut pending));
+                            ops.push(RdInputOp::Events(std::mem::take(&mut pending)));
                         }
-                        for chunk in chunks {
-                            batches.push(mapper.map_unicode_chunk(chunk));
-                        }
+                        let (x, y) = mapper.pointer_pos();
+                        ops.push(RdInputOp::UnicodeText {
+                            text: text.clone(),
+                            x,
+                            y,
+                        });
                     }
                     other => {
-                        if let Some(mapped) = mapper.map(other) {
-                            pending.push(mapped);
+                        for mapped in mapper.map_events(other) {
+                            if wire::is_paste_chord(&mapped, host_os) {
+                                if !pending.is_empty() {
+                                    ops.push(RdInputOp::Events(std::mem::take(&mut pending)));
+                                }
+                                ops.push(RdInputOp::FlushClipboard);
+                                pending.push(mapped);
+                            } else {
+                                let copy_or_cut = wire::is_copy_or_cut_chord(&mapped, host_os);
+                                pending.push(mapped);
+                                if copy_or_cut {
+                                    ops.push(RdInputOp::Events(std::mem::take(&mut pending)));
+                                    ops.push(RdInputOp::TriggerFastClipboardPoll);
+                                }
+                            }
                         }
                     }
                 }
             }
             if !pending.is_empty() {
-                batches.push(pending);
+                ops.push(RdInputOp::Events(pending));
             }
-            batches
+            ops
         };
-        if batches.is_empty() {
+        if ops.is_empty() {
             return Ok(());
         }
-        crate::ipc::run_blocking(move || {
-            for batch in batches {
-                entry
-                    .session
-                    .send_inputs(&batch)
-                    .map_err(|error| match error {
-                        ferryx_rd_app::SessionError::PermissionDenied => rd_error(
-                            RD_PERMISSION_REQUIRED,
-                            "The host does not allow input from this session",
-                        ),
-                        other => rd_error(RD_CONNECT_FAILED, other.to_string()),
-                    })?;
+        let tx = entry.input_tx.lock().clone();
+        if let Some(tx) = tx {
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            if tx
+                .send(RdInputJob {
+                    ops,
+                    reply: Some(reply_tx),
+                })
+                .is_err()
+            {
+                return Err(rd_error(
+                    RD_NOT_FOUND,
+                    "That remote desktop session has ended",
+                ));
             }
-            Ok(())
+            return reply_rx
+                .await
+                .map_err(|_| rd_error(RD_NOT_FOUND, "That remote desktop session has ended"))?;
+        }
+        crate::ipc::run_blocking(move || {
+            execute_input_ops(&entry.session, &entry.shared, &entry.runtime, ops)
+        })
+        .await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_rd_set_input_capture<R: tauri::Runtime>(
+        window: tauri::Window<R>,
+        state: tauri::State<'_, super::RemoteDesktopState>,
+        session_id: Option<String>,
+        capture_shortcuts: bool,
+        remap_cmd_to_ctrl: bool,
+    ) -> Result<(), IpcError> {
+        let label = window.label().to_owned();
+        if let Some(ref sid) = session_id {
+            if let Some(entry) = find_session(sid) {
+                entry.mapper.lock().set_remap_cmd_to_ctrl(remap_cmd_to_ctrl);
+                *entry.capture_state.lock() = Some(state.inner().clone());
+                state.set_capture(
+                    label,
+                    Some(sid.clone()),
+                    capture_shortcuts,
+                    remap_cmd_to_ctrl,
+                );
+            } else {
+                state.clear_window(&label);
+            }
+        } else {
+            state.set_capture(label, None, false, remap_cmd_to_ctrl);
+        }
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub async fn cmd_rd_read_local_clipboard() -> Result<String, IpcError> {
+        crate::ipc::run_blocking(|| {
+            crate::ipc::remote_desktop_media::read_local_clipboard_text()
+                .map_err(|error| rd_error(RD_CONNECT_FAILED, error.to_string()))
+        })
+        .await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_rd_write_local_clipboard(text: String) -> Result<(), IpcError> {
+        if text.len() > ferryx_rd_proto::MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES as usize {
+            return Err(rd_error(
+                RD_INVALID_OPTIONS,
+                "Clipboard text exceeds the 2 MiB remote desktop limit",
+            ));
+        }
+        crate::ipc::run_blocking(move || {
+            crate::ipc::remote_desktop_media::write_local_clipboard_text(&text)
+                .map_err(|error| rd_error(RD_CONNECT_FAILED, error.to_string()))
         })
         .await
     }
@@ -3821,11 +4878,11 @@ pub mod commands {
         text: String,
     ) -> Result<(), IpcError> {
         let entry = session_or_not_found(&rd_session_id)?;
-        if text.len() > wire::MAX_CLIPBOARD_BYTES {
-            return Err(rd_error(
-                RD_INVALID_OPTIONS,
-                "Clipboard text exceeds the 4 KiB remote desktop limit",
-            ));
+        let max_bytes = entry.session.max_clipboard_text_bytes();
+        if text.len() > max_bytes {
+            let message = viewer::clipboard_oversized_notice_message(max_bytes);
+            entry.runtime.emit_notice("error", &message);
+            return Err(rd_error(RD_INVALID_OPTIONS, message));
         }
         crate::ipc::run_blocking(move || {
             if !entry.session.clipboard_allowed().unwrap_or(false) {
@@ -3834,7 +4891,6 @@ pub mod commands {
                     "The host does not allow clipboard sharing for this session",
                 ));
             }
-            // Sends ControlMessage::ClipboardSyncUpdate (client to host).
             entry
                 .session
                 .send_clipboard_text(text.clone())
@@ -3843,6 +4899,11 @@ pub mod commands {
                         RD_PERMISSION_REQUIRED,
                         "The host does not allow clipboard sharing for this session",
                     ),
+                    ferryx_rd_app::SessionError::Oversized { limit, .. } => {
+                        let message = viewer::clipboard_oversized_notice_message(limit);
+                        entry.runtime.emit_notice("error", &message);
+                        rd_error(RD_INVALID_OPTIONS, message)
+                    }
                     other => rd_error(RD_CONNECT_FAILED, other.to_string()),
                 })?;
             if let Some(bridge) = entry.shared.clipboard_bridge.lock().as_mut() {
@@ -3930,24 +4991,46 @@ pub mod commands {
         }
         let seq = wire::special_key_sequence(action)
             .ok_or_else(|| rd_error(RD_UNSUPPORTED, "Unsupported special key action"))?;
+        // Bypass cross-OS Cmd/Ctrl remapping so toolbar Meta, Alt+Tab and Cmd+Tab always
+        // send their literal keys. Lock is released before any async delay or I/O.
         let mapped: Vec<InputEvent> = {
             let mut mapper = entry.mapper.lock();
-            seq.iter().filter_map(|ev| mapper.map(ev)).collect()
+            seq.iter().flat_map(|ev| mapper.map_literal(ev)).collect()
         };
         if mapped.is_empty() {
+            return Ok(());
+        }
+        let staged_chord = matches!(
+            action,
+            RdSpecialKeyAction::AltTab
+                | RdSpecialKeyAction::CmdTab
+                | RdSpecialKeyAction::CmdW
+                | RdSpecialKeyAction::CmdT
+                | RdSpecialKeyAction::CmdN
+                | RdSpecialKeyAction::CtrlW
+                | RdSpecialKeyAction::AltF4
+        );
+        if staged_chord {
+            for (index, ev) in mapped.into_iter().enumerate() {
+                if index > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                }
+                let entry_step = Arc::clone(&entry);
+                crate::ipc::run_blocking(move || {
+                    entry_step
+                        .session
+                        .send_inputs(&[ev])
+                        .map_err(map_input_session_error)
+                })
+                .await?;
+            }
             return Ok(());
         }
         crate::ipc::run_blocking(move || {
             entry
                 .session
                 .send_inputs(&mapped)
-                .map_err(|error| match error {
-                    ferryx_rd_app::SessionError::PermissionDenied => rd_error(
-                        RD_PERMISSION_REQUIRED,
-                        "The host does not allow input from this session",
-                    ),
-                    other => rd_error(RD_CONNECT_FAILED, other.to_string()),
-                })
+                .map_err(map_input_session_error)
         })
         .await
     }
@@ -4319,7 +5402,11 @@ pub mod commands {
                         "The clipboard image is invalid or exceeds the 8 MiB limit",
                     ),
                     other => rd_error(RD_CONNECT_FAILED, other.to_string()),
-                })
+                })?;
+            if let Some(bridge) = entry.shared.clipboard_bridge.lock().as_mut() {
+                bridge.record_local_image_send(&png);
+            }
+            Ok(())
         })
         .await?;
         Ok(byte_length)

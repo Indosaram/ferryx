@@ -46,8 +46,6 @@ pub enum KeeperStartupError {
     Discovery { detail: String },
     /// The durable table could not be written while this pass was pinning the ownership flag.
     OwnershipWriteRefused { detail: String },
-    /// The keeper-ownership override named a mode this build does not implement.
-    OwnershipPolicyUnknown { detail: String },
     /// `keeper_launchd` refused the install, prune or plist write.
     Service(KeeperServiceError),
 }
@@ -76,11 +74,6 @@ impl std::fmt::Display for KeeperStartupError {
                 f,
                 "KEEPER_OWNERSHIP_WRITE_REFUSED: {detail}; the persisted ownership flag was left \
                  exactly as it was, so no session was moved between owners"
-            ),
-            Self::OwnershipPolicyUnknown { detail } => write!(
-                f,
-                "KEEPER_OWNERSHIP_POLICY_UNKNOWN: {detail}; the flag was not changed, because an \
-                 unrecognised value must never be read as either enable or disable"
             ),
             Self::Service(error) => write!(f, "KEEPER_SERVICE_REFUSED: {error}"),
         }
@@ -142,10 +135,9 @@ pub struct KeeperStartupReport {
     pub activation: KeeperActivation,
     /// Whether a keeper answered on this runtime's socket after the install pass.
     pub keeper_live: bool,
-    /// `None` when the pass stopped before activation. `Some(outcome)` is the runtime-bound
-    /// activation: `outcome.is_active()` holds only when this runtime's keeper proved live *and*
-    /// the durable flag that routes new sessions to it is set, which are exactly the two
-    /// conditions supervised restart needs.
+    /// `None` when the routing flag could not be written. `Some(outcome)` is always
+    /// `Suppressed`: new sessions are owned by the daemon, and the outcome names how many
+    /// keeper-held sessions this pass still serves.
     pub ownership: Option<crate::daemon::keeper_session::ActivationOutcome>,
     /// Keeper-held sessions discovered from the keeper itself, reconciled into the durable table.
     pub sessions: Vec<String>,
@@ -624,12 +616,14 @@ pub fn reconcile(
 }
 
 /// The whole production startup pass: install this build's generation, check whether a keeper is
-/// live, reconcile its sessions into the durable table, and wire the runtime into the terminal
-/// service so every later spawn and every keeper-owned session's I/O is routed to it.
+/// live, reconcile its sessions into the durable table, wire the runtime into the terminal service
+/// so every session the keeper still holds has its I/O routed to it, and pin new sessions to the
+/// daemon.
 ///
-/// The runtime is always installed, even with no live keeper: routing decisions then read the
-/// durable flag, and a spawn into an absent keeper fails with a typed error instead of silently
-/// falling back to a direct PTY and losing the durability the flag promised.
+/// The keeper only serves sessions an earlier build spawned on it. This daemon opens every new
+/// session's master itself, and a rolling handover moves those masters to the successor over
+/// SCM_RIGHTS, so the durable flag is written off on every start: a flag left on by an earlier
+/// build would otherwise tell the crash supervisor that a restart is survivable when it is not.
 pub fn start_production(
     terminal_service: std::sync::Arc<crate::terminal::TerminalService>,
     vault: std::sync::Arc<crate::vault::VaultBrokerSlot>,
@@ -731,11 +725,10 @@ pub fn start_production(
     let runtime = std::sync::Arc::new(runtime);
     terminal_service.install_keeper(std::sync::Arc::clone(&runtime));
 
-    let (attachment, outcome) = reconcile_and_activate(
+    let (attachment, outcome) = reconcile_and_route_new_sessions_to_daemon(
         &runtime,
         &terminal_service,
         &discovery.sessions,
-        ownership_policy_from_env(),
     );
     // Every principal whose revocation this table still owes is retried here, now that the broker
     // is published: the queue is the only surviving record of a capability whose pane and
@@ -760,10 +753,8 @@ pub fn start_production(
         );
     }
 
-    // Activation comes last, after the recovered sessions have a pump here and the runtime is
-    // installed: new sessions are routed to the keeper only once this runtime can demonstrably
-    // serve the ones the keeper already holds. The outcome is reported, never assumed, and a
-    // failure leaves the flag exactly as it was rather than promising durability it cannot keep.
+    // The flag is written last, after the recovered sessions have a pump here. The outcome is
+    // reported, never assumed.
     match outcome {
         Ok(outcome) => {
             tracing::info!(
@@ -771,15 +762,15 @@ pub fn start_production(
                 keeper_live = report.keeper_live,
                 attached = report.attached.len(),
                 ?outcome,
-                "keeper ownership activation"
+                "new sessions are owned by the daemon"
             );
             report.ownership = Some(outcome);
         }
-        // The flag write is the one step whose failure leaves routing undecided rather than merely
-        // unproven: a spawn after this point reads whatever the table still says. Reported, never
-        // swallowed, and the sessions above are already attached either way.
+        // A flag this pass could not clear still reads as keeper-owned to the crash supervisor,
+        // which would then restart a daemon whose sessions die with it. Reported, never swallowed;
+        // spawns are unaffected, and the sessions above are already attached either way.
         Err(error) => {
-            tracing::warn!(%error, "keeper ownership flag was not written; routing is unchanged")
+            tracing::warn!(%error, "keeper ownership flag was not cleared")
         }
     }
     Ok(report)
@@ -791,92 +782,7 @@ fn runtime_is_isolated() -> bool {
         .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
 }
 
-/// What this pass will do to the new-session routing flag.
-///
-/// The flag is a daemon-start decision, never a live toggle: `Enabled` routes new spawns to the
-/// keeper once one proves live, `Disabled` keeps them direct-owned, and `Unchanged` leaves the
-/// durable value alone. `Disabled` is the production disable surface, and it is a *routing* answer
-/// only -- it never stops this pass from attaching the sessions the keeper already holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OwnershipPolicy {
-    /// Route new sessions to the keeper once this runtime's keeper proves live.
-    Enabled,
-    /// Keep new sessions direct-owned. Existing keeper-owned sessions still attach.
-    Disabled,
-    /// Leave the persisted flag exactly as it is.
-    Unchanged,
-}
-
-/// The environment override that pins the new-session routing flag at daemon start.
-///
-/// The name is deliberately not one of [`crate::daemon::supervisor::ISOLATED_RUNTIME_ENV`]: setting
-/// it must not by itself make a runtime look isolated, or a launch that disabled the keeper would
-/// stop being able to reach its own keeper install tree.
-pub const KEEPER_OWNERSHIP_POLICY_ENV: &str = "FERRYX_KEEPER_OWNERSHIP";
-
-impl OwnershipPolicy {
-    /// Parses the override. An unrecognised value is an error, never a default: reading
-    /// `FERRYX_KEEPER_OWNERSHIP=enabeld` as `Unchanged` would let an operator believe a disable
-    /// happened when nothing was written.
-    pub fn parse(raw: &str) -> Result<Self, KeeperStartupError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "enabled" | "enable" | "on" | "true" | "1" => Ok(Self::Enabled),
-            "disabled" | "disable" | "off" | "false" | "0" => Ok(Self::Disabled),
-            "unchanged" | "auto" => Ok(Self::Unchanged),
-            other => Err(KeeperStartupError::OwnershipPolicyUnknown {
-                detail: format!(
-                    "{KEEPER_OWNERSHIP_POLICY_ENV}={other:?} is not one of \
-                     enabled|disabled|unchanged"
-                ),
-            }),
-        }
-    }
-
-    /// The policy the process environment asks for. An absent or empty value means `Unchanged`, so
-    /// a launch that does not care keeps the persisted flag byte for byte.
-    pub fn from_env(
-        env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
-    ) -> Result<Self, KeeperStartupError> {
-        match env(KEEPER_OWNERSHIP_POLICY_ENV).filter(|value| !value.is_empty()) {
-            // A non-UTF-8 value cannot be any accepted spelling, and guessing would turn a typo into
-            // a silent enable.
-            Some(value) => match value.to_str() {
-                Some(text) => Self::parse(text),
-                None => Err(KeeperStartupError::OwnershipPolicyUnknown {
-                    detail: format!(
-                        "{KEEPER_OWNERSHIP_POLICY_ENV} is not valid UTF-8, so it cannot name a \
-                         routing policy"
-                    ),
-                }),
-            },
-            None => Ok(Self::Unchanged),
-        }
-    }
-
-    /// What this policy says about new sessions, or `None` when it does not say.
-    pub fn routes_new_sessions_to_keeper(&self) -> Option<bool> {
-        match self {
-            Self::Enabled => Some(true),
-            Self::Disabled => Some(false),
-            Self::Unchanged => None,
-        }
-    }
-}
-
-fn ownership_policy_from_env() -> OwnershipPolicy {
-    match OwnershipPolicy::from_env(&|key: &str| std::env::var_os(key)) {
-        Ok(policy) => policy,
-        Err(error) => {
-            // Refusing here would abort the whole startup pass, including attaching keeper-held
-            // sessions, over a typo in an override. The safer reading is "change nothing": the
-            // durable flag stays as the user last set it, and the refusal is logged.
-            tracing::warn!(%error, "keeper ownership override ignored");
-            OwnershipPolicy::Unchanged
-        }
-    }
-}
-
-/// What one reconcile-and-activate step attached.
+/// What one reconcile-and-route step attached.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeeperAttachment {
     /// Sessions that now have an output pump on this runtime, in discovery order.
@@ -885,21 +791,19 @@ pub struct KeeperAttachment {
     pub unserved: Vec<(String, String)>,
 }
 
-/// Attaches every keeper-held session, then applies the routing policy to new sessions.
+/// Attaches every keeper-held session, then clears the durable flag so new sessions stay owned by
+/// the daemon.
 ///
-/// The ordering is the whole contract: attachment happens **first and unconditionally**, before the
-/// flag is touched. Disabling keeper ownership is a statement about new sessions, so a pass that
-/// disabled first and attached second would strand every session the keeper still holds for the
-/// rest of their lives. Attaching first makes the disable harmless by construction rather than by
-/// the order a caller happens to use.
+/// Attachment happens **first and unconditionally**, before the flag is touched: the flag is a rule
+/// for new sessions only, so neither its value nor a failed write may decide whether a session the
+/// keeper already holds gets a pump.
 ///
 /// A failed attach never removes the session's durable record and never closes its keeper-side PTY:
 /// the keeper is still serving it, so that record is the only thing that lets the next pass retry.
-pub fn reconcile_and_activate(
+pub fn reconcile_and_route_new_sessions_to_daemon(
     runtime: &crate::daemon::keeper_session::KeeperRuntime,
     terminal_service: &crate::terminal::TerminalService,
     discovered: &[KeeperSessionView],
-    policy: OwnershipPolicy,
 ) -> (
     KeeperAttachment,
     Result<crate::daemon::keeper_session::ActivationOutcome, KeeperStartupError>,
@@ -907,9 +811,8 @@ pub fn reconcile_and_activate(
     // Both seams are closures so the *contract* below is testable without a keeper socket: attaching
     // needs a live keeper, and the ordering it must obey is exactly what a test has to observe.
     let store = runtime.ownership().store();
-    attach_then_apply_policy(
+    attach_then_route_new_sessions_to_daemon(
         discovered,
-        policy,
         &|session_id: &str| {
             let (recovered, rx) = runtime.attach(session_id)?;
             // Either condition means this hub cannot serve the session's true first byte: the
@@ -924,14 +827,6 @@ pub fn reconcile_and_activate(
             Ok(())
         },
         &|| {
-            runtime
-                .activate_new_sessions()
-                .map_err(|error| error.to_string())
-        },
-        // The disable half of the flag. This is the one production call site that turns keeper
-        // ownership off, and it is deliberately not behind a helper: a source-level audit looks for
-        // this exact call, and an indirection would report a disable path that no reader can find.
-        &|| {
             store
                 .set_keeper_enabled(false)
                 .map(|_| ())
@@ -940,30 +835,28 @@ pub fn reconcile_and_activate(
     )
 }
 
-/// The ordered composition one startup pass performs: attach every keeper-held session, then apply
-/// the new-session routing policy.
+/// The ordered composition one startup pass performs: attach every keeper-held session, then clear
+/// the new-session routing flag.
 ///
-/// Taking both halves as closures is what makes the *order* testable without a keeper socket. The
-/// order is the contract: a disable that ran before attachment would leave every session the keeper
-/// still holds without a pump for the rest of its life, so the sequence cannot be left to whichever
-/// call site happens to call the pieces in the right order.
-pub fn attach_then_apply_policy(
+/// Taking both halves as closures is what makes the *order* testable without a keeper socket.
+pub fn attach_then_route_new_sessions_to_daemon(
     discovered: &[KeeperSessionView],
-    policy: OwnershipPolicy,
     attach: &dyn Fn(&str) -> Result<(), crate::daemon::keeper_session::KeeperSessionError>,
-    activate: &dyn Fn() -> Result<crate::daemon::keeper_session::ActivationOutcome, String>,
-    suppress_new_sessions: &dyn Fn() -> Result<(), String>,
+    route_new_sessions_to_daemon: &dyn Fn() -> Result<(), String>,
 ) -> (
     KeeperAttachment,
     Result<crate::daemon::keeper_session::ActivationOutcome, KeeperStartupError>,
 ) {
     let attachment = attach_all(discovered, attach);
-    let outcome = apply_policy(
-        policy,
-        attachment.attached.len(),
-        activate,
-        suppress_new_sessions,
-    );
+    // The outcome names how many keeper-held sessions are still served now that no new session
+    // goes to the keeper.
+    let outcome = route_new_sessions_to_daemon()
+        .map(
+            |()| crate::daemon::keeper_session::ActivationOutcome::Suppressed {
+                keeper_sessions: attachment.attached.len(),
+            },
+        )
+        .map_err(|error| KeeperStartupError::OwnershipWriteRefused { detail: error });
     (attachment, outcome)
 }
 
@@ -994,33 +887,6 @@ fn attach_all(
         }
     }
     attachment
-}
-
-/// Applies the routing policy to new sessions. Attachment has already happened by the time this
-/// runs, which is what makes a disable unable to strand a keeper-held session.
-///
-/// `attached` is the count reported by [`KeeperAttachment`], so the suppression outcome names how
-/// much was still being served when new sessions stopped going to the keeper.
-fn apply_policy(
-    policy: OwnershipPolicy,
-    attached: usize,
-    activate: &dyn Fn() -> Result<crate::daemon::keeper_session::ActivationOutcome, String>,
-    suppress_new_sessions: &dyn Fn() -> Result<(), String>,
-) -> Result<crate::daemon::keeper_session::ActivationOutcome, KeeperStartupError> {
-    // `Enabled` and `Unchanged` both reach activation: activation is itself a no-op unless a keeper
-    // proves live and the flag is off, so an unchanged launch is never asked to decide.
-    match policy.routes_new_sessions_to_keeper() {
-        Some(false) => suppress_new_sessions()
-            .map(
-                |()| crate::daemon::keeper_session::ActivationOutcome::Suppressed {
-                    keeper_sessions: attached,
-                },
-            )
-            .map_err(|error| KeeperStartupError::OwnershipWriteRefused { detail: error }),
-        _ => {
-            activate().map_err(|error| KeeperStartupError::OwnershipWriteRefused { detail: error })
-        }
-    }
 }
 
 /// Serialized terminal state paired with the keeper log offset that state covers.
@@ -1370,75 +1236,29 @@ mod tests {
     }
 
     #[test]
-    fn an_absent_policy_means_unchanged_and_a_typo_is_refused_by_name() {
-        let empty = OwnershipPolicy::from_env(&|_key: &str| -> Option<std::ffi::OsString> { None })
-            .expect("absent override");
-        assert_eq!(empty, OwnershipPolicy::Unchanged);
-        assert_eq!(empty.routes_new_sessions_to_keeper(), None);
-        // An empty value is absent, not "false": an unset-but-present variable is how a shell
-        // forwards an unset knob, and reading it as a disable would stop routing silently.
-        let blank = OwnershipPolicy::from_env(&|_key: &str| Some(std::ffi::OsString::from("")))
-            .expect("empty override");
-        assert_eq!(blank, OwnershipPolicy::Unchanged);
-
-        assert_eq!(
-            OwnershipPolicy::parse("disabled").expect("disable"),
-            OwnershipPolicy::Disabled
-        );
-        assert_eq!(
-            OwnershipPolicy::parse("  OFF ").expect("case and space insensitive"),
-            OwnershipPolicy::Disabled
-        );
-        assert_eq!(
-            OwnershipPolicy::parse("enabled").expect("enable"),
-            OwnershipPolicy::Enabled
-        );
-        let refusal = OwnershipPolicy::parse("enabeld").expect_err("typo must be refused");
-        assert!(matches!(
-            refusal,
-            KeeperStartupError::OwnershipPolicyUnknown { .. }
-        ));
-        // The refusal names the variable and the accepted values, so an operator can fix it.
-        let text = refusal.to_string();
-        assert!(text.contains("KEEPER_OWNERSHIP_POLICY_UNKNOWN"), "{text}");
-        assert!(text.contains(KEEPER_OWNERSHIP_POLICY_ENV), "{text}");
-        assert!(text.contains("enabeld"), "{text}");
-    }
-
-    #[test]
-    fn disabling_attaches_every_keeper_session_first_and_then_stops_routing_new_ones() {
+    fn every_keeper_session_is_attached_before_new_sessions_are_routed_to_the_daemon() {
         let discovered = vec![view("a", "9.9.9"), view("b", "9.9.9"), view("c", "9.9.8")];
         let order = RefCell::new(Vec::new());
-        let (attachment, outcome) = attach_then_apply_policy(
+        let (attachment, outcome) = attach_then_route_new_sessions_to_daemon(
             &discovered,
-            OwnershipPolicy::Disabled,
             &|session_id| {
                 order.borrow_mut().push(format!("attach:{session_id}"));
                 Ok(())
             },
             &|| {
-                order.borrow_mut().push("activate".to_string());
-                Ok(
-                    crate::daemon::keeper_session::ActivationOutcome::Activated {
-                        keeper_pid: Some(1),
-                    },
-                )
-            },
-            &|| {
-                order.borrow_mut().push("disable".to_string());
+                order.borrow_mut().push("route-to-daemon".to_string());
                 Ok(())
             },
         );
 
-        // The whole contract is here: every attach precedes the flag write, and activation is never
-        // reached, because a disable does not ask whether a keeper could serve a *new* session.
+        // The whole contract is here: every attach precedes the flag write.
         assert_eq!(
             order.borrow().to_vec(),
             vec![
                 "attach:a".to_string(),
                 "attach:b".to_string(),
                 "attach:c".to_string(),
-                "disable".to_string(),
+                "route-to-daemon".to_string(),
             ]
         );
         assert_eq!(
@@ -1447,7 +1267,7 @@ mod tests {
         );
         assert!(attachment.unserved.is_empty());
         assert_eq!(
-            outcome.expect("disable is a success"),
+            outcome.expect("clearing the flag is a success"),
             crate::daemon::keeper_session::ActivationOutcome::Suppressed { keeper_sessions: 3 }
         );
     }
@@ -1455,9 +1275,8 @@ mod tests {
     #[test]
     fn a_session_that_cannot_attach_is_reported_and_never_counted_as_served() {
         let discovered = vec![view("live", "9.9.9"), view("gone", "9.9.9")];
-        let (attachment, outcome) = attach_then_apply_policy(
+        let (attachment, outcome) = attach_then_route_new_sessions_to_daemon(
             &discovered,
-            OwnershipPolicy::Disabled,
             &|session_id| {
                 if session_id == "gone" {
                     return Err(KeeperSessionError::NotKeeperOwned {
@@ -1466,13 +1285,12 @@ mod tests {
                 }
                 Ok(())
             },
-            &|| unreachable!("a disable never activates"),
             &|| Ok(()),
         );
         assert_eq!(attachment.attached, vec!["live".to_string()]);
         assert_eq!(attachment.unserved.len(), 1);
         assert_eq!(attachment.unserved[0].0, "gone");
-        // The suppression count is what is actually served, not what was discovered.
+        // The count is what is actually served, not what was discovered.
         assert_eq!(
             outcome.expect("still a success"),
             crate::daemon::keeper_session::ActivationOutcome::Suppressed { keeper_sessions: 1 }
@@ -1480,41 +1298,11 @@ mod tests {
     }
 
     #[test]
-    fn an_enabled_policy_attaches_first_and_then_asks_for_activation() {
-        let discovered = vec![view("a", "9.9.9")];
-        let order = RefCell::new(Vec::new());
-        let (attachment, outcome) = attach_then_apply_policy(
-            &discovered,
-            OwnershipPolicy::Enabled,
-            &|_session_id: &str| {
-                order.borrow_mut().push("attach");
-                Ok(())
-            },
-            &|| {
-                order.borrow_mut().push("activate");
-                Ok(crate::daemon::keeper_session::ActivationOutcome::AlreadyActive)
-            },
-            &|| unreachable!("an enable never suppresses"),
-        );
-        assert_eq!(
-            order.borrow().to_vec(),
-            vec!["attach".to_string(), "activate".to_string()]
-        );
-        assert_eq!(attachment.attached, vec!["a".to_string()]);
-        assert_eq!(
-            outcome.expect("activation outcome"),
-            crate::daemon::keeper_session::ActivationOutcome::AlreadyActive
-        );
-    }
-
-    #[test]
     fn a_refused_flag_write_is_typed_and_leaves_the_attached_sessions_in_place() {
         let discovered = vec![view("a", "9.9.9")];
-        let (attachment, outcome) = attach_then_apply_policy(
+        let (attachment, outcome) = attach_then_route_new_sessions_to_daemon(
             &discovered,
-            OwnershipPolicy::Disabled,
             &|_session_id: &str| Ok(()),
-            &|| unreachable!("a disable never activates"),
             &|| Err("permission denied".to_string()),
         );
         assert_eq!(attachment.attached, vec!["a".to_string()]);

@@ -223,9 +223,9 @@ async fn slack_auth_team() -> Option<String> {
     None
 }
 
-/// The Slack team this hub has seen (stored Slack sessions), else Slack's own auth.test.
-async fn slack_owner(pool: &ferryx_hub::goals::SqlitePool) -> SlackOwner {
-    let user = supervisor_launch().and_then(|launch| launch.config.owner_slack_id.clone());
+/// The Slack owner of a configured owner_slack_id: the Slack team this hub has seen (stored
+/// Slack sessions), else Slack's own auth.test. No configured user is no Slack owner.
+async fn slack_owner_of(pool: &ferryx_hub::goals::SqlitePool, user: Option<String>) -> SlackOwner {
     let Some(user) = user else {
         return SlackOwner::default();
     };
@@ -236,6 +236,61 @@ async fn slack_owner(pool: &ferryx_hub::goals::SqlitePool) -> SlackOwner {
     SlackOwner {
         team,
         user: Some(user),
+    }
+}
+
+/// The Slack owner of this daemon's hub launch ([`slack_owner_of`]).
+async fn slack_owner(pool: &ferryx_hub::goals::SqlitePool) -> SlackOwner {
+    let user = supervisor_launch().and_then(|launch| launch.config.owner_slack_id.clone());
+    slack_owner_of(pool, user).await
+}
+
+/// Moves this installation's `local:<account>` owner identity to the Slack owner when the hub
+/// knows both halves of `slack:<team>:<user>`
+/// ([`ferryx_hub::supervisor::rekey_local_owner`]). Returns the moved identity.
+async fn rekey_owner(
+    pool: &ferryx_hub::goals::SqlitePool,
+    slack: &SlackOwner,
+) -> Result<Option<ferryx_hub::supervisor::SupervisorIdentity>, SupervisorError> {
+    let (team, user) = (slack.team.as_deref(), slack.user.as_deref());
+    let rekeyed = ferryx_hub::supervisor::rekey_local_owner(pool, team, user).await?;
+    if let Some(identity) = &rekeyed {
+        tracing::info!(
+            supervisor_id = %identity.supervisor_id,
+            owner = %identity.owner_principal,
+            "the local supervisor owner moved to the Slack owner"
+        );
+    }
+    Ok(rekeyed)
+}
+
+/// Runs at the start of every hub generation: an installation set up before the hub knew its
+/// Slack owner has a `local:<account>` identity that no Slack message matches, and it moves to
+/// the configured Slack owner here, without an owner action ([`rekey_owner`]). Slack is only
+/// asked for its team (auth.test) when such an identity exists.
+pub(super) async fn rekey_owner_on_start(
+    pool: ferryx_hub::goals::SqlitePool,
+    owner_slack_id: Option<String>,
+) {
+    if owner_slack_id.is_none() {
+        return;
+    }
+    let local_owner = match ferryx_hub::supervisor::identities(&pool).await {
+        Ok(owners) => match owners.as_slice() {
+            [only] => only.owner_principal.starts_with(setup::LOCAL_OWNER_PREFIX),
+            _ => false,
+        },
+        Err(error) => {
+            tracing::warn!(%error, "the supervisor owner was not read; the next hub start retries the Slack owner move");
+            return;
+        }
+    };
+    if !local_owner {
+        return;
+    }
+    let slack = slack_owner_of(&pool, owner_slack_id).await;
+    if let Err(error) = rekey_owner(&pool, &slack).await {
+        tracing::warn!(%error, "the local supervisor owner did not move to the Slack owner; the next hub start retries it");
     }
 }
 
@@ -270,15 +325,19 @@ where
     Ok(true)
 }
 
-/// The installation's owner identity: the existing one, else a new one for the Slack owner
-/// (when both team and user are known) or the local account. A configured Slack owner whose
-/// team is not known yet is refused, never provisioned as the local account: that identity
-/// would never match the owner's Slack messages.
+/// The installation's owner identity: the existing one (moved from `local:<account>` to the
+/// Slack owner when both halves of the Slack owner are known now, see [`rekey_owner`]), else a
+/// new one for the Slack owner (when both team and user are known) or the local account. A
+/// configured Slack owner whose team is not known yet is refused, never provisioned as the local
+/// account: that identity would never match the owner's Slack messages.
 async fn ensure_owner(
     pool: &ferryx_hub::goals::SqlitePool,
     slack: &SlackOwner,
     account: &str,
 ) -> Result<ferryx_hub::supervisor::SupervisorIdentity, SetupError> {
+    if let Some(rekeyed) = rekey_owner(pool, slack).await? {
+        return Ok(rekeyed);
+    }
     if let Some(existing) = ferryx_hub::supervisor::identities(pool)
         .await?
         .into_iter()
@@ -1051,19 +1110,7 @@ async fn setup_locally(args: &HubSetupArgs) -> Result<Value, (String, String)> {
             Err(error) => Err(fail(error)),
         }
     } else {
-        let slack = match config.owner_slack_id.clone() {
-            Some(user) => {
-                let team = match setup::known_slack_team(&pool).await.ok().flatten() {
-                    Some(team) => Some(team),
-                    None => slack_auth_team().await,
-                };
-                SlackOwner {
-                    team,
-                    user: Some(user),
-                }
-            }
-            None => SlackOwner::default(),
-        };
+        let slack = slack_owner_of(&pool, config.owner_slack_id.clone()).await;
         run_setup_on(
             &pool,
             &HubEnv::Live,
@@ -1398,6 +1445,61 @@ mod tests {
         assert_eq!(answer["owner"]["ownerPrincipal"], "slack:T1:U9");
         assert_eq!(answer["memoryImport"]["enabled"], false);
         assert_eq!(answer["nextAction"], "restart_required");
+    }
+
+    /// An installation set up while the hub did not know its Slack owner has a local owner. A
+    /// setup run that knows the Slack owner now moves that identity to him, keeping its
+    /// supervisor, so his Slack messages reach it; a second run changes nothing.
+    #[tokio::test]
+    async fn setup_moves_a_local_owner_to_the_slack_owner_once_it_is_known() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = env_at(&temp.path().join("env"));
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let local = ferryx_hub::supervisor::provision_identity(&pool, "local:tester")
+            .await
+            .unwrap();
+        let slack = SlackOwner {
+            team: Some("T1".into()),
+            user: Some("U9".into()),
+        };
+        for _ in 0..2 {
+            let request = SetupRunRequest::default();
+            let answer = run_setup_on(&pool, &env, request, &slack, "tester", false, None)
+                .await
+                .unwrap();
+            assert_eq!(answer["owner"]["ownerPrincipal"], "slack:T1:U9");
+            assert_eq!(
+                answer["owner"]["supervisorId"],
+                local.supervisor_id.as_str()
+            );
+        }
+        let owners = ferryx_hub::supervisor::identities(&pool).await.unwrap();
+        assert_eq!(owners.len(), 1);
+    }
+
+    /// The hub start hook moves only a local owner, and only when a Slack owner is configured:
+    /// otherwise it returns before asking Slack for its team.
+    #[tokio::test]
+    async fn a_hub_start_leaves_the_owner_alone_without_a_slack_owner_or_a_local_identity() {
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let local = ferryx_hub::supervisor::provision_identity(&pool, "local:tester")
+            .await
+            .unwrap();
+        rekey_owner_on_start(pool.clone(), None).await;
+        assert_eq!(
+            ferryx_hub::supervisor::identities(&pool).await.unwrap(),
+            vec![local]
+        );
+
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let slack = ferryx_hub::supervisor::provision_identity(&pool, "slack:T1:U9")
+            .await
+            .unwrap();
+        rekey_owner_on_start(pool.clone(), Some("U8".into())).await;
+        assert_eq!(
+            ferryx_hub::supervisor::identities(&pool).await.unwrap(),
+            vec![slack]
+        );
     }
 
     #[tokio::test]

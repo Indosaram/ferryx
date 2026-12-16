@@ -35,7 +35,7 @@ use crate::remote::protocol::{
     ControlChallenge, PairingState, RegisterPairingPin, RegisterPairingPinAck, SocketTicketRequest,
     SocketTicketResponse, SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseOutcome,
     SupervisorLeaseQuery, SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest,
-    WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_CAPABILITY,
+    WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_BATCHED_CAPABILITY,
     SUPERVISOR_LEASE_CAPABILITY, WS_BRIDGE_VERSION,
 };
 pub use crate::remote::state::DEFAULT_RELAY_URL;
@@ -333,7 +333,34 @@ fn agent_control_mutation(method: &Method, path: &str) -> bool {
 }
 
 fn outcome_unknown_mutation(method: &Method, path: &str) -> bool {
-    reference_chat_mutation(method, path) || agent_control_mutation(method, path)
+    reference_chat_mutation(method, path)
+        || agent_control_mutation(method, path)
+        || structured_chat_mutation(method, path)
+}
+
+/// The structured-chat route below `/api/v1/`, split into segments, query dropped.
+fn structured_chat_route(path: &str) -> Option<Vec<&str>> {
+    let route = path.split('?').next().unwrap_or_default();
+    let parts: Vec<&str> = route.strip_prefix("/api/v1/")?.split('/').collect();
+    (parts.first() == Some(&"structured-chat")).then_some(parts)
+}
+
+/// Every structured-chat write starts, steers or rewrites a provider thread on the host. A
+/// dropped reply after forwarding is outcome-unknown: the turn may already be running.
+fn structured_chat_mutation(method: &Method, path: &str) -> bool {
+    !matches!(*method, Method::GET | Method::HEAD) && structured_chat_route(path).is_some()
+}
+
+/// The events read is a long-poll: the host holds it until a part lands or its own timeout
+/// passes, so an idle reply is the expected answer, not a dead channel.
+fn structured_chat_long_poll(method: &Method, path: &str) -> bool {
+    *method == Method::GET
+        && structured_chat_route(path).is_some_and(|parts| {
+            matches!(
+                parts.as_slice(),
+                ["structured-chat", "sessions", _, "events"]
+            )
+        })
 }
 
 /// A `wait` may block for the clamped timeout. The relay budget covers that plus a margin,
@@ -384,7 +411,7 @@ pub struct IncomingSessionNotice {
     pub session_id: String,
     #[serde(default)]
     pub opaque: bool,
-    /// Set only for a daemon that advertised `wsBridgeV1`: the data half carries a raw
+    /// Set only for a daemon that advertised `wsBridgeV2`: the data half carries a raw
     /// WebSocket frame bridge (`WsBridgeOpen`) instead of a byte stream.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ws_bridge: bool,
@@ -2498,7 +2525,7 @@ impl RelayState {
 
     /// Like [`Self::open_session_channel_at`]. With `ws_bridge` the session is offered as a
     /// ws-bridge session, but only when the very control generation the notice goes to
-    /// advertised [`DAEMON_WS_BRIDGE_CAPABILITY`]; the returned flag says which kind the
+    /// advertised [`DAEMON_WS_BRIDGE_BATCHED_CAPABILITY`]; the returned flag says which kind the
     /// daemon was told to serve.
     async fn open_session_channel_with(
         &self,
@@ -2530,7 +2557,8 @@ impl RelayState {
                 return Err(StatusCode::GONE);
             }
             control_generation = channel.generation;
-            ws_bridge = requested_ws_bridge && channel.supports(DAEMON_WS_BRIDGE_CAPABILITY);
+            ws_bridge =
+                requested_ws_bridge && channel.supports(DAEMON_WS_BRIDGE_BATCHED_CAPABILITY);
             let mut sessions = self.inner.pending_sessions.lock();
             if pending_budget_exhausted(&sessions, machine) {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -2705,6 +2733,9 @@ pub struct TerminalSocketQuery {
     pub daemon_epoch: Option<crate::scoped_contracts::Epoch>,
     #[serde(rename = "afterSequence")]
     pub after_sequence: Option<crate::scoped_contracts::Epoch>,
+    /// `1` asks the host for sequenced input (`inputAckV1`); a host without it ignores the key.
+    #[serde(rename = "inputAck")]
+    pub input_ack: Option<String>,
 }
 
 fn canonical_socket_dimension<'de, D: serde::Deserializer<'de>>(
@@ -2852,12 +2883,12 @@ async fn browser_terminal_handler(
     }
     let Query(query) = query.map_err(|_| socket_query_rejection(raw_query.as_deref()))?;
     let target = format!("/api/v1/terminal/{terminal}");
-    if !valid_socket_target(&target)
-        || query
-            .render
+    let control = |value: &Option<String>| {
+        value
             .as_ref()
             .is_some_and(|value| value.chars().any(char::is_control))
-    {
+    };
+    if !valid_socket_target(&target) || control(&query.render) || control(&query.input_ack) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let device_token = consume_socket_ticket(
@@ -2876,6 +2907,7 @@ async fn browser_terminal_handler(
         || query.rows.is_some()
         || query.daemon_epoch.is_some()
         || query.after_sequence.is_some()
+        || query.input_ack.is_some()
     {
         let mut params = uri.query_pairs_mut();
         if let Some(render) = query.render {
@@ -2892,6 +2924,9 @@ async fn browser_terminal_handler(
         }
         if let Some(sequence) = query.after_sequence {
             params.append_pair("afterSequence", &sequence.0.to_string());
+        }
+        if let Some(input_ack) = query.input_ack {
+            params.append_pair("inputAck", &input_ack);
         }
     }
     let target = match uri.query() {
@@ -2918,8 +2953,10 @@ async fn browser_socket(
     } else {
         MAX_MESSAGE_SIZE
     };
-    let splice =
-        ws_splice_enabled() && state.machine_supports(&machine, DAEMON_WS_BRIDGE_CAPABILITY);
+    // `wsBridgeV1` alone is a daemon whose bridge flushes every message (v2026.1216.1); spliced,
+    // it costs more daemon CPU than the duplex bridge, so only the batched bridge is spliced.
+    let splice = ws_splice_enabled()
+        && state.machine_supports(&machine, DAEMON_WS_BRIDGE_BATCHED_CAPABILITY);
     let (data, guard, _, ws_bridge) = state
         .open_session_channel_with(&machine, None, splice)
         .await?;
@@ -3781,6 +3818,8 @@ async fn host_http_handler(
         REFERENCE_CHAT_RELAY_BODY_MAX
     } else if voice_http_path(&path) {
         VOICE_RELAY_BODY_MAX
+    } else if path.starts_with("structured-chat/") {
+        STRUCTURED_CHAT_RELAY_BODY_MAX
     } else {
         64 * 1024
     };
@@ -3814,6 +3853,21 @@ fn voice_http_path(path: &str) -> bool {
         path,
         "/api/v1/voice/transcribe" | "/api/v1/voice/speak" | "/api/v1/voice/status"
     )
+}
+
+/// The host's own structured-chat body bound (`STRUCTURED_CHAT_BODY_MAX` in the gateway): text
+/// and attachment paths, never file bytes.
+const STRUCTURED_CHAT_RELAY_BODY_MAX: usize = 256 * 1024;
+
+/// The relay budget for a structured-chat request. A turn waits on the provider's own request
+/// deadline (120 s for codex and claude); the events long-poll waits the host's poll timeout.
+fn structured_chat_budget(method: &Method, path: &str) -> Option<Duration> {
+    if structured_chat_long_poll(method, path) {
+        return Some(
+            crate::structured_chat::store::EVENTS_LONG_POLL_TIMEOUT + Duration::from_secs(15),
+        );
+    }
+    structured_chat_route(path).map(|_| Duration::from_secs(120 + 15))
 }
 /// Most informational (1xx) responses one forwarded request may receive before its final one.
 const MAX_INFORMATIONAL_RESPONSES: usize = 8;
@@ -4035,6 +4089,30 @@ pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
             | ("GET", ["reference-chat", _, "payload"])
             | ("POST", ["reference-chat", _, "submit" | "stop" | "answer" | "files" | "acknowledge-outcome" | "control"])
             | ("GET" | "DELETE", ["reference-chat", _, "files", _])
+            // Structured chat: the host's own route table, one arm per method. The machine's
+            // gateway authenticates, requires Control for every write and resolves a terminal
+            // binding against its own sessions, exactly as it does for a direct caller.
+            | ("GET" | "POST", ["structured-chat", "sessions"])
+            | ("DELETE", ["structured-chat", "sessions", _])
+            | (
+                "GET",
+                ["structured-chat", "sessions", _, "history" | "events" | "capabilities" | "commands" | "tree" | "stats"]
+            )
+            | (
+                "POST",
+                [
+                    "structured-chat",
+                    "sessions",
+                    _,
+                    "turns" | "steer" | "interrupt" | "rollback" | "clear" | "compact" | "resume"
+                        | "navigate-tree" | "fork" | "clone" | "edit-message" | "reload"
+                ]
+            )
+            | ("PUT", ["structured-chat", "sessions", _, "settings" | "name"])
+            | ("POST", ["structured-chat", "sessions", _, "approvals" | "extension-ui", _])
+            | ("POST", ["structured-chat", "sessions", _, "queue", "clear"])
+            | ("PUT", ["structured-chat", "sessions", _, "models", "preferences"])
+            | ("GET", ["structured-chat", "sessions", _, "media", _, _])
             // Agent control. Reads and mutations are separate paths so a dropped mutation
             // reply is outcome-unknown and a dropped wait stays a timeout.
             | ("GET", ["agent-control", "sessions" | "events"])
@@ -4224,6 +4302,9 @@ pub(super) fn validate_http_query(path: &str, query: Option<&str>) -> Result<(),
         ["reference-chat", _, "files"] => reference_chat_read_fields,
         ["reference-chat", _, "files", _] => reference_chat_read_fields,
         ["agent-control", "events"] => &["after", "instance"],
+        // Structured chat reads page by sequence; only `history` walks backwards.
+        ["structured-chat", "sessions", _, "history"] => &["after", "before", "limit"],
+        ["structured-chat", "sessions", _, "events"] => &["after"],
         ["supervisor", "conversation"] => &["projectId", "after"],
         ["agent-control", "sessions", _, "wait"] => {
             &["until", "after", "instance", "timeoutMs", "revision"]
@@ -4476,8 +4557,11 @@ async fn proxy_http(
     let transfer = async {
         // Only safe methods ride an idle channel: if it turns out to be dead
         // before any response byte arrives, the request is replayed on a fresh
-        // channel, which must never repeat a mutation.
-        if matches!(method, Method::GET | Method::HEAD) {
+        // channel, which must never repeat a mutation. A long-poll is excluded too: its
+        // first byte arrives only when the host has news, so the dead-channel probe would
+        // read every quiet poll as a dead channel and send it twice.
+        if matches!(method, Method::GET | Method::HEAD) && !structured_chat_long_poll(&method, path)
+        {
             if let Some((socket, control_generation)) =
                 state.take_pooled_data(machine, expected_generation)
             {
@@ -4552,6 +4636,8 @@ async fn proxy_http(
             + Duration::from_secs(15)
     } else if let Some(wait) = agent_control_wait_budget(path) {
         wait
+    } else if let Some(budget) = structured_chat_budget(&method, path) {
+        budget
     } else {
         Duration::from_secs(40)
     };
@@ -4839,7 +4925,7 @@ async fn pump_streamed_body(
             .map_err(|_| "malformed body framing")?;
         pending = pending.slice(consumed..);
         for piece in pieces {
-            send_body_piece(tx, piece).await?;
+            send_body_piece(tx, piece, suspension, deadline).await?;
         }
         if decoder.finished(eof) {
             return Ok((!eof && reusable_len == Some(wire)).then_some(socket));
@@ -4850,10 +4936,8 @@ async fn pump_streamed_body(
         let message = tokio::select! {
             biased;
             () = tx.closed() => return Err("the client dropped the body"),
-            _ = next_suspension_reason(suspension) => return Err("the session was suspended"),
-            () = tokio::time::sleep_until(deadline) => {
-                return Err("the streamed body deadline passed")
-            }
+            _ = next_suspension_reason(suspension) => return Err(STREAMED_BODY_SUSPENDED),
+            () = tokio::time::sleep_until(deadline) => return Err(STREAMED_BODY_DEADLINE_PASSED),
             message = timeout(TRANSFER_TIMEOUT, socket.recv()) => {
                 message.map_err(|_| "the host made no progress")?
             }
@@ -4880,16 +4964,29 @@ async fn pump_streamed_body(
     }
 }
 
+const STREAMED_BODY_SUSPENDED: &str = "the session was suspended";
+const STREAMED_BODY_DEADLINE_PASSED: &str = "the streamed body deadline passed";
+
 /// Queues one decoded piece for the client in parts of at most [`STREAM_CHUNK_MAX`]. A client
 /// that leaves the queue full for [`TRANSFER_TIMEOUT`] ends the body, so it cannot pin the
-/// channel.
-async fn send_body_piece(tx: &mpsc::Sender<Bytes>, mut piece: Bytes) -> Result<(), &'static str> {
+/// channel; a suspension or the body `deadline` ends it while it waits on the queue, too.
+async fn send_body_piece(
+    tx: &mpsc::Sender<Bytes>,
+    mut piece: Bytes,
+    suspension: &mut watch::Receiver<Option<String>>,
+    deadline: tokio::time::Instant,
+) -> Result<(), &'static str> {
     while !piece.is_empty() {
         let part = piece.split_to(piece.len().min(STREAM_CHUNK_MAX));
-        match timeout(TRANSFER_TIMEOUT, tx.send(part)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return Err("the client dropped the body"),
-            Err(_) => return Err("the client stopped reading"),
+        tokio::select! {
+            biased;
+            _ = next_suspension_reason(suspension) => return Err(STREAMED_BODY_SUSPENDED),
+            () = tokio::time::sleep_until(deadline) => return Err(STREAMED_BODY_DEADLINE_PASSED),
+            sent = timeout(TRANSFER_TIMEOUT, tx.send(part)) => match sent {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Err("the client dropped the body"),
+                Err(_) => return Err("the client stopped reading"),
+            },
         }
     }
     Ok(())
@@ -5849,6 +5946,7 @@ fn is_downloadable_artifact(artifact: &str) -> bool {
             | "ferryx-cli-linux-arm64"
             | "ferryx-cli-darwin-arm64"
             | "ferryx-cli-darwin-arm64.tar.gz"
+            | "ferryx-cli-darwin-amd64"
             | "ferryx-cli-darwin-universal"
             | "ferryx-cli-windows-amd64.exe"
     )
@@ -7969,6 +8067,117 @@ mod tests {
     }
 
     #[test]
+    fn structured_chat_routes_cross_the_relay_on_the_hosts_own_route_table() {
+        // Every route the client's transport sends (structuredChatRequestRoute) is admitted,
+        // with the method the host serves it under.
+        for (method, route) in [
+            (Method::GET, "structured-chat/sessions"),
+            (Method::POST, "structured-chat/sessions"),
+            (Method::DELETE, "structured-chat/sessions/s1"),
+            (Method::POST, "structured-chat/sessions/s1/turns"),
+            (Method::GET, "structured-chat/sessions/s1/history"),
+            (Method::GET, "structured-chat/sessions/s1/events"),
+            (Method::POST, "structured-chat/sessions/s1/steer"),
+            (Method::POST, "structured-chat/sessions/s1/interrupt"),
+            (Method::POST, "structured-chat/sessions/s1/rollback"),
+            (Method::POST, "structured-chat/sessions/s1/approvals/req-1"),
+            (Method::PUT, "structured-chat/sessions/s1/settings"),
+            (Method::GET, "structured-chat/sessions/s1/capabilities"),
+            (Method::POST, "structured-chat/sessions/s1/clear"),
+            (Method::POST, "structured-chat/sessions/s1/compact"),
+            (Method::POST, "structured-chat/sessions/s1/resume"),
+            (Method::GET, "structured-chat/sessions/s1/commands"),
+            (
+                Method::POST,
+                "structured-chat/sessions/s1/extension-ui/req-1",
+            ),
+            (Method::GET, "structured-chat/sessions/s1/tree"),
+            (Method::POST, "structured-chat/sessions/s1/navigate-tree"),
+            (Method::POST, "structured-chat/sessions/s1/fork"),
+            (Method::POST, "structured-chat/sessions/s1/clone"),
+            (Method::POST, "structured-chat/sessions/s1/edit-message"),
+            (Method::PUT, "structured-chat/sessions/s1/name"),
+            (Method::GET, "structured-chat/sessions/s1/stats"),
+            (Method::POST, "structured-chat/sessions/s1/reload"),
+            (Method::GET, "structured-chat/sessions/s1/media/call-1/0"),
+            (Method::POST, "structured-chat/sessions/s1/queue/clear"),
+            (
+                Method::PUT,
+                "structured-chat/sessions/s1/models/preferences",
+            ),
+        ] {
+            assert!(allowed_http_route(&method, route), "{method} {route}");
+        }
+        // The wrong method, an unknown suffix and a traversal stay refused.
+        for (method, route) in [
+            (Method::PUT, "structured-chat/sessions"),
+            (Method::GET, "structured-chat/sessions/s1/turns"),
+            (Method::DELETE, "structured-chat/sessions/s1/history"),
+            (Method::GET, "structured-chat/sessions/s1"),
+            (Method::POST, "structured-chat/sessions/s1/secret"),
+            (Method::GET, "structured-chat/sessions/../history"),
+            (Method::GET, "structured-chat/admin"),
+        ] {
+            assert!(
+                !allowed_http_route(&method, route),
+                "{method} {route} must stay refused"
+            );
+        }
+        assert!(validate_http_query(
+            "structured-chat/sessions/s1/history",
+            Some("after=0&before=9&limit=50")
+        )
+        .is_ok());
+        assert!(
+            validate_http_query("structured-chat/sessions/s1/events", Some("after=12")).is_ok()
+        );
+        assert!(
+            validate_http_query("structured-chat/sessions/s1/events", Some("before=12")).is_err()
+        );
+        assert!(validate_http_query("structured-chat/sessions", Some("cwd=/etc")).is_err());
+    }
+
+    #[test]
+    fn a_structured_chat_write_is_outcome_unknown_and_the_events_poll_is_not_probed() {
+        for path in [
+            "/api/v1/structured-chat/sessions",
+            "/api/v1/structured-chat/sessions/s1/turns",
+            "/api/v1/structured-chat/sessions/s1/steer",
+        ] {
+            assert!(outcome_unknown_mutation(&Method::POST, path), "{path}");
+        }
+        assert!(outcome_unknown_mutation(
+            &Method::PUT,
+            "/api/v1/structured-chat/sessions/s1/settings"
+        ));
+        assert!(outcome_unknown_mutation(
+            &Method::DELETE,
+            "/api/v1/structured-chat/sessions/s1"
+        ));
+        assert!(!outcome_unknown_mutation(
+            &Method::GET,
+            "/api/v1/structured-chat/sessions/s1/history"
+        ));
+        // The long-poll keeps the host's full poll window plus a margin, and never rides the
+        // pooled channel's 5-second first-byte probe.
+        let poll = "/api/v1/structured-chat/sessions/s1/events?after=3";
+        assert!(structured_chat_long_poll(&Method::GET, poll));
+        assert!(!structured_chat_long_poll(
+            &Method::GET,
+            "/api/v1/structured-chat/sessions/s1/history?after=3"
+        ));
+        let budget = structured_chat_budget(&Method::GET, poll).expect("poll budget");
+        assert!(budget > crate::structured_chat::store::EVENTS_LONG_POLL_TIMEOUT);
+        assert!(budget > POOLED_FIRST_RESPONSE_TIMEOUT);
+        // A turn waits on the provider's 120 s request deadline, past the generic 40 s budget.
+        let turn =
+            structured_chat_budget(&Method::POST, "/api/v1/structured-chat/sessions/s1/turns")
+                .expect("turn budget");
+        assert!(turn > Duration::from_secs(120));
+        assert!(structured_chat_budget(&Method::GET, "/api/v1/sessions").is_none());
+    }
+
+    #[test]
     fn agent_control_and_supervisor_routes_join_the_allowlist_without_loosening_it() {
         assert!(allowed_http_route(&Method::GET, "agent-control/sessions"));
         assert!(allowed_http_route(&Method::GET, "agent-control/events"));
@@ -8868,6 +9077,53 @@ mod tests {
         server.abort();
     }
 
+    // The client's queue is already full of earlier pieces, so the next piece waits on it. The
+    // paused clock would reach TRANSFER_TIMEOUT if the wait ignored the suspension or deadline.
+    #[tokio::test(start_paused = true)]
+    async fn streamed_body_stops_on_suspension_mid_body() {
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(Bytes::from_static(b"earlier piece")).unwrap();
+        let (signal, mut suspension) = watch::channel(None);
+        let deadline = tokio::time::Instant::now() + STREAMED_BODY_DEADLINE;
+        let started = tokio::time::Instant::now();
+        // join! polls the send first, so the suspension arrives while it waits on the queue.
+        let (sent, ()) = tokio::join!(
+            send_body_piece(
+                &tx,
+                Bytes::from_static(b"next piece"),
+                &mut suspension,
+                deadline,
+            ),
+            async {
+                signal.send_replace(Some(SUSPENSION_REASON.to_string()));
+            }
+        );
+        assert_eq!(sent, Err(STREAMED_BODY_SUSPENDED));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streamed_body_stops_at_deadline_mid_body() {
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(Bytes::from_static(b"earlier piece")).unwrap();
+        let (_signal, mut suspension) = watch::channel(None);
+        let started = tokio::time::Instant::now();
+        let remaining = TRANSFER_TIMEOUT / 3;
+        let sent = send_body_piece(
+            &tx,
+            Bytes::from_static(b"next piece"),
+            &mut suspension,
+            started + remaining,
+        )
+        .await;
+        assert_eq!(sent, Err(STREAMED_BODY_DEADLINE_PASSED));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= remaining && elapsed < TRANSFER_TIMEOUT,
+            "{elapsed:?}"
+        );
+    }
+
     #[tokio::test]
     async fn slow_client_send_timeout_aborts_without_pooling() {
         let _env = STREAM_HTTP_ENV_LOCK.read().await;
@@ -9277,6 +9533,7 @@ mod tests {
         assert_eq!(body["error"]["code"], "E2E_REQUIRED");
     }
     use super::*;
+    use crate::remote::protocol::{DAEMON_WS_BRIDGE_CAPABILITIES, DAEMON_WS_BRIDGE_CAPABILITY};
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message as TMessage;
 
@@ -13230,8 +13487,8 @@ mod tests {
         let _env = WS_SPLICE_ENV_LOCK.read().await;
         let state = test_state(vec!["test-machine-token".into()]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some("futureCapV9, wsBridgeV1")).await;
-        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        let mut control = bridge_control(&base, Some("futureCapV9, wsBridgeV1, wsBridgeV2")).await;
+        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
         let path = "/api/v1/terminal/t1";
         let (mut browser, mut data, _) =
             open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
@@ -13269,7 +13526,7 @@ mod tests {
         let state = test_state(vec!["test-machine-token".into()]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
         let mut control = bridge_control(&base, None).await;
-        assert!(!state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        assert!(!state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
         let ticket = issue_test_ticket(&state, "/api/v1/events").await;
         let (_browser, ()) = tokio::join!(
             connect_browser(&base, "/api/v1/events", &ticket.ticket),
@@ -13282,13 +13539,85 @@ mod tests {
         server.abort();
     }
 
+    /// The web client (since v2026.1214.1) asks every gateway terminal socket for sequenced
+    /// input with `inputAck=1`. The relay must admit the key and pass it on: a host without
+    /// `inputAckV1` ignores it, and refusing it here fails every browser terminal before the
+    /// upgrade.
+    #[tokio::test]
+    async fn web_client_terminal_query_reaches_a_legacy_daemon_with_input_ack() {
+        let _env = WS_SPLICE_ENV_LOCK.read().await;
+        let state = test_state(vec!["test-machine-token".into()]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let mut control = bridge_control(&base, None).await;
+        let path = "/api/v1/terminal/t1";
+        let ticket = issue_test_ticket(&state, path).await;
+        let query = "render=grid&cols=80&rows=24&inputAck=1";
+        let url = format!(
+            "{base}/host/browser-machine{path}?ticket={}&{query}",
+            ticket.ticket
+        );
+        let (_browser, ()) = tokio::join!(
+            async { tokio_tungstenite::connect_async(url).await.unwrap().0 },
+            async {
+                let notice = receive_json(&mut control).await;
+                expect_duplex_upgrade(&base, notice, &format!("{path}?{query}")).await;
+            },
+        );
+        server.abort();
+    }
+
+    /// A released daemon (v2026.1216.1) advertises `wsBridgeV1` without the batched bridge.
+    #[tokio::test]
+    async fn unbatched_ws_bridge_v1_daemon_keeps_duplex_bridge() {
+        let _env = WS_SPLICE_ENV_LOCK.read().await;
+        let state = test_state(vec!["test-machine-token".into()]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
+        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        assert!(!state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
+        let ticket = issue_test_ticket(&state, "/api/v1/terminal/t1").await;
+        let (_browser, ()) = tokio::join!(
+            connect_browser(&base, "/api/v1/terminal/t1", &ticket.ticket),
+            async {
+                let notice = receive_json(&mut control).await;
+                expect_duplex_upgrade(&base, notice, "/api/v1/terminal/t1").await;
+            },
+        );
+        assert_eq!(state.inner.duplex_bridges.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    /// The batched daemon's header still carries `wsBridgeV1`, so a relay that predates
+    /// `wsBridgeV2` keeps splicing for it, while this relay keys the splice on `wsBridgeV2`.
+    #[tokio::test]
+    async fn batched_daemon_header_splices_here_and_on_a_v1_relay() {
+        let _env = WS_SPLICE_ENV_LOCK.read().await;
+        let state = test_state(vec!["test-machine-token".into()]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
+        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
+        let path = "/api/v1/terminal/t1";
+        let (mut browser, mut data, _) =
+            open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
+        data.send(TMessage::Binary(vec![1, 2, 3].into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_bridge_message(&mut browser).await,
+            TMessage::Binary(vec![1, 2, 3].into())
+        );
+        assert_eq!(state.inner.duplex_bridges.load(Ordering::Relaxed), 0);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn ws_splice_kill_switch_keeps_duplex_bridge() {
         let _env = WS_SPLICE_ENV_LOCK.write().await;
         let state = test_state(vec!["test-machine-token".into()]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
-        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
+        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
         let ticket = issue_test_ticket(&state, "/api/v1/events").await;
         unsafe {
             std::env::set_var("FERRYX_RELAY_WS_SPLICE", "0");
@@ -13312,7 +13641,7 @@ mod tests {
         let _env = WS_SPLICE_ENV_LOCK.read().await;
         let state = test_state(vec!["test-machine-token".into()]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
         let refused = bridge_ready(false, Some(403));
         let (mut browser, _data, _) =
             open_ws_bridge(&state, &base, &mut control, "/api/v1/events", refused).await;
@@ -13331,7 +13660,7 @@ mod tests {
         let _env = WS_SPLICE_ENV_LOCK.read().await;
         let state = test_state(vec!["test-machine-token".into()]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
         let path = "/api/v1/events";
         let (mut browser, mut data, session_id) =
             open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
@@ -13363,7 +13692,7 @@ mod tests {
         let _env = WS_SPLICE_ENV_LOCK.read().await;
         let state = test_state(vec!["test-machine-token".into()]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
         let path = "/api/v1/browser/b1";
         let (mut browser, mut data, session_id) =
             open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
@@ -13389,7 +13718,7 @@ mod tests {
         let _env = WS_SPLICE_ENV_LOCK.read().await;
         let state = test_state(vec!["test-machine-token".into()]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
         let path = "/api/v1/terminal/replay";
         let (mut browser, mut data, _) =
             open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
@@ -13456,14 +13785,14 @@ mod tests {
         let _env = WS_SPLICE_ENV_LOCK.read().await;
         let state = test_state(vec!["test-machine-token".into()]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let _advertising = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
+        let _advertising = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
         let first = state.inner.control_channels.lock()["browser-machine"].generation;
-        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
         // The machine reconnects under a new generation that advertises nothing.
         let (second, mut notices, _grants) =
             state.register_control_channel("browser-machine".into());
         assert_ne!(second, first);
-        assert!(!state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        assert!(!state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
         let ticket = issue_test_ticket(&state, "/api/v1/events").await;
         let (_browser, ()) = tokio::join!(
             connect_browser(&base, "/api/v1/events", &ticket.ticket),
@@ -15231,6 +15560,7 @@ mod tests {
         assert!(is_downloadable_artifact("ferryx-cli-darwin-arm64.tar.gz"));
         assert!(is_downloadable_artifact("ferryx-cli-linux-amd64"));
         assert!(is_downloadable_artifact("ferryx-cli-darwin-arm64"));
+        assert!(is_downloadable_artifact("ferryx-cli-darwin-amd64"));
         assert!(!is_downloadable_artifact(
             "../ferryx-cli-linux-amd64.tar.gz"
         ));

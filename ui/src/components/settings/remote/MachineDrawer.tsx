@@ -8,8 +8,9 @@ import type { ParsedSshTarget } from "../../../lib/sshTarget";
 import { Button } from "../../ui/button";
 import { Input } from "../../ui/input";
 import { Label } from "../../ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../ui/select";
+import { Select, SelectContent, SelectItem, SelectValue } from "../../ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "../../ui/sheet";
+import { FieldSelectTrigger } from "../primitives";
 import { useModalDialog } from "../../useModalDialog";
 import { SshTunnelsEditor, type SshTunnelsEditorHandlers } from "./SshTunnelsEditor";
 import type { SshPasswordFeedback } from "./useSshActions";
@@ -199,9 +200,9 @@ function SshEditForm({ edit, busy }: { edit: SshEditState; busy: boolean }) {
             <div className="space-y-1">
               <Label className="text-[12px]">Auth Method</Label>
               <Select value={form.authMethod} onValueChange={(val: SshAuthMethod) => edit.onChange(f => ({ ...f, authMethod: val }))}>
-                <SelectTrigger className="h-7 text-[12px]" aria-label="Auth Method">
+                <FieldSelectTrigger className="w-full" aria-label="Auth Method">
                   <SelectValue />
-                </SelectTrigger>
+                </FieldSelectTrigger>
                 <SelectContent container={selectContainer}>
                   <SelectItem value="agent">SSH Agent</SelectItem>
                   <SelectItem value="key">Key File</SelectItem>
@@ -400,7 +401,7 @@ export function RemoveSshIntegrationDialog({ hostLabel, onCancel, onConfirm }: {
   const title = `Remove agent integration from ${hostLabel}?`;
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-4 backdrop-blur-sm"
       onMouseDown={event => {
         event.stopPropagation();
         onCancel();

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -28,7 +28,10 @@ use ferryx_rd_proto::{
     MAX_VIDEO_CHUNK_BYTES, PROTOCOL_VERSION,
 };
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-use ferryx_rd_proto::{ClipboardSyncDirection, ClipboardSyncOrigin, ClipboardSyncUpdate};
+use ferryx_rd_proto::{
+    ClipboardSyncDirection, ClipboardSyncOrigin, ClipboardSyncUpdate, ClipboardTextChunk,
+    MAX_CLIPBOARD_TEXT_BYTES, MAX_CLIPBOARD_TEXT_CHUNK_BYTES, MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES,
+};
 use ferryx_rd_proto::{
     DirectPathSwitch, GuestPermissions, PairingTrust, PairingTrustGrant, SecureAttentionResponse,
     SessionEndReason, SessionEnded,
@@ -3815,7 +3818,10 @@ fn host_guest_capabilities() -> Capabilities {
         | Capabilities::AUDIO_OPUS
         | Capabilities::CLOCK_CORRELATION
         | Capabilities::DIRECT_PATH
-        | Capabilities::INPUT_ECHO;
+        | Capabilities::INPUT_ECHO
+        | Capabilities::UNICODE_TEXT
+        | Capabilities::WHEEL_UNIT
+        | Capabilities::current_host_os();
     #[cfg(target_os = "windows")]
     {
         capabilities |= Capabilities::SECURE_ATTENTION;
@@ -3836,16 +3842,16 @@ fn host_guest_capabilities() -> Capabilities {
         target_os = "linux",
         target_os = "macos"
     )) {
-        capabilities |= Capabilities::TEXT_CLIPBOARD_SYNC | Capabilities::DISPLAY_MODE;
+        capabilities |= Capabilities::TEXT_CLIPBOARD_SYNC
+            | Capabilities::CLIPBOARD_TEXT_CHUNK
+            | Capabilities::DISPLAY_MODE;
     }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         capabilities |= Capabilities::CLIPBOARD_IMAGE | Capabilities::CURSOR_SHAPE;
     }
     #[cfg(target_os = "linux")]
-    if crate::clipboard_linux::ClipboardBackend::detect()
-        .is_ok_and(|b| b == crate::clipboard_linux::ClipboardBackend::Wayland)
-    {
+    if crate::clipboard_linux::ClipboardBackend::detect().is_ok() {
         capabilities |= Capabilities::CLIPBOARD_IMAGE;
     }
     capabilities
@@ -4833,17 +4839,19 @@ impl HostServer {
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         let mut image_assembly = crate::clipboard_image::Assembly::default();
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        let mut text_assembly = ClipboardTextAssembly::default();
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         let mut image_id = 0u32;
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-        let mut next_image_poll = Instant::now();
+        let mut text_transfer_id = 0u32;
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        let mut clipboard_schedule = ClipboardPollSchedule::new(Instant::now());
         #[cfg(target_os = "windows")]
         let mut clipboard = Some(crate::WindowsClipboard::new());
         #[cfg(target_os = "linux")]
         let clipboard = crate::clipboard_linux::LinuxClipboard::new().ok();
         #[cfg(target_os = "macos")]
         let mut clipboard: Option<crate::clipboard_macos::MacClipboard> = None;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let mut next_clipboard_poll = Instant::now();
         // Display enumeration (`hyprctl`, DXGI) and the Linux clipboard's
         // subprocesses run here instead of on the thread that drains input.
         #[cfg(target_os = "linux")]
@@ -5124,7 +5132,13 @@ impl HostServer {
                         #[cfg(target_os = "linux")]
                         ProbeResult::ClipboardText(polled) => {
                             if clipboard_sync && effective_permissions.clipboard {
-                                report_clipboard_text(&mut stream, polled)?;
+                                report_clipboard_text(
+                                    &mut stream,
+                                    polled,
+                                    peer_caps,
+                                    host_caps,
+                                    &mut text_transfer_id,
+                                )?;
                             }
                         }
                         #[cfg(target_os = "linux")]
@@ -5817,9 +5831,8 @@ impl HostServer {
                         && effective_permissions.clipboard
                         && peer_caps.contains(Capabilities::CLIPBOARD_IMAGE)
                         && host_caps.contains(Capabilities::CLIPBOARD_IMAGE)
-                        && now >= next_image_poll
+                        && clipboard_schedule.take_image_due(now, Duration::from_millis(500))
                     {
-                        next_image_poll = now + Duration::from_millis(500);
                         #[cfg(target_os = "linux")]
                         probes.request_clipboard_image()?;
                         #[cfg(not(target_os = "linux"))]
@@ -5862,19 +5875,15 @@ impl HostServer {
                     if clipboard_sync && effective_permissions.clipboard {
                         // Linux reads the pasteboard through a subprocess and
                         // macOS through an IPC round trip to pboard, so both are
-                        // gated to the protocol's 500 ms cadence; the Win32
-                        // poll is a single syscall and runs every iteration.
-                        #[cfg(any(target_os = "linux", target_os = "macos"))]
-                        let clipboard_due = now >= next_clipboard_poll;
+                        // gated to the protocol's 500 ms cadence (shortened to
+                        // 60ms / 180ms after a remote copy/cut shortcut); the
+                        // Win32 poll is a single syscall and runs every iteration.
                         #[cfg(target_os = "linux")]
-                        if clipboard_due {
-                            next_clipboard_poll =
-                                now + crate::clipboard_linux::DEFAULT_POLL_INTERVAL;
-                        }
+                        let clipboard_due = clipboard_schedule
+                            .take_text_due(now, crate::clipboard_linux::DEFAULT_POLL_INTERVAL);
                         #[cfg(target_os = "macos")]
-                        if clipboard_due {
-                            next_clipboard_poll = now + crate::clipboard_macos::POLL_INTERVAL;
-                        }
+                        let clipboard_due = clipboard_schedule
+                            .take_text_due(now, crate::clipboard_macos::POLL_INTERVAL);
                         #[cfg(target_os = "windows")]
                         let clipboard_due = true;
                         if clipboard_due {
@@ -5882,7 +5891,13 @@ impl HostServer {
                             probes.request_clipboard_text()?;
                             #[cfg(not(target_os = "linux"))]
                             if let Some(clipboard) = clipboard.as_mut() {
-                                report_clipboard_text(&mut stream, clipboard.poll())?;
+                                report_clipboard_text(
+                                    &mut stream,
+                                    clipboard.poll(),
+                                    peer_caps,
+                                    host_caps,
+                                    &mut text_transfer_id,
+                                )?;
                             }
                         }
                     }
@@ -6283,6 +6298,14 @@ impl HostServer {
                             }
                             continue;
                         }
+                        #[cfg(any(
+                            target_os = "windows",
+                            target_os = "linux",
+                            target_os = "macos"
+                        ))]
+                        if is_copy_or_cut_keystroke(&event) {
+                            clipboard_schedule.schedule_fast_polls(Instant::now());
+                        }
                         if peer_caps.contains(Capabilities::INPUT_ECHO) {
                             if let Some(sequence) = echo_sequence {
                                 echo_events.push(event);
@@ -6430,6 +6453,12 @@ impl HostServer {
                                     target_os = "linux",
                                     target_os = "macos"
                                 ))]
+                                text_assembly.cancel();
+                                #[cfg(any(
+                                    target_os = "windows",
+                                    target_os = "linux",
+                                    target_os = "macos"
+                                ))]
                                 if clipboard_sync
                                     && effective_permissions.clipboard
                                     && peer_caps.contains(Capabilities::CLIPBOARD_IMAGE)
@@ -6462,6 +6491,62 @@ impl HostServer {
                                     target_os = "macos"
                                 )))]
                                 let _ = chunk;
+                            }
+                            ControlMessage::ClipboardTextChunk(chunk) => {
+                                #[cfg(any(
+                                    target_os = "windows",
+                                    target_os = "linux",
+                                    target_os = "macos"
+                                ))]
+                                image_assembly.cancel();
+                                #[cfg(any(
+                                    target_os = "windows",
+                                    target_os = "linux",
+                                    target_os = "macos"
+                                ))]
+                                if clipboard_sync
+                                    && effective_permissions.clipboard
+                                    && peer_caps.contains(Capabilities::CLIPBOARD_TEXT_CHUNK)
+                                    && host_caps.contains(Capabilities::CLIPBOARD_TEXT_CHUNK)
+                                {
+                                    match text_assembly.push(chunk, Instant::now()) {
+                                        Ok(Some(text)) => {
+                                            #[cfg(target_os = "linux")]
+                                            probes.apply_clipboard_text(text)?;
+                                            #[cfg(not(target_os = "linux"))]
+                                            if let Some(clipboard) = clipboard.as_mut() {
+                                                if let Err(error) =
+                                                    clipboard.apply_remote_text(&text)
+                                                {
+                                                    warn!(%error, "failed to apply chunked remote clipboard text");
+                                                }
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(error) => {
+                                            warn!(%error, "clipboard text chunk transfer rejected")
+                                        }
+                                    }
+                                } else {
+                                    text_assembly.cancel();
+                                }
+                                #[cfg(not(any(
+                                    target_os = "windows",
+                                    target_os = "linux",
+                                    target_os = "macos"
+                                )))]
+                                let _ = chunk;
+                            }
+                            ControlMessage::UnicodeText(msg) => {
+                                if !effective_permissions.keyboard {
+                                    if !input_disabled_warned {
+                                        input_disabled_warned = true;
+                                        warn!("input disabled by host policy");
+                                        crate::host_log("input disabled by host policy");
+                                    }
+                                } else {
+                                    input.inject_unicode_text(msg.text)?;
+                                }
                             }
                             ControlMessage::RequestKeyFrame => {
                                 request_forced_idr(&idr_limiter, pipeline, Instant::now())?;
@@ -6891,7 +6976,10 @@ impl HostServer {
                                     target_os = "linux",
                                     target_os = "macos"
                                 ))]
-                                image_assembly.cancel();
+                                {
+                                    image_assembly.cancel();
+                                    text_assembly.cancel();
+                                }
                                 #[cfg(any(
                                     target_os = "windows",
                                     target_os = "linux",
@@ -7842,8 +7930,14 @@ impl InputQueue {
                 previous.x = event.x;
                 previous.y = event.y;
             }
-            ferryx_rd_proto::InputEventType::RelativeMove
-            | ferryx_rd_proto::InputEventType::ScrollWheel => {
+            ferryx_rd_proto::InputEventType::RelativeMove => {
+                previous.scroll_dx += event.scroll_dx;
+                previous.scroll_dy += event.scroll_dy;
+            }
+            ferryx_rd_proto::InputEventType::ScrollWheel => {
+                if previous.key_code != event.key_code {
+                    return false;
+                }
                 previous.scroll_dx += event.scroll_dx;
                 previous.scroll_dy += event.scroll_dy;
             }
@@ -8196,6 +8290,17 @@ impl InputDispatch {
         self.enqueue(QueuedInput::Event(sequence, event))
     }
 
+    fn inject_unicode_text(&self, text: String) -> Result<(), SessionError> {
+        self.dispatch(move |input| {
+            inject_unicode_with_fallback(
+                input,
+                &text,
+                |injector, bulk| injector.inject_unicode_text(bulk),
+                |injector, fallback| injector.inject(fallback),
+            );
+        })
+    }
+
     fn stop(self) {
         let (lock, changed) = &*self.queue;
         lock.lock().expect("input queue poisoned").closed = true;
@@ -8217,6 +8322,236 @@ fn inject_input<E: std::fmt::Display>(
             tracing::warn!(%error, "input event was not injected");
             false
         }
+    }
+}
+
+/// Dispatches bulk UTF-8 Unicode text to the platform injector, falling back
+/// cleanly to per-UTF-16 `InputEvent::unicode_char` events if the bulk path fails.
+fn inject_unicode_with_fallback<T: ?Sized, E1: std::fmt::Display, E2: std::fmt::Display>(
+    target: &mut T,
+    text: &str,
+    bulk: impl FnOnce(&mut T, &str) -> Result<(), E1>,
+    mut per_char: impl FnMut(&mut T, &InputEvent) -> Result<(), E2>,
+) -> bool {
+    match bulk(target, text) {
+        Ok(()) => true,
+        Err(error) => {
+            warn!(%error, "bulk unicode text injection failed; falling back to UnicodeChar");
+            let mut all_ok = true;
+            for unit in text.encode_utf16() {
+                let fallback = InputEvent::unicode_char(unit, 0.0, 0.0);
+                if !inject_input(&fallback, |event| per_char(target, event)) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            all_ok
+        }
+    }
+}
+
+/// Bounded chunk reassembly for incoming `ControlMessage::ClipboardTextChunk`.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[derive(Default)]
+struct ClipboardTextAssembly {
+    active: Option<(u32, usize, Instant, Vec<u8>)>,
+    used: HashSet<u32>,
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+impl ClipboardTextAssembly {
+    fn cancel(&mut self) {
+        self.active = None;
+    }
+
+    fn expire(&mut self, now: Instant) {
+        if self.active.as_ref().is_some_and(|(_, _, started, _)| {
+            now.saturating_duration_since(*started) >= Duration::from_secs(5)
+        }) {
+            self.cancel();
+        }
+    }
+
+    fn push(&mut self, chunk: ClipboardTextChunk, now: Instant) -> io::Result<Option<String>> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid clipboard text chunk transfer",
+            )
+        };
+        self.expire(now);
+        let total = chunk.total_bytes as usize;
+        if total == 0
+            || total > MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES as usize
+            || chunk.utf8_bytes.is_empty()
+            || chunk.utf8_bytes.len() > MAX_CLIPBOARD_TEXT_CHUNK_BYTES
+        {
+            self.cancel();
+            return Err(invalid());
+        }
+        if chunk.offset == 0 {
+            if self.used.len() >= 65536 || !self.used.insert(chunk.transfer_id) {
+                self.cancel();
+                return Err(invalid());
+            }
+            let initial_cap = total.min(MAX_CLIPBOARD_TEXT_CHUNK_BYTES);
+            self.active = Some((
+                chunk.transfer_id,
+                total,
+                now,
+                Vec::with_capacity(initial_cap),
+            ));
+        }
+        let Some((id, expected, _, bytes)) = self.active.as_mut() else {
+            return Err(invalid());
+        };
+        if *id != chunk.transfer_id
+            || *expected != total
+            || bytes.len() != chunk.offset as usize
+            || bytes.len() + chunk.utf8_bytes.len() > total
+        {
+            self.cancel();
+            return Err(invalid());
+        }
+        bytes.extend_from_slice(&chunk.utf8_bytes);
+        if bytes.len() != total {
+            return Ok(None);
+        }
+        let (_, _, _, bytes) = self.active.take().ok_or_else(invalid)?;
+        String::from_utf8(bytes).map(Some).map_err(|_| invalid())
+    }
+}
+
+/// Encodes an outgoing host clipboard text update using legacy 4 KiB
+/// `ClipboardSyncUpdate` when small, or 64 KiB `ClipboardTextChunk` messages
+/// when the peer negotiated `Capabilities::CLIPBOARD_TEXT_CHUNK`.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn encode_outgoing_clipboard_text(
+    text: String,
+    peer_caps: Capabilities,
+    host_caps: Capabilities,
+    next_transfer_id: &mut u32,
+) -> Result<Vec<ControlMessage>, SessionError> {
+    if text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
+        return Ok(vec![ControlMessage::ClipboardSyncUpdate(
+            ClipboardSyncUpdate {
+                request_id: 0,
+                direction: ClipboardSyncDirection::HostToClient,
+                origin: ClipboardSyncOrigin::LocalPasteboard,
+                text,
+            },
+        )]);
+    }
+    if text.len() > MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES as usize
+        || !peer_caps.contains(Capabilities::CLIPBOARD_TEXT_CHUNK)
+        || !host_caps.contains(Capabilities::CLIPBOARD_TEXT_CHUNK)
+    {
+        debug!(
+            bytes = text.len(),
+            "dropping oversized host clipboard text for peer without CLIPBOARD_TEXT_CHUNK"
+        );
+        return Ok(Vec::new());
+    }
+    let transfer_id = next_transfer_id
+        .checked_add(1)
+        .ok_or(SessionError::MediaStopped)?;
+    *next_transfer_id = transfer_id;
+    let bytes = text.as_bytes();
+    let total_bytes = bytes.len() as u32;
+    let mut messages = Vec::with_capacity(bytes.len().div_ceil(MAX_CLIPBOARD_TEXT_CHUNK_BYTES));
+    for (index, chunk) in bytes.chunks(MAX_CLIPBOARD_TEXT_CHUNK_BYTES).enumerate() {
+        messages.push(ControlMessage::ClipboardTextChunk(ClipboardTextChunk {
+            transfer_id,
+            total_bytes,
+            offset: (index * MAX_CLIPBOARD_TEXT_CHUNK_BYTES) as u32,
+            utf8_bytes: chunk.to_vec(),
+        }));
+    }
+    Ok(messages)
+}
+
+/// Whether `event` is a `KeyDown` for C (`8`) or X (`7`) with Command or Control.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn is_copy_or_cut_keystroke(event: &InputEvent) -> bool {
+    event.event_type == ferryx_rd_proto::InputEventType::KeyDown
+        && matches!(event.key_code, 7 | 8)
+        && (event
+            .modifiers
+            .contains(ferryx_rd_proto::Modifiers::COMMAND)
+            || event
+                .modifiers
+                .contains(ferryx_rd_proto::Modifiers::CONTROL))
+}
+
+/// Poll schedule supporting expedited 60ms / 180ms checks right after a remote
+/// copy or cut shortcut so host -> client clipboard sync feels instant.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+struct ClipboardPollSchedule {
+    next_text_poll: Instant,
+    next_image_poll: Instant,
+    fast_text_polls: VecDeque<Instant>,
+    fast_image_polls: VecDeque<Instant>,
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+impl ClipboardPollSchedule {
+    const FAST_OFFSETS: [Duration; 2] = [Duration::from_millis(60), Duration::from_millis(180)];
+
+    fn new(now: Instant) -> Self {
+        Self {
+            next_text_poll: now,
+            next_image_poll: now,
+            fast_text_polls: VecDeque::new(),
+            fast_image_polls: VecDeque::new(),
+        }
+    }
+
+    fn schedule_fast_polls(&mut self, now: Instant) {
+        let first = now + Self::FAST_OFFSETS[0];
+        let second = now + Self::FAST_OFFSETS[1];
+        self.fast_text_polls = VecDeque::from([first, second]);
+        self.fast_image_polls = VecDeque::from([first, second]);
+        self.next_text_poll = self.next_text_poll.min(first);
+        self.next_image_poll = self.next_image_poll.min(first);
+    }
+
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    fn take_text_due(&mut self, now: Instant, normal_interval: Duration) -> bool {
+        Self::take_due(
+            &mut self.next_text_poll,
+            &mut self.fast_text_polls,
+            now,
+            normal_interval,
+        )
+    }
+
+    fn take_image_due(&mut self, now: Instant, normal_interval: Duration) -> bool {
+        Self::take_due(
+            &mut self.next_image_poll,
+            &mut self.fast_image_polls,
+            now,
+            normal_interval,
+        )
+    }
+
+    fn take_due(
+        next_poll: &mut Instant,
+        fast_polls: &mut VecDeque<Instant>,
+        now: Instant,
+        normal_interval: Duration,
+    ) -> bool {
+        if now < *next_poll {
+            return false;
+        }
+        while fast_polls.front().is_some_and(|&at| at <= now) {
+            fast_polls.pop_front();
+        }
+        *next_poll = fast_polls
+            .pop_front()
+            .map_or(now + normal_interval, |next| {
+                next.min(now + normal_interval)
+            });
+        true
     }
 }
 
@@ -8321,19 +8656,19 @@ fn read_frame_nonblocking(
 fn report_clipboard_text<E: std::fmt::Display>(
     stream: &mut ferryx_rd_net::TlsPskStream<TcpStream>,
     polled: Result<Option<String>, E>,
+    peer_caps: Capabilities,
+    host_caps: Capabilities,
+    text_transfer_id: &mut u32,
 ) -> Result<(), SessionError> {
     match polled {
         Ok(Some(text)) => {
             debug!(bytes = text.len(), "clipboard change detected");
-            send_tcp_control(
-                stream,
-                ControlMessage::ClipboardSyncUpdate(ClipboardSyncUpdate {
-                    request_id: 0,
-                    direction: ClipboardSyncDirection::HostToClient,
-                    origin: ClipboardSyncOrigin::LocalPasteboard,
-                    text,
-                }),
-            )
+            let messages =
+                encode_outgoing_clipboard_text(text, peer_caps, host_caps, text_transfer_id)?;
+            for msg in messages {
+                send_tcp_control(stream, msg)?;
+            }
+            Ok(())
         }
         Ok(None) => Ok(()),
         Err(error) => {
@@ -13635,5 +13970,243 @@ mod tests {
 
         send_tcp_control(&mut tcp, ControlMessage::Disconnect).unwrap();
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn host_capabilities_advertise_unicode_wheel_chunked_clipboard_and_os() {
+        let caps = host_guest_capabilities();
+        assert!(caps.contains(Capabilities::CLIPBOARD_TEXT_CHUNK));
+        assert!(caps.contains(Capabilities::UNICODE_TEXT));
+        assert!(caps.contains(Capabilities::WHEEL_UNIT));
+        assert!(caps.contains(Capabilities::current_host_os()));
+        assert!(caps.host_os_name().is_some());
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn clipboard_text_chunk_reassembly_validates_utf8_bounds_and_order() {
+        let mut assembly = ClipboardTextAssembly::default();
+        let now = Instant::now();
+        let text = "안녕하세요 🚀 ".repeat(12_000);
+        assert!(text.len() > MAX_CLIPBOARD_TEXT_CHUNK_BYTES);
+        let bytes = text.as_bytes();
+        let mut last = None;
+        for (idx, chunk) in bytes.chunks(MAX_CLIPBOARD_TEXT_CHUNK_BYTES).enumerate() {
+            last = assembly
+                .push(
+                    ClipboardTextChunk {
+                        transfer_id: 1,
+                        total_bytes: bytes.len() as u32,
+                        offset: (idx * MAX_CLIPBOARD_TEXT_CHUNK_BYTES) as u32,
+                        utf8_bytes: chunk.to_vec(),
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+        assert_eq!(last.as_deref(), Some(text.as_str()));
+
+        // Reused transfer ID is rejected cleanly.
+        assert!(assembly
+            .push(
+                ClipboardTextChunk {
+                    transfer_id: 1,
+                    total_bytes: 2,
+                    offset: 0,
+                    utf8_bytes: b"ok".to_vec(),
+                },
+                now,
+            )
+            .is_err());
+
+        // Invalid UTF-8 on completion is rejected cleanly without crashing.
+        assert!(assembly
+            .push(
+                ClipboardTextChunk {
+                    transfer_id: 2,
+                    total_bytes: 2,
+                    offset: 0,
+                    utf8_bytes: vec![0xFF, 0xFE],
+                },
+                now,
+            )
+            .is_err());
+
+        // Interleaved transfer ID is rejected cleanly.
+        assert!(assembly
+            .push(
+                ClipboardTextChunk {
+                    transfer_id: 3,
+                    total_bytes: 4,
+                    offset: 0,
+                    utf8_bytes: b"ab".to_vec(),
+                },
+                now,
+            )
+            .unwrap()
+            .is_none());
+        assert!(assembly
+            .push(
+                ClipboardTextChunk {
+                    transfer_id: 4,
+                    total_bytes: 4,
+                    offset: 2,
+                    utf8_bytes: b"cd".to_vec(),
+                },
+                now,
+            )
+            .is_err());
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn outgoing_clipboard_text_uses_legacy_for_small_and_chunks_for_capable_peer() {
+        let host_caps = host_guest_capabilities();
+        let legacy_peer = Capabilities::TEXT_CLIPBOARD_SYNC;
+        let modern_peer = Capabilities::TEXT_CLIPBOARD_SYNC | Capabilities::CLIPBOARD_TEXT_CHUNK;
+        let mut transfer_id = 0u32;
+
+        // Small text (<= 4096) always uses legacy ClipboardSyncUpdate for backward compat.
+        let small = "hello".repeat(100);
+        let msgs =
+            encode_outgoing_clipboard_text(small.clone(), modern_peer, host_caps, &mut transfer_id)
+                .unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert!(matches!(&msgs[0], ControlMessage::ClipboardSyncUpdate(u) if u.text == small));
+        assert_eq!(transfer_id, 0);
+
+        // Large text (> 4096) is dropped for legacy peer without CLIPBOARD_TEXT_CHUNK.
+        let large = "한".repeat(30_000); // 90,000 bytes (> 64 KiB -> 2 chunks)
+        let dropped =
+            encode_outgoing_clipboard_text(large.clone(), legacy_peer, host_caps, &mut transfer_id)
+                .unwrap();
+        assert!(dropped.is_empty());
+        assert_eq!(transfer_id, 0);
+
+        // Large text (> 4096) is chunked into 64 KiB ClipboardTextChunk messages for modern peer.
+        let chunked =
+            encode_outgoing_clipboard_text(large.clone(), modern_peer, host_caps, &mut transfer_id)
+                .unwrap();
+        assert_eq!(transfer_id, 1);
+        assert_eq!(chunked.len(), 2);
+        let mut assembly = ClipboardTextAssembly::default();
+        let now = Instant::now();
+        let mut reassembled = None;
+        for msg in chunked {
+            match msg {
+                ControlMessage::ClipboardTextChunk(c) => {
+                    reassembled = assembly.push(c, now).unwrap();
+                }
+                other => panic!("expected ClipboardTextChunk, got {other:?}"),
+            }
+        }
+        assert_eq!(reassembled.as_deref(), Some(large.as_str()));
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn copy_or_cut_keystroke_schedules_fast_clipboard_polls() {
+        let cmd_c = InputEvent {
+            event_type: ferryx_rd_proto::InputEventType::KeyDown,
+            x: 0.0,
+            y: 0.0,
+            key_code: 8,
+            modifiers: ferryx_rd_proto::Modifiers::COMMAND,
+            scroll_dx: 0.0,
+            scroll_dy: 0.0,
+        };
+        let ctrl_x = InputEvent {
+            key_code: 7,
+            modifiers: ferryx_rd_proto::Modifiers::CONTROL,
+            ..cmd_c
+        };
+        let plain_c = InputEvent {
+            modifiers: ferryx_rd_proto::Modifiers::empty(),
+            ..cmd_c
+        };
+        assert!(is_copy_or_cut_keystroke(&cmd_c));
+        assert!(is_copy_or_cut_keystroke(&ctrl_x));
+        assert!(!is_copy_or_cut_keystroke(&plain_c));
+
+        let t0 = Instant::now();
+        let normal = Duration::from_millis(500);
+        let mut schedule = ClipboardPollSchedule::new(t0);
+        assert!(schedule.take_text_due(t0, normal));
+        assert!(!schedule.take_text_due(t0 + Duration::from_millis(60), normal));
+
+        schedule.schedule_fast_polls(t0 + Duration::from_millis(10));
+        assert!(!schedule.take_text_due(t0 + Duration::from_millis(69), normal));
+        assert!(schedule.take_text_due(t0 + Duration::from_millis(70), normal));
+        assert!(!schedule.take_text_due(t0 + Duration::from_millis(189), normal));
+        assert!(schedule.take_text_due(t0 + Duration::from_millis(190), normal));
+        // Back to normal 500ms cadence after the two fast polls.
+        assert!(!schedule.take_text_due(t0 + Duration::from_millis(689), normal));
+        assert!(schedule.take_text_due(t0 + Duration::from_millis(690), normal));
+    }
+
+    #[test]
+    fn unicode_text_dispatch_uses_bulk_and_falls_back_to_utf16_units() {
+        let mut bulk_seen = String::new();
+        let mut fallback_units = Vec::new();
+        let mut dummy = ();
+        assert!(inject_unicode_with_fallback(
+            &mut dummy,
+            "안녕🚀",
+            |_, text| -> Result<(), &'static str> {
+                bulk_seen = text.to_owned();
+                Ok(())
+            },
+            |_, ev| -> Result<(), &'static str> {
+                fallback_units.push(ev.key_code);
+                Ok(())
+            },
+        ));
+        assert_eq!(bulk_seen, "안녕🚀");
+        assert!(fallback_units.is_empty());
+
+        // When bulk returns Err, fallback emits every UTF-16 code unit in order.
+        assert!(inject_unicode_with_fallback(
+            &mut dummy,
+            "한🚀",
+            |_, _| -> Result<(), &'static str> { Err("unsupported") },
+            |_, ev| -> Result<(), &'static str> {
+                assert_eq!(ev.event_type, ferryx_rd_proto::InputEventType::UnicodeChar);
+                fallback_units.push(ev.key_code);
+                Ok(())
+            },
+        ));
+        assert_eq!(fallback_units, vec![0xD55C, 0xD83D, 0xDE80]);
+    }
+
+    #[test]
+    fn input_queue_does_not_coalesce_discrete_and_pixel_wheel_events() {
+        let mut queue = InputQueue::default();
+        let discrete = InputEvent::scroll_wheel(
+            0.5,
+            0.5,
+            0.0,
+            120.0,
+            ferryx_rd_proto::Modifiers::empty(),
+            true,
+        );
+        let pixel = InputEvent::scroll_wheel(
+            0.5,
+            0.5,
+            0.0,
+            10.0,
+            ferryx_rd_proto::Modifiers::empty(),
+            false,
+        );
+        queue.pending.push_back(QueuedInput::Event(1, discrete));
+        assert!(!queue.coalesce(2, &pixel));
+        assert!(queue.coalesce(3, &discrete));
+        match queue.pending.back() {
+            Some(QueuedInput::Event(seq, ev)) => {
+                assert_eq!(*seq, 3);
+                assert!(ev.is_discrete_wheel());
+                assert_eq!(ev.scroll_dy, 240.0);
+            }
+            _ => panic!("expected coalesced discrete wheel event"),
+        }
     }
 }

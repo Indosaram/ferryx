@@ -6,8 +6,7 @@ import {
   makeDefaultBrowser,
   type DefaultBrowserStatus,
 } from "../../lib/browserTauri";
-import { Button } from "../ui/button";
-import { SettingRow, SettingsGroup } from "./primitives";
+import { AlertText, MicroButton, SettingRow, SettingsGroup } from "./primitives";
 
 function describe(status: DefaultBrowserStatus | null, note: string | null): string {
   if (note) return note;
@@ -72,22 +71,20 @@ export function DefaultBrowserGroup() {
             {!status ? "..." : isDefault ? "Default" : "Not default"}
           </span>
           {isDefault ? null : (
-            <Button
+            <MicroButton
               type="button"
               variant="outline"
-              size="sm"
               disabled={busy || !status}
               onClick={makeDefault}
-              className="h-7 px-2 text-[11px]"
               data-testid="default-browser-action"
             >
               {busy ? "Asking..." : "Make Ferryx the default browser"}
-            </Button>
+            </MicroButton>
           )}
           {error ? (
-            <span role="alert" className="text-[11px] text-destructive">
+            <AlertText>
               {error}
-            </span>
+            </AlertText>
           ) : null}
         </div>
       </SettingRow>

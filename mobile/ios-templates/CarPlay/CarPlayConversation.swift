@@ -1,174 +1,317 @@
 import CarPlay
 import Foundation
 
-/// The car surface: a spoken conversation with the supervisor, and nothing else.
-///
-/// A driver cannot read a card and cannot tap one, so this surface has no decision queue and no
-/// options to choose; its only list is the one-row root CarPlay requires, which starts the
-/// conversation again. It listens, hands the words to the supervisor, and reads the reply back.
-/// Everything else the phone app can do stays on the phone.
-///
-/// Three rules hold for the same reason:
-/// - silence is never a message: a listen that hears nothing loops back instead of sending "";
-/// - a turn that fails is spoken, never silent, so a driver is never left waiting on a screen
-///   they cannot see;
-/// - the surface ends itself on a stop word or after the idle deadline, because a car screen that
-///   sits listening forever keeps the audio route and the microphone open.
-///
-/// Every CarPlay template API is main-actor isolated, so the whole state machine lives there: the
-/// loop suspends on speech, network, and recognition instead of blocking the main thread.
 @MainActor
 final class CarPlayConversation {
     private enum State: String {
+        case speaking
         case listening
         case thinking
-        case speaking
         case waiting
     }
 
-    /// How long one listen may take before it counts as silence.
     private static let listenTimeout: TimeInterval = 8
-    /// How long the surface may stay open without a turn before it ends. Ten minutes: a parked
-    /// driver may think for a while, but an idle car screen should not hold the route.
-    private static let idleDeadline: TimeInterval = 600
+    private static let wholeSurfaceDeadline: TimeInterval = 600
 
     private let interfaceController: CPInterfaceController
     private let voice: CarPlayVoice
-    private let client: CarPlayPanelClient?
+    private let clientProvider: () -> CarPlayPanelClient?
 
-    /// CarPlay requires a root template at connect, and `CPVoiceControlTemplate` can only be
-    /// presented modally, so the root is a one-row list that also restarts a finished conversation.
     private var rootTemplate: CPListTemplate?
     private var voiceTemplate: CPVoiceControlTemplate?
+    private var cachedBlockedTitles: [String] = []
     private var running = false
     private var disconnected = false
-    private var lastTurnAt = Date()
+    private var startedAt = Date()
 
     init(
         interfaceController: CPInterfaceController,
         voice: CarPlayVoice,
-        client: CarPlayPanelClient? = CarPlayCredentials.load().map { HTTPCarPlayPanelClient(credentials: $0) }
+        client: CarPlayPanelClient? = nil
     ) {
         self.interfaceController = interfaceController
         self.voice = voice
-        self.client = client
+        if let client {
+            self.clientProvider = { client }
+        } else {
+            self.clientProvider = {
+                CarPlayCredentials.load().map { HTTPCarPlayPanelClient(credentials: $0) }
+            }
+        }
     }
-
-    // MARK: - Lifetime
 
     func start() {
         installRoot()
         guard !running, !disconnected else { return }
         running = true
-        lastTurnAt = Date()
+        startedAt = Date()
         Task {
             await run()
             running = false
         }
     }
 
-    /// The car went away: end the loop and release the microphone and the audio route.
     func stop() {
         disconnected = true
         voice.stop()
     }
 
-    // MARK: - Loop
-
     private func run() async {
-        // Voice is the primary modality, so every outcome, including the ones that end the
-        // conversation at once, is spoken over the voice control screen.
         guard await presentVoice() else { return }
-        await converse()
+        await approvalLoop()
         setState(.waiting)
-        // Only hold the audio session while voice is in use.
         voice.stop()
         await dismissVoice()
     }
 
-    private func converse() async {
-        guard let client else {
-            setState(.speaking)
+    private func approvalLoop() async {
+        guard let client = clientProvider() else {
+            setState(.waiting)
             await voice.speak("Sign in to Ferryx on your phone to use this screen.")
+            return
+        }
+
+        let initialDecisions: [CarPlayDecision]
+        do {
+            setState(.thinking)
+            let snapshot = try await client.fetchPanel()
+            initialDecisions = UtteranceGrammar.sortDecisions(snapshot.decisions)
+            updateCachedBlockedTitles(initialDecisions.map(\.title))
+        } catch CarPlayPanelError.notPermitted {
+            setState(.waiting)
+            await voice.speak("This phone can no longer act on Ferryx. Open the app to sign in again.")
+            return
+        } catch {
+            updateRootList()
+            setState(.waiting)
+            await voice.speak("Ferryx is not reachable right now.")
+            return
+        }
+
+        guard !initialDecisions.isEmpty else {
+            setState(.waiting)
+            await voice.speak("Nothing needs you right now.")
             return
         }
 
         let mayListen = await voice.prepare()
         guard mayListen else {
-            setState(.speaking)
-            await voice.speak("Microphone access is off. Turn it on in Settings to talk to Ferryx.")
+            setState(.waiting)
+            await voice.speak("Microphone access is off. Turn it on in Settings to answer from the car.")
             return
         }
 
-        while !disconnected, Date().timeIntervalSince(lastTurnAt) < Self.idleDeadline {
-            setState(.listening)
-            guard let heard = await voice.listen(timeout: Self.listenTimeout) else {
-                // Silence is not a message. Keep listening until the deadline.
-                continue
+        var queue = initialDecisions
+        var index = 0
+        var skippedPromptIds = Set<String>()
+        var answeredAny = false
+        var refetchedAfterEmpty = false
+
+        while !disconnected {
+            if Date().timeIntervalSince(startedAt) >= Self.wholeSurfaceDeadline {
+                setState(.waiting)
+                await voice.speak("Time is up. Open requests are still on your phone.")
+                return
             }
 
-            let text = heard.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
-            if Self.isStopWord(text) { return }
-
-            setState(.thinking)
-            do {
-                let reply = try await client.converse(text: text)
-                lastTurnAt = Date()
-                setState(.speaking)
-                await voice.speak(reply.isEmpty ? "The supervisor had nothing to say." : reply)
-            } catch CarPlayPanelError.notPermitted {
-                setState(.speaking)
-                await voice.speak("This phone can no longer act on Ferryx. Open the app to sign in again.")
+            if index >= queue.count {
+                if !refetchedAfterEmpty {
+                    refetchedAfterEmpty = true
+                    do {
+                        setState(.thinking)
+                        let snapshot = try await client.fetchPanel()
+                        let ordered = UtteranceGrammar.sortDecisions(snapshot.decisions)
+                        updateCachedBlockedTitles(ordered.map(\.title))
+                        let fresh = ordered.filter { !skippedPromptIds.contains($0.promptId) }
+                        if !fresh.isEmpty {
+                            queue = fresh
+                            index = 0
+                            continue
+                        }
+                    } catch CarPlayPanelError.notPermitted {
+                        setState(.waiting)
+                        await voice.speak("This phone can no longer act on Ferryx. Open the app to sign in again.")
+                        return
+                    } catch {
+                        updateRootList()
+                        setState(.waiting)
+                        await voice.speak("Ferryx is not reachable right now.")
+                        return
+                    }
+                }
+                setState(.waiting)
+                if skippedPromptIds.isEmpty {
+                    await voice.speak(answeredAny ? "All caught up." : "Nothing needs you right now.")
+                } else {
+                    await voice.speak("Open requests are still on your phone.")
+                }
                 return
-            } catch {
-                // A failed turn is spoken so the driver knows to try again, and the surface stays
-                // open: the host being briefly unreachable is not a reason to end the drive.
-                setState(.speaking)
-                await voice.speak("Ferryx is not reachable right now.")
-                lastTurnAt = Date()
+            }
+
+            let decision = queue[index]
+            let promptSpeech = UtteranceGrammar.formatPromptSpeech(
+                title: decision.title,
+                question: decision.question,
+                command: decision.command
+            )
+            setState(.speaking)
+            await voice.speak(promptSpeech)
+
+            var finishedCard = false
+            while !disconnected && !finishedCard {
+                if Date().timeIntervalSince(startedAt) >= Self.wholeSurfaceDeadline {
+                    setState(.waiting)
+                    await voice.speak("Time is up. Open requests are still on your phone.")
+                    return
+                }
+
+                setState(.listening)
+                let listenResult = await voice.listen(timeout: Self.listenTimeout)
+                if disconnected { return }
+                switch listenResult {
+                case .unavailable:
+                    setState(.waiting)
+                    await voice.speak("Microphone access is off. Turn it on in Settings to answer from the car.")
+                    return
+
+                case .silence:
+                    skippedPromptIds.insert(decision.promptId)
+                    setState(.speaking)
+                    await voice.speak("No answer heard. Leaving that open on your phone.")
+                    index += 1
+                    finishedCard = true
+
+                case .heard(let raw):
+                    switch UtteranceGrammar.resolve(raw, options: decision.options) {
+                    case .control(.repeatPrompt):
+                        setState(.speaking)
+                        await voice.speak(promptSpeech)
+
+                    case .control(.skip):
+                        skippedPromptIds.insert(decision.promptId)
+                        setState(.speaking)
+                        await voice.speak("Skipped.")
+                        index += 1
+                        finishedCard = true
+
+                    case .control(.stop):
+                        setState(.waiting)
+                        await voice.speak("Okay, stopping.")
+                        return
+
+                    case .option(let optionIndex):
+                        guard optionIndex >= 0 && optionIndex < decision.options.count else {
+                            setState(.speaking)
+                            await voice.speak("That is not one of the options.")
+                            setState(.listening)
+                            continue
+                        }
+                        setState(.thinking)
+                        do {
+                            try await client.answer(
+                                sessionRef: decision.sessionRef,
+                                promptId: decision.promptId,
+                                screenRevision: decision.screenRevision,
+                                optionIndex: optionIndex
+                            )
+                            answeredAny = true
+                            setState(.speaking)
+                            await voice.speak("Done.")
+                            index += 1
+                            finishedCard = true
+                        } catch CarPlayPanelError.stale {
+                            setState(.speaking)
+                            await voice.speak("That question already changed.")
+                            index += 1
+                            finishedCard = true
+                        } catch CarPlayPanelError.notPermitted {
+                            setState(.waiting)
+                            await voice.speak("This phone can no longer act on Ferryx. Open the app to sign in again.")
+                            return
+                        } catch CarPlayPanelError.badReply(let code) where code == 400 || code == 422 {
+                            setState(.speaking)
+                            await voice.speak("That is not one of the options.")
+                            setState(.listening)
+                        } catch {
+                            updateRootList()
+                            setState(.waiting)
+                            await voice.speak("Ferryx is not reachable right now.")
+                            return
+                        }
+
+                    case .converse(let text):
+                        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !cleaned.isEmpty else {
+                            skippedPromptIds.insert(decision.promptId)
+                            index += 1
+                            finishedCard = true
+                            continue
+                        }
+                        setState(.thinking)
+                        do {
+                            let rawReply = try await client.converse(
+                                text: cleaned,
+                                mentions: [decision.sessionRef]
+                            )
+                            let spoken = UtteranceGrammar.capSpokenReply(rawReply)
+                            setState(.speaking)
+                            await voice.speak(spoken.isEmpty ? "The supervisor had nothing to say." : spoken)
+                        } catch CarPlayPanelError.notPermitted {
+                            setState(.waiting)
+                            await voice.speak("This phone can no longer act on Ferryx. Open the app to sign in again.")
+                            return
+                        } catch {
+                            updateRootList()
+                            setState(.waiting)
+                            await voice.speak("Ferryx is not reachable right now.")
+                            return
+                        }
+                    }
+                }
             }
         }
     }
 
-    /// Words that end the surface instead of being sent. Matched on the whole utterance so an
-    /// ordinary sentence that happens to contain "stop" still reaches the supervisor.
-    private static func isStopWord(_ text: String) -> Bool {
-        let normalized = text.lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.union(.whitespaces).inverted)
-            .joined()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return ["stop", "goodbye", "bye", "exit", "quit", "that's all", "thats all"].contains(normalized)
-    }
-
-    // MARK: - Templates
-
     private var states: [CPVoiceControlState] {
         [
+            CPVoiceControlState(identifier: State.speaking.rawValue, titleVariants: ["Reading the request"], image: nil, repeats: true),
             CPVoiceControlState(identifier: State.listening.rawValue, titleVariants: ["Listening", "Go ahead"], image: nil, repeats: true),
             CPVoiceControlState(identifier: State.thinking.rawValue, titleVariants: ["Working on it"], image: nil, repeats: true),
-            CPVoiceControlState(identifier: State.speaking.rawValue, titleVariants: ["Reading the reply"], image: nil, repeats: true),
-            CPVoiceControlState(identifier: State.waiting.rawValue, titleVariants: ["Nothing to say"], image: nil, repeats: false),
+            CPVoiceControlState(identifier: State.waiting.rawValue, titleVariants: ["Nothing needs you"], image: nil, repeats: false),
         ]
+    }
+
+    private func buildRootSection() -> CPListSection {
+        let titles = cachedBlockedTitles.isEmpty ? ["Nothing needs you"] : cachedBlockedTitles
+        let items = titles.map { title -> CPListItem in
+            let item = CPListItem(text: title, detailText: nil)
+            item.handler = { [weak self] _, completion in
+                Task { @MainActor in self?.start() }
+                completion()
+            }
+            return item
+        }
+        return CPListSection(items: items)
+    }
+
+    private func updateCachedBlockedTitles(_ titles: [String]) {
+        cachedBlockedTitles = titles
+        updateRootList()
+    }
+
+    private func updateRootList() {
+        rootTemplate?.updateSections([buildRootSection()])
     }
 
     private func installRoot() {
         guard rootTemplate == nil else { return }
-        let talk = CPListItem(text: "Talk to the supervisor", detailText: nil)
-        talk.handler = { [weak self] _, completion in
-            Task { @MainActor in self?.start() }
-            completion()
-        }
-        let root = CPListTemplate(title: "Ferryx", sections: [CPListSection(items: [talk])])
+        let root = CPListTemplate(title: "Ferryx", sections: [buildRootSection()])
         rootTemplate = root
         interfaceController.setRootTemplate(root, animated: false) { _, error in
             if let error { NSLog("Ferryx CarPlay: root template rejected: %@", String(describing: error)) }
         }
     }
 
-    /// Presents the voice control screen and reports whether CarPlay accepted it. State changes
-    /// sent before the presentation completes are dropped by the system, so callers activate a
-    /// state only after this returns true.
     private func presentVoice() async -> Bool {
         if voiceTemplate != nil { return true }
         let template = CPVoiceControlTemplate(voiceControlStates: states)
@@ -185,7 +328,6 @@ final class CarPlayConversation {
     private func dismissVoice() async {
         guard voiceTemplate != nil else { return }
         voiceTemplate = nil
-        // A disconnected interface controller never completes the dismissal.
         guard !disconnected else { return }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             interfaceController.dismissTemplate(animated: true) { _, error in

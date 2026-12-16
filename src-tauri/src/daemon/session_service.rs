@@ -819,6 +819,67 @@ fn classify_spawn_failure(error: SpawnError) -> SpawnPaneFailure {
     }
 }
 
+/// Resolves the directory a spawn will run in against the pane's resolved worktree root.
+///
+/// A cwd the caller typed must stay inside that root: the jail is what keeps a pane from starting
+/// in an unrelated checkout. A cwd recovered from the agent's own session store is not caller
+/// input, it is the project the session actually ran in, so a resume has to land there even when
+/// it is a different checkout from the pane's workspace. That one is admitted on ownership
+/// instead of containment, so a store record cannot hand the pane another user's tree.
+fn resolve_spawn_cwd(
+    custom_cwd_str: &str,
+    canonical: &Path,
+    default_cwd: &Path,
+    mgr: &crate::worktree::WorktreeManager,
+    from_session_store: bool,
+    external_worktree_verified: bool,
+) -> Result<PathBuf, String> {
+    if from_session_store {
+        if let Some(error) = store_cwd_owner_error(canonical) {
+            return Err(error);
+        }
+        return Ok(canonical.to_path_buf());
+    }
+    // A machine spawn into a registered worktree outside the repo root has already been verified
+    // against the worktree registry, so only the containment check below applies to it.
+    let allowed = if external_worktree_verified {
+        canonical.to_path_buf()
+    } else {
+        mgr.canonical_allowed_path(canonical)
+            .map_err(|e| format!("CWD '{custom_cwd_str}' is outside workspace: {e}"))?
+    };
+    if allowed.as_path() != default_cwd && !allowed.starts_with(default_cwd) {
+        return Err(format!(
+            "CWD '{custom_cwd_str}' is outside the resolved workspace/worktree root '{}'",
+            default_cwd.display()
+        ));
+    }
+    Ok(allowed)
+}
+
+/// Rejects a session-store cwd that cannot be read or that this user does not own; `None` means
+/// it is admissible. Every OS refuses a cwd it cannot stat. Windows has no POSIX owner to
+/// compare, so there a readable store cwd is admitted.
+fn store_cwd_owner_error(canonical: &Path) -> Option<String> {
+    let shown = canonical.display();
+    let metadata = match fs::metadata(canonical) {
+        Ok(metadata) => metadata,
+        Err(error) => return Some(format!("CWD '{shown}' cannot be read: {error}")),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: getuid takes no arguments, dereferences nothing and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        if metadata.uid() != uid {
+            return Some(format!("CWD '{shown}' belongs to another user"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = metadata;
+    None
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SpawnError {
     #[error(
@@ -2679,9 +2740,9 @@ impl DaemonSessionService {
     /// Whether this daemon runs a local session's process, and through what.
     ///
     /// The one liveness question detail, attach/read admission and close all ask, so a peer can
-    /// read and attach exactly the sessions it can close. A keeper-routed spawn returns before any
-    /// `PtySession` exists (`terminal/pty.rs`), so `get_session` alone reports every keeper pane
-    /// (the macOS default) as gone. The keeper is asked first because `close_machine_session`
+    /// read and attach exactly the sessions it can close. A session an earlier build spawned on the
+    /// keeper has no `PtySession` here, so `get_session` alone reports every recovered keeper pane
+    /// as gone. The keeper is asked first because `close_machine_session`
     /// routes to it first. Liveness is a process fact, never an epoch comparison: a target keeps
     /// the epoch it was issued under, so a session adopted across a rolling handover is served by
     /// a daemon whose epoch differs from it.
@@ -2698,9 +2759,9 @@ impl DaemonSessionService {
     /// backs it: an SSH-backed remote session, a paired daemon session, or a session whose master
     /// this daemon's keeper holds.
     ///
-    /// The keeper arm is not an optimization. Keeper routing is the default whenever a live keeper
-    /// is proven, and a keeper spawn returns before any `PtySession` exists, so a test built only on
-    /// `get_session` refuses every new macOS pane on the machine/phone wire.
+    /// The keeper arm is not an optimization. A session an earlier build spawned on the keeper has
+    /// no `PtySession` here, so a test built only on `get_session` refuses every recovered keeper
+    /// pane on the machine/phone wire.
     pub(crate) fn owns_machine_session(&self, id: &str) -> bool {
         self.terminal_service.remote().contains(id)
             || self.terminal_service.paired().contains(id)
@@ -4983,6 +5044,9 @@ impl DaemonSessionService {
                 } else {
                     resume_cwd
                 };
+                // A cwd recovered from the agent's session store is the project the session ran
+                // in, not a path this request chose; it is judged on ownership, not containment.
+                let from_session_store = machine.is_none() && resume_cwd.is_some();
                 let cwd = resume_cwd
                     .map(|path| path.to_string_lossy().into_owned())
                     .or(cwd);
@@ -5001,22 +5065,15 @@ impl DaemonSessionService {
                     let canonical = fs::canonicalize(&custom_path).map_err(|e| {
                         SpawnError::Other(format!("Cannot canonicalize CWD {custom_cwd_str}: {e}"))
                     })?;
-                    let allowed = if external_worktree_verified {
-                        canonical
-                    } else {
-                        mgr.canonical_allowed_path(&canonical).map_err(|e| {
-                            SpawnError::Other(format!(
-                                "CWD '{custom_cwd_str}' is outside workspace: {e}"
-                            ))
-                        })?
-                    };
-                    if allowed != default_cwd && !allowed.starts_with(&default_cwd) {
-                        return Err(SpawnError::Other(format!(
-                    "CWD '{custom_cwd_str}' is outside the resolved workspace/worktree root '{}'",
-                    default_cwd.display()
-                )));
-                    }
-                    allowed
+                    resolve_spawn_cwd(
+                        custom_cwd_str,
+                        &canonical,
+                        &default_cwd,
+                        &mgr,
+                        from_session_store,
+                        external_worktree_verified,
+                    )
+                    .map_err(SpawnError::Other)?
                 } else {
                     default_cwd.clone()
                 };
@@ -5639,7 +5696,7 @@ impl DaemonSessionService {
         {
             return true;
         }
-        // A keeper-routed session has no `PtySession` here, so the lookup above is false for a
+        // A recovered keeper session has no `PtySession` here, so the lookup above is false for a
         // session this daemon is serving. Without this arm the spawn ownership prune reads that
         // false as "dead" and releases the session's metadata,
         // spawn-cache entry and provider claim while the keeper is still running the child.
@@ -5982,8 +6039,9 @@ impl DaemonSessionService {
             }
         }
         let Some(pty_session) = self.terminal_service.get_session(session_id) else {
-            // A keeper-routed session has no `PtySession` in this daemon's map, so the fallback is
-            // the only place it can be described. Keeping it below the direct lookup means a session
+            // A recovered keeper session has no `PtySession` in this daemon's map, so the fallback
+            // is the only place it can be described. Keeping it below the direct lookup means a
+            // session
             // this daemon really holds is never described from the keeper's coarser record.
             #[cfg(unix)]
             if let Some(keeper) = self.terminal_service.keeper() {
@@ -6116,14 +6174,12 @@ impl DaemonSessionService {
     }
 }
 
-/// Describes a session this daemon routes to the keeper rather than one whose PTY master it holds.
+/// Describes a session the keeper holds rather than one whose PTY master this daemon holds.
 ///
-/// A keeper-routed spawn returns from `terminal/pty.rs:729-750` before any `PtySession` is created or
-/// inserted (`:870-872`), so `TerminalService::get_session` -- which reads only that map
-/// (`pty.rs:1354`) -- cannot see the session. That made every keeper-owned session invisible to
-/// `handle_describe_session`, and because the daemon's own spawn reply is built from that describe
-/// (`server.rs:7670-7679`), a healthy keeper-routed spawn was answered `Session '<id>' not found`
-/// with no code, which a client cannot tell from a session that never existed.
+/// A session an earlier build spawned on the keeper has no `PtySession`, so
+/// `TerminalService::get_session` -- which reads only that map -- cannot see it. Without this
+/// fallback `handle_describe_session` answered such a session `Session '<id>' not found` with no
+/// code, which a client cannot tell from a session that never existed.
 ///
 /// The identity (pid and epoch) comes from the keeper's own status record for the session, because
 /// the keeper holds the master; geometry and cwd come from the metadata the spawn already recorded
@@ -7193,5 +7249,63 @@ mod remote_request_sweep_tests {
             "other files are never touched"
         );
         drop(holder);
+    }
+
+    /// The resume of a session that ran in another checkout must land in that checkout: the store
+    /// record, not the pane's workspace, names the project. Pinned because the jail that guards a
+    /// caller-typed cwd used to reject the store-derived one too.
+    #[test]
+    fn a_session_store_cwd_outside_the_worktree_root_is_admitted_when_this_user_owns_it() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root_dir.path()).unwrap();
+        let outside = std::fs::canonicalize(outside_dir.path()).unwrap();
+        let manager = crate::worktree::WorktreeManager::for_test_root(root.clone());
+        let resolved = resolve_spawn_cwd(
+            outside.to_str().unwrap(),
+            &outside,
+            &root,
+            &manager,
+            true,
+            false,
+        )
+        .expect("a store cwd outside the worktree root is where the session ran");
+        assert_eq!(resolved, outside);
+    }
+
+    /// The same path stays refused when the caller typed it: widening the store case must not
+    /// widen the workspace jail.
+    #[test]
+    fn a_caller_supplied_cwd_outside_the_worktree_root_is_still_refused() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root_dir.path()).unwrap();
+        let outside = std::fs::canonicalize(outside_dir.path()).unwrap();
+        let manager = crate::worktree::WorktreeManager::for_test_root(root.clone());
+        let error = resolve_spawn_cwd(
+            outside.to_str().unwrap(),
+            &outside,
+            &root,
+            &manager,
+            false,
+            false,
+        )
+        .expect_err("a cwd the caller typed must stay inside the pane's workspace root");
+        assert!(error.starts_with("CWD "), "{error}");
+        assert!(error.contains("outside workspace"), "{error}");
+    }
+
+    /// A store record that names a path this process cannot even stat is refused instead of being
+    /// resumed: ownership cannot be established, so the pane must not be handed the path.
+    #[test]
+    fn a_session_store_cwd_that_cannot_be_read_is_refused() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root_dir.path()).unwrap();
+        let manager = crate::worktree::WorktreeManager::for_test_root(root.clone());
+        let gone = root.join("checkout-that-is-gone");
+        let error = resolve_spawn_cwd(gone.to_str().unwrap(), &gone, &root, &manager, true, false)
+            .expect_err("an unreadable store cwd cannot be proven to belong to this user");
+        assert!(error.starts_with("CWD "), "{error}");
+        assert!(error.contains("cannot be read"), "{error}");
     }
 }

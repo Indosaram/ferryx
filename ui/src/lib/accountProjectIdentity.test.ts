@@ -51,6 +51,7 @@ function setup(overrides: Partial<AccountProjectIdentityDependencies> = {}) {
     remoteStatus: vi.fn(async (): Promise<{ machineId?: string | null }> => ({ machineId: SELF })),
     pairedDesktopWorkspaceId: vi.fn(async (_hostId: string, _remoteWorkspaceId: string) => MINTED),
     catalogProjects: vi.fn(async (): Promise<readonly { workspaceId: string; repoRoot: string }[]> => []),
+    closeSessionsSupported: vi.fn(async () => true),
     hostProjects: vi.fn(async (_host: HostEndpoint & { generation: string }): Promise<readonly AccountInventoryRow[]> => []),
     localProjects: () => local,
     addLocalProject: vi.fn((project: RegisteredProject) => { local.push(project); }),
@@ -320,11 +321,39 @@ describe("account project identity", () => {
     const missing = setup({ catalogProjects: vi.fn(async () => [{ workspaceId: "other", repoRoot: "/other" }]) });
     expect(await missing.identity.projectFromAccountEntry(entry(SELF, "gone", "Gone"), SELF, remote()))
       .toEqual({ key: "machine-a/gone", machineId: SELF, workspaceId: "gone", label: "Gone", unavailable: "notOnThisMachine" });
-    const olderDaemon = setup({ catalogProjects: vi.fn(async () => { throw new Error("Malformed request: unknown variant"); }) });
-    expect(await olderDaemon.identity.projectFromAccountEntry(entry(SELF, "gone"), SELF, remote()))
+    const unreadable = setup({ catalogProjects: vi.fn(async () => { throw new Error("catalog unreadable"); }) });
+    expect(await unreadable.identity.projectFromAccountEntry(entry(SELF, "gone"), SELF, remote()))
       .toMatchObject({ unavailable: "notOnThisMachine" });
     expect(missing.deps.addLocalProject).not.toHaveBeenCalled();
-    expect(olderDaemon.deps.addLocalProject).not.toHaveBeenCalled();
+    expect(unreadable.deps.addLocalProject).not.toHaveBeenCalled();
+  });
+
+  it("names an older daemon on a self entry instead of saying the project left this machine", async () => {
+    const upgradeRequired = { code: "DAEMON_UPGRADE_REQUIRED", message: "Malformed request: unknown variant", details: {} };
+    const { identity, deps } = setup({ catalogProjects: vi.fn(async () => { throw upgradeRequired; }) });
+    expect(await identity.projectFromAccountEntry(entry(SELF, "ferryx", "Ferryx"), SELF, remote()))
+      .toEqual({ key: "machine-a/ferryx", machineId: SELF, workspaceId: "ferryx", label: "Ferryx", unavailable: "serviceTooOld" });
+    expect(deps.addLocalProject).not.toHaveBeenCalled();
+  });
+
+  it("reports an older daemon from its capability, and an unanswered question as not older", async () => {
+    expect(await setup({ closeSessionsSupported: vi.fn(async () => false) }).identity.serviceTooOld()).toBe(true);
+    expect(await setup({ closeSessionsSupported: vi.fn(async () => true) }).identity.serviceTooOld()).toBe(false);
+    const unanswered = setup({ closeSessionsSupported: vi.fn(async () => { throw new Error("daemon unreachable"); }) });
+    expect(await unanswered.identity.serviceTooOld()).toBe(false);
+  });
+
+  it("reads the daemon catalog once for every self entry of one resolve pass", async () => {
+    const { identity, deps } = setup({
+      catalogProjects: vi.fn(async () => [{ workspaceId: "one", repoRoot: "/one" }, { workspaceId: "two", repoRoot: "/two" }]),
+    });
+    const catalog = identity.catalogOnce();
+    const rows = await Promise.all(["one", "two", "gone"].map((workspaceId) =>
+      identity.projectFromAccountEntry(entry(SELF, workspaceId), SELF, remote(), 1, catalog)));
+    expect(rows.map((row) => ("unavailable" in row ? row.unavailable : row.repoRoot))).toEqual(["/one", "/two", "notOnThisMachine"]);
+    expect(deps.catalogProjects).toHaveBeenCalledTimes(1);
+    await identity.projectFromAccountEntry(entry(SELF, "gone"), SELF, remote(), 2, identity.catalogOnce());
+    expect(deps.catalogProjects).toHaveBeenCalledTimes(2);
   });
 
   it("reads this machine's id once and asks again only while it is unknown", async () => {

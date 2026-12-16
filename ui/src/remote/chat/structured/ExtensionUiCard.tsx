@@ -81,7 +81,7 @@ function heading(request: StructuredExtensionUiRequest): string {
 }
 
 const BUTTON =
-  "flex min-h-9 items-center gap-1 rounded-md px-3 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40";
+  "flex min-h-11 items-center gap-1 rounded-md px-3 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40";
 const PRIMARY = cn(BUTTON, "bg-chat-surface-hover text-chat-foreground hover:bg-chat-border");
 const SECONDARY = cn(BUTTON, "text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground");
 
@@ -139,7 +139,7 @@ export const ExtensionUiCard: React.FC<ExtensionUiCardProps> = ({ request, onAns
         aria-label="Dismiss this request"
         disabled={busy}
         onClick={cancel}
-        className={cn(SECONDARY, "size-9 shrink-0 justify-center px-0")}
+        className={cn(SECONDARY, "size-11 shrink-0 justify-center px-0")}
       >
         <X aria-hidden="true" className="size-4" />
       </button>
@@ -180,7 +180,7 @@ export const ExtensionUiCard: React.FC<ExtensionUiCardProps> = ({ request, onAns
                     disabled={busy}
                     onClick={() => setSelected(option)}
                     className={cn(
-                      "flex w-full min-h-9 items-center rounded-md px-2 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                      "flex w-full min-h-11 items-center rounded-md px-2 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                       selected === option
                         ? "bg-chat-surface-hover text-chat-foreground"
                         : "text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground",
@@ -222,7 +222,7 @@ export const ExtensionUiCard: React.FC<ExtensionUiCardProps> = ({ request, onAns
               disabled={busy}
               placeholder={request.placeholder ?? ""}
               onChange={(event) => setValue(event.currentTarget.value)}
-              className="min-h-9 w-full rounded-md border border-chat-border bg-chat-surface px-2 text-xs text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="min-h-11 w-full rounded-md border border-chat-border bg-chat-surface px-2 text-phone-input text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             />
             {footer(value.trim().length > 0, () => void answer({ value }))}
           </>
@@ -238,7 +238,7 @@ export const ExtensionUiCard: React.FC<ExtensionUiCardProps> = ({ request, onAns
               disabled={busy}
               placeholder={request.placeholder ?? ""}
               onChange={(event) => setValue(event.currentTarget.value)}
-              className="w-full resize-y rounded-md border border-chat-border bg-chat-surface px-2 py-1.5 text-xs text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="w-full resize-y rounded-md border border-chat-border bg-chat-surface px-2 py-1.5 text-phone-input text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             />
             {footer(true, () => void answer({ value }))}
           </>
@@ -288,7 +288,7 @@ export const ExtensionUiCard: React.FC<ExtensionUiCardProps> = ({ request, onAns
                         disabled={busy}
                         onClick={() => toggle(option.label)}
                         className={cn(
-                          "flex min-h-9 w-full flex-col items-start rounded-md px-2 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                          "flex min-h-11 w-full flex-col items-start rounded-md px-2 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                           picked.includes(option.label)
                             ? "bg-chat-surface-hover text-chat-foreground"
                             : "text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground",

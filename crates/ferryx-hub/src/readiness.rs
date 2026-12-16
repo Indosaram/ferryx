@@ -936,6 +936,37 @@ mod tests {
         assert_eq!(transport.0.lock().unwrap().len(), 2);
     }
 
+    /// A standby with no holder because no relay client exists (the remote gateway is down)
+    /// is not a settling standby: the owner hears the missing relay once, even on a standby.
+    #[tokio::test]
+    async fn a_standby_without_a_relay_client_is_told_once() {
+        let pool = liveness_pool().await;
+        let transport = sent(true);
+        let no_relay = BootFacts {
+            lease: Some(crate::control::LiveLease {
+                lease_unavailable: Some(crate::control::PromotionBlock {
+                    code: "RELAY_CLIENT_MISSING".into(),
+                    message: "relay mode on, but no relay client".into(),
+                }),
+                ..standby(None)
+            }),
+            ..healthy()
+        };
+        let check = boot_check(&pool, &no_relay).await.unwrap();
+        assert_eq!(codes(&check.issues), vec![BOOT_LEASE_UNAVAILABLE]);
+        assert_eq!(check.standby_holder, None);
+
+        assert!(start(&pool, &transport, &no_relay, false).await);
+        assert!(!start(&pool, &transport, &no_relay, false).await);
+        let posts = transport.0.lock().unwrap();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(
+            posts[0].contains("`relay mode on, but no relay client`"),
+            "{}",
+            posts[0]
+        );
+    }
+
     #[tokio::test]
     async fn every_failing_check_is_one_line() {
         let pool = liveness_pool().await;

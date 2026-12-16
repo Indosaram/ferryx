@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import {
   allocateSession,
+  isAutoScopeUnsupported,
   listMachines,
+  markAutoScopeUnsupported,
   openTunnel,
   planLimitStateFromError,
   redeemInTunnel,
@@ -31,15 +33,7 @@ import {
   type SessionActivityObservation,
 } from "./remoteSessionInventory";
 
-const autoScopeUnsupportedFetch = new WeakSet<object>();
-
-export function isAutoScopeUnsupported(transport: Pick<TunnelTransport, "fetchLike">): boolean {
-  return autoScopeUnsupportedFetch.has(transport.fetchLike);
-}
-
-export function markAutoScopeUnsupported(transport: Pick<TunnelTransport, "fetchLike">): void {
-  autoScopeUnsupportedFetch.add(transport.fetchLike);
-}
+export { isAutoScopeUnsupported, markAutoScopeUnsupported };
 
 /**
  * Requests `/api/v1/workspace/projects?scope=auto` so newer daemons return the desktop-local
