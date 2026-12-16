@@ -500,7 +500,10 @@ export function createAccountSidebarSync(options: AccountSidebarSyncOptions) {
       }
       failures = 0;
       immediate = false;
-      if (answer.kind === "state") setBase(s, { revision: answer.revision, document: answer.document }, "synced");
+      // A lagging replica can answer a parked GET with a revision older than the base it named:
+      // keep the newer base rather than rewinding every window to the older document.
+      const newer = afterRevision === null || answer.revision >= afterRevision;
+      if (answer.kind === "state" && newer) setBase(s, { revision: answer.revision, document: answer.document }, "synced");
       else setStatus(s, "synced");
       // A parked GET answered at once with nothing newer (a server that does not park, or a lagging
       // replica answering an older revision) must not make this spin.

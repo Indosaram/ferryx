@@ -143,6 +143,8 @@ function createServer() {
     eagerUnchanged: false,
     /** A parked GET answered at once with the revision it named, as a lagging replica might. */
     staleAnswer: false,
+    /** A lagging replica: a parked GET is answered at once with this older state. */
+    lagging: null as AccountSidebarState | null,
     conflicts: 0,
     reject: (_document: AccountSidebarDocument): 400 | 413 | null => null,
     beforePut: () => {},
@@ -183,6 +185,7 @@ function createServer() {
       server.write(body.document);
       return reply(200, server.state());
     }
+    if (afterRevision !== null && server.lagging) return reply(200, server.lagging);
     if (afterRevision === null || Number(afterRevision) !== server.revision) return reply(200, server.state());
     if (server.eagerUnchanged) return reply(200, { unchanged: true, revision: server.revision });
     if (server.staleAnswer) return reply(200, { revision: Number(afterRevision), document: server.document });
@@ -637,6 +640,32 @@ describe("account sidebar sync", () => {
     expect(gets()).toBe(count);
     await vi.advanceTimersByTimeAsync(1);
     expect(gets()).toBe(count + 1);
+  });
+
+  it("a parked GET answered with an older revision by a lagging replica keeps the newer base", async () => {
+    const server = createServer();
+    server.write(doc(X));
+    server.write(doc(X, Y));
+    server.lagging = { revision: 1, document: doc(X) };
+    const machineA = createMachine("m-a");
+    const a = machineA.open();
+    await settle();
+
+    expect(server.requests.some((request) => request.method === "GET" && request.afterRevision === "2")).toBe(true);
+    expect(a.store.revision).toBe(2);
+    expect(keys(a.store.document)).toEqual(["m-b/x", "m-b/y"]);
+    expect(a.store.status).toBe("synced");
+    const cached = JSON.parse(machineA.storage.getItem(accountSidebarDocStorageKey("acct-a")) ?? "null");
+    expect(cached.base.revision).toBe(2);
+
+    // Once the replica catches up, a newer revision still lands.
+    server.lagging = null;
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settle();
+    server.write(doc(X, Y, Z));
+    await settle();
+    expect(a.store.revision).toBe(3);
+    expect(keys(a.store.document)).toEqual(["m-b/x", "m-b/y", "m-a/z"]);
   });
 
   it("a cached synced status shows connecting until the first GET answers", async () => {

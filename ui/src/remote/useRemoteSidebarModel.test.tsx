@@ -6,7 +6,7 @@ import { SidebarView } from "../components/sidebar/SidebarView";
 import { laneLifecycleKey } from "../lib/sidebarPersistence";
 import type { SupervisorHttpResponse } from "./remoteSupervisor";
 import type { RemoteSessionInventory } from "./remoteSessionInventory";
-import { useRemoteSidebarModel, type RemoteSidebarMachine } from "./useRemoteSidebarModel";
+import { dropMembersShownElsewhere, useRemoteSidebarModel, type RemoteSidebarMachine } from "./useRemoteSidebarModel";
 import { loadRemoteSidebar } from "./remoteSidebarSource";
 import { useRemoteSidebarMachines } from "./useRemoteSidebarMachines";
 import { createSupervisorFrameBus } from "./home/machineSupervisorSources";
@@ -391,7 +391,7 @@ describe("useRemoteSidebarModel", () => {
         actions={{ selectWorktree: () => undefined, toggleGroup: () => undefined }} />,
     );
     draw(synced!.model!);
-    expect(screen.getByTestId("sidebar-sync-status").textContent).toBe("Not synced: lane holder unreachable");
+    expect(screen.getByTestId("sidebar-sync-status").textContent).toBe("Not synced: supervisor unreachable");
     cleanup();
     draw(plain!.model!);
     expect(screen.queryByTestId("sidebar-sync-status")).toBeNull();
@@ -448,6 +448,45 @@ describe("useRemoteSidebarModel", () => {
     const direct = sections(false);
     await waitFor(() => expect(direct.current.every((section) => section.state === "ok")).toBe(true));
     expect(direct.current[0]?.model?.projects.map((project) => project.groupId)).toEqual(["ferryx", "daemon:pro-x", "daemon:box-y"]);
+  });
+
+  it("in account mode the header, host, status, filter labels and running count describe the members left", () => {
+    const node = (workspaceId: string, path: string) => ({
+      key: `sidebar-worktree:${workspaceId}:${path}`, workspaceId, path, worktreeSlug: null,
+      lifecycleKey: laneLifecycleKey({ workspaceId, path, worktreeSlug: null }), lifecycle: "active" as const, pinnedTabs: [],
+      label: path.split("/").pop()!, hostLabel: null, stale: false, listingFailure: null,
+    });
+    // Air's ferryx group is headed by Pro's paired checkout, which runs an agent: Pro's host, Pro's
+    // online status and Pro's labels all came from the member Pro's own section now shows.
+    const model: SidebarModel = {
+      ...published(1, "unused"), collapsedGroupIds: [],
+      projects: [{
+        groupId: "ferryx", label: "ferryx", hostLabel: "Pro",
+        members: [{ workspaceId: "daemon:pro-ferryx", kind: "paired", machineId: "m-pro" }, { workspaceId: "ferryx", kind: "local", machineId: null }],
+        primaryWorkspaceId: "daemon:pro-ferryx", status: { kind: "online", label: "Pro" },
+        filterLabels: ["ferryx", "Pro", "ferryx"], worktreesEmptyHint: null,
+        worktrees: [node("daemon:pro-ferryx", "/pro/ferryx"), node("ferryx", "/air/ferryx")],
+      }],
+    };
+    const working = { workingCount: 1, waitingCount: 0, doneCount: 0, runningCount: 1, hasWorking: true, hasWaiting: false, hasDone: false, hasUnread: false };
+    const signals = { activityByWorktreeKey: { "daemon:pro-ferryx\u0000/pro/ferryx": working } };
+    expect(sidebarLiveState(model, signals, "").footer).toBe("1 running");
+
+    const kept = dropMembersShownElsewhere(model, "m-air", new Set(["m-air", "m-pro"]));
+    expect(kept.projects).toHaveLength(1);
+    const project = kept.projects[0]!;
+    expect(project.members.map((member) => member.workspaceId)).toEqual(["ferryx"]);
+    expect(project.primaryWorkspaceId).toBe("ferryx");
+    expect(project.label).toBe("ferryx");
+    expect(project.hostLabel).toBeNull();
+    expect(project.status).toBeNull();
+    expect(project.filterLabels).toEqual(["ferryx"]);
+    expect(project.worktrees.map((row) => row.path)).toEqual(["/air/ferryx"]);
+    const live = sidebarLiveState(kept, signals, "");
+    expect(live.footer).toBe("");
+    expect(live.projects.ferryx).toEqual({ kind: "none" });
+    // The filter no longer finds this project by the dropped member's host.
+    expect(sidebarLiveState(kept, signals, "Pro").projects).toEqual({});
   });
 
   it("does not re-stamp a lane a later panel.lanes frame omitted onto refetches", async () => {
