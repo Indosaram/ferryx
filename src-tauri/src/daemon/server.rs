@@ -12805,6 +12805,8 @@ impl DaemonServer {
                         ok.push(b'\n');
                         if write_half.write_all(&ok).await.is_err() { return; }
                         let mut control = String::new();
+                        // The output stream closed after output this subscriber has not seen yet.
+                        let mut closed = false;
                         loop {
                             let frame = match hub.grid_frame(&session_id, &mut subscriber) {
                                 Ok(frame) => frame,
@@ -12813,6 +12815,7 @@ impl DaemonServer {
                             let Ok(mut json) = serde_json::to_vec(&frame) else { return; };
                             json.push(b'\n');
                             if write_half.write_all(&json).await.is_err() || write_half.flush().await.is_err() { return; }
+                            if closed { return; }
                             control.clear();
                             tokio::select! {
                                 read = reader.read_line(&mut control) => {
@@ -12822,7 +12825,19 @@ impl DaemonServer {
                                 }
                                 chunk = output.recv() => {
                                     match chunk {
-                                        Ok(_) => {},
+                                        // Output already queued is folded into the same frame: the
+                                        // mirror holds it all, so one frame covers the burst.
+                                        Ok(_) => loop {
+                                            match output.try_recv() {
+                                                Ok(_) => {}
+                                                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                                                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => subscriber.invalidate(),
+                                                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                                                    closed = true;
+                                                    break;
+                                                }
+                                            }
+                                        },
                                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => subscriber.invalidate(),
                                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                                     }
@@ -20842,6 +20857,76 @@ mod tests {
             .close_session(&session_id)
             .await
             .unwrap();
+    }
+
+    /// Output queued behind a grid frame is folded into the next frame. One frame per chunk left
+    /// the subscriber still reading stale frames for the burst after newer output arrived.
+    #[tokio::test]
+    async fn subscribe_grid_folds_queued_output_into_one_frame() {
+        let server = Arc::new(DaemonServer::new_with_paths(None, None));
+        let hub = Arc::clone(server.terminal_service().output_hub());
+        hub.register_session("grid-burst");
+        let (client_stream, server_stream) = UnixStream::pair().expect("isolated UDS pair");
+        let server_clone = Arc::clone(&server);
+        let server_task = tokio::spawn(async move {
+            server_clone.handle_client(server_stream).await;
+        });
+        let (read_half, mut write_half) = tokio::io::split(client_stream);
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        for request in [
+            DaemonRequest::Handshake {
+                version: DAEMON_PROTOCOL_VERSION,
+                token: None,
+            },
+            DaemonRequest::SubscribeGrid {
+                session_id: "grid-burst".into(),
+                cols: 80,
+                rows: 24,
+            },
+        ] {
+            let mut json = serde_json::to_string(&request).unwrap();
+            json.push('\n');
+            write_half.write_all(json.as_bytes()).await.unwrap();
+            line.clear();
+            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                .await
+                .expect("response within bound")
+                .unwrap();
+        }
+        let response: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
+        assert!(matches!(response, DaemonResponse::SubscribeGridOk), "{line}");
+        // The initial frame.
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("initial frame within bound")
+            .unwrap();
+
+        // The whole burst is queued before the daemon runs again.
+        for index in 0..5 {
+            hub.publish("grid-burst", format!("BURST-{index}\r\n").into_bytes());
+        }
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("burst frame within bound")
+            .unwrap();
+        assert!(line.contains("BURST-4"), "{line}");
+        hub.publish("grid-burst", b"AFTER-BURST\r\n".to_vec());
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("next frame within bound")
+            .unwrap();
+        assert!(line.contains("AFTER-BURST"), "{line}");
+
+        drop(reader);
+        drop(write_half);
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("grid task ends")
+            .expect("grid task succeeds");
     }
 
     /// Todo 27: the pane's agent state comes from the daemon. A scripted fake agent on a real PTY,

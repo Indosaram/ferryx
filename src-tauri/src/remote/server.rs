@@ -3605,6 +3605,8 @@ async fn handle_machine_terminal_socket(
     let send_mirror = mirror.clone();
     let send_grid_notify = Arc::clone(&grid_notify);
     let send = async {
+        // Output drained in one go; emptied before the next wait.
+        let mut batch = Vec::new();
         loop {
             let next = tokio::select! {
                 biased;
@@ -3665,7 +3667,14 @@ async fn handle_machine_terminal_socket(
             };
             match next {
                 Ok(charged) => {
-                    let chunk = &charged.value;
+                    // Output already queued joins this chunk: one authority check, and for a grid
+                    // viewer one frame, per batch instead of per chunk. Nothing waits for more
+                    // output, so echo latency is unchanged. An overflow or close met while
+                    // draining is reported by the next `recv`.
+                    batch.push(charged);
+                    while let Ok(Some(queued)) = output.try_recv() {
+                        batch.push(queued);
+                    }
                     if services
                         .sessions
                         .validate_machine_target(target)
@@ -3674,14 +3683,31 @@ async fn handle_machine_terminal_socket(
                     {
                         return;
                     }
-                    if chunk.replay_gap.is_none() && last.is_some_and(|last| chunk.sequence <= last)
-                    {
-                        continue;
-                    }
                     if let Some(mirror) = &send_mirror {
+                        // The mirror already holds every drained chunk; the chunks only decide
+                        // whether the frame is full and how far the viewer has read.
+                        let mut fresh = false;
+                        let mut full = false;
+                        for charged in &batch {
+                            let chunk = &charged.value;
+                            if chunk.replay_gap.is_none()
+                                && last.is_some_and(|last| chunk.sequence <= last)
+                            {
+                                continue;
+                            }
+                            fresh = true;
+                            full |= chunk.replay_gap.is_some();
+                            last = Some(chunk.sequence);
+                        }
+                        // The frame is charged on its own, so the chunks give their charges back
+                        // first.
+                        batch.clear();
+                        if !fresh {
+                            continue;
+                        }
                         let frame_res = {
                             let mut m = mirror.lock();
-                            if chunk.replay_gap.is_some() {
+                            if full {
                                 m.full_frame()
                             } else {
                                 m.frame()
@@ -3704,31 +3730,38 @@ async fn handle_machine_terminal_socket(
                         }
                         drop(_permit);
                     } else {
-                        let Ok(frame) = encode_frame(
-                            Metadata::Output {
-                                sequence: chunk.sequence,
-                                gap: chunk.replay_gap.as_ref().map(|g| ReplayGap {
-                                    requested_after_sequence: g.requested_after_sequence,
-                                    available_from_sequence: g.available_from_sequence,
-                                }),
-                            },
-                            &chunk.bytes,
-                            false,
-                        ) else {
-                            return;
-                        };
-                        let Ok(frame) = machine_frame(frame, chunk.bytes.len()) else {
-                            return;
-                        };
-                        if machine_send(&mut sender, frame, &mut termination)
-                            .await
-                            .is_err()
-                        {
-                            return;
+                        for charged in batch.drain(..) {
+                            let chunk = &charged.value;
+                            if chunk.replay_gap.is_none()
+                                && last.is_some_and(|last| chunk.sequence <= last)
+                            {
+                                continue;
+                            }
+                            let Ok(frame) = encode_frame(
+                                Metadata::Output {
+                                    sequence: chunk.sequence,
+                                    gap: chunk.replay_gap.as_ref().map(|g| ReplayGap {
+                                        requested_after_sequence: g.requested_after_sequence,
+                                        available_from_sequence: g.available_from_sequence,
+                                    }),
+                                },
+                                &chunk.bytes,
+                                false,
+                            ) else {
+                                return;
+                            };
+                            let Ok(frame) = machine_frame(frame, chunk.bytes.len()) else {
+                                return;
+                            };
+                            if machine_send(&mut sender, frame, &mut termination)
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            last = Some(chunk.sequence);
                         }
                     }
-                    last = Some(chunk.sequence);
-                    drop(charged);
                 }
                 Err(crate::terminal::output_hub::machine_output::MachineOutputError::Overflow) => {
                     return
