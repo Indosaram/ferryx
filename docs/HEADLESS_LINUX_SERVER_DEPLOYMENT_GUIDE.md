@@ -42,7 +42,7 @@ Ferryx maintains compatibility with earlier runtime and branch conventions. The 
 
 ### Host Environment
 
-* **Architecture:** Linux `x86_64` is the only architecture with prebuilt binaries (`.github/workflows/build-test.yml:53-66`, `scripts/lib/release-platforms.mjs:576-624`). Linux `aarch64` has no prebuilt `ferryx-cli`: the one-line installer exits with code 2 and points to [the source build](../CONTRIBUTING.md#build-prerequisites) (`src-tauri/native_terminal/build_ghostty.rs:129-132,315-319`).
+* **Architecture:** Linux `x86_64` and `aarch64` have prebuilt `ferryx-cli` binaries. The `aarch64` build (`ferryx-cli-linux-arm64`) has no remote desktop host: no aarch64 Linux FFmpeg is built for it.
 * **glibc floor:** the prebuilt `ferryx-cli` bundle requires glibc 2.28 or newer (symbols above `GLIBC_2.28` are rejected at release time by the build's `check_cli_glibc` gate in `scripts/lib/release-platforms.mjs`). That covers RHEL/Alma/Rocky 8 and newer, Debian 10 and newer, Ubuntu 20.04 and newer, and SLES 15 SP3 and newer (glibc 2.31). Older distributions must build from source (Option C). Check a host with `ldd --version | head -1`.
 * **Init System:** `systemd` is recommended as an external process manager, not a runtime daemon prerequisite.
 * **Operating Account:** A standard, non-root user account is recommended. The daemon verifies that the runtime directory is owned by the process real UID (`src-tauri/src/daemon/server.rs:434-439`), without explicitly blocking `root`. Running as `root` carries operational risks, including root-owned cache and worktree files conflicting with unprivileged workflows.
@@ -123,8 +123,8 @@ curl -fsSL https://relay.ferryx.dev/install.sh | bash
 The installer detects the OS/architecture, downloads the matching standalone `ferryx-cli`
 binary from the relay (falling back to the GitHub release), verifies the Linux ELF header and
 the SHA256 checksum listed in the release's `SHA256SUMS`, and installs to `~/.local/bin` (or
-`/usr/local/bin` when run as root). On Linux `aarch64` it exits with code 2 because no prebuilt
-binary exists; use Option C. Pass `--no-up` to install without running `ferryx-cli up`. Override the target
+`/usr/local/bin` when run as root). On Linux `aarch64` it installs `ferryx-cli-linux-arm64`, a
+single binary without remote desktop; other architectures exit with code 2 (use Option C). Pass `--no-up` to install without running `ferryx-cli up`. Override the target
 directory with `FERRYX_INSTALL_DIR`, or the download origin with `FERRYX_ORIGIN`.
 The same script is served from `https://ferryx.dev/install.sh`.
 
