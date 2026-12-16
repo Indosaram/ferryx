@@ -268,7 +268,10 @@ mod tests {
         // A close wins over output still queued, exactly as `recv` reports it.
         hub.publish("drain", b"three".to_vec());
         hub.remove_session("drain");
-        assert_eq!(receiver.try_recv().expect_err("closed"), MachineOutputError::Closed);
+        assert_eq!(
+            receiver.try_recv().expect_err("closed"),
+            MachineOutputError::Closed
+        );
     }
 
     #[test]

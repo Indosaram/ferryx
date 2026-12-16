@@ -20895,7 +20895,10 @@ mod tests {
                 .unwrap();
         }
         let response: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
-        assert!(matches!(response, DaemonResponse::SubscribeGridOk), "{line}");
+        assert!(
+            matches!(response, DaemonResponse::SubscribeGridOk),
+            "{line}"
+        );
         // The initial frame.
         line.clear();
         tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))

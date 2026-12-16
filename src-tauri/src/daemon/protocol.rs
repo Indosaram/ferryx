@@ -5349,7 +5349,10 @@ mod tests {
         let mut segments = vec![segment(80, b"before "), segment(120, b"after")];
         restore_segmented_history(&mut history, &mut segments);
         assert_eq!(history.as_ref(), b"before after");
-        assert_eq!(segments, vec![segment(80, b"before "), segment(120, b"after")]);
+        assert_eq!(
+            segments,
+            vec![segment(80, b"before "), segment(120, b"after")]
+        );
         // Each segment is now a view of the rebuilt history, not a second copy.
         assert_eq!(segments[1].bytes.as_ptr(), history[7..].as_ptr());
 

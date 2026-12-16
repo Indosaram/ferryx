@@ -2359,7 +2359,10 @@ fn spawn_attach_stream_reader(
             };
             match read {
                 Ok(DaemonStreamRead::Message(mut msg)) => {
-                    if let DaemonStreamMessage::Lagged { history, segments, .. } = &mut msg {
+                    if let DaemonStreamMessage::Lagged {
+                        history, segments, ..
+                    } = &mut msg
+                    {
                         restore_segmented_history(history, segments);
                     }
                     let is_exit = matches!(msg, DaemonStreamMessage::Exit { .. });
@@ -11388,7 +11391,10 @@ mod tests {
             .collect();
         assert_eq!(
             rebuilt,
-            vec![(Some(80), b"before ".as_slice()), (Some(120), b"after".as_slice())]
+            vec![
+                (Some(80), b"before ".as_slice()),
+                (Some(120), b"after".as_slice())
+            ]
         );
         let replay = tokio::time::timeout(Duration::from_secs(5), attachment.messages.recv())
             .await
