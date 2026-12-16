@@ -58,7 +58,7 @@ pub trait KeeperRetirement {
             return true;
         };
         // SAFETY: signal 0 performs only the existence and permission check; nothing is sent.
-        unsafe { libc::kill(pid, 0) == 0 }
+        (unsafe { libc::kill(pid, 0) == 0 })
             || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
     }
     /// Deletes the keeper's installed generations, returning the versions removed. Called only once
