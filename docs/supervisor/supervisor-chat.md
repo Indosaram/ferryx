@@ -39,13 +39,16 @@ The holder can be asleep, offline or out of reach of the relay. While it is:
 | Change harnesses | No | Harnesses are set up on the holder, and only there. |
 
 The outbox lives in the standby daemon's data directory, outside the hub directory, so it
-survives restarts and a takeover. It holds up to 200 messages or 1 MiB. When it is full, new sends
-are refused until a message is delivered or discarded.
+survives restarts and a takeover. It holds up to 200 messages or 1 MiB, failed messages
+included. When it is full, new sends are refused until a message is delivered or discarded.
 
-Queued messages are delivered once, in the order you sent them:
+Queued messages are delivered one at a time, in the order you sent them; a message that cannot
+be delivered yet holds back the ones after it:
 
-- **The holder comes back.** The standby forwards each queued message to it. The `requestId`
-  makes delivery exactly-once even if the connection drops mid-delivery.
+- **The holder comes back.** The standby forwards each queued message to it. If the connection
+  drops before the answer arrives, the standby sends the message again; the holder runs each
+  `requestId` at most once and answers a repeat with the result it already has, so a message
+  never runs twice.
 - **This machine takes over.** If the standby becomes the holder, it runs the queued messages
   itself after it has imported the old holder's checkpoint.
 
