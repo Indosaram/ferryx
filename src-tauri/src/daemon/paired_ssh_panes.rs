@@ -15,7 +15,10 @@ pub(crate) fn load(path: &Path) -> Result<BTreeMap<String, String>, String> {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|error| format!("PAIRED_SSH_PANES_PARSE: {}: {error}", path.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(error) => Err(format!("PAIRED_SSH_PANES_READ: {}: {error}", path.display())),
+        Err(error) => Err(format!(
+            "PAIRED_SSH_PANES_READ: {}: {error}",
+            path.display()
+        )),
     }
 }
 

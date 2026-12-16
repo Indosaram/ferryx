@@ -4191,7 +4191,8 @@ impl DaemonSessionService {
     }
 
     fn paired_ssh_panes_path(&self) -> PathBuf {
-        self.remote_sessions_path.with_file_name("paired_ssh_panes.json")
+        self.remote_sessions_path
+            .with_file_name("paired_ssh_panes.json")
     }
 
     /// Drops the durable project record of a paired pane. Only paired ids can have one.
@@ -4204,8 +4205,7 @@ impl DaemonSessionService {
         }
         let (panes, pane) = (self.paired_ssh_panes_path(), session_id.to_owned());
         crate::ipc::run_blocking(move || {
-            super::paired_ssh_panes::remove(&panes, &pane)
-                .map_err(crate::ipc::IpcError::internal)
+            super::paired_ssh_panes::remove(&panes, &pane).map_err(crate::ipc::IpcError::internal)
         })
         .await
         .map_err(|error| crate::terminal::PtyError::Other(error.message))
@@ -4273,8 +4273,7 @@ impl DaemonSessionService {
             // After a restart only the durable record still ties an SSH pane to its project.
             let panes = self.paired_ssh_panes_path();
             match crate::ipc::run_blocking(move || {
-                super::paired_ssh_panes::load(&panes)
-                    .map_err(crate::ipc::IpcError::internal)
+                super::paired_ssh_panes::load(&panes).map_err(crate::ipc::IpcError::internal)
             })
             .await
             {
@@ -5636,8 +5635,7 @@ impl DaemonSessionService {
         }
         let panes = self.paired_ssh_panes_path();
         let recorded = crate::ipc::run_blocking(move || {
-            super::paired_ssh_panes::load(&panes)
-                .map_err(crate::ipc::IpcError::internal)
+            super::paired_ssh_panes::load(&panes).map_err(crate::ipc::IpcError::internal)
         })
         .await
         .is_ok_and(|panes| panes.contains_key(session_id));
@@ -5935,8 +5933,7 @@ impl DaemonSessionService {
 
     #[cfg(test)]
     pub(crate) fn durable_ssh_panes_for_test(&self) -> std::collections::BTreeMap<String, String> {
-        super::paired_ssh_panes::load(&self.paired_ssh_panes_path())
-            .expect("durable SSH panes")
+        super::paired_ssh_panes::load(&self.paired_ssh_panes_path()).expect("durable SSH panes")
     }
 
     #[cfg(test)]
