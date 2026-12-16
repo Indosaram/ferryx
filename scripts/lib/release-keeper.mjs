@@ -10,6 +10,8 @@
 // The daemon no longer reads this floor: since the keeper was retired, `daemon/rollback.rs`
 // (`decide_rollback`) refuses while any keeper-owned session exists and allows any staged target
 // otherwise. The floor is still published so a build that predates that change sees the same value.
+// Remove this module, its ledger and the `keeper` key of latest.json in the release after
+// `remove-ssh-remote-helper`, together with `daemon::keeper_adopt`.
 import { readFileSync } from "node:fs";
 
 export const KEEPER_RETAINED_GENERATIONS = 3;

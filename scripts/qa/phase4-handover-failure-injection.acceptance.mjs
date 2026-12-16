@@ -11,7 +11,7 @@
  *       or write the transferred PTYs;
  *   (c) predecessor dies before the decision -> the handover aborts, authority stays with the dead
  *       predecessor's durable state, and the successor must NOT adopt the PTYs. Direct-owned sessions
- *       are lost; keeper-owned sessions must stay discoverable and recoverable through the keeper.
+ *       are lost. (The keeper-owned half of (c) left with the retired PTY keeper.)
  *
  * Not a record-only check. Every case drives the production wire:
  *
@@ -21,8 +21,6 @@
  *   handover  the successor is a real daemon started with `--handover-from`, so it runs the production
  *             candidate path: `ListSessions` -> `DescribeSession` -> `TransferSessions` -> authority
  *             handoff -> `CommitHandover` (`src-tauri/src/daemon/server.rs`).
- *   keeper    `crates/ferryx-ptykeeper`: 60-byte `FXKP` header, JSON payload, base64 byte fields, on
- *             `<FERRYX_RUNTIME_DIR>/keeper.sock` (`crates/ferryx-ptykeeper/src/protocol.rs`).
  *
  * Fault injection is a relay in front of the predecessor's legacy socket, the same shape as
  * `run_delivery_shortfall_case` in `src-tauri/tests/daemon_handover_transfer_contract.rs`. The
@@ -47,7 +45,8 @@
  *   FERRYX_KEEPER_DIR, FERRYX_DAEMON_PLIST_PATH, FERRYX_PTY_KEEPER_PLIST_PATH
  * all inside one owned temp root, none of them `/tmp/ferryx-<uid>` or under `$HOME/.ferryx`, runtime
  * and legacy roots non-overlapping, every unix socket path inside the 103-byte `sun_path` budget
- * (computed, not assumed), and the keeper plist on the QA label only. Children get a scrubbed
+ * (computed, not assumed), and the keeper plist on the QA label only (the daemon still carries the
+ * keeper adoption path, so its plist location stays isolated). Children get a scrubbed
  * environment: no inherited `FERRYX_*`, so `supervisor::supported()` can never see a production
  * supervisor name and treat this runtime as managed.
  *
@@ -55,11 +54,10 @@
  *   node scripts/qa/phase4-handover-failure-injection.acceptance.mjs --list
  *   node scripts/qa/phase4-handover-failure-injection.acceptance.mjs \
  *     --daemon-binary src-tauri/target/release/ferryx \
- *     [--keeper-binary crates/ferryx-ptykeeper/target/release/ferryx-ptykeeper] \
  *     [--case <id>]... [--root <dir>] [--keep] [--json] [--allow-partial]
  *
- * Exit codes: 0 exactly the gate's four cases ran and all passed; 1 at least one failed or was
- * blocked, or the selection was not exactly those four; 2 usage error, coverage drift, or an
+ * Exit codes: 0 exactly the gate's three cases ran and all passed; 1 at least one failed or was
+ * blocked, or the selection was not exactly those three; 2 usage error, coverage drift, or an
  * isolation refusal - all raised before the first process is spawned.
  */
 
@@ -94,17 +92,6 @@ const RELAY_SOCKET_NAME = 'legacy.sock';
 const QA_KEEPER_LABEL = 'com.ferryx.qa.ptykeeper';
 /** The production label. This harness never writes, loads, or unloads it. */
 const PRODUCTION_KEEPER_LABEL = 'com.ferryx.ptykeeper';
-/** `crash_supervisor.rs`: KEEPER_SOCKET_NAME. */
-const KEEPER_SOCKET_NAME = 'keeper.sock';
-/** `crates/ferryx-ptykeeper`: MAGIC / HEADER_BYTES / FRAMING_VERSION / MAX_FRAME_PAYLOAD_BYTES. */
-const KEEPER_MAGIC = Buffer.from('FXKP', 'ascii');
-const KEEPER_HEADER_BYTES = 60;
-const KEEPER_FRAMING_VERSION = 1;
-const KEEPER_MAX_PAYLOAD_BYTES = 1024 * 1024;
-/** `protocol.rs`: NO_REQUEST_ID. */
-const KEEPER_NO_REQUEST_ID = '-'.repeat(36);
-/** `keeper.rs`: MAX_WRITE_BYTES. */
-const KEEPER_MAX_WRITE_BYTES = 64 * 1024;
 
 /**
  * `handover_transaction.rs`: `DecisionAccounting` serde values (`rename_all = "snake_case"`). Spelled
@@ -135,46 +122,16 @@ const GATE_REQUIRED_CASES = Object.freeze([
   'a-successor-dies-before-decision',
   'b-successor-dies-after-decision',
   'c-predecessor-dies-before-decision-direct',
-  'c-keeper-owned-session-survives-predecessor-death',
 ]);
 /** `logging.rs::logs_dir`: `<FERRYX_DATA_DIR>/logs/daemon.log`, inside this run's owned root. */
 const DAEMON_LOG_NAME = 'daemon.log';
-
-/** `protocol.rs`: Kind discriminants. Never renumbered, so they are spelled out here. */
-const KIND = Object.freeze({
-  Hello: 0x0001,
-  HelloAck: 0x0002,
-  Spawn: 0x0010,
-  SpawnAck: 0x0011,
-  Write: 0x0020,
-  Resize: 0x0030,
-  Signal: 0x0031,
-  Kill: 0x0040,
-  Attach: 0x0050,
-  AttachAck: 0x0051,
-  Output: 0x0052,
-  Head: 0x0053,
-  HeadAck: 0x0054,
-  Replay: 0x0060,
-  ReplayChunk: 0x0061,
-  ReplayEnd: 0x0062,
-  ReplayGapEvent: 0x0063,
-  OwnershipQuery: 0x0070,
-  OwnershipList: 0x0071,
-  Detach: 0x0090,
-  Error: 0x00f0,
-  Shutdown: 0x00f1,
-});
-const KIND_NAME = new Map(Object.entries(KIND).map(([name, value]) => [value, name]));
 
 /**
  * Typed gaps: a seam the plan requires that the tree does not have yet. A gap is never a pass.
  */
 const GAP = Object.freeze({
   DAEMON_BINARY_ABSENT: 'no daemon binary was found, so no handover can be exercised at all',
-  KEEPER_BINARY_ABSENT: 'no keeper binary was found, so the keeper half of case (c) cannot run',
-  KEEPER_START_FAILED: 'the keeper binary exists but never bound its socket',
-  PLATFORM_UNSUPPORTED: 'daemon handover and the keeper transport are unix only',
+  PLATFORM_UNSUPPORTED: 'daemon handover is unix only',
   HELPER_ABSENT: 'an OS helper the case needs (`ps`) is unavailable',
   RUNTIME_SOCKET_PATH_TOO_LONG: 'the isolated root exceeds the unix socket path budget',
   LOG_WATCH_UNAVAILABLE:
@@ -313,7 +270,6 @@ function planPaths(root) {
     // would put that outside the fixture the moment the install pass runs.
     homeDir: join(root, 'home'),
     evidenceDir: join(root, 'ev'),
-    keeperSocketPath: join(runtimeDir, KEEPER_SOCKET_NAME),
     keeperPlistPath: join(root, 'kpr', `${QA_KEEPER_LABEL}.plist`),
     daemonPlistPath: join(root, 'kpr', 'daemon.plist'),
     daemonSocketPath: join(runtimeDir, 'daemon.sock'),
@@ -387,7 +343,6 @@ function assertIsolation(paths) {
   // past `sun_path`, and that failure would read as a product defect. Refuse it up front, measuring
   // the longest name each can produce in the directories this run will actually use.
   const worstCase = [
-    ['keeper', paths.keeperSocketPath],
     ['handover', join(paths.runtimeDir, `handover-${randomUUID()}.sock`)],
     // `generate_legacy_socket_path` mints `legacy-<pid>-<millis>[-<seq>].sock`; this is that name at
     // the widest each field can get, which is the longest path a predecessor can make in the runtime.
@@ -579,17 +534,10 @@ const processAlive = (pid) => {
  * `(pid, start time)` is the identity: a pid alone is reusable, so every identity claim in this file
  * is checked against the start time the OS reports for that pid.
  *
- * The two reporters use different units, and that is not a detail to paper over:
- *   - the daemon's `localChildStartTime` is the raw Darwin start token divided by 1000, MILLIseconds
- *     (`suspension/unix.rs`);
- *   - the keeper's `processStartTime` is `pbi_start_tvsec * 1_000_000 + pbi_start_tvusec`, MICROseconds
- *     (`keeper.rs`).
+ * The daemon's `localChildStartTime` is the raw Darwin start token divided by 1000, in
+ * MILLIseconds (`suspension/unix.rs`).
  */
-function startTimeToMicros(value, unit) {
-  return unit === 'ms' ? Number(value) * 1000 : Number(value);
-}
-
-function assertProcessIdentity(table, pid, startTime, label, unit = 'us') {
+function assertProcessIdentity(table, pid, startTime, label) {
   if (!Number.isInteger(pid) || pid <= 0) {
     throw fail(FAIL.IDENTITY_MISMATCH, `${label}: pid ${JSON.stringify(pid)} is not a process`);
   }
@@ -601,7 +549,7 @@ function assertProcessIdentity(table, pid, startTime, label, unit = 'us') {
   }
   const row = table.get(pid);
   if (!row) throw fail(FAIL.IDENTITY_MISMATCH, `${label}: pid ${pid} is absent from the process table`);
-  const reportedSeconds = Math.floor(startTimeToMicros(startTime, unit) / 1_000_000);
+  const reportedSeconds = Math.floor(Number(startTime) / 1000);
   const osSeconds = Math.floor(row.startedAt / 1000);
   if (Number.isFinite(row.startedAt) && Math.abs(reportedSeconds - osSeconds) > 1) {
     throw fail(
@@ -911,358 +859,6 @@ class AttachedSession {
 
   async waitFor(label, timeoutMs, predicate) {
     return until(label, timeoutMs, () => (predicate(this.bytes, this.chunks) ? this.bytes : null));
-  }
-}
-
-// -------------------------------------------------------------------------------------------
-// Keeper client: a faithful re-implementation of the 60-byte FXKP framing.
-//
-// Only the verbs case (c)'s keeper half needs are implemented. Each one is the real wire: the keeper
-// binary is a separate process, so a spawn here creates a real PTY holding a real child, and a
-// predecessor's death cannot touch it.
-// -------------------------------------------------------------------------------------------
-
-class KeeperRefusal extends Error {
-  constructor(code, message, offset) {
-    super(`keeper refused ${code}: ${message}`);
-    this.code = code;
-    this.text = message;
-    this.offset = offset;
-  }
-}
-
-class KeeperClient {
-  constructor(socket, evidence) {
-    this.socket = socket;
-    this.evidence = evidence;
-    this.buffer = Buffer.alloc(0);
-    this.sequence = 0;
-    /** Per correlation id: queued frames plus at most one waiting reader. */
-    this.pending = new Map();
-    /** Frames the keeper initiated: `OUTPUT` live push, a lossy reset, a `SHUTDOWN` notice. */
-    this.unsolicited = [];
-    /** Newest epoch this client presented per session; `KILL` must present the fenced one. */
-    this.epochs = new Map();
-    this.closed = null;
-    socket.on('data', (chunk) => this.#onData(chunk));
-    // The keeper closing mid-request is a product failure, not a harness bug: raising it as a typed
-    // protocol failure keeps a keeper crash from being reported as our own defect.
-    socket.on('close', () => this.#failAll(fail(FAIL.PROTOCOL, 'the keeper closed the connection before answering')));
-    socket.on('error', (error) => this.#failAll(error));
-  }
-
-  static async connect(socketPath, evidence) {
-    const socket = net.createConnection({ path: socketPath });
-    await bounded(once(socket, 'connect'), `keeper connect ${socketPath}`, 10_000);
-    socket.setNoDelay(true);
-    return new KeeperClient(socket, evidence);
-  }
-
-  #failAll(error) {
-    this.closed = error;
-    for (const entry of this.pending.values()) {
-      entry.waiter?.reject(error);
-      entry.waiter = null;
-    }
-    this.pending.clear();
-  }
-
-  #onData(chunk) {
-    this.buffer = Buffer.concat([this.buffer, chunk]);
-    for (;;) {
-      if (this.closed) return;
-      if (this.buffer.length < KEEPER_HEADER_BYTES) return;
-      if (!this.buffer.subarray(0, 4).equals(KEEPER_MAGIC)) {
-        this.#failAll(fail(FAIL.PROTOCOL, `bad keeper magic ${this.buffer.subarray(0, 4).toString('hex')}`));
-        return;
-      }
-      const version = this.buffer.readUInt16BE(4);
-      if (version !== KEEPER_FRAMING_VERSION) {
-        this.#failAll(
-          fail(FAIL.PROTOCOL, `keeper framing version ${version}, this harness speaks ${KEEPER_FRAMING_VERSION}`),
-        );
-        return;
-      }
-      const kind = this.buffer.readUInt16BE(6);
-      const payloadLength = this.buffer.readUInt32BE(8);
-      if (payloadLength > KEEPER_MAX_PAYLOAD_BYTES) {
-        this.#failAll(
-          fail(FAIL.PROTOCOL, `keeper announced ${payloadLength} payload bytes, cap is ${KEEPER_MAX_PAYLOAD_BYTES}`),
-        );
-        return;
-      }
-      const total = KEEPER_HEADER_BYTES + payloadLength;
-      if (this.buffer.length < total) return;
-      const requestId = this.buffer.subarray(12, 48).toString('ascii');
-      const frameSequence = Number(this.buffer.readBigUInt64BE(48));
-      const fdCount = this.buffer.readUInt16BE(56);
-      const flags = this.buffer.readUInt16BE(58);
-      // This client passes no descriptors and the keeper sends none. A frame claiming descriptors
-      // means the kernel dropped them and the framing below would no longer be trustworthy.
-      if (fdCount !== 0 || flags !== 0) {
-        this.#failAll(fail(FAIL.PROTOCOL, `keeper frame declares ${fdCount} fds and flags ${flags}`));
-        return;
-      }
-      let payload = null;
-      if (payloadLength > 0) {
-        try {
-          payload = JSON.parse(this.buffer.subarray(KEEPER_HEADER_BYTES, total).toString('utf8'));
-        } catch (error) {
-          this.#failAll(fail(FAIL.PROTOCOL, `keeper payload is not JSON: ${String(error)}`));
-          return;
-        }
-      }
-      this.buffer = this.buffer.subarray(total);
-      const frame = { kind, name: KIND_NAME.get(kind) ?? `0x${kind.toString(16)}`, requestId, frameSequence, payload };
-      const entry = this.pending.get(requestId);
-      if (entry) {
-        if (entry.waiter) {
-          const waiter = entry.waiter;
-          entry.waiter = null;
-          waiter.resolve(frame);
-        } else {
-          entry.queue.push(frame);
-        }
-        continue;
-      }
-      // Nothing is outstanding for this id. `OUTPUT` and `SHUTDOWN` carry the all-dash id by
-      // construction, so those are live-push evidence; anything else means correlation is lost.
-      if (requestId === KEEPER_NO_REQUEST_ID || kind === KIND.Output || kind === KIND.Shutdown) {
-        this.unsolicited.push(frame);
-        continue;
-      }
-      this.#failAll(fail(FAIL.PROTOCOL, `uncorrelated keeper frame ${frame.name} for ${requestId}`));
-      return;
-    }
-  }
-
-  #encode(kind, payload, requestId) {
-    const body = Buffer.from(JSON.stringify(payload ?? {}), 'utf8');
-    if (body.length > KEEPER_MAX_PAYLOAD_BYTES) {
-      throw fail(FAIL.PROTOCOL, `keeper request payload ${body.length} bytes, cap is ${KEEPER_MAX_PAYLOAD_BYTES}`);
-    }
-    const id = requestId ?? KEEPER_NO_REQUEST_ID;
-    const header = Buffer.alloc(KEEPER_HEADER_BYTES);
-    KEEPER_MAGIC.copy(header, 0);
-    header.writeUInt16BE(KEEPER_FRAMING_VERSION, 4);
-    header.writeUInt16BE(kind, 6);
-    header.writeUInt32BE(body.length, 8);
-    header.write(id, 12, 36, 'ascii');
-    header.writeBigUInt64BE(BigInt(this.sequence), 48);
-    header.writeUInt16BE(0, 56);
-    header.writeUInt16BE(0, 58);
-    this.sequence += 1;
-    return Buffer.concat([header, body]);
-  }
-
-  async #write(bytes, label) {
-    await bounded(
-      new Promise((resolveWrite, rejectWrite) => {
-        this.socket.write(bytes, (error) => (error ? rejectWrite(error) : resolveWrite()));
-      }),
-      label,
-      10_000,
-    );
-  }
-
-  /**
-   * The next frame for one correlation id. A request may be answered by a run of frames, so the
-   * queue is per id rather than one slot: reading only the first frame of a run would leave the rest
-   * to be misread as the answer to the following request.
-   */
-  #next(label, timeoutMs, requestId) {
-    const window = timeoutMs ?? 20_000;
-    const entry = this.pending.get(requestId) ?? { queue: [], waiter: null };
-    this.pending.set(requestId, entry);
-    if (entry.queue.length > 0) return Promise.resolve(entry.queue.shift());
-    return new Promise((resolveFrame, rejectFrame) => {
-      const timer = setTimeout(() => {
-        entry.waiter = null;
-        rejectFrame(fail(FAIL.DEADLINE, `${label}: no keeper frame within ${window}ms`));
-      }, window);
-      entry.waiter = {
-        resolve: (frame) => {
-          clearTimeout(timer);
-          resolveFrame(frame);
-        },
-        reject: (error) => {
-          clearTimeout(timer);
-          rejectFrame(error);
-        },
-      };
-    });
-  }
-
-  #release(requestId) {
-    const entry = this.pending.get(requestId);
-    if (!entry) return;
-    this.pending.delete(requestId);
-    entry.waiter?.reject(fail(FAIL.PROTOCOL, `request ${requestId} was released while still awaiting a frame`));
-    entry.waiter = null;
-  }
-
-  async call(kind, payload, expected, label, timeoutMs) {
-    // A real correlation id: the keeper echoes it, so an interleaved `OUTPUT` frame can never be
-    // mistaken for the answer just requested.
-    const requestId = randomUUID();
-    const bytes = this.#encode(kind, payload, requestId);
-    const waiting = this.#next(label ?? `keeper ${KIND_NAME.get(kind)}`, timeoutMs, requestId);
-    await this.#write(bytes, `${label ?? KIND_NAME.get(kind)} write`);
-    let frame;
-    try {
-      frame = await waiting;
-    } finally {
-      this.#release(requestId);
-    }
-    if (frame.kind === KIND.Error) {
-      throw new KeeperRefusal(frame.payload?.code, frame.payload?.message, frame.payload?.offset);
-    }
-    if (expected !== undefined && frame.kind !== expected) {
-      throw fail(FAIL.PROTOCOL, `${label ?? KIND_NAME.get(kind)}: expected ${KIND_NAME.get(expected)}, got ${frame.name}`);
-    }
-    await this.evidence?.record({ wire: 'keeper', verb: KIND_NAME.get(kind), reply: frame.name });
-    return frame.payload ?? {};
-  }
-
-  async hello() {
-    const ack = await this.call(
-      KIND.Hello,
-      { protocolMajor: 1, protocolMinor: 0, keeperVersion: 'qa' },
-      KIND.HelloAck,
-      'keeper hello',
-    );
-    if (Number(ack.protocolMajor) !== 1) {
-      throw fail(FAIL.PROTOCOL, `keeper speaks protocol major ${ack.protocolMajor}, this harness speaks 1`);
-    }
-    return ack;
-  }
-
-  async spawn(options) {
-    const ack = await this.call(
-      KIND.Spawn,
-      {
-        sessionId: options.sessionId,
-        argv: options.argv,
-        env: Array.isArray(options.env) ? options.env.map(([key, value]) => [key, value]) : [],
-        cwd: options.cwd,
-        cols: options.cols ?? 80,
-        rows: options.rows ?? 24,
-        epoch: options.epoch ?? 1,
-        requestId: randomUUID(),
-      },
-      KIND.SpawnAck,
-      `keeper spawn ${options.sessionId}`,
-      30_000,
-    );
-    this.epochs.set(options.sessionId, Number(ack.epoch ?? options.epoch ?? 1));
-    return {
-      sessionId: ack.sessionId,
-      pid: Number(ack.pid),
-      pgid: ack.pgid == null ? null : Number(ack.pgid),
-      processStartTime: ack.processStartTime == null ? null : Number(ack.processStartTime),
-      epoch: Number(ack.epoch),
-      sequenceOffset: Number(ack.sequenceOffset ?? 0),
-    };
-  }
-
-  async write(sessionId, epoch, bytes) {
-    let total = 0;
-    for (let offset = 0; offset < bytes.length; offset += KEEPER_MAX_WRITE_BYTES) {
-      const slice = bytes.subarray(offset, offset + KEEPER_MAX_WRITE_BYTES);
-      const ack = await this.call(
-        KIND.Write,
-        { sessionId, epoch, data: b64(slice) },
-        KIND.Write,
-        `keeper write ${sessionId}`,
-      );
-      total += Number(ack.written ?? 0);
-    }
-    this.epochs.set(sessionId, epoch);
-    return total;
-  }
-
-  /**
-   * `chunked` is opt-in on the keeper side: a peer that reads one frame per request would desync on
-   * a run it never asked for, so the suffix is only streamed when asked for.
-   */
-  async attach(sessionId, epoch, afterSequence) {
-    const payload = { sessionId, epoch, chunked: true };
-    if (afterSequence !== null && afterSequence !== undefined) payload.afterSequence = afterSequence;
-    const requestId = randomUUID();
-    const bytes = this.#encode(KIND.Attach, payload, requestId);
-    const deadline = Date.now() + 60_000;
-    const next = () => this.#next(`keeper attach ${sessionId}`, Math.max(1_000, deadline - Date.now()), requestId);
-    await this.#write(bytes, `keeper attach ${sessionId} write`);
-    try {
-      const ack = await next();
-      if (ack.kind === KIND.Error) throw new KeeperRefusal(ack.payload?.code, ack.payload?.message, ack.payload?.offset);
-      if (ack.kind !== KIND.AttachAck) throw fail(FAIL.PROTOCOL, `keeper attach answered ${ack.name}`);
-      this.epochs.set(sessionId, Number(ack.payload.epoch));
-      let data = unb64(ack.payload.data);
-      const gap = ack.payload.replayGap ?? null;
-      // The run only follows when there is no gap: a refused range has nothing to stream, so waiting
-      // for chunks here would sit on the deadline and report a false protocol failure.
-      if (ack.payload.dataChunked && !gap) {
-        for (;;) {
-          const frame = await next();
-          if (frame.kind === KIND.ReplayChunk) {
-            data = Buffer.concat([data, unb64(frame.payload?.data)]);
-            continue;
-          }
-          if (frame.kind === KIND.ReplayEnd) {
-            if (frame.payload?.more) continue;
-            break;
-          }
-          throw fail(FAIL.PROTOCOL, `keeper attach run sent ${frame.name}, expected REPLAY_CHUNK or REPLAY_END`);
-        }
-      }
-      return {
-        sessionId: ack.payload.sessionId,
-        epoch: Number(ack.payload.epoch),
-        sequenceOffset: Number(ack.payload.sequenceOffset ?? 0),
-        data,
-        gap,
-      };
-    } finally {
-      this.#release(requestId);
-    }
-  }
-
-  async head(sessionId) {
-    const ack = await this.call(KIND.Head, { sessionId }, KIND.HeadAck, `keeper head ${sessionId}`);
-    return Number(ack.sequenceOffset ?? 0);
-  }
-
-  async ownership() {
-    const ack = await this.call(KIND.OwnershipQuery, {}, KIND.OwnershipList, 'keeper ownership');
-    return (ack.sessions ?? []).map((entry) => ({
-      sessionId: entry.id,
-      pid: entry.pid == null ? null : Number(entry.pid),
-      epoch: Number(entry.epoch ?? 0),
-      sequenceOffset: Number(entry.sequenceOffset ?? 0),
-      cols: Number(entry.cols ?? 0),
-      rows: Number(entry.rows ?? 0),
-      owner: entry.owner ?? null,
-      generation: entry.generation == null ? null : Number(entry.generation),
-    }));
-  }
-
-  /**
-   * `server::fenced_epoch` requires an `epoch` on `KILL`, so a kill always presents one. The registry
-   * does not report the fenced epoch, so the newest epoch this client presented is tracked instead,
-   * which is exact because nothing else talks to this keeper.
-   */
-  async kill(sessionId, epoch) {
-    const resolved = epoch ?? this.epochs.get(sessionId);
-    if (resolved === undefined) {
-      throw fail(FAIL.USAGE, `kill ${sessionId} needs an epoch: the registry does not report the fenced one`);
-    }
-    await this.call(KIND.Kill, { sessionId, epoch: resolved }, KIND.Kill, `keeper kill ${sessionId}`);
-    this.epochs.delete(sessionId);
-  }
-
-  close() {
-    this.socket.destroy();
   }
 }
 
@@ -1862,8 +1458,6 @@ class Context {
     this.clients = [];
     this.relays = [];
     this.watches = [];
-    this.keeper = null;
-    this.keeperProcess = null;
     this.daemon = null;
     this.daemonStarts = 0;
     this.workspaceId = `phase4-workspace-${randomUUID()}`;
@@ -1900,36 +1494,6 @@ class Context {
     const supervised = new Supervised(kind, child, argv, env, this.evidence);
     this.children.push(supervised);
     return supervised;
-  }
-
-  /** The real keeper binary, then its real socket, then a real handshake. */
-  async startKeeper() {
-    const argv = [this.binaries.keeperBinary, '--socket', this.paths.keeperSocketPath];
-    const process = this.startProcess('keeper', argv);
-    this.keeperProcess = process;
-    await this.evidence.record({ process: 'keeper', step: 'started', pid: process.pid, socket: this.paths.keeperSocketPath });
-    this.keeper = await until('keeper socket accepts connections', 30_000, async () => {
-      if (process.spawnError) {
-        throw gap(
-          GAP.KEEPER_START_FAILED,
-          `could not execute ${this.binaries.keeperBinary}: ${process.spawnError.code ?? process.spawnError.message}`,
-        );
-      }
-      if (process.exited) {
-        throw gap(
-          GAP.KEEPER_START_FAILED,
-          `the keeper exited before binding its socket: ${process.stderr.slice(-2_048)}`,
-        );
-      }
-      try {
-        const client = await KeeperClient.connect(this.paths.keeperSocketPath, this.evidence);
-        await client.hello();
-        return client;
-      } catch {
-        return null;
-      }
-    });
-    return this.keeper;
   }
 
   /**
@@ -2022,31 +1586,8 @@ class Context {
     this.watches.length = 0;
     for (const client of this.clients) client.close();
     this.clients.length = 0;
-    this.keeper?.close();
-    this.keeper = null;
     for (const process of this.children) await process.stop().catch(() => null);
     this.children.length = 0;
-  }
-
-  /** Removes every session this case left in the keeper, through the keeper's own kill verb. */
-  async reapKeeperSessions() {
-    if (!this.keeper) return [];
-    let owned = [];
-    try {
-      owned = await this.keeper.ownership();
-    } catch {
-      return [];
-    }
-    const killed = [];
-    for (const entry of owned) {
-      try {
-        await this.keeper.kill(entry.sessionId, entry.epoch);
-        killed.push(entry.sessionId);
-      } catch (error) {
-        await this.evidence.record({ step: 'reap-failed', sessionId: entry.sessionId, epoch: entry.epoch });
-      }
-    }
-    return killed;
   }
 }
 
@@ -2076,7 +1617,6 @@ async function spawnFixture(ctx, daemon) {
     live.localChildPid,
     live.localChildStartTime,
     `session ${sessionId} child`,
-    'ms',
   );
   await ctx.evidence.record({
     step: 'fixture-spawned',
@@ -2137,73 +1677,6 @@ async function proveServing(ctx, sessionId, nonce) {
     control?.close();
     client.close();
   }
-}
-
-/**
- * The same proof through the keeper: `exec cat` with echo disabled means a byte can only reach the
- * replay log by travelling through the PTY and back, so `head` growing past the written offset is
- * the child being alive and served. Returns the epoch the attach fenced, for the next call.
- */
-async function proveKeeperServing(ctx, sessionId) {
-  // The epoch is read from the keeper, never assumed. Any daemon that restarts while this session
-  // is keeper-held attaches it at its own clock-seeded epoch (`EpochSource::new`), so the newest
-  // fence after a replacement is that daemon's number, not the small one this harness spawned with.
-  // Presenting 2 against a fence of 1795002835940 is an `EPOCH_MISMATCH`, which reads like a defect
-  // in the keeper rather than a stale assumption in the harness.
-  const entry = (await ctx.keeper.ownership()).find((row) => row.sessionId === sessionId);
-  if (!entry) throw fail(FAIL.REFUSED, `the keeper no longer lists ${sessionId}`);
-  const epoch = entry.epoch;
-  const before = await ctx.keeper.head(sessionId);
-  const marker = Buffer.from(`KMARK-${sessionId}-${epoch}\n`);
-  const written = await ctx.keeper.write(sessionId, epoch, marker);
-  if (written !== marker.length) {
-    throw fail(FAIL.REFUSED, `the keeper accepted ${written} of ${marker.length} bytes`);
-  }
-  const after = await until(`keeper head of ${sessionId} past ${before}`, 30_000, async () => {
-    const head = await ctx.keeper.head(sessionId);
-    return head > before ? head : null;
-  });
-  // One attach above the fence, which is what makes this client the reader for the replay below.
-  const replay = await ctx.keeper.attach(sessionId, epoch + 1, before);
-  if (!replay.data.includes(marker)) {
-    throw fail(
-      FAIL.SERVE_PROOF_MISSING,
-      `the keeper replayed ${replay.data.length} bytes from ${before} without the marker written at ${before}`,
-    );
-  }
-  return {
-    marker: marker.toString('utf8').trim(),
-    written,
-    presentedEpoch: epoch,
-    headBefore: before,
-    headAfter: after,
-    resumedAt: replay.sequenceOffset,
-    fenced: replay.epoch,
-  };
-}
-
-/** A session started by the real keeper binary, with the identity the keeper reported. */
-async function spawnKeeperFixture(ctx) {
-  const sessionId = randomUUID();
-  const epoch = 1;
-  const ack = await ctx.keeper.spawn({
-    sessionId,
-    argv: ['/bin/sh', '-c', 'stty -opost -echo 2>/dev/null || true; exec cat'],
-    env: [],
-    cwd: ctx.paths.repo,
-    epoch,
-  });
-  const table = await processTable();
-  const identity = assertProcessIdentity(table, ack.pid, ack.processStartTime, `keeper session ${sessionId}`);
-  await ctx.evidence.record({
-    step: 'keeper-fixture-spawned',
-    sessionId,
-    pid: ack.pid,
-    processStartTime: ack.processStartTime,
-    epoch: ack.epoch,
-    osIdentity: identity,
-  });
-  return { sessionId, pid: ack.pid, startTime: ack.processStartTime, epoch: ack.epoch, identity };
 }
 
 /**
@@ -2616,7 +2089,6 @@ defineCase(
       fixture.pid,
       survivor.localChildStartTime,
       `retried session ${fixture.sessionId}`,
-      'ms',
     );
     if (identity.pid !== fixture.identity.pid) {
       throw fail(FAIL.IDENTITY_MISMATCH, `the retried session's identity is ${JSON.stringify(identity)}`);
@@ -2990,257 +2462,6 @@ defineCase(
 );
 
 /**
- * Plan rev5 (c), keeper-owned half: the same predecessor death, but the session that must survive is
- * owned by the keeper rather than by the daemon.
- *
- * Both halves run in one case on purpose, because the contrast is the claim: the daemon's own child is
- * lost, and the keeper's child is untouched. The keeper is driven on its real wire (spawn, ownership
- * discovery, head, attach), which is what makes "discoverable and recoverable" observable rather than
- * asserted.
- */
-defineCase(
-  'c-keeper-owned-session-survives-predecessor-death',
-  'predecessor killed at CommitHandover: its direct session is lost, while the keeper-owned session stays discoverable and serveable',
-  ['daemon', 'keeper'],
-  async (ctx) => {
-    const keeper = ctx.keeper;
-    // The premise is a *direct*-owned fixture. Every daemon start writes the new-session routing flag
-    // off (`keeper_startup::reconcile_and_route_new_sessions_to_daemon`), so the runner's daemon
-    // already opens every new PTY itself; a keeper-routed "direct" fixture would have a child that
-    // correctly survives the predecessor's SIGKILL (run12: "pid 73222 was still running when the
-    // bound expired"), which is why the routing is still measured below rather than assumed. The
-    // daemon started before the keeper fixture exists, so its startup discovery had no keeper session
-    // to adopt and `prepareHandover` genuinely does not offer one.
-
-    const keeperFixture = await spawnKeeperFixture(ctx);
-    const firstServe = await proveKeeperServing(ctx, keeperFixture.sessionId);
-
-    const predecessor = ctx.daemon.process;
-    const directFixture = await spawnFixture(ctx, ctx.daemon);
-    // Measured, not assumed: the premise only holds if the keeper's own registry does not list this
-    // session. A keeper-routed spawn would put it there and the survival assertion below would be
-    // asking the keeper to lose something it owns.
-    const directRouted = (await keeper.ownership()).filter((entry) => entry.sessionId === directFixture.sessionId);
-    await ctx.evidence.record({
-      step: 'c-direct-fixture-routing',
-      directSessionId: directFixture.sessionId,
-      keeperListed: directRouted.length,
-    });
-    if (directRouted.length > 0) {
-      throw fail(
-        FAIL.PROTOCOL,
-        `${directFixture.sessionId} is keeper-owned although every daemon start routes new sessions to the daemon, so there is no direct-owned session whose loss this case could measure`,
-      );
-    }
-    const prepared = await ctx.daemon.prepareHandover();
-    if (!prepared.activeSessions.includes(directFixture.sessionId)) {
-      throw fail(
-        FAIL.PROTOCOL,
-        `prepareHandover offered ${JSON.stringify(prepared.activeSessions)} without the direct session ${directFixture.sessionId}`,
-      );
-    }
-    // The keeper's session is not the daemon's to offer: it is a separate owner, so the handover
-    // neither moves it nor can lose it.
-    if (prepared.activeSessions.includes(keeperFixture.sessionId)) {
-      throw fail(
-        FAIL.PROTOCOL,
-        `prepareHandover offered the keeper-owned session ${keeperFixture.sessionId}, which this daemon does not own`,
-      );
-    }
-
-    let successor = null;
-    let killed = false;
-    let resolveCommit = null;
-    const commitSeen = new Promise((resolveSeen) => {
-      resolveCommit = resolveSeen;
-    });
-    await ctx.startRelay({
-      upstreamPath: prepared.legacySocketPath,
-      decide: async (request) => {
-        if (request?.type !== 'commitHandover') return 'forward';
-        if (killed) return 'drop';
-        killed = true;
-        await ctx.evidence.record({
-          step: 'inject',
-          variant: 'c-keeper-owned-session-survives-predecessor-death',
-          at: 'commitHandover',
-          successorPid: successor.pid,
-          predecessorPid: predecessor.pid,
-        });
-        const outcome = await predecessor.kill('SIGKILL');
-        resolveCommit(outcome);
-        return 'drop';
-      },
-    });
-
-    successor = await ctx.startSuccessor(ctx.paths.relayPath);
-    const injected = await bounded(commitSeen, 'the successor reached the commit boundary', 180_000);
-    if (injected.signal !== 'SIGKILL') {
-      throw fail(FAIL.PROTOCOL, `the injected death reported ${JSON.stringify(injected)}, not SIGKILL`);
-    }
-    const successorExit = await successor.waitForExit(120_000);
-    if (successorExit.signal !== null || successorExit.code === 0) {
-      throw fail(
-        FAIL.DECISION_UNEXPECTED,
-        `the candidate left through ${JSON.stringify(successorExit)}; it must exit non-zero after losing its predecessor before the decision`,
-      );
-    }
-    // Same fact as the direct half, checked on the keeper half too: the predecessor's death wrote no
-    // decision and left no staging file, so nothing on disk can be read as authorising an adoption.
-    const noDecision = await assertNoDecision(
-      ctx.paths.runtimeDir,
-      'predecessor died before the decision (keeper case)',
-      prepared.legacySocketPath,
-    );
-
-    // The contrast: the daemon's own session goes with its owner.
-    await requireGone(
-      directFixture.pid,
-      'the direct-owned PTY child',
-      FAIL.DIRECT_SESSION_NOT_LOST,
-      'the predecessor died before the decision, so its directly-owned PTY has no owner left',
-      45_000,
-    );
-
-    // Losing the child is half the claim; the other half is that no successor takes it. A daemon that
-    // adopted the dead PTY would be serving a corpse, so this asks the request gates directly rather
-    // than inferring "not adopted" from the process being gone.
-    const recovery = await ctx.startDaemon({ role: 'recovery' });
-    const recovered = await recovery.liveSessions();
-    const adoptedDirect = recovered.filter(
-      (entry) => entry.backendId === directFixture.sessionId || Number(entry.localChildPid) === directFixture.pid,
-    );
-    let directAttachRefusal = null;
-    let directAttachSucceeded = false;
-    try {
-      const attachment = await recovery.attach(directFixture.sessionId, null);
-      directAttachSucceeded = true;
-      attachment.stream.close();
-    } catch (error) {
-      if (!(error instanceof DaemonRefusal)) throw error;
-      directAttachRefusal = error.code ?? error.text;
-    }
-    let directWriteRefusal = null;
-    try {
-      await recovery.write(directFixture.sessionId, Buffer.from('x', 'utf8'));
-    } catch (error) {
-      if (!(error instanceof DaemonRefusal)) throw error;
-      directWriteRefusal = error.code ?? error.text;
-    }
-    await ctx.evidence.record({
-      step: 'c-keeper-direct-session-gates',
-      directSessionId: directFixture.sessionId,
-      directChildPid: directFixture.pid,
-      listed: recovered.length,
-      adoptedDirect: adoptedDirect.length,
-      directAttachRefusal,
-      directWriteRefusal,
-      directAttachSucceeded,
-    });
-    if (adoptedDirect.length > 0) {
-      throw fail(
-        FAIL.ADOPTION_WITHOUT_DECISION,
-        `a fresh daemon lists ${JSON.stringify(adoptedDirect)} although the predecessor recorded no decision and its PTY is dead`,
-      );
-    }
-    if (directAttachSucceeded) {
-      throw fail(
-        FAIL.ADOPTION_WITHOUT_DECISION,
-        `a fresh daemon attached ${directFixture.sessionId}, whose PTY no live process holds`,
-      );
-    }
-    if (directWriteRefusal === null) {
-      throw fail(FAIL.SERVE_PROOF_MISSING, `a fresh daemon accepted a write to ${directFixture.sessionId} without a PTY`);
-    }
-    // Recorded, not asserted: whether a fresh daemon also lists the keeper-owned session is a fact
-    // about the adoption path, which `daemon::keeper_adopt` owns and tests against a real keeper.
-    const adoptedKeeper = recovered.filter((entry) => entry.backendId === keeperFixture.sessionId);
-    await ctx.evidence.record({
-      step: 'c-keeper-recovery-daemon-view',
-      keeperSessionId: keeperFixture.sessionId,
-      adoptedKeeper: adoptedKeeper.length,
-      entries: adoptedKeeper,
-    });
-
-    // The keeper is a separate process and must be untouched by the daemon's death.
-    if (!processAlive(keeperFixture.pid)) {
-      throw fail(FAIL.LEAKED_PROCESS, `the keeper's child ${keeperFixture.pid} died with the daemon`);
-    }
-    if (ctx.keeperProcess && ctx.keeperProcess.pid === predecessor.pid) {
-      throw fail(FAIL.PROTOCOL, 'the keeper and the predecessor are the same process, so this case proves nothing');
-    }
-    if (keeper.closed) {
-      throw fail(FAIL.LEAKED_PROCESS, `the keeper connection closed with the predecessor: ${String(keeper.closed)}`);
-    }
-
-    // Authoritative discovery: the keeper's registry is the answer, and it still names the session
-    // with the identity it spawned.
-    const owned = (await keeper.ownership()).filter((entry) => entry.sessionId === keeperFixture.sessionId);
-    if (owned.length !== 1) {
-      throw fail(
-        FAIL.SERVE_PROOF_MISSING,
-        `the keeper reports ${owned.length} entries for ${keeperFixture.sessionId} after the daemon died, expected exactly one`,
-      );
-    }
-    if (owned[0].pid !== keeperFixture.pid) {
-      throw fail(
-        FAIL.IDENTITY_MISMATCH,
-        `the keeper reports pid ${owned[0].pid} for ${keeperFixture.sessionId}, it spawned ${keeperFixture.pid}`,
-      );
-    }
-    const identity = assertProcessIdentity(
-      await processTable(),
-      keeperFixture.pid,
-      keeperFixture.startTime,
-      `keeper session ${keeperFixture.sessionId} after the daemon died`,
-      'us',
-    );
-    if (identity.pid !== keeperFixture.identity.pid) {
-      throw fail(FAIL.IDENTITY_MISMATCH, `the keeper session identity is ${JSON.stringify(identity)}`);
-    }
-
-    // Recoverable: a round trip through the keeper's own attach and replay path, after the death.
-    const secondServe = await proveKeeperServing(ctx, keeperFixture.sessionId);
-    if (secondServe.headAfter <= firstServe.headAfter) {
-      throw fail(
-        FAIL.SERVE_PROOF_MISSING,
-        `the keeper's replay head ${secondServe.headAfter} did not advance past ${firstServe.headAfter} after the daemon died`,
-      );
-    }
-
-    return {
-      keeperSessionId: keeperFixture.sessionId,
-      keeperChildPid: keeperFixture.pid,
-      keeperPid: ctx.keeperProcess?.pid ?? null,
-      directSessionId: directFixture.sessionId,
-      directChildPid: directFixture.pid,
-      predecessorPid: predecessor.pid,
-      predecessorExit: injected,
-      candidateExit: successorExit,
-      decision: 'absent',
-      noDecision,
-      directRecovery: {
-        listed: recovered.length,
-        adoptedDirect: adoptedDirect.length,
-        adoptedKeeper: adoptedKeeper.length,
-        attachRefusal: directAttachRefusal,
-        writeRefusal: directWriteRefusal,
-      },
-      processStreams: await captureProcessStreams(ctx, 'c-keeper', {
-        predecessor,
-        candidate: successor,
-        keeper: ctx.keeperProcess,
-      }),
-      directSessionLost: true,
-      keeperOwnership: owned[0],
-      keeperOsIdentity: identity,
-      keeperServeHeads: [firstServe.headAfter, secondServe.headAfter],
-      note: 'the keeper-owned session is discovered and served again after its daemon died, while the daemon-owned session is gone',
-    };
-  },
-);
-
-/**
  * The isolation contract, exercised as a mutation matrix: every guard must be reachable and must fire
  * on the mutation that violates it. This case spawns nothing and creates nothing - it is pure path
  * arithmetic - so it runs even when no binary exists.
@@ -3385,29 +2606,26 @@ defineCase(
 
 const USAGE = `Usage: node scripts/qa/phase4-handover-failure-injection.acceptance.mjs [options]
 
-Runs the Phase 4 handover failure-injection acceptance cases against the real daemon (and, where the
-plan requires it, the real keeper) binaries. Every run is isolated: a fresh short root under the OS
-temp directory, its own FERRYX_RUNTIME_DIR and FERRYX_LEGACY_RUNTIME_DIR, its own keeper socket, its
-own relay socket, and the QA launchd label. Production sessions, daemons, keepers and plists are
+Runs the Phase 4 handover failure-injection acceptance cases against the real daemon binary. Every
+run is isolated: a fresh short root under the OS temp directory, its own FERRYX_RUNTIME_DIR and
+FERRYX_LEGACY_RUNTIME_DIR, its own relay socket, and the QA launchd label. Production sessions, daemons, keepers and plists are
 never read, started, signalled or written.
 
 Cases map to plan rev 5 lines 248-263:
   (a) a-successor-dies-before-decision
   (b) b-successor-dies-after-decision
   (c) c-predecessor-dies-before-decision-direct
-      c-keeper-owned-session-survives-predecessor-death
 isolation-guard is the harness's own contract check and spawns nothing. With no --case, the default
-selection is the four gate cases, not the whole table: the gate runs and counts exactly those four.
+selection is the three gate cases, not the whole table: the gate runs and counts exactly those three.
 
 Options:
   --daemon-binary <path>   ferryx daemon to run (default: FERRYX_DAEMON_BIN, then the src-tauri target)
-  --keeper-binary <path>   ferryx-ptykeeper to run (default: FERRYX_PTY_KEEPER_BIN, then the crate target)
   --case <id>              run one case; repeatable
   --root <dir>             use this directory as the run root instead of a fresh /tmp/fx4-XXXXXX
   --list                   list case ids and exit
   --keep                   keep the root even when every case passes
   --json                   print the summary as JSON
-  --allow-partial          run a selection that is not exactly the plan gate's four cases (debugging
+  --allow-partial          run a selection that is not exactly the plan gate's three cases (debugging
                            only; the run then reports NOT ACCEPTED and never exits 0)
   -h, --help               print this text
 
@@ -3418,7 +2636,6 @@ an isolation refusal, all raised before anything is spawned.`;
 function parseArgs(argv) {
   const options = {
     daemonBinary: process.env.FERRYX_DAEMON_BIN ?? null,
-    keeperBinary: process.env.FERRYX_PTY_KEEPER_BIN ?? null,
     cases: [],
     root: null,
     list: false,
@@ -3437,9 +2654,6 @@ function parseArgs(argv) {
     switch (flag) {
       case '--daemon-binary':
         options.daemonBinary = take(flag);
-        break;
-      case '--keeper-binary':
-        options.keeperBinary = take(flag);
         break;
       case '--case':
         options.cases.push(take(flag));
@@ -3592,15 +2806,7 @@ async function resolveBinaries(options) {
     ],
     '--daemon-binary',
   );
-  const keeperBinary = await resolveBinary(
-    options.keeperBinary,
-    [
-      join(REPO_ROOT, 'crates', 'ferryx-ptykeeper', 'target', 'release', 'ferryx-ptykeeper'),
-      join(REPO_ROOT, 'crates', 'ferryx-ptykeeper', 'target', 'debug', 'ferryx-ptykeeper'),
-    ],
-    '--keeper-binary',
-  );
-  return { daemonBinary, keeperBinary };
+  return { daemonBinary };
 }
 
 /**
@@ -3616,7 +2822,6 @@ async function buildPrerequisites(binaries) {
   const platformGap = !platformSupported || !unix ? GAP.PLATFORM_UNSUPPORTED : null;
   return {
     daemon: platformGap ?? (!binaries.daemonBinary ? GAP.DAEMON_BINARY_ABSENT : helper),
-    keeper: platformGap ?? (!binaries.keeperBinary ? GAP.KEEPER_BINARY_ABSENT : helper),
   };
 }
 
@@ -3665,9 +2870,6 @@ async function runCase(entry, index, options, root, evidence, binaries, prerequi
   const started = Date.now();
   let outcome;
   try {
-    if (entry.requires.includes('keeper')) await ctx.startKeeper();
-    // The daemon starts last: one that started first would find no keeper socket and the case would
-    // measure a wiring failure it did not mean to test.
     if (entry.requires.includes('daemon')) ctx.daemon = await ctx.startDaemon({ role: 'initial' });
     const result = await entry.run(ctx);
     outcome = { id: entry.id, title: entry.title, outcome: 'pass', result: result ?? null };
@@ -3709,7 +2911,6 @@ async function runCase(entry, index, options, root, evidence, binaries, prerequi
     outcome.startedAt = startedAt;
     outcome.root = paths.root;
     await evidence.writeCase(entry.id, outcome).catch(() => null);
-    await ctx.reapKeeperSessions().catch(() => null);
     await ctx.shutdown().catch(() => null);
     // A killed process leaves socket files behind by design, so the case root is removed instead of
     // accumulating them for the rest of the run.
@@ -3764,7 +2965,7 @@ function render(outcomes, summary, binaries) {
   } else {
     lines.push('SELF-CHECK ONLY: the harness contract holds, but no handover case ran');
   }
-  lines.push(`binaries: daemon ${binaries.daemonBinary ?? 'missing'}, keeper ${binaries.keeperBinary ?? 'missing'}`);
+  lines.push(`binaries: daemon ${binaries.daemonBinary ?? 'missing'}`);
   return lines.join('\n');
 }
 
@@ -3804,19 +3005,12 @@ function coverage() {
       ],
     },
     'c-predecessor-dies-before-decision': {
-      cases: [
-        'c-predecessor-dies-before-decision-direct',
-        'c-keeper-owned-session-survives-predecessor-death',
-      ],
+      cases: ['c-predecessor-dies-before-decision-direct'],
       asserts: [
         'direct half: the predecessor really serves the session before the kill (attach, then a marker only a live child can print)',
         'direct half: the candidate exit is non-zero, and no decision record or staging file exists (the scan is proved non-vacuous by naming the prepared legacy socket it must list)',
         'direct half: the canonical socket refuses; the direct-owned PTY child is gone',
         'direct half: a fresh daemon adopts nothing, and refuses attach and write for the dead session',
-        'keeper half: the direct-owned PTY child is gone while the keeper-owned child is still alive',
-        'keeper half: a fresh daemon does not list the dead direct session and refuses attach and write for it (whether it also lists the keeper-owned session is recorded, not asserted)',
-        'keeper half: the keeper still lists the session once, with the pid and OS start time it spawned',
-        'keeper half: a post-death attach replays the written marker and advances the head past the pre-death head',
       ],
     },
     'harness-contract': {
