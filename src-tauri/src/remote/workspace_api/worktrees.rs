@@ -182,9 +182,7 @@ fn rows(workspace: &str, manager: &WorktreeManager) -> Result<Vec<Worktree>, Str
         .into_iter()
         // A deleted or archived checkout stays in `git worktree list` until it is pruned; like
         // `WorktreeManager::list_worktrees`, it is never listed as a row.
-        .filter(|row| {
-            !crate::worktree::naming::is_retired_checkout(manager.repo_root(), &row.path)
-        })
+        .filter(|row| !crate::worktree::naming::is_retired_checkout(manager.repo_root(), &row.path))
         .map(|row| {
             let info = row.orca_info();
             let identity = info
@@ -1435,7 +1433,14 @@ mod retired_rows_tests {
         ] {
             run_git(
                 manager.repo_root(),
-                &["worktree", "add", "--quiet", "-b", branch, path.to_str().unwrap()],
+                &[
+                    "worktree",
+                    "add",
+                    "--quiet",
+                    "-b",
+                    branch,
+                    path.to_str().unwrap(),
+                ],
             )
             .unwrap();
         }
@@ -1446,10 +1451,16 @@ mod retired_rows_tests {
         let rows = rows("ws", &manager).unwrap();
         let branches: Vec<_> = rows.iter().map(|row| row.branch.as_deref()).collect();
         assert_eq!(rows.len(), 2, "{rows:?}");
-        assert!(branches.contains(&Some("refs/heads/ferryx/ws/live")), "{rows:?}");
+        assert!(
+            branches.contains(&Some("refs/heads/ferryx/ws/live")),
+            "{rows:?}"
+        );
         for row in &rows {
             let path = std::path::Path::new(&row.path);
-            assert!(!naming::is_retired_checkout(manager.repo_root(), path), "{row:?}");
+            assert!(
+                !naming::is_retired_checkout(manager.repo_root(), path),
+                "{row:?}"
+            );
         }
     }
 }
