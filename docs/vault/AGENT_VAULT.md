@@ -109,9 +109,25 @@ writer epoch and pending approvals straight from the broker, so `ferryx-cli vaul
 
 ## MCP registration
 
-Registration is opt-in per agent and reversible. `src-tauri/src/vault/mcp_register.rs` never
-runs on its own; a caller must invoke `install`, `uninstall`, or `uninstall_all` after an
-explicit user action.
+Registration is automatic, per agent, and reversible. When the vault broker becomes ready, the
+daemon calls `mcp_register::auto_register_on_ready`, which runs `auto_register` on a blocking
+thread and registers `ferryx-vault` for every supported agent that:
+
+- is installed: its MCP config file exists, its config directory exists (`~/.claude` for
+  `claude`, the config file's directory for the others), or its CLI (`claude`, `codex`,
+  `opencode`, `mhc`) is on `PATH`;
+- is not opted out;
+- has no `ferryx-vault` entry yet. An existing Ferryx-owned entry is left as is, and an entry the
+  user edited is never touched.
+
+Every ready publish re-runs it; the run is idempotent. Each agent's outcome is logged.
+
+Turning an agent off in settings (`cmd_vault_mcp_set` / owner `mcp.set` with `enabled: false`) or
+running `ferryx-cli vault mcp uninstall <agent|--all>` removes the entry and adds the agent to the
+opt-out set in `<vault home>/mcp-auto.json` (`{"optedOut":["codex"]}`, written atomically).
+Turning it back on, or `ferryx-cli vault mcp install <agent>`, removes it from the set. A missing
+or corrupt opt-out file reads as an empty set, with a warning for the corrupt case. `mcp.list`
+reports the set per row as `autoOptedOut`.
 
 | Agent | Config file | Format |
 | --- | --- | --- |
@@ -180,17 +196,36 @@ Known residuals:
 
 ## Multi-device enrollment and sync
 
-`vaultSyncV1` is served on the paired-host machine channel by `src-tauri/src/remote/vault_sync_api.rs`
-and dispatched by `src-tauri/src/vault/owner_ipc.rs` over `src-tauri/src/vault/device_sync/`. Every
-route requires the machine `Control` scope; enrollment and removal additionally require OS presence.
+Pairing a machine is the only step. `src-tauri/src/vault/auto_sync.rs` runs in every daemon that
+owns a broker: for each paired host with a machine `Control` grant that is online, it enrolls this
+vault there and keeps the two in sync. Status per host is `sync.status` (the Devices panel);
+`sync.now` runs a round immediately.
 
-- `device.join` records a pending join and returns the host's **public** keys only. The joining
-  device derives the six-digit code itself from those keys and its own request; the host derives
-  the same code independently. Neither side is handed the value the other compares against.
-- `device.approve` / `devices.approve_join` re-derive the code from the stored pending join and
-  compare it with what the user confirmed. A mismatch is `SAS_MISMATCH`; an absent code is
-  `SAS_NOT_CONFIRMED`. Both leave the pending join in place so the user can retry.
-- A second device cannot replace a pending join (`JOIN_PENDING`); the same device may re-request.
+- **Enrollment** is `POST /api/v1/vault/join/auto`. The host enrolls the caller's device with no
+  code and no presence prompt (a headless host could not show one): the machine `Control` grant the
+  owner approved at pairing time is the trust anchor, and it already lets the caller run commands
+  on that host. The caller then binds the host's device through the same `joiner::complete_join`
+  the code path uses (pull the host snapshot, push its own). An empty vault answers with one signed,
+  empty batch, so it can be joined. The enrollment is audited with approver `machine_pairing`.
+  `auto_enroll_paired_device` is not an owner-socket method, so a same-user process cannot reach it
+  through `VaultOwnerV1`.
+- **Device introductions** (`GET /api/v1/vault/devices/introduction`,
+  `POST /api/v1/vault/devices/introduce`) exchange each side's signed device registry. The receiver
+  accepts one only from an active device whose key verifies the signature. New active devices are
+  enrolled and every live item is re-sealed, revocations are applied with the same lease revocation
+  and rekey as an owner removal, and a device revoked locally stays revoked. This is what lets an
+  item written on one machine be sealed to, relayed to and accepted by every other machine.
+- **Sync** pulls the host snapshot and merges it, then pushes this vault's snapshot when its item
+  set changed. A round runs every 20 s and after every owner write; a failing host backs off up to
+  10 minutes on its own. A record whose writer is not an active device here is skipped (counted in
+  `MergeResult.skipped`) instead of failing the batch.
+- Removing a host's device in the Devices panel is final for that pairing: the host is not enrolled
+  again until it is paired anew. A host that answers with a different vault (reinstalled) is
+  enrolled again on the next round.
+- The code-confirmed path (`device.join` / `device.approve`, `ferryx-cli vault join`) remains for a
+  host reached by URL and bearer rather than through pairing. There the host derives the six-digit
+  code from the stored pending join and compares it with what the user confirmed (`SAS_MISMATCH`,
+  `SAS_NOT_CONFIRMED`), and a second device cannot replace a pending join (`JOIN_PENDING`).
 - The host cannot remove its own device row.
 
 ## Remote sealed leases
@@ -204,11 +239,10 @@ time-bounded lease plus its value to the remote machine's X25519 attach public k
 
 ## What this page does not cover
 
-The pinned `keyferryx` core still has no socket-reachable `status`, `devices`, or `policy.check`
-handler. Ferryx answers `status` in `owner_ipc::dispatch`, but `ferryx-cli vault devices` forwards
-the pinned CLI's `devices` verb, which sends the bare method `devices`; that name is not in
-`is_device_sync_method` and has no arm in `dispatch_owner`, so it reports method-not-available. Use
-`devices.list` or `devices.pending_joins` through the owner IPC, or the Devices panel in the UI.
+The pinned `keyferryx` core still has no socket-reachable `status` or `policy.check` handler.
+Ferryx answers `status` in `owner_ipc::dispatch`, and answers the bare `devices` method the pinned
+CLI sends for `ferryx-cli vault devices` with the active device list (the same rows as
+`devices.list`).
 
 ## Related
 

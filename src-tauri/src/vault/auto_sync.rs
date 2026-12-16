@@ -1,0 +1,619 @@
+//! Automatic vault enrollment and sync with paired machines.
+//!
+//! Pairing a machine is the only step the owner takes. Once a paired host with a machine
+//! `Control` grant is online, this daemon enrolls its vault device there through
+//! `POST /api/v1/vault/join/auto`, binds the host's device here through the same
+//! [`joiner::complete_join`] the code-confirmed path uses, and from then on keeps both vaults in
+//! step:
+//!
+//! 1. the two device registries are exchanged as signed introductions, so a device enrolled on one
+//!    machine is known on every machine it syncs with;
+//! 2. the host's snapshot is pulled and merged here;
+//! 3. this vault's snapshot is pushed when its item set changed since the last push.
+//!
+//! A round runs every [`SYNC_INTERVAL`] and whenever [`local_change`] is called (any owner write).
+//! Each host keeps its own status for the Devices panel (`sync.status`), and a failing host backs
+//! off up to [`MAX_BACKOFF`] without holding up the others. A host whose device the owner removed
+//! here is never enrolled again until it is paired anew (a new pairing generation).
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
+use tokio::sync::Notify;
+
+use super::broker_host::{VaultBrokerError, VaultBrokerSlot};
+use super::device_sync::{DevicePubkeys, VaultDeviceIntroV1, VaultSyncV1};
+use super::joiner::{self, SyncTransport};
+use super::owner_ipc::{OwnerError, OwnerResult, PairedHostSyncTransport};
+use crate::paired_host::client as paired_host_client;
+use crate::paired_host::inventory::{GrantScope, HostView};
+use crate::paired_host::service::PairedHostService;
+
+/// Time between sync rounds when nothing wakes the coordinator earlier.
+pub const SYNC_INTERVAL: Duration = Duration::from_secs(20);
+/// Longest wait before a failing host is tried again.
+pub const MAX_BACKOFF: Duration = Duration::from_secs(600);
+/// Vault-home file mapping each paired host to the vault device it enrolled as.
+const LINKS_FILE: &str = "paired-sync.json";
+/// Status code for a host whose vault device the owner removed here.
+const DEVICE_REMOVED: &str = "DEVICE_REMOVED";
+/// Status code for a host whose vault was replaced since it was enrolled.
+const HOST_VAULT_CHANGED: &str = "HOST_VAULT_CHANGED";
+/// Upper bound on a host's reply to an introduction or join.
+const SMALL_REPLY_MAX_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Links {
+    #[serde(default)]
+    hosts: BTreeMap<String, HostLink>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostLink {
+    /// The host's vault device id, as its signed batches name it.
+    host_device_id: String,
+    /// Pairing generation the link was made under. A removed link is lifted by a new pairing.
+    generation: String,
+    /// The owner removed the host's device here; the host is not enrolled again automatically.
+    #[serde(default)]
+    removed: bool,
+}
+
+#[derive(Debug, Default)]
+struct HostState {
+    last_sync_at_ms: Option<u64>,
+    last_error: Option<String>,
+    failures: u32,
+    retry_at: Option<Instant>,
+    pushed_digest: Option<[u8; 32]>,
+    introduced_digest: Option<[u8; 32]>,
+}
+
+#[derive(Default)]
+struct Coordinator {
+    wake: Notify,
+    hosts: std::sync::Mutex<HashMap<String, HostState>>,
+    /// Set while a round runs, so the round's own owner writes do not schedule another round.
+    in_round: std::sync::atomic::AtomicBool,
+}
+
+fn coordinator() -> &'static Coordinator {
+    static COORDINATOR: OnceLock<Coordinator> = OnceLock::new();
+    COORDINATOR.get_or_init(Coordinator::default)
+}
+
+/// Schedules a sync round soon. Called after owner writes; coalesced, and ignored while a round
+/// is already running (that round's own writes would otherwise loop forever).
+pub fn local_change() {
+    let coordinator = coordinator();
+    if !coordinator
+        .in_round
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        coordinator.wake.notify_one();
+    }
+}
+
+/// Starts the coordinator for this daemon generation. A predecessor's loop stops doing work as
+/// soon as its broker is drained, because every round starts by asking for a live broker.
+pub fn spawn(vault: Arc<VaultBrokerSlot>, paired_hosts: PairedHostService) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = coordinator().wake.notified() => {}
+                () = tokio::time::sleep(SYNC_INTERVAL) => {}
+            }
+            run_round(&vault, &paired_hosts).await;
+        }
+    });
+}
+
+/// Answers `sync.status` and `sync.now`; `None` for every other method.
+pub(crate) async fn try_dispatch(
+    home: &Path,
+    method: &str,
+    paired_hosts: Option<&PairedHostService>,
+) -> Option<OwnerResult> {
+    match method {
+        "sync.status" => Some(status(home, paired_hosts).await),
+        "sync.now" => {
+            let coordinator = coordinator();
+            if let Ok(mut hosts) = coordinator.hosts.lock() {
+                for state in hosts.values_mut() {
+                    state.retry_at = None;
+                }
+            }
+            coordinator.wake.notify_one();
+            Some(Ok(json!({ "ok": true })))
+        }
+        _ => None,
+    }
+}
+
+fn eligible(host: &HostView) -> bool {
+    host.grant_scope == GrantScope::Machine && host.unavailable_reason.is_none()
+}
+
+async fn status(home: &Path, paired_hosts: Option<&PairedHostService>) -> OwnerResult {
+    let Some(service) = paired_hosts else {
+        return Ok(json!({ "hosts": [] }));
+    };
+    let hosts = service.list().await.unwrap_or_default();
+    let links = load_links_async(home).await;
+    let states = coordinator()
+        .hosts
+        .lock()
+        .map_err(|_| VaultBrokerError::Unavailable)?;
+    let rows: Vec<Value> = hosts
+        .iter()
+        .filter(|host| eligible(host))
+        .map(|host| {
+            let link = links.hosts.get(&host.host_id);
+            let state = states.get(&host.host_id);
+            let removed = link.is_some_and(|link| link.removed);
+            json!({
+                "hostId": host.host_id,
+                "displayLabel": host.display_label,
+                "online": host.online,
+                "enrolled": link.is_some_and(|link| !link.removed),
+                "hostDeviceId": link.map(|link| link.host_device_id.clone()),
+                "lastSyncAt": state.and_then(|state| state.last_sync_at_ms),
+                "lastError": if removed {
+                    Some(DEVICE_REMOVED.to_owned())
+                } else {
+                    state.and_then(|state| state.last_error.clone())
+                },
+            })
+        })
+        .collect();
+    Ok(json!({ "hosts": rows }))
+}
+
+async fn run_round(vault: &Arc<VaultBrokerSlot>, paired_hosts: &PairedHostService) {
+    if !vault.is_ready() {
+        return;
+    }
+    let Some(home) = vault
+        .broker()
+        .await
+        .map(|broker| broker.home().to_path_buf())
+    else {
+        return;
+    };
+    let hosts = match paired_hosts.list().await {
+        Ok(hosts) => hosts,
+        Err(error) => {
+            tracing::debug!(code = %error.code, "vault sync: paired hosts unavailable");
+            return;
+        }
+    };
+    let coordinator = coordinator();
+    coordinator
+        .in_round
+        .store(true, std::sync::atomic::Ordering::Release);
+    for host in hosts.iter().filter(|host| eligible(host) && host.online) {
+        if !is_due(&host.host_id) {
+            continue;
+        }
+        let outcome = sync_host(vault, paired_hosts, &home, host).await;
+        record(&host.host_id, outcome);
+    }
+    coordinator
+        .in_round
+        .store(false, std::sync::atomic::Ordering::Release);
+}
+
+fn is_due(host_id: &str) -> bool {
+    let Ok(hosts) = coordinator().hosts.lock() else {
+        return true;
+    };
+    match hosts.get(host_id).and_then(|state| state.retry_at) {
+        Some(retry_at) => Instant::now() >= retry_at,
+        None => true,
+    }
+}
+
+fn record(host_id: &str, outcome: Result<(), String>) {
+    let Ok(mut hosts) = coordinator().hosts.lock() else {
+        return;
+    };
+    let state = hosts.entry(host_id.to_owned()).or_default();
+    match outcome {
+        Ok(()) => {
+            state.last_sync_at_ms = Some(now_ms());
+            state.last_error = None;
+            state.failures = 0;
+            state.retry_at = None;
+        }
+        Err(code) => {
+            tracing::info!(host_id, %code, "vault sync with paired host failed");
+            state.failures = state.failures.saturating_add(1);
+            state.retry_at = Some(Instant::now() + backoff(state.failures));
+            state.last_error = Some(code);
+        }
+    }
+}
+
+/// `SYNC_INTERVAL * 2^(failures-1)`, capped at [`MAX_BACKOFF`].
+fn backoff(failures: u32) -> Duration {
+    let factor = 1_u32 << failures.saturating_sub(1).min(16);
+    SYNC_INTERVAL.saturating_mul(factor).min(MAX_BACKOFF)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+async fn sync_host(
+    vault: &VaultBrokerSlot,
+    service: &PairedHostService,
+    home: &Path,
+    host: &HostView,
+) -> Result<(), String> {
+    let generation = host.generation.0.to_string();
+    let mut links = load_links_async(home).await;
+    let link = match links.hosts.get(&host.host_id).cloned() {
+        Some(link) if link.removed && link.generation == generation => {
+            return Err(DEVICE_REMOVED.to_owned());
+        }
+        Some(link) if !link.removed => Some(link),
+        _ => None,
+    };
+    let link = match link {
+        Some(link) => link,
+        None => {
+            let link = enroll(vault, service, home, host, generation).await?;
+            links.hosts.insert(host.host_id.clone(), link.clone());
+            save_links_async(home, links.clone()).await?;
+            link
+        }
+    };
+    let devices = owner(vault, "device.list", json!({})).await?;
+    if device_revoked(&devices, &link.host_device_id) {
+        links.hosts.insert(
+            host.host_id.clone(),
+            HostLink {
+                removed: true,
+                ..link
+            },
+        );
+        save_links_async(home, links).await?;
+        forget_state(&host.host_id);
+        return Err(DEVICE_REMOVED.to_owned());
+    }
+    match exchange(vault, service, host, &link).await {
+        Err(code) if code == HOST_VAULT_CHANGED => {
+            // The host answers with a different vault than the one enrolled: drop the link so
+            // the next round enrolls this device in the new vault.
+            links.hosts.remove(&host.host_id);
+            save_links_async(home, links).await?;
+            forget_state(&host.host_id);
+            Err(code)
+        }
+        other => other,
+    }
+}
+
+/// Introductions both ways, then pull, then push when the local item set changed.
+async fn exchange(
+    vault: &VaultBrokerSlot,
+    service: &PairedHostService,
+    host: &HostView,
+    link: &HostLink,
+) -> Result<(), String> {
+    let local_intro = owner(vault, "device.introduction", json!({})).await?;
+    let intro_digest = digest(local_intro.get("devices").unwrap_or(&Value::Null));
+    if state_digest(&host.host_id, |state| state.introduced_digest) != Some(intro_digest) {
+        let body = serde_json::to_vec(&local_intro).map_err(|_| "INVALID_SYNC_RECORD")?;
+        host_call(
+            service,
+            host,
+            "POST",
+            "/api/v1/vault/devices/introduce",
+            Some(&body),
+        )
+        .await?;
+        set_state(&host.host_id, |state| {
+            state.introduced_digest = Some(intro_digest);
+        });
+    }
+    let host_intro = host_call(
+        service,
+        host,
+        "GET",
+        "/api/v1/vault/devices/introduction",
+        None,
+    )
+    .await?;
+    let host_intro: VaultDeviceIntroV1 =
+        serde_json::from_value(host_intro).map_err(|_| "INVALID_JOIN_REPLY".to_owned())?;
+    if host_intro.sender_device_id != link.host_device_id {
+        return Err(HOST_VAULT_CHANGED.to_owned());
+    }
+    owner(vault, "device.introduce", json!(host_intro)).await?;
+
+    let transport = PairedHostSyncTransport::new(service.clone(), host.host_id.clone());
+    let pulled = transport
+        .snapshot()
+        .await
+        .map_err(|error| error.code().to_owned())?;
+    if pulled
+        .iter()
+        .any(|batch| batch.sender_device_id != link.host_device_id)
+    {
+        return Err(HOST_VAULT_CHANGED.to_owned());
+    }
+    for batch in &pulled {
+        owner(vault, "device.sync_apply", json!(batch)).await?;
+    }
+
+    let local = owner(vault, "device.sync_snapshot", json!({})).await?;
+    let batches: Vec<VaultSyncV1> =
+        serde_json::from_value(local.get("batches").cloned().unwrap_or(Value::Null))
+            .map_err(|_| "INVALID_SYNC_RECORD".to_owned())?;
+    let items: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .items
+                .iter()
+                .map(|item| (&item.id, item.version, &item.writer_device_id, item.deleted))
+        })
+        .collect();
+    let push_digest = digest(&json!(items));
+    if state_digest(&host.host_id, |state| state.pushed_digest) != Some(push_digest) {
+        for batch in &batches {
+            transport
+                .apply(batch)
+                .await
+                .map_err(|error| error.code().to_owned())?;
+        }
+        set_state(&host.host_id, |state| {
+            state.pushed_digest = Some(push_digest)
+        });
+    }
+    Ok(())
+}
+
+/// Enrolls this vault on `host` and binds the host's device here.
+async fn enroll(
+    vault: &VaultBrokerSlot,
+    service: &PairedHostService,
+    home: &Path,
+    host: &HostView,
+    generation: String,
+) -> Result<HostLink, String> {
+    let _serialized = super::owner_ipc::join_confirm_lock().lock().await;
+    if vault.broker().await.is_none() {
+        return Err(VaultBrokerError::Unavailable.code().to_owned());
+    }
+    let home_owned = home.to_path_buf();
+    let (identity, name) = tokio::task::spawn_blocking(move || {
+        let identity = super::owner_ipc::load_identity(&home_owned);
+        let name = crate::remote::local_hostname::local_hostname_label_blocking()
+            .unwrap_or_else(|| "Ferryx device".to_owned());
+        (identity, name)
+    })
+    .await
+    .map_err(|_| VaultBrokerError::Unavailable.code().to_owned())?;
+    let identity = Arc::new(identity.map_err(|error| error.code().to_owned())?);
+    let join = joiner::prepare_join(&identity, &name).map_err(|error| error.code().to_owned())?;
+    let body = serde_json::to_vec(&join).map_err(|_| "INVALID_SYNC_RECORD".to_owned())?;
+    let reply = host_call(
+        service,
+        host,
+        "POST",
+        "/api/v1/vault/join/auto",
+        Some(&body),
+    )
+    .await?;
+    let reply = serde_json::to_vec(&reply).map_err(|_| "INVALID_JOIN_REPLY".to_owned())?;
+    let reply = joiner::parse_host_reply(&reply).map_err(|error| error.code().to_owned())?;
+    let host_pubkeys: DevicePubkeys = reply.host_pubkeys;
+    // Both sides derive this code from public inputs; the machine pairing stands in for the
+    // owner comparing it, so it is passed straight through.
+    let code =
+        joiner::derive_join_sas(&join, &host_pubkeys).map_err(|error| error.code().to_owned())?;
+    let transport = PairedHostSyncTransport::new(service.clone(), host.host_id.clone());
+    let outcome = joiner::complete_join(home, &identity, &join, &host_pubkeys, &code, &transport)
+        .await
+        .map_err(|error| error.code().to_owned())?;
+    let label = host.display_label.clone();
+    let device_id = outcome.host_device_id.clone();
+    let home_owned = home.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        name_host_device(&home_owned, &identity, &device_id, &label)
+    })
+    .await
+    .map_err(|_| VaultBrokerError::Unavailable.code().to_owned())??;
+    tracing::info!(
+        host_id = %host.host_id,
+        pulled = outcome.pulled_items,
+        "vault enrolled on paired host"
+    );
+    Ok(HostLink {
+        host_device_id: outcome.host_device_id,
+        generation,
+        removed: false,
+    })
+}
+
+/// Gives the host's device row the host's display label instead of the generic join name.
+fn name_host_device(
+    home: &Path,
+    identity: &keyferryx_core::identity::Identity,
+    device_id: &str,
+    label: &str,
+) -> Result<(), String> {
+    let store_error = || super::device_sync::DeviceSyncError::Store.code().to_owned();
+    let _lock = super::store_lock::acquire(home).map_err(|_| store_error())?;
+    let mut store =
+        super::device_sync::open_authorized_store(home, identity).map_err(|_| store_error())?;
+    let id = device_id.parse().map_err(|_| store_error())?;
+    let Some(device) = store.get_device(id).map_err(|_| store_error())? else {
+        return Ok(());
+    };
+    if device.name == label || label.trim().is_empty() {
+        return Ok(());
+    }
+    store
+        .update_device(&keyferryx_core::store::Device {
+            name: label.to_owned(),
+            ..device
+        })
+        .map_err(|_| store_error())
+}
+
+fn device_revoked(devices: &Value, device_id: &str) -> bool {
+    devices.as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row.get("deviceId").and_then(Value::as_str) == Some(device_id)
+                && row
+                    .get("revokedAt")
+                    .is_some_and(|revoked| !revoked.is_null())
+        })
+    })
+}
+
+async fn owner(vault: &VaultBrokerSlot, method: &str, params: Value) -> Result<Value, String> {
+    vault
+        .owner(
+            uuid::Uuid::new_v4().to_string(),
+            json!({ "method": method, "params": params }),
+        )
+        .await
+        .map_err(owner_code)
+}
+
+fn owner_code(error: OwnerError) -> String {
+    match error {
+        OwnerError::Broker(VaultBrokerError::DeviceSync(device)) => device.code().to_owned(),
+        OwnerError::Broker(broker) => broker.code().to_owned(),
+        OwnerError::Ipc(ipc) => ipc.code.to_string(),
+    }
+}
+
+/// One machine-channel request to `host`; a non-2xx answer becomes its machine error code.
+async fn host_call(
+    service: &PairedHostService,
+    host: &HostView,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<Value, String> {
+    let response = paired_host_client::host_secure_request(
+        service,
+        &host.host_id,
+        method,
+        path,
+        body,
+        SMALL_REPLY_MAX_BYTES,
+    )
+    .await
+    .map_err(|error| error.code)?;
+    if !(200..300).contains(&response.status) {
+        let code = serde_json::from_slice::<Value>(&response.body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .pointer("/error/code")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        // An older host has no such route: say so instead of a bare status.
+        return Err(code.unwrap_or_else(|| {
+            if response.status == 404 {
+                "HOST_UNSUPPORTED".to_owned()
+            } else {
+                format!("HTTP_{}", response.status)
+            }
+        }));
+    }
+    serde_json::from_slice(&response.body).map_err(|_| "INVALID_JOIN_REPLY".to_owned())
+}
+
+fn digest(value: &Value) -> [u8; 32] {
+    Sha256::digest(value.to_string().as_bytes()).into()
+}
+
+fn state_digest(
+    host_id: &str,
+    read: impl FnOnce(&HostState) -> Option<[u8; 32]>,
+) -> Option<[u8; 32]> {
+    coordinator()
+        .hosts
+        .lock()
+        .ok()
+        .and_then(|hosts| hosts.get(host_id).and_then(read))
+}
+
+fn set_state(host_id: &str, write: impl FnOnce(&mut HostState)) {
+    if let Ok(mut hosts) = coordinator().hosts.lock() {
+        write(hosts.entry(host_id.to_owned()).or_default());
+    }
+}
+
+fn forget_state(host_id: &str) {
+    if let Ok(mut hosts) = coordinator().hosts.lock() {
+        hosts.remove(host_id);
+    }
+}
+
+fn links_path(home: &Path) -> PathBuf {
+    home.join(LINKS_FILE)
+}
+
+/// Missing or unreadable links read as none: the worst case is one more idempotent enrollment.
+fn load_links(home: &Path) -> Links {
+    match std::fs::read(links_path(home)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+            tracing::warn!(%error, "vault paired-sync links are unreadable; starting empty");
+            Links::default()
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Links::default(),
+        Err(error) => {
+            tracing::warn!(%error, "vault paired-sync links could not be read");
+            Links::default()
+        }
+    }
+}
+
+fn save_links(home: &Path, links: &Links) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(links).map_err(std::io::Error::other)?;
+    let path = links_path(home);
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, bytes)?;
+    std::fs::rename(&temp, &path)
+}
+
+async fn load_links_async(home: &Path) -> Links {
+    let home = home.to_path_buf();
+    tokio::task::spawn_blocking(move || load_links(&home))
+        .await
+        .unwrap_or_default()
+}
+
+async fn save_links_async(home: &Path, links: Links) -> Result<(), String> {
+    let home = home.to_path_buf();
+    tokio::task::spawn_blocking(move || save_links(&home, &links))
+        .await
+        .map_err(|_| "VAULT_STORE_ERROR".to_owned())?
+        .map_err(|error| {
+            tracing::warn!(%error, "vault paired-sync links could not be saved");
+            "VAULT_STORE_ERROR".to_owned()
+        })
+}
+
+#[cfg(test)]
+mod tests;

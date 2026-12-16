@@ -225,6 +225,9 @@ const ROUTES: &[RouteEntry] = &[
     // Vault
     route("POST", "/api/v1/vault/join", Device, "Record a pending vault join."),
     route("POST", "/api/v1/vault/join/approve", Device, "Approve a pending vault join."),
+    route("POST", "/api/v1/vault/join/auto", Device, "Enroll the paired machine's vault device."),
+    route("GET", "/api/v1/vault/devices/introduction", Device, "This host's signed vault device registry."),
+    route("POST", "/api/v1/vault/devices/introduce", Device, "Apply a peer's signed vault device registry."),
     route("POST", "/api/v1/vault/join/reject", Device, "Reject a pending vault join."),
     route("POST", "/api/v1/vault/sync/apply", Device, "Merge one signed vault batch."),
     route("GET", "/api/v1/vault/sync/snapshot", Device, "Signed batches of every live vault item."),

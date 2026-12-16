@@ -9382,6 +9382,7 @@ impl DaemonServer {
                 }
                 #[cfg(not(unix))]
                 let _ = &terminal_service;
+                tokio::spawn(crate::vault::mcp_register::auto_register_on_ready());
             }));
             // Install the GUI-forwarding browser fill handler before the broker publishes
             // readiness/capabilities. The handler is a metadata-only local-socket proxy; if the GUI
@@ -9391,6 +9392,8 @@ impl DaemonServer {
             self.vault
                 .start_with_browser_fill(crate::vault::vault_home(), browser_fill_handler)
                 .await;
+            // Enrolls this vault on paired machines and keeps them in sync from here on.
+            crate::vault::auto_sync::spawn(Arc::clone(&self.vault), self.paired_hosts.clone());
         }
         // Remote mode is the other half of the same startup question (plan todo 20). A generation
         // that does not end up serving the agent socket -- no local broker, or a degraded start

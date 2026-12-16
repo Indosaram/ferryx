@@ -51,7 +51,7 @@ pub const UNSUPPORTED_AGENTS: [&str; 13] = [
 ];
 
 /// Agents whose MCP configuration Ferryx knows how to register safely.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum McpAgent {
     Claude,
@@ -167,6 +167,10 @@ pub struct AgentRegistrationStatus {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    /// The user turned this agent off, so automatic `ferryx-vault` registration skips it. Always
+    /// `false` for servers other than `ferryx-vault`.
+    #[serde(default)]
+    pub auto_opted_out: bool,
 }
 
 impl AgentRegistrationStatus {
@@ -182,6 +186,7 @@ impl AgentRegistrationStatus {
             config_exists: false,
             error_code: None,
             error_message: None,
+            auto_opted_out: false,
         }
     }
 }

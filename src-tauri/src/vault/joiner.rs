@@ -1487,7 +1487,12 @@ mod tests {
             ) -> Pin<Box<dyn Future<Output = Result<MergeResult, JoinError>> + Send + 'a>>
             {
                 *self.0.lock().unwrap() += 1;
-                Box::pin(async { Ok(MergeResult { written: 0 }) })
+                Box::pin(async {
+                    Ok(MergeResult {
+                        written: 0,
+                        skipped: 0,
+                    })
+                })
             }
         }
 
@@ -1540,7 +1545,12 @@ mod tests {
                 _batch: &'a VaultSyncV1,
             ) -> Pin<Box<dyn Future<Output = Result<MergeResult, JoinError>> + Send + 'a>>
             {
-                Box::pin(async { Ok(MergeResult { written: 0 }) })
+                Box::pin(async {
+                    Ok(MergeResult {
+                        written: 0,
+                        skipped: 0,
+                    })
+                })
             }
         }
 
@@ -1599,7 +1609,12 @@ mod tests {
                 _batch: &'a VaultSyncV1,
             ) -> Pin<Box<dyn Future<Output = Result<MergeResult, JoinError>> + Send + 'a>>
             {
-                Box::pin(async { Ok(MergeResult { written: 0 }) })
+                Box::pin(async {
+                    Ok(MergeResult {
+                        written: 0,
+                        skipped: 0,
+                    })
+                })
             }
         }
 
@@ -1677,7 +1692,12 @@ mod tests {
                 _batch: &'a VaultSyncV1,
             ) -> Pin<Box<dyn Future<Output = Result<MergeResult, JoinError>> + Send + 'a>>
             {
-                Box::pin(async { Ok(MergeResult { written: 0 }) })
+                Box::pin(async {
+                    Ok(MergeResult {
+                        written: 0,
+                        skipped: 0,
+                    })
+                })
             }
         }
 
@@ -1742,7 +1762,12 @@ mod tests {
                 _batch: &'a VaultSyncV1,
             ) -> Pin<Box<dyn Future<Output = Result<MergeResult, JoinError>> + Send + 'a>>
             {
-                Box::pin(async { Ok(MergeResult { written: 0 }) })
+                Box::pin(async {
+                    Ok(MergeResult {
+                        written: 0,
+                        skipped: 0,
+                    })
+                })
             }
         }
 
@@ -1786,7 +1811,12 @@ mod tests {
                 _batch: &'a VaultSyncV1,
             ) -> Pin<Box<dyn Future<Output = Result<MergeResult, JoinError>> + Send + 'a>>
             {
-                Box::pin(async { Ok(MergeResult { written: 0 }) })
+                Box::pin(async {
+                    Ok(MergeResult {
+                        written: 0,
+                        skipped: 0,
+                    })
+                })
             }
         }
 
