@@ -206,6 +206,40 @@ describe("useNativeTerminalVisibility", () => {
     expect(result.current).toBe(true);
   });
 
+  it("does not rescan for DOM churn without an overlay surface, yet yields to a dialog in the same flush", async () => {
+    const { result } = renderHook(() => useNativeTerminalVisibility());
+    const scan = vi.spyOn(document, "querySelectorAll");
+    const host = document.createElement("div");
+
+    // When: unrelated content (streamed chat output) is added and removed.
+    await act(async () => {
+      document.body.appendChild(host);
+      host.appendChild(document.createElement("span")).textContent = "streamed";
+      host.appendChild(document.createTextNode("tail"));
+      host.firstChild?.remove();
+    });
+
+    // Then: the document is not scanned again.
+    expect(scan).not.toHaveBeenCalled();
+    expect(result.current).toBe(true);
+
+    // When: a dialog arrives nested inside an added subtree.
+    const wrapper = document.createElement("div");
+    wrapper.appendChild(document.createElement("div")).setAttribute("role", "dialog");
+    await act(async () => {
+      host.appendChild(wrapper);
+    });
+
+    // Then: the terminal yields in that observer flush, without waiting for a frame.
+    expect(result.current).toBe(false);
+
+    // And: removing the detached subtree that holds it restores the terminal.
+    await act(async () => {
+      wrapper.remove();
+    });
+    expect(result.current).toBe(true);
+  });
+
   it("yields surface (returns false) when an alertdialog mounts", async () => {
     const { result } = renderHook(() => useNativeTerminalVisibility());
     expect(result.current).toBe(true);
