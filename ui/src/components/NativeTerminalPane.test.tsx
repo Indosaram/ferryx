@@ -1877,6 +1877,38 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
     });
   });
 
+  it("does not re-render for input receipts that leave the IME anchor in place", async () => {
+    const session = createSession("term-session-ime-still");
+    let commits = 0;
+    const { getByTestId } = await renderNative(
+      <Profiler id="native-pane" onRender={() => { commits += 1; }}>
+        <NativeTerminalPane sessionId="term-session-ime-still" session={session} />
+      </Profiler>,
+    );
+    const textarea = getByTestId("native-terminal-focus-sink") as HTMLTextAreaElement;
+    await waitFor(() => {
+      expect(nativeTerminalEventMocks.inputReceiptListeners.length).toBeGreaterThan(0);
+    });
+    const emitReceipt = () => {
+      for (const listener of nativeTerminalEventMocks.inputReceiptListeners) {
+        listener({ sessionId: "term-session-ime-still", presented: true, cursorCol: 5, cursorRow: 6, cellWidthPx: 10, cellHeightPx: 20 });
+      }
+    };
+    act(emitReceipt);
+    const anchored = textarea.style.cssText;
+    expect(anchored).toContain("left");
+    const committed = commits;
+
+    // When: every keystroke answers with a receipt for the same cursor cell.
+    act(() => {
+      for (let keystroke = 0; keystroke < 10; keystroke += 1) emitReceipt();
+    });
+
+    // Then: the pane does not re-render for an anchor that did not move.
+    expect(commits).toBe(committed);
+    expect(textarea.style.cssText).toBe(anchored);
+  });
+
   it("records an intercepted pointer even when pane input is disabled", () => {
     const debugSpy = vi.spyOn(switchDebugModule, "switchDebug");
     try {

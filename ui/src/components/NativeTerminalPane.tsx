@@ -1066,12 +1066,15 @@ export function NativeTerminalPane({
     if (typeof receipt.cols === "number" && typeof receipt.rows === "number" && receipt.cols > 0 && receipt.rows > 0) {
       copyModeGridRef.current = { cols: receipt.cols, rows: receipt.rows };
     }
-    setImeAnchor({
+    const next = {
       left: (receipt.cursorCol * receipt.cellWidthPx) / scaleFactor,
       top: (receipt.cursorRow * receipt.cellHeightPx) / scaleFactor,
       width: receipt.cellWidthPx / scaleFactor,
       height: receipt.cellHeightPx / scaleFactor,
-    });
+    };
+    // Every keystroke and bounds receipt lands here; an unmoved cursor must not re-render.
+    setImeAnchor((prev) => prev && prev.left === next.left && prev.top === next.top &&
+      prev.width === next.width && prev.height === next.height ? prev : next);
   }, []);
 
   // The input receipt is no longer returned by the send command, so the anchor follows the
