@@ -4684,7 +4684,20 @@ pub fn run_remote_cli(command: RemoteCliCommand) -> Result<(), String> {
                     eprintln!("{}: {}", error.code, error.message);
                     std::process::exit(SSH_GRANT_EXIT_NO_DAEMON);
                 }
-                Err(error) => return Err(format!("{}: {}", error.code, error.message)),
+                Err(error) => {
+                    // A daemon older than this CLI (another protocol, or no SSH grant request)
+                    // fails the grant; say so with both versions instead of a bare failure. The
+                    // running daemon is left alone: replacing it is the desktop's upgrade path.
+                    let installed = env!("CARGO_PKG_VERSION");
+                    let outdated = runtime
+                        .block_on(running_daemon_version())
+                        .and_then(|running| ssh_grant_outdated_line(&running, installed));
+                    if let Some(line) = outdated {
+                        eprintln!("{line}");
+                        std::process::exit(SSH_GRANT_EXIT_DAEMON_OUTDATED);
+                    }
+                    return Err(format!("{}: {}", error.code, error.message));
+                }
             };
             println!("{}", ssh_grant_line(&grant)?);
             Ok(())
@@ -4695,6 +4708,40 @@ pub fn run_remote_cli(command: RemoteCliCommand) -> Result<(), String> {
 /// Exit code of `remote ssh-grant` when no daemon runs on this machine. The SSH client starts
 /// the daemon on this code alone; every other failure exits 1.
 pub const SSH_GRANT_EXIT_NO_DAEMON: i32 = 3;
+
+/// Exit code of `remote ssh-grant` when the grant failed and the running daemon is older than
+/// this CLI. Its last stderr line is [`ssh_grant_outdated_line`].
+pub const SSH_GRANT_EXIT_DAEMON_OUTDATED: i32 = 4;
+
+/// The running daemon's version from its control-v1 Hello, bounded at 2 s; None when no control
+/// endpoint answers.
+async fn running_daemon_version() -> Option<String> {
+    use crate::daemon::control::{self, ControlConnection, ControlReply, ControlRequest};
+    let runtime_dir = crate::daemon::server::get_runtime_dir();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        match control::connect(&runtime_dir).await {
+            Ok(ControlConnection::Connected(mut client)) => {
+                match client.call(&ControlRequest::Hello).await {
+                    Ok(ControlReply::Hello(hello)) => Some(hello.daemon_version),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// The JSON line `remote ssh-grant` prints on stderr when the running daemon is strictly older
+/// than the installed CLI; None otherwise (same, newer or unordered versions).
+pub(crate) fn ssh_grant_outdated_line(running: &str, installed: &str) -> Option<String> {
+    let older = crate::daemon::client::should_request_upgrade(Some(running), installed, None, None);
+    older.then(|| {
+        serde_json::json!({ "runningVersion": running, "installedVersion": installed }).to_string()
+    })
+}
 
 /// The one stdout line `remote ssh-grant` prints; the SSH client parses it.
 pub(crate) fn ssh_grant_line(grant: &crate::remote::auth::SshLoginGrant) -> Result<String, String> {
@@ -11003,6 +11050,17 @@ mod tests {
             mirror.expect("mirror pin"),
             PairCliOutcome::AccountLoginRequired
         );
+    }
+
+    #[test]
+    fn ssh_grant_reports_only_a_strictly_older_running_daemon() {
+        let line = ssh_grant_outdated_line("2026.1216.1", "2026.1217.1").expect("older daemon");
+        let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["runningVersion"], "2026.1216.1");
+        assert_eq!(parsed["installedVersion"], "2026.1217.1");
+        assert_eq!(ssh_grant_outdated_line("2026.1217.1", "2026.1217.1"), None);
+        assert_eq!(ssh_grant_outdated_line("2026.1218.1", "2026.1217.1"), None);
+        assert_eq!(ssh_grant_outdated_line("dev", "2026.1217.1"), None);
     }
 
     #[test]

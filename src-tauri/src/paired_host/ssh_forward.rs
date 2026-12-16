@@ -600,19 +600,49 @@ fn ssh_grant_budget(executor: RemoteExecutor, jump_host: bool) -> Duration {
 pub const SSH_DAEMON_NOT_RUNNING: &str = "SSH_DAEMON_NOT_RUNNING";
 
 /// Maps a failed `remote ssh-grant` run. Its exit code, carried in the SSH error details, says
-/// whether the target's daemon is down; the text is never read. The details are kept.
+/// whether the target's daemon is down or older than its CLI; the message text is never read.
+/// The details are kept. An outdated daemon is `SSH_DAEMON_UPGRADE_REQUIRED` with the versions
+/// from the grant's last stderr line; that daemon keeps running and serving its sessions.
 fn ssh_grant_error(error: IpcError) -> ServiceError {
     let exit_code = error
         .details
         .as_ref()
         .filter(|details| details["stage"] == "execution")
         .and_then(|details| details["exitCode"].as_i64());
+    if exit_code == Some(i64::from(crate::cli::SSH_GRANT_EXIT_DAEMON_OUTDATED)) {
+        if let Some((running, installed)) =
+            error.details.as_ref().and_then(outdated_daemon_versions)
+        {
+            let message = format!(
+                "The Ferryx daemon on the SSH host runs {running} but its ferryx-cli is \
+                 {installed}; it upgrades when it next restarts"
+            );
+            let details = serde_json::json!({
+                "runningVersion": running,
+                "installedVersion": installed,
+            });
+            let code = crate::ssh::daemon_route::SSH_DAEMON_UPGRADE_REQUIRED;
+            return ServiceError::new(code, message)
+                .with_details(Some(details))
+                .with_retryable(false);
+        }
+    }
     let code = if exit_code == Some(i64::from(crate::cli::SSH_GRANT_EXIT_NO_DAEMON)) {
         SSH_DAEMON_NOT_RUNNING
     } else {
         "SSH_GRANT_FAILED"
     };
     ServiceError::new(code, error.message).with_details(error.details)
+}
+
+/// The running and installed versions from the last stderr line of an outdated-daemon grant.
+fn outdated_daemon_versions(details: &serde_json::Value) -> Option<(String, String)> {
+    let stderr = details["stderr"].as_str()?;
+    let line = stderr.lines().rev().find(|line| !line.trim().is_empty())?;
+    let parsed: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let running = parsed["runningVersion"].as_str()?;
+    let installed = parsed["installedVersion"].as_str()?;
+    Some((running.to_owned(), installed.to_owned()))
 }
 
 fn parse_ssh_grant(output: &[u8]) -> Result<SshGrant, ServiceError> {

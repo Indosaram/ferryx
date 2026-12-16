@@ -5,6 +5,10 @@
 //! pairs with that daemon over an SSH forward and opens the session there as a paired session.
 //! `NotInstalled` and `Incompatible` install the desktop's own `ferryx-cli` release with no
 //! account (`ipc::ssh::install_ferryx_daemon`), start its service, probe again and continue.
+//! `service install` never stops a running daemon, so after upgrading the CLI over an older
+//! daemon the probe reads the new CLI while that daemon keeps serving; `remote ssh-grant` then
+//! reports the two versions and the link fails as `SSH_DAEMON_UPGRADE_REQUIRED` with
+//! `{runningVersion, installedVersion}`, leaving the old daemon and its sessions running.
 //! Nothing here installs or starts the remote helper. Persisted descriptors that already name a
 //! helper location are restored through the helper bridge elsewhere and never reach this module.
 
