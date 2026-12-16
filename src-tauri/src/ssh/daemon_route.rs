@@ -294,7 +294,10 @@ async fn close_once(
 /// the session (`SESSION_NOT_FOUND`), restarted under a new epoch (`STALE_EPOCH`), or holds only
 /// an exited record whose process is gone (`SESSION_EXPIRED`).
 pub(crate) fn close_answer_means_gone(code: &str) -> bool {
-    matches!(code, "SESSION_NOT_FOUND" | "STALE_EPOCH" | "SESSION_EXPIRED")
+    matches!(
+        code,
+        "SESSION_NOT_FOUND" | "STALE_EPOCH" | "SESSION_EXPIRED"
+    )
 }
 
 /// A UUID the host journal accepts, stable for one client request and purpose.
