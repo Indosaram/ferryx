@@ -1,0 +1,606 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ferryx_hub::sync::{MemoryScope, SyncedMemory};
+use tokio::sync::mpsc;
+
+use super::*;
+use crate::hub_runtime::holder_link::Holder;
+
+type Answer = Box<dyn Fn() -> Result<Value, RequestFailure> + Send + Sync>;
+
+/// A holder that answers memory rounds from a script, then from `fallback`, and reports every
+/// round it was sent with the (paused) time it arrived.
+struct FakeChannel {
+    holder: Mutex<Option<String>>,
+    script: Mutex<VecDeque<Result<Value, RequestFailure>>>,
+    fallback: Mutex<Answer>,
+    sent: mpsc::UnboundedSender<(Instant, MemoryExchangeRequest)>,
+}
+
+#[async_trait]
+impl HolderChannel for FakeChannel {
+    fn holder(&self) -> Option<Holder> {
+        self.holder
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|machine_id| Holder {
+                machine_id: Some(machine_id),
+                label: None,
+            })
+    }
+
+    async fn send(&self, call: HolderCall) -> Result<Value, RequestFailure> {
+        let HolderCall::MemorySync(request) = call else {
+            panic!("the memory driver sent a non-memory call: {call:?}");
+        };
+        self.sent.send((Instant::now(), request)).unwrap();
+        let scripted = self.script.lock().unwrap().pop_front();
+        scripted.unwrap_or_else(|| (*self.fallback.lock().unwrap())())
+    }
+}
+
+/// Pushes nothing, resumes the pull where the last answer ended, counts pulled rows as applied
+/// and keeps every failure it was told of. No I/O, so paused time only moves on the driver's
+/// own timers.
+#[derive(Default)]
+struct FakeLedger {
+    pulled_through: Mutex<i64>,
+    failures: Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait]
+impl ExchangeLedger for FakeLedger {
+    type Round = MemoryExchangeRequest;
+
+    fn request(round: &MemoryExchangeRequest) -> &MemoryExchangeRequest {
+        round
+    }
+
+    async fn prepare(&self, _holder: &str) -> Result<MemoryExchangeRequest, RequestFailure> {
+        Ok(MemoryExchangeRequest {
+            from_machine_id: "mach-standby".into(),
+            pushed: Vec::new(),
+            pull_since: *self.pulled_through.lock().unwrap(),
+            limit: None,
+        })
+    }
+
+    async fn complete(
+        &self,
+        _round: MemoryExchangeRequest,
+        answer: MemoryExchangeResponse,
+    ) -> Result<RoundRecord, RequestFailure> {
+        *self.pulled_through.lock().unwrap() = answer.rows_through;
+        Ok(RoundRecord {
+            applied: answer.rows.len(),
+            more: answer.more,
+        })
+    }
+
+    async fn fail(&self, holder: &str, error: &str) {
+        self.failures
+            .lock()
+            .unwrap()
+            .push((holder.to_owned(), error.to_owned()));
+    }
+}
+
+fn row(id: &str, revision: i64, origin: &str) -> SyncedMemory {
+    SyncedMemory {
+        memory_id: id.into(),
+        scope: MemoryScope::AllProjects,
+        project_binding: None,
+        thread_id: None,
+        content: format!("memory {id}"),
+        origin_host_id: origin.into(),
+        edited_by_user: true,
+        deleted: false,
+        revision,
+        content_sha256: String::new(),
+        updated_at: "2026-12-16T00:00:00Z".into(),
+    }
+}
+
+fn page(rows: usize, rows_through: i64, more: bool) -> Result<Value, RequestFailure> {
+    Ok(serde_json::to_value(MemoryExchangeResponse {
+        applied: 0,
+        skipped: 0,
+        rejected_secrets: 0,
+        rows: (0..rows)
+            .map(|index| {
+                row(
+                    &format!("mem-{rows_through}-{index}"),
+                    rows_through,
+                    "mach-holder",
+                )
+            })
+            .collect(),
+        rows_through,
+        more,
+    })
+    .unwrap())
+}
+
+fn unreachable() -> Result<Value, RequestFailure> {
+    Err(RequestFailure::new(
+        "UNAVAILABLE",
+        "the holder is unreachable",
+    ))
+}
+
+fn outdated() -> Result<Value, RequestFailure> {
+    Err(RequestFailure::new(
+        ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED,
+        "the holder predates supervisorMemorySyncV1",
+    ))
+}
+
+struct Harness {
+    channel: Arc<FakeChannel>,
+    ledger: Arc<FakeLedger>,
+    paired: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+    status: Arc<Mutex<SyncStatus>>,
+    sent: mpsc::UnboundedReceiver<(Instant, MemoryExchangeRequest)>,
+    applied: mpsc::UnboundedReceiver<usize>,
+    start: Instant,
+}
+
+impl Harness {
+    fn new(holder: Option<&str>, paired: bool, fallback: Answer) -> (Self, Driver<FakeLedger>) {
+        let (sent_tx, sent) = mpsc::unbounded_channel();
+        let (applied_tx, applied) = mpsc::unbounded_channel();
+        let channel = Arc::new(FakeChannel {
+            holder: Mutex::new(holder.map(str::to_owned)),
+            script: Mutex::default(),
+            fallback: Mutex::new(fallback),
+            sent: sent_tx,
+        });
+        let ledger = Arc::new(FakeLedger::default());
+        let paired = Arc::new(AtomicBool::new(paired));
+        let wake = Arc::new(Notify::new());
+        let status = Arc::new(Mutex::new(SyncStatus::default()));
+        let link = Arc::clone(&paired);
+        let driver = Driver {
+            channel: channel.clone(),
+            ledger: Arc::clone(&ledger),
+            paired: Box::new(move || link.load(Ordering::SeqCst)),
+            on_applied: Box::new(move |count| applied_tx.send(count).unwrap()),
+            wake: Arc::clone(&wake),
+            status: Arc::clone(&status),
+        };
+        let harness = Self {
+            channel,
+            ledger,
+            paired,
+            wake,
+            status,
+            sent,
+            applied,
+            start: Instant::now(),
+        };
+        (harness, driver)
+    }
+
+    fn spawn(holder: Option<&str>, paired: bool, fallback: Answer) -> Self {
+        let (harness, driver) = Self::new(holder, paired, fallback);
+        tokio::spawn(driver.run());
+        harness
+    }
+
+    /// The next round the holder received, within a bounded (virtual) wait.
+    async fn next_round(&mut self) -> (Duration, MemoryExchangeRequest) {
+        let (at, request) = tokio::time::timeout(Duration::from_secs(600), self.sent.recv())
+            .await
+            .expect("a round within 600 s")
+            .expect("driver alive");
+        (at - self.start, request)
+    }
+
+    fn set_holder(&self, holder: Option<&str>) {
+        *self.channel.holder.lock().unwrap() = holder.map(str::to_owned);
+    }
+
+    fn outdated(&self) -> Option<String> {
+        self.status.lock().unwrap().holder_outdated.clone()
+    }
+
+    fn failures(&self) -> Vec<(String, String)> {
+        self.ledger.failures.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_standby_exchanges_at_start_after_a_debounced_local_write_and_on_the_tick() {
+    let mut h = Harness::spawn(Some("mach-holder"), true, Box::new(|| page(0, 0, false)));
+
+    let (at, request) = h.next_round().await;
+    assert_eq!(
+        at,
+        Duration::ZERO,
+        "a followed holder is exchanged with at once"
+    );
+    assert_eq!(request.from_machine_id, "mach-standby");
+
+    // A burst of local writes is one round, one debounce after the first write.
+    h.wake.notify_one();
+    h.wake.notify_one();
+    let (at, _) = h.next_round().await;
+    assert_eq!(at, DEBOUNCE);
+
+    let (at, _) = h.next_round().await;
+    assert_eq!(
+        at, TICK,
+        "with nothing else to do the tick runs the next round"
+    );
+    assert!(h.failures().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_rounds_back_off_from_one_second_doubling_to_thirty() {
+    let mut h = Harness::spawn(Some("mach-holder"), true, Box::new(unreachable));
+
+    let mut times = Vec::new();
+    for _ in 0..8 {
+        times.push(h.next_round().await.0.as_secs());
+    }
+    let gaps: Vec<u64> = times.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert_eq!(times[0], 0);
+    assert_eq!(gaps, [1, 2, 4, 8, 16, 30, 30]);
+    let failures = h.failures();
+    assert!(failures.len() >= 7, "{failures:?}");
+    assert_eq!(
+        failures[0],
+        (
+            "mach-holder".to_owned(),
+            "UNAVAILABLE: the holder is unreachable".to_owned()
+        ),
+        "each failed round is recorded against the holder"
+    );
+
+    // A local write during the backoff does not jump the queue.
+    h.wake.notify_one();
+    let (at, _) = h.next_round().await;
+    assert_eq!(at.as_secs() - times[7], 30);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_holder_never_initiates_and_a_new_holder_is_exchanged_with_at_once() {
+    let mut h = Harness::spawn(None, false, Box::new(|| page(0, 0, false)));
+
+    // Holding the lease (no holder to follow): no round through two ticks or after a write.
+    h.wake.notify_one();
+    tokio::time::sleep(TICK * 2 + WATCH).await;
+    assert!(h.sent.try_recv().is_err(), "the holder does not initiate");
+
+    let followed_at = Instant::now() - h.start;
+    h.set_holder(Some("mach-holder"));
+    let (at, _) = h.next_round().await;
+    assert!(
+        at - followed_at <= WATCH,
+        "a role change is seen within one watch"
+    );
+
+    let changed_at = Instant::now() - h.start;
+    h.set_holder(Some("mach-holder-2"));
+    let (at, _) = h.next_round().await;
+    assert!(
+        at - changed_at <= WATCH,
+        "a holder change is seen within one watch"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_link_coming_up_runs_a_round() {
+    let mut h = Harness::spawn(Some("mach-holder"), false, Box::new(|| page(0, 0, false)));
+    assert_eq!(h.next_round().await.0, Duration::ZERO);
+
+    h.paired.store(true, Ordering::SeqCst);
+    let (at, _) = h.next_round().await;
+    assert!(
+        at <= WATCH,
+        "link up is seen within one watch, not at the tick: {at:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_holder_without_the_capability_is_skipped_and_reported_once() {
+    let mut h = Harness::spawn(Some("mach-old"), true, Box::new(outdated));
+
+    assert_eq!(h.next_round().await.0, Duration::ZERO);
+    h.wake.notify_one();
+    tokio::time::sleep(TICK * 2 + WATCH).await;
+    assert!(
+        h.sent.try_recv().is_err(),
+        "no retry, tick or write round reaches a holder without supervisorMemorySyncV1"
+    );
+    assert_eq!(h.outdated().as_deref(), Some("mach-old"));
+    assert!(h.failures().is_empty(), "skipping is not a failure");
+
+    *h.channel.fallback.lock().unwrap() = Box::new(|| page(0, 0, false));
+    let changed_at = Instant::now() - h.start;
+    h.set_holder(Some("mach-new"));
+    let (at, _) = h.next_round().await;
+    assert!(at - changed_at <= WATCH);
+    assert_eq!(h.outdated(), None);
+}
+
+#[tokio::test]
+async fn one_round_pages_while_more_and_emits_memory_changed_once() {
+    let (mut h, driver) = Harness::new(Some("mach-holder"), true, Box::new(|| page(0, 9, false)));
+    h.channel.script.lock().unwrap().extend([
+        page(2, 4, true),
+        page(1, 7, true),
+        page(0, 7, false),
+    ]);
+
+    assert_eq!(driver.round("mach-holder").await.unwrap(), 3);
+    let pulls: Vec<i64> = std::iter::from_fn(|| h.sent.try_recv().ok())
+        .map(|(_, request)| request.pull_since)
+        .collect();
+    assert_eq!(
+        pulls,
+        [0, 4, 7],
+        "each page resumes where the last one ended"
+    );
+    assert_eq!(
+        h.applied.try_recv().ok(),
+        Some(3),
+        "one memoryChanged for the round"
+    );
+    assert!(h.applied.try_recv().is_err());
+
+    assert_eq!(driver.round("mach-holder").await.unwrap(), 0);
+    assert!(
+        h.applied.try_recv().is_err(),
+        "a round that applied nothing emits nothing"
+    );
+}
+
+/// Answers like [`FakeChannel`], but the holder is someone else by the time the answer is back.
+struct SwitchingChannel(Arc<FakeChannel>);
+
+#[async_trait]
+impl HolderChannel for SwitchingChannel {
+    fn holder(&self) -> Option<Holder> {
+        self.0.holder()
+    }
+
+    async fn send(&self, call: HolderCall) -> Result<Value, RequestFailure> {
+        let answer = self.0.send(call).await;
+        *self.0.holder.lock().unwrap() = Some("mach-b".into());
+        answer
+    }
+}
+
+#[tokio::test]
+async fn an_answer_from_a_holder_that_changed_in_flight_is_not_recorded() {
+    let (h, driver) = Harness::new(Some("mach-a"), true, Box::new(|| page(3, 5, false)));
+    let driver = Driver {
+        channel: Arc::new(SwitchingChannel(Arc::clone(&h.channel))),
+        ..driver
+    };
+
+    assert_eq!(driver.round("mach-a").await.unwrap(), 0);
+    assert_eq!(*h.ledger.pulled_through.lock().unwrap(), 0);
+}
+
+async fn put(store: &MemoryStore, id: &str, content: &str) -> SyncedMemory {
+    sync::put_memory(
+        store,
+        MemoryWriteInput {
+            memory_id: Some(id.into()),
+            scope: MemoryScope::AllProjects,
+            project_binding: None,
+            thread_id: None,
+            content: content.into(),
+            origin_host_id: "mach-standby".into(),
+            edited_by_user: true,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// The driver's real ledger against a real holder store: pages until caught up, never sends the
+/// holder's rows back, and a second round moves nothing.
+#[tokio::test]
+async fn the_store_ledger_converges_with_a_holder_store_in_pages() {
+    let standby = MemoryStore::in_memory().await.unwrap();
+    let holder = MemoryStore::in_memory().await.unwrap();
+    for (id, content) in [
+        ("mem-a", "likes tabs"),
+        ("mem-b", "ships fridays"),
+        ("mem-c", "rust 1.98"),
+    ] {
+        put(&standby, id, content).await;
+    }
+    sync::put_memory(
+        &holder,
+        MemoryWriteInput {
+            memory_id: Some("mem-h".into()),
+            scope: MemoryScope::AllProjects,
+            project_binding: None,
+            thread_id: None,
+            content: "deploys from omarchy".into(),
+            origin_host_id: "mach-holder".into(),
+            edited_by_user: true,
+        },
+    )
+    .await
+    .unwrap();
+    let ledger = StoreLedger::over(standby.clone(), "mach-standby", 2);
+
+    let mut pushed = Vec::new();
+    let mut applied = 0;
+    for _ in 0..10 {
+        let round = ledger.prepare("mach-holder").await.unwrap();
+        let request = StoreLedger::request(&round).clone();
+        assert!(request.pushed.len() <= 2, "one page at most");
+        pushed.extend(request.pushed.iter().map(|m| m.memory_id.clone()));
+        let answer = sync::apply_exchange(&holder, request).await.unwrap();
+        let record = ledger.complete(round, answer).await.unwrap();
+        applied += record.applied;
+        if !record.more {
+            break;
+        }
+    }
+    pushed.sort();
+    assert_eq!(
+        pushed,
+        ["mem-a", "mem-b", "mem-c"],
+        "the holder's row is never sent back"
+    );
+    assert_eq!(applied, 1, "the holder's row was merged here");
+    assert!(sync::get_memory(&standby, "mem-h").await.unwrap().is_some());
+    for id in ["mem-a", "mem-b", "mem-c"] {
+        assert!(
+            sync::get_memory(&holder, id).await.unwrap().is_some(),
+            "{id}"
+        );
+    }
+
+    let round = ledger.prepare("mach-holder").await.unwrap();
+    let request = StoreLedger::request(&round).clone();
+    assert!(request.pushed.is_empty(), "nothing left to push");
+    let answer = sync::apply_exchange(&holder, request).await.unwrap();
+    assert!(answer.rows.is_empty(), "nothing left to pull");
+    let record = ledger.complete(round, answer).await.unwrap();
+    assert_eq!(
+        record,
+        RoundRecord {
+            applied: 0,
+            more: false
+        }
+    );
+
+    ledger.fail("mach-holder", "UNAVAILABLE: gone").await;
+    let peers = sync::list_sync_peers(&standby).await.unwrap();
+    assert_eq!(peers[0].peer_machine_id, "mach-holder");
+    assert_eq!(peers[0].last_error.as_deref(), Some("UNAVAILABLE: gone"));
+}
+
+#[tokio::test]
+async fn memory_ops_answer_like_the_hub_and_stamp_this_machine() {
+    let store = MemoryStore::in_memory().await.unwrap();
+    let put = run_memory_op(
+        &store,
+        serde_json::from_value(json!({
+            "op": "putMemory",
+            "input": {"scope": "all_projects", "content": "deploys from omarchy"}
+        }))
+        .unwrap(),
+        "mach-standby",
+    )
+    .await
+    .unwrap();
+    assert!(put.wrote);
+    assert_eq!(put.value["memory"]["originHostId"], "mach-standby");
+    let id = put.value["memory"]["memoryId"].as_str().unwrap().to_owned();
+
+    let query = run_memory_op(
+        &store,
+        ChatOp::QueryMemories {
+            query: Default::default(),
+        },
+        "mach-standby",
+    )
+    .await
+    .unwrap();
+    assert!(!query.wrote);
+    assert_eq!(query.value["memories"][0]["memoryId"], id.as_str());
+
+    let forgot = run_memory_op(
+        &store,
+        ChatOp::ForgetMemory {
+            memory_id: id.clone(),
+        },
+        "mach-standby",
+    )
+    .await
+    .unwrap();
+    assert!(forgot.wrote);
+    assert_eq!(forgot.value, json!({"forgotten": true, "memoryId": id}));
+
+    let unknown = run_memory_op(
+        &store,
+        ChatOp::ForgetMemory {
+            memory_id: "mem-none".into(),
+        },
+        "mach-standby",
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(unknown.code, "NOT_FOUND");
+
+    let refused = run_memory_op(&store, ChatOp::ListHarnesses {}, "mach-standby")
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.code, "INVALID_REQUEST");
+}
+
+#[tokio::test]
+async fn a_new_generation_is_handed_this_machines_store() {
+    let store = MemoryStore::in_memory().await.unwrap();
+    put(&store, "mem-kept", "the store, not hub.sqlite").await;
+    super::super::slot_set(&STORE, Some(store));
+    let hub_pool = ferryx_hub::storage::memory().await.unwrap();
+
+    let served = on_generation_open(&hub_pool).await;
+    super::super::slot_set(&STORE, None);
+
+    assert!(sync::get_memory(&served, "mem-kept")
+        .await
+        .unwrap()
+        .is_some());
+    put(&served, "mem-new", "written through the generation").await;
+}
+
+#[tokio::test]
+async fn a_store_file_opens_owner_only_and_reopens_with_its_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("data").join(STORE_FILE);
+    let store = open_store_at(&path).await.unwrap();
+    put(&store, "mem-disk", "survives a reopen").await;
+    drop(store);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let reopened = open_store_at(&path).await.unwrap();
+    assert!(sync::get_memory(&reopened, "mem-disk")
+        .await
+        .unwrap()
+        .is_some());
+}
+
+/// Even sharing the hub directory, the staged checkpoint swap moves only `hub.sqlite*`.
+#[test]
+fn a_staged_checkpoint_swap_never_moves_the_store() {
+    let hub = tempfile::tempdir().unwrap();
+    std::fs::write(hub.path().join("hub.sqlite"), b"old hub").unwrap();
+    std::fs::write(
+        hub.path().join(ferryx_hub::checkpoint_import::INCOMING_DB),
+        b"imported hub",
+    )
+    .unwrap();
+    std::fs::write(hub.path().join(STORE_FILE), b"memory store").unwrap();
+
+    let kept = ferryx_hub::checkpoint_import::apply_staged_swap(hub.path(), 1_800_000_000).unwrap();
+
+    assert!(kept.is_some(), "the swap ran");
+    assert_eq!(
+        std::fs::read(hub.path().join("hub.sqlite")).unwrap(),
+        b"imported hub"
+    );
+    assert_eq!(
+        std::fs::read(hub.path().join(STORE_FILE)).unwrap(),
+        b"memory store"
+    );
+}

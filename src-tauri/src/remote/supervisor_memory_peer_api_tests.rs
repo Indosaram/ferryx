@@ -1,0 +1,223 @@
+use std::sync::Mutex;
+
+use axum::http::Method;
+use ferryx_hub::sync::MemoryExchangeResponse;
+use serde_json::{json, Value};
+
+use super::*;
+use crate::remote::auth::{DeviceAccessScope, DevicePermission};
+
+const ROUTE: &str = "supervisor/peer/memory-sync";
+
+/// Answers every round with `answer` and keeps the requests it was given.
+struct FakeBackend {
+    seen: Mutex<Vec<MemoryExchangeRequest>>,
+    answer: MemoryExchangeResponse,
+}
+
+impl FakeBackend {
+    fn answering(applied: usize) -> Self {
+        Self {
+            seen: Mutex::default(),
+            answer: MemoryExchangeResponse {
+                applied,
+                skipped: 0,
+                rejected_secrets: 0,
+                rows: Vec::new(),
+                rows_through: 9,
+                more: false,
+            },
+        }
+    }
+
+    fn seen(&self) -> Vec<MemoryExchangeRequest> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl MemoryBackend for FakeBackend {
+    async fn run(
+        &self,
+        op: ferryx_hub::supervisor_chat::ops::ChatOp,
+    ) -> Result<Value, RequestFailure> {
+        panic!("the exchange route ran a memory op: {}", op.name());
+    }
+
+    async fn apply_exchange(
+        &self,
+        request: MemoryExchangeRequest,
+    ) -> Result<MemoryExchangeResponse, RequestFailure> {
+        self.seen.lock().unwrap().push(request);
+        Ok(self.answer.clone())
+    }
+}
+
+fn daemon() -> (tempfile::TempDir, crate::daemon::server::DaemonServer) {
+    let root = tempfile::tempdir().unwrap();
+    let daemon = crate::daemon::server::DaemonServer::new_with_paths(
+        Some(root.path().join("data/config")),
+        Some(root.path().join("data/auth")),
+    );
+    (root, daemon)
+}
+
+/// A device issued from an account grant the account vouched was requested by `machine_id`.
+fn machine_peer_token(state: &RemoteGatewayState, machine_id: &str) -> String {
+    let pairing = format!("peer-grant-{machine_id}");
+    state
+        .auth_manager
+        .register_account_machine_capability(
+            &pairing,
+            DevicePermission::Control,
+            DeviceAccessScope::Machine,
+            None,
+            Some(machine_id.to_owned()),
+        )
+        .unwrap();
+    state
+        .auth_manager
+        .exchange_pairing_code_with_installation(&pairing, "standby", Some(machine_id))
+        .unwrap()
+        .0
+}
+
+/// A phone: a machine Control grant without the account's machine claim.
+fn phone_token(state: &RemoteGatewayState, installation_id: &str) -> String {
+    let pairing = format!("phone-grant-{installation_id}");
+    state
+        .auth_manager
+        .register_scoped_pairing_capability_with_attach(
+            &pairing,
+            DevicePermission::Control,
+            DeviceAccessScope::Machine,
+            None,
+        )
+        .unwrap();
+    state
+        .auth_manager
+        .exchange_pairing_code_with_installation(&pairing, "phone", Some(installation_id))
+        .unwrap()
+        .0
+}
+
+fn bearer(token: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+    headers
+}
+
+async fn json_body(response: Response) -> (u16, Value) {
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+fn exchange(from: &str, pull_since: i64) -> Vec<u8> {
+    json!({"fromMachineId": from, "pushed": [], "pullSince": pull_since})
+        .to_string()
+        .into_bytes()
+}
+
+#[test]
+fn the_route_is_end_to_end_only() {
+    let parts: Vec<&str> = ROUTE.split('/').collect();
+    assert!(
+        crate::remote::relay_server::E2E_ONLY_ROUTES
+            .iter()
+            .any(|&(method, route)| method == "POST" && route == parts.as_slice()),
+        "{ROUTE} is in E2E_ONLY_ROUTES"
+    );
+    assert!(
+        !crate::remote::relay_server::allowed_http_route(&Method::POST, ROUTE),
+        "the relay never proxies {ROUTE} in plaintext"
+    );
+}
+
+#[tokio::test]
+async fn a_standby_serves_one_round_recorded_under_the_admitted_machine() {
+    let (_root, daemon) = daemon();
+    let state = daemon.remote_state();
+    state.agent_control_policy.set_enabled(false);
+    let token = machine_peer_token(state, "mach-standby");
+    let backend = FakeBackend::answering(2);
+
+    crate::hub_runtime::stand_by_for_test(Some(("mach-holder", "Laptop H")));
+    assert!(
+        crate::hub_runtime::standby_refusal().is_some(),
+        "on standby"
+    );
+    let response = serve_peer_memory_sync(
+        state,
+        &bearer(&token),
+        &exchange("mach-spoofed", 4),
+        &backend,
+    )
+    .await;
+    crate::hub_runtime::stand_by_for_test(None);
+
+    let (status, body) = json_body(response).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["applied"], 2);
+    assert_eq!(body["rowsThrough"], 9);
+    assert_eq!(body["more"], false);
+    let seen = backend.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].from_machine_id, "mach-standby",
+        "the round is the admitted machine's, not the one the body names"
+    );
+    assert_eq!(seen[0].pull_since, 4);
+}
+
+#[tokio::test]
+async fn a_device_that_is_not_a_machine_of_this_account_is_refused() {
+    let (_root, daemon) = daemon();
+    let state = daemon.remote_state();
+    state.agent_control_policy.set_enabled(false);
+    let token = phone_token(state, "mach-standby");
+    let backend = FakeBackend::answering(1);
+
+    let response = serve_peer_memory_sync(
+        state,
+        &bearer(&token),
+        &exchange("mach-standby", 0),
+        &backend,
+    )
+    .await;
+    let (status, body) = json_body(response).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "FORBIDDEN");
+
+    let response = serve_peer_memory_sync(
+        state,
+        &HeaderMap::new(),
+        &exchange("mach-standby", 0),
+        &backend,
+    )
+    .await;
+    assert_eq!(response.status().as_u16(), 401);
+    assert!(backend.seen().is_empty(), "nothing was exchanged");
+}
+
+#[tokio::test]
+async fn a_malformed_round_is_400_and_exchanges_nothing() {
+    let (_root, daemon) = daemon();
+    let state = daemon.remote_state();
+    let token = machine_peer_token(state, "mach-standby");
+    let backend = FakeBackend::answering(1);
+
+    for body in [
+        &b"not json"[..],
+        br#"{"pushed":[]}"#,
+        br#"{"pullSince":"x"}"#,
+    ] {
+        let response = serve_peer_memory_sync(state, &bearer(&token), body, &backend).await;
+        let (status, answer) = json_body(response).await;
+        assert_eq!(status, 400, "{answer}");
+        assert_eq!(answer["error"]["code"], "INVALID_REQUEST");
+    }
+    assert!(backend.seen().is_empty());
+}
