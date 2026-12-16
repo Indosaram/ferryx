@@ -4435,7 +4435,11 @@ mod tests {
     #[test]
     fn a_relinquished_pty_keeps_its_child_and_only_an_empty_keeper_retires() {
         let keeper = keeper();
-        let pid = keeper.spawn(request("s1")).expect("spawn").pid.expect("pid");
+        let pid = keeper
+            .spawn(request("s1"))
+            .expect("spawn")
+            .pid
+            .expect("pid");
         keeper.attach("s1", 2, 0).expect("attach");
         assert_eq!(
             keeper
@@ -4468,7 +4472,10 @@ mod tests {
         );
         keeper.retire_if_empty().expect("an empty keeper retires");
         assert_eq!(
-            keeper.spawn(request("s2")).expect_err("no spawn after RETIRE").code,
+            keeper
+                .spawn(request("s2"))
+                .expect_err("no spawn after RETIRE")
+                .code,
             KeeperErrorCode::ShuttingDown
         );
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };

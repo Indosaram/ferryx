@@ -429,15 +429,17 @@ pub fn retirement_paths(
     isolated_runtime: bool,
     env: &dyn Fn(&str) -> Option<OsString>,
 ) -> Option<(PathBuf, PathBuf)> {
-    let explicit = |key: &str| env(key).filter(|value| !value.is_empty()).map(PathBuf::from);
+    let explicit = |key: &str| {
+        env(key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
     if dev_runtime || isolated_runtime {
         return Some((explicit(PLIST_PATH_ENV)?, explicit(INSTALL_ROOT_ENV)?));
     }
     let service = keeper_service_for(false, false, env).ok()?;
-    let root = default_keeper_install_root_for(
-        env(INSTALL_ROOT_ENV).as_deref(),
-        env("HOME").as_deref(),
-    )?;
+    let root =
+        default_keeper_install_root_for(env(INSTALL_ROOT_ENV).as_deref(), env("HOME").as_deref())?;
     Some((service.plist_path, root))
 }
 
@@ -477,7 +479,6 @@ pub fn remove_retired_keeper(
     }
     Ok(removed)
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -786,7 +787,10 @@ mod tests {
     #[test]
     fn a_retired_keepers_plist_and_generations_are_deleted_and_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
-        let plist = dir.path().join("LaunchAgents").join(format!("{PLIST_LABEL}.plist"));
+        let plist = dir
+            .path()
+            .join("LaunchAgents")
+            .join(format!("{PLIST_LABEL}.plist"));
         fs::create_dir_all(plist.parent().unwrap()).unwrap();
         fs::write(&plist, "<plist/>").unwrap();
         let root = dir.path().join("keeper");
@@ -816,7 +820,9 @@ mod tests {
             retirement_paths(false, false, &env_of(&home)).expect("a production runtime");
         assert_eq!(
             plist,
-            PathBuf::from(format!("/Users/someone/Library/LaunchAgents/{PLIST_LABEL}.plist"))
+            PathBuf::from(format!(
+                "/Users/someone/Library/LaunchAgents/{PLIST_LABEL}.plist"
+            ))
         );
         assert_eq!(root, PathBuf::from("/Users/someone/.ferryx/keeper"));
         for (dev, isolated) in [(true, false), (false, true)] {

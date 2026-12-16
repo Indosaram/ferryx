@@ -351,7 +351,11 @@ fn relinquished_sessions_outlive_a_retired_keeper() {
     for id in ids {
         keeper.spawn(
             id,
-            vec!["/bin/sh".into(), "-c".into(), "printf READY; exec cat".into()],
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf READY; exec cat".into(),
+            ],
             json!({}),
         );
         keeper.await_output(id, 0, b"READY");
@@ -372,7 +376,10 @@ fn relinquished_sessions_outlive_a_retired_keeper() {
 
     let socket = keeper.socket();
     let mut daemon = HandoffClient::connect(&socket).expect("connect");
-    assert!(daemon.supports_retire(), "the keeper advertises keeper-retire-v1");
+    assert!(
+        daemon.supports_retire(),
+        "the keeper advertises keeper-retire-v1"
+    );
     let mut masters = Vec::new();
     for id in ids {
         let pty = daemon.acquire(id, 2).expect("acquire");

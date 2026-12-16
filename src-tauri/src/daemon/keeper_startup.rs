@@ -118,9 +118,11 @@ pub fn start_production(
         report.ownership = Some(
             store
                 .set_keeper_enabled(false)
-                .map(|_| crate::daemon::keeper_session::ActivationOutcome::Suppressed {
-                    keeper_sessions: 0,
-                })
+                .map(
+                    |_| crate::daemon::keeper_session::ActivationOutcome::Suppressed {
+                        keeper_sessions: 0,
+                    },
+                )
                 .map_err(|error| KeeperStartupError::OwnershipWriteRefused {
                     detail: error.to_string(),
                 })?,
@@ -280,7 +282,10 @@ fn retire_keeper_files() -> Option<super::keeper_launchd::RetiredKeeperFiles> {
     )?;
     match super::keeper_launchd::remove_retired_keeper(&plist, &root) {
         Ok(removed) => {
-            tracing::info!(?removed, "removed the retired keeper's plist and generations");
+            tracing::info!(
+                ?removed,
+                "removed the retired keeper's plist and generations"
+            );
             Some(removed)
         }
         Err(error) => {

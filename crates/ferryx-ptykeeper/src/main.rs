@@ -189,18 +189,16 @@ fn main() -> std::process::ExitCode {
     // `KeepAlive { SuccessfulExit = false }` leaves alone.
     let retire_socket = socket_override.as_deref().map(PathBuf::from);
     let retire_endpoint = endpoint.clone();
-    let state = Arc::new(
-        ServerState::new(keeper, uid).with_retire_hook(move || {
-            match &retire_socket {
-                Some(path) => {
-                    let _ = fs::remove_file(path);
-                }
-                None => retire_endpoint.clear_socket(),
+    let state = Arc::new(ServerState::new(keeper, uid).with_retire_hook(move || {
+        match &retire_socket {
+            Some(path) => {
+                let _ = fs::remove_file(path);
             }
-            eprintln!("ferryx-ptykeeper: retired with no sessions left; exiting");
-            std::process::exit(0);
-        }),
-    );
+            None => retire_endpoint.clear_socket(),
+        }
+        eprintln!("ferryx-ptykeeper: retired with no sessions left; exiting");
+        std::process::exit(0);
+    }));
 
     let outcome = server::serve(listener, state, endpoint.clone());
     // The socket goes before the lock so a successor can bind. An overridden socket is removed by

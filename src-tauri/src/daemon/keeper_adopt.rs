@@ -108,7 +108,14 @@ pub fn adopt_and_retire(
     let mut fence = KeeperClient::connect(runtime_dir)
         .map_err(|error| format!("keeper connection failed: {error}"))?;
     for view in sessions {
-        match adopt_one(service, &mut fence, &mut handoff, adoption.keeper_pid, view, store) {
+        match adopt_one(
+            service,
+            &mut fence,
+            &mut handoff,
+            adoption.keeper_pid,
+            view,
+            store,
+        ) {
             Ok(()) => adoption.adopted.push(view.session_id.clone()),
             Err(reason) => {
                 tracing::warn!(
@@ -302,7 +309,9 @@ mod tests {
             let socket = KeeperClient::socket_path(dir.path());
             let keeper = Arc::new(
                 ferryx_ptykeeper::server::ServerState::new(
-                    Arc::new(ferryx_ptykeeper::keeper::Keeper::with_default_budget("9.9.9")),
+                    Arc::new(ferryx_ptykeeper::keeper::Keeper::with_default_budget(
+                        "9.9.9",
+                    )),
                     uid,
                 )
                 .with_retire_hook(move || {
@@ -475,9 +484,15 @@ mod tests {
         assert_eq!(adoption.kept.len(), 1, "{adoption:?}");
         assert_eq!(adoption.kept[0].0, "taken");
         assert!(!adoption.retired);
-        let report = adoption.partial_report().expect("a partial adoption is reported");
+        let report = adoption
+            .partial_report()
+            .expect("a partial adoption is reported");
         assert!(report.starts_with(KEEPER_ADOPT_PARTIAL), "{report}");
-        assert_eq!(keeper.retired.load(Ordering::SeqCst), 0, "RETIRE is never sent");
+        assert_eq!(
+            keeper.retired.load(Ordering::SeqCst),
+            0,
+            "RETIRE is never sent"
+        );
         assert!(KeeperClient::socket_path(keeper.dir.path()).exists());
         assert!(
             keeper.owns("taken"),
@@ -506,7 +521,10 @@ mod tests {
         .await
         .unwrap()
         .expect("the keeper answers");
-        assert!(adoption.retired && adoption.adopted.is_empty(), "{adoption:?}");
+        assert!(
+            adoption.retired && adoption.adopted.is_empty(),
+            "{adoption:?}"
+        );
         assert_eq!(keeper.retired.load(Ordering::SeqCst), 1);
     }
 
@@ -517,6 +535,9 @@ mod tests {
         let store = OwnershipStore::in_runtime_dir(dir.path());
         let error =
             adopt_and_retire(&service, dir.path(), &[], &store).expect_err("nothing answers");
-        assert!(error.contains("keeper handoff connection failed"), "{error}");
+        assert!(
+            error.contains("keeper handoff connection failed"),
+            "{error}"
+        );
     }
 }
