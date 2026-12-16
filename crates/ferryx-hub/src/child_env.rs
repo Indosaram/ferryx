@@ -55,6 +55,64 @@ pub fn init() -> &'static OsString {
     })
 }
 
+/// Kills a spawned child's whole process tree when dropped while armed.
+///
+/// A program the hub starts often runs the real work as its own child: `sh -c` runs a job, and a
+/// Windows `.cmd`/`.bat` shim runs cmd.exe, which starts node. `kill_on_drop` kills only the
+/// direct child, so the grandchild would outlive a timeout or a cancelled caller. On unix the
+/// child must be spawned with `process_group(0)` and dropping the guard kills that group; on
+/// Windows it runs `taskkill /T /F` on the child's pid, which walks its descendants, so the guard
+/// must drop before the `Child` while the root is still alive. A child that exits on its own
+/// disarms the guard, so work it deliberately backgrounds keeps running.
+pub(crate) struct ProcessTree {
+    pid: Option<u32>,
+    armed: bool,
+}
+
+impl ProcessTree {
+    pub(crate) fn arm(child: &tokio::process::Child) -> Self {
+        Self {
+            pid: child.id(),
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        let Some(pid) = self.pid.filter(|_| self.armed) else {
+            return;
+        };
+        #[cfg(unix)]
+        if let Some(pgid) = libc::pid_t::try_from(pid).ok().filter(|&pgid| pgid > 0) {
+            // SAFETY: `process_group(0)` made the child a group leader, so its pid is the group
+            // id; a positive pgid targets only that group.
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            // Waited for, so the tree is gone before the caller's `kill_on_drop` ends its root.
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = pid;
+    }
+}
+
 /// PATH given to hub child processes.
 pub fn child_path() -> &'static OsStr {
     init().as_os_str()

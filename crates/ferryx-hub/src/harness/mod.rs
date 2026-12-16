@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use crate::error::{HubError, Result};
@@ -603,7 +603,13 @@ pub async fn execute_turn(
             "harness '{harness_id}' is disabled"
         )));
     }
-    let view = profile.to_view();
+    // `to_view` looks the command up on PATH: filesystem work, off the async workers.
+    let (profile, view) = tokio::task::spawn_blocking(move || {
+        let view = profile.to_view();
+        (profile, view)
+    })
+    .await
+    .map_err(|error| HubError::message(format!("harness view: {error}")))?;
     let effective_model = req
         .model_override
         .clone()
@@ -668,7 +674,15 @@ async fn execute_cli_subprocess(
 ) -> Result<(String, i32)> {
     // A bare name is spawned as the file discovery found (`claude.cmd` on Windows): `Command`
     // alone looks only for `.exe`, so an npm shim shown as installed would fail to start.
-    let program = discovery::spawn_program(&profile.command);
+    // The PATH/PATHEXT search and the workspace check touch the filesystem: off the async workers.
+    let command = profile.command.clone();
+    let workspace = req.workspace_path.clone();
+    let (program, workspace_dir) = tokio::task::spawn_blocking(move || {
+        let workspace_dir = workspace.filter(|ws| Path::new(ws).is_dir());
+        (discovery::spawn_program(&command), workspace_dir)
+    })
+    .await
+    .map_err(|error| HubError::message(format!("resolve harness program: {error}")))?;
     let (resolved_args, prompt_on_stdin) = render_args(
         &profile.args,
         &req.prompt,
@@ -678,8 +692,11 @@ async fn execute_cli_subprocess(
     );
 
     let mut cmd = Command::new(&program);
+    // A turn abandoned by its task (timeout, generation end) never leaves the CLI running: the
+    // `ProcessTree` guard below kills its whole tree, `kill_on_drop` the direct child.
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.args(&resolved_args)
-        // A turn abandoned by its task (timeout, generation end) never leaves the CLI running.
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -693,11 +710,8 @@ async fn execute_cli_subprocess(
     if let Some(ctx) = req.system_context.as_deref() {
         cmd.env("FERRYX_SUPERVISOR_SYSTEM_CONTEXT", ctx);
     }
-    if let Some(ws) = req.workspace_path.as_deref() {
-        let ws_path = Path::new(ws);
-        if ws_path.is_dir() {
-            cmd.current_dir(ws_path);
-        }
+    if let Some(ws) = workspace_dir {
+        cmd.current_dir(ws);
     }
     // Local-only BYOK pass-through: reads from the executing host's env and never persists/echoes.
     if let Some(env_name) = byok_env_var {
@@ -712,16 +726,27 @@ async fn execute_cli_subprocess(
         .spawn()
         .map_err(|e| HubError::message(format!("spawn harness '{}': {e}", profile.command)))?;
 
-    if prompt_on_stdin {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(req.prompt.as_bytes()).await;
-            let _ = stdin.shutdown().await;
-        }
-    } else {
-        drop(child.stdin.take());
-    }
-
-    let output = tokio::time::timeout(req.timeout, child.wait_with_output())
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    // Declared after `child`, so it drops first: on a timeout or a dropped caller the tree is
+    // killed while its root is still alive.
+    let mut tree = crate::child_env::ProcessTree::arm(&child);
+    let prompt = prompt_on_stdin.then_some(req.prompt.as_bytes());
+    // The prompt is written inside the turn's timeout: a CLI that never reads stdin cannot hang
+    // the turn on a full pipe.
+    let turn = async {
+        let feed = async move {
+            if let (Some(mut stdin), Some(prompt)) = (stdin, prompt) {
+                let _ = stdin.write_all(prompt).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let (status, stdout, stderr, ()) =
+            tokio::join!(child.wait(), read_pipe(stdout), read_pipe(stderr), feed);
+        Ok::<_, std::io::Error>((status?, stdout?, stderr?))
+    };
+    let (status, stdout, stderr) = tokio::time::timeout(req.timeout, turn)
         .await
         .map_err(|_| {
             HubError::message(format!(
@@ -731,11 +756,13 @@ async fn execute_cli_subprocess(
             ))
         })?
         .map_err(|e| HubError::message(format!("wait harness '{}': {e}", profile.id)))?;
+    // The CLI finished on its own terms; work it deliberately backgrounded keeps running.
+    tree.disarm();
 
-    let code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    if !output.status.success() {
+    let code = status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&stderr).trim().to_owned();
+    if !status.success() {
         return Err(HubError::message(format!(
             "harness '{}' exited with {code}: {}",
             profile.id,
@@ -743,6 +770,15 @@ async fn execute_cli_subprocess(
         )));
     }
     Ok((stdout, code))
+}
+
+/// Everything a child's output pipe carries until it closes; an absent pipe is empty.
+async fn read_pipe(pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut bytes).await?;
+    }
+    Ok(bytes)
 }
 
 /// The harness arguments with `{prompt}`, `{model}` and `{workspace}` filled in, and whether the
@@ -925,6 +961,85 @@ mod tests {
             Some(stamps[0].clone())
         );
         assert_eq!(get_runtime_stamp(&pool, "stamp-none").await.unwrap(), None);
+    }
+
+    /// A timed-out turn kills the harness's whole process tree: `sh -c` backgrounds a grandchild
+    /// that `kill_on_drop` alone (it ends only `sh`) would leave running. The script never reads
+    /// its stdin, so the prompt write must not hold the turn past its timeout either.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_turn_kills_the_harness_grandchild() {
+        let pidfile = std::env::temp_dir().join(format!(
+            "ferryx-harness-grandchild-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let profile = HarnessProfile {
+            id: "tree".into(),
+            name: "Tree".into(),
+            kind: HarnessKind::Custom,
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "sleep 300 & echo $! > \"$0\"; wait".into(),
+                pidfile.to_string_lossy().into_owned(),
+            ],
+            default_model: None,
+            byok_provider: None,
+            byok_env_var: None,
+            permission_mode: PermissionMode::Supervised,
+            enabled: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let req = HarnessTurnRequest {
+            thread_id: "thread-tree".into(),
+            turn_id: "turn-tree".into(),
+            // Larger than a pipe buffer: written outside the timeout, it would block forever.
+            prompt: "x".repeat(1024 * 1024),
+            system_context: None,
+            model_override: None,
+            permission_override: None,
+            workspace_path: None,
+            host_id: "mac-studio".into(),
+            timeout: Duration::from_secs(3),
+        };
+        let turn = execute_cli_subprocess(&profile, &req, None, PermissionMode::Supervised, None);
+        let outcome = tokio::time::timeout(Duration::from_secs(30), turn)
+            .await
+            .expect("the turn ends at its own timeout");
+        assert!(outcome.is_err(), "a turn past its timeout fails");
+
+        let pid: libc::pid_t = std::fs::read_to_string(&pidfile)
+            .expect("the harness recorded its grandchild")
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_file(&pidfile);
+        let alive = |pid: libc::pid_t| {
+            // SAFETY: signal 0 only probes whether the pid exists.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                return false;
+            }
+            // A killed grandchild stays a zombie until its new parent reaps it.
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => !stat
+                    .rsplit(')')
+                    .next()
+                    .is_some_and(|rest| rest.trim_start().starts_with('Z')),
+                Err(_) => true,
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while alive(pid) {
+            if Instant::now() > deadline {
+                // SAFETY: cleans up the grandchild this test started before failing.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                panic!("the harness grandchild {pid} outlived the timed-out turn");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[tokio::test]

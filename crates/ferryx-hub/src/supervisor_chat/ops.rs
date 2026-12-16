@@ -546,7 +546,11 @@ pub async fn run_op(
             let profile = harness::upsert_harness(pool, input)
                 .await
                 .map_err(hub_failure)?;
-            Ok(json!({ "harness": profile.to_view() }))
+            // `to_view` looks the command up on PATH: filesystem work, off the async workers.
+            let view = tokio::task::spawn_blocking(move || profile.to_view())
+                .await
+                .map_err(|error| RequestFailure::new("INTERNAL", error.to_string()))?;
+            Ok(json!({ "harness": view }))
         }
         ChatOp::DeleteHarness { harness_id } => {
             let deleted = harness::delete_harness(pool, &harness_id)
