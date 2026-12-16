@@ -209,6 +209,16 @@ pub(super) enum Expect {
     Bytes(Vec<u8>),
 }
 
+impl Expect {
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            #[cfg(test)]
+            Expect::Absent => Vec::new(),
+            Expect::Bytes(bytes) => bytes,
+        }
+    }
+}
+
 /// What a write does once the expectation holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Change {
@@ -350,11 +360,7 @@ fn write_step(
     change: Change,
 ) -> Step {
     let script = write_script(platform, file, &expect, &change);
-    let mut bytes = match expect {
-        #[cfg(test)]
-        Expect::Absent => Vec::new(),
-        Expect::Bytes(bytes) => bytes,
-    };
+    let mut bytes = expect.into_bytes();
     if let Change::Write { bytes: new, .. } = change {
         bytes.extend_from_slice(&new);
     }

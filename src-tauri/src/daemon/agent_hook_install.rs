@@ -938,7 +938,8 @@ fn strip_for(shape: HookShape) -> Option<StripShape> {
 
 /// The text an install leaves in a settings file whose current text is `existing` (`None` when
 /// the file is absent), or `None` when the file must stay as it is. The same merge
-/// [`install_hooks_into`] applies, on text, so the SSH integration can run it for a remote file.
+/// [`install_hooks_into`] applies, on text. Only the SSH legacy-install test fixture uses it.
+#[cfg(test)]
 pub(crate) fn merged_settings_text(
     shape: HookShape,
     agent: &str,

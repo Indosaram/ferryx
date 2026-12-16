@@ -15,6 +15,7 @@ pub mod account;
 pub mod agent_accounts;
 pub mod agent_control;
 pub mod agent_detect;
+pub mod agent_history;
 pub mod agent_transcript;
 pub mod attribution;
 pub mod browser;
@@ -23,11 +24,8 @@ pub mod clipboard_image;
 pub mod cloud_host;
 pub mod daemon;
 pub mod dag;
-pub mod hub_runtime;
-pub mod supervisor_checkpoint;
-pub mod supervisor_move;
-pub mod agent_history;
 pub mod host_boot;
+pub mod hub_runtime;
 pub mod ipc;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 pub mod linux_file_drop;
@@ -51,6 +49,8 @@ pub mod session;
 mod shortcut_dispatch;
 pub mod ssh;
 pub mod structured_chat;
+pub mod supervisor_checkpoint;
+pub mod supervisor_move;
 #[cfg(feature = "desktop")]
 pub mod system_file_drop;
 pub mod terminal;
@@ -62,11 +62,11 @@ pub mod tray;
 pub mod util;
 pub mod vault;
 #[cfg(feature = "desktop")]
-pub mod window_registry;
-pub mod worktree;
-#[cfg(feature = "desktop")]
 pub mod watchdog;
 pub mod webview_recovery;
+#[cfg(feature = "desktop")]
+pub mod window_registry;
+pub mod worktree;
 
 #[cfg(feature = "desktop")]
 use crate::daemon::DaemonClient;

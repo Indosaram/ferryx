@@ -795,19 +795,13 @@ mod tailscale_sync_tests {
         .await
         .unwrap();
         assert!(failed.reachable);
-        assert_eq!(
-            failed.helper,
-            Some(TargetSetupState::Unknown)
-        );
+        assert_eq!(failed.helper, Some(TargetSetupState::Unknown));
         assert!(failed.diagnostic.is_some());
         let ready =
             sync_tailscale_target_with(h, || async { Ok(env.clone()) }, |_| async { Ok(()) })
                 .await
                 .unwrap();
-        assert_eq!(
-            ready.helper,
-            Some(TargetSetupState::Installed)
-        );
+        assert_eq!(ready.helper, Some(TargetSetupState::Installed));
         assert!(ready.diagnostic.is_none());
     }
 }
@@ -2750,8 +2744,10 @@ Host dev-box
             .decode(encoded)
             .expect("base64");
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         String::from_utf16(&units).expect("utf-16")
     }

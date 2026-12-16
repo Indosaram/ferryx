@@ -1560,10 +1560,7 @@ mod shared_tests {
             let direct = prepare(agent, event, fixture(name).as_bytes(), &socket_env);
             let tcp = prepare(agent, event, fixture(name).as_bytes(), &tcp_env);
             let Some(state) = expected else {
-                assert!(
-                    direct.is_none() && tcp.is_none(),
-                    "{name} must not report"
-                );
+                assert!(direct.is_none() && tcp.is_none(), "{name} must not report");
                 continue;
             };
             let (endpoint, line) = direct.unwrap_or_else(|| panic!("{name} must report"));
