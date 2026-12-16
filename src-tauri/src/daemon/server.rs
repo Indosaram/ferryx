@@ -21,7 +21,7 @@ use crate::daemon::protocol::{store_semantics, AgentProviderSessionKey, StoreSem
 use crate::daemon::protocol::{
     AgentProviderSession, AgentStateReport, AgentStateReportLine, DaemonRemoteEvent,
     DaemonRemoteStatus, DaemonRequest, DaemonResponse, DaemonStreamMessage, HistorySegmentWire,
-    DAEMON_PROTOCOL_VERSION,
+    CLOSE_WORKSPACE_SESSIONS_FAILED, DAEMON_PROTOCOL_VERSION,
 };
 use crate::remote::auth::DevicePermission;
 use crate::remote::server::{
@@ -6611,6 +6611,7 @@ impl DaemonServer {
         capabilities.push(super::protocol::LIST_SESSION_SUMMARIES_CAPABILITY.into());
         capabilities.push(super::protocol::HANDSHAKE_FULL_CAPABILITIES_V1.into());
         capabilities.push(super::protocol::LOCAL_SPLIT_LIFECYCLE_CAPABILITY.into());
+        capabilities.push(super::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY.into());
         capabilities.push(super::control::CONTROL_CAPABILITY.into());
         capabilities
     }
@@ -9384,6 +9385,7 @@ impl DaemonServer {
                 }
                 #[cfg(not(unix))]
                 let _ = &terminal_service;
+                tokio::spawn(crate::vault::mcp_register::auto_register_on_ready());
             }));
             // Install the GUI-forwarding browser fill handler before the broker publishes
             // readiness/capabilities. The handler is a metadata-only local-socket proxy; if the GUI
@@ -9393,6 +9395,8 @@ impl DaemonServer {
             self.vault
                 .start_with_browser_fill(crate::vault::vault_home(), browser_fill_handler)
                 .await;
+            // Enrolls this vault on paired machines and keeps them in sync from here on.
+            crate::vault::auto_sync::spawn(Arc::clone(&self.vault), self.paired_hosts.clone());
         }
         // Remote mode is the other half of the same startup question (plan todo 20). A generation
         // that does not end up serving the agent socket -- no local broker, or a degraded start
@@ -10637,6 +10641,14 @@ impl DaemonServer {
                         Err(error) => daemon_error(error.to_string()),
                     }
                 }
+                Ok(DaemonRequest::ListCatalogProjects) => {
+                    let service = Arc::clone(&self.session_service.workspace_service);
+                    match crate::ipc::run_blocking(move || Ok(service.catalog())).await {
+                        Ok(Ok(catalog)) => DaemonResponse::CatalogProjectsOk { projects: catalog.projects() },
+                        Ok(Err(error)) => daemon_error(error),
+                        Err(error) => daemon_error(error.to_string()),
+                    }
+                }
                 Ok(DaemonRequest::SyncDesktopSidebar { model }) => {
                     let service = Arc::clone(&self.session_service.workspace_service);
                     match crate::ipc::run_blocking(move || Ok(service.sync_desktop_sidebar(model))).await {
@@ -10665,6 +10677,16 @@ impl DaemonServer {
                     match self.handle_unregister_workspace(&workspace_id).await {
                         Ok(()) => DaemonResponse::UnregisterWorkspaceOk,
                         Err(e) => daemon_error(e),
+                    }
+                }
+                Ok(DaemonRequest::CloseWorkspaceSessions { workspace_id }) => {
+                    match self.handle_close_workspace_sessions(&workspace_id).await {
+                        Ok(()) => DaemonResponse::CloseWorkspaceSessionsOk,
+                        Err(message) => DaemonResponse::Error {
+                            message,
+                            code: Some(CLOSE_WORKSPACE_SESSIONS_FAILED.into()),
+                            details: None,
+                        },
                     }
                 }
                 // A long-poll holds no retirement guard (it parks up to 25 s) and asks the
@@ -17428,6 +17450,56 @@ mod tests {
             .handle_unregister_workspace("ws-revoke")
             .await
             .expect("unregister of an unknown workspace is a no-op success");
+    }
+
+    #[tokio::test]
+    async fn test_server_close_workspace_sessions_keeps_the_catalog_row() {
+        let server = Arc::new(DaemonServer::new());
+        let repo = init_test_git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        server
+            .handle_register_workspace("ws-removed", repo_path)
+            .unwrap();
+        server
+            .handle_register_workspace("ws-kept", repo_path)
+            .unwrap();
+        let options = || crate::daemon::session_service::SpawnOptions {
+            worktree: None,
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            shell: None,
+        };
+        let removed = server
+            .handle_spawn("req-close-removed", "ws-removed", options(), None)
+            .await
+            .expect("spawn in the removed workspace");
+        let kept = server
+            .handle_spawn("req-close-kept", "ws-kept", options(), None)
+            .await
+            .expect("spawn in the kept workspace");
+
+        server
+            .handle_close_workspace_sessions("ws-removed")
+            .await
+            .expect("closing the sessions of a workspace succeeds");
+        let sessions = server.terminal_service().list_sessions();
+        assert!(!sessions.contains(&removed), "{sessions:?}");
+        assert!(sessions.contains(&kept), "{sessions:?}");
+        // The catalog row and the registry binding stay: only the sessions ended.
+        assert!(server.workspace_registry.contains("ws-removed"));
+        let catalog = server.session_service.workspace_service.catalog().unwrap();
+        assert!(catalog.workspaces.contains_key("ws-removed"));
+        server
+            .handle_close_workspace_sessions("ws-removed")
+            .await
+            .expect("closing again is a no-op success");
+
+        server
+            .terminal_service()
+            .close_session(&kept)
+            .await
+            .expect("close the kept session");
     }
 
     #[tokio::test]

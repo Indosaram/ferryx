@@ -143,7 +143,7 @@ const CORE_ENTRIES = {
   // Chat is a core entry point: SettingsDialog renders it outside the advanced gate, right after
   // Keyboard Shortcuts. It holds the pane chat preferences (tool-call visibility, announcement
   // level) that every chat pane reads, so it must be reachable on a fresh install.
-  settingsSections: ["General", "Appearance", "Terminal", "Keyboard Shortcuts", "Chat", "Agents", "Permissions", "Voice", "Remote"],
+  settingsSections: ["General", "Appearance", "Terminal", "Keyboard Shortcuts", "Chat", "Agents", "Vault", "Permissions", "Voice", "Remote"],
   newBrowserTab: false,
   dagBadge: false,
 };
@@ -158,6 +158,7 @@ const ALL_ENTRIES = {
     "Keyboard Shortcuts",
     "Chat",
     "Agents",
+    "Vault",
     "Browser",
     "Notifications",
     "Permissions",

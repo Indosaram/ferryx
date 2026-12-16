@@ -1,5 +1,5 @@
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
-import { getMigratedItem, PROJECTS_STORAGE_KEY } from "./storageKeys";
+import { findListedProject } from "./effectiveProjects";
 import type { RegisteredProject, SpawnTerminalRequest } from "./tauri";
 import type { BranchDeletionPreview, Worktree } from "./types";
 
@@ -41,19 +41,14 @@ export function isRemoteWorkspaceId(workspaceId: string | null | undefined): boo
 
 export function resolvePairedStartup(workspaceId: string): SpawnTerminalRequest["startup"] {
   if (workspaceId.startsWith("daemon:")) {
-    try {
-      const stored: unknown = JSON.parse(getMigratedItem(PROJECTS_STORAGE_KEY) ?? "[]");
-      if (Array.isArray(stored)) {
-        const found = stored.find((p: RegisteredProject) => p?.workspaceId === workspaceId);
-        if (found?.target?.kind === "pairedDaemon" && found.remoteWorkspaceId) {
-          return {
-            kind: "pairedDaemon",
-            hostId: found.target.hostId,
-            remoteWorkspaceId: found.remoteWorkspaceId,
-          };
-        }
-      }
-    } catch {}
+    const found = findListedProject(workspaceId);
+    if (found?.target?.kind === "pairedDaemon" && found.remoteWorkspaceId) {
+      return {
+        kind: "pairedDaemon",
+        hostId: found.target.hostId,
+        remoteWorkspaceId: found.remoteWorkspaceId,
+      };
+    }
   }
   return null;
 }

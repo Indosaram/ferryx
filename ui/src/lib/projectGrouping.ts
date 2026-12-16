@@ -1,3 +1,6 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+
+import { isAccountPlaceholderWorkspaceId } from "./effectiveProjects";
 import type { RegisteredProject } from "./types";
 
 export interface ProjectGroup {
@@ -53,11 +56,31 @@ function cacheNormalizedRemote(raw: string, normalized: string | null): void {
   normalizedRemoteCache.set(raw, normalized);
 }
 
+const remoteHashCache = new Map<string, string>();
+
+/**
+ * Lowercase hex SHA-256 of the normalized git remote: the account document's `remoteHash`, which
+ * stands for the URL without carrying it.
+ */
+export function accountRemoteHash(gitRemote: string | null | undefined): string | undefined {
+  const normalized = normalizeGitRemote(gitRemote);
+  if (!normalized) return undefined;
+  let hash = remoteHashCache.get(normalized);
+  if (hash === undefined) {
+    if (remoteHashCache.size >= NORMALIZED_REMOTE_CACHE_LIMIT) remoteHashCache.clear();
+    hash = Array.from(sha256(new TextEncoder().encode(normalized)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    remoteHashCache.set(normalized, hash);
+  }
+  return hash;
+}
+
+/** The last segment of a repo root as written, either separator; undefined when it has none. */
+export function repoFolderName(repoRoot: string): string | undefined {
+  return repoRoot.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).at(-1);
+}
+
 export function getProjectFolderName(project: RegisteredProject): string {
-  const raw = project.repoRoot.replace(/[\\/]+$/, "");
-  const parts = raw.split(/[\\/]/).filter(Boolean);
-  const folder = parts.at(-1) || project.workspaceId;
-  return folder.toLowerCase();
+  return (repoFolderName(project.repoRoot) || project.workspaceId).toLowerCase();
 }
 
 export function matchesSameProject(a: RegisteredProject, b: RegisteredProject): boolean {
@@ -98,6 +121,7 @@ export function groupProjects(projects: RegisteredProject[]): ProjectGroup[] {
   const groups: ProjectGroup[] = [];
   const byWorkspace = new Map<string, ProjectGroup>();
   const byCommonDir = new Map<string, ProjectGroup>();
+  const byRemoteHash = new Map<string, ProjectGroup>();
   const byRemote = new Map<string, ProjectGroup>();
 
   const projectKeys = (project: RegisteredProject) => {
@@ -109,25 +133,33 @@ export function groupProjects(projects: RegisteredProject[]): ProjectGroup[] {
     const commonDirKey = project.gitCommonDir && ownRoot
       ? `${host}\0${normalizeGitDirectory(project.gitCommonDir)}`
       : null;
+    // The account document's hash of the normalized remote, compared before the URL: it matches
+    // across machines even for a row that knows no URL (an entry this desktop cannot open yet).
+    const remoteHashKey = ownRoot ? project.gitRemoteHash ?? accountRemoteHash(project.gitRemote) ?? null : null;
     const remoteKey = ownRoot ? normalizeGitRemote(project.gitRemote) : null;
-    return { workspaceKey, commonDirKey, remoteKey };
+    return { workspaceKey, commonDirKey, remoteHashKey, remoteKey };
   };
 
   const indexProject = (project: RegisteredProject, group: ProjectGroup) => {
-    const { workspaceKey, commonDirKey, remoteKey } = projectKeys(project);
+    const { workspaceKey, commonDirKey, remoteHashKey, remoteKey } = projectKeys(project);
     byWorkspace.set(workspaceKey, group);
     if (commonDirKey) byCommonDir.set(commonDirKey, group);
+    if (remoteHashKey) byRemoteHash.set(remoteHashKey, group);
     if (remoteKey) byRemote.set(remoteKey, group);
   };
 
   for (const project of projects) {
-    const { workspaceKey, commonDirKey, remoteKey } = projectKeys(project);
+    const { workspaceKey, commonDirKey, remoteHashKey, remoteKey } = projectKeys(project);
     const matched = new Set<ProjectGroup>();
     const gWorkspace = byWorkspace.get(workspaceKey);
     if (gWorkspace) matched.add(gWorkspace);
     if (commonDirKey) {
       const gCommon = byCommonDir.get(commonDirKey);
       if (gCommon) matched.add(gCommon);
+    }
+    if (remoteHashKey) {
+      const gRemoteHash = byRemoteHash.get(remoteHashKey);
+      if (gRemoteHash) matched.add(gRemoteHash);
     }
     if (remoteKey) {
       const gRemote = byRemote.get(remoteKey);
@@ -149,7 +181,12 @@ export function groupProjects(projects: RegisteredProject[]): ProjectGroup[] {
       }
       existing.memberProjects.push(project);
       indexProject(project, existing);
-      existing.primaryProject = existing.memberProjects.find((member) => !member.target || member.target.kind === "local")
+      // A row that only stands for an unreachable account entry never heads a group it shares
+      // with a project this desktop can open.
+      const openable = (member: RegisteredProject) => !isAccountPlaceholderWorkspaceId(member.workspaceId);
+      existing.primaryProject = existing.memberProjects.find((member) =>
+        openable(member) && (!member.target || member.target.kind === "local"))
+        ?? (openable(existing.primaryProject) ? existing.primaryProject : existing.memberProjects.find(openable))
         ?? existing.primaryProject;
       existing.groupId = existing.primaryProject.workspaceId;
     } else {

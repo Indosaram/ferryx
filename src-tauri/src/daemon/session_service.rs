@@ -4197,7 +4197,22 @@ impl DaemonSessionService {
             .await
             .map_err(|error| error.to_string())?;
         }
+        self.close_workspace_sessions_locked(workspace_id).await
+    }
 
+    /// Terminates every live session the daemon owns for a workspace and
+    /// forgets its layout, but keeps its catalog row: removing a project from
+    /// the account sidebar takes it off every machine's sidebar without
+    /// unregistering it from any daemon. Idempotent.
+    pub async fn handle_close_workspace_sessions(&self, workspace_id: &str) -> Result<(), String> {
+        let _spawn_guard = Arc::clone(&self.spawn_lock).lock_owned().await;
+        self.forget_layout(workspace_id);
+        self.close_workspace_sessions_locked(workspace_id).await
+    }
+
+    /// The session half of a workspace removal; the caller holds `spawn_lock`
+    /// so no spawn can add a session of the workspace meanwhile.
+    async fn close_workspace_sessions_locked(&self, workspace_id: &str) -> Result<(), String> {
         let owned_sessions: Vec<String> = self
             .session_metadata
             .read()

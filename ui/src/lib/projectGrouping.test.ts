@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  accountRemoteHash,
   getProjectFolderName,
   groupProjects,
   isProjectGroupActive,
@@ -247,6 +248,45 @@ describe("projectGrouping", () => {
       expect(isProjectGroupActive(orcaGroup!, "orca-lite")).toBe(true);
       expect(isProjectGroupActive(orcaGroup!, "ssh:maho-win-hash")).toBe(true);
       expect(isProjectGroupActive(orcaGroup!, "other-tool")).toBe(false);
+    });
+  });
+
+  describe("account remote hash", () => {
+    const remote = "git@github.com:Acme/App.git";
+
+    it("hashes every spelling of one repository to the same lowercase sha256 hex", () => {
+      const hash = accountRemoteHash(remote);
+      expect(hash).toMatch(/^[0-9a-f]{64}$/);
+      expect(accountRemoteHash("https://github.com/acme/app")).toBe(hash);
+      expect(accountRemoteHash("/srv/app")).toBeUndefined();
+    });
+
+    it("groups an account entry that knows only the hash with the local checkout of that remote", () => {
+      const placeholder: RegisteredProject = {
+        workspaceId: "account:m-a/app", repoRoot: "", gitRoot: null, gitRemoteHash: accountRemoteHash(remote),
+      };
+      const local: RegisteredProject = { workspaceId: "app", repoRoot: "/repo/app", gitRoot: "/repo/app", gitRemote: remote };
+
+      const groups = groupProjects([placeholder, local]);
+
+      expect(groups).toHaveLength(1);
+      // The row this desktop can open heads the group, even though the entry came first.
+      expect(groups[0].groupId).toBe("app");
+      expect(groups[0].memberProjects).toEqual([placeholder, local]);
+    });
+
+    it("compares the document hash before the remote URL", () => {
+      const hash = accountRemoteHash(remote)!;
+      const fromDocument: RegisteredProject = {
+        workspaceId: "daemon:app", repoRoot: "/srv/app", gitRoot: "/srv/app", gitRemoteHash: hash,
+        target: { kind: "pairedDaemon", hostId: "studio" }, remoteWorkspaceId: "app",
+      };
+      const mirror: RegisteredProject = {
+        workspaceId: "mirror", repoRoot: "/repo/mirror", gitRoot: "/repo/mirror",
+        gitRemote: "https://mirror.example.com/acme/app.git", gitRemoteHash: hash,
+      };
+
+      expect(groupProjects([fromDocument, mirror])).toHaveLength(1);
     });
   });
 });

@@ -6,6 +6,7 @@ import {
   CreditCard,
   Globe,
   Keyboard,
+  KeyRound,
   MessageSquare,
   Mic,
   Palette,
@@ -35,6 +36,7 @@ import { RemoteSection } from "./settings/RemoteSection";
 import type { MachineProjectTarget, RemoteContext } from "../lib/machineNavigation";
 import { ShortcutsSection } from "./settings/ShortcutsSection";
 import { TerminalSection } from "./settings/TerminalSection";
+import { VaultSection } from "./settings/VaultSection";
 import type { SectionId } from "./settings/types";
 
 export type SettingsDialogProps = {
@@ -67,6 +69,7 @@ const VALID_SECTIONS: readonly SectionId[] = [
   "shortcuts",
   "chat",
   "agents",
+  "vault",
   "browser",
   "notifications",
   "remote",
@@ -203,6 +206,7 @@ function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenM
             <NavButton active={section === "shortcuts"} icon={<Keyboard />} label="Keyboard Shortcuts" onClick={() => setSection("shortcuts")} />
             <NavButton active={section === "chat"} icon={<MessageSquare />} label="Chat" onClick={() => setSection("chat")} />
             <NavButton active={section === "agents"} icon={<Bot />} label="Agents" onClick={() => setSection("agents")} />
+            <NavButton active={section === "vault"} icon={<KeyRound />} label="Vault" onClick={() => setSection("vault")} />
             {advancedFeatures ? (
               <>
                 <NavButton active={section === "browser"} icon={<Globe />} label="Browser" onClick={() => setSection("browser")} />
@@ -274,6 +278,7 @@ function SettingsDialogBody({ onClose, initialSection, onOpenSshProject, onOpenM
               <SessionSummarySettings />
             </>
           ) : null}
+          {section === "vault" ? <VaultSection /> : null}
           {section === "browser" ? <BrowserSection /> : null}
           {section === "notifications" ? <NotificationsSection /> : null}
           {section === "permissions" ? <PermissionsSection /> : null}
@@ -334,5 +339,6 @@ export { TerminalSection, TerminalSection as TerminalSettings } from "./settings
 export { ShortcutsSection, ShortcutsSection as ShortcutSettings } from "./settings/ShortcutsSection";
 export { AgentsSection, AgentsSection as AgentsSettings } from "./settings/AgentsSection";
 export { BrowserSection, BrowserSection as BrowserSettings, BrowserSection as BrowserSettingsPanel } from "./settings/BrowserSection";
+export { VaultSection, VaultSection as VaultSettings } from "./settings/VaultSection";
 export { NotificationsSection, NotificationsSection as NotificationSettings } from "./settings/NotificationsSection";
 export { RemoteAccessSection, RemoteAccessSection as RemoteAccessSettings } from "./settings/RemoteAccessSection";

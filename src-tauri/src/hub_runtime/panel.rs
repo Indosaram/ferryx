@@ -351,7 +351,9 @@ pub(super) static PANEL_LANES: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| std::sync::RwLock::new(None));
 
 /// Publishes rows with their canonical worktree identity, PR and effective lifecycle state.
-/// `panel.prs` keeps its existing PR-list shape for desktop and phone consumers.
+/// `panel.prs` keeps its existing PR-list shape for desktop and phone consumers. The model carries
+/// `keyFormat` exactly as the lifecycle API's `read` answer does, so a client detects a holder
+/// that stores machine-qualified keys from either.
 pub fn publish_panel_lanes(model: &ferryx_hub::lanes::lifecycle::LaneLifecycleModel) {
     let changed = {
         let mut slot = PANEL_LANES
@@ -362,7 +364,9 @@ pub fn publish_panel_lanes(model: &ferryx_hub::lanes::lifecycle::LaneLifecycleMo
         changed
     };
     if changed {
-        let _ = PANEL_EVENTS.send(json!({ "type": PANEL_LANES_EVENT, "model": model }));
+        let mut wire = json!(model);
+        wire["keyFormat"] = json!(ferryx_hub::lanes::lifecycle::KEY_FORMAT);
+        let _ = PANEL_EVENTS.send(json!({ "type": PANEL_LANES_EVENT, "model": wire }));
     }
 }
 

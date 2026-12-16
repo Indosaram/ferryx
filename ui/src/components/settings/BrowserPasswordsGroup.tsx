@@ -16,39 +16,15 @@ import {
 } from "../../lib/browserVault";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { Input } from "../ui/input";
-import { SegmentedControl } from "../ui/SegmentedControl";
 import { AlertText, MicroButton, SettingsGroup } from "./primitives";
-import { VaultAuditSection } from "./vault/VaultAuditSection";
-import { VaultDevicesSection } from "./vault/VaultDevicesSection";
-import { VaultJoinDevicePanel } from "./vault/VaultJoinDevicePanel";
-import { VaultMcpSection } from "./vault/VaultMcpSection";
-import { VaultPolicySection } from "./vault/VaultPolicySection";
-import { VaultRemotePinsSection } from "./vault/VaultRemotePinsSection";
-import { VaultSecretsSection } from "./vault/VaultSecretsSection";
 
 const MIN_LENGTH = 8;
 const MAX_LENGTH = 128;
 const DEFAULT_LENGTH = 20;
 
-type PasswordsTab = "logins" | "secrets" | "remote" | "policy" | "audit" | "devices" | "mcp";
-
-const TABS: readonly { value: PasswordsTab; label: string }[] = [
-  { value: "logins", label: "Browser logins" },
-  { value: "secrets", label: "Secrets" },
-  { value: "remote", label: "Remote pins" },
-  { value: "policy", label: "Policy" },
-  { value: "audit", label: "Audit" },
-  { value: "devices", label: "Devices" },
-  { value: "mcp", label: "Agent MCP" },
-];
-
-/**
- * Lists, edits and deletes saved browser passwords, generates new ones, and manages the agent
- * vault's secrets, policy, audit trail, devices and MCP registrations.
- */
+/** Lists, edits and deletes the browser logins saved for this machine. */
 export function BrowserPasswordsGroup() {
   const [status, setStatus] = useState<VaultStatus | null>(null);
-  const [tab, setTab] = useState<PasswordsTab>("logins");
   const [items, setItems] = useState<VaultItemSummary[]>([]);
   const [query, setQuery] = useState("");
   const [revealed, setRevealed] = useState<Record<string, string>>({});
@@ -104,8 +80,7 @@ export function BrowserPasswordsGroup() {
 
   if (status === null) return null;
 
-  // A missing keyring is an environment fact, not a failure: explain it in plain words. Only the
-  // browser-login tab depends on it, so the vault tabs stay usable without one.
+  // A missing keyring is an environment fact, not a failure: explain it in plain words.
   const noKeyring =
     !status.available &&
     (!status.error || status.error === VAULT_UNAVAILABLE_CODE || status.errorCode === VAULT_UNAVAILABLE_CODE);
@@ -364,28 +339,11 @@ export function BrowserPasswordsGroup() {
 
   return (
     <SettingsGroup
-      title="Passwords & secrets"
-      description="Saved browser logins, and the agent vault's secrets, policy, audit trail and devices."
+      title="Passwords"
+      description="Logins saved by the built-in browser for this machine."
     >
       <div className="flex flex-col gap-3">
-        <SegmentedControl
-          label="Passwords and secrets"
-          value={tab}
-          onChange={setTab}
-          options={TABS.map((option) => ({ value: option.value, label: option.label }))}
-        />
-        {tab === "logins" ? (status.available ? loginsBody : unavailableNotice) : null}
-        {tab === "secrets" ? <VaultSecretsSection /> : null}
-        {tab === "remote" ? <VaultRemotePinsSection /> : null}
-        {tab === "policy" ? <VaultPolicySection /> : null}
-        {tab === "audit" ? <VaultAuditSection /> : null}
-        {tab === "devices" ? (
-          <div className="space-y-4">
-            <VaultDevicesSection />
-            <VaultJoinDevicePanel />
-          </div>
-        ) : null}
-        {tab === "mcp" ? <VaultMcpSection /> : null}
+        {status.available ? loginsBody : unavailableNotice}
       </div>
     </SettingsGroup>
   );

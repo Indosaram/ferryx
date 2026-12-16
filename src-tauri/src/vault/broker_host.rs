@@ -1253,6 +1253,25 @@ impl VaultBrokerSlot {
         self.owner_with_paired_hosts(id, op, None).await
     }
 
+    /// Enrolls a device that joined over an authenticated machine channel. Only the remote
+    /// gateway's `Control`-gated join route calls this; it is not an owner-socket method.
+    pub async fn auto_enroll_paired_device(
+        &self,
+        join: super::device_sync::VaultDeviceJoinV1,
+    ) -> super::owner_ipc::OwnerResult {
+        let broker = {
+            let guard = self.host.lock().await;
+            let host = guard.as_ref().ok_or(VaultBrokerError::Unavailable)?;
+            Arc::clone(host.broker().ok_or(VaultBrokerError::Unavailable)?)
+        };
+        let result =
+            blocking(move || super::owner_ipc::auto_enroll_paired_device(&broker, &join)).await;
+        if result.is_ok() {
+            super::auto_sync::local_change();
+        }
+        result
+    }
+
     /// Runs one presence-gated owner operation with access to the daemon's paired-host service.
     ///
     /// The paired-host service is only needed by daemon-proxied join methods; other owner

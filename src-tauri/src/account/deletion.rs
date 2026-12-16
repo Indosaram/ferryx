@@ -108,7 +108,7 @@ pub async fn delete_account(
     let request: DeleteAccountBody = parse_json(body).await?;
     let now = now_secs();
     let billing_clock = billing_now();
-    state.mutate(|store| {
+    let user_id = state.mutate(|store| {
         let user = store
             .user_for_session(&token, now)
             .cloned()
@@ -142,8 +142,10 @@ pub async fn delete_account(
             ));
         }
         purge_user(store, &user.user_id, &email);
-        Ok(())
+        Ok(user.user_id)
     })?;
+    // The sidebar row cascaded with the user; wake its parked long-polls so they end now.
+    state.close_sidebar_watch(&user_id);
     Ok(Json(DeleteAccountResponse { deleted: true }))
 }
 

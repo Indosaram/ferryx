@@ -1,14 +1,16 @@
-//! Opt-in, reversible MCP server registration for supported coding agents.
+//! Reversible MCP server registration for supported coding agents.
 //!
 //! The functions without a server argument register `ferryx-vault` ([`VAULT_SERVER`]); the
 //! `*_server` variants take any [`McpServerSpec`] (the browser registers `ferryx-browser`).
 //!
-//! Never runs by default: callers invoke [`install`], [`uninstall`], or [`uninstall_all`] only
-//! after an explicit user action. Existing config files are always backed up to
-//! `<file>.ferryx-backup-<ts>` before any write, sibling entries (such as `mahord`) are never
-//! modified, and any `ferryx-vault` entry edited by the user is neither overwritten (`NAME_TAKEN`)
-//! nor removed on uninstall.
+//! `ferryx-vault` is registered automatically once the vault broker is ready ([`auto_register`])
+//! for every installed agent the user has not opted out of; every other write follows an explicit
+//! user action ([`install`], [`uninstall`], [`uninstall_all`]). Existing config files are always
+//! backed up to `<file>.ferryx-backup-<ts>` before any write, sibling entries (such as `mahord`)
+//! are never modified, and any `ferryx-vault` entry edited by the user is neither overwritten
+//! (`NAME_TAKEN`) nor removed on uninstall.
 
+mod auto;
 mod cli_runner;
 mod formats;
 mod fs;
@@ -18,6 +20,10 @@ mod types;
 
 use std::path::{Path, PathBuf};
 
+pub use auto::{
+    auto_register, auto_register_on_ready, load_opted_out, opt_out_path, set_opted_out,
+    AutoRegisterAction, AutoRegisterOutcome, OPT_OUT_FILE,
+};
 pub use cli_runner::{CliOutput, CliRunner, NoCliRunner, SystemCliRunner};
 pub use fs::{stable_ferryx_cli_path, FERRYX_CLI_PATH_ENV};
 pub use types::{
@@ -269,10 +275,17 @@ pub fn uninstall_all_server(
 
 /// Lists registration state (`enabled`, `disabled`, or `user-modified`) for every supported agent,
 /// then one explicit `supported: false` row for every agent Ferryx knows but cannot register.
+/// Each supported row also carries whether the user opted the agent out of automatic registration.
 pub fn list_registrations(
     home_override: Option<&Path>,
 ) -> Result<Vec<AgentRegistrationStatus>, McpRegisterError> {
-    list_server_registrations(VAULT_SERVER, home_override)
+    let mut rows = list_server_registrations(VAULT_SERVER, home_override)?;
+    let opted_out = load_opted_out(&opt_out_path(home_override));
+    for row in &mut rows {
+        row.auto_opted_out =
+            McpAgent::parse(&row.agent).is_ok_and(|agent| opted_out.contains(&agent));
+    }
+    Ok(rows)
 }
 
 /// Registration state of `server` for every agent (see [`list_registrations`]).
@@ -310,6 +323,7 @@ fn inspect_agent_status(
             config_exists: false,
             error_code: None,
             error_message: None,
+            auto_opted_out: false,
         },
         Ok(Some(raw)) => match inspect_text(agent.format(), server, &raw) {
             Ok(EntryStatus::Absent) => status_ok(agent, config_path, RegistrationState::Disabled),
@@ -328,6 +342,7 @@ fn inspect_agent_status(
                 config_exists: true,
                 error_code: Some("CONFIG_UNPARSABLE".to_owned()),
                 error_message: Some(detail),
+                auto_opted_out: false,
             },
         },
         Err(error) => AgentRegistrationStatus {
@@ -339,6 +354,7 @@ fn inspect_agent_status(
             config_exists: true,
             error_code: Some(error.code().to_owned()),
             error_message: Some(error.to_string()),
+            auto_opted_out: false,
         },
     }
 }
@@ -357,5 +373,6 @@ fn status_ok(
         config_exists: true,
         error_code: None,
         error_message: None,
+        auto_opted_out: false,
     }
 }

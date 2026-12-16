@@ -9,6 +9,7 @@ export type SectionId =
   | "chat"
   | "agents"
   | "browser"
+  | "vault"
   | "notifications"
   | "remote"
   | "plan"

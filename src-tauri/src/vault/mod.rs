@@ -5,6 +5,7 @@
 //! published in the daemon runtime directory as `vault-agent.sock` (`vault-agent.port` plus
 //! `vault-agent.token` where there are no unix sockets).
 
+pub mod auto_sync;
 pub mod broker_host;
 #[cfg(feature = "desktop")]
 pub mod browser_fill_handler;

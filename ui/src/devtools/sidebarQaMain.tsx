@@ -15,6 +15,7 @@ import type { ActiveAgent, DirtyState, Worktree } from "../lib/types";
 import { sidebarParityFixture } from "../components/sidebar/sidebarParityFixture";
 import { SidebarHoverCardProvider } from "../components/sidebar/SidebarHoverCard";
 import { SidebarWorktreeRow } from "../components/sidebar/SidebarWorktreeRow";
+import type { SidebarSyncReason } from "../components/sidebar/sidebarSyncStatus";
 import { IconButton } from "../components/ui/IconButton";
 import { panelSnapshotFixture } from "../lib/supervisorPanel/fixtures";
 import "../index.css";
@@ -27,10 +28,13 @@ import "../settings-runtime.css";
 // In parity mode the active local remote-settings row shows supervisorTyping for the acting window;
 // docs keeps its long Windows host, and the nested Linux omarchy row stays working. Reload to restart that window.
 // `inbox=1` opens the Supervisor panel with the Inbox popup already showing its fixture decisions.
+// `sync=<reason>` (for example `holderUnreachable`) shows the footer's not-synced line for that reason.
 const params = new URLSearchParams(location.search);
 const parity = params.get("fixture") === "parity";
 const remoteSupv = params.get("fixture") === "remote-supv";
 const inbox = params.get("inbox") === "1";
+const syncReason = params.get("sync");
+const syncStatus = syncReason ? { reason: syncReason as SidebarSyncReason } : undefined;
 const parsedWidth = Number(params.get("width"));
 const width = Number.isFinite(parsedWidth) && parsedWidth > 0 ? Math.round(parsedWidth) : 236;
 document.documentElement.dataset.theme = params.get("theme") === "light" ? "light" : "dark";
@@ -283,6 +287,7 @@ if (root && inbox) {
         onSelectWorktree={markFixture("fixtureSelectedWorktree")}
         onCreateWorktree={markFixture("fixtureCreateWorktree")}
         onOpenSettings={() => markFixture("fixtureOpenSettings")()}
+        {...(syncStatus ? { syncStatus } : {})}
       />
     </div>,
   );

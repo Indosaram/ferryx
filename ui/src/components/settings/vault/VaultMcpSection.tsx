@@ -11,7 +11,7 @@ import {
   type VaultMcpRegistration,
 } from "../../../lib/vault";
 
-/** Whether each agent may reach the broker through its MCP registration. */
+/** The owner's override over automatic MCP registration: registered by default, and an agent turned off stays off. */
 export function VaultMcpSection() {
   const [registrations, setRegistrations] = useState<VaultMcpRegistration[]>([]);
   const [pending, setPending] = useState<string | null>(null);
@@ -63,6 +63,9 @@ export function VaultMcpSection() {
 
   return (
     <div data-testid="vault-mcp-section" className="space-y-2">
+      <p className="text-[11px] text-muted-foreground">
+        Agents are registered automatically once the vault is ready. Turning one off keeps it off.
+      </p>
       {!loaded ? (
         <div data-testid="vault-mcp-unloaded" className="text-[11px]">
           {error ? (
@@ -96,8 +99,8 @@ export function VaultMcpSection() {
                 <div className="text-muted-foreground">
                   {supported
                     ? registration.enabled
-                      ? "Can reach the vault"
-                      : "Cannot reach the vault"
+                      ? "Registered and allowed to reach the vault"
+                      : "Turned off; stays off until you turn it back on"
                     : "This agent has no MCP support"}
                 </div>
               </div>

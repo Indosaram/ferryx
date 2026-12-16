@@ -263,9 +263,6 @@ pub enum DeviceSyncError {
     /// Another device's join is already waiting for the user's decision. Replacing it would
     /// change the code under a prompt the user is already looking at.
     JoinPending,
-    /// The receiving store refused a record because its writer is not an active enrolled device
-    /// or the writer's record signature did not verify.
-    RecordUnauthenticated,
     Store,
     Audit,
 }
@@ -286,7 +283,6 @@ impl DeviceSyncError {
             Self::InvalidRecord => "INVALID_SYNC_RECORD",
             Self::NoPendingJoin => "NO_PENDING_JOIN",
             Self::JoinPending => "JOIN_PENDING",
-            Self::RecordUnauthenticated => "SYNC_RECORD_UNAUTHENTICATED",
             Self::Store => "VAULT_STORE_ERROR",
             Self::Audit => "VAULT_AUDIT_ERROR",
         }
@@ -319,6 +315,89 @@ pub struct RemovalResult {
 #[serde(rename_all = "camelCase")]
 pub struct MergeResult {
     pub written: usize,
+    /// Records the store refused because their writer is not an active device here or the
+    /// writer signature did not verify. They are left out rather than failing the batch, so one
+    /// record from a device this vault revoked cannot stop every later sync with the sender.
+    #[serde(default)]
+    pub skipped: usize,
+}
+
+/// One device row as an enrolled peer knows it. Public keys only.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IntroducedDevice {
+    pub device_id: String,
+    pub x25519_recipient: String,
+    pub ed25519_pub_b64: String,
+    pub name: String,
+    pub revoked: bool,
+}
+
+/// An enrolled device's signed view of the device registry (`vaultSyncV1` device introduction).
+///
+/// Enrollment links two devices; introduction is what turns those links into one device set, so
+/// a record written on one machine is sealed to, and accepted by, every other machine. The
+/// receiver applies it only when `sender_device_id` is an active device in its own registry and
+/// the signature verifies against that row's key, which is the same trust a sync batch needs.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VaultDeviceIntroV1 {
+    pub sender_device_id: String,
+    pub devices: Vec<IntroducedDevice>,
+    #[serde(default)]
+    pub signature_b64: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SignedIntroBody<'a> {
+    domain: &'static str,
+    sender_device_id: &'a str,
+    devices: &'a [IntroducedDevice],
+}
+
+impl VaultDeviceIntroV1 {
+    fn signed_bytes(&self) -> Result<Vec<u8>, DeviceSyncError> {
+        serde_json::to_vec(&SignedIntroBody {
+            domain: "ferryx-vault-device-intro-v1",
+            sender_device_id: &self.sender_device_id,
+            devices: &self.devices,
+        })
+        .map_err(|_| DeviceSyncError::InvalidRecord)
+    }
+
+    /// Signs the introduction with the local device key.
+    ///
+    /// # Errors
+    /// Returns [`DeviceSyncError::InvalidRecord`] when the body cannot be serialized.
+    pub fn sign(&mut self, identity: &Identity) -> Result<(), DeviceSyncError> {
+        let signature = identity.sign(&self.signed_bytes()?);
+        self.signature_b64 = BASE64.encode(signature.to_bytes());
+        Ok(())
+    }
+
+    /// Verifies the introduction against the sender's enrolled Ed25519 key.
+    ///
+    /// # Errors
+    /// Returns [`DeviceSyncError::SignatureInvalid`] for a missing, malformed or wrong signature.
+    pub fn verify(&self, ed25519_pub: &[u8; 32]) -> Result<(), DeviceSyncError> {
+        let verifying =
+            VerifyingKey::from_bytes(ed25519_pub).map_err(|_| DeviceSyncError::SignatureInvalid)?;
+        let raw = decode_b64(&self.signature_b64)?;
+        let signature =
+            Signature::from_slice(&raw).map_err(|_| DeviceSyncError::SignatureInvalid)?;
+        verifying
+            .verify(&self.signed_bytes()?, &signature)
+            .map_err(|_| DeviceSyncError::SignatureInvalid)
+    }
+}
+
+/// Result of applying an introduction: how many rows were added or revoked here.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IntroductionResult {
+    pub added: usize,
+    pub revoked: usize,
 }
 
 /// Owner inputs that belong to the broker process and never cross the wire.
