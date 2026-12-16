@@ -39,7 +39,7 @@ const EXE = process.platform === 'win32' ? '.exe' : '';
 
 function fakeBins() {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'perf-gate-test-'));
-  for (const name of ['ferryx', 'ferryx-remote-helper']) {
+  for (const name of ['ferryx', 'ferryx-ptykeeper', 'ferryx-remote-helper']) {
     writeFileSync(path.join(dir, name + EXE), '#!/bin/sh\n');
     chmodSync(path.join(dir, name + EXE), 0o755);
   }
