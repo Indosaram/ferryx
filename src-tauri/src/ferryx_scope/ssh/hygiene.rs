@@ -533,6 +533,9 @@ print "$1\n";
         /// No live helper was published for the root, so nothing was asked.
         NotQueried,
         Sessions(usize),
+        /// The reply was longer than the survey reads (`LIST_REPLY_LIMIT`); only a list of
+        /// sessions is, so the root is occupied.
+        Oversized,
         Failed(String),
     }
 
@@ -653,6 +656,9 @@ print "$1\n";
         };
         let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
         let Some(body) = bytes.get(4..4 + len) else {
+            if 4 + len > LIST_REPLY_LIMIT && bytes.len() == LIST_REPLY_LIMIT {
+                return Listing::Oversized;
+            }
             return Listing::Failed("reply frame is truncated".into());
         };
         let reply: Value = match serde_json::from_slice(body) {
@@ -714,6 +720,8 @@ print "$1\n";
                     }
                     let listing = if listing == "-" {
                         Listing::NotQueried
+                    } else if listing == "big" {
+                        Listing::Oversized
                     } else if let Some(hex) = listing.strip_prefix("ok:") {
                         parse_listing(hex)
                     } else if let Some(error) = listing.strip_prefix("err:") {
@@ -809,7 +817,9 @@ print "$1\n";
                     }
                     Some(pid) => match root.listing {
                         Listing::Sessions(0) => Decision::Retire(pid),
-                        Listing::Sessions(_) => Decision::Keep(Some(pid), OCCUPIED),
+                        Listing::Sessions(_) | Listing::Oversized => {
+                            Decision::Keep(Some(pid), OCCUPIED)
+                        }
                         Listing::NotQueried | Listing::Failed(_) => {
                             Decision::Keep(Some(pid), LIST_FAILED)
                         }
@@ -964,7 +974,7 @@ function FxCall([string]$root, [string]$op) {{
     $s.Write($hdr, 0, 4); $s.Write($body, 0, $body.Length)
     $rh = New-Object byte[] 4; FxRead $s $rh
     $len = [int64]$rh[0] * 16777216 + [int64]$rh[1] * 65536 + [int64]$rh[2] * 256 + [int64]$rh[3]
-    if ($len -gt {limit}) {{ throw 'reply lists sessions beyond the survey limit' }}
+    if ($len -gt {limit}) {{ throw 'FX_OVERSIZED' }}
     $rb = New-Object byte[] $len; FxRead $s $rb
     return ,([byte[]]($rh + $rb))
   }} finally {{ $c.Close() }}
@@ -1008,7 +1018,7 @@ if ([IO.Directory]::Exists($rd)) {{ foreach ($t in [IO.Directory]::GetDirectorie
     $id = [string]$ep.pid
     if (FxAlive ([int]$ep.pid)) {{
       try {{ $f = FxCall $root 'pty.list'; $listing = 'ok:' + (($f | ForEach-Object {{ $_.ToString('x2') }}) -join '') }}
-      catch {{ $listing = 'err:' + ($_.Exception.Message -replace '[\t\r\n]', ' ') }}
+      catch {{ if ($_.Exception.Message -ceq 'FX_OVERSIZED') {{ $listing = 'big' }} else {{ $listing = 'err:' + ($_.Exception.Message -replace '[\t\r\n]', ' ') }} }}
     }}
   }}
   FxOut ("FERRYX_DRAIN_ROOT`t" + [IO.Path]::GetFileName($t) + "`t" + [IO.Path]::GetFileName($root) + "`t" + $id + "`t" + $listing)

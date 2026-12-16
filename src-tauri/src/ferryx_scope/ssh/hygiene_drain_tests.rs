@@ -71,6 +71,21 @@ fn hygiene_drain_parse_listing_reads_empty_occupied_and_errors() {
         parse_listing(&hex(&frame(r#"{"ok":true,"data":{}}"#))),
         Listing::Failed(_)
     ));
+    // A reply longer than the survey reads (16 and 20 sessions on a live Mac) is occupied, not
+    // a helper that did not answer.
+    let mut long = 5000u32.to_be_bytes().to_vec();
+    long.resize(4096, b'x');
+    assert_eq!(parse_listing(&hex(&long)), Listing::Oversized);
+    let survey = parse_survey(
+        format!("FERRYX_DRAIN_PROC\t7\t/h/.ferryx/versions/{TAG}/bin/ferryx-remote-helper daemon --root /h/.ferryx/r/{TAG}/{D_BUSY}\nFERRYX_DRAIN_ROOT\t{TAG}\t{D_BUSY}\t7\tbig\nFERRYX_DRAIN_END\n")
+            .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(survey.roots[0].listing, Listing::Oversized);
+    assert_eq!(
+        plan(&survey, Platform::Posix).kept,
+        vec![(id(TAG, D_BUSY), OCCUPIED)]
+    );
 }
 
 #[test]
