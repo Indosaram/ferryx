@@ -488,8 +488,10 @@ pub struct MemorySyncPeer {
     pub last_error: Option<String>,
 }
 
+type PeerRow = (String, i64, i64, Option<String>, Option<String>);
+
 pub async fn list_sync_peers(store: &MemoryStore) -> Result<Vec<MemorySyncPeer>> {
-    let rows: Vec<(String, i64, i64, Option<String>, Option<String>)> = sqlx::query_as(
+    let rows: Vec<PeerRow> = sqlx::query_as(
         "SELECT peer_machine_id, pulled_through, pushed_through, last_synced_at, last_error
            FROM memory_sync_peers
           ORDER BY peer_machine_id ASC",
