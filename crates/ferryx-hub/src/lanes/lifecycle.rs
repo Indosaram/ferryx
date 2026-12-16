@@ -2082,11 +2082,17 @@ mod tests {
         let ferryx = (
             "ferryx",
             ("w:ferryx/mac", "/Users/me/code/ferryx"),
-            ("p:ferryx/C:/Users/me/code/ferryx", "C:/Users/me/code/ferryx"),
+            (
+                "p:ferryx/C:/Users/me/code/ferryx",
+                "C:/Users/me/code/ferryx",
+            ),
         );
         let qualified = (
             "mach-air~ferryx",
-            ("p:mach-air~ferryx/Users/me/code/ferryx", "/Users/me/code/ferryx"),
+            (
+                "p:mach-air~ferryx/Users/me/code/ferryx",
+                "/Users/me/code/ferryx",
+            ),
             (
                 "p:mach-win~ferryx/C:/Users/me/code/ferryx",
                 "C:/Users/me/code/ferryx",
@@ -2107,17 +2113,53 @@ mod tests {
         );
         let cases = [
             // Plain workspace, 3-part and 2-part.
-            (ferryx, "sidebar-worktree:ferryx:ferryx:/Users/me/code/ferryx", MAC),
-            (ferryx, "sidebar-worktree:ferryx:ferryx:C:/Users/me/code/ferryx", WIN),
-            (ferryx, "sidebar-worktree:ferryx:ferryx:C:\\Users\\me\\code\\ferryx", WIN),
+            (
+                ferryx,
+                "sidebar-worktree:ferryx:ferryx:/Users/me/code/ferryx",
+                MAC,
+            ),
+            (
+                ferryx,
+                "sidebar-worktree:ferryx:ferryx:C:/Users/me/code/ferryx",
+                WIN,
+            ),
+            (
+                ferryx,
+                "sidebar-worktree:ferryx:ferryx:C:\\Users\\me\\code\\ferryx",
+                WIN,
+            ),
             (ferryx, "sidebar-worktree:ferryx:/Users/me/code/ferryx", MAC),
-            (ferryx, "sidebar-worktree:ferryx:C:/Users/me/code/ferryx", WIN),
+            (
+                ferryx,
+                "sidebar-worktree:ferryx:C:/Users/me/code/ferryx",
+                WIN,
+            ),
             // `ssh:` and `daemon:` row workspaces hold a `:`.
-            (ferryx, "sidebar-worktree:ferryx:ssh:abc:/Users/me/code/ferryx", MAC),
-            (ferryx, "sidebar-worktree:ferryx:ssh:abc:C:/Users/me/code/ferryx", WIN),
-            (ferryx, "sidebar-worktree:ferryx:daemon:abc:/Users/me/code/ferryx", MAC),
-            (ferryx, "sidebar-worktree:ferryx:daemon:abc:C:/Users/me/code/ferryx", WIN),
-            (ferryx, "sidebar-worktree:ferryx:daemon:abc:C:\\Users\\me\\code\\ferryx", WIN),
+            (
+                ferryx,
+                "sidebar-worktree:ferryx:ssh:abc:/Users/me/code/ferryx",
+                MAC,
+            ),
+            (
+                ferryx,
+                "sidebar-worktree:ferryx:ssh:abc:C:/Users/me/code/ferryx",
+                WIN,
+            ),
+            (
+                ferryx,
+                "sidebar-worktree:ferryx:daemon:abc:/Users/me/code/ferryx",
+                MAC,
+            ),
+            (
+                ferryx,
+                "sidebar-worktree:ferryx:daemon:abc:C:/Users/me/code/ferryx",
+                WIN,
+            ),
+            (
+                ferryx,
+                "sidebar-worktree:ferryx:daemon:abc:C:\\Users\\me\\code\\ferryx",
+                WIN,
+            ),
             // Machine-qualified (format 2) group and rows.
             (
                 qualified,
