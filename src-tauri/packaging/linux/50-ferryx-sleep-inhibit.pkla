@@ -1,0 +1,9 @@
+# Ferryx: let members of the ferryx group keep the machine out of system sleep.
+# The same grant as 50-ferryx-sleep-inhibit.rules, for polkit older than 0.106 (which reads
+# local authority .pkla files instead of JavaScript rules).
+[Ferryx sleep inhibit]
+Identity=unix-group:ferryx
+Action=org.freedesktop.login1.inhibit-block-sleep
+ResultAny=yes
+ResultInactive=yes
+ResultActive=yes

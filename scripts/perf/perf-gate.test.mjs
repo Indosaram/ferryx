@@ -51,57 +51,56 @@ describe('parseGateArgs', () => {
   const daemon = path.join(dir, `ferryx${EXE}`);
 
   test('defaults per scenario and sibling binaries of --daemon-bin', () => {
-    const idle = parseGateArgs(['idle', '--daemon-bin', daemon, '--out', '/tmp/o'], {}, 'linux');
-    expect(idle).toMatchObject({ scenario: 'idle', sessions: 20, minutes: 10, bytesPerTick: 0, keeper: 'off', maxRegress: 5, gates: 'none', settleS: 10 });
-    expect(idle.keeperBin).toBe(path.join(dir, `ferryx-ptykeeper${EXE}`));
+    const idle = parseGateArgs(['idle', '--daemon-bin', daemon, '--out', '/tmp/o'], {});
+    expect(idle).toMatchObject({ scenario: 'idle', sessions: 20, minutes: 10, bytesPerTick: 0, maxRegress: 5, gates: 'none', settleS: 10 });
     expect(idle.helperBin).toBe(path.join(dir, `ferryx-remote-helper${EXE}`));
     expect(idle.guiBin).toBe(daemon);
-    const busy = parseGateArgs(['busy', '--daemon-bin', daemon, '--out', '/tmp/o', '--sessions', '50'], {}, 'linux');
+    const busy = parseGateArgs(['busy', '--daemon-bin', daemon, '--out', '/tmp/o', '--sessions', '50'], {});
     expect(busy.bytesPerTick).toBe(12288);
-    const helper = parseGateArgs(['helper', '--daemon-bin', daemon, '--out', '/tmp/o', '--sessions', '4', '--dag-subs', '2'], {}, 'linux');
+    const helper = parseGateArgs(['helper', '--daemon-bin', daemon, '--out', '/tmp/o', '--sessions', '4', '--dag-subs', '2'], {});
     expect(helper).toMatchObject({ ptys: 4, dagSubs: 2 });
-    const gated = parseGateArgs(['idle', '--daemon-bin', daemon, '--out', '/tmp/o', '--gates', 'is', '--compare', 'b.json', '--max-regress', '10'], {}, 'linux');
+    const gated = parseGateArgs(['idle', '--daemon-bin', daemon, '--out', '/tmp/o', '--gates', 'is', '--compare', 'b.json', '--max-regress', '10'], {});
     expect(gated).toMatchObject({ gates: 'is', compare: 'b.json', maxRegress: 10 });
   });
 
   test('--compare evaluates the Success-criteria gates unless --gates none opts out', () => {
     const base = ['idle', '--daemon-bin', daemon, '--out', '/tmp/o'];
-    expect(parseGateArgs([...base, '--compare', 'b.json'], {}, 'linux').gates).toBe('is');
-    expect(parseGateArgs([...base, '--compare', 'b.json', '--gates', 'none'], {}, 'linux').gates).toBe('none');
-    expect(parseGateArgs([...base, '--gates', 'is'], {}, 'linux').gates).toBe('is');
-    expect(parseGateArgs(base, {}, 'linux').gates).toBe('none');
-    expect(parseGateArgs([...base, '--settle-s', '0'], {}, 'linux').settleS).toBe(0);
-    expect(() => parseGateArgs([...base, '--settle-s', '-1'], {}, 'linux')).toThrow(GuardError);
+    expect(parseGateArgs([...base, '--compare', 'b.json'], {}).gates).toBe('is');
+    expect(parseGateArgs([...base, '--compare', 'b.json', '--gates', 'none'], {}).gates).toBe('none');
+    expect(parseGateArgs([...base, '--gates', 'is'], {}).gates).toBe('is');
+    expect(parseGateArgs(base, {}).gates).toBe('none');
+    expect(parseGateArgs([...base, '--settle-s', '0'], {}).settleS).toBe(0);
+    expect(() => parseGateArgs([...base, '--settle-s', '-1'], {})).toThrow(GuardError);
   });
 
   test('the measured binaries\' commit comes from --bin-git-sha or FERRYX_PERF_BIN_GIT_SHA', () => {
     const base = ['idle', '--daemon-bin', daemon, '--out', '/tmp/o'];
-    expect(parseGateArgs(base, {}, 'linux').binGitSha).toBeNull();
-    expect(parseGateArgs([...base, '--bin-git-sha', 'abc1234'], {}, 'linux').binGitSha).toBe('abc1234');
-    expect(parseGateArgs(base, { FERRYX_PERF_BIN_GIT_SHA: '2399406fd27bf809cabb3b45b08fb96d4bd6500e' }, 'linux').binGitSha).toHaveLength(40);
-    expect(() => parseGateArgs([...base, '--bin-git-sha', 'HEAD'], {}, 'linux')).toThrow(GuardError);
+    expect(parseGateArgs(base, {}).binGitSha).toBeNull();
+    expect(parseGateArgs([...base, '--bin-git-sha', 'abc1234'], {}).binGitSha).toBe('abc1234');
+    expect(parseGateArgs(base, { FERRYX_PERF_BIN_GIT_SHA: '2399406fd27bf809cabb3b45b08fb96d4bd6500e' }).binGitSha).toHaveLength(40);
+    expect(() => parseGateArgs([...base, '--bin-git-sha', 'HEAD'], {})).toThrow(GuardError);
   });
 
   test('the binaries\' source tree comes from --bin-source-dir or FERRYX_PERF_BIN_SOURCE_DIR', () => {
     const base = ['idle', '--daemon-bin', daemon, '--out', '/tmp/o'];
     const repoRoot = path.resolve(import.meta.dir, '..', '..');
-    expect(parseGateArgs(base, {}, 'linux').binSourceDir).toBe(repoRoot);
-    expect(parseGateArgs([...base, '--bin-source-dir', repoRoot + '/'], {}, 'linux').binSourceDir).toBe(repoRoot);
-    expect(parseGateArgs(base, { FERRYX_PERF_BIN_SOURCE_DIR: repoRoot }, 'linux').binSourceDir).toBe(repoRoot);
-    expect(() => parseGateArgs([...base, '--bin-source-dir', dir], {}, 'linux')).toThrow(/src-tauri\/Cargo.toml/);
+    expect(parseGateArgs(base, {}).binSourceDir).toBe(repoRoot);
+    expect(parseGateArgs([...base, '--bin-source-dir', repoRoot + '/'], {}).binSourceDir).toBe(repoRoot);
+    expect(parseGateArgs(base, { FERRYX_PERF_BIN_SOURCE_DIR: repoRoot }).binSourceDir).toBe(repoRoot);
+    expect(() => parseGateArgs([...base, '--bin-source-dir', dir], {})).toThrow(/src-tauri\/Cargo.toml/);
   });
 
   test('refuses what cannot be measured honestly', () => {
     const base = ['--daemon-bin', daemon, '--out', '/tmp/o'];
-    expect(() => parseGateArgs(['nope', ...base], {}, 'linux')).toThrow(GuardError);
-    expect(() => parseGateArgs(['idle', ...base, '--keeper', 'on'], {}, 'linux')).toThrow(/macOS-only/);
-    expect(() => parseGateArgs(['idle', ...base, '--keeper', 'on'], {}, 'darwin')).not.toThrow();
-    expect(() => parseGateArgs(['idle', ...base, '--bytes-per-tick', '10'], {}, 'linux')).toThrow(GuardError);
-    expect(() => parseGateArgs(['busy', ...base, '--bytes-per-tick', '0'], {}, 'linux')).toThrow(GuardError);
-    expect(() => parseGateArgs(['idle', '--daemon-bin', daemon], {}, 'linux')).toThrow(/--out/);
-    expect(() => parseGateArgs(['idle', ...base, '--gates', 'all'], {}, 'linux')).toThrow(GuardError);
-    expect(() => parseGateArgs(['idle', ...base, '--sessions', '1.5'], {}, 'linux')).toThrow(GuardError);
-    expect(() => parseGateArgs(['idle', '--daemon-bin', path.join(dir, 'missing'), '--out', '/tmp/o'], {}, 'linux')).toThrow(/not found/);
+    expect(() => parseGateArgs(['nope', ...base], {})).toThrow(GuardError);
+    // Every PTY is daemon-owned, so there is no keeper to run.
+    expect(() => parseGateArgs(['idle', ...base, '--keeper', 'on'], {})).toThrow(/unknown argument --keeper/);
+    expect(() => parseGateArgs(['idle', ...base, '--bytes-per-tick', '10'], {})).toThrow(GuardError);
+    expect(() => parseGateArgs(['busy', ...base, '--bytes-per-tick', '0'], {})).toThrow(GuardError);
+    expect(() => parseGateArgs(['idle', '--daemon-bin', daemon], {})).toThrow(/--out/);
+    expect(() => parseGateArgs(['idle', ...base, '--gates', 'all'], {})).toThrow(GuardError);
+    expect(() => parseGateArgs(['idle', ...base, '--sessions', '1.5'], {})).toThrow(GuardError);
+    expect(() => parseGateArgs(['idle', '--daemon-bin', path.join(dir, 'missing'), '--out', '/tmp/o'], {})).toThrow(/not found/);
   });
 
   test('without --daemon-bin the cargo debug dir is used, never PATH', () => {
@@ -317,7 +316,8 @@ describe('binary attach stream (binaryStreamV1)', () => {
 
 describe('stageSoakDaemon', () => {
   // maho-mac, base 229fbc47a binaries driven by a newer harness checkout: the keeper generation must
-  // be the version the measured daemon was built with, not this checkout's, or --keeper on is refused.
+  // be the version the measured daemon was built with, not this checkout's, or the daemon refuses the
+  // keeper (scripts/soak-pty-footprint.mjs stages it this way).
   test('names the keeper generation after the source tree the binaries were built from', () => {
     const root = mkdtempSync(path.join(os.tmpdir(), 'perf-gate-stage-'));
     try {

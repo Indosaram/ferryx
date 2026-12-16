@@ -57,7 +57,7 @@ describe("RemoteApp appearance", () => {
     vi.unstubAllGlobals();
   });
 
-  it("opens Appearance from the actual remote top bar", async () => {
+  it("opens Appearance from the phone overflow sheet", async () => {
     localStorage.setItem("ferryx_remote_token", "test-token");
     vi.stubGlobal("WebSocket", class {
       close = vi.fn();
@@ -74,7 +74,11 @@ describe("RemoteApp appearance", () => {
     }));
     render(<RemoteApp />);
     await screen.findByTestId("mobile-top-bar");
-    expect(openAppearance()).toBeInTheDocument();
+    // The phone top bar has no room for it beside its own actions; it lives under More actions.
+    expect(screen.queryByRole("button", { name: "Appearance" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    fireEvent.click(await screen.findByTestId("overflow-action-appearance"));
+    expect(await screen.findByRole("dialog", { name: "Appearance" })).toBeInTheDocument();
   });
 
   it("selects light immediately and restores it after remount from the canonical storage key", () => {

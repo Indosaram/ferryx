@@ -11,6 +11,7 @@ pub mod control;
 // Phase 3 and is reachable only through `crash_supervisor::KeeperPresence`).
 pub mod crash_supervisor;
 pub mod dag_service;
+pub(crate) mod gateway_restore;
 pub mod git_hook_install;
 pub mod git_shim_install;
 pub mod handover;

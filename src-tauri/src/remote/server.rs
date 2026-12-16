@@ -3193,6 +3193,57 @@ async fn machine_terminal_upgrade(
     Ok(([(header::CACHE_CONTROL, "no-store")], response).into_response())
 }
 
+/// D1.13: a direct-path switch redials an open terminal from the same device while its relayed
+/// socket may still hold the lease, so the occupancy check must hand the device its own lease
+/// instead of answering `CONTROL_CONFLICT`.
+#[cfg(test)]
+mod same_device_reconnect_tests {
+    use crate::daemon::session_service::DaemonSessionService;
+
+    #[test]
+    fn same_device_reconnect_takes_over_own_occupancy_lease() {
+        let mut controllers = std::collections::HashMap::new();
+        let relayed = DaemonSessionService::acquire_machine_controller_with(
+            &mut controllers,
+            "pane",
+            "phone",
+            false,
+        )
+        .expect("first attach");
+        // The relayed socket is still connected, so its lease is reserved.
+        assert!(controllers["pane"].reserved());
+        assert_eq!(
+            DaemonSessionService::machine_controller_holder(&controllers, "pane", "phone", false),
+            None
+        );
+
+        let direct = DaemonSessionService::acquire_machine_controller_with(
+            &mut controllers,
+            "pane",
+            "phone",
+            false,
+        )
+        .expect("a same-device reconnect is never CONTROL_CONFLICT");
+        assert_eq!(direct.generation, relayed.generation + 1);
+        assert!(*relayed.cancelled.borrow(), "the relayed socket is fenced");
+        assert!(!*direct.cancelled.borrow());
+        assert_eq!(controllers["pane"].device, "phone");
+
+        // Another device is still refused while the direct socket holds the pane.
+        assert_eq!(
+            DaemonSessionService::acquire_machine_controller_with(
+                &mut controllers,
+                "pane",
+                "laptop",
+                false
+            )
+            .err()
+            .as_deref(),
+            Some("CONTROL_CONFLICT")
+        );
+    }
+}
+
 #[cfg(all(test, unix))]
 #[path = "../../tests/support/machine_input_cancellation.rs"]
 pub(crate) mod machine_input_cancellation_tests;
@@ -6315,6 +6366,7 @@ fn gateway_capability_names(
         capabilities.push(super::machine_protocol::LAYOUT_SYNC_CAPABILITY);
         capabilities.push(super::repo_discovery::REPO_DISCOVERY_CAPABILITY);
         capabilities.push(super::resources_api::RESOURCE_USAGE_CAPABILITY);
+        capabilities.push(crate::ipc::worktree::COMMIT_STAGE_ALL_CAPABILITY);
         if terminal_ready {
             capabilities.push("terminalCreateV1");
             capabilities.push("terminalStreamV1");
@@ -6601,7 +6653,10 @@ async fn get_capabilities(
             "maxEdge": browser_caps.max_edge,
             "maxFps": browser_caps.max_fps,
         },
-        "limits": { "directoryEntries": 1000, "terminalSessions": 64 }
+        "limits": { "directoryEntries": 1000, "terminalSessions": 64 },
+        // Whether this host is being kept out of sleep for its remote clients, and why the OS
+        // refused when it is not (a headless Linux daemon without Ferryx's polkit rule).
+        "awake": state.activity_lease.status(),
     });
     if let Some(fields) = document.as_object_mut() {
         fields.extend(reference_chat_capability_identity(
@@ -7295,7 +7350,9 @@ async fn file_read_boundary(
 /// Serves one text file from a session's or managed worktree's root to any live paired device
 /// (View or Control, mirror or machine scope), so a phone can open the file links its chat shows.
 /// The read is jailed and text-only (`worktree_file_read`); `file_read_boundary` stays
-/// machine-only.
+/// machine-only. A Mirror device must be able to see the root: a session root must be
+/// mirror-exposed, and a worktree root needs Control permission or a mirror-exposed session
+/// running in it; anything else is answered like an unknown session.
 async fn worktree_file_read_boundary(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -7362,14 +7419,22 @@ async fn worktree_file_read_boundary(
             {
                 return Err(E::UnsupportedRemote.into());
             }
-            details.worktree_path.ok_or(E::WorktreeNotFound)?
+            let cwd = details.worktree_path.ok_or(E::WorktreeNotFound)?;
+            let roots = SessionRoots::of(&state);
+            let workspace_id = details.workspace_id;
+            crate::ipc::run_blocking(move || {
+                Ok(roots.registered_session_root(workspace_id.as_deref(), &cwd))
+            })
+            .await
+            .map_err(|_| E::Unavailable)?
+            .ok_or(E::WorktreeNotFound)?
         }
         ReadRoot::Worktree { workspace_id, slug } => {
             if workspace_runs_off_host(&workspace_id) {
                 return Err(E::UnsupportedRemote.into());
             }
             let registry = state.workspace_registry.clone();
-            crate::ipc::run_blocking(move || {
+            let resolved = crate::ipc::run_blocking(move || {
                 Ok(crate::ipc::worktree::remote_worktree_path(
                     &registry,
                     &workspace_id,
@@ -7377,8 +7442,20 @@ async fn worktree_file_read_boundary(
                 ))
             })
             .await
-            .map_err(|_| E::Unavailable)?
-            .map_err(|_| E::WorktreeNotFound)?
+            .map_err(|_| E::Unavailable)?;
+            if device.access_scope == DeviceAccessScope::Mirror
+                && device.permission != DevicePermission::Control
+            {
+                // A missing worktree and one this device cannot see get the same answer, so the
+                // route is no existence oracle for worktrees either.
+                let root = resolved.map_err(|_| E::SessionNotFound)?;
+                if !worktree_has_visible_session(&state, &device, &root).await {
+                    return Err(E::SessionNotFound.into());
+                }
+                root
+            } else {
+                resolved.map_err(|_| E::WorktreeNotFound)?
+            }
         }
     };
     let read = crate::ipc::run_blocking(move || Ok(wfr::read_in_root(&root, &req.path, req.line)));
@@ -7393,6 +7470,112 @@ async fn worktree_file_read_boundary(
         .map_err(|_| gateway_timeout())?
         .map_err(|_| E::Unavailable)??;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(file)).into_response())
+}
+
+/// Resolves the canonical directory a session's files may be read from: its bound cwd, but only
+/// when that lies inside the repository root or a registered worktree of the workspace the
+/// session belongs to. A machine session's cwd follows the agent's live process cwd, which can leave every
+/// workspace (`$HOME`, `/`), and a session with no registered workspace has no jail at all;
+/// both answer `None`. Blocks on the filesystem and `git worktree list`.
+///
+/// The workspace is looked up in the mirror registry first, then in the daemon's machine catalog
+/// (`registerProject`, `register_machine`, hub lanes), which a daemon without a desktop app is
+/// the only source of; the same fallback the terminal spawn path uses.
+#[derive(Clone)]
+struct SessionRoots {
+    registry: crate::worktree::WorkspaceRegistry,
+    machine: Option<Arc<crate::daemon::workspace_service::DaemonWorkspaceService>>,
+}
+
+impl SessionRoots {
+    fn of(state: &RemoteGatewayState) -> Self {
+        Self {
+            registry: state.workspace_registry.clone(),
+            machine: state
+                .machine_services
+                .as_ref()
+                .map(|services| Arc::clone(&services.workspaces)),
+        }
+    }
+
+    fn registered_session_root(&self, workspace_id: Option<&str>, cwd: &Path) -> Option<PathBuf> {
+        let workspace_id = workspace_id?;
+        let manager = match self.registry.manager(workspace_id) {
+            Ok(manager) => manager,
+            Err(_) => self
+                .machine
+                .as_ref()?
+                .worktree_manager(workspace_id, false)
+                .ok()?,
+        };
+        if let Ok(inside_repo) = manager.canonical_allowed_path(cwd) {
+            return Some(inside_repo);
+        }
+        // An external worktree of the same repository lives outside `repo_root`.
+        manager.resolve_registered_worktree_ancestor(cwd)?;
+        std::fs::canonicalize(cwd).ok()
+    }
+}
+
+/// Whether some session `device` can see runs in the worktree at `root` on this host, the
+/// Mirror gate of the worktree root of `worktree_file_read_boundary`. A session counts only
+/// through its [`SessionRoots::registered_session_root`], the same jail its own file reads use.
+async fn worktree_has_visible_session(
+    state: &RemoteGatewayState,
+    device: &DeviceInfo,
+    root: &Path,
+) -> bool {
+    let mut candidates = Vec::new();
+    for id in state.session_backend.list_sessions().await {
+        if crate::terminal::paired_runtime::Runtime::owns(&id) {
+            continue;
+        }
+        let Ok(details) = state.session_backend.describe_session(&id).await else {
+            continue;
+        };
+        if details
+            .workspace_id
+            .as_deref()
+            .is_some_and(workspace_runs_off_host)
+        {
+            continue;
+        }
+        if let Some(path) = details.worktree_path {
+            candidates.push((id, details.workspace_id, path));
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+    let root = root.to_path_buf();
+    let roots = SessionRoots::of(state);
+    let Ok(inside) = crate::ipc::run_blocking(move || {
+        let Ok(root) = std::fs::canonicalize(&root) else {
+            return Ok(Vec::new());
+        };
+        Ok(candidates
+            .into_iter()
+            .filter(|(_, workspace_id, cwd)| {
+                roots
+                    .registered_session_root(workspace_id.as_deref(), cwd)
+                    .is_some_and(|session_root| session_root.starts_with(&root))
+            })
+            .map(|(id, _, _)| id)
+            .collect::<Vec<_>>())
+    })
+    .await
+    else {
+        return false;
+    };
+    for id in inside {
+        if reference_chat_ensure_visible(state, device, &id)
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// A workspace whose terminals run on an SSH remote or behind another daemon: paths its
@@ -8671,6 +8854,7 @@ async fn close_headless_browser_session(
     let headless = headless_browser_for_control(&state, &headers).await?;
     headless
         .close_tab(&browser_id)
+        .await
         .map_err(headless_browser_refusal)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

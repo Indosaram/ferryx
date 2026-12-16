@@ -12,6 +12,7 @@ separately to Cloudflare Workers (see [site migration](SITE_DOMAIN_MIGRATION.md)
 | --- | --- | --- | --- |
 | macOS arm64 only | `macbook` | `Ferryx_aarch64.app.tar.gz` updater, `Ferryx_aarch64.dmg`, and `ferryx-cli-darwin-arm64` | GitHub Releases/direct updater/CLI installer |
 | Linux x86_64 | `omaki` | `Ferryx_amd64.AppImage` updater, `Ferryx_amd64.deb`, and `ferryx-cli-linux-amd64` | GitHub Releases/direct download/CLI installer |
+| SSH targets without a desktop build | `macbook`, `omaki`, `maho-win` | `ferryx-cli-darwin-amd64` (Intel macOS), `ferryx-cli-linux-arm64`, `ferryx-cli-windows-amd64.exe`; no remote desktop | GitHub Releases/CLI installer |
 | Windows x64 | `maho-win` | `Ferryx_x64.msix` | Microsoft Store package; Store submission is manual |
 | Windows x64 migration | `maho-win` | `Ferryx_x64-setup.exe` NSIS updater | GitHub Releases only when `--nsis-migration` is selected |
 
@@ -55,6 +56,7 @@ The canonical stable aliases are:
 - `Ferryx_amd64.deb`
 - `ferryx-cli-linux-amd64`
 - `ferryx-cli-darwin-arm64`
+- `ferryx-cli-linux-arm64`, `ferryx-cli-darwin-amd64` and `ferryx-cli-windows-amd64.exe`
 - `Ferryx_x64.msix`
 - `Ferryx_x64-setup.exe` only for an explicit NSIS migration release
 - `latest.json` and `SHA256SUMS.txt`

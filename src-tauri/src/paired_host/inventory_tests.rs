@@ -680,6 +680,190 @@ fn an_invalid_host_attach_is_refused() {
     root.close().unwrap();
 }
 
+fn ssh_grant_attach() -> HostAttach {
+    HostAttach {
+        enrollment_epoch: String::new(),
+        ..host_attach()
+    }
+}
+
+/// Pairs a machine through an SSH login grant from an unenrolled target: empty epoch, linked row.
+fn pair_ssh_grant(store: &mut Inventory, machine: &str) -> HostView {
+    store
+        .pair_ssh_attached(
+            &pairing(machine),
+            Some("dev-ssh".into()),
+            ssh_grant_attach(),
+            "ssh-host-1".into(),
+        )
+        .expect("pair_ssh_attached succeeds")
+}
+
+/// The inventory schema and attach rule of base 0839fb6a6 (`Disk`, `Record`, `HostAttach` and
+/// `HostAttach::is_valid`), the last build before SSH-grant rows existed. Its `load` returns
+/// `Unavailable` for the WHOLE file when any row fails to decode or holds an attach that fails
+/// this rule; every other check it runs is unchanged since.
+mod pre_ssh_grant_loader {
+    use crate::paired_host::inventory::{AuthStatus, GrantScope, PublishedOrigin};
+    use crate::scoped_contracts::Epoch;
+    use serde::Deserialize;
+    use std::collections::BTreeMap;
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct HostAttach {
+        pub machine_attach_public_key: String,
+        pub enrollment_epoch: String,
+    }
+    impl HostAttach {
+        pub fn is_valid(&self) -> bool {
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            valid_text(&self.enrollment_epoch, 256)
+                && valid_text(&self.machine_attach_public_key, 256)
+                && STANDARD
+                    .decode(&self.machine_attach_public_key)
+                    .is_ok_and(|key| key.len() == 32)
+        }
+    }
+    fn valid_text(value: &str, max: usize) -> bool {
+        !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+    }
+    #[allow(dead_code)]
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct Record {
+        relay_origin: String,
+        machine_id: String,
+        display_label: String,
+        grant_scope: GrantScope,
+        device_token: Option<String>,
+        generation: Epoch,
+        auth_status: AuthStatus,
+        #[serde(default)]
+        pub ssh_host_id: Option<String>,
+        #[serde(default)]
+        device_id: Option<String>,
+        #[serde(default)]
+        pub attach: Option<HostAttach>,
+        #[serde(default)]
+        published_origins: Vec<PublishedOrigin>,
+    }
+    #[allow(dead_code)]
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct Disk {
+        pub version: u32,
+        pub hosts: BTreeMap<String, Record>,
+        generations: BTreeMap<String, Epoch>,
+    }
+}
+
+#[test]
+fn an_ssh_grant_row_stays_loadable_by_the_pre_ssh_grant_loader() {
+    let root = fixture();
+    let mut store = Inventory::open(root.path()).unwrap();
+    store
+        .pair_attached(&pairing("relay-peer"), None, host_attach())
+        .unwrap();
+    let row = pair_ssh_grant(&mut store, "ssh-unenrolled");
+    drop(store);
+
+    let old: pre_ssh_grant_loader::Disk =
+        serde_json::from_slice(&fs::read(path(root.path())).unwrap())
+            .expect("the old schema decodes the file");
+    assert_eq!(old.version, 1);
+    assert_eq!(old.hosts.len(), 2);
+    for (id, record) in &old.hosts {
+        assert!(
+            record
+                .attach
+                .as_ref()
+                .is_none_or(|attach| attach.is_valid()),
+            "row {id} would make the old loader drop the whole inventory"
+        );
+    }
+    assert_eq!(
+        old.hosts[&row.host_id].ssh_host_id.as_deref(),
+        Some("ssh-host-1")
+    );
+
+    // This build still hands the handshake the empty epoch the target's attach router binds.
+    let mut reopened = Inventory::open(root.path()).expect("reopen inventory");
+    let lease = reopened.capture(&row.host_id, row.generation).unwrap();
+    assert_eq!(lease.attach(), Some(&ssh_grant_attach()));
+    root.close().unwrap();
+}
+
+#[test]
+fn load_refuses_an_ssh_grant_row_that_is_not_linked() {
+    let root = fixture();
+    let mut store = Inventory::open(root.path()).unwrap();
+    let row = pair_ssh_grant(&mut store, "ssh-unlinked");
+    drop(store);
+    let mut disk: serde_json::Value =
+        serde_json::from_slice(&fs::read(path(root.path())).unwrap()).unwrap();
+    let record = disk["hosts"][&row.host_id].as_object_mut().unwrap();
+    assert!(record.remove("sshHostId").is_some());
+    // Both the stored form and the empty epoch an older join build wrote.
+    for epoch in [UNENROLLED_EPOCH_ON_DISK, ""] {
+        disk["hosts"][&row.host_id]["attach"]["enrollmentEpoch"] = epoch.into();
+        let bytes = serde_json::to_vec(&disk).unwrap();
+        fs::write(path(root.path()), &bytes).unwrap();
+        assert_eq!(
+            Inventory::open(root.path()).unwrap_err(),
+            InventoryError::Unavailable,
+            "an unlinked row with epoch {epoch:?} must not load"
+        );
+        assert_eq!(fs::read(path(root.path())).unwrap(), bytes);
+    }
+    root.close().unwrap();
+}
+
+#[test]
+fn unlinking_an_ssh_grant_row_is_refused() {
+    let root = fixture();
+    let mut store = Inventory::open(root.path()).unwrap();
+    let row = pair_ssh_grant(&mut store, "ssh-keep-link");
+    let before = fs::read(path(root.path())).unwrap();
+    assert_eq!(
+        store
+            .set_ssh_host_id(&row.host_id, row.generation, None)
+            .unwrap_err(),
+        InventoryError::InvalidInput
+    );
+    assert_eq!(fs::read(path(root.path())).unwrap(), before);
+    assert_eq!(store.list()[0].ssh_host_id.as_deref(), Some("ssh-host-1"));
+    root.close().unwrap();
+}
+
+#[test]
+fn the_stored_unenrolled_epoch_is_never_accepted_as_input() {
+    let root = fixture();
+    let mut store = Inventory::open(root.path()).unwrap();
+    let sentinel = HostAttach {
+        enrollment_epoch: UNENROLLED_EPOCH_ON_DISK.into(),
+        ..host_attach()
+    };
+    assert_eq!(
+        store
+            .pair_attached(&pairing("sentinel-relay"), None, sentinel.clone())
+            .unwrap_err(),
+        InventoryError::InvalidInput
+    );
+    assert_eq!(
+        store
+            .pair_ssh_attached(
+                &pairing("sentinel-ssh"),
+                None,
+                sentinel,
+                "ssh-host-1".into(),
+            )
+            .unwrap_err(),
+        InventoryError::InvalidInput
+    );
+    root.close().unwrap();
+}
+
 fn origin(kind: PublishedOriginKind, origin: &str, observed_at: u64) -> PublishedOrigin {
     PublishedOrigin {
         kind,

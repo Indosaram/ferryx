@@ -263,9 +263,8 @@ impl Fixture {
     /// second answer. A supervisor therefore cannot establish it: on a first start there is no
     /// daemon to run that pass, and a refused supervisor exits 0, which launchd's
     /// `KeepAlive { successful_exit: false }` does not relaunch. So the harness enters the state
-    /// through the product's own enable path, `keeper_session::activate_ownership` - the function
-    /// `KeeperOwnership::activate_new_sessions` calls - bound to this run's keeper and this run's
-    /// table.
+    /// through the product's own enable path, `keeper_session::activate_ownership`, bound to this
+    /// run's keeper and this run's table.
     ///
     /// The table is named explicitly rather than left to `OwnershipStore::for_runtime`, which would
     /// resolve through *this* process's `FERRYX_DATA_DIR`: the fixture applies its isolation to the

@@ -1,6 +1,7 @@
 pub mod bridge;
 pub mod browse;
 pub mod config;
+pub mod daemon_probe;
 pub mod direct;
 pub mod exec;
 pub mod helper_assets;

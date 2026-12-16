@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 
 import { assembleRelease } from "./build-latest-json.mjs";
 import { writeRdClientArtifact } from "./fixtures/rd-client-artifact.mjs";
+import { writeSshTargetCliArtifact } from "./fixtures/ssh-target-cli-artifact.mjs";
 import { verifyMinisign } from "./lib/minisign-verify.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -200,7 +201,7 @@ function createSyntheticReleaseFixture({
       },
     ],
   };
-  macReceipt.artifacts.push(writeRdClientArtifact(macDir, "darwin"));
+  macReceipt.artifacts.push(writeRdClientArtifact(macDir, "darwin"), writeSshTargetCliArtifact(macDir, "darwin"));
   writeFileSync(join(receiptsDir, "build-receipt-macbook.json"), JSON.stringify(macReceipt, null, 2) + "\n");
 
   // Linux artifacts
@@ -272,7 +273,7 @@ function createSyntheticReleaseFixture({
       },
     ],
   };
-  linuxReceipt.artifacts.push(writeRdClientArtifact(linuxDir, "linux"));
+  linuxReceipt.artifacts.push(writeRdClientArtifact(linuxDir, "linux"), writeSshTargetCliArtifact(linuxDir, "linux"));
   writeFileSync(join(receiptsDir, "build-receipt-omaki.json"), JSON.stringify(linuxReceipt, null, 2) + "\n");
 
   // Windows artifacts
@@ -283,6 +284,7 @@ function createSyntheticReleaseFixture({
 
   const winArtifacts = [
     writeRdClientArtifact(winDir, "windows"),
+    writeSshTargetCliArtifact(winDir, "windows"),
     {
       kind: "msix",
       name: "Ferryx_2026.908.1.0_x64.msix",
@@ -412,6 +414,10 @@ test("assembleRelease creates complete release inventory, latest.json first, sta
     assert.equal(existsSync(join(outDir, "ferryx-cli-darwin-arm64")), true);
     assert.equal(existsSync(join(outDir, "ferryx-cli-darwin-arm64.tar.gz")), true);
     for (const name of ["ferryx-rd-client-linux-amd64", "ferryx-rd-client-darwin-arm64", "ferryx-rd-client-windows-amd64.zip"]) {
+      assert.ok(existsSync(join(outDir, name)), name);
+    }
+    // The SSH-target CLIs publish under the names install.sh and install.ps1 download.
+    for (const name of ["ferryx-cli-linux-arm64", "ferryx-cli-darwin-amd64", "ferryx-cli-windows-amd64.exe"]) {
       assert.ok(existsSync(join(outDir, name)), name);
     }
 

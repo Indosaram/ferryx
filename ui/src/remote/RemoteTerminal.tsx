@@ -3319,6 +3319,9 @@ export function RemoteTerminal({
             data-testid="remote-terminal-line-send"
             aria-label="Send line"
             title="Send line"
+            // The press must not take focus from the line: its blur un-compacts the key dock, which
+            // moves this button before the release lands, so the click (and the line) is lost.
+            onMouseDown={(event) => event.preventDefault()}
             className="flex min-h-11 min-w-11 items-center justify-center rounded border border-chat-primary bg-chat-primary px-2 text-chat-primary-foreground transition-colors hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           >
             <SendHorizontal className="size-4" aria-hidden="true" />

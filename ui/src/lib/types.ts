@@ -168,6 +168,10 @@ export function worktreeIdentity(worktree: Worktree): WorktreeIdentity | null {
   if (worktree.identity?.wsId && worktree.identity?.slug) {
     return worktree.identity;
   }
+  // An explicit `null` is the host's verdict that this checkout is not a live managed worktree
+  // (a retired trash/archive checkout, or a managed-looking branch checked out elsewhere). Only a
+  // row that carries no identity at all, like the desktop's own listing, is read from its branch.
+  if (worktree.identity === null) return null;
   const branch = worktree.branch?.replace(/^refs\/heads\//, "");
   const parts = branch?.split("/");
   if (!parts || parts.length < 3 || !isManagedBranchPrefix(parts[0])) return null;

@@ -477,7 +477,71 @@ describe("plain host request deadlines", () => {
 
 describe("plain host response bodies", () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  // A streaming relay has answered the head; the rest of the body never arrives.
+  function stalledBody(): ReadableStream<Uint8Array> {
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"entries":['));
+      },
+    });
+  }
+
+  it("remoteFetch aborts a stalled streamed body on caller abort", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(stalledBody(), { status: 200 })));
+    const controller = new AbortController();
+    const response = await remoteFetch(BASE, "/api/v1/fs/directories", { signal: controller.signal });
+    const read = response.text().then(() => null, (err: unknown) => err);
+    controller.abort();
+    const error = await read;
+    expect(error).not.toBeInstanceOf(RemoteRequestTimeoutError);
+    expect((error as Error).name).toBe("AbortError");
+  });
+
+  it("remoteFetch bounds a stalled streamed body by the request deadline", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(stalledBody(), { status: 200 })));
+    const response = await remoteFetch(BASE, "/api/v1/fs/directories");
+    const read = expect(response.text()).rejects.toBeInstanceOf(RemoteRequestTimeoutError);
+    await vi.advanceTimersByTimeAsync(REMOTE_REQUEST_TIMEOUT_MS);
+    await read;
+  });
+
+  it("a fully read body releases its deadline", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(200, { entries: [] })));
+    const response = await remoteFetch(BASE, "/api/v1/fs/directories");
+    await expect(response.json()).resolves.toEqual({ entries: [] });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("remoteFetch keeps a slow streamed body that is still progressing", async () => {
+    vi.useFakeTimers();
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({ start: (controller) => { source = controller; } });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status: 200 })));
+    const response = await remoteFetch(BASE, "/api/v1/mail/attachment");
+    const read = response.text();
+    // A chunk every 5 s for 20 s: longer than the deadline in total, never idle for it.
+    for (const part of ["1", "2", "3", "4"]) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      source.enqueue(new TextEncoder().encode(part));
+    }
+    source.close();
+    await expect(read).resolves.toBe("1234");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("an unread body holds no timer and stays readable after the deadline", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("hello", { status: 200 })));
+    const response = await remoteFetch(BASE, "/api/v1/fs/directories");
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(REMOTE_REQUEST_TIMEOUT_MS * 2);
+    await expect(response.text()).resolves.toBe("hello");
   });
 
   it("remoteFetch rejects an aborted streamed body", async () => {

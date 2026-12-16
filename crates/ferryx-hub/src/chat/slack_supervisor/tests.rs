@@ -233,8 +233,13 @@ fn slack_config(allow_all_users: bool) -> SlackTurnConfig {
 /// An owner identity with one project on one host, so admission needs no further choice.
 /// Returns (supervisor id, project id).
 async fn owner_pool() -> (SqlitePool, String, String) {
+    owner_pool_of(OWNER).await
+}
+
+/// [`owner_pool`] whose identity is `owner`.
+async fn owner_pool_of(owner: &str) -> (SqlitePool, String, String) {
     let pool = crate::storage::memory().await.unwrap();
-    let identity = ensure_identity(&pool, OWNER).await.unwrap();
+    let identity = ensure_identity(&pool, owner).await.unwrap();
     let project = create_project(
         &pool,
         &identity.supervisor_id,

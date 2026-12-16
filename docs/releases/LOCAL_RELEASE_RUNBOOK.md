@@ -370,8 +370,21 @@ The remote desktop engine (`crates/ferryx-rd`, cargo feature `remote-desktop`, p
 default features in `src-tauri/Cargo.toml`) links FFmpeg 9 dynamically, so every desktop release
 ships FFmpeg's shared libraries. There is no opt-in: each `build` stage builds FFmpeg from the
 pinned source on its host, links against that prefix (`FFMPEG_DIR`, which overrides the dev SDK
-path in `.cargo/config.toml`), and bundles it. The headless `ferryx-cli`, `ferryx-account` and
-`ferryx-relay` binaries are built with `--no-default-features` and link no FFmpeg.
+path in `.cargo/config.toml`), and bundles it. `ferryx-account` and `ferryx-relay` are built with
+`--no-default-features --features server` and link no FFmpeg. `ferryx-cli` links it where an LGPL
+FFmpeg can be built for its target:
+
+| `ferryx-cli` asset | `remote-desktop` | Why |
+| --- | --- | --- |
+| `ferryx-cli-linux-amd64` | yes, FFmpeg and PipeWire in the `.tar.gz` bundle | zig cross-build against glibc 2.28 (`build-cli-runtime-glibc-floor.sh`) |
+| `ferryx-cli-darwin-arm64` | yes, dylibs in the `.tar.gz` bundle | the same arm64 FFmpeg the app ships |
+| `ferryx-cli-linux-arm64` | no | `pin.json` has no aarch64 Linux SDK, and `build-ffmpeg-lgpl.sh` / `build-cli-runtime-glibc-floor.sh` cross-build FFmpeg and PipeWire for x86_64 only |
+| `ferryx-cli-darwin-amd64` | no | AGENTS.md "macOS Is arm64 Only" forbids an x86_64 FFmpeg build |
+| `ferryx-cli-windows-amd64.exe` | no | FFmpeg builds on `maho-win`, but the CLI would then load its DLLs at start and `install.ps1` installs one `.exe`; a bare `.exe` exits `0xC0000135` without them, as the RD client did. Shipping it needs a zip and an `install.ps1` that unpacks it |
+
+The three assets without remote desktop are the daemon for SSH targets: one self-contained file
+each, with no bundle. They need `rustup target add aarch64-unknown-linux-gnu` on `omaki` and
+`rustup target add x86_64-apple-darwin` on the macbook (or its Darwin build host).
 
 Each host stages `src-tauri/resources/ffmpeg/payload/<triple>/` (gitignored) through
 `scripts/stage-ffmpeg.mjs` before building and runs `stage-ffmpeg.mjs --check` again right before
@@ -513,9 +526,9 @@ checkout. Which host builds which asset:
 
 | Host | Assets |
 | --- | --- |
-| `macbook` | `Ferryx_aarch64.app.tar.gz` (+`.sig`), `Ferryx_aarch64.dmg`, `ferryx-cli-darwin-arm64` |
-| `omaki` | `Ferryx_amd64.AppImage` (+`.sig`), `Ferryx_amd64.deb`, `ferryx-cli-linux-amd64` |
-| `maho-win` | `Ferryx_x64.msix`, and `Ferryx_x64-setup.exe` (+`.sig`) when NSIS migration is selected |
+| `macbook` | `Ferryx_aarch64.app.tar.gz` (+`.sig`), `Ferryx_aarch64.dmg`, `ferryx-cli-darwin-arm64`, `ferryx-cli-darwin-amd64` (Developer ID signed) |
+| `omaki` | `Ferryx_amd64.AppImage` (+`.sig`), `Ferryx_amd64.deb`, `ferryx-cli-linux-amd64`, `ferryx-cli-linux-arm64` |
+| `maho-win` | `Ferryx_x64.msix`, `ferryx-cli-windows-amd64.exe`, and `Ferryx_x64-setup.exe` (+`.sig`) when NSIS migration is selected |
 | `macbook` (coordinator) | `latest.json`, `SHA256SUMS.txt`, `ferryx.rb`, `ferryx-cli.rb`, the SBOMs, `provenance.json`, `SHA256SUMS`, `SHA256SUMS.minisig` |
 
 Reproducible build inputs are the commit, the Ghostty pin and `sourceDateEpoch` from `plan.json`,

@@ -1,3 +1,7 @@
+import type { TunnelTransport, TunnelWebSocket } from "../remote/attachTunnel";
+import type { HostRouteState } from "./pairedHostRoute";
+import { REMOTE_DIRECT_PATH_STORAGE_KEY } from "./storageKeys";
+
 /**
  * Direct path upgrade: probe candidate endpoints (LAN / Tailscale) and pick the best
  * reachable one so the client can stop paying the relay hop.
@@ -14,7 +18,8 @@
  * the authenticated race (`selectBestDirectCandidate(candidates, { probeRoute, ... })`): each
  * route must complete a Noise IK handshake against the pinned machine attach key. That race
  * runs only in the native mobile shell; an HTTPS web/PWA page cannot open plain `ws://` LAN
- * sockets (mixed content), so it stays on the relay with `PWA_RELAY_ONLY_MIXED_CONTENT`.
+ * sockets (mixed content), so it never dials a LAN candidate (`PWA_RELAY_ONLY_MIXED_CONTENT`).
+ * Its direct path is the WebRTC DataChannel instead (`createDirectUpgradeController` below).
  */
 
 export type CandidateEndpointType = "lan" | "tailscale" | "relay";
@@ -651,4 +656,316 @@ export async function fetchCapabilitiesPublishedOrigins(
   const text = typeof response.body === "string" ? response.body : new TextDecoder().decode(response.body);
   const parsed = JSON.parse(text) as { publishedOrigins?: unknown } | null;
   return sanitizePublishedOrigins(parsed?.publishedOrigins);
+}
+
+// ---------------------------------------------------------------------------------------------
+// WebRTC direct upgrade (web/PWA and mobile webview, D1.6-D1.7)
+// ---------------------------------------------------------------------------------------------
+
+export const DIRECT_WEBRTC_CAPABILITY = "directWebRtcV1";
+/** After a switch to direct, the relay tunnel stays open this long as a hot standby. */
+export const DIRECT_RELAY_STANDBY_MS = 60_000;
+/** Retry backoff after a failed or lost direct path, as the desktop client's (`direct_route.rs`). */
+export const DIRECT_RETRY_INITIAL_MS = 30_000;
+export const DIRECT_RETRY_MAX_MS = 1_800_000;
+const MAX_STUN_SERVERS = 8;
+
+export interface DirectWebRtcCapabilities {
+  webRtc: boolean;
+  /** `stun:`/`stuns:` URLs the host published; the client has no list of its own. */
+  stunServers: string[];
+}
+
+/** Reads `directWebRtcV1` and `stunServers` from a `GET /api/v1/capabilities` document. */
+export function parseDirectWebRtcCapabilities(document: unknown): DirectWebRtcCapabilities {
+  const record = document && typeof document === "object" ? (document as Record<string, unknown>) : {};
+  const servers = Array.isArray(record.stunServers) ? record.stunServers : [];
+  return {
+    webRtc: record[DIRECT_WEBRTC_CAPABILITY] === true,
+    stunServers: servers
+      .filter((url): url is string => typeof url === "string" && (url.startsWith("stun:") || url.startsWith("stuns:")))
+      .slice(0, MAX_STUN_SERVERS),
+  };
+}
+
+function defaultStorage(): Storage | null {
+  try {
+    return typeof window === "undefined" ? null : window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+/** The `ferryx.remote.directPath` setting; on unless set to "0". */
+export function isDirectPathEnabled(storage: Storage | null = defaultStorage()): boolean {
+  return storage?.getItem(REMOTE_DIRECT_PATH_STORAGE_KEY) !== "0";
+}
+
+export function setDirectPathEnabled(enabled: boolean, storage: Storage | null = defaultStorage()): void {
+  try {
+    if (enabled) storage?.removeItem(REMOTE_DIRECT_PATH_STORAGE_KEY);
+    else storage?.setItem(REMOTE_DIRECT_PATH_STORAGE_KEY, "0");
+  } catch {
+    // Storage full or blocked: the setting lasts for this page only.
+  }
+}
+
+/** The sidebar route model's states this path can be in. */
+export type DirectUpgradeRoute = Extract<HostRouteState, "relay" | "attempting" | "direct">;
+
+export interface DirectRouteStats {
+  machineId: string;
+  route: DirectUpgradeRoute;
+  /**
+   * Why the route is relay: `disabled`, `webrtc_unavailable`, `unsupported`,
+   * `capabilities_failed`, or the reason the last direct attempt failed or ended
+   * (`udp_blocked`, `ice_failed`, `channel_closed`, ...). Null while direct or attempting.
+   */
+  reason: string | null;
+  /**
+   * The structured cause behind `reason` when one exists, e.g. the `TunnelError` code and HTTP
+   * status of a failed capabilities read (`CAPABILITIES_UNAVAILABLE status=401`). Null otherwise.
+   */
+  reasonDetail: string | null;
+  attempts: number;
+  successes: number;
+  failures: Record<string, number>;
+  /** Wall-clock time of the last route change. */
+  changedAtMs: number;
+  nextRetryAtMs: number | null;
+}
+
+/**
+ * `<code> status=<status>` from a structured error such as `TunnelError`, so a 401 and a transport
+ * drop stay distinguishable; the message for anything unstructured.
+ */
+function describeCapabilitiesError(error: unknown): string {
+  const { code, status, message } = (error ?? {}) as { code?: unknown; status?: unknown; message?: unknown };
+  if (typeof code === "string") return typeof status === "number" ? `${code} status=${status}` : code;
+  return typeof message === "string" ? message : String(error);
+}
+
+/** An authenticated direct path: HTTP and new sockets ride it while it lives. */
+export interface DirectLink {
+  readonly transport: TunnelTransport;
+  openWebSocket(pathAndQuery: string, headers?: Record<string, string>): Promise<TunnelWebSocket>;
+  /** Resolves with the failure reason once the path is gone. */
+  readonly closed: Promise<string>;
+  close(): void;
+}
+
+export interface DirectUpgradeOptions {
+  machineId: string;
+  enabled?: () => boolean;
+  webRtcAvailable?: () => boolean;
+  /** The host's capabilities, read over the relay tunnel. */
+  readCapabilities: () => Promise<DirectWebRtcCapabilities>;
+  /** Offers over the relay tunnel, opens the DataChannel and completes the pinned-key attach. */
+  openDirect: (stunServers: readonly string[]) => Promise<DirectLink>;
+  /** Called on every switch; `link` is the direct path, or null for the relay. */
+  onSwitch?: (link: DirectLink | null) => void;
+  /** Publishes the stats as `window.__ferryxRouteStats` for QA. */
+  publishStats?: boolean;
+  now?: () => number;
+}
+
+export interface DirectUpgradeController {
+  start(): void;
+  /** Re-reads `enabled`: off drops a live direct path, on starts one again. */
+  refresh(): void;
+  readonly link: DirectLink | null;
+  stats(): DirectRouteStats;
+  subscribe(listener: (stats: DirectRouteStats) => void): () => void;
+  dispose(): void;
+}
+
+declare global {
+  interface Window {
+    __ferryxRouteStats?: DirectRouteStats;
+  }
+}
+
+function failureReason(error: unknown): string {
+  const reason = (error as { reason?: unknown } | null)?.reason;
+  if (typeof reason === "string" && reason) return reason;
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && code ? code.toLowerCase() : "attach_failed";
+}
+
+/**
+ * Moves one machine connection from the relay to a WebRTC direct path once the relay tunnel is
+ * up, and back the moment the direct path fails. The relay is never dropped before the direct
+ * path is authenticated (the caller swaps traffic only in `onSwitch`). A failed or lost path is
+ * retried after 30 s, doubling to 30 min, and a success resets the backoff.
+ */
+export function createDirectUpgradeController(options: DirectUpgradeOptions): DirectUpgradeController {
+  const now = options.now ?? Date.now;
+  const listeners = new Set<(stats: DirectRouteStats) => void>();
+  let link: DirectLink | null = null;
+  let disposed = false;
+  let started = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryDelayMs = DIRECT_RETRY_INITIAL_MS;
+  let stunServers: readonly string[] = [];
+  let stats: DirectRouteStats = {
+    machineId: options.machineId,
+    route: "relay",
+    reason: null,
+    reasonDetail: null,
+    attempts: 0,
+    successes: 0,
+    failures: {},
+    changedAtMs: now(),
+    nextRetryAtMs: null,
+  };
+
+  const publish = (next: Partial<DirectRouteStats>) => {
+    const routeChanged = next.route !== undefined && next.route !== stats.route;
+    // A new reason drops the previous reason's detail unless it brings its own.
+    const detail = next.reason !== undefined && next.reasonDetail === undefined ? { reasonDetail: null } : {};
+    stats = { ...stats, ...detail, ...next, ...(routeChanged ? { changedAtMs: now() } : {}) };
+    if (options.publishStats && typeof window !== "undefined") window.__ferryxRouteStats = stats;
+    for (const listener of listeners) listener(stats);
+  };
+
+  // Every begin(), refresh(off) and dispose() starts a new generation. A result from an older
+  // generation is closed on arrival and never installed, so at most one link is ever live.
+  let generation = 0;
+  const current = (gen: number) => !disposed && gen === generation;
+
+  const scheduleRetry = (gen: number, retry: (gen: number) => Promise<void>) => {
+    if (!current(gen)) return;
+    const delay = retryDelayMs;
+    retryDelayMs = Math.min(retryDelayMs * 2, DIRECT_RETRY_MAX_MS);
+    publish({ nextRetryAtMs: now() + delay });
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      void retry(gen);
+    }, delay);
+  };
+
+  const fail = (gen: number, reason: string) => {
+    publish({
+      route: "relay",
+      reason,
+      failures: { ...stats.failures, [reason]: (stats.failures[reason] ?? 0) + 1 },
+    });
+    scheduleRetry(gen, attempt);
+  };
+
+  const attempt = async (gen: number): Promise<void> => {
+    if (!current(gen)) return;
+    if (!(options.enabled?.() ?? true)) {
+      publish({ route: "relay", reason: "disabled", nextRetryAtMs: null });
+      return;
+    }
+    publish({ route: "attempting", reason: null, attempts: stats.attempts + 1, nextRetryAtMs: null });
+    let opened: DirectLink;
+    try {
+      opened = await options.openDirect(stunServers);
+    } catch (error) {
+      if (current(gen)) fail(gen, failureReason(error));
+      return;
+    }
+    if (!current(gen) || !(options.enabled?.() ?? true)) {
+      opened.close();
+      if (current(gen)) publish({ route: "relay", reason: "disabled" });
+      return;
+    }
+    link = opened;
+    retryDelayMs = DIRECT_RETRY_INITIAL_MS;
+    publish({ route: "direct", reason: null, successes: stats.successes + 1 });
+    options.onSwitch?.(opened);
+    void opened.closed.then((reason) => {
+      if (disposed || link !== opened) return;
+      link = null;
+      // Traffic goes back to the relay first; the stats and the retry follow.
+      options.onSwitch?.(null);
+      fail(gen, reason);
+    });
+  };
+
+  const begin = async (gen: number): Promise<void> => {
+    if (!current(gen)) return;
+    if (!(options.enabled?.() ?? true)) {
+      publish({ reason: "disabled" });
+      return;
+    }
+    if (!(options.webRtcAvailable?.() ?? true)) {
+      publish({ reason: "webrtc_unavailable" });
+      return;
+    }
+    let capabilities: DirectWebRtcCapabilities;
+    try {
+      capabilities = await options.readCapabilities();
+    } catch (error) {
+      // A transient read error is retried on the same backoff as a failed attempt.
+      if (current(gen)) {
+        const reasonDetail = describeCapabilitiesError(error);
+        console.warn(`direct path: capabilities read failed: ${reasonDetail}`);
+        publish({ reason: "capabilities_failed", reasonDetail });
+        scheduleRetry(gen, begin);
+      }
+      return;
+    }
+    if (!current(gen)) return;
+    // An old host never sees a request for a route it does not have.
+    if (!capabilities.webRtc) {
+      publish({ reason: "unsupported" });
+      return;
+    }
+    stunServers = capabilities.stunServers;
+    await attempt(gen);
+  };
+
+  const dropLink = () => {
+    if (retryTimer !== null) clearTimeout(retryTimer);
+    retryTimer = null;
+    const live = link;
+    link = null;
+    return live;
+  };
+
+  return {
+    start() {
+      if (started || disposed) return;
+      started = true;
+      publish({});
+      void begin(generation);
+    },
+    refresh() {
+      if (disposed || !started) return;
+      if (options.enabled?.() ?? true) {
+        if (stats.reason !== "disabled") return;
+        generation += 1;
+        void begin(generation);
+        return;
+      }
+      generation += 1;
+      const live = dropLink();
+      if (live) {
+        options.onSwitch?.(null);
+        live.close();
+      }
+      publish({ route: "relay", reason: "disabled", nextRetryAtMs: null });
+    },
+    get link() {
+      return link;
+    },
+    stats: () => stats,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      generation += 1;
+      dropLink()?.close();
+      listeners.clear();
+      if (options.publishStats && typeof window !== "undefined" && window.__ferryxRouteStats === stats) {
+        delete window.__ferryxRouteStats;
+      }
+    },
+  };
 }

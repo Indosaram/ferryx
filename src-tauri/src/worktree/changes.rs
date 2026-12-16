@@ -30,6 +30,8 @@ pub struct CommitOptions {
     pub expected_head: Option<String>,
     pub expected_branch: Option<String>,
     pub attribution_trailers: Option<(String, Option<String>)>,
+    /// Stage every change in the checkout (`git add -A`) after the fence holds, then commit.
+    pub stage_all: bool,
 }
 
 /// A push: an optional idempotency key, the head/branch fence and an optional remote to push to
@@ -238,6 +240,9 @@ struct WriteIntent<'a> {
     message: Option<&'a str>,
     trailers: &'a [String],
     remote: Option<&'a str>,
+    /// Omitted when false, so digests of writes recorded before the flag existed still match.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stage_all: bool,
 }
 
 fn intent_digest(intent: &WriteIntent<'_>) -> String {
@@ -396,6 +401,7 @@ pub fn git_commit_with_receipt(
         message: Some(&options.message),
         trailers: &trailers,
         remote: None,
+        stage_all: options.stage_all,
     });
     if let Some(receipt) = claim_receipt(ledger, request_id, &digest)? {
         return Ok(receipt);
@@ -422,6 +428,12 @@ pub fn git_commit_with_receipt(
         status,
         recorded_at_ms: ledger.now_ms,
     };
+    if options.stage_all {
+        if let Err(error) = run_git(worktree, &["add", "-A"]) {
+            release_claim(ledger, request_id);
+            return Err(error.into());
+        }
+    }
     match run_commit(worktree, &options.message, &trailers) {
         Ok(sha) => {
             let applied = receipt(GitWriteStatus::Applied, Some(sha));
@@ -557,6 +569,7 @@ pub fn git_push_with_receipt(
         message: None,
         trailers: &[],
         remote: options.remote.as_deref(),
+        stage_all: false,
     });
     if let Some(receipt) = claim_receipt(ledger, request_id, &digest)? {
         return Ok(GitPushOutcome {
@@ -841,6 +854,7 @@ mod tests {
             expected_head: Some(head(repo)),
             expected_branch: Some("main".into()),
             attribution_trailers: None,
+            stage_all: false,
         }
     }
 
@@ -1075,6 +1089,42 @@ mod tests {
     }
 
     #[test]
+    fn stage_all_commits_unstaged_changes_and_binds_the_digest() {
+        let (dir, repo, _bare) = repo_with_bare_remote();
+        let store = store(&dir);
+        fs::write(repo.join("file.txt"), "unstaged\n").unwrap();
+
+        // Without the flag nothing is staged: refused, and the id is released.
+        let plain = receipted_commit(&repo, "req-plain", "plain");
+        let refused = git_commit_with_receipt(&repo, &plain, &ledger(&store));
+        assert!(
+            matches!(refused, Err(GitChangeError::NothingToCommit)),
+            "{refused:?}"
+        );
+
+        let all = CommitOptions {
+            stage_all: true,
+            ..receipted_commit(&repo, "req-all", "all")
+        };
+        let receipt = git_commit_with_receipt(&repo, &all, &ledger(&store)).unwrap();
+        assert!(matches!(receipt.status, GitWriteStatus::Applied));
+        assert_eq!(head(&repo), receipt.resulting_head.clone().unwrap());
+        let status = run_git(&repo, &["status", "--porcelain"]).unwrap();
+        assert!(status.trim().is_empty(), "{status}");
+
+        // The same id with the flag flipped is another intent.
+        let flipped = CommitOptions {
+            stage_all: false,
+            ..all.clone()
+        };
+        let conflict = git_commit_with_receipt(&repo, &flipped, &ledger(&store));
+        assert!(
+            matches!(conflict, Err(GitChangeError::RequestConflict { .. })),
+            "{conflict:?}"
+        );
+    }
+
+    #[test]
     fn a_claim_dispatched_without_a_record_is_a_terminal_unknown() {
         let (dir, repo, _bare) = repo_with_bare_remote();
         let store = store(&dir);
@@ -1090,6 +1140,7 @@ mod tests {
             message: Some(&options.message),
             trailers: &[],
             remote: None,
+            stage_all: false,
         });
         assert_eq!(
             claim_receipt(&ledger(&store), "req-crash", &digest).unwrap(),
