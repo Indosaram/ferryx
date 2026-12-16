@@ -18914,45 +18914,29 @@ mod tests {
     #[tokio::test]
     async fn test_server_attach_with_after_sequence_and_snapshot() {
         let server = Arc::new(DaemonServer::new());
-        let repo = init_test_git_repo();
-        server
-            .handle_register_workspace("default", repo.path().to_str().unwrap())
-            .unwrap();
-
-        let session_id = server
-            .handle_spawn(
-                "req-seq-1",
-                "default",
-                crate::daemon::session_service::SpawnOptions {
-                    worktree: None,
-                    cwd: None,
-                    cols: 80,
-                    rows: 24,
-                    shell: None,
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        server
-            .terminal_service()
-            .output_hub()
-            .publish(&session_id, b"chunk1".to_vec());
-        server
-            .terminal_service()
-            .output_hub()
-            .publish(&session_id, b"chunk2".to_vec());
+        // A hub-only session: a spawned shell would publish its own prompt at an unknown
+        // sequence and race the two chunks below.
+        let session_id = "attach-after-sequence".to_string();
+        let hub = server.terminal_service().output_hub();
+        let _output = hub.register_session(&session_id);
+        let first = hub
+            .publish(&session_id, b"chunk1".to_vec())
+            .expect("publish chunk1")
+            .sequence;
+        let second = hub
+            .publish(&session_id, b"chunk2".to_vec())
+            .expect("publish chunk2")
+            .sequence;
 
         let attachment = server
             .terminal_service()
-            .attach_with_sequence(&session_id, Some(1))
+            .attach_with_sequence(&session_id, Some(first))
             .expect("attach with sequence");
 
         assert_eq!(attachment.snapshot.session_id, session_id);
         assert_eq!(attachment.snapshot.history, b"chunk2");
-        assert_eq!(attachment.snapshot.history_start_sequence, Some(2));
-        assert_eq!(attachment.snapshot.history_end_sequence, Some(2));
+        assert_eq!(attachment.snapshot.history_start_sequence, Some(second));
+        assert_eq!(attachment.snapshot.history_end_sequence, Some(second));
     }
     #[tokio::test]
     async fn test_server_reset_agent_state_request() {
