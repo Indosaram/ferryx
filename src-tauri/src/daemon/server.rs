@@ -10590,6 +10590,14 @@ impl DaemonServer {
                         Err(error) => daemon_error(error.to_string()),
                     }
                 }
+                Ok(DaemonRequest::ListCatalogProjects) => {
+                    let service = Arc::clone(&self.session_service.workspace_service);
+                    match crate::ipc::run_blocking(move || Ok(service.catalog())).await {
+                        Ok(Ok(catalog)) => DaemonResponse::CatalogProjectsOk { projects: catalog.projects() },
+                        Ok(Err(error)) => daemon_error(error),
+                        Err(error) => daemon_error(error.to_string()),
+                    }
+                }
                 Ok(DaemonRequest::SyncDesktopSidebar { model }) => {
                     let service = Arc::clone(&self.session_service.workspace_service);
                     match crate::ipc::run_blocking(move || Ok(service.sync_desktop_sidebar(model))).await {
