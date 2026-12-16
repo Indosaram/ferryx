@@ -649,7 +649,12 @@ fn lower_shell(command: &str) -> Lowered {
 
 /// The raw text of a construct whose body starts at `start` and ends at `close`, and the index
 /// just past the closer, or `None` when it never closes.
-fn closed_body(chars: &[char], start: usize, close: Close, depth: usize) -> Option<(String, usize)> {
+fn closed_body(
+    chars: &[char],
+    start: usize,
+    close: Close,
+    depth: usize,
+) -> Option<(String, usize)> {
     let mut i = start;
     Lowered::default()
         .scan(chars, &mut i, close, depth)
@@ -745,7 +750,9 @@ impl Lowered {
                     self.copy(chars, i, 1);
                     for doc in pending.drain(..) {
                         let body = read_here_doc(chars, i, &doc);
-                        if let Some(Lifted::HereDoc { body: slot, .. }) = self.lifted.get_mut(doc.index) {
+                        if let Some(Lifted::HereDoc { body: slot, .. }) =
+                            self.lifted.get_mut(doc.index)
+                        {
                             *slot = body;
                         }
                     }
@@ -777,11 +784,23 @@ impl Lowered {
 
     /// Lifts the construct whose `open`-character opener is at `*i`. An empty or unterminated
     /// one stays in place and makes the line opaque.
-    fn lift(&mut self, chars: &[char], i: &mut usize, open: usize, close: Close, subshell: bool, depth: usize) {
+    fn lift(
+        &mut self,
+        chars: &[char],
+        i: &mut usize,
+        open: usize,
+        close: Close,
+        subshell: bool,
+        depth: usize,
+    ) {
         match closed_body(chars, *i + open, close, depth + 1) {
             Some((body, end)) if !body.trim().is_empty() => {
                 let n = self.lifted.len();
-                let _ = write!(self.text, "{}{LIFT_MARK}{n}_", if subshell { "" } else { "$" });
+                let _ = write!(
+                    self.text,
+                    "{}{LIFT_MARK}{n}_",
+                    if subshell { "" } else { "$" }
+                );
                 self.lifted.push(if subshell {
                     Lifted::Subshell(body)
                 } else {
@@ -830,7 +849,11 @@ impl Lowered {
                             delimiter.push(escaped);
                         }
                     }
-                    c if c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')') => break,
+                    c if c.is_whitespace()
+                        || matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')') =>
+                    {
+                        break
+                    }
                     c => delimiter.push(c),
                 },
             }
@@ -843,8 +866,15 @@ impl Lowered {
         }
         let index = self.lifted.len();
         let _ = write!(self.text, "<<{LIFT_MARK}{index}_");
-        self.lifted.push(Lifted::HereDoc { body: String::new(), expands: !quoted });
-        pending.push(PendingHereDoc { delimiter, strip_tabs, index });
+        self.lifted.push(Lifted::HereDoc {
+            body: String::new(),
+            expands: !quoted,
+        });
+        pending.push(PendingHereDoc {
+            delimiter,
+            strip_tabs,
+            index,
+        });
         *i = j;
     }
 }
@@ -862,7 +892,11 @@ fn read_here_doc(chars: &[char], i: &mut usize, doc: &PendingHereDoc) -> String 
             *i += 1;
         }
         let bare = line.strip_suffix('\r').unwrap_or(&line);
-        let bare = if doc.strip_tabs { bare.trim_start_matches('\t') } else { bare };
+        let bare = if doc.strip_tabs {
+            bare.trim_start_matches('\t')
+        } else {
+            bare
+        };
         if bare == doc.delimiter {
             break;
         }
@@ -912,15 +946,21 @@ fn lifted_marks(segment: &str) -> Vec<usize> {
         .match_indices(LIFT_MARK)
         .filter_map(|(at, _)| {
             let rest = &segment[at + LIFT_MARK.len()..];
-            let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-            rest[digits..].starts_with('_').then(|| rest[..digits].parse().ok()).flatten()
+            let digits = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            rest[digits..]
+                .starts_with('_')
+                .then(|| rest[..digits].parse().ok())
+                .flatten()
         })
         .collect()
 }
 
 /// Whether `word` holds a command substitution's output.
 fn substituted(word: &str) -> bool {
-    word.match_indices(LIFT_MARK).any(|(at, _)| word[..at].ends_with('$'))
+    word.match_indices(LIFT_MARK)
+        .any(|(at, _)| word[..at].ends_with('$'))
 }
 
 /// How a POSIX shell gets its commands.
@@ -1228,9 +1268,9 @@ fn evaluate_inner(
             }
             "cmd" | "cmd.exe" => {
                 let body = words
-                .iter()
-                .position(|w| w.eq_ignore_ascii_case("/c"))
-                .map(|i| words[i + 1..].join(" "));
+                    .iter()
+                    .position(|w| w.eq_ignore_ascii_case("/c"))
+                    .map(|i| words[i + 1..].join(" "));
                 if body.is_none() {
                     result.include(opaque());
                 }
@@ -1252,8 +1292,13 @@ fn evaluate_inner(
                 if body.is_none() {
                     let file = words
                         .iter()
-                        .position(|w| w.eq_ignore_ascii_case("-file") || w.eq_ignore_ascii_case("-f"))
-                        .map_or_else(|| words[1..].iter().find(|w| !w.starts_with('-')), |k| words.get(k + 1));
+                        .position(|w| {
+                            w.eq_ignore_ascii_case("-file") || w.eq_ignore_ascii_case("-f")
+                        })
+                        .map_or_else(
+                            || words[1..].iter().find(|w| !w.starts_with('-')),
+                            |k| words.get(k + 1),
+                        );
                     if file.is_none_or(expanded) {
                         result.include(opaque());
                     }
@@ -1274,18 +1319,22 @@ fn evaluate_inner(
                 let command = xargs_command(&words[1..]);
                 let inner = strip_prefixes(command);
                 // The arguments come from stdin, so no removal target is known.
-                if inner
-                    .first()
-                    .is_some_and(|w| REMOVAL_PROGRAMS.contains(&program(w).to_ascii_lowercase().as_str()))
-                {
+                if inner.first().is_some_and(|w| {
+                    REMOVAL_PROGRAMS.contains(&program(w).to_ascii_lowercase().as_str())
+                }) {
                     result.include(GuardDecision::policy_baseline(
                         "baseline.rm_scope",
                         GuardAction::Ask,
                         rules,
                     ));
                 }
-                (!command.is_empty())
-                    .then(|| command.iter().map(|w| quote_word(w)).collect::<Vec<_>>().join(" "))
+                (!command.is_empty()).then(|| {
+                    command
+                        .iter()
+                        .map(|w| quote_word(w))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
             }
             _ => None,
         };
@@ -1871,7 +1920,11 @@ mod tests {
             "ssh host <<EOF\nrm -rf /\nEOF",
             "bash <<< 'rm -rf /'",
         ] {
-            assert_eq!(check(command, Some(false)).action, GuardAction::Deny, "{command}");
+            assert_eq!(
+                check(command, Some(false)).action,
+                GuardAction::Deny,
+                "{command}"
+            );
         }
     }
 
@@ -1884,9 +1937,16 @@ mod tests {
             "# don't touch\nls",
             "ls # it's fine",
         ] {
-            assert_eq!(check(command, Some(true)).action, GuardAction::Allow, "{command}");
+            assert_eq!(
+                check(command, Some(true)).action,
+                GuardAction::Allow,
+                "{command}"
+            );
         }
-        assert_eq!(check("ls # it's\nrm -rf /", Some(false)).action, GuardAction::Deny);
+        assert_eq!(
+            check("ls # it's\nrm -rf /", Some(false)).action,
+            GuardAction::Deny
+        );
     }
 
     #[test]
@@ -1899,7 +1959,11 @@ mod tests {
             "sh -ec 'rm -rf /'",
             "ls | xargs -I{} sh -c 'rm -rf /'",
         ] {
-            assert_eq!(check(command, Some(false)).action, GuardAction::Deny, "{command}");
+            assert_eq!(
+                check(command, Some(false)).action,
+                GuardAction::Deny,
+                "{command}"
+            );
         }
         for command in [
             "(cd build && rm -rf target)",
@@ -1915,7 +1979,11 @@ mod tests {
             "pwsh -File clean.ps1",
             "git ls-files | xargs grep -n foo",
         ] {
-            assert_eq!(check(command, Some(false)).action, GuardAction::Allow, "{command}");
+            assert_eq!(
+                check(command, Some(false)).action,
+                GuardAction::Allow,
+                "{command}"
+            );
         }
         for command in [
             "$(echo rm) -rf /tmp/x",
@@ -1925,9 +1993,16 @@ mod tests {
             "echo FERRYX_LIFTED_0_",
             ":(){ :; }",
         ] {
-            assert_eq!(check(command, Some(false)).action, GuardAction::Ask, "{command}");
+            assert_eq!(
+                check(command, Some(false)).action,
+                GuardAction::Ask,
+                "{command}"
+            );
         }
-        assert_eq!(check("cd ~ && rm -rf build", Some(false)).action, GuardAction::Deny);
+        assert_eq!(
+            check("cd ~ && rm -rf build", Some(false)).action,
+            GuardAction::Deny
+        );
     }
 
     #[test]
@@ -1940,11 +2015,26 @@ mod tests {
         rule.action = GuardAction::Allow;
         rule.severity = Severity::Allow;
         let resolve = |p: &Path| Some(lexical(p));
-        let context = CheckoutContext { cwd: Path::new("/repo"), primary_checkout: None, resolve_path: &resolve };
+        let context = CheckoutContext {
+            cwd: Path::new("/repo"),
+            primary_checkout: None,
+            resolve_path: &resolve,
+        };
         for command in ["bash -s", "eval \"$X\"", "ssh host", "f() { ls; }"] {
-            assert_eq!(check(command, Some(false)).action, GuardAction::Ask, "{command}");
             assert_eq!(
-                evaluate(command, "shell", &context, std::slice::from_ref(&rule), |_| Some(false)).action,
+                check(command, Some(false)).action,
+                GuardAction::Ask,
+                "{command}"
+            );
+            assert_eq!(
+                evaluate(
+                    command,
+                    "shell",
+                    &context,
+                    std::slice::from_ref(&rule),
+                    |_| Some(false)
+                )
+                .action,
                 GuardAction::Allow,
                 "{command}"
             );
