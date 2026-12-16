@@ -29,7 +29,6 @@ import {
   finalizeMacosBundle,
   machoEntitlements,
   BUN_ENTITLEMENTS,
-  UPDATER_KEEPER_MEMBER,
   verifyMacosFfmpegBundle,
   packageMacosCliBundle,
   importMacosPrebuilt,
