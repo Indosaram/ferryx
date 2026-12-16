@@ -46,7 +46,11 @@ pub(crate) struct ChatRoute<'a> {
 
 impl<'a> ChatRoute<'a> {
     /// This daemon's hub, memory store and holder link.
-    pub(crate) fn daemon(outbox: &'a Outbox, machine_id: String, events: &'a EventSink<'a>) -> Self {
+    pub(crate) fn daemon(
+        outbox: &'a Outbox,
+        machine_id: String,
+        events: &'a EventSink<'a>,
+    ) -> Self {
         Self {
             chat: &GenerationChatBackend,
             memory: &StoreMemoryBackend,
