@@ -720,14 +720,18 @@ function fakeRelay(capabilities: unknown, sessionId = DIRECT_SESSION_ID) {
 }
 
 function routeReaches(conn: AccountConnection, route: DirectRouteStats["route"]): Promise<DirectRouteStats> {
+  return routeStatsWhere(conn, (stats) => stats.route === route);
+}
+
+function routeStatsWhere(conn: AccountConnection, done: (stats: DirectRouteStats) => boolean): Promise<DirectRouteStats> {
   return new Promise((resolve) => {
     const current = conn.routeStats();
-    if (current?.route === route) {
+    if (current && done(current)) {
       resolve(current);
       return;
     }
     const unsubscribe = conn.subscribeRoute((stats) => {
-      if (stats.route !== route) return;
+      if (!done(stats)) return;
       unsubscribe();
       resolve(stats);
     });
@@ -861,7 +865,7 @@ describe("WebRTC direct upgrade", () => {
     delete legacy.directWebRtcV1;
     delete legacy.stunServers;
     const { conn, peers, relay } = await directFixture({ capabilities: legacy });
-    await vi.waitFor(() => expect(conn.routeStats()?.reason).toBe("unsupported"));
+    await routeStatsWhere(conn, (stats) => stats.reason === "unsupported");
     expect(relay.paths()).toEqual(["/api/v1/capabilities"]);
     expect(peers).toHaveLength(0);
     expect(conn.routeStats()?.route).toBe("relay");
@@ -903,11 +907,18 @@ describe("WebRTC direct upgrade", () => {
     }
     vi.stubGlobal("WebSocket", Socket);
     const urls: string[] = [];
+    let capabilitiesFetched!: () => void;
+    const capabilitiesRead = new Promise<void>((resolve) => {
+      capabilitiesFetched = resolve;
+    });
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input instanceof Request ? input.url : input);
       urls.push(url);
       if (url.includes("/api/v1/socket-ticket")) return Response.json({ ticket: "ticket", expiresAt: 9999999999 });
-      if (url.includes("/api/v1/capabilities")) return Response.json(NEW_HOST_CAPABILITIES);
+      if (url.includes("/api/v1/capabilities")) {
+        capabilitiesFetched();
+        return Response.json(NEW_HOST_CAPABILITIES);
+      }
       return Response.json({ activeContext: { workspaceId: "workspace", sessionId: "terminal", terminalTabs: [] }, projects: [], sessions: [] });
     }));
     localStorage.setItem("ferryx_remote_token_host-pin", "pin-token");
@@ -918,17 +929,26 @@ describe("WebRTC direct upgrade", () => {
     await act(async () => {
       remoteHostStore.setActiveHost("host-pin");
     });
-    await vi.waitFor(() => {
-      expect(urls.some((url) => url.startsWith("http://192.168.1.20:8080/api/v1/"))).toBe(true);
-      expect(urls.some((url) => url.includes("/api/v1/capabilities"))).toBe(true);
+    await act(async () => {
+      await capabilitiesRead;
     });
+    expect(urls.some((url) => url.startsWith("http://192.168.1.20:8080/api/v1/"))).toBe(true);
     expect(urls.filter((url) => url.includes(WEBRTC_OFFER_PATH))).toEqual([]);
     expect(PeerConnection).not.toHaveBeenCalled();
   });
 
   it("a route toggle during an attempt leaves exactly one live link", async () => {
-    const opens: { resolve: () => void; link: DirectLink; close: ReturnType<typeof vi.fn> }[] = [];
+    const opens: { resolve: () => void; link: DirectLink; close: ReturnType<typeof vi.fn>; closed: Promise<void> }[] = [];
     const switches: (DirectLink | null)[] = [];
+    // Each event the test waits for resolves the next waiter registered for it.
+    let onOpen: (() => void) | null = null;
+    let onSwitch: (() => void) | null = null;
+    const nextOpen = () => new Promise<void>((resolve) => {
+      onOpen = resolve;
+    });
+    const nextSwitch = () => new Promise<void>((resolve) => {
+      onSwitch = resolve;
+    });
     let enabled = true;
     const controller = createDirectUpgradeController({
       machineId: MACHINE_ID,
@@ -936,30 +956,45 @@ describe("WebRTC direct upgrade", () => {
       webRtcAvailable: () => true,
       readCapabilities: async () => ({ webRtc: true, stunServers: STUN }),
       openDirect: () => new Promise<DirectLink>((resolve) => {
-        const close = vi.fn();
+        let markClosed!: () => void;
+        const closed = new Promise<void>((done) => {
+          markClosed = done;
+        });
+        const close = vi.fn(() => markClosed());
         const link: DirectLink = {
           transport: fakeRelay(null).transport,
           openWebSocket: vi.fn(),
           closed: new Promise<string>(() => {}),
           close,
         };
-        opens.push({ resolve: () => resolve(link), link, close });
+        opens.push({ resolve: () => resolve(link), link, close, closed });
+        onOpen?.();
       }),
-      onSwitch: (link) => switches.push(link),
+      onSwitch: (link) => {
+        switches.push(link);
+        onSwitch?.();
+      },
     });
+    const firstOpen = nextOpen();
     controller.start();
-    await vi.waitFor(() => expect(opens).toHaveLength(1));
+    await firstOpen;
+    expect(opens).toHaveLength(1);
     // Off then on while the first offer is still in flight starts a second attempt.
+    const secondOpen = nextOpen();
     enabled = false;
     controller.refresh();
     enabled = true;
     controller.refresh();
-    await vi.waitFor(() => expect(opens).toHaveLength(2));
+    await secondOpen;
+    expect(opens).toHaveLength(2);
 
+    const switched = nextSwitch();
     opens[1].resolve();
-    await vi.waitFor(() => expect(controller.link).toBe(opens[1].link));
+    await switched;
+    expect(controller.link).toBe(opens[1].link);
     opens[0].resolve();
-    await vi.waitFor(() => expect(opens[0].close).toHaveBeenCalledTimes(1));
+    await opens[0].closed;
+    expect(opens[0].close).toHaveBeenCalledTimes(1);
     expect(controller.link).toBe(opens[1].link);
     expect(opens[1].close).not.toHaveBeenCalled();
     expect(switches).toEqual([opens[1].link]);
@@ -1006,6 +1041,11 @@ describe("terminal reconnect across a route switch", () => {
   class FakeSocket {
     readyState = 0;
     readonly closes: [number | undefined, string | undefined][] = [];
+    private markClosed!: () => void;
+    /** Resolves on the first `close()` call. */
+    readonly closed = new Promise<void>((resolve) => {
+      this.markClosed = resolve;
+    });
     binaryType = "arraybuffer";
     onopen: ((event?: unknown) => void) | null = null;
     onmessage: ((event: { data: unknown }) => void) | null = null;
@@ -1014,6 +1054,7 @@ describe("terminal reconnect across a route switch", () => {
     send = vi.fn();
     close(code?: number, reason?: string) {
       this.closes.push([code, reason]);
+      this.markClosed();
       if (this.readyState === 3) return;
       this.readyState = 3;
       this.onclose?.({ code: code ?? 1000, reason: reason ?? "", wasClean: true });
@@ -1050,12 +1091,17 @@ describe("terminal reconnect across a route switch", () => {
     let sessions = 0;
     vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ sessionId: `sess-${++sessions}` }), { status: 200 })));
     const relaySockets: { path: string; socket: FakeSocket }[] = [];
+    let relayOpened!: () => void;
+    const relayOpen = new Promise<void>((resolve) => {
+      relayOpened = resolve;
+    });
     vi.spyOn(attachTunnelModule, "openAccountTunnel").mockImplementation(async () => ({
       transport: {
         fetchLike: vi.fn(),
         openWebSocket: vi.fn(async (path: string) => {
           const socket = new FakeSocket();
           relaySockets.push({ path, socket });
+          relayOpened();
           return socket as unknown as TunnelWebSocket;
         }),
         close: vi.fn(),
@@ -1065,11 +1111,16 @@ describe("terminal reconnect across a route switch", () => {
 
     const directSockets: { path: string; headers?: Record<string, string>; socket: FakeSocket }[] = [];
     let openLink!: (link: DirectLink) => void;
+    let directOpened!: () => void;
+    const directOpen = new Promise<void>((resolve) => {
+      directOpened = resolve;
+    });
     const link: DirectLink = {
       transport: fakeRelay(null).transport,
       openWebSocket: vi.fn(async (path: string, headers?: Record<string, string>) => {
         const socket = new FakeSocket();
         directSockets.push({ path, headers, socket });
+        directOpened();
         return socket as unknown as TunnelWebSocket;
       }),
       closed: new Promise<string>(() => {}),
@@ -1096,8 +1147,9 @@ describe("terminal reconnect across a route switch", () => {
       createWebSocket: (path: string) => conn.openWebSocket(path),
     }));
     await act(async () => {
-      await vi.waitFor(() => expect(relaySockets).toHaveLength(1));
+      await relayOpen;
     });
+    expect(relaySockets).toHaveLength(1);
     const relayed = relaySockets[0];
     attach(relayed.socket, "g1");
     fireEvent.keyDown(screen.getByTestId("remote-terminal-grid"), { key: "a" });
@@ -1107,13 +1159,15 @@ describe("terminal reconnect across a route switch", () => {
     // The direct path authenticates: the relayed terminal socket is closed for a redial...
     await act(async () => {
       openLink(link);
-      await vi.waitFor(() => expect(relayed.socket.closes).toEqual([[ROUTE_SWITCH_CLOSE_CODE, ROUTE_SWITCH_CLOSE_REASON]]));
+      await relayed.socket.closed;
     });
+    expect(relayed.socket.closes).toEqual([[ROUTE_SWITCH_CLOSE_CODE, ROUTE_SWITCH_CLOSE_REASON]]);
     // ...and the terminal's own backoff redial reaches the direct path with the same socket path.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1000);
-      await vi.waitFor(() => expect(directSockets).toHaveLength(1));
+      await directOpen;
     });
+    expect(directSockets).toHaveLength(1);
     expect(directSockets[0].path).toBe(relayed.path);
     expect(directSockets[0].headers).toEqual({ Authorization: "Bearer device-token" });
 

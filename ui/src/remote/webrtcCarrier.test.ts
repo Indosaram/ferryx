@@ -43,12 +43,18 @@ function responderPeer(keys: Awaited<ReturnType<typeof keyPairs>>, sessionId: st
     attachPrologue(MACHINE_ID, sessionId, EPOCH),
   );
   const plaintext: Uint8Array[] = [];
+  const waiters: { done: (received: Uint8Array[]) => boolean; resolve: () => void }[] = [];
   let rx: Uint8Array = new Uint8Array(0);
   let handshaken = false;
   let chain: Promise<void> = Promise.resolve();
   return {
     responder,
     plaintext,
+    /** Resolves once the decrypted messages satisfy `done`. */
+    until(done: (received: Uint8Array[]) => boolean): Promise<void> {
+      if (done(plaintext)) return Promise.resolve();
+      return new Promise((resolve) => waiters.push({ done, resolve }));
+    },
     receive(bytes: Uint8Array) {
       chain = chain.then(async () => {
         rx = concatAll([rx, bytes]);
@@ -61,6 +67,10 @@ function responderPeer(keys: Awaited<ReturnType<typeof keyPairs>>, sessionId: st
             reply(encodeFrame(msg2));
           } else {
             plaintext.push(await responder.decrypt(message));
+            for (const waiter of waiters.filter((candidate) => candidate.done(plaintext))) {
+              waiters.splice(waiters.indexOf(waiter), 1);
+              waiter.resolve();
+            }
           }
         }
       });
@@ -128,7 +138,7 @@ describe("tunnel carriers", () => {
 
     const payload = pattern(100 * 1024);
     await tunnel.stream!.write(payload);
-    await vi.waitFor(() => expect(peer.plaintext).toHaveLength(2));
+    await peer.until((received) => received.length === 2);
 
     // The relay WebSocket is opened exactly as before: one URL, binary frames as ArrayBuffers.
     expect(RecordingWebSocket.instances).toHaveLength(1);
@@ -170,7 +180,7 @@ describe("tunnel carriers", () => {
     // Client to host: every DataChannel message is at most 16 KiB and the host reassembles 1 MiB.
     const upstream = pattern(1024 * 1024);
     await tunnel.stream!.write(upstream);
-    await vi.waitFor(() => expect(concatAll(peer.plaintext).length).toBe(upstream.length));
+    await peer.until((received) => received.reduce((total, bytes) => total + bytes.length, 0) === upstream.length);
     expect(channel.sent.length).toBeGreaterThan(64);
     expect(Math.max(...channel.sent.map((message) => message.length))).toBeLessThanOrEqual(DATA_CHANNEL_CHUNK_BYTES);
     expect(concatAll(peer.plaintext)).toEqual(upstream);
@@ -197,11 +207,19 @@ describe("tunnel carriers", () => {
     // Backpressure: above the high-water mark a write waits for `bufferedamountlow`.
     channel.bufferedAmount = DATA_CHANNEL_HIGH_WATER_BYTES + 1;
     const sentBefore = channel.sent.length;
+    const forward = channel.onSend;
+    const sentOne = new Promise<void>((resolve) => {
+      channel.onSend = (bytes) => {
+        forward?.(bytes);
+        resolve();
+      };
+    });
     let written = false;
     const blocked = tunnel.stream!.write(pattern(10)).then(() => {
       written = true;
     });
-    await vi.waitFor(() => expect(channel.sent.length).toBe(sentBefore + 1));
+    await sentOne;
+    expect(channel.sent.length).toBe(sentBefore + 1);
     await Promise.resolve();
     expect(written).toBe(false);
     channel.bufferedAmount = 0;
