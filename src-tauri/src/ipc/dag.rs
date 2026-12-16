@@ -431,219 +431,20 @@ pub async fn dag_watch_paired_project<R: tauri::Runtime>(
         .map(|(generation, _)| *generation)
         .or_else(|| watcher_generation(&synthetic_key));
 
-    if let Some((generation, mut cancel_rx)) = registration {
-        let watched_key = synthetic_key.clone();
-        let app_clone = app.clone();
-        let client = Arc::clone(&daemon_client);
-        let ws_id = workspace_id.clone();
-        let rpath = remote_path.clone();
-
-        tauri::async_runtime::spawn(async move {
-            let mut retry_delay = tokio::time::Duration::from_millis(1000);
-            let mut budget = WatchRetryBudget::new();
-            'outer: loop {
-                if *cancel_rx.borrow() {
-                    break 'outer;
-                }
-
-                // Identity is pinned to (host, remote workspace); the grant generation
-                // is re-resolved per attempt because a re-pair rotates it and would
-                // otherwise strand this subscription on a retired credential. A host
-                // that is gone or no longer machine-granted is not substituted.
-                let current = tokio::select! {
-                    biased;
-                    _ = cancel_rx.changed() => break 'outer,
-                    hosts = client.paired_host_list() => hosts,
-                };
-
-                // A host-list RPC failure and a listed-but-unauthorized host are both
-                // surfaced: retrying them silently left the pane with no badge and no way
-                // to learn that the grant or the RPC path itself was broken.
-                let resolved: Result<
-                    crate::daemon::protocol::PairedDagBinding,
-                    SshWatchFailureKind,
-                > = match current {
-                    Ok(hosts) => match hosts.into_iter().find(|candidate| {
-                        candidate.host_id == binding_host_id
-                            && candidate.auth_status
-                                == crate::paired_host::inventory::AuthStatus::Paired
-                    }) {
-                        Some(host) => Ok(crate::daemon::protocol::PairedDagBinding {
-                            host_id: binding_host_id.clone(),
-                            generation: host.generation,
-                            remote_workspace_id: binding_workspace.clone(),
-                        }),
-                        None => Err(classify_paired_watch_failure(
-                            "PAIRED_HOST_NOT_PAIRED",
-                            &format!(
-                                "Paired host '{binding_host_id}' is listed but not machine-authorized"
-                            ),
-                        )),
-                    },
-                    Err(error) => Err(classify_paired_watch_failure(&error.code, &error.message)),
-                };
-
-                let binding = match resolved {
-                    // A successful lookup is NOT proof of a working stream: it must not
-                    // clear the budget, or consecutive subscribe failures never accumulate.
-                    Ok(binding) => binding,
-                    Err(failure) => {
-                        tracing::warn!(
-                            workspace_id = %ws_id,
-                            message = %failure.message(),
-                            "Paired DAG watch resolution failed, counting it against the shared budget"
-                        );
-                        if let Some(payload) = budget.record(
-                            *cancel_rx.borrow(),
-                            &failure,
-                            &binding_host_id,
-                            &watched_key,
-                            generation,
-                        ) {
-                            let _ = app_clone.emit("dag-watch-status", &payload);
-                        }
-                        // A bounded transient failure must not kill the watch: keep retrying
-                        // while the reported failure stays visible to the pane.
-                        if !paired_watch_retry_sleep(
-                            &mut cancel_rx,
-                            &mut retry_delay,
-                            PAIRED_WATCH_MAX_RETRY_DELAY,
-                        )
-                        .await
-                        {
-                            break 'outer;
-                        }
-                        continue;
-                    }
-                };
-
-                // Connecting is itself cancellable: an unwatch during the handshake
-                // must not be deferred until the subscription completes.
-                let attempt = tokio::select! {
-                    biased;
-                    _ = cancel_rx.changed() => break 'outer,
-                    attempt = client.subscribe_dag_bound(&ws_id, &rpath, Some(binding)) => attempt,
-                };
-
-                match attempt {
-                    Ok(mut rx) => {
-                        // The daemon acknowledges SubscribeDag before it attaches to the paired
-                        // host, so this Ok means "accepted", not "streaming". Resetting the
-                        // backoff here made a refused attach retry once per second forever.
-                        // Only a frame proves the stream works; see the receive arm below.
-                        let mut saw_frame = false;
-                        loop {
-                            // Biased on cancellation so a queued frame can never be
-                            // emitted after unwatch under this watcher generation.
-                            tokio::select! {
-                                biased;
-                                changed = cancel_rx.changed() => {
-                                    if changed.is_err() || *cancel_rx.borrow() {
-                                        break 'outer;
-                                    }
-                                }
-                                maybe_msg = rx.recv() => {
-                                    match maybe_msg {
-                                        Some(msg) => {
-                                            // An accepted frame proves the stream works: only
-                                            // this clears the budget and the backoff.
-                                            if !saw_frame {
-                                                saw_frame = true;
-                                                retry_delay = std::time::Duration::from_millis(1000);
-                                            }
-                                            budget.clear();
-                                            match msg {
-                                                crate::daemon::protocol::DaemonStreamMessage::DagInventory {
-                                                    runs,
-                                                    ..
-                                                } => {
-                                                    let key = format!("paired:{ws_id}:{rpath}");
-                                                    for snapshot in runs {
-                                                        let payload = DagRunUpdatedPayload {
-                                                            project_path: key.clone(),
-                                                            generation,
-                                                            snapshot,
-                                                        };
-                                                        let _ = app_clone.emit("dag-run-updated", &payload);
-                                                    }
-                                                }
-                                                crate::daemon::protocol::DaemonStreamMessage::DagRunUpdated {
-                                                    snapshot,
-                                                    ..
-                                                } => {
-                                                    let key = format!("paired:{ws_id}:{rpath}");
-                                                    let payload = DagRunUpdatedPayload {
-                                                        project_path: key,
-                                                        generation,
-                                                        snapshot: *snapshot,
-                                                    };
-                                                    let _ = app_clone.emit("dag-run-updated", &payload);
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                        None => {
-                                            if saw_frame {
-                                                // A working stream dropped: reconnect promptly.
-                                                tracing::info!(workspace_id = %ws_id, "Paired DAG stream disconnected, will reconnect");
-                                                retry_delay = std::time::Duration::from_millis(1000);
-                                            } else {
-                                                // The attach was refused and the daemon closed
-                                                // the stream without a frame. Counting it is
-                                                // what makes the budget and the backoff bound
-                                                // real instead of resetting them per attempt.
-                                                tracing::warn!(workspace_id = %ws_id, "Paired DAG stream closed before its first frame");
-                                                let failure = SshWatchFailureKind::Transport(
-                                                    "paired DAG stream closed before its first frame".to_string(),
-                                                );
-                                                // Recorded unconditionally: an unwatch is
-                                                // handled by the biased cancellation arm above,
-                                                // which wins before this branch can run.
-                                                if let Some(payload) = budget.record(
-                                                    false,
-                                                    &failure,
-                                                    &binding_host_id,
-                                                    &watched_key,
-                                                    generation,
-                                                ) {
-                                                    let _ = app_clone.emit("dag-watch-status", &payload);
-                                                }
-                                            }
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, workspace_id = %ws_id, "Failed to subscribe to paired DAG stream, counting it against the shared budget");
-                        let failure = classify_paired_watch_error(&error);
-                        if let Some(payload) = budget.record(
-                            *cancel_rx.borrow(),
-                            &failure,
-                            &binding_host_id,
-                            &watched_key,
-                            generation,
-                        ) {
-                            let _ = app_clone.emit("dag-watch-status", &payload);
-                        }
-                    }
-                }
-
-                if !paired_watch_retry_sleep(
-                    &mut cancel_rx,
-                    &mut retry_delay,
-                    PAIRED_WATCH_SUBSCRIBE_MAX_RETRY_DELAY,
-                )
-                .await
-                {
-                    break 'outer;
-                }
-            }
-
-            unregister_watcher(&watched_key, generation);
-        });
+    if let Some((generation, cancel_rx)) = registration {
+        tauri::async_runtime::spawn(run_paired_dag_watch(
+            app.clone(),
+            Arc::clone(&daemon_client),
+            PairedDagWatch {
+                workspace_id: workspace_id.clone(),
+                remote_path: remote_path.clone(),
+                host_id: binding_host_id,
+                remote_workspace_id: binding_workspace,
+                key: synthetic_key.clone(),
+            },
+            generation,
+            cancel_rx,
+        ));
     }
 
     Ok(DagWatchProjectResponse {
@@ -652,6 +453,236 @@ pub async fn dag_watch_paired_project<R: tauri::Runtime>(
         runs: Vec::new(),
         failure: None,
     })
+}
+
+/// One paired DAG subscription: the desktop workspace and path it is shown under, and the paired
+/// host workspace it is bound to. `key` is the project path the UI watches.
+struct PairedDagWatch {
+    workspace_id: String,
+    remote_path: String,
+    host_id: String,
+    remote_workspace_id: String,
+    key: String,
+}
+
+/// Streams a paired host's DAG runs to the UI until the watcher is cancelled. Relay-paired
+/// projects and SSH targets that run a Ferryx daemon share it.
+async fn run_paired_dag_watch<R: tauri::Runtime>(
+    app_clone: AppHandle<R>,
+    client: Arc<crate::daemon::client::DaemonClient>,
+    watch: PairedDagWatch,
+    generation: u64,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let PairedDagWatch {
+        workspace_id: ws_id,
+        remote_path: rpath,
+        host_id: binding_host_id,
+        remote_workspace_id: binding_workspace,
+        key: watched_key,
+    } = watch;
+    let mut retry_delay = tokio::time::Duration::from_millis(1000);
+    let mut budget = WatchRetryBudget::new();
+    'outer: loop {
+        if *cancel_rx.borrow() {
+            break 'outer;
+        }
+
+        // Identity is pinned to (host, remote workspace); the grant generation
+        // is re-resolved per attempt because a re-pair rotates it and would
+        // otherwise strand this subscription on a retired credential. A host
+        // that is gone or no longer machine-granted is not substituted.
+        let current = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => break 'outer,
+            hosts = client.paired_host_list() => hosts,
+        };
+
+        // A host-list RPC failure and a listed-but-unauthorized host are both
+        // surfaced: retrying them silently left the pane with no badge and no way
+        // to learn that the grant or the RPC path itself was broken.
+        let resolved: Result<crate::daemon::protocol::PairedDagBinding, SshWatchFailureKind> =
+            match current {
+                Ok(hosts) => match hosts.into_iter().find(|candidate| {
+                    candidate.host_id == binding_host_id
+                        && candidate.auth_status
+                            == crate::paired_host::inventory::AuthStatus::Paired
+                }) {
+                    Some(host) => Ok(crate::daemon::protocol::PairedDagBinding {
+                        host_id: binding_host_id.clone(),
+                        generation: host.generation,
+                        remote_workspace_id: binding_workspace.clone(),
+                    }),
+                    None => Err(classify_paired_watch_failure(
+                        "PAIRED_HOST_NOT_PAIRED",
+                        &format!(
+                            "Paired host '{binding_host_id}' is listed but not machine-authorized"
+                        ),
+                    )),
+                },
+                Err(error) => Err(classify_paired_watch_failure(&error.code, &error.message)),
+            };
+
+        let binding = match resolved {
+            // A successful lookup is NOT proof of a working stream: it must not
+            // clear the budget, or consecutive subscribe failures never accumulate.
+            Ok(binding) => binding,
+            Err(failure) => {
+                tracing::warn!(
+                    workspace_id = %ws_id,
+                    message = %failure.message(),
+                    "Paired DAG watch resolution failed, counting it against the shared budget"
+                );
+                if let Some(payload) = budget.record(
+                    *cancel_rx.borrow(),
+                    &failure,
+                    &binding_host_id,
+                    &watched_key,
+                    generation,
+                ) {
+                    let _ = app_clone.emit("dag-watch-status", &payload);
+                }
+                // A bounded transient failure must not kill the watch: keep retrying
+                // while the reported failure stays visible to the pane.
+                if !paired_watch_retry_sleep(
+                    &mut cancel_rx,
+                    &mut retry_delay,
+                    PAIRED_WATCH_MAX_RETRY_DELAY,
+                )
+                .await
+                {
+                    break 'outer;
+                }
+                continue;
+            }
+        };
+
+        // Connecting is itself cancellable: an unwatch during the handshake
+        // must not be deferred until the subscription completes.
+        let attempt = tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => break 'outer,
+            attempt = client.subscribe_dag_bound(&ws_id, &rpath, Some(binding)) => attempt,
+        };
+
+        match attempt {
+            Ok(mut rx) => {
+                // The daemon acknowledges SubscribeDag before it attaches to the paired
+                // host, so this Ok means "accepted", not "streaming". Resetting the
+                // backoff here made a refused attach retry once per second forever.
+                // Only a frame proves the stream works; see the receive arm below.
+                let mut saw_frame = false;
+                loop {
+                    // Biased on cancellation so a queued frame can never be
+                    // emitted after unwatch under this watcher generation.
+                    tokio::select! {
+                        biased;
+                        changed = cancel_rx.changed() => {
+                            if changed.is_err() || *cancel_rx.borrow() {
+                                break 'outer;
+                            }
+                        }
+                        maybe_msg = rx.recv() => {
+                            match maybe_msg {
+                                Some(msg) => {
+                                    // An accepted frame proves the stream works: only
+                                    // this clears the budget and the backoff.
+                                    if !saw_frame {
+                                        saw_frame = true;
+                                        retry_delay = std::time::Duration::from_millis(1000);
+                                    }
+                                    budget.clear();
+                                    match msg {
+                                        crate::daemon::protocol::DaemonStreamMessage::DagInventory {
+                                            runs,
+                                            ..
+                                        } => {
+                                            let key = watched_key.clone();
+                                            for snapshot in runs {
+                                                let payload = DagRunUpdatedPayload {
+                                                    project_path: key.clone(),
+                                                    generation,
+                                                    snapshot,
+                                                };
+                                                let _ = app_clone.emit("dag-run-updated", &payload);
+                                            }
+                                        }
+                                        crate::daemon::protocol::DaemonStreamMessage::DagRunUpdated {
+                                            snapshot,
+                                            ..
+                                        } => {
+                                            let key = watched_key.clone();
+                                            let payload = DagRunUpdatedPayload {
+                                                project_path: key,
+                                                generation,
+                                                snapshot: *snapshot,
+                                            };
+                                            let _ = app_clone.emit("dag-run-updated", &payload);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                None => {
+                                    if saw_frame {
+                                        // A working stream dropped: reconnect promptly.
+                                        tracing::info!(workspace_id = %ws_id, "Paired DAG stream disconnected, will reconnect");
+                                        retry_delay = std::time::Duration::from_millis(1000);
+                                    } else {
+                                        // The attach was refused and the daemon closed
+                                        // the stream without a frame. Counting it is
+                                        // what makes the budget and the backoff bound
+                                        // real instead of resetting them per attempt.
+                                        tracing::warn!(workspace_id = %ws_id, "Paired DAG stream closed before its first frame");
+                                        let failure = SshWatchFailureKind::Transport(
+                                            "paired DAG stream closed before its first frame".to_string(),
+                                        );
+                                        // Recorded unconditionally: an unwatch is
+                                        // handled by the biased cancellation arm above,
+                                        // which wins before this branch can run.
+                                        if let Some(payload) = budget.record(
+                                            false,
+                                            &failure,
+                                            &binding_host_id,
+                                            &watched_key,
+                                            generation,
+                                        ) {
+                                            let _ = app_clone.emit("dag-watch-status", &payload);
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, workspace_id = %ws_id, "Failed to subscribe to paired DAG stream, counting it against the shared budget");
+                let failure = classify_paired_watch_error(&error);
+                if let Some(payload) = budget.record(
+                    *cancel_rx.borrow(),
+                    &failure,
+                    &binding_host_id,
+                    &watched_key,
+                    generation,
+                ) {
+                    let _ = app_clone.emit("dag-watch-status", &payload);
+                }
+            }
+        }
+
+        if !paired_watch_retry_sleep(
+            &mut cancel_rx,
+            &mut retry_delay,
+            PAIRED_WATCH_SUBSCRIBE_MAX_RETRY_DELAY,
+        )
+        .await
+        {
+            break 'outer;
+        }
+    }
+
+    unregister_watcher(&watched_key, generation);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -749,50 +780,6 @@ pub(crate) fn classify_ssh_ipc_error(err: &IpcError) -> SshWatchFailureKind {
     }
 
     SshWatchFailureKind::Other(err.message.clone())
-}
-
-pub(crate) fn classify_bridge_error(err: &crate::ssh::bridge::BridgeError) -> SshWatchFailureKind {
-    match err {
-        crate::ssh::bridge::BridgeError::SshSetup(ipc_err) => classify_ssh_ipc_error(ipc_err),
-        crate::ssh::bridge::BridgeError::ProcessExited { code, stderr } => {
-            let lower_stderr = stderr.to_lowercase();
-            if *code == Some(127) || stderr.contains("FERRYX_ERR_HELPER_MISSING") {
-                SshWatchFailureKind::HelperMissing(format!(
-                    "Helper process missing (exit 127): {stderr}"
-                ))
-            } else if *code == Some(126) || stderr.contains("FERRYX_ERR_HELPER_NOT_EXECUTABLE") {
-                SshWatchFailureKind::HelperMissing(format!(
-                    "Helper process not executable (exit 126): {stderr}"
-                ))
-            } else if (*code == Some(255) || code.is_none())
-                && (lower_stderr.contains("permission denied")
-                    || lower_stderr.contains("host key verification failed")
-                    || lower_stderr.contains("authentication failed"))
-            {
-                SshWatchFailureKind::Authentication(format!("SSH authentication failed: {stderr}"))
-            } else {
-                SshWatchFailureKind::Transport(format!("SSH process exited ({code:?}): {stderr}"))
-            }
-        }
-        crate::ssh::bridge::BridgeError::HostMismatch { expected, actual } => {
-            SshWatchFailureKind::Authentication(format!(
-                "Host mismatch: expected {expected}, actual {actual}"
-            ))
-        }
-        crate::ssh::bridge::BridgeError::Timeout(msg) => {
-            SshWatchFailureKind::Transport(format!("Operation timed out: {msg}"))
-        }
-        crate::ssh::bridge::BridgeError::ConnectionClosed => {
-            SshWatchFailureKind::Transport("Connection closed".into())
-        }
-        crate::ssh::bridge::BridgeError::Io(io_err) => {
-            SshWatchFailureKind::Transport(io_err.to_string())
-        }
-        crate::ssh::bridge::BridgeError::ProcessSpawn(msg) => {
-            SshWatchFailureKind::Transport(format!("Process spawn failed: {msg}"))
-        }
-        other => SshWatchFailureKind::Other(other.to_string()),
-    }
 }
 
 pub(crate) fn decide_ssh_watch_step(
@@ -939,398 +926,68 @@ pub(crate) async fn wait_ssh_capability_retry(
     SshCapabilityRetryAction::Retry
 }
 
-async fn prepare_qualified_dag_helper<R: tauri::Runtime>(
-    _app: &AppHandle<R>,
-    host: &crate::ssh::SshHost,
-    environment: &crate::ssh::runtime::RemoteEnvironment,
-) -> Result<crate::ssh::helper_setup::HelperLocation, IpcError> {
-    crate::ipc::ssh::ensure_qualified_ssh_helper(host, environment).await
-}
-
+/// Watches the DAG runs of an SSH project. The SSH host's own Ferryx daemon owns that journal, so
+/// the host is paired over SSH and its runs stream exactly as a paired project's do, under the
+/// `ssh:` key the UI watches.
 #[tauri::command]
 pub async fn dag_watch_ssh_project<R: tauri::Runtime>(
     workspace_id: String,
     remote_path: String,
     app: AppHandle<R>,
+    daemon_client: State<'_, Arc<crate::daemon::client::DaemonClient>>,
 ) -> Result<DagWatchProjectResponse, IpcError> {
     let synthetic_key = format!("ssh:{workspace_id}:{remote_path}");
+    let store = crate::ipc::ssh::get_ssh_store_path(&app)?;
+    let lookup = workspace_id.clone();
+    let (project, host) =
+        run_blocking(move || crate::ssh::projects::resolve(&store, &lookup)).await?;
+    let view = daemon_client.paired_host_ssh_route(host).await?;
+    let registered = daemon_client
+        .paired_host_operation(crate::paired_host::client::OperationRequest {
+            host_id: view.host_id.clone(),
+            generation: view.generation,
+            operation: crate::paired_host::client::Operation::RegisterProject {
+                request: crate::remote::machine_protocol::RegisterRequest {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    repo_path: project.repo_root,
+                },
+            },
+        })
+        .await
+        .map_err(|error| {
+            crate::ipc::terminal::map_client_error(
+                &error,
+                Some(&view.host_id),
+                Some(view.generation),
+            )
+        })?;
+    let crate::paired_host::client::OperationResult::RegisterProject(registered) =
+        registered.result
+    else {
+        return Err(IpcError::internal(
+            "Paired host returned an unexpected response",
+        ));
+    };
+
     let registration = register_watcher(&synthetic_key);
     let response_generation = registration
         .as_ref()
         .map(|(generation, _)| *generation)
         .or_else(|| watcher_generation(&synthetic_key));
-
-    if let Some((generation, mut cancel_rx)) = registration {
-        let watched_key = synthetic_key.clone();
-        let app_clone = app.clone();
-        let ws_id = workspace_id.clone();
-
-        tauri::async_runtime::spawn(async move {
-            let mut retry_delay = tokio::time::Duration::from_millis(1500);
-            let mut consecutive_terminal_failures = 0u32;
-            let mut consecutive_transport_failures = 0u32;
-
-            'outer: loop {
-                if *cancel_rx.borrow() {
-                    break 'outer;
-                }
-
-                let store = match crate::ipc::ssh::get_ssh_store_path(&app_clone) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "Failed to get SSH store path for DAG watch, will retry");
-                        let failure = classify_ssh_ipc_error(&e);
-                        match decide_ssh_watch_step(
-                            *cancel_rx.borrow(),
-                            &failure,
-                            consecutive_terminal_failures,
-                            consecutive_transport_failures,
-                            &ws_id,
-                            &watched_key,
-                            Some(generation),
-                        ) {
-                            SshWatchDecision::Cancel => break 'outer,
-                            SshWatchDecision::Terminal(payload) => {
-                                let _ = app_clone.emit("dag-watch-status", &payload);
-                                break 'outer;
-                            }
-                            SshWatchDecision::Retry {
-                                consecutive_terminal_failures: term,
-                                consecutive_transport_failures: trans,
-                            } => {
-                                consecutive_terminal_failures = term;
-                                consecutive_transport_failures = trans;
-                            }
-                        }
-                        tokio::select! {
-                            changed = cancel_rx.changed() => {
-                                if changed.is_err() || *cancel_rx.borrow() {
-                                    break 'outer;
-                                }
-                            }
-                            _ = tokio::time::sleep(retry_delay) => {}
-                        }
-                        retry_delay =
-                            std::cmp::min(retry_delay * 2, tokio::time::Duration::from_secs(10));
-                        continue;
-                    }
-                };
-
-                let ws_lookup = ws_id.clone();
-                let resolved = crate::ipc::run_blocking(move || {
-                    crate::ssh::projects::resolve(&store, &ws_lookup)
-                })
-                .await;
-
-                let (project, host) = match resolved {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        tracing::warn!(error = %e, workspace_id = %ws_id, "Failed to resolve SSH project for DAG watch, will retry");
-                        let failure = classify_ssh_ipc_error(&e);
-                        match decide_ssh_watch_step(
-                            *cancel_rx.borrow(),
-                            &failure,
-                            consecutive_terminal_failures,
-                            consecutive_transport_failures,
-                            &ws_id,
-                            &watched_key,
-                            Some(generation),
-                        ) {
-                            SshWatchDecision::Cancel => break 'outer,
-                            SshWatchDecision::Terminal(payload) => {
-                                let _ = app_clone.emit("dag-watch-status", &payload);
-                                break 'outer;
-                            }
-                            SshWatchDecision::Retry {
-                                consecutive_terminal_failures: term,
-                                consecutive_transport_failures: trans,
-                            } => {
-                                consecutive_terminal_failures = term;
-                                consecutive_transport_failures = trans;
-                            }
-                        }
-                        tokio::select! {
-                            changed = cancel_rx.changed() => {
-                                if changed.is_err() || *cancel_rx.borrow() {
-                                    break 'outer;
-                                }
-                            }
-                            _ = tokio::time::sleep(retry_delay) => {}
-                        }
-                        retry_delay =
-                            std::cmp::min(retry_delay * 2, tokio::time::Duration::from_secs(10));
-                        continue;
-                    }
-                };
-
-                let detected = tokio::select! {
-                    biased;
-                    _ = cancel_rx.changed() => break 'outer,
-                    result = crate::ssh::runtime::detect(&host) => result,
-                };
-                let environment = match detected {
-                    Ok(env) => env,
-                    Err(e) => {
-                        tracing::warn!(error = %e, host_id = %host.id, "Failed to detect SSH runtime for DAG watch, will retry");
-                        let failure = classify_ssh_ipc_error(&e);
-                        match decide_ssh_watch_step(
-                            *cancel_rx.borrow(),
-                            &failure,
-                            consecutive_terminal_failures,
-                            consecutive_transport_failures,
-                            &host.id,
-                            &watched_key,
-                            Some(generation),
-                        ) {
-                            SshWatchDecision::Cancel => break 'outer,
-                            SshWatchDecision::Terminal(payload) => {
-                                let _ = app_clone.emit("dag-watch-status", &payload);
-                                break 'outer;
-                            }
-                            SshWatchDecision::Retry {
-                                consecutive_terminal_failures: term,
-                                consecutive_transport_failures: trans,
-                            } => {
-                                consecutive_terminal_failures = term;
-                                consecutive_transport_failures = trans;
-                            }
-                        }
-                        tokio::select! {
-                            changed = cancel_rx.changed() => {
-                                if changed.is_err() || *cancel_rx.borrow() {
-                                    break 'outer;
-                                }
-                            }
-                            _ = tokio::time::sleep(retry_delay) => {}
-                        }
-                        retry_delay =
-                            std::cmp::min(retry_delay * 2, tokio::time::Duration::from_secs(10));
-                        continue;
-                    }
-                };
-
-                let prepared_location =
-                    prepare_qualified_dag_helper(&app_clone, &host, &environment).await;
-
-                let location = match prepared_location {
-                    Ok(loc) => loc,
-                    Err(e) => {
-                        tracing::warn!(error = %e, host_id = %host.id, "Failed to prepare qualified helper for DAG watch, will retry");
-                        let failure = classify_ssh_ipc_error(&e);
-                        match decide_ssh_watch_step(
-                            *cancel_rx.borrow(),
-                            &failure,
-                            consecutive_terminal_failures,
-                            consecutive_transport_failures,
-                            &host.id,
-                            &watched_key,
-                            Some(generation),
-                        ) {
-                            SshWatchDecision::Cancel => break 'outer,
-                            SshWatchDecision::Terminal(payload) => {
-                                let _ = app_clone.emit("dag-watch-status", &payload);
-                                break 'outer;
-                            }
-                            SshWatchDecision::Retry {
-                                consecutive_terminal_failures: term,
-                                consecutive_transport_failures: trans,
-                            } => {
-                                consecutive_terminal_failures = term;
-                                consecutive_transport_failures = trans;
-                            }
-                        }
-                        tokio::select! {
-                            changed = cancel_rx.changed() => {
-                                if changed.is_err() || *cancel_rx.borrow() {
-                                    break 'outer;
-                                }
-                            }
-                            _ = tokio::time::sleep(retry_delay) => {}
-                        }
-                        retry_delay =
-                            std::cmp::min(retry_delay * 2, tokio::time::Duration::from_secs(10));
-                        continue;
-                    }
-                };
-
-                let connected = tokio::select! {
-                    biased;
-                    _ = cancel_rx.changed() => break 'outer,
-                    result = crate::ssh::bridge::SshBridgeClient::connect(
-                        &host, &environment, &location,
-                    ) => result,
-                };
-                let client = match connected {
-                    Ok(c) => c,
-                    Err(e) => {
-                        tracing::warn!(error = %e, host_id = %host.id, "Failed to connect SshBridgeClient for DAG watch, will retry");
-                        let failure = classify_bridge_error(&e);
-                        match decide_ssh_watch_step(
-                            *cancel_rx.borrow(),
-                            &failure,
-                            consecutive_terminal_failures,
-                            consecutive_transport_failures,
-                            &host.id,
-                            &watched_key,
-                            Some(generation),
-                        ) {
-                            SshWatchDecision::Cancel => break 'outer,
-                            SshWatchDecision::Terminal(payload) => {
-                                let _ = app_clone.emit("dag-watch-status", &payload);
-                                break 'outer;
-                            }
-                            SshWatchDecision::Retry {
-                                consecutive_terminal_failures: term,
-                                consecutive_transport_failures: trans,
-                            } => {
-                                consecutive_terminal_failures = term;
-                                consecutive_transport_failures = trans;
-                            }
-                        }
-                        tokio::select! {
-                            changed = cancel_rx.changed() => {
-                                if changed.is_err() || *cancel_rx.borrow() {
-                                    break 'outer;
-                                }
-                            }
-                            _ = tokio::time::sleep(retry_delay) => {}
-                        }
-                        retry_delay =
-                            std::cmp::min(retry_delay * 2, tokio::time::Duration::from_secs(10));
-                        continue;
-                    }
-                };
-
-                if !client.supports_dag_stream() {
-                    tracing::warn!(
-                        host_id = %host.id,
-                        workspace_id = %ws_id,
-                        "SSH helper does not advertise dagSubscribeV1 capability, will retry"
-                    );
-                    let _ = client.close().await;
-                    let failure = SshWatchFailureKind::CapabilityMissing(
-                        "SSH helper does not advertise dagSubscribeV1 capability".into(),
-                    );
-                    match decide_ssh_watch_step(
-                        *cancel_rx.borrow(),
-                        &failure,
-                        consecutive_terminal_failures,
-                        consecutive_transport_failures,
-                        &host.id,
-                        &watched_key,
-                        Some(generation),
-                    ) {
-                        SshWatchDecision::Cancel => break 'outer,
-                        SshWatchDecision::Terminal(payload) => {
-                            let _ = app_clone.emit("dag-watch-status", &payload);
-                            break 'outer;
-                        }
-                        SshWatchDecision::Retry {
-                            consecutive_terminal_failures: term,
-                            consecutive_transport_failures: trans,
-                        } => {
-                            consecutive_terminal_failures = term;
-                            consecutive_transport_failures = trans;
-                        }
-                    }
-                    match wait_ssh_capability_retry(
-                        &mut cancel_rx,
-                        &mut retry_delay,
-                        tokio::time::Duration::from_secs(10),
-                    )
-                    .await
-                    {
-                        SshCapabilityRetryAction::Retry => continue,
-                        SshCapabilityRetryAction::Cancel => break 'outer,
-                    }
-                }
-
-                retry_delay = tokio::time::Duration::from_millis(1500);
-
-                let stream_result = tokio::select! {
-                    biased;
-                    _ = cancel_rx.changed() => None,
-                    result = async {
-                        client.project_register(&project.workspace_id, &project.repo_root).await?;
-                        let (mut subscription, mut frame) = client
-                            .dag_subscribe(&host, &environment, &location, &project.workspace_id)
-                            .await?;
-                        loop {
-                            for dropped in &frame.dropped {
-                                tracing::warn!(?dropped, workspace_id = %ws_id, "SSH DAG checkpoint omitted by helper");
-                            }
-                            for value in frame.runs {
-                                match parse_run_checkpoint(&value.to_string()) {
-                                    Ok(snapshot) => {
-                                        consecutive_terminal_failures = 0;
-                                        consecutive_transport_failures = 0;
-                                        let payload = DagRunUpdatedPayload {
-                                            project_path: watched_key.clone(),
-                                            generation,
-                                            snapshot,
-                                        };
-                                        let _ = app_clone.emit("dag-run-updated", &payload);
-                                    }
-                                    Err(error) => tracing::warn!(%error, "Invalid SSH DAG checkpoint"),
-                                }
-                            }
-                            if frame.closed {
-                                return Err(crate::ssh::bridge::BridgeError::ConnectionClosed);
-                            }
-                            let wait = if frame.more {
-                                tokio::time::Duration::ZERO
-                            } else {
-                                tokio::time::Duration::from_secs(25)
-                            };
-                            frame = subscription.next_frame(wait).await?;
-                        }
-                    } => Some(result),
-                };
-
-                let _ = client.close().await;
-                match stream_result {
-                    None => break 'outer,
-                    Some(Err(error)) => {
-                        tracing::warn!(%error, workspace_id = %ws_id, "SSH DAG stream failed, will reconnect");
-                        let failure = classify_bridge_error(&error);
-                        match decide_ssh_watch_step(
-                            *cancel_rx.borrow(),
-                            &failure,
-                            consecutive_terminal_failures,
-                            consecutive_transport_failures,
-                            &host.id,
-                            &watched_key,
-                            Some(generation),
-                        ) {
-                            SshWatchDecision::Cancel => break 'outer,
-                            SshWatchDecision::Terminal(payload) => {
-                                let _ = app_clone.emit("dag-watch-status", &payload);
-                                break 'outer;
-                            }
-                            SshWatchDecision::Retry {
-                                consecutive_terminal_failures: term,
-                                consecutive_transport_failures: trans,
-                            } => {
-                                consecutive_terminal_failures = term;
-                                consecutive_transport_failures = trans;
-                            }
-                        }
-                    }
-                    Some(Ok::<(), crate::ssh::bridge::BridgeError>(())) => break 'outer,
-                }
-                tokio::select! {
-                    changed = cancel_rx.changed() => {
-                        if changed.is_err() || *cancel_rx.borrow() {
-                            break 'outer;
-                        }
-                    }
-                    _ = tokio::time::sleep(retry_delay) => {}
-                }
-                retry_delay = std::cmp::min(retry_delay * 2, tokio::time::Duration::from_secs(10));
-            }
-
-            unregister_watcher(&watched_key, generation);
-        });
+    if let Some((generation, cancel_rx)) = registration {
+        tauri::async_runtime::spawn(run_paired_dag_watch(
+            app.clone(),
+            Arc::clone(&daemon_client),
+            PairedDagWatch {
+                workspace_id: workspace_id.clone(),
+                remote_path: remote_path.clone(),
+                host_id: view.host_id,
+                remote_workspace_id: registered.remote_workspace_id,
+                key: synthetic_key.clone(),
+            },
+            generation,
+            cancel_rx,
+        ));
     }
 
     Ok(DagWatchProjectResponse {
@@ -2088,7 +1745,7 @@ mod tests {
     }
 
     #[test]
-    fn test_classify_ssh_ipc_and_bridge_errors() {
+    fn test_classify_ssh_ipc_errors() {
         // Helper missing by code
         let err_missing = IpcError::new(IpcErrorCode::CliExecutableNotFound, "not found");
         assert_eq!(
@@ -2133,38 +1790,6 @@ mod tests {
             classify_ssh_ipc_error(&err_trans),
             SshWatchFailureKind::Transport("timed out".into())
         );
-
-        // Bridge process exit 127 (helper missing)
-        let bridge_missing = crate::ssh::bridge::BridgeError::ProcessExited {
-            code: Some(127),
-            stderr: "FERRYX_ERR_HELPER_MISSING".into(),
-        };
-        assert!(matches!(
-            classify_bridge_error(&bridge_missing),
-            SshWatchFailureKind::HelperMissing(_)
-        ));
-
-        // Bridge process exit 255 (auth failure)
-        let bridge_auth = crate::ssh::bridge::BridgeError::ProcessExited {
-            code: Some(255),
-            stderr: "Permission denied (publickey,password)".into(),
-        };
-        assert!(matches!(
-            classify_bridge_error(&bridge_auth),
-            SshWatchFailureKind::Authentication(_)
-        ));
-    }
-
-    #[test]
-    fn test_classify_bridge_error_treats_code_none_with_auth_stderr_as_authentication() {
-        let bridge_auth_no_code = crate::ssh::bridge::BridgeError::ProcessExited {
-            code: None,
-            stderr: "Permission denied (publickey).".into(),
-        };
-        assert!(matches!(
-            classify_bridge_error(&bridge_auth_no_code),
-            SshWatchFailureKind::Authentication(_)
-        ));
     }
 
     #[test]

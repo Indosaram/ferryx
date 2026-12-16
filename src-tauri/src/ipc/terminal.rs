@@ -1159,7 +1159,7 @@ pub(crate) fn infer_worktree_slug(
     })
 }
 
-fn paired_resume_startup(
+pub(crate) fn paired_resume_startup(
     startup: Option<&TerminalStartup>,
 ) -> crate::remote::machine_protocol::Startup {
     match startup {

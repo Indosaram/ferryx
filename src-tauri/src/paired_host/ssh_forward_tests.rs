@@ -174,6 +174,16 @@ async fn test_forward_bridges_attach_and_beats_slow_relay_in_race() {
     abort.abort();
 }
 
+#[test]
+fn a_linked_machine_forwards_to_the_port_its_probe_reported() {
+    record_linked_gateway_port("machine-linked-port", 47123);
+    assert_eq!(forward_gateway_port("machine-linked-port", &[]), 47123);
+    assert_eq!(
+        forward_gateway_port("machine-never-linked", &[]),
+        crate::remote::state::REMOTE_GATEWAY_PORT
+    );
+}
+
 #[tokio::test]
 async fn verified_link_is_adopted_only_when_none_is_stored() {
     record_verified_link("ssh-adopt-box", "machine-adopt");

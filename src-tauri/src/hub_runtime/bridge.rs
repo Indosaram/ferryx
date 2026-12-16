@@ -794,8 +794,6 @@ impl TaskLauncher for DaemonBridge {
                         &workspace,
                         options.with_pane_env(pane),
                         None,
-                        #[cfg(test)]
-                        None,
                     )
                     .await
                     .map_err(|error| HubError::message(error.to_string()));

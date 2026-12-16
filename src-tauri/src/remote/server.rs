@@ -8577,6 +8577,7 @@ mod paired_browser_command_tests {
             installation_id: None,
             attach_public_key: None,
             account_machine_id: None,
+            ssh_login_grant: false,
         }
     }
 
@@ -12319,6 +12320,7 @@ fn desktop_reference_device() -> DeviceInfo {
         installation_id: None,
         attach_public_key: None,
         account_machine_id: None,
+        ssh_login_grant: false,
     }
 }
 
@@ -15709,9 +15711,13 @@ async fn bind_and_serve(
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
-    if track_bound_address {
+    let epoch = track_bound_address.then(|| {
         *state.bound_address.write() = Some(local_addr.to_string());
-    }
+        state
+            .primary_listener_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    });
 
     let listener = GatewayListener::new(listener, local_addr);
     let closer = listener.clone();
@@ -15733,7 +15739,12 @@ async fn bind_and_serve(
         .await
         .ok();
 
-        if track_bound_address {
+        if epoch.is_some_and(|epoch| {
+            state_clone
+                .primary_listener_epoch
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == epoch
+        }) {
             *state_clone.is_running.write() = false;
             *state_clone.bound_address.write() = None;
             // The gateway is no longer serving, so it must stop advertising itself: a stale
@@ -15785,9 +15796,43 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
     resolver: Arc<dyn crate::remote::state::InterfaceResolver>,
     allow_insecure_direct: bool,
 ) -> Result<(RemoteServerHandle, SocketAddr), String> {
-    let config = state.config.read().clone();
-    if config.mode == RemoteNetworkMode::Off {
-        return Err("Remote gateway is OFF".into());
+    start_remote_server_inner(state, resolver, allow_insecure_direct, None).await
+}
+
+/// Starts only the baseline loopback listener on `port` while the saved mode stays `Off`, for a
+/// grant to a caller that reaches it through an SSH forward. No external interface, no relay;
+/// the saved config is neither read for a mode nor changed.
+pub async fn start_loopback_only_remote_server(
+    state: Arc<RemoteGatewayState>,
+    port: u16,
+) -> Result<(RemoteServerHandle, SocketAddr), String> {
+    start_remote_server_inner(
+        state,
+        Arc::new(crate::remote::state::SystemInterfaceResolver),
+        false,
+        Some(port),
+    )
+    .await
+}
+
+/// `loopback_only_port`: [`start_loopback_only_remote_server`]; `None` serves the saved mode.
+async fn start_remote_server_inner(
+    state: Arc<RemoteGatewayState>,
+    resolver: Arc<dyn crate::remote::state::InterfaceResolver>,
+    allow_insecure_direct: bool,
+    loopback_only_port: Option<u16>,
+) -> Result<(RemoteServerHandle, SocketAddr), String> {
+    let mut config = state.config.read().clone();
+    match loopback_only_port {
+        Some(port) => {
+            config.mode = RemoteNetworkMode::Off;
+            config.relay_url = None;
+            config.port = port;
+        }
+        None if config.mode == RemoteNetworkMode::Off => {
+            return Err("Remote gateway is OFF".into());
+        }
+        None => {}
     }
 
     let relay_url = config
@@ -15854,7 +15899,11 @@ pub async fn start_remote_server_with_resolver_and_insecure_opt_in(
     // Resolution or bind failures abort startup and tear down the loopback
     // listener that was already bound above, rather than ever widening the
     // bind to 0.0.0.0 as a fallback.
-    let resolved = resolver.resolve(config.mode);
+    let resolved = if loopback_only_port.is_some() {
+        Ok(None)
+    } else {
+        resolver.resolve(config.mode)
+    };
     let mut gate_status = DirectGatewayGateStatus::LoopbackOnly;
     match resolved {
         // The baseline loopback listener already covers loopback addresses;

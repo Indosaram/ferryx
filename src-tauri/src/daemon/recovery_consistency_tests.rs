@@ -264,7 +264,7 @@ mod tests {
         let server = crate::daemon::server::DaemonServer::new();
         let server = std::sync::Arc::new(server);
         let server_clone = Arc::clone(&server);
-        let (_repo, home_dir) =
+        let (_repo, _home_dir) =
             crate::ipc::run_blocking(move || -> Result<_, crate::ipc::error::IpcError> {
                 let repo = init_test_git_repo();
                 server_clone
@@ -274,7 +274,6 @@ mod tests {
             })
             .await
             .unwrap();
-        let helper_home = home_dir.path().to_str().unwrap().to_string();
         let session_id = server
             .handle_spawn(
                 "local-proj-session",
@@ -287,7 +286,6 @@ mod tests {
                     shell: Some("/bin/sh".to_string()),
                 },
                 None,
-                Some(helper_home),
             )
             .await
             .unwrap();
@@ -370,7 +368,7 @@ mod tests {
         let server = crate::daemon::server::DaemonServer::new();
         let server = std::sync::Arc::new(server);
         let server_clone = Arc::clone(&server);
-        let (_repo, home_dir) =
+        let (_repo, _home_dir) =
             crate::ipc::run_blocking(move || -> Result<_, crate::ipc::error::IpcError> {
                 let repo = init_test_git_repo();
                 server_clone
@@ -380,7 +378,6 @@ mod tests {
             })
             .await
             .unwrap();
-        let helper_home = home_dir.path().to_str().unwrap().to_string();
         let session_id = server
             .handle_spawn(
                 "local-exit-session",
@@ -393,7 +390,6 @@ mod tests {
                     shell: Some("/bin/sh".to_string()),
                 },
                 None,
-                Some(helper_home),
             )
             .await
             .unwrap();

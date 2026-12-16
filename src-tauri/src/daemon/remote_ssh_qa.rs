@@ -154,15 +154,13 @@ async fn exercise(config: &QaConfig) {
         "FERRYX_SSH_QA_REGISTERED {}",
         serde_json::to_string(&response).unwrap()
     );
-    let mut daemon = DaemonServer::new_with_paths(
+    let daemon = DaemonServer::new_with_paths(
         Some(state.path().join("gateway.json")),
         Some(state.path().join("auth.json")),
     );
     let _helper = if config.host.hostname == "127.0.0.1" {
         Some(install_test_helper(&config.host, state.path()).await)
     } else {
-        // External QA uses its explicitly preinstalled helper, never a local-path fixture.
-        daemon.helper_home = None;
         None
     };
     for request in ["qa-new-tab", "qa-split-restore"] {

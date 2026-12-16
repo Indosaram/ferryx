@@ -570,6 +570,7 @@ mod tests {
             installation_id: None,
             attach_public_key: None,
             account_machine_id: None,
+            ssh_login_grant: false,
         }
     }
 

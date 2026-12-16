@@ -1136,12 +1136,15 @@ const PROVISION_CHILD: &str = "FERRYX_SSH_PROVISION_CHILD";
 /// Maps this machine to the bundled helper target that the loopback SSH host
 /// reports. Parent and child run on the same host, so both derive one triple.
 fn local_helper_target_triple() -> String {
-    let os = match std::env::consts::OS {
-        "macos" => "darwin",
-        other => other,
+    // The Rust triple of this build; `HelperTarget`'s serde names are the one table of
+    // bundled targets, so an unsupported host fails there.
+    let suffix = match std::env::consts::OS {
+        "linux" => "unknown-linux-gnu",
+        "macos" => "apple-darwin",
+        "windows" => "pc-windows-msvc",
+        other => panic!("no bundled helper target for {other}"),
     };
-    crate::ssh::helper_assets::resolve_target_from_probe(os, std::env::consts::ARCH)
-        .expect("the local test host must map to a bundled helper target")
+    helper_target_for_triple(&format!("{}-{suffix}", std::env::consts::ARCH))
         .triple()
         .to_string()
 }
@@ -1504,27 +1507,11 @@ async fn remote_ssh_first_spawn_provisions_qualified_helper_child() {
         !exe_dir.ends_with("deps"),
         "the fixture must run from its private copy, never the shared build directory"
     );
-    let target_triple = crate::ipc::ssh::resolve_remote_target_triple(&host, &environment)
-        .await
-        .expect("resolve the remote helper target");
-    assert_eq!(
-        target_triple,
-        local_helper_target_triple(),
-        "the loopback SSH host must report this machine's helper target"
-    );
+    let target_triple = local_helper_target_triple();
     let expected_asset = staged_asset_path(&exe_dir, &target_triple);
     assert!(
         expected_asset.is_file(),
         "the verified asset fixture must be staged beside the private test binary copy"
-    );
-    // Production resolution must pick the private fixture: it is the first
-    // candidate for the packaged layout, ahead of any bundle installed on this
-    // machine and ahead of the repository copy.
-    assert_eq!(
-        crate::ipc::ssh::resolve_bundled_helper_binary(&target_triple)
-            .expect("the staged asset must resolve"),
-        expected_asset,
-        "asset resolution must pick the verified bundle staged for this test"
     );
     let expected_sha256 = crate::ssh::helper_assets::compute_file_sha256(&expected_asset).unwrap();
 
@@ -1742,50 +1729,4 @@ async fn regression_daemon_remote_spawn_3_close_with_unreachable_host_forgets_th
     );
     // The pane can always be closed: a repeated close finds nothing left to stop.
     daemon.handle_close(session_id).await.unwrap();
-}
-
-#[tokio::test]
-async fn regression_daemon_remote_spawn_7_uncommitted_remote_session_is_stopped_and_forgotten() {
-    let dir = tempfile::tempdir().unwrap();
-    let durable = dir.path().join("remote_sessions.json");
-    let desc = serde_json::json!({
-        "backendSessionId": "uncommitted-remote-session",
-        "target": {"hostId":"host-uncommitted","ownerId":"owner","epoch":"1","backendSessionId":"target-uncommitted"},
-        "config": {"host":{"id":"host-uncommitted","label":"host","hostname":"127.0.0.1","port":1,"source":"manual","authMethod":"agent"},"environment":{"platform":"posix","executor":"sh","version":"test","home":"/tmp","temp":"/tmp","git":true},"helper":{"executable":"/helper","root":"/root"},"projectId":"ssh:uncommitted","projectPath":"/project","worktree":null,"agentIdentity":null},
-        "clientRequestId": "req-uncommitted",
-        "remoteCursor": "1",
-        "cols": 80,
-        "rows": 24
-    });
-    std::fs::write(
-        &durable,
-        serde_json::to_vec(&serde_json::json!({
-            "version": 3,
-            "timestamp": 0,
-            "activeWorkspaceId": "",
-            "workspaces": {},
-            "remoteSessions": [{"descriptor": desc, "metadata": null}]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let daemon = DaemonServer::new();
-    daemon.restore_remote_sessions_at(durable).await.unwrap();
-    let id = "uncommitted-remote-session";
-    assert!(daemon.terminal_service.remote().contains(id));
-
-    let result = daemon
-        .session_service
-        .abandon_uncommitted_remote_session(id, Err("disk full".into()))
-        .await;
-
-    assert!(
-        result.is_err(),
-        "the spawn must still report the commit failure"
-    );
-    assert!(
-        !daemon.terminal_service.remote().contains(id),
-        "a remote session nobody can reach must not keep running"
-    );
-    assert!(!daemon.session_router.is_local_session(id));
 }

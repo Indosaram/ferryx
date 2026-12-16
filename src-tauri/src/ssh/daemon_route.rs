@@ -1,0 +1,390 @@
+//! Routes a new SSH session to the target's own Ferryx daemon (todo 4 of
+//! `remove-ssh-remote-helper`).
+//!
+//! The decision is the [`crate::ssh::daemon_probe`] result. `Daemon` continues: the desktop
+//! pairs with that daemon over an SSH forward and opens the session there as a paired session.
+//! `NotInstalled` and `Incompatible` install the desktop's own `ferryx-cli` release with no
+//! account (`ipc::ssh::install_ferryx_daemon`), start its service, probe again and continue.
+//! Nothing here installs or starts the remote helper. Persisted descriptors that already name a
+//! helper location are restored through the helper bridge elsewhere and never reach this module.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use crate::ipc::error::{IpcError, IpcErrorCode};
+use crate::paired_host::inventory::HostView;
+use crate::paired_host::service::{PairedHostService, ServiceError};
+use crate::paired_host::ssh_forward::SshDaemonIdentity;
+use crate::ssh::daemon_probe::DaemonProbe;
+use crate::ssh::runtime::RemoteExecutor;
+use crate::ssh::SshHost;
+
+/// The target has no `ferryx-cli` this desktop can drive (todo 5 installs one).
+pub(crate) const SSH_DAEMON_NOT_INSTALLED: &str = "SSH_DAEMON_NOT_INSTALLED";
+/// The target's `ferryx-cli` predates the identity fields and must be upgraded (todo 5).
+pub(crate) const SSH_DAEMON_UPGRADE_REQUIRED: &str = "SSH_DAEMON_UPGRADE_REQUIRED";
+
+/// The target already runs a Ferryx daemon, so the remote helper must not be installed there.
+pub(crate) const SSH_DAEMON_TARGET: &str = "SSH_DAEMON_TARGET";
+
+pub(crate) fn not_installed_error(host_id: &str) -> IpcError {
+    IpcError::new(
+        IpcErrorCode::Custom(SSH_DAEMON_NOT_INSTALLED.into()),
+        format!("Ferryx is not installed on SSH host '{host_id}'"),
+    )
+    .with_details(serde_json::json!({ "hostId": host_id }))
+}
+
+pub(crate) fn upgrade_required_error(host_id: &str, version: Option<&str>) -> IpcError {
+    IpcError::new(
+        IpcErrorCode::Custom(SSH_DAEMON_UPGRADE_REQUIRED.into()),
+        format!("Ferryx on SSH host '{host_id}' must be upgraded"),
+    )
+    .with_details(serde_json::json!({ "hostId": host_id, "version": version }))
+}
+
+/// Whether a link failure means the target daemon is not running, as opposed to a trust or
+/// transport failure: `ferryx-cli remote ssh-grant` answers `HOST_UNAVAILABLE` when nothing
+/// listens on the daemon socket.
+pub(crate) fn is_daemon_absent(error: &IpcError) -> bool {
+    error
+        .message
+        .contains("HOST_UNAVAILABLE: No daemon is running")
+}
+
+/// `Ok` when the probe found an attach-capable daemon; the typed todo 5 refusals otherwise.
+pub(crate) fn require_daemon(host_id: &str, probe: DaemonProbe) -> Result<(), IpcError> {
+    match probe {
+        DaemonProbe::Daemon { .. } => Ok(()),
+        DaemonProbe::NotInstalled => Err(not_installed_error(host_id)),
+        DaemonProbe::Incompatible { version } => {
+            Err(upgrade_required_error(host_id, version.as_deref()))
+        }
+    }
+}
+
+/// Runs `install` (a remote helper install or start) only when the probe finds no Ferryx on the
+/// target. A daemon target is served by its daemon and an outdated CLI needs an upgrade; neither
+/// gets a helper. Every helper install entry point goes through here.
+pub(crate) async fn helper_install_with<T, P, PF, I, IF>(
+    host_id: &str,
+    probe: P,
+    install: I,
+) -> Result<T, IpcError>
+where
+    P: FnOnce() -> PF,
+    PF: Future<Output = Result<DaemonProbe, IpcError>>,
+    I: FnOnce() -> IF,
+    IF: Future<Output = Result<T, IpcError>>,
+{
+    match probe().await? {
+        DaemonProbe::NotInstalled => install().await,
+        DaemonProbe::Incompatible { version } => {
+            Err(upgrade_required_error(host_id, version.as_deref()))
+        }
+        DaemonProbe::Daemon { .. } => Err(IpcError::new(
+            IpcErrorCode::Custom(SSH_DAEMON_TARGET.into()),
+            format!("SSH host '{host_id}' runs a Ferryx daemon; the remote helper is not installed there"),
+        )
+        .with_details(serde_json::json!({ "hostId": host_id }))),
+    }
+}
+
+/// Resolves the probe into a linked daemon. A target without an attach-capable `ferryx-cli`
+/// (`NotInstalled`, or `Incompatible` from an older CLI) gets one `install` and a second probe;
+/// a target still without one after that is `SSH_NODE_INSTALL_FAILED` at stage `verify`. The
+/// daemon is started once when the first link attempt finds none. `probe`, `install`, `link`
+/// and `start_daemon` are seams; production passes the SSH probe, `install_ferryx_daemon`,
+/// `link_unpaired_ssh_host` and `ferryx-cli service install`.
+pub(crate) async fn route_with<T, P, PF, I, IF, L, LF, S, SF>(
+    host_id: &str,
+    mut probe: P,
+    install: I,
+    mut link: L,
+    start_daemon: S,
+) -> Result<T, IpcError>
+where
+    P: FnMut() -> PF,
+    PF: Future<Output = Result<DaemonProbe, IpcError>>,
+    I: FnOnce() -> IF,
+    IF: Future<Output = Result<(), IpcError>>,
+    L: FnMut(SshDaemonIdentity) -> LF,
+    LF: Future<Output = Result<T, IpcError>>,
+    S: FnOnce() -> SF,
+    SF: Future<Output = Result<(), IpcError>>,
+{
+    let mut found = probe().await?;
+    if !matches!(found, DaemonProbe::Daemon { .. }) {
+        install().await?;
+        found = probe().await?;
+    }
+    let identity = match found {
+        DaemonProbe::NotInstalled => return Err(install_unverified(host_id, None)),
+        DaemonProbe::Incompatible { version } => {
+            return Err(install_unverified(host_id, version.as_deref()))
+        }
+        DaemonProbe::Daemon {
+            machine_id,
+            attach_public_key,
+            gateway_port,
+            ..
+        } => SshDaemonIdentity {
+            machine_id,
+            attach_public_key,
+            gateway_port,
+        },
+    };
+    match link(identity.clone()).await {
+        Err(error) if is_daemon_absent(&error) => {
+            start_daemon().await?;
+            link(identity).await
+        }
+        result => result,
+    }
+}
+
+/// The install ran but the target still has no attach-capable `ferryx-cli` on the probe path.
+fn install_unverified(host_id: &str, version: Option<&str>) -> IpcError {
+    IpcError::new(
+        IpcErrorCode::Custom(crate::ipc::ssh::SSH_NODE_INSTALL_FAILED.into()),
+        format!("Installing Ferryx on SSH host '{host_id}' did not produce a usable ferryx-cli"),
+    )
+    .with_details(serde_json::json!({
+        "stage": "verify",
+        "exitCode": null,
+        "stderrTail": "",
+        "hostId": host_id,
+        "version": version,
+    }))
+}
+
+/// Install phase (`installing`, `starting`) per SSH host id while an install runs in this
+/// process; read by the desktop's "Installing Ferryx" pane state.
+static INSTALL_PROGRESS: LazyLock<Mutex<HashMap<String, &'static str>>> =
+    LazyLock::new(Default::default);
+/// One install at a time per host: panes opened together wait for the first install.
+static INSTALL_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+
+/// The running install phase for `host_id`, if any.
+pub(crate) fn install_progress(host_id: &str) -> Option<&'static str> {
+    INSTALL_PROGRESS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(host_id)
+        .copied()
+}
+
+struct ProgressEntry<'a>(&'a str);
+
+impl ProgressEntry<'_> {
+    fn set(&self, phase: &'static str) {
+        INSTALL_PROGRESS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(self.0.to_string(), phase);
+    }
+}
+
+impl Drop for ProgressEntry<'_> {
+    fn drop(&mut self) {
+        INSTALL_PROGRESS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(self.0);
+    }
+}
+
+/// Installs Ferryx on `host` unless a concurrent route already did while this one waited.
+async fn install(host: &SshHost) -> Result<(), IpcError> {
+    let lock = INSTALL_LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(host.id.clone())
+        .or_default()
+        .clone();
+    let _held = lock.lock().await;
+    if matches!(
+        crate::ssh::daemon_probe::probe(host).await,
+        Ok(DaemonProbe::Daemon { .. })
+    ) {
+        return Ok(());
+    }
+    let entry = ProgressEntry(&host.id);
+    crate::ipc::ssh::install_ferryx_daemon(host, |phase| entry.set(phase)).await
+}
+
+/// Probes `host`, installs Ferryx there when it has none, and pairs with its daemon over an SSH
+/// forward. The returned row is the paired host the session is opened on.
+pub(crate) async fn route(
+    service: &PairedHostService,
+    host: &SshHost,
+) -> Result<HostView, IpcError> {
+    route_with(
+        &host.id,
+        || crate::ssh::daemon_probe::probe(host),
+        || install(host),
+        |identity| async move {
+            crate::paired_host::ssh_forward::link_unpaired_ssh_host(service, host, &identity)
+                .await
+                .map_err(service_error)
+        },
+        || start_daemon(host),
+    )
+    .await
+}
+
+fn service_error(error: ServiceError) -> IpcError {
+    let ipc = IpcError::new(IpcErrorCode::from_code_str(&error.code), error.message);
+    match error.details {
+        Some(details) => ipc.with_details(*details),
+        None => ipc,
+    }
+}
+
+/// What a new SSH pane asks the target daemon for. Paths are the target's own: `repo_path` is
+/// registered as a project there and `cwd_relative` is resolved under it by the target daemon.
+pub(crate) struct DaemonSessionRequest {
+    pub client_request_id: String,
+    pub repo_path: String,
+    pub cwd_relative: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+    pub startup: crate::remote::machine_protocol::Startup,
+}
+
+/// Registers the project on the target daemon and creates the session there. Both request ids
+/// derive from the client request id, so a retried spawn replays the host journal instead of
+/// opening a second PTY.
+pub(crate) async fn create_session(
+    service: &PairedHostService,
+    view: &HostView,
+    request: DaemonSessionRequest,
+) -> Result<crate::remote::machine_protocol::Session, IpcError> {
+    use crate::paired_host::client::{MachineClient, Operation, OperationRequest, OperationResult};
+    use crate::remote::machine_protocol as m;
+    let client = MachineClient::new();
+    let execute = |operation| {
+        client.execute(
+            service,
+            OperationRequest {
+                host_id: view.host_id.clone(),
+                generation: view.generation,
+                operation,
+            },
+        )
+    };
+    let client_error = |error: crate::paired_host::client::ClientError| {
+        crate::ipc::terminal::map_client_error(&error, Some(&view.host_id), Some(view.generation))
+    };
+    let unexpected = || IpcError::internal("Paired host returned an unexpected response");
+    let registered = execute(Operation::RegisterProject {
+        request: m::RegisterRequest {
+            request_id: derived_request_id(&request.client_request_id, "register"),
+            repo_path: request.repo_path,
+        },
+    })
+    .await
+    .map_err(client_error)?;
+    let OperationResult::RegisterProject(project) = registered.result else {
+        return Err(unexpected());
+    };
+    let created = execute(Operation::CreateSession {
+        request: m::CreateSessionRequest {
+            request_id: derived_request_id(&request.client_request_id, "create"),
+            workspace_id: project.remote_workspace_id,
+            worktree: None,
+            worktree_path: None,
+            cols: request.cols,
+            rows: request.rows,
+            inherit_from_session_id: None,
+            cwd_relative: request.cwd_relative,
+            startup: request.startup,
+        },
+    })
+    .await
+    .map_err(client_error)?;
+    match created.result {
+        OperationResult::CreateSession(session) => Ok(session),
+        _ => Err(unexpected()),
+    }
+}
+
+/// Stops a target session the desktop could not take over, so no PTY is left without a pane.
+pub(crate) async fn close_session(
+    service: &PairedHostService,
+    view: &HostView,
+    target: &crate::remote::machine_protocol::RemoteTerminalTarget,
+) {
+    use crate::paired_host::client::{MachineClient, Operation, OperationRequest};
+    let result = MachineClient::new()
+        .execute(
+            service,
+            OperationRequest {
+                host_id: view.host_id.clone(),
+                generation: view.generation,
+                operation: Operation::CloseSession {
+                    session_id: target.session_id.clone(),
+                    request: crate::remote::machine_protocol::CloseSessionRequest {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        daemon_epoch: target.daemon_epoch,
+                    },
+                },
+            },
+        )
+        .await;
+    if let Err(error) = result {
+        tracing::warn!(host_id = %view.host_id, code = %error.code, "Failed to close an untaken SSH daemon session");
+    }
+}
+
+/// A UUID the host journal accepts, stable for one client request and purpose.
+pub(crate) fn derived_request_id(client_request_id: &str, purpose: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("ssh-daemon-{purpose}\0{client_request_id}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
+
+/// Starts the target's daemon through its own `ferryx-cli service install`, which supervises it
+/// where the platform can and otherwise starts it detached. It never stops a running daemon.
+pub(crate) async fn start_daemon(host: &SshHost) -> Result<(), IpcError> {
+    let executor = crate::ssh::runtime::detect(host).await?.executor;
+    let plan = crate::ssh::direct::ssh_plan(host, service_install_command(executor), false)?;
+    crate::ssh::direct::bounded_output(&plan, service_install_budget(executor, host)).await?;
+    Ok(())
+}
+
+pub(crate) fn service_install_command(executor: RemoteExecutor) -> String {
+    use crate::ssh::daemon_probe::ferryx_cli_locator;
+    let script = match executor {
+        RemoteExecutor::Sh => format!(
+            "{} exec \"$c\" service install --json </dev/null",
+            ferryx_cli_locator(executor, "echo 'ferryx-cli not found' >&2; exit 127")
+        ),
+        RemoteExecutor::Powershell | RemoteExecutor::Pwsh => format!(
+            "{} & $c service install --json; exit $LASTEXITCODE",
+            ferryx_cli_locator(executor, "throw 'ferryx-cli not found'")
+        ),
+    };
+    executor.command(&script)
+}
+
+/// `service install` waits up to the daemon's 30 s readiness timeout, on top of the SSH connect
+/// and shell start budget the probe uses.
+fn service_install_budget(executor: RemoteExecutor, host: &SshHost) -> Duration {
+    let base = match executor {
+        RemoteExecutor::Sh => 45,
+        RemoteExecutor::Powershell | RemoteExecutor::Pwsh => 60,
+    };
+    Duration::from_secs(base + if host.jump_host.is_some() { 10 } else { 0 })
+}
+
+#[cfg(test)]
+#[path = "daemon_route_tests.rs"]
+mod tests;

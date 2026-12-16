@@ -329,6 +329,14 @@ pub fn shell_plan(host: &SshHost, root: &str) -> Result<ShellCommandPlan, IpcErr
 }
 
 pub async fn ensure_remote_extension_installed(host: &SshHost) -> Result<(), IpcError> {
+    // A target that runs a Ferryx daemon installs its own extensions and agent hooks at boot,
+    // pointing them at its own executable; hooks written from here would name the helper.
+    if matches!(
+        super::daemon_probe::probe(host).await?,
+        super::daemon_probe::DaemonProbe::Daemon { .. }
+    ) {
+        return Ok(());
+    }
     let environment = super::runtime::detect(host).await?;
     super::operations::prepare_integration(host, &environment)
         .await
