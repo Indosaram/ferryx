@@ -887,12 +887,11 @@ mod tests {
         // The keeper dies late, as a booted-out job whose SIGTERM landed after the wait does.
         // SAFETY: the pid is this test's own child; the watcher reaps it only after it exits.
         assert_eq!(unsafe { libc::kill(keeper.pid as i32, libc::SIGTERM) }, 0);
-        let removed = tokio::task::spawn_blocking(move || {
-            retired_rx.recv_timeout(Duration::from_secs(30))
-        })
-        .await
-        .unwrap()
-        .expect("the watcher finishes the retirement once the keeper exits");
+        let removed =
+            tokio::task::spawn_blocking(move || retired_rx.recv_timeout(Duration::from_secs(30)))
+                .await
+                .unwrap()
+                .expect("the watcher finishes the retirement once the keeper exits");
         assert_eq!(removed, vec!["9.9.9"]);
         assert!(!keeper.running());
         assert!(
@@ -900,7 +899,11 @@ mod tests {
             "the exited keeper's socket is removed"
         );
         for view in &views {
-            assert!(pid_alive(view.pid), "{} died with the keeper", view.session_id);
+            assert!(
+                pid_alive(view.pid),
+                "{} died with the keeper",
+                view.session_id
+            );
             service
                 .write_input(&view.session_id, b"after-late-exit\n")
                 .expect("write to the adopted session");
@@ -1022,9 +1025,14 @@ mod tests {
         let store = OwnershipStore::in_runtime_dir(dir.path());
         let job = Arc::new(RecordedJob::default());
         let retirement: Arc<dyn KeeperRetirement + Send + Sync> = job.clone();
-        let adoption =
-            adopt_and_retire(&service, dir.path(), &[view("old")], &store, Some(retirement))
-                .unwrap();
+        let adoption = adopt_and_retire(
+            &service,
+            dir.path(),
+            &[view("old")],
+            &store,
+            Some(retirement),
+        )
+        .unwrap();
         assert!(!adoption.retired);
         assert_eq!(adoption.kept.len(), 1);
         assert!(

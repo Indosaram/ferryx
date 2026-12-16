@@ -322,13 +322,7 @@ async fn adopt(
     tokio::time::timeout(
         WAIT,
         tokio::task::spawn_blocking(move || {
-            adopt_and_retire(
-                &service,
-                &runtime,
-                &views,
-                &store,
-                Some(retirement),
-            )
+            adopt_and_retire(&service, &runtime, &views, &store, Some(retirement))
         }),
     )
     .await
@@ -426,7 +420,11 @@ async fn a_launchd_keeper_that_outlives_the_exit_wait_leaves_every_session_with_
     assert_eq!(removed, vec!["2026.1216.2"]);
     assert!(!pid_alive(keeper_pid), "the keeper pid is gone");
     for view in &views {
-        assert!(pid_alive(view.pid), "{} died with the keeper", view.session_id);
+        assert!(
+            pid_alive(view.pid),
+            "{} died with the keeper",
+            view.session_id
+        );
         service
             .write_input(&view.session_id, b"after-late-exit\n")
             .unwrap();
