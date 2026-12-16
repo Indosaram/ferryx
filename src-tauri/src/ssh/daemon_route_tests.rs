@@ -423,7 +423,43 @@ async fn live_route_installs_ferryx_and_opens_a_session() {
     println!("QA_SESSION_OK session_id={}", session.target.session_id);
     let output = live_shell_round_trip(&service, &view, &session.target).await;
     println!("QA_SHELL_OUTPUT_OK bytes={}", output.len());
-    close_session(&service, &view, &session.target).await;
+
+    // Restart the target daemon (a cold restart: kill it, start the service again). Its
+    // saved mode stays Off; the SSH-linked device must bring the loopback gateway back so this
+    // link's stored lease works again without a new grant (route/link is not called again).
+    let restart = tokio::process::Command::new("ssh")
+        .arg(&host.hostname)
+        .arg("pkill -f 'ferryx-cli --daemon'; for i in $(seq 50); do pgrep -f 'ferryx-cli --daemon' >/dev/null || break; sleep 0.1; done; ~/.ferryx/bin/ferryx-cli service install >/dev/null 2>&1; echo rc=$?")
+        .output()
+        .await
+        .expect("ssh restart");
+    println!(
+        "QA_TARGET_RESTART {}",
+        String::from_utf8_lossy(&restart.stdout).trim()
+    );
+    let old = live_shell_attach_error(&service, &view, &session.target).await;
+    println!("QA_OLD_SESSION_AFTER_COLD_RESTART={old}");
+    let reopened = create_session(
+        &service,
+        &view,
+        DaemonSessionRequest {
+            client_request_id: uuid::Uuid::new_v4().to_string(),
+            repo_path: std::env::var("FERRYX_SSH_INSTALL_QA_REPO").expect("target repo path"),
+            cwd_relative: None,
+            cols: 120,
+            rows: 30,
+            startup: crate::ipc::terminal::paired_resume_startup(None),
+        },
+    )
+    .await
+    .expect("the stored lease reaches the restored loopback gateway without a new grant");
+    let output = live_shell_round_trip(&service, &view, &reopened.target).await;
+    println!(
+        "QA_AFTER_RESTART_SHELL_OUTPUT_OK session_id={} bytes={}",
+        reopened.target.session_id,
+        output.len()
+    );
+    close_session(&service, &view, &reopened.target).await;
     assert_eq!(install_progress(&host.id), None);
 }
 
@@ -470,6 +506,33 @@ async fn live_shell_round_trip(
     .unwrap_or_else(|_| panic!("shell output never showed the command's result: {seen:?}"));
     proxy.detach().await.expect("detach");
     seen
+}
+
+/// The error code a pane gets reattaching to `target` (a cold restart ended its PTY).
+async fn live_shell_attach_error(
+    service: &PairedHostService,
+    view: &HostView,
+    target: &crate::remote::machine_protocol::RemoteTerminalTarget,
+) -> String {
+    use crate::terminal::paired_daemon::{Descriptor, Proxy};
+    let hub = Arc::new(crate::terminal::output_hub::TerminalOutputHub::default());
+    let mut proxy = Proxy::new(
+        Descriptor {
+            host_id: view.host_id.clone(),
+            generation: view.generation,
+            target: target.clone(),
+            after_sequence: None,
+        },
+        hub,
+    )
+    .expect("proxy");
+    match proxy
+        .reattach(&crate::paired_host::client::MachineClient::new(), service)
+        .await
+    {
+        Ok(()) => "attached".into(),
+        Err(error) => error.code,
+    }
 }
 
 /// QA for todo 5: a target with neither curl nor wget on its PATH fails at the download stage.
