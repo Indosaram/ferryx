@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 5;
+pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 
 /// Schema version written by the original table set, before the onboarding migration.
 const BASE_SCHEMA_VERSION: u32 = 1;
@@ -19,6 +19,9 @@ const CONTINUITY_SCHEMA_VERSION: u32 = 4;
 
 /// Schema version written by the browser sync migration (ciphertext blobs, change feed, devices).
 const BROWSER_SYNC_SCHEMA_VERSION: u32 = 5;
+
+/// Schema version written by the account sidebar document migration.
+const SIDEBAR_DOC_SCHEMA_VERSION: u32 = 6;
 
 /// Dedicated lock file that serializes database initialization inside an account dir.
 pub const INIT_LOCK_FILENAME: &str = "account-store.init.lock";
@@ -277,6 +280,9 @@ pub fn init_schema(conn: &mut Connection, read_only: bool) -> Result<(), String>
     if user_version < BROWSER_SYNC_SCHEMA_VERSION && !read_only {
         migrate_to_v5(conn)?;
     }
+    if user_version < SIDEBAR_DOC_SCHEMA_VERSION && !read_only {
+        migrate_to_v6(conn)?;
+    }
 
     Ok(())
 }
@@ -451,6 +457,33 @@ fn migrate_to_v5(conn: &mut Connection) -> Result<(), String> {
         .map_err(|error| format!("Failed to commit v5 browser sync migration: {error}"))
 }
 
+/// Additive account sidebar migration: one JSON document per account, written only through
+/// `account::sidebar_doc` with a compare-and-set revision. It cascades from `users`, so deleting
+/// an account deletes its sidebar document.
+fn migrate_to_v6(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("Failed to begin v6 migration transaction: {error}"))?;
+    tx.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS account_sidebar_docs (
+            user_id TEXT PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL CHECK (revision > 0),
+            body TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            updated_by_machine TEXT
+        );
+        "#,
+    )
+    .map_err(|error| format!("Failed to apply v6 sidebar migration: {error}"))?;
+    tx.pragma_update(None, "user_version", SIDEBAR_DOC_SCHEMA_VERSION)
+        .map_err(|error| {
+            format!("Failed to set user_version to {SIDEBAR_DOC_SCHEMA_VERSION}: {error}")
+        })?;
+    tx.commit()
+        .map_err(|error| format!("Failed to commit v6 sidebar migration: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -549,7 +582,7 @@ mod tests {
         assert_eq!(
             conn.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))
                 .unwrap(),
-            5
+            CURRENT_SCHEMA_VERSION
         );
         assert_eq!(
             conn.query_row("SELECT count(*) FROM users", [], |row| row.get::<_, i64>(0))
