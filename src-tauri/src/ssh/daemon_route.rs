@@ -198,7 +198,12 @@ pub(crate) async fn route(
         |identity| async move {
             crate::paired_host::ssh_forward::link_unpaired_ssh_host(service, host, &identity)
                 .await
-                .map_err(service_error)
+                .map_err(|error| {
+                    if link_error_disproves_probe(&error.code) {
+                        crate::ssh::daemon_probe::forget(&host.id);
+                    }
+                    service_error(error)
+                })
         },
         || start_daemon(host),
     )
@@ -299,6 +304,13 @@ fn drain_helpers_once(host: &SshHost) {
             }
         }
     });
+}
+
+/// Whether a link failure proves the cached probe identity wrong: the grant named another machine
+/// (`SSH_IDENTITY_MISMATCH`) or the forwarded attach reached one (`PAIRED_HOST_WRONG_MACHINE`).
+/// The next route must probe again instead of reusing that identity for the cache TTL.
+fn link_error_disproves_probe(code: &str) -> bool {
+    matches!(code, "SSH_IDENTITY_MISMATCH" | "PAIRED_HOST_WRONG_MACHINE")
 }
 
 fn service_error(error: ServiceError) -> IpcError {

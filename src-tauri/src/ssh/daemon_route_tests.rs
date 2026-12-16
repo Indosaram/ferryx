@@ -273,6 +273,17 @@ async fn absent_daemon_text_without_its_code_does_not_start_the_daemon() {
 }
 
 #[test]
+fn only_identity_failures_drop_the_cached_probe() {
+    assert!(link_error_disproves_probe("SSH_IDENTITY_MISMATCH"));
+    assert!(link_error_disproves_probe("PAIRED_HOST_WRONG_MACHINE"));
+    assert!(!link_error_disproves_probe(
+        crate::paired_host::ssh_forward::SSH_DAEMON_NOT_RUNNING
+    ));
+    assert!(!link_error_disproves_probe("SSH_GRANT_FAILED"));
+    assert!(!link_error_disproves_probe("HOST_UNAVAILABLE"));
+}
+
+#[test]
 fn require_daemon_maps_each_probe() {
     assert!(require_daemon("host-b", daemon()).is_ok());
     assert_eq!(
