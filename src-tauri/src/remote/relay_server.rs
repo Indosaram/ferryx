@@ -2646,6 +2646,9 @@ pub struct TerminalSocketQuery {
     pub daemon_epoch: Option<crate::scoped_contracts::Epoch>,
     #[serde(rename = "afterSequence")]
     pub after_sequence: Option<crate::scoped_contracts::Epoch>,
+    /// `1` asks the host for sequenced input (`inputAckV1`); a host without it ignores the key.
+    #[serde(rename = "inputAck")]
+    pub input_ack: Option<String>,
 }
 
 fn canonical_socket_dimension<'de, D: serde::Deserializer<'de>>(
@@ -2792,12 +2795,12 @@ async fn browser_terminal_handler(
     }
     let Query(query) = query.map_err(|_| socket_query_rejection(raw_query.as_deref()))?;
     let target = format!("/api/v1/terminal/{terminal}");
-    if !valid_socket_target(&target)
-        || query
-            .render
+    let control = |value: &Option<String>| {
+        value
             .as_ref()
             .is_some_and(|value| value.chars().any(char::is_control))
-    {
+    };
+    if !valid_socket_target(&target) || control(&query.render) || control(&query.input_ack) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let device_token = consume_socket_ticket(
@@ -2816,6 +2819,7 @@ async fn browser_terminal_handler(
         || query.rows.is_some()
         || query.daemon_epoch.is_some()
         || query.after_sequence.is_some()
+        || query.input_ack.is_some()
     {
         let mut params = uri.query_pairs_mut();
         if let Some(render) = query.render {
@@ -2832,6 +2836,9 @@ async fn browser_terminal_handler(
         }
         if let Some(sequence) = query.after_sequence {
             params.append_pair("afterSequence", &sequence.0.to_string());
+        }
+        if let Some(input_ack) = query.input_ack {
+            params.append_pair("inputAck", &input_ack);
         }
     }
     let target = match uri.query() {
@@ -12694,6 +12701,33 @@ mod tests {
             },
         );
         assert_eq!(state.inner.duplex_bridges.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    /// The web client (since v2026.1214.1) asks every gateway terminal socket for sequenced
+    /// input with `inputAck=1`. The relay must admit the key and pass it on: a host without
+    /// `inputAckV1` ignores it, and refusing it here fails every browser terminal before the
+    /// upgrade.
+    #[tokio::test]
+    async fn web_client_terminal_query_reaches_a_legacy_daemon_with_input_ack() {
+        let _env = WS_SPLICE_ENV_LOCK.read().await;
+        let state = test_state(vec!["test-machine-token".into()]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let mut control = bridge_control(&base, None).await;
+        let path = "/api/v1/terminal/t1";
+        let ticket = issue_test_ticket(&state, path).await;
+        let query = "render=grid&cols=80&rows=24&inputAck=1";
+        let url = format!(
+            "{base}/host/browser-machine{path}?ticket={}&{query}",
+            ticket.ticket
+        );
+        let (_browser, ()) = tokio::join!(
+            async { tokio_tungstenite::connect_async(url).await.unwrap().0 },
+            async {
+                let notice = receive_json(&mut control).await;
+                expect_duplex_upgrade(&base, notice, &format!("{path}?{query}")).await;
+            },
+        );
         server.abort();
     }
 
