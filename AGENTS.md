@@ -33,7 +33,7 @@ ferryx/
 | Remote Gateway & Auth | `src-tauri/src/remote/` | Axum server, 6-digit PIN pairing, active desktop session lock |
 | Cloud Host Sandboxes | `src-tauri/src/cloud_host/` | 6 provider adapters, pinned omo bootstrap, catalog/reaper, relay slots, `ferryx-cli cloud` |
 | Terminal Output Hub & PTY | `src-tauri/src/terminal/` | `portable-pty`, per-session heap `RawLog` recovery ring (512 KiB, `ReplayGap`), `RetainedHistory`, one `ScreenMirror` |
-| PTY Keeper (macOS) | `crates/ferryx-ptykeeper/` | Holds PTY masters across daemon crashes; `fd-handoff-v1` lets the daemon read them directly into a shared-memory `RawLog` |
+| PTY Keeper (macOS, legacy) | `crates/ferryx-ptykeeper/` | Serves only sessions an earlier build spawned on it; every new PTY master is opened by the daemon and moves to the successor over SCM_RIGHTS in a rolling handover. `fd-handoff-v1` lets the daemon read a keeper session directly into a shared-memory `RawLog` |
 | Remote SSH Helper | `src-tauri/src/ferryx_scope/ssh/` | One event-loop thread per helper, idle exit, `retire` and in-place `upgrade` |
 | Hub Runtime | `src-tauri/src/hub_runtime.rs` | Supervisor hub; a stopped hub stays parked until `hub start` or a supervisor surface opens it |
 | CPU/Memory Perf Gate | `scripts/perf/perf-gate.mjs` | idle/busy/helper/gui scenarios, `--compare` against baselines; see `docs/perf/README.md` |
@@ -93,7 +93,8 @@ output path. `docs/perf/README.md` has the details and the measurements.
 - **Binary attach streams**: clients send `Attach { binaryOutput: true }`, and the stream switches
   to binary frames only when `AttachOk` echoes it. Older daemons and legacy-peer routes stay on
   JSON + base64. This needed no protocol version bump.
-- **Keeper fd handoff (macOS)**: with `fd-handoff-v1` the daemon gets a duplicate of the PTY master
+- **Keeper fd handoff (macOS, sessions an earlier build spawned on the keeper)**: with
+  `fd-handoff-v1` the daemon gets a duplicate of the PTY master
   (`ACQUIRE_PTY`) and appends every read to the keeper's shared-memory `RawLog` before using it,
   so output does not cross the keeper socket and a daemon crash loses at most one read, which is
   reported as a gap. Without it the daemon pages the log with `REPLAY`.

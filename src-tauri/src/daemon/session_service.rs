@@ -2679,9 +2679,9 @@ impl DaemonSessionService {
     /// Whether this daemon runs a local session's process, and through what.
     ///
     /// The one liveness question detail, attach/read admission and close all ask, so a peer can
-    /// read and attach exactly the sessions it can close. A keeper-routed spawn returns before any
-    /// `PtySession` exists (`terminal/pty.rs`), so `get_session` alone reports every keeper pane
-    /// (the macOS default) as gone. The keeper is asked first because `close_machine_session`
+    /// read and attach exactly the sessions it can close. A session an earlier build spawned on the
+    /// keeper has no `PtySession` here, so `get_session` alone reports every recovered keeper pane
+    /// as gone. The keeper is asked first because `close_machine_session`
     /// routes to it first. Liveness is a process fact, never an epoch comparison: a target keeps
     /// the epoch it was issued under, so a session adopted across a rolling handover is served by
     /// a daemon whose epoch differs from it.
@@ -2698,9 +2698,9 @@ impl DaemonSessionService {
     /// backs it: an SSH-backed remote session, a paired daemon session, or a session whose master
     /// this daemon's keeper holds.
     ///
-    /// The keeper arm is not an optimization. Keeper routing is the default whenever a live keeper
-    /// is proven, and a keeper spawn returns before any `PtySession` exists, so a test built only on
-    /// `get_session` refuses every new macOS pane on the machine/phone wire.
+    /// The keeper arm is not an optimization. A session an earlier build spawned on the keeper has
+    /// no `PtySession` here, so a test built only on `get_session` refuses every recovered keeper
+    /// pane on the machine/phone wire.
     pub(crate) fn owns_machine_session(&self, id: &str) -> bool {
         self.terminal_service.remote().contains(id)
             || self.terminal_service.paired().contains(id)
@@ -5624,7 +5624,7 @@ impl DaemonSessionService {
         {
             return true;
         }
-        // A keeper-routed session has no `PtySession` here, so the lookup above is false for a
+        // A recovered keeper session has no `PtySession` here, so the lookup above is false for a
         // session this daemon is serving. Without this arm the spawn ownership prune reads that
         // false as "dead" and releases the session's metadata,
         // spawn-cache entry and provider claim while the keeper is still running the child.
@@ -5967,8 +5967,9 @@ impl DaemonSessionService {
             }
         }
         let Some(pty_session) = self.terminal_service.get_session(session_id) else {
-            // A keeper-routed session has no `PtySession` in this daemon's map, so the fallback is
-            // the only place it can be described. Keeping it below the direct lookup means a session
+            // A recovered keeper session has no `PtySession` in this daemon's map, so the fallback
+            // is the only place it can be described. Keeping it below the direct lookup means a
+            // session
             // this daemon really holds is never described from the keeper's coarser record.
             #[cfg(unix)]
             if let Some(keeper) = self.terminal_service.keeper() {
@@ -6101,14 +6102,12 @@ impl DaemonSessionService {
     }
 }
 
-/// Describes a session this daemon routes to the keeper rather than one whose PTY master it holds.
+/// Describes a session the keeper holds rather than one whose PTY master this daemon holds.
 ///
-/// A keeper-routed spawn returns from `terminal/pty.rs:729-750` before any `PtySession` is created or
-/// inserted (`:870-872`), so `TerminalService::get_session` -- which reads only that map
-/// (`pty.rs:1354`) -- cannot see the session. That made every keeper-owned session invisible to
-/// `handle_describe_session`, and because the daemon's own spawn reply is built from that describe
-/// (`server.rs:7670-7679`), a healthy keeper-routed spawn was answered `Session '<id>' not found`
-/// with no code, which a client cannot tell from a session that never existed.
+/// A session an earlier build spawned on the keeper has no `PtySession`, so
+/// `TerminalService::get_session` -- which reads only that map -- cannot see it. Without this
+/// fallback `handle_describe_session` answered such a session `Session '<id>' not found` with no
+/// code, which a client cannot tell from a session that never existed.
 ///
 /// The identity (pid and epoch) comes from the keeper's own status record for the session, because
 /// the keeper holds the master; geometry and cwd come from the metadata the spawn already recorded
