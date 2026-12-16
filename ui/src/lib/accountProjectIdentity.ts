@@ -1,4 +1,5 @@
 import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } from "./pairedDaemonProject";
+import { accountRemoteHash } from "./projectGrouping";
 import { getMigratedItem, PROJECTS_STORAGE_KEY } from "./storageKeys";
 import { getRemoteStatus, listCatalogProjects, pairedDesktopWorkspaceId, type RegisteredProject } from "./tauri";
 import { persistProjects } from "./appShellPersistence";
@@ -56,6 +57,38 @@ function identityKey(machineId: string | null | undefined, workspaceId: string |
   return isAccountIdentitySegment(machineId) && isAccountIdentitySegment(workspaceId) ? `${machineId}/${workspaceId}` : null;
 }
 
+/** The account server's limit on a project label, in UTF-8 bytes. */
+export const ACCOUNT_LABEL_MAX_BYTES = 200;
+
+function clampUtf8(value: string, maxBytes: number): string {
+  const encoder = new TextEncoder();
+  let bytes = 0;
+  let clamped = "";
+  for (const character of value) {
+    bytes += encoder.encode(character).length;
+    if (bytes > maxBytes) break;
+    clamped += character;
+  }
+  return clamped;
+}
+
+/**
+ * The document entry for a project whose account key is `key`. The label is the folder name,
+ * never the path, clamped to what the server accepts.
+ */
+export function accountProjectEntry(project: RegisteredProject, key: string): AccountProjectEntry {
+  const separator = key.indexOf("/");
+  const folder = project.repoRoot.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).at(-1);
+  const remoteHash = project.gitRemoteHash ?? accountRemoteHash(project.gitRemote);
+  return {
+    key,
+    machineId: key.slice(0, separator),
+    workspaceId: key.slice(separator + 1),
+    label: clampUtf8(folder ?? key.slice(separator + 1), ACCOUNT_LABEL_MAX_BYTES),
+    ...(remoteHash ? { remoteHash } : {}),
+  };
+}
+
 export type AccountInventoryRow = Awaited<ReturnType<PairedDaemonProjectAdapter["projects"]>>["projects"][number];
 
 export interface AccountProjectIdentityDependencies {
@@ -73,13 +106,13 @@ export const INVENTORY_RETRY_OFFSETS_MS = [0, 1_000, 3_000, 10_000] as const;
 /** How long one try may take before it counts as a miss and the retry schedule moves on. */
 export const INVENTORY_ATTEMPT_TIMEOUT_MS = 10_000;
 
-/** Resolves once `promise` settles, or after `timeoutMs` so a hung call counts as a miss. */
-function withinTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
-  return new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, timeoutMs);
+/** True once `promise` settles; false after `timeoutMs`, so a hung call counts as a miss. */
+function withinTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => resolve(false), timeoutMs);
     promise.then(
-      () => { clearTimeout(timer); resolve(); },
-      () => { clearTimeout(timer); resolve(); },
+      () => { clearTimeout(timer); resolve(true); },
+      () => { clearTimeout(timer); resolve(true); },
     );
   });
 }
@@ -95,7 +128,8 @@ function storedProjects(): RegisteredProject[] {
 
 // The IPC functions are read when called, not when this module loads, so a test double of
 // `./tauri` that leaves them out can still import every module that reaches this one.
-const defaultDependencies: AccountProjectIdentityDependencies = {
+/** Production dependencies; App replaces the local-list pair with its own state. */
+export const desktopAccountProjectIdentityDependencies: AccountProjectIdentityDependencies = {
   remoteStatus: async () => getRemoteStatus(),
   pairedDesktopWorkspaceId: (hostId, remoteWorkspaceId) => pairedDesktopWorkspaceId(hostId, remoteWorkspaceId),
   catalogProjects: () => listCatalogProjects(),
@@ -114,10 +148,13 @@ const defaultDependencies: AccountProjectIdentityDependencies = {
 
 type RetryState = { revision: number; tries: number; running: boolean; timers: ReturnType<typeof setTimeout>[] };
 
-export function createAccountProjectIdentity(deps: AccountProjectIdentityDependencies = defaultDependencies) {
+export function createAccountProjectIdentity(deps: AccountProjectIdentityDependencies = desktopAccountProjectIdentityDependencies) {
   let selfMachine: Promise<string | null> | null = null;
   const inventories = new Map<string, { generation: string; rows: readonly AccountInventoryRow[] }>();
   const loading = new Map<string, Promise<void>>();
+  // Bumped by every inventory call of a host, so an answer from a call that was dropped as hung and
+  // replaced never overwrites the rows of the call that replaced it.
+  const calls = new Map<string, number>();
   const retries = new Map<string, RetryState>();
   const listeners = new Set<() => void>();
   const notify = () => { for (const listener of [...listeners]) listener(); };
@@ -130,13 +167,18 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
   function loadInventory(host: HostEndpoint & { generation: string }, announce = true): Promise<void> {
     const running = loading.get(host.hostId);
     if (running) return running;
-    const load = deps.hostProjects(host).then(
+    // A call dropped as hung may still answer later; it must not clear the call that replaced it.
+    const release = () => { if (loading.get(host.hostId) === load) loading.delete(host.hostId); };
+    const call = (calls.get(host.hostId) ?? 0) + 1;
+    calls.set(host.hostId, call);
+    const load: Promise<void> = deps.hostProjects(host).then(
       (rows) => {
-        loading.delete(host.hostId);
+        release();
+        if (calls.get(host.hostId) !== call) return;
         inventories.set(host.hostId, { generation: host.generation, rows });
         if (announce) notify();
       },
-      () => { loading.delete(host.hostId); },
+      release,
     );
     loading.set(host.hostId, load);
     return load;
@@ -152,7 +194,12 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
       state.tries += 1;
       // A retry announces once it has decided, so a listener never sees a half-finished try.
       // A hung inventory call is a miss, not a wait: otherwise the entry stays pending forever.
-      await withinTimeout(loadInventory(host, false), INVENTORY_ATTEMPT_TIMEOUT_MS);
+      // It is also dropped, so the next try and a new revision issue a fresh call instead of
+      // waiting on the hung one again.
+      const load = loadInventory(host, false);
+      if (!await withinTimeout(load, INVENTORY_ATTEMPT_TIMEOUT_MS) && loading.get(host.hostId) === load) {
+        loading.delete(host.hostId);
+      }
       if (retries.get(key) !== state) return;
       const listed = cachedRows(host)?.some((row) => row.remoteWorkspaceId === remoteWorkspaceId) ?? false;
       if (listed || state.tries >= INVENTORY_RETRY_OFFSETS_MS.length) {
@@ -187,28 +234,33 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
     },
 
     /**
-     * The project's account key, or null when it has no account identity: an SSH project whose
-     * host is not a paired machine, a host with no machine id, or an id the account server rejects.
+     * The project's account key; null when it has no account identity (an SSH project whose host
+     * is not a paired machine or does not list it, a host with no machine id, or an id the account
+     * server rejects); undefined while that cannot be decided yet: a paired host this desktop does
+     * not list (its inventory has not loaded, or the host was forgotten), or an SSH project before
+     * the paired hosts, the SSH hosts or the matching host's inventory are known.
      */
     accountProjectKey(
       project: RegisteredProject,
       self: string | null,
       remoteState: RemoteHostState,
-      sshHosts: readonly SidebarHost[] = [],
-    ): string | null {
+      sshHosts: readonly SidebarHost[] | null = [],
+    ): string | null | undefined {
       const target = project.target;
       if (!target || target.kind === "local") return identityKey(self, project.workspaceId);
       if (target.kind === "pairedDaemon") {
-        return identityKey(remoteState.hosts[target.hostId]?.machineId, project.remoteWorkspaceId);
+        const host = remoteState.hosts[target.hostId];
+        return host ? identityKey(host.machineId, project.remoteWorkspaceId) : undefined;
       }
+      if (remoteState.nativeStatus !== "ready" || sshHosts === null) return undefined;
       const pairedHostId = projectPairedHostId(project, resolveSshHostToPairedHost(sshHosts, remoteState));
       if (pairedHostId === undefined) return null;
       const host = readyPairedHost(remoteState, pairedHostId);
-      if (!host) return null;
+      if (!host) return undefined;
       const rows = cachedRows(host);
       if (!rows) {
         void loadInventory(host);
-        return null;
+        return undefined;
       }
       const row = rows.find((candidate) => sameRoot(candidate.repoRoot, project.repoRoot));
       return row ? identityKey(host.machineId, row.remoteWorkspaceId) : null;

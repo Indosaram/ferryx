@@ -315,6 +315,28 @@ pub async fn cmd_project_catalog(
 }
 
 #[cfg(feature = "desktop")]
+/// Ends this machine's sessions of a workspace and keeps its catalog row: an account sidebar
+/// removal takes a project off every machine's sidebar without unregistering it anywhere.
+#[tauri::command]
+pub async fn cmd_project_close_sessions(
+    daemon_client: State<'_, Arc<DaemonClient>>,
+    request: UnregisterProjectRequest,
+) -> Result<(), IpcError> {
+    daemon_client
+        .close_workspace_sessions(&request.workspace_id)
+        .await
+}
+
+#[cfg(feature = "desktop")]
+/// Whether this desktop's daemon can end a workspace's sessions without unregistering it.
+#[tauri::command]
+pub async fn cmd_project_close_sessions_supported(
+    daemon_client: State<'_, Arc<DaemonClient>>,
+) -> Result<bool, IpcError> {
+    Ok(daemon_client.supports_close_workspace_sessions().await)
+}
+
+#[cfg(feature = "desktop")]
 /// Publishes the desktop sidebar model; the daemon persists it off the async runtime.
 #[tauri::command]
 pub async fn cmd_sync_desktop_sidebar(

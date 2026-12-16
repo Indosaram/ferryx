@@ -781,11 +781,13 @@ export function Sidebar({
     if (!active || !over || active.type !== over.type) return;
 
     if (active.type === "sidebar-project" && over.type === "sidebar-project") {
-      const orderedWorkspaceIds = projects.map((project) => project.workspaceId);
-      const fromIndex = orderedWorkspaceIds.indexOf(active.workspaceId);
-      const toIndex = orderedWorkspaceIds.indexOf(over.workspaceId);
+      // A project row is a whole group, so the order sent is the groups' ids in their new order:
+      // moving only the group's head row leaves the group wherever another member sits first.
+      const groupIds = projectGroups.map((group) => group.groupId);
+      const fromIndex = groupIds.indexOf(active.workspaceId);
+      const toIndex = groupIds.indexOf(over.workspaceId);
       if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) return;
-      onReorderProjects(arrayMove(orderedWorkspaceIds, fromIndex, toIndex));
+      onReorderProjects(arrayMove(groupIds, fromIndex, toIndex));
       return;
     }
 

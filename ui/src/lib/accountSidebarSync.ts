@@ -32,6 +32,11 @@ import { isPrimaryWindow } from "./windowIdentity";
 export type AccountSidebarIntent =
   | { type: "addProject"; project: AccountProjectEntry }
   | { type: "removeProject"; key: string }
+  /**
+   * `from` takes the new key in its place. Nothing happens once `from` is gone, so a project
+   * removed elsewhere does not come back under its new key.
+   */
+  | { type: "renameProject"; from: string; project: AccountProjectEntry }
   /** The listed keys that still exist, in this order, then every other key in its current order. */
   | { type: "reorderProjects"; keys: string[] }
   | { type: "setCollapsed"; keys: string[]; collapsed: boolean }
@@ -53,10 +58,16 @@ export type AccountSidebarSyncReason = "rejected" | null;
 export interface AccountSidebarSnapshot {
   /** The last server document plus every pending intent; null before anything is known. */
   readonly document: AccountSidebarDocument | null;
+  /** The server's document at `revision`, without pending intents; null before one is known. */
+  readonly confirmed: AccountSidebarDocument | null;
   readonly revision: number;
+  /** Whether the server's document (possibly none yet) has been read or cached at least once. */
+  readonly received: boolean;
   readonly status: AccountSidebarSyncStatus;
   readonly reason: AccountSidebarSyncReason;
   readonly pending: readonly AccountSidebarIntent[];
+  /** The server refused this machine's `importLocal`; it is dead-lettered and never sent again. */
+  readonly importRefused: boolean;
 }
 
 export interface AccountSidebarAccount {
@@ -110,6 +121,14 @@ export function applySidebarIntent(
             collapsedKeys: document.collapsedKeys.filter((key) => key !== intent.key),
           }
         : document;
+    case "renameProject":
+      if (!present.has(intent.from)) return document;
+      if (present.has(intent.project.key)) return applySidebarIntent(document, { type: "removeProject", key: intent.from }, self);
+      return {
+        ...document,
+        projects: document.projects.map((project) => project.key === intent.from ? intent.project : project),
+        collapsedKeys: document.collapsedKeys.map((key) => key === intent.from ? intent.project.key : key),
+      };
     case "reorderProjects": {
       const listed = [...new Set(intent.keys)].filter((key) => present.has(key));
       const placed = new Set(listed);
@@ -167,6 +186,10 @@ function parseIntent(raw: string | null): AccountSidebarIntent | null {
       return isAccountProjectEntry(value.project) ? { type: "addProject", project: value.project } : null;
     case "removeProject":
       return typeof value.key === "string" ? { type: "removeProject", key: value.key } : null;
+    case "renameProject":
+      return typeof value.from === "string" && isAccountProjectEntry(value.project)
+        ? { type: "renameProject", from: value.from, project: value.project }
+        : null;
     case "reorderProjects":
       return isStringList(value.keys) ? { type: "reorderProjects", keys: value.keys } : null;
     case "setCollapsed":
@@ -188,6 +211,7 @@ interface CachedSidebar {
   base: AccountSidebarState | null;
   status: AccountSidebarSyncStatus;
   reason: AccountSidebarSyncReason;
+  importRefused: boolean;
 }
 
 function readCache(storage: Storage, accountId: string): CachedSidebar {
@@ -198,12 +222,22 @@ function readCache(storage: Storage, accountId: string): CachedSidebar {
         base: parsed.base === null ? null : parseAccountSidebarState(parsed.base),
         status: STATUSES.includes(parsed.status) ? parsed.status : "offline",
         reason: parsed.reason === "rejected" ? "rejected" : null,
+        importRefused: parsed.importRefused === true,
       };
     }
   } catch {
     // A corrupt cache is only a stale copy; the next answer from the server replaces it.
   }
-  return { base: null, status: "offline", reason: null };
+  return { base: null, status: "offline", reason: null, importRefused: false };
+}
+
+/**
+ * Whether this account's cached document can stand for the project list right now: it has been
+ * received once and the server last answered with a sidebar at all.
+ */
+export function accountSidebarCacheIsSource(accountId: string, storage: Storage = window.localStorage): boolean {
+  const cached = readCache(storage, accountId);
+  return cached.base !== null && cached.status !== "unsupported" && !cached.importRefused;
 }
 
 function pendingEntries(storage: Storage, accountId: string): { key: string; intent: AccountSidebarIntent | null }[] {
@@ -260,12 +294,15 @@ interface Session {
   base: AccountSidebarState | null;
   status: AccountSidebarSyncStatus;
   reason: AccountSidebarSyncReason;
+  importRefused: boolean;
   /** Set when an intent arrives; the holder flushes before its next GET. */
   woken: boolean;
   parkedGet: AbortController | null;
 }
 
-const SIGNED_OUT: AccountSidebarSnapshot = { document: null, revision: 0, status: "signedOut", reason: null, pending: [] };
+const SIGNED_OUT: AccountSidebarSnapshot = {
+  document: null, confirmed: null, revision: 0, received: false, status: "signedOut", reason: null, pending: [], importRefused: false,
+};
 
 export function createAccountSidebarSync(options: AccountSidebarSyncOptions) {
   const storage = options.storage ?? window.localStorage;
@@ -291,7 +328,10 @@ export function createAccountSidebarSync(options: AccountSidebarSyncOptions) {
       const document = s.base === null && pending.length === 0
         ? null
         : pending.reduce((doc, intent) => applySidebarIntent(doc, intent, self), s.base?.document ?? emptyAccountSidebarDocument());
-      next = { document, revision: s.base?.revision ?? 0, status: s.status, reason: s.reason, pending };
+      next = {
+        document, confirmed: s.base?.document ?? null, revision: s.base?.revision ?? 0, received: s.base !== null,
+        status: s.status, reason: s.reason, pending, importRefused: s.importRefused,
+      };
     }
     const json = JSON.stringify(next);
     if (json === snapshotJson) return;
@@ -305,7 +345,7 @@ export function createAccountSidebarSync(options: AccountSidebarSyncOptions) {
     if (s.controller.signal.aborted) return;
     try {
       storage.setItem(accountSidebarDocStorageKey(s.account.accountId),
-        JSON.stringify({ base: s.base, status: s.status, reason: s.reason }));
+        JSON.stringify({ base: s.base, status: s.status, reason: s.reason, importRefused: s.importRefused }));
     } catch (error) {
       console.warn("Failed to cache the account sidebar", error instanceof Error ? error.message : String(error));
     }
@@ -346,6 +386,7 @@ export function createAccountSidebarSync(options: AccountSidebarSyncOptions) {
     }
     const removed = removeKey(key);
     s.reason = "rejected";
+    if (intent?.type === "importLocal") s.importRefused = true;
     if (!removed) s.status = "offline";
     publish(s);
     return removed;
@@ -560,7 +601,8 @@ export function createAccountSidebarSync(options: AccountSidebarSyncOptions) {
     const cached = readCache(storage, account.accountId);
     const s: Session = {
       account, controller: new AbortController(), holder: false,
-      base: cached.base, status: cached.status, reason: cached.reason, woken: false, parkedGet: null,
+      base: cached.base, status: cached.status, reason: cached.reason, importRefused: cached.importRefused,
+      woken: false, parkedGet: null,
     };
     session = s;
     refresh();
@@ -585,6 +627,7 @@ export function createAccountSidebarSync(options: AccountSidebarSyncOptions) {
           s.base = cached.base;
           s.status = cached.status;
           s.reason = cached.reason;
+          s.importRefused = cached.importRefused;
         }
         refresh();
         return;

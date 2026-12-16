@@ -2539,6 +2539,8 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         cmd_project_register,
         cmd_sync_desktop_local_projects,
         cmd_project_catalog,
+        cmd_project_close_sessions,
+        cmd_project_close_sessions_supported,
         cmd_sync_desktop_sidebar,
         cmd_layout_get,
         cmd_layout_put,

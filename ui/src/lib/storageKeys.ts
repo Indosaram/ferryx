@@ -74,6 +74,17 @@ export const ACCOUNT_SIDEBAR_DOC_PREFIX = "ferryx.account.sidebarDoc.";
 export const ACCOUNT_SIDEBAR_PENDING_PREFIX = "ferryx.account.sidebarPending.";
 /** The last account sidebar intents the server refused (400/413), per account: `<prefix><accountId>`. */
 export const ACCOUNT_SIDEBAR_REJECTED_PREFIX = "ferryx.account.sidebarRejected.";
+/**
+ * This machine's own projects that belong in the account document but have no key yet (a paired
+ * host or SSH mapping still unknown), per account: `<prefix><accountId>`, a JSON list of workspace ids.
+ */
+export const ACCOUNT_SIDEBAR_UNKEYED_PREFIX = "ferryx.account.sidebarUnkeyed.";
+
+/**
+ * Workspace ids removed through the account whose sessions this desktop's daemon could not end
+ * because it predates `CloseWorkspaceSessions`: a JSON list, cleared as closes succeed.
+ */
+export const SESSIONS_KEPT_ON_REMOVE_STORAGE_KEY = "ferryx.account.sessionsKeptOnRemove";
 
 export function accountSidebarDocStorageKey(accountId: string): string {
   return `${ACCOUNT_SIDEBAR_DOC_PREFIX}${accountId}`;
@@ -86,6 +97,10 @@ export function accountSidebarPendingKeyPrefix(accountId: string): string {
 
 export function accountSidebarRejectedStorageKey(accountId: string): string {
   return `${ACCOUNT_SIDEBAR_REJECTED_PREFIX}${accountId}`;
+}
+
+export function accountSidebarUnkeyedStorageKey(accountId: string): string {
+  return `${ACCOUNT_SIDEBAR_UNKEYED_PREFIX}${accountId}`;
 }
 
 /**

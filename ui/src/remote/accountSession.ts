@@ -513,6 +513,14 @@ export async function resolveStoredAccountId(origin: string, token: string, sign
   return accountId;
 }
 
+/** The signed-in account of the configured origin, when its token and its identity are both stored. */
+export function getStoredAccount(): { accountOrigin: string; sessionToken: string; accountId: string } | null {
+  const accountOrigin = getConfiguredAccountOrigin();
+  const sessionToken = getStoredAccountSessionToken(accountOrigin);
+  const accountId = getStoredAccountId(accountOrigin);
+  return sessionToken && accountId ? { accountOrigin, sessionToken, accountId } : null;
+}
+
 export function storeAccountSessionToken(token: string, origin: string = getConfiguredAccountOrigin(), accountId?: string): void {
   const issuer = cleanOrigin(origin);
   if (getRemoteAuthToken(ACCOUNT_TOKEN_HOST_ID) !== token) {

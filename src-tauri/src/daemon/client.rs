@@ -1476,6 +1476,25 @@ fn team_machine_kind(req: &DaemonRequest) -> Option<TeamMachineRequestKind> {
     })
 }
 
+/// The answer to `CloseWorkspaceSessions`. A daemon from before the request
+/// answers a code-less "Malformed request" error, reported as
+/// `DaemonUpgradeRequired` the way `direct_path_status` does; a failure of the
+/// request itself carries `CLOSE_WORKSPACE_SESSIONS_FAILED`.
+fn close_workspace_sessions_reply(response: DaemonResponse) -> Result<(), IpcError> {
+    match response {
+        DaemonResponse::CloseWorkspaceSessionsOk => Ok(()),
+        DaemonResponse::Error {
+            code: None,
+            message,
+            ..
+        } => Err(IpcError::new(IpcErrorCode::DaemonUpgradeRequired, message)),
+        DaemonResponse::Error { message, .. } => {
+            Err(IpcError::new(IpcErrorCode::InternalError, message))
+        }
+        _ => Err(IpcError::internal("Unexpected daemon response")),
+    }
+}
+
 fn request_type_name(req: &DaemonRequest) -> &'static str {
     match req {
         DaemonRequest::SshPassword { .. } => "sshPassword",
@@ -1507,6 +1526,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::ListCatalogProjects => "listCatalogProjects",
         DaemonRequest::SyncDesktopSidebar { .. } => "syncDesktopSidebar",
         DaemonRequest::UnregisterWorkspace { .. } => "unregisterWorkspace",
+        DaemonRequest::CloseWorkspaceSessions { .. } => "closeWorkspaceSessions",
         DaemonRequest::Spawn { .. } => "spawn",
         DaemonRequest::SpawnOperationStatus { .. } => "spawnOperationStatus",
         DaemonRequest::CancelSpawnOperation { .. } => "cancelSpawnOperation",
@@ -5772,6 +5792,17 @@ impl DaemonClient {
         }
     }
 
+    /// Ends every live PTY the daemon owns for the workspace and keeps its
+    /// catalog row (idempotent). An older daemon cannot parse the request.
+    pub async fn close_workspace_sessions(&self, workspace_id: &str) -> Result<(), IpcError> {
+        let resp = self
+            .send_request(DaemonRequest::CloseWorkspaceSessions {
+                workspace_id: workspace_id.to_string(),
+            })
+            .await?;
+        close_workspace_sessions_reply(resp)
+    }
+
     /// Revokes a workspace binding in the daemon (idempotent: an unknown
     /// workspace unregisters as success). Also terminates every live PTY the
     /// daemon owns for the workspace, so remote clients cannot keep using an
@@ -6919,6 +6950,14 @@ impl DaemonClient {
             .unwrap_or(false)
     }
 
+    /// Whether the daemon serves `CloseWorkspaceSessions`. An older daemon cannot end a removed
+    /// project's sessions, so the remove dialog says they keep running.
+    pub async fn supports_close_workspace_sessions(&self) -> bool {
+        self.supports_capability(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY)
+            .await
+            .unwrap_or(false)
+    }
+
     pub async fn supports_terminal_continue(&self) -> bool {
         self.supports_capability(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY)
             .await
@@ -7771,6 +7810,30 @@ impl DaemonClient {
 #[cfg(all(test, unix))]
 #[path = "client_handover_tests.rs"]
 mod client_handover_tests;
+
+#[cfg(test)]
+mod close_workspace_sessions_tests {
+    use super::*;
+
+    #[test]
+    fn an_older_daemon_reports_upgrade_required_and_a_failure_stays_internal() {
+        assert!(close_workspace_sessions_reply(DaemonResponse::CloseWorkspaceSessionsOk).is_ok());
+        let older = close_workspace_sessions_reply(DaemonResponse::Error {
+            message: "Malformed request: unknown variant `closeWorkspaceSessions`".into(),
+            code: None,
+            details: None,
+        })
+        .unwrap_err();
+        assert_eq!(older.code, IpcErrorCode::DaemonUpgradeRequired);
+        let failed = close_workspace_sessions_reply(DaemonResponse::Error {
+            message: "failed to close session".into(),
+            code: Some(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_FAILED.into()),
+            details: None,
+        })
+        .unwrap_err();
+        assert_eq!(failed.code, IpcErrorCode::InternalError);
+    }
+}
 
 #[cfg(test)]
 mod local_control_isolation_tests {
