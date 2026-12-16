@@ -430,6 +430,7 @@ async fn live_route_installs_ferryx_and_opens_a_session() {
             cols: 120,
             rows: 30,
             startup: crate::ipc::terminal::paired_resume_startup(None),
+            shell: None,
         },
     )
     .await
@@ -464,6 +465,7 @@ async fn live_route_installs_ferryx_and_opens_a_session() {
             cols: 120,
             rows: 30,
             startup: crate::ipc::terminal::paired_resume_startup(None),
+            shell: None,
         },
     )
     .await
@@ -474,7 +476,9 @@ async fn live_route_installs_ferryx_and_opens_a_session() {
         reopened.target.session_id,
         output.len()
     );
-    close_session(&service, &view, &reopened.target).await;
+    close_session(&service, &view.host_id, view.generation, &reopened.target)
+        .await
+        .expect("the reopened session closes on the target");
     assert_eq!(install_progress(&host.id), None);
 }
 
