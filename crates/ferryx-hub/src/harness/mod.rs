@@ -5,7 +5,9 @@
 //! API keys or tokens; HTTP views expose only `{ provider, envVar, configured: bool }`.
 
 pub mod api;
+mod discovery;
 
+pub use discovery::discover_local_harnesses;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -159,11 +161,7 @@ impl HarnessProfile {
             .byok_env_var
             .clone()
             .or_else(|| self.kind.default_byok_env_var().map(str::to_owned));
-        let configured = env_var.as_deref().is_some_and(|var| {
-            std::env::var(var)
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty())
-        });
+        let configured = env_var.as_deref().is_some_and(env_var_configured);
         HarnessView {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -231,12 +229,9 @@ pub struct HarnessDiscovery {
     pub machine_id: String,
 }
 
-/// The harness CLIs found on this machine's `PATH` (`PATHEXT` on Windows); nothing is run.
-///
-/// Owning lane: lane 3 (candidates `claude`, `codex`, `opencode`, the Cursor CLI, `mhc`). Until
-/// it lands this finds nothing.
-pub fn discover_local_harnesses() -> Vec<DiscoveredHarness> {
-    Vec::new()
+/// Whether `var` holds a non-blank value on this machine. Only this bool ever leaves the hub.
+fn env_var_configured(var: &str) -> bool {
+    std::env::var(var).is_ok_and(|v| !v.trim().is_empty())
 }
 
 /// Immutable execution stamp persisted for every supervisor/worker turn.
@@ -315,10 +310,7 @@ fn command_exists(cmd: &str) -> bool {
     if path.components().count() > 1 {
         return path.is_file();
     }
-    let Some(path_env) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_env).any(|dir| dir.join(trimmed).is_file())
+    discovery::resolve_command(trimmed).is_some()
 }
 
 type HarnessRow = (

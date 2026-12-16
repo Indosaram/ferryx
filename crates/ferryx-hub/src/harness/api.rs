@@ -8,15 +8,33 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    delete_harness, get_harness, list_harnesses, list_runtime_stamps, upsert_harness, HarnessUpsert,
+    delete_harness, discover_local_harnesses, get_harness, list_harnesses, list_runtime_stamps,
+    upsert_harness, HarnessDiscovery, HarnessUpsert,
 };
 use crate::http::HttpState;
+use crate::supervisor_chat::ops::installed_machine_id;
 
 pub fn router() -> Router<HttpState> {
     Router::new()
         .route("/harnesses", get(list).post(upsert))
+        .route("/harnesses/discover", get(discover))
         .route("/harnesses/{id}", get(get_one).delete(remove))
         .route("/runtime-stamps", get(stamps))
+}
+
+async fn discover() -> Response {
+    match tokio::task::spawn_blocking(discover_local_harnesses).await {
+        Ok(candidates) => Json(HarnessDiscovery {
+            candidates,
+            machine_id: installed_machine_id(),
+        })
+        .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("harness discovery failed: {err}") })),
+        )
+            .into_response(),
+    }
 }
 
 async fn list(State(state): State<HttpState>) -> Response {
