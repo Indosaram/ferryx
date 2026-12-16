@@ -342,7 +342,7 @@ import { useMailUnreadCount } from "./mail/unreadStore";
 import { useMailShellMonitor } from "./mail/useMailShellMonitor";
 import { requestOpenMailEmail, type MailOpenTarget } from "./mail/shellTransport";
 import { MailOtpBanner } from "./components/MailOtpBanner";
-import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, useWorkspaceActivity, LANE_LIFECYCLE_UNDO_MS, pendingLaneLifecycleState, renderedLaneOwners, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceActivitySource, type WorkspaceActivityViews, type WorkspaceState } from "./state/workspaceStore";
+import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, useWorkspaceActivity, LANE_LIFECYCLE_UNDO_MS, laneHolderTooOld, pendingLaneLifecycleState, renderedLaneOwners, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceActivitySource, type WorkspaceActivityViews, type WorkspaceState } from "./state/workspaceStore";
 import { useExternalSelector } from "./state/workspaceStateStore";
 import { activityStateOfGroup, backendSessionIdOf, groupOf, hostIdOf, isLocalHostId, LOCAL_HOST_ID, type AttentionBySessionId } from "./lib/attentionGroup";
 
@@ -1959,14 +1959,15 @@ function WorkspaceApp({
   const laneOwners = renderedLaneOwners(state);
   const laneOwnersRef = useRef(laneOwners);
   laneOwnersRef.current = laneOwners;
-  // Shown in the sidebar footer and published with the snapshot. Only the lane holder feeds it
-  // here; the account store's status joins as `account` where the desktop runs that store.
+  // Shown in the sidebar footer and published with the snapshot: the account store's status, the
+  // lane holder's reachability, and whether this machine's daemon or the holder is too old.
   const laneHolderUnreachable = state.laneHolderUnreachable === true;
+  const serviceTooOld = accountProjects.serviceTooOld || laneHolderTooOld(state);
   const accountSyncStatus = accountProjects.status;
   const accountSyncReason = accountProjects.reason;
   const sidebarSync = useMemo(
-    () => sidebarSyncStatus({ account: { status: accountSyncStatus, reason: accountSyncReason }, laneHolderUnreachable }),
-    [accountSyncReason, accountSyncStatus, laneHolderUnreachable],
+    () => sidebarSyncStatus({ account: { status: accountSyncStatus, reason: accountSyncReason }, laneHolderUnreachable, serviceTooOld }),
+    [accountSyncReason, accountSyncStatus, laneHolderUnreachable, serviceTooOld],
   );
   const handleLaneAction = useLaneActionHandler(activeProject.workspaceId, beginLaneLifecycle, cancelLaneLifecycle, laneOwners);
   useBrowserSessionHydration(state, activeProject.workspaceId);

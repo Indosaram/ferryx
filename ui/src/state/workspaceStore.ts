@@ -28,11 +28,10 @@ import { planWorktreeSessionAdoption } from "./orphanAdoption";
 import { TimeoutError, withTimeout } from "../lib/withTimeout";
 import { isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
 import { createStandbyBackendSessionId, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
-import { groupProjects } from "../lib/projectGrouping";
+import { groupProjects, repoFolderName } from "../lib/projectGrouping";
 import { hasValidProjectTarget, projectRootWorktree } from "../lib/projectIdentity";
 import { getCachedSshHosts } from "../lib/sshHosts";
-import { getMigratedItem, PROJECTS_STORAGE_KEY } from "../lib/storageKeys";
-import { getEffectiveProjects } from "../lib/effectiveProjects";
+import { listedProjects } from "../lib/effectiveProjects";
 import { startSshRecovery } from "../lib/sshRecovery";
 import { canCaptureAuthoritativeProviderSession, continuationOutcomeUnknown, continuationUnknownHeld, holdContinuationUnknown, isAgentReplacement, isEngineAgentType, isIdentityCorrection } from "../lib/agentResume";
 import { getAgentReconnectAffordance } from "../lib/agentResumeAffordance";
@@ -704,6 +703,14 @@ export function pendingLaneLifecycleState(pending: PendingLaneLifecycle): LaneLi
  */
 export function renderedLaneOwners(state: Pick<WorkspaceState, "laneKeyFormat" | "laneOwners">): Record<string, LaneOwner> | undefined {
   return state.laneKeyFormat === QUALIFIED_LANE_KEY_FORMAT ? state.laneOwners : undefined;
+}
+
+/**
+ * The lane holder predates key format 2: a listing that carried this machine's owners was answered
+ * without `keyFormat: 2`, so rows stay under viewer-relative legacy keys.
+ */
+export function laneHolderTooOld(state: Pick<WorkspaceState, "laneKeyFormat" | "laneOwners">): boolean {
+  return state.laneOwners !== undefined && state.laneKeyFormat !== QUALIFIED_LANE_KEY_FORMAT;
 }
 
 function renderedLaneOwnerOf(state: Pick<WorkspaceState, "laneKeyFormat" | "laneOwners">): LaneOwnerOf | undefined {
@@ -4694,7 +4701,7 @@ export type ActivityNotificationEvent = ActivityNotificationTarget & {
 export type SessionActivitySeenEvent = { workspaceId: string; sessionId: string };
 
 let notificationWorkspaceLabelCache: {
-  source: string | readonly RegisteredProject[] | null;
+  source: readonly RegisteredProject[];
   sshHosts: ReturnType<typeof getCachedSshHosts>;
   labelsByWorkspaceId: Map<string, string>;
 } | null = null;
@@ -4703,10 +4710,9 @@ let notificationWorkspaceLabelCache: {
 export function selectNotificationWorkspaceLabel(state: WorkspaceState): string | undefined {
   const workspaceId = state.workspaceId;
   if (!workspaceId) return undefined;
-  // The shown list first (it carries account-document projects), else this machine's own list.
-  const effective = getEffectiveProjects();
-  const rawProjects = effective ? null : getMigratedItem(PROJECTS_STORAGE_KEY);
-  const source = effective ?? rawProjects;
+  // The shown list first (it carries account-document projects), else this machine's own list;
+  // either is the same array until it changes, so it keys the cache.
+  const source = listedProjects();
   const sshHosts = getCachedSshHosts();
   if (
     notificationWorkspaceLabelCache
@@ -4715,18 +4721,8 @@ export function selectNotificationWorkspaceLabel(state: WorkspaceState): string 
   ) {
     return notificationWorkspaceLabelCache.labelsByWorkspaceId.get(workspaceId) ?? workspaceId;
   }
-  let projects: RegisteredProject[];
-  try {
-    const stored: unknown = effective ?? JSON.parse(rawProjects ?? "[]");
-    if (!Array.isArray(stored)) return workspaceId;
-    projects = stored.filter((project): project is RegisteredProject =>
-      project && typeof project.workspaceId === "string" && typeof project.repoRoot === "string" &&
-      hasValidProjectTarget(project),
-    );
-  } catch (error) {
-    console.error("Failed to resolve notification workspace label", error);
-    return workspaceId;
-  }
+  const projects = source.filter((project) =>
+    typeof project.workspaceId === "string" && typeof project.repoRoot === "string" && hasValidProjectTarget(project));
   const labelsByWorkspaceId = new Map<string, string>();
   const hasSshProject = projects.some((candidate) => candidate.target?.kind === "ssh");
   if (hasSshProject) {
@@ -4745,7 +4741,7 @@ export function selectNotificationWorkspaceLabel(state: WorkspaceState): string 
     for (const project of projects) {
       const remote = project.target?.kind === "ssh" ? project.target : null;
       if (!remote) continue;
-      const folderName = project.repoRoot.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).at(-1) ?? "/";
+      const folderName = repoFolderName(project.repoRoot) ?? "/";
       const hostLabel = sshHostLabelById.get(remote.hostId) ?? project.hostLabel ?? remote.hostId;
       const standalone = groupSizeByWorkspaceId.get(project.workspaceId) === 1;
       labelsByWorkspaceId.set(project.workspaceId, standalone && hostLabel ? `${folderName} (${hostLabel})` : folderName);

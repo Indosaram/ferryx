@@ -1476,18 +1476,36 @@ fn team_machine_kind(req: &DaemonRequest) -> Option<TeamMachineRequestKind> {
     })
 }
 
-/// The answer to `CloseWorkspaceSessions`. A daemon from before the request
-/// answers a code-less "Malformed request" error, reported as
-/// `DaemonUpgradeRequired` the way `direct_path_status` does; a failure of the
-/// request itself carries `CLOSE_WORKSPACE_SESSIONS_FAILED`.
-fn close_workspace_sessions_reply(response: DaemonResponse) -> Result<(), IpcError> {
+/// The error for a code-less daemon `Error` answer to a request that shipped with
+/// `closeWorkspaceSessionsV1` (`CloseWorkspaceSessions`, `ListCatalogProjects`). A daemon from
+/// before them answers a code-less "Malformed request", so only a daemon that does not
+/// advertise the capability is `DaemonUpgradeRequired`; a code-less failure from one that does
+/// stays an internal error.
+fn close_workspace_sessions_capability_error(message: String, advertised: bool) -> IpcError {
+    let code = if advertised {
+        IpcErrorCode::InternalError
+    } else {
+        IpcErrorCode::DaemonUpgradeRequired
+    };
+    IpcError::new(code, message)
+}
+
+/// The answer to `CloseWorkspaceSessions`; `advertised` is whether the daemon advertises
+/// `closeWorkspaceSessionsV1`. A failure of the request itself carries
+/// `CLOSE_WORKSPACE_SESSIONS_FAILED`.
+fn close_workspace_sessions_reply(
+    response: DaemonResponse,
+    advertised: bool,
+) -> Result<(), IpcError> {
     match response {
         DaemonResponse::CloseWorkspaceSessionsOk => Ok(()),
         DaemonResponse::Error {
             code: None,
             message,
             ..
-        } => Err(IpcError::new(IpcErrorCode::DaemonUpgradeRequired, message)),
+        } => Err(close_workspace_sessions_capability_error(
+            message, advertised,
+        )),
         DaemonResponse::Error { message, .. } => {
             Err(IpcError::new(IpcErrorCode::InternalError, message))
         }
@@ -5761,6 +5779,14 @@ impl DaemonClient {
             .await?
         {
             DaemonResponse::CatalogProjectsOk { projects } => Ok(projects),
+            DaemonResponse::Error {
+                code: None,
+                message,
+                ..
+            } => Err(close_workspace_sessions_capability_error(
+                message,
+                self.supports_close_workspace_sessions().await,
+            )),
             DaemonResponse::Error { message, .. } => Err(IpcError::internal(message)),
             _ => Err(IpcError::internal("Unexpected daemon response")),
         }
@@ -5823,7 +5849,10 @@ impl DaemonClient {
                 workspace_id: workspace_id.to_string(),
             })
             .await?;
-        close_workspace_sessions_reply(resp)
+        // Only a code-less error needs the capability to tell an older daemon from a failure.
+        let advertised = !matches!(resp, DaemonResponse::Error { code: None, .. })
+            || self.supports_close_workspace_sessions().await;
+        close_workspace_sessions_reply(resp, advertised)
     }
 
     /// Revokes a workspace binding in the daemon (idempotent: an unknown
@@ -7838,22 +7867,50 @@ mod client_handover_tests;
 mod close_workspace_sessions_tests {
     use super::*;
 
-    #[test]
-    fn an_older_daemon_reports_upgrade_required_and_a_failure_stays_internal() {
-        assert!(close_workspace_sessions_reply(DaemonResponse::CloseWorkspaceSessionsOk).is_ok());
-        let older = close_workspace_sessions_reply(DaemonResponse::Error {
-            message: "Malformed request: unknown variant `closeWorkspaceSessions`".into(),
+    fn code_less(message: &str) -> DaemonResponse {
+        DaemonResponse::Error {
+            message: message.into(),
             code: None,
             details: None,
-        })
+        }
+    }
+
+    #[test]
+    fn an_older_daemon_reports_upgrade_required_and_a_failure_stays_internal() {
+        assert!(
+            close_workspace_sessions_reply(DaemonResponse::CloseWorkspaceSessionsOk, true).is_ok()
+        );
+        let older = close_workspace_sessions_reply(
+            code_less("Malformed request: unknown variant `closeWorkspaceSessions`"),
+            false,
+        )
         .unwrap_err();
         assert_eq!(older.code, IpcErrorCode::DaemonUpgradeRequired);
-        let failed = close_workspace_sessions_reply(DaemonResponse::Error {
-            message: "failed to close session".into(),
-            code: Some(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_FAILED.into()),
-            details: None,
-        })
+        let failed = close_workspace_sessions_reply(
+            DaemonResponse::Error {
+                message: "failed to close session".into(),
+                code: Some(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_FAILED.into()),
+                details: None,
+            },
+            true,
+        )
         .unwrap_err();
+        assert_eq!(failed.code, IpcErrorCode::InternalError);
+    }
+
+    #[test]
+    fn a_code_less_error_from_a_daemon_that_advertises_the_capability_stays_internal() {
+        let failed =
+            close_workspace_sessions_reply(code_less("daemon is shutting down"), true).unwrap_err();
+        assert_eq!(failed.code, IpcErrorCode::InternalError);
+        assert_eq!(failed.message, "daemon is shutting down");
+    }
+
+    #[test]
+    fn a_catalog_error_is_upgrade_required_only_without_the_capability() {
+        let older = close_workspace_sessions_capability_error("Malformed request".into(), false);
+        assert_eq!(older.code, IpcErrorCode::DaemonUpgradeRequired);
+        let failed = close_workspace_sessions_capability_error("catalog unreadable".into(), true);
         assert_eq!(failed.code, IpcErrorCode::InternalError);
     }
 }

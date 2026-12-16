@@ -7,12 +7,15 @@ import {
   accountProjectEntry,
   createAccountProjectIdentity,
   desktopAccountProjectIdentityDependencies,
+  forgetSelfMachineId,
   isAccountProjectPlaceholder,
+  selfMachineId,
   type AccountProjectEntry,
   type AccountProjectResolution,
   type AccountProjectUnavailable,
 } from "./accountProjectIdentity";
 import {
+  ACCOUNT_SIDEBAR_SIGNED_OUT,
   createAccountSidebarSync,
   emptyAccountSidebarDocument,
   type AccountSidebarIntent,
@@ -37,19 +40,17 @@ import { DEFAULT_WORKSPACE_ID, type RegisteredProject } from "./tauri";
 /** The text a placeholder row shows through the sidebar's listing-failure slot. */
 export const ACCOUNT_PLACEHOLDER_REASONS: Record<AccountProjectUnavailable, string> = {
   notOnThisMachine: "No longer registered on this machine",
+  serviceTooOld: "This machine's background service needs an update",
   notPaired: "Its machine is not paired with this desktop",
   machineOffline: "Its machine is offline",
   pendingInventory: "Waiting for its machine's project list",
   notOnHost: "Its machine no longer lists this project",
 };
 
-const SIGNED_OUT: AccountSidebarSnapshot = {
-  document: null, confirmed: null, revision: 0, received: false, status: "signedOut", reason: null, pending: [], importRefused: false,
-};
 const EMPTY_DOCUMENT: AccountSidebarDocument = emptyAccountSidebarDocument();
 const NO_FAILURES: Readonly<Record<string, string>> = {};
 const noSubscription = () => () => undefined;
-const signedOutSnapshot = () => SIGNED_OUT;
+const signedOutSnapshot = (): AccountSidebarSnapshot => ACCOUNT_SIDEBAR_SIGNED_OUT;
 
 function subscribeAccount(listener: () => void): () => void {
   window.addEventListener(ACCOUNT_SESSION_CHANGED_EVENT, listener);
@@ -86,8 +87,14 @@ function parseUnkeyed(raw: string | null): string[] {
 
 function writeUnkeyed(accountId: string, workspaceIds: readonly string[]): void {
   const key = accountSidebarUnkeyedStorageKey(accountId);
-  if (workspaceIds.length > 0) localStorage.setItem(key, JSON.stringify([...new Set(workspaceIds)]));
-  else localStorage.removeItem(key);
+  try {
+    if (workspaceIds.length > 0) localStorage.setItem(key, JSON.stringify([...new Set(workspaceIds)]));
+    else localStorage.removeItem(key);
+  } catch (error) {
+    // The list stays as it was; an undecided project is offered again on the next pass.
+    console.warn("Failed to save the account's undecided projects", error);
+    return;
+  }
   for (const listener of [...unkeyedListeners]) listener();
 }
 
@@ -126,6 +133,8 @@ export interface AccountProjects {
   readonly ownProjects: RegisteredProject[] | null;
   readonly status: AccountSidebarSyncStatus;
   readonly reason: AccountSidebarSyncReason;
+  /** Signed in, and this machine's daemon predates the account sidebar's requests. */
+  readonly serviceTooOld: boolean;
   /**
    * The document key of a project; null for one that is not in the document: it stays local
    * (SSH-only, unsyncable id) or its key cannot be decided yet.
@@ -172,11 +181,23 @@ export function useAccountProjects(
     addLocalProject: (project) => addRef.current(project),
   }));
   const accountId = useSyncExternalStore(subscribeAccount, currentAccountId);
+  // This machine's id comes from the window's one cache, which the lane store reads too; it is read
+  // again by the next App, so an App never inherits an id it did not ask for.
   const [self, setSelf] = useState<string | null>(null);
   useEffect(() => {
     if (!accountId || self) return;
     let cancelled = false;
-    identity.selfMachineId().then((machineId) => { if (!cancelled) setSelf(machineId); }, () => undefined);
+    selfMachineId().then((machineId) => { if (!cancelled) setSelf(machineId); }, () => undefined);
+    return () => { cancelled = true; };
+  }, [accountId, self]);
+  useEffect(() => forgetSelfMachineId, []);
+  // Asked again whenever the account or machine changes: the daemon may have been replaced since.
+  const [serviceTooOld, setServiceTooOld] = useState(false);
+  useEffect(() => {
+    setServiceTooOld(false);
+    if (!accountId || !self) return;
+    let cancelled = false;
+    void identity.serviceTooOld().then((tooOld) => { if (!cancelled) setServiceTooOld(tooOld); });
     return () => { cancelled = true; };
   }, [accountId, identity, self]);
 
@@ -278,8 +299,10 @@ export function useAccountProjects(
     if (!accountId || !self || !document || !imported) return;
     let cancelled = false;
     const entries = document.projects;
+    // Every self entry missing from the local list reads the same catalog: one daemon call a pass.
+    const catalog = identity.catalogOnce();
     void Promise.all(entries.map((entry) =>
-      identity.projectFromAccountEntry(entry, self, remoteState, snapshot.revision).catch((): AccountProjectResolution => ({
+      identity.projectFromAccountEntry(entry, self, remoteState, snapshot.revision, catalog).catch((): AccountProjectResolution => ({
         key: entry.key, machineId: entry.machineId, workspaceId: entry.workspaceId, label: entry.label, unavailable: "machineOffline",
       })),
     )).then((rows) => {
@@ -419,6 +442,7 @@ export function useAccountProjects(
     ownProjects: source?.ownProjects ?? null,
     status: snapshot.status,
     reason: snapshot.reason,
+    serviceTooOld,
     keyOf,
     entryOf,
     add,

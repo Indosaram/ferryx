@@ -74,11 +74,13 @@ export function accountRemoteHash(gitRemote: string | null | undefined): string 
   return hash;
 }
 
+/** The last segment of a repo root as written, either separator; undefined when it has none. */
+export function repoFolderName(repoRoot: string): string | undefined {
+  return repoRoot.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).at(-1);
+}
+
 export function getProjectFolderName(project: RegisteredProject): string {
-  const raw = project.repoRoot.replace(/[\\/]+$/, "");
-  const parts = raw.split(/[\\/]/).filter(Boolean);
-  const folder = parts.at(-1) || project.workspaceId;
-  return folder.toLowerCase();
+  return (repoFolderName(project.repoRoot) || project.workspaceId).toLowerCase();
 }
 
 export function matchesSameProject(a: RegisteredProject, b: RegisteredProject): boolean {

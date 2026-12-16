@@ -1,6 +1,6 @@
 import { workspaceName } from "../../lib/branchFilter";
 import { isAccountPlaceholderWorkspaceId } from "../../lib/effectiveProjects";
-import type { ProjectGroup } from "../../lib/projectGrouping";
+import { repoFolderName, type ProjectGroup } from "../../lib/projectGrouping";
 import type { RegisteredProject } from "../../lib/tauri";
 import { worktreeIdentity, type Worktree } from "../../lib/types";
 import type { RemoteHostState } from "../../state/remoteHostStore";
@@ -33,7 +33,7 @@ export function worktreeRowHost(worktree: Worktree): string | undefined {
 }
 
 function projectFolderName(project: RegisteredProject): string {
-  return project.repoRoot.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).at(-1) ?? "/";
+  return repoFolderName(project.repoRoot) ?? "/";
 }
 
 /** Host or machine name of a remote project; null for a local one. */

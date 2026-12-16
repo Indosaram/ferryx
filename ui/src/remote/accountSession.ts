@@ -470,10 +470,20 @@ function dispatchAccountSessionChanged(origin: string, identityResolved = false)
   }
 }
 
-/** The account identity cache may name the token but must never carry it: this is what it stores. */
+let lastFingerprint: { token: string; hash: string } | null = null;
+
+/**
+ * The account identity cache may name the token but must never carry it: this is what it stores.
+ * `getStoredAccount` runs on every render and storage event, so the hash is kept for the last token.
+ */
 function accountIdentityFingerprint(token: string): string {
-  return Array.from(sha256(new TextEncoder().encode(token)),
-    (byte) => byte.toString(16).padStart(2, "0")).join("");
+  if (lastFingerprint?.token !== token) {
+    lastFingerprint = {
+      token,
+      hash: Array.from(sha256(new TextEncoder().encode(token)), (byte) => byte.toString(16).padStart(2, "0")).join(""),
+    };
+  }
+  return lastFingerprint.hash;
 }
 
 export function getStoredAccountId(origin: string = getConfiguredAccountOrigin()): string | null {
@@ -2273,7 +2283,7 @@ export type AccountSidebarAnswer =
   | { kind: "unchanged"; revision: number }
   | ({ kind: "state" } & AccountSidebarState);
 
-function isStringList(value: unknown): value is string[] {
+export function isStringList(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 

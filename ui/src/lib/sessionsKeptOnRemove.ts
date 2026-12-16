@@ -43,8 +43,14 @@ export function parseSessionsKeptOnRemove(raw: string | null): SessionsKeptEntry
 const sameEntry = (a: SessionsKeptEntry, b: SessionsKeptEntry) => a.accountId === b.accountId && a.key === b.key;
 
 function save(next: readonly SessionsKeptEntry[]): void {
-  if (next.length > 0) localStorage.setItem(SESSIONS_KEPT_ON_REMOVE_STORAGE_KEY, JSON.stringify(next));
-  else localStorage.removeItem(SESSIONS_KEPT_ON_REMOVE_STORAGE_KEY);
+  try {
+    if (next.length > 0) localStorage.setItem(SESSIONS_KEPT_ON_REMOVE_STORAGE_KEY, JSON.stringify(next));
+    else localStorage.removeItem(SESSIONS_KEPT_ON_REMOVE_STORAGE_KEY);
+  } catch (error) {
+    // The record stays as it was; it only decides whether the restart notice is shown.
+    console.warn("Failed to save the projects whose sessions were kept on remove", error);
+    return;
+  }
   for (const listener of [...listeners]) listener();
 }
 

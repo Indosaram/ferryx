@@ -835,9 +835,9 @@ async fn store_order_row(
 
 /// A listed row's authoritative identity, supplied by the same worktree listing the UI renders.
 ///
-/// `legacy_key` / `legacy_workspace_id` are the row's pre-format-2 key and section (the viewer's
-/// own workspace id, unqualified). A hub that predates them ignores both, so a client can always
-/// send them.
+/// `legacy_key` is the row's pre-format-2 key (under the viewer's own workspace id, unqualified).
+/// A hub that predates it ignores it, so a client can always send it; the legacy section a client
+/// may also send is not read.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ListedIdentity {
@@ -846,8 +846,6 @@ pub struct ListedIdentity {
     pub path: String,
     #[serde(default)]
     pub legacy_key: Option<String>,
-    #[serde(default)]
-    pub legacy_workspace_id: Option<String>,
 }
 
 /// The `hub_meta` key prefix recording that a canonical key was filled from its legacy row.
@@ -1004,12 +1002,6 @@ pub async fn reorder(
     Ok(())
 }
 
-/// The path an order identifier names, when the identifier is not already a lifecycle key: the
-/// path of its preferred reading ([`identifier_readings`]).
-pub fn identifier_path(identifier: &str) -> &str {
-    identifier_readings(identifier)[0].path()
-}
-
 /// One way to read an order identifier: the qualifier before its path, if any, and the path.
 ///
 /// Both the drag handler and the pre-server `localStorage` order speak one vocabulary, and only
@@ -1092,9 +1084,9 @@ impl<'a> IdentifierReading<'a> {
 /// is the POSIX path `/a` of row workspace `x` or the drive path `x:/a` of group `x`. Both
 /// readings are returned, POSIX first only when the letter is the id's own group (`x:x`), and
 /// the caller that can read the store takes the one that names a stored row
-/// ([`section_readings`] first drops a reading whose group is not the section). The drive is the only reading when the
-/// letter cannot be a workspace: the segment beside it is machine-qualified (format 2, where every
-/// workspace segment is `<machineId>~<workspaceId>`, never one letter, so
+/// ([`section_readings`] first drops a reading whose group is not the section). The drive is the
+/// only reading when the letter cannot be a workspace: the segment beside it is machine-qualified
+/// (format 2, where every workspace segment is `<machineId>~<workspaceId>`, never one letter, so
 /// `sidebar-worktree:g:M~ws:C:/a` is only `C:/a`), or the letter is followed by `\`, which no
 /// POSIX path starts with.
 pub fn identifier_readings(identifier: &str) -> Vec<IdentifierReading<'_>> {
@@ -1201,12 +1193,6 @@ pub fn key_for_identifier(workspace_id: &str, identifier: &str) -> Option<String
     section_readings(workspace_id, identifier)
         .into_iter()
         .find_map(|reading| reading.key(workspace_id))
-}
-
-/// The machine-qualified workspace the identifier's preferred reading names as its row's owner
-/// ([`IdentifierReading::owner`]).
-pub fn identifier_owner(identifier: &str) -> Option<&str> {
-    identifier_readings(identifier)[0].owner()
 }
 
 /// The prefix of the sidebar drag handler's sortable ids.
@@ -1795,7 +1781,6 @@ mod tests {
             workspace_id: workspace_id.to_owned(),
             path: path.to_owned(),
             legacy_key: legacy.map(str::to_owned),
-            legacy_workspace_id: legacy.and_then(key_workspace).map(str::to_owned),
         }
     }
 
@@ -1888,19 +1873,21 @@ mod tests {
             "sidebar-worktree:mach-air~ferryx:mach-win~ferryx:C:\\code\\ferryx",
             "mach-win~ferryx:C:/code/ferryx",
         ] {
-            assert_eq!(identifier_owner(id), Some("mach-win~ferryx"), "{id}");
+            assert_eq!(
+                identifier_readings(id)[0].owner(),
+                Some("mach-win~ferryx"),
+                "{id}"
+            );
             assert_eq!(
                 key_for_identifier("mach-air~ferryx", id).as_deref(),
                 Some("p:mach-win~ferryx/C:/code/ferryx"),
                 "{id}"
             );
         }
-        assert_eq!(
-            identifier_path("sidebar-worktree:mach-air~ferryx:mach-win~ferryx:C:/code/ferryx"),
-            "C:/code/ferryx"
-        );
+        let group_row = "sidebar-worktree:mach-air~ferryx:mach-win~ferryx:C:/code/ferryx";
+        assert_eq!(identifier_readings(group_row)[0].path(), "C:/code/ferryx");
         let own_section = "sidebar-worktree:mach-win~ferryx:C:/code/ferryx";
-        assert_eq!(identifier_path(own_section), "C:/code/ferryx");
+        assert_eq!(identifier_readings(own_section)[0].path(), "C:/code/ferryx");
         assert_eq!(
             key_for_identifier("mach-win~ferryx", own_section).as_deref(),
             Some("p:mach-win~ferryx/C:/code/ferryx")
@@ -1920,14 +1907,13 @@ mod tests {
             // A legacy group id carries its own `:`; its last segment is still not an owner.
             "sidebar-worktree:daemon:abc:daemon:abc:/code/pro",
         ] {
-            assert_eq!(identifier_owner(id), None, "{id}");
+            assert_eq!(identifier_readings(id)[0].owner(), None, "{id}");
         }
-        assert_eq!(
-            identifier_path("sidebar-worktree:daemon:abc:daemon:abc:/code/pro"),
-            "/code/pro"
-        );
+        let legacy_group = "sidebar-worktree:daemon:abc:daemon:abc:/code/pro";
+        assert_eq!(identifier_readings(legacy_group)[0].path(), "/code/pro");
         // A one-letter group is a group, not a drive.
-        assert_eq!(identifier_path("sidebar-worktree:a:/code/pro"), "/code/pro");
+        let letter_group = "sidebar-worktree:a:/code/pro";
+        assert_eq!(identifier_readings(letter_group)[0].path(), "/code/pro");
         assert_eq!(
             key_for_identifier(
                 "mach-air~ferryx",
@@ -1942,10 +1928,8 @@ mod tests {
     /// id names the POSIX path `/Users/me/x` of row workspace `x`, not the drive path `x:/...`.
     #[test]
     fn a_one_letter_workspace_id_is_not_read_as_a_drive() {
-        assert_eq!(
-            identifier_path("sidebar-worktree:x:x:/Users/me/x"),
-            "/Users/me/x"
-        );
+        let own_letter = "sidebar-worktree:x:x:/Users/me/x";
+        assert_eq!(identifier_readings(own_letter)[0].path(), "/Users/me/x");
         assert_eq!(
             key_for_identifier("x", "sidebar-worktree:x:x:/Users/me/x").as_deref(),
             Some("p:x/Users/me/x")
@@ -1957,10 +1941,8 @@ mod tests {
             .collect();
         assert_eq!(paths, ["/Users/me/x", "x:/Users/me/x"]);
         // A backslash after the letter is a drive: no POSIX path starts with `\`.
-        assert_eq!(
-            identifier_path("sidebar-worktree:g:g:C:\\code\\x"),
-            "C:\\code\\x"
-        );
+        let backslash = "sidebar-worktree:g:g:C:\\code\\x";
+        assert_eq!(identifier_readings(backslash)[0].path(), "C:\\code\\x");
     }
 
     /// The import takes the reading that names a stored row: a one-letter workspace's POSIX path

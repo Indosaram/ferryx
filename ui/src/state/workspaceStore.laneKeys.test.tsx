@@ -10,7 +10,7 @@ import { buildSidebarModel } from "../components/sidebar/sidebarModel";
 import { createFakeLaneHub, sidebarLaneState } from "../test/fakeLaneHub";
 import { createLayoutState } from "./layout";
 import { remoteHostStore } from "./remoteHostStore";
-import { renderedLaneOwners, useWorkspaceStore, workspaceReducer, type WorkspaceServices, type WorkspaceState } from "./workspaceStore";
+import { laneHolderTooOld, renderedLaneOwners, useWorkspaceStore, workspaceReducer, type WorkspaceServices, type WorkspaceState } from "./workspaceStore";
 
 const worktree = (path: string, branch: string): Worktree => ({
   path, head: "abc", branch, bare: false, detached: false, locked: null, prunable: null,
@@ -102,6 +102,8 @@ describe("machine-qualified lane identities", () => {
     // The listing already carries both forms; the older holder ignores the extra fields.
     expect(hub.identityCalls.at(-1)?.[0]).toMatchObject({ worktreeKey: "p:mach-me~ferryx/code/ferryx", legacyKey: "p:ferryx/code/ferryx" });
     expect(result.current.state.laneKeyFormat).toBeUndefined();
+    // The listing carried this machine's owners and the answer had no key format: an older holder.
+    expect(laneHolderTooOld(result.current.state)).toBe(true);
     await act(async () => { result.current.restoreWorkspace({
       workspaceId: "ferryx", worktrees: [root], activeWorktreePath: root.path, sessions: {},
       layout: createLayoutState([{ id: "tab", kind: "browser", label: "Browser", browserId: "browser", url: "about:blank", worktreePath: root.path }]),
@@ -114,12 +116,25 @@ describe("machine-qualified lane identities", () => {
     hub.setKeyFormat(2);
     await act(async () => { await result.current.refreshLaneLifecycles(); });
     expect(result.current.state.laneKeyFormat).toBe(2);
+    expect(laneHolderTooOld(result.current.state)).toBe(false);
     await act(async () => { result.current.setTabPinned("tab", false); });
     expect(writePinTabs).toHaveBeenLastCalledWith(expect.objectContaining({ worktreeKey: "p:mach-me~ferryx/code/ferryx", workspaceId: "mach-me~ferryx" }));
 
     hub.setKeyFormat(null);
     await act(async () => { await result.current.refreshLaneLifecycles(); });
     expect(result.current.state.laneKeyFormat).toBe(2);
+    expect(laneHolderTooOld(result.current.state)).toBe(false);
+    unmount();
+  });
+
+  it("does not call a holder too old before a listing with this machine's owners was answered", async () => {
+    const hub = createFakeLaneHub({ keyFormat: null });
+    setLaneLifecycleTransport(hub.transport);
+    const { result, unmount } = renderStore({ self: null, projects: [ferryx] });
+    await act(async () => { await result.current.refreshLaneLifecycles(); });
+    // No machine id, so the listing named no owners and rows stay legacy by design.
+    expect(result.current.state.laneOwners).toBeUndefined();
+    expect(laneHolderTooOld(result.current.state)).toBe(false);
     unmount();
   });
 

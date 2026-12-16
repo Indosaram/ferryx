@@ -1,3 +1,4 @@
+import { getMigratedItem, PROJECTS_STORAGE_KEY } from "./storageKeys";
 import type { RegisteredProject } from "./tauri";
 
 /**
@@ -18,6 +19,45 @@ export function releaseEffectiveProjects(projects: readonly RegisteredProject[])
 
 export function getEffectiveProjects(): readonly RegisteredProject[] | null {
   return effectiveProjects;
+}
+
+let stored: { raw: string | null; projects: RegisteredProject[] } | null = null;
+
+/**
+ * This machine's own list as `ferryx.projects` holds it, rows that are not objects dropped. The
+ * same array is returned while storage holds the same text, so callers can cache on it.
+ */
+export function storedProjects(): RegisteredProject[] {
+  let raw: string | null = null;
+  try {
+    raw = getMigratedItem(PROJECTS_STORAGE_KEY);
+  } catch {
+    // Storage that cannot be read holds no list.
+  }
+  if (stored?.raw === raw) return stored.projects;
+  let projects: RegisteredProject[] = [];
+  try {
+    const parsed: unknown = JSON.parse(raw ?? "[]");
+    if (Array.isArray(parsed)) {
+      projects = parsed.filter((row): row is RegisteredProject => row !== null && typeof row === "object");
+    }
+  } catch {
+    // A malformed list reads as empty.
+  }
+  stored = { raw, projects };
+  return projects;
+}
+
+/**
+ * The list this window shows, else this machine's own list: a peer's project known only from the
+ * account document is never in `ferryx.projects`.
+ */
+export function listedProjects(): readonly RegisteredProject[] {
+  return effectiveProjects ?? storedProjects();
+}
+
+export function findListedProject(workspaceId: string): RegisteredProject | undefined {
+  return listedProjects().find((project) => project.workspaceId === workspaceId);
 }
 
 /**
