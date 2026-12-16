@@ -1575,7 +1575,10 @@ mod tests {
             })
             .await;
             assert_eq!(thread.host_id, "mach-holder");
-            assert_eq!(child.host_id, "mach-holder", "a child keeps its parent's host");
+            assert_eq!(
+                child.host_id, "mach-holder",
+                "a child keeps its parent's host"
+            );
         }
 
         #[cfg(unix)]
