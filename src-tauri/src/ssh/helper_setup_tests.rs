@@ -1496,7 +1496,10 @@ async fn hygiene_drain_runs_the_action_only_for_a_complete_survey_with_work() {
     assert!(scripts[1].contains(&format!("fx_retire 77 \"$fx/r/2026.1.1/{digest}\"")));
     assert_eq!(
         outcome.stopped,
-        vec![(77, crate::ssh::helper_runtime::hygiene::drain::StopPath::Retire)]
+        vec![(
+            77,
+            crate::ssh::helper_runtime::hygiene::drain::StopPath::Retire
+        )]
     );
 
     let mut calls = 0;

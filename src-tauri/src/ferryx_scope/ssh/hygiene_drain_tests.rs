@@ -412,7 +412,13 @@ while (accept(my $c, $l)) {
     }
 
     /// Starts a fake and returns once it reports it is up.
-    fn spawn_helper(helpers: &mut Helpers, link: &Path, script: &Path, args: &[&str], root: &Path) -> u32 {
+    fn spawn_helper(
+        helpers: &mut Helpers,
+        link: &Path,
+        script: &Path,
+        args: &[&str],
+        root: &Path,
+    ) -> u32 {
         let mut child = Command::new(link)
             .arg(script)
             .args(args)
@@ -485,18 +491,30 @@ while (accept(my $c, $l)) {
     let mut reaped = Command::new("true").spawn().unwrap();
     let dead_pid = reaped.id();
     reaped.wait().unwrap();
-    with(&dead, "endpoint.json", format!("{{\"pid\":{dead_pid}}}").as_bytes());
+    with(
+        &dead,
+        "endpoint.json",
+        format!("{{\"pid\":{dead_pid}}}").as_bytes(),
+    );
 
     // Links out of the jail: a tag dir, a digest dir and a versions dir, each to a tree outside.
     let outside = home_path.join("outside");
-    for dir in ["tag/".to_string() + D_LINK, "digest".into(), "version".into()] {
+    for dir in [
+        "tag/".to_string() + D_LINK,
+        "digest".into(),
+        "version".into(),
+    ] {
         std::fs::create_dir_all(outside.join(&dir)).unwrap();
         std::fs::write(outside.join(&dir).join("keep"), b"keep").unwrap();
     }
     std::os::unix::fs::symlink(outside.join("tag"), fx.join("r").join(LINKED_TAG)).unwrap();
-    std::os::unix::fs::symlink(outside.join("digest"), fx.join("r").join(TAG).join(D_LINK)).unwrap();
-    std::os::unix::fs::symlink(outside.join("version"), fx.join("versions").join(LINKED_VERSION))
+    std::os::unix::fs::symlink(outside.join("digest"), fx.join("r").join(TAG).join(D_LINK))
         .unwrap();
+    std::os::unix::fs::symlink(
+        outside.join("version"),
+        fx.join("versions").join(LINKED_VERSION),
+    )
+    .unwrap();
 
     let mut helpers = Helpers(Vec::new());
     let mut daemon = |root: &Path| spawn_helper(&mut helpers, &link, &script, &["daemon"], root);
@@ -511,16 +529,26 @@ while (accept(my $c, $l)) {
     with(
         &client,
         "endpoint.json",
-        format!("{{\"address\":\"{}/helper.sock\",\"pid\":{client_pid}}}", client.display()).as_bytes(),
+        format!(
+            "{{\"address\":\"{}/helper.sock\",\"pid\":{client_pid}}}",
+            client.display()
+        )
+        .as_bytes(),
     );
 
     let quoted_home = format!("'{}'", home_path.display());
     let survey = parse_survey(&sh(&survey_script(Platform::Posix, &quoted_home))).unwrap();
     assert!(
-        !survey.roots.iter().any(|root| root.id.tag == LINKED_TAG || root.id.digest == D_LINK),
+        !survey
+            .roots
+            .iter()
+            .any(|root| root.id.tag == LINKED_TAG || root.id.digest == D_LINK),
         "{survey:?}"
     );
-    assert!(!survey.versions.contains(&LINKED_VERSION.to_string()), "{survey:?}");
+    assert!(
+        !survey.versions.contains(&LINKED_VERSION.to_string()),
+        "{survey:?}"
+    );
     let hang_listing = &survey
         .roots
         .iter()
@@ -578,13 +606,19 @@ while (accept(my $c, $l)) {
         format!("{}/r/{TAG}/{D_LINK}", fx.display()),
         format!("{}/versions/{LINKED_VERSION}", fx.display()),
     ] {
-        assert!(jailed.kept.contains(&(what, NOT_JAILED.to_string())), "{jailed:?}");
+        assert!(
+            jailed.kept.contains(&(what, NOT_JAILED.to_string())),
+            "{jailed:?}"
+        );
     }
 
     let outcome = parse_outcome(&sh(&action_script(&drain, Platform::Posix, &quoted_home)));
     let mut stopped = outcome.stopped.clone();
     stopped.sort();
-    let mut expected = vec![(empty_pid, StopPath::Retire), (legacy_pid, StopPath::Sigterm)];
+    let mut expected = vec![
+        (empty_pid, StopPath::Retire),
+        (legacy_pid, StopPath::Sigterm),
+    ];
     expected.sort();
     assert_eq!(stopped, expected, "{outcome:?}");
     let mut removed = outcome.removed_roots.clone();
@@ -617,7 +651,11 @@ while (accept(my $c, $l)) {
     for root in [&race, &busy, &failing, &hang, &client] {
         assert!(root.join("endpoint.json").is_file(), "{}", root.display());
     }
-    for dir in ["tag/".to_string() + D_LINK, "digest".into(), "version".into()] {
+    for dir in [
+        "tag/".to_string() + D_LINK,
+        "digest".into(),
+        "version".into(),
+    ] {
         assert!(outside.join(&dir).join("keep").is_file(), "{dir}");
     }
     assert!(bridge.is_file());

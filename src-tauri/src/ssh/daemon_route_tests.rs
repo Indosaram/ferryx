@@ -562,9 +562,16 @@ fn helper_drain_rechecks_kept_helpers_later_and_retries_failed_passes() {
     assert!(claim_drain(&mut drains, "h", now));
     assert!(!claim_drain(&mut drains, "h", now), "one pass at a time");
     settle_drain(&mut drains, "h", None, now);
-    assert!(claim_drain(&mut drains, "h", now), "a failed pass is retried on the next route");
+    assert!(
+        claim_drain(&mut drains, "h", now),
+        "a failed pass is retried on the next route"
+    );
     settle_drain(&mut drains, "h", Some(true), now);
-    assert!(!claim_drain(&mut drains, "h", now + DRAIN_RECHECK_AFTER / 2));
+    assert!(!claim_drain(
+        &mut drains,
+        "h",
+        now + DRAIN_RECHECK_AFTER / 2
+    ));
     assert!(claim_drain(&mut drains, "h", now + DRAIN_RECHECK_AFTER));
     settle_drain(&mut drains, "h", Some(false), now);
     assert!(

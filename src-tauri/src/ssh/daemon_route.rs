@@ -298,7 +298,9 @@ fn settle_drain(
 /// restored through the helper bridge never routes, so it is drained on its first new SSH pane
 /// or DAG watch, not before.
 fn drain_helpers_once(host: &SshHost) {
-    let mut drains = DRAINS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut drains = DRAINS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if !claim_drain(&mut drains, &host.id, Instant::now()) {
         return;
     }
@@ -307,7 +309,9 @@ fn drain_helpers_once(host: &SshHost) {
     tokio::spawn(async move {
         let result = crate::ssh::helper_setup::drain_idle_helpers(&host).await;
         settle_drain(
-            &mut DRAINS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+            &mut DRAINS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
             &host.id,
             result.as_ref().ok().map(|outcome| !outcome.kept.is_empty()),
             Instant::now(),
