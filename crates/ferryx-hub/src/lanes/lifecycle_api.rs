@@ -733,7 +733,10 @@ mod tests {
             .iter()
             .find(|section| section["workspaceId"] == "mach-pro~ws-1")
             .expect("the canonical section");
-        assert_eq!(canonical["rows"][0]["worktreeKey"], "p:mach-pro~ws-1/code/ferryx");
+        assert_eq!(
+            canonical["rows"][0]["worktreeKey"],
+            "p:mach-pro~ws-1/code/ferryx"
+        );
         assert_eq!(canonical["rows"][0]["effectiveState"], "pinned");
         let legacy = sections
             .iter()
@@ -787,12 +790,20 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|row| (row["worktreeKey"].as_str().unwrap(), row["position"].as_i64().unwrap()))
+            .map(|row| {
+                (
+                    row["worktreeKey"].as_str().unwrap(),
+                    row["position"].as_i64().unwrap(),
+                )
+            })
             .collect();
         // The pinned Air row sorts first by state; positions are the sent order.
         assert_eq!(
             rows,
-            [("p:mach-air~ferryx/code/ferryx", 1), ("p:mach-pro~ferryx/code/ferryx", 0)]
+            [
+                ("p:mach-air~ferryx/code/ferryx", 1),
+                ("p:mach-pro~ferryx/code/ferryx", 0)
+            ]
         );
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_lifecycles")
             .fetch_one(&pool)

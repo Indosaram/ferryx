@@ -115,7 +115,10 @@ async fn a_lifecycle_apply_through_the_local_hub_publishes_one_panel_lanes_frame
     assert_eq!(model["sections"][0]["workspaceId"], "mach-pro~ferryx");
     assert_eq!(row["worktreeKey"], key.as_str());
     assert_eq!(row["effectiveState"], "pinned");
-    assert_eq!(*row, answer["row"], "the frame carries the row the write answered");
+    assert_eq!(
+        *row, answer["row"],
+        "the frame carries the row the write answered"
+    );
 
     let (status, _) = lane_lifecycle_local("apply", body)
         .await

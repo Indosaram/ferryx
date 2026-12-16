@@ -505,7 +505,10 @@ mod tests {
             candidates_of("w:mach-pro~ferryx/ledger", "", &owners),
             candidates_of("w:ferryx/ledger", "", &owners)
         );
-        assert_eq!(candidates_of("w:mach-pro~ferryx/ledger", "", &owners), ["ledger"]);
+        assert_eq!(
+            candidates_of("w:mach-pro~ferryx/ledger", "", &owners),
+            ["ledger"]
+        );
         assert!(candidates_of("p:mach-pro~ferryx/code/ledger", "", &owners).is_empty());
     }
 

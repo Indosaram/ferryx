@@ -1245,7 +1245,11 @@ mod tests {
     const LANE_ROWS: [(&str, &str, &str); 3] = [
         ("w:ferryx/polish", "ferryx", "pinned"),
         ("w:machine-a~ferryx/polish", "machine-a~ferryx", "pinned"),
-        ("p:machine-b~ws-1/code/ferryx", "machine-a~ferryx", "archived"),
+        (
+            "p:machine-b~ws-1/code/ferryx",
+            "machine-a~ferryx",
+            "archived",
+        ),
     ];
 
     struct Fixture {

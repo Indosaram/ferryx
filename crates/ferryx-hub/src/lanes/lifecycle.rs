@@ -893,12 +893,11 @@ async fn fill_from_legacy(
     if filled.is_some() || legacy_exists.is_none() {
         return Ok(());
     }
-    let canonical_state: Option<(String, String)> = sqlx::query_as(
-        "SELECT state, pinned_tabs FROM lane_lifecycles WHERE worktree_key = ?",
-    )
-    .bind(canonical)
-    .fetch_optional(&mut **tx)
-    .await?;
+    let canonical_state: Option<(String, String)> =
+        sqlx::query_as("SELECT state, pinned_tabs FROM lane_lifecycles WHERE worktree_key = ?")
+            .bind(canonical)
+            .fetch_optional(&mut **tx)
+            .await?;
     match canonical_state {
         None => {
             sqlx::query(
@@ -1621,7 +1620,10 @@ mod tests {
     }
 
     async fn count(pool: &SqlitePool, sql: &str) -> i64 {
-        sqlx::query_scalar(sql).fetch_one(pool).await.expect("count")
+        sqlx::query_scalar(sql)
+            .fetch_one(pool)
+            .await
+            .expect("count")
     }
 
     async fn stored(pool: &SqlitePool, key: &str) -> LaneLifecycle {
@@ -1704,30 +1706,65 @@ mod tests {
         let pool = crate::storage::memory().await.expect("memory database");
         let legacy_w = "w:ferryx/polish";
         let legacy_p = "p:daemon:abc/code/ferryx";
-        written(&pool, legacy_w, "ferryx", "/code/ferryx/polish", LifecycleOp::Pin { pinned: true }).await;
-        set_pinned_tabs(&pool, legacy_w, "ferryx", "/code/ferryx/polish", &["tab-1".into()], NOW)
-            .await
-            .expect("pin tab");
+        written(
+            &pool,
+            legacy_w,
+            "ferryx",
+            "/code/ferryx/polish",
+            LifecycleOp::Pin { pinned: true },
+        )
+        .await;
+        set_pinned_tabs(
+            &pool,
+            legacy_w,
+            "ferryx",
+            "/code/ferryx/polish",
+            &["tab-1".into()],
+            NOW,
+        )
+        .await
+        .expect("pin tab");
         written(
             &pool,
             legacy_p,
             "daemon:abc",
             "/code/ferryx",
-            LifecycleOp::Snooze { until: Some("2026-02-01T00:00:00Z".into()) },
+            LifecycleOp::Snooze {
+                until: Some("2026-02-01T00:00:00Z".into()),
+            },
         )
         .await;
         let before_w = stored(&pool, legacy_w).await;
         let before_p = stored(&pool, legacy_p).await;
-        let canonical_w = machine_worktree_key("mach-pro", "ferryx", "/code/ferryx/polish", Some("polish"));
+        let canonical_w =
+            machine_worktree_key("mach-pro", "ferryx", "/code/ferryx/polish", Some("polish"));
         let canonical_p = machine_worktree_key("mach-pro", "ws-1", "/code/ferryx", None);
         let listing = [
-            listed(&canonical_w, "mach-pro~ferryx", "/code/ferryx/polish", Some(legacy_w)),
-            listed(&canonical_p, "mach-pro~ws-1", "/code/ferryx", Some(legacy_p)),
+            listed(
+                &canonical_w,
+                "mach-pro~ferryx",
+                "/code/ferryx/polish",
+                Some(legacy_w),
+            ),
+            listed(
+                &canonical_p,
+                "mach-pro~ws-1",
+                "/code/ferryx",
+                Some(legacy_p),
+            ),
         ];
-        reconcile_identities(&pool, &listing).await.expect("reconcile");
-        reconcile_identities(&pool, &listing).await.expect("reconcile again");
+        reconcile_identities(&pool, &listing)
+            .await
+            .expect("reconcile");
+        reconcile_identities(&pool, &listing)
+            .await
+            .expect("reconcile again");
 
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 4, "one copy each");
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await,
+            4,
+            "one copy each"
+        );
         for (canonical, section, legacy) in [
             (&canonical_w, "mach-pro~ferryx", &before_w),
             (&canonical_p, "mach-pro~ws-1", &before_p),
@@ -1739,10 +1776,22 @@ mod tests {
             assert_eq!(copy.position, legacy.position);
             assert_eq!(copy.revision, 0, "the first client write's guard");
         }
-        assert_eq!(stored(&pool, legacy_w).await, before_w, "the legacy row is unchanged");
-        assert_eq!(stored(&pool, legacy_p).await, before_p, "the legacy row is unchanged");
         assert_eq!(
-            count(&pool, "SELECT COUNT(*) FROM hub_meta WHERE key LIKE 'lane_lifecycles.legacy_filled:%'").await,
+            stored(&pool, legacy_w).await,
+            before_w,
+            "the legacy row is unchanged"
+        );
+        assert_eq!(
+            stored(&pool, legacy_p).await,
+            before_p,
+            "the legacy row is unchanged"
+        );
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM hub_meta WHERE key LIKE 'lane_lifecycles.legacy_filled:%'"
+            )
+            .await,
             2
         );
 
@@ -1777,10 +1826,33 @@ mod tests {
             .await
             .expect("reorder");
         let mine = "w:mach-pro~ferryx/mine";
-        written(&pool, mine, section, "/code/mine", LifecycleOp::Snooze { until: Some("2026-03-01T00:00:00Z".into()) }).await;
-        let legacy_polish = written(&pool, "w:ferryx/polish", "ferryx", "/p", LifecycleOp::Pin { pinned: true }).await;
+        written(
+            &pool,
+            mine,
+            section,
+            "/code/mine",
+            LifecycleOp::Snooze {
+                until: Some("2026-03-01T00:00:00Z".into()),
+            },
+        )
+        .await;
+        let legacy_polish = written(
+            &pool,
+            "w:ferryx/polish",
+            "ferryx",
+            "/p",
+            LifecycleOp::Pin { pinned: true },
+        )
+        .await;
         let legacy_old = written(&pool, "w:ferryx/old", "ferryx", "/o", LifecycleOp::Archive).await;
-        written(&pool, "w:ferryx/mine", "ferryx", "/m", LifecycleOp::Pin { pinned: true }).await;
+        written(
+            &pool,
+            "w:ferryx/mine",
+            "ferryx",
+            "/m",
+            LifecycleOp::Pin { pinned: true },
+        )
+        .await;
         reconcile_identities(
             &pool,
             &[
@@ -1810,17 +1882,41 @@ mod tests {
     #[tokio::test]
     async fn an_unpin_on_the_canonical_row_survives_the_next_reconcile() {
         let pool = crate::storage::memory().await.expect("memory database");
-        written(&pool, "w:ferryx/polish", "ferryx", "/p", LifecycleOp::Pin { pinned: true }).await;
+        written(
+            &pool,
+            "w:ferryx/polish",
+            "ferryx",
+            "/p",
+            LifecycleOp::Pin { pinned: true },
+        )
+        .await;
         let canonical = "w:mach-pro~ferryx/polish";
-        let listing = [listed(canonical, "mach-pro~ferryx", "/p", Some("w:ferryx/polish"))];
+        let listing = [listed(
+            canonical,
+            "mach-pro~ferryx",
+            "/p",
+            Some("w:ferryx/polish"),
+        )];
         reconcile_identities(&pool, &listing).await.expect("fill");
         assert_eq!(stored(&pool, canonical).await.effective_state, "pinned");
-        let unpinned = written(&pool, canonical, "mach-pro~ferryx", "/p", LifecycleOp::Pin { pinned: false }).await;
+        let unpinned = written(
+            &pool,
+            canonical,
+            "mach-pro~ferryx",
+            "/p",
+            LifecycleOp::Pin { pinned: false },
+        )
+        .await;
         assert_eq!(unpinned.effective_state, "active");
-        reconcile_identities(&pool, &listing).await.expect("reconcile again");
+        reconcile_identities(&pool, &listing)
+            .await
+            .expect("reconcile again");
         let after = stored(&pool, canonical).await;
         assert_eq!(after.effective_state, "active");
-        assert_eq!(after.revision, unpinned.revision, "the reconcile wrote nothing");
+        assert_eq!(
+            after.revision, unpinned.revision,
+            "the reconcile wrote nothing"
+        );
     }
 
     /// Malformed input: a legacy key nothing holds creates no row and no marker, so the fill
@@ -1829,12 +1925,38 @@ mod tests {
     async fn an_unknown_legacy_key_creates_nothing() {
         let pool = crate::storage::memory().await.expect("memory database");
         let canonical = "w:mach-pro~ferryx/ghost";
-        let listing = [listed(canonical, "mach-pro~ferryx", "/g", Some("w:ferryx/ghost"))];
-        reconcile_identities(&pool, &listing).await.expect("reconcile");
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 0);
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM hub_meta WHERE key LIKE 'lane_lifecycles.legacy_filled:%'").await, 0);
-        written(&pool, "w:ferryx/ghost", "ferryx", "/g", LifecycleOp::Archive).await;
-        reconcile_identities(&pool, &listing).await.expect("reconcile later");
+        let listing = [listed(
+            canonical,
+            "mach-pro~ferryx",
+            "/g",
+            Some("w:ferryx/ghost"),
+        )];
+        reconcile_identities(&pool, &listing)
+            .await
+            .expect("reconcile");
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await,
+            0
+        );
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM hub_meta WHERE key LIKE 'lane_lifecycles.legacy_filled:%'"
+            )
+            .await,
+            0
+        );
+        written(
+            &pool,
+            "w:ferryx/ghost",
+            "ferryx",
+            "/g",
+            LifecycleOp::Archive,
+        )
+        .await;
+        reconcile_identities(&pool, &listing)
+            .await
+            .expect("reconcile later");
         assert_eq!(stored(&pool, canonical).await.state, "archived");
     }
 
@@ -1843,15 +1965,52 @@ mod tests {
     #[tokio::test]
     async fn a_failed_listing_leaves_no_partial_copy_or_marker() {
         let pool = crate::storage::memory().await.expect("memory database");
-        written(&pool, "w:ferryx/polish", "ferryx", "/p", LifecycleOp::Pin { pinned: true }).await;
-        let good = listed("w:mach-pro~ferryx/polish", "mach-pro~ferryx", "/p", Some("w:ferryx/polish"));
-        let bad = listed("w:mach-pro~ferryx/other", "mach-pro~ferryx", "/o", Some("not-a-key"));
+        written(
+            &pool,
+            "w:ferryx/polish",
+            "ferryx",
+            "/p",
+            LifecycleOp::Pin { pinned: true },
+        )
+        .await;
+        let good = listed(
+            "w:mach-pro~ferryx/polish",
+            "mach-pro~ferryx",
+            "/p",
+            Some("w:ferryx/polish"),
+        );
+        let bad = listed(
+            "w:mach-pro~ferryx/other",
+            "mach-pro~ferryx",
+            "/o",
+            Some("not-a-key"),
+        );
         assert!(reconcile_identities(&pool, &[good, bad]).await.is_err());
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 1);
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM hub_meta WHERE key LIKE 'lane_lifecycles.legacy_filled:%'").await, 0);
-        let good = listed("w:mach-pro~ferryx/polish", "mach-pro~ferryx", "/p", Some("w:ferryx/polish"));
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await,
+            1
+        );
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM hub_meta WHERE key LIKE 'lane_lifecycles.legacy_filled:%'"
+            )
+            .await,
+            0
+        );
+        let good = listed(
+            "w:mach-pro~ferryx/polish",
+            "mach-pro~ferryx",
+            "/p",
+            Some("w:ferryx/polish"),
+        );
         reconcile_identities(&pool, &[good]).await.expect("retry");
-        assert_eq!(stored(&pool, "w:mach-pro~ferryx/polish").await.effective_state, "pinned");
+        assert_eq!(
+            stored(&pool, "w:mach-pro~ferryx/polish")
+                .await
+                .effective_state,
+            "pinned"
+        );
     }
 
     /// Two viewers' listings can name one legacy row (the same viewer-relative key on one hub);
@@ -1859,14 +2018,40 @@ mod tests {
     #[tokio::test]
     async fn two_listings_of_one_legacy_row_each_get_their_own_copy() {
         let pool = crate::storage::memory().await.expect("memory database");
-        written(&pool, "w:ferryx/polish", "ferryx", "/p", LifecycleOp::Pin { pinned: true }).await;
-        reconcile_identities(&pool, &[listed("w:mach-air~ferryx/polish", "mach-air~ferryx", "/p", Some("w:ferryx/polish"))])
-            .await
-            .expect("air");
-        reconcile_identities(&pool, &[listed("w:mach-pro~ferryx/polish", "mach-pro~ferryx", "/p", Some("w:ferryx/polish"))])
-            .await
-            .expect("pro");
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 3);
+        written(
+            &pool,
+            "w:ferryx/polish",
+            "ferryx",
+            "/p",
+            LifecycleOp::Pin { pinned: true },
+        )
+        .await;
+        reconcile_identities(
+            &pool,
+            &[listed(
+                "w:mach-air~ferryx/polish",
+                "mach-air~ferryx",
+                "/p",
+                Some("w:ferryx/polish"),
+            )],
+        )
+        .await
+        .expect("air");
+        reconcile_identities(
+            &pool,
+            &[listed(
+                "w:mach-pro~ferryx/polish",
+                "mach-pro~ferryx",
+                "/p",
+                Some("w:ferryx/polish"),
+            )],
+        )
+        .await
+        .expect("pro");
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await,
+            3
+        );
         for key in ["w:mach-air~ferryx/polish", "w:mach-pro~ferryx/polish"] {
             assert_eq!(stored(&pool, key).await.effective_state, "pinned", "{key}");
         }
@@ -1878,12 +2063,34 @@ mod tests {
         let pool = crate::storage::memory().await.expect("memory database");
         for machine in ["mach-air", "mach-pro"] {
             let section = format!("{machine}~ferryx");
-            let managed = machine_worktree_key(machine, "ferryx", "/code/ferryx/polish", Some("polish"));
+            let managed =
+                machine_worktree_key(machine, "ferryx", "/code/ferryx/polish", Some("polish"));
             let root = machine_worktree_key(machine, "ferryx", "/code/ferryx", None);
-            written(&pool, &managed, &section, "/code/ferryx/polish", LifecycleOp::Activate).await;
-            written(&pool, &root, &section, "/code/ferryx", LifecycleOp::Activate).await;
+            written(
+                &pool,
+                &managed,
+                &section,
+                "/code/ferryx/polish",
+                LifecycleOp::Activate,
+            )
+            .await;
+            written(
+                &pool,
+                &root,
+                &section,
+                "/code/ferryx",
+                LifecycleOp::Activate,
+            )
+            .await;
         }
-        written(&pool, "w:mach-air~ferryx/polish", "mach-air~ferryx", "/code/ferryx/polish", LifecycleOp::Pin { pinned: true }).await;
+        written(
+            &pool,
+            "w:mach-air~ferryx/polish",
+            "mach-air~ferryx",
+            "/code/ferryx/polish",
+            LifecycleOp::Pin { pinned: true },
+        )
+        .await;
         let shown = model(&pool, NOW).await.expect("model");
         let sections: Vec<(&str, Vec<(&str, &str)>)> = shown
             .sections
@@ -1925,16 +2132,28 @@ mod tests {
         let pool = crate::storage::memory().await.expect("memory database");
         let air = ["p:mach-air~ferryx/code/a", "p:mach-air~ferryx/code/b"];
         let pro = ["p:mach-pro~ferryx/code/a", "p:mach-pro~ferryx/code/b"];
-        reorder(&pool, "mach-air~ferryx", &air.map(String::from), NOW).await.expect("air");
-        reorder(&pool, "mach-pro~ferryx", &pro.map(String::from), NOW).await.expect("pro");
-        let pro_before = (stored(&pool, pro[0]).await, stored(&pool, pro[1]).await);
-        reorder(&pool, "mach-air~ferryx", &[air[1].into(), air[0].into()], "2026-01-03T00:00:00Z")
+        reorder(&pool, "mach-air~ferryx", &air.map(String::from), NOW)
             .await
-            .expect("swap air");
+            .expect("air");
+        reorder(&pool, "mach-pro~ferryx", &pro.map(String::from), NOW)
+            .await
+            .expect("pro");
+        let pro_before = (stored(&pool, pro[0]).await, stored(&pool, pro[1]).await);
+        reorder(
+            &pool,
+            "mach-air~ferryx",
+            &[air[1].into(), air[0].into()],
+            "2026-01-03T00:00:00Z",
+        )
+        .await
+        .expect("swap air");
         let order = order_by_workspace(&pool, NOW).await.expect("order");
         assert_eq!(order["mach-air~ferryx"], [air[1], air[0]]);
         assert_eq!(order["mach-pro~ferryx"], pro);
-        assert_eq!((stored(&pool, pro[0]).await, stored(&pool, pro[1]).await), pro_before);
+        assert_eq!(
+            (stored(&pool, pro[0]).await, stored(&pool, pro[1]).await),
+            pro_before
+        );
     }
 
     /// A sidebar group holding Air/ferryx and Pro/ferryx orders both machines' rows under one
@@ -1948,20 +2167,45 @@ mod tests {
             "w:mach-pro~ferryx/b",
             "w:mach-pro~ferryx/first",
         );
-        reorder(&pool, "mach-air~ferryx", &[air.into()], NOW).await.expect("air");
-        reorder(&pool, "mach-pro~ferryx", &[pro_first.into(), pro.into()], NOW).await.expect("pro");
-        let before = stored(&pool, pro).await;
-        assert_eq!((before.workspace_id.as_str(), before.position), ("mach-pro~ferryx", 1));
-        let group = "mach-air~ferryx";
-        reorder(&pool, group, &[air.into(), pro.into()], "2026-01-03T00:00:00Z")
+        reorder(&pool, "mach-air~ferryx", &[air.into()], NOW)
             .await
-            .expect("group reorder");
+            .expect("air");
+        reorder(
+            &pool,
+            "mach-pro~ferryx",
+            &[pro_first.into(), pro.into()],
+            NOW,
+        )
+        .await
+        .expect("pro");
+        let before = stored(&pool, pro).await;
+        assert_eq!(
+            (before.workspace_id.as_str(), before.position),
+            ("mach-pro~ferryx", 1)
+        );
+        let group = "mach-air~ferryx";
+        reorder(
+            &pool,
+            group,
+            &[air.into(), pro.into()],
+            "2026-01-03T00:00:00Z",
+        )
+        .await
+        .expect("group reorder");
         let order = order_by_workspace(&pool, NOW).await.expect("order");
         assert_eq!(order[group], [air, pro]);
-        assert_eq!(order["mach-pro~ferryx"], [pro_first], "only the named row moved");
+        assert_eq!(
+            order["mach-pro~ferryx"],
+            [pro_first],
+            "only the named row moved"
+        );
         let moved = stored(&pool, pro).await;
         assert_eq!((moved.workspace_id.as_str(), moved.position), (group, 1));
         assert_eq!(moved.revision, before.revision + 1);
-        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 3, "no row was created");
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await,
+            3,
+            "no row was created"
+        );
     }
 }
