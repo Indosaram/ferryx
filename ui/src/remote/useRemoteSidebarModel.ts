@@ -190,6 +190,11 @@ export function mergeDiscoveredSidebarModel(
 
 export type RemoteSidebarModelInput = {
   readonly machines: readonly RemoteSidebarMachine[];
+  /**
+   * Account mode: every desktop of the account publishes every account project, so a project a
+   * section lists through a paired member is dropped there when its machine has a section of its own.
+   */
+  readonly accountMode?: boolean;
   /** Each machine's hub supervisor, by machine id; drives the "supervisor typing" row slot. */
   readonly supervisors?: Readonly<Record<string, RemoteSidebarSupervisor>>;
   /** Each machine's daemon attention groups by backend session id (its supervisor panel snapshot). */
@@ -198,7 +203,44 @@ export type RemoteSidebarModelInput = {
   readonly refreshKey?: number;
 };
 
-export function useRemoteSidebarModel({ machines, supervisors, attention, refreshKey = 0 }: RemoteSidebarModelInput): RemoteSidebarSection[] {
+/**
+ * Drops from one machine's model the paired members (and their rows) whose machine has its own
+ * section, so each project appears once, under the machine that owns it. A project left with no
+ * member is dropped entirely; a paired member whose machine has no section stays.
+ */
+export function dropMembersShownElsewhere(model: SidebarModel, sectionMachineId: string, sectionIds: ReadonlySet<string>): SidebarModel {
+  let changed = false;
+  const projects: SidebarProjectNode[] = [];
+  for (const project of model.projects) {
+    const elsewhere = new Set(project.members
+      .filter((member) => member.kind === "paired" && member.machineId !== null
+        && member.machineId !== sectionMachineId && sectionIds.has(member.machineId))
+      .map((member) => member.workspaceId));
+    if (elsewhere.size === 0) {
+      projects.push(project);
+      continue;
+    }
+    changed = true;
+    const members = project.members.filter((member) => !elsewhere.has(member.workspaceId));
+    if (members.length === 0) continue;
+    projects.push({
+      ...project,
+      members,
+      primaryWorkspaceId: elsewhere.has(project.primaryWorkspaceId) ? members[0]!.workspaceId : project.primaryWorkspaceId,
+      worktrees: project.worktrees.filter((node) => !elsewhere.has(node.workspaceId)),
+    });
+  }
+  if (!changed) return model;
+  const kept = new Set(projects.map((project) => project.groupId));
+  return {
+    ...model,
+    projects,
+    collapsedGroupIds: model.collapsedGroupIds.filter((groupId) => kept.has(groupId)),
+    emptyState: projects.length > 0 ? null : "noProjects",
+  };
+}
+
+export function useRemoteSidebarModel({ machines, accountMode = false, supervisors, attention, refreshKey = 0 }: RemoteSidebarModelInput): RemoteSidebarSection[] {
   const machinesRef = useRef(machines);
   machinesRef.current = machines;
   const [settled, setSettled] = useState<Record<string, Settled>>({});
@@ -277,12 +319,14 @@ export function useRemoteSidebarModel({ machines, supervisors, attention, refres
   }, [key]);
 
   return useMemo(
-    () =>
-      machines.map((m): RemoteSidebarSection => {
+    () => {
+      const sectionIds = new Set(machines.map((m) => m.machineId));
+      return machines.map((m): RemoteSidebarSection => {
         const entry = m.fetchLike
           ? settled[m.machineId] ?? { state: "loading", model: null, error: null }
           : unconnected(m, settled[m.machineId]);
-        const baseModel = entry.model ? mergeDiscoveredSidebarModel(entry.model, m.discovered) : null;
+        const merged = entry.model ? mergeDiscoveredSidebarModel(entry.model, m.discovered) : null;
+        const baseModel = merged && accountMode ? dropMembersShownElsewhere(merged, m.machineId, sectionIds) : merged;
         // The gateway's OS says nothing about SSH/paired machines behind it. Older
         // snapshots lack per-row metadata; only those downstream rows get unknown.
         const model = baseModel ? {
@@ -307,7 +351,8 @@ export function useRemoteSidebarModel({ machines, supervisors, attention, refres
           model,
           signals: baseModel ? remoteSidebarSignals(baseModel, m.inventory, m.selection, supervisors?.[m.machineId] ?? null, attention?.[m.machineId]) : null,
         };
-      }),
-    [machines, settled, supervisors, attention],
+      });
+    },
+    [accountMode, machines, settled, supervisors, attention],
   );
 }

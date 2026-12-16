@@ -61,6 +61,7 @@ import {
 } from "../lib/types";
 import { declaredLaneLifecycleTransport, foldTabPin, importLocalWorktreeOrderOnce, isLaneLifecycleModel, listedLaneIdentity, QUALIFIED_LANE_KEY_FORMAT, worktreeLifecycleIdentity, type LaneLifecycleModel, type LaneLifecycleState, type LaneOwner, type LaneOwnerOf, type LanePullRequestView, type ListedLaneIdentity } from "../lib/sidebarPersistence";
 import { laneOwnerLookup, laneOwnersOf, selfMachineId as defaultSelfMachineId } from "../lib/accountProjectIdentity";
+import { ACCOUNT_SESSION_CHANGED_EVENT } from "../remote/accountSession";
 import { remoteHostStore } from "./remoteHostStore";
 import { toast } from "../components/ui/sonner";
 import type {
@@ -707,6 +708,15 @@ function renderedLaneOwnerOf(state: Pick<WorkspaceState, "laneKeyFormat" | "lane
   return laneOwnerLookup(renderedLaneOwners(state));
 }
 
+/** How long a lane listing waits for this machine's id before it lists legacy keys; a late id relists. */
+export const SELF_MACHINE_ID_WAIT_MS = 5_000;
+
+function settledWithin(ready: Promise<void>, ms: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([ready, new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })])
+    .finally(() => clearTimeout(timer));
+}
+
 /**
  * What `refreshLaneLifecycles` lists: every row the sidebar renders - the active project's
  * worktrees, every other project's cached listing and each paired project's root row, which
@@ -787,6 +797,12 @@ export type WorkspaceState = {
   laneKeyFormat?: number;
   /** Each registered project's lane owner by its workspace id (`laneOwnersOf`); absent until one is known. */
   laneOwners?: Record<string, LaneOwner>;
+  /**
+   * The last lane listing found no reachable holder (`SUPERVISOR_STANDBY` / `SUPERVISOR_UNAVAILABLE`),
+   * so the sidebar keeps its local order and says it is not synced. Cleared by the next lane answer
+   * or `panel.lanes` frame.
+   */
+  laneHolderUnreachable?: boolean;
   /** Changes still inside their undo window. A cancelled entry is removed with no write. */
   lanePending?: Record<string, PendingLaneLifecycle>;
   /** Optional for backwards compatibility with persisted/test states created before activity tracking. */
@@ -921,6 +937,7 @@ export type WorkspaceAction =
   | { type: "SET_TAB_PINNED"; tabId: string; pinned: boolean }
   | { type: "SET_LANE_LIFECYCLE_MODEL"; rows: Record<string, LaneLifecycleState>; pinnedTabs: Record<string, string[]>; order: Record<string, string[]>; pullRequests?: Record<string, LanePullRequestView | null>; revisions?: Record<string, number>; frameRevisions?: Record<string, number>; keyFormat?: number }
   | { type: "SET_LANE_OWNERS"; owners: Record<string, LaneOwner> | undefined }
+  | { type: "LANE_HOLDER_UNREACHABLE" }
   | { type: "BEGIN_LANE_LIFECYCLE"; pending: PendingLaneLifecycle }
   | { type: "CANCEL_LANE_LIFECYCLE"; worktreeKey: string }
   | { type: "COMMIT_LANE_LIFECYCLE"; worktreeKey: string; state: LaneLifecycleState; revision: number, pinnedTabs?: string[]; pullRequest?: LanePullRequestView | null }
@@ -3213,29 +3230,36 @@ function useWorkspaceStoreCore({
   // The rows a listing names come from the caller's project inputs, read when the listing is sent.
   const laneListingRef = useRef({ registeredProjects, inactiveProjectWorktrees });
   laneListingRef.current = { registeredProjects, inactiveProjectWorktrees };
-  // This machine's id keys local rows; paired rows are keyed by their host's machine id. It is read
-  // once per store, and only the first listing waits for it.
+  // This machine's id keys local rows; paired rows are keyed by their host's machine id. A found id
+  // is kept for the store's lifetime. None yet (no machine identity before a first sign-in) is not
+  // kept: the next listing asks again, and so does every account session change.
   const resolveSelfMachineId = services.selfMachineId ?? defaultSelfMachineId;
   const selfMachineRef = useRef<{ settled: boolean; machineId: string | null; ready: Promise<void> } | null>(null);
+  // Lists again when the owners changed; set by the relist effect below.
+  const relistRef = useRef<() => void>(() => undefined);
   const selfMachine = useCallback(() => {
-    if (!selfMachineRef.current) {
-      const entry = { settled: false, machineId: null as string | null, ready: Promise.resolve() };
-      entry.ready = Promise.resolve().then(resolveSelfMachineId).then(
-        (machineId) => { entry.machineId = machineId ?? null; },
-        // No machine identity yet (or no IPC): local rows keep their legacy key.
-        () => undefined,
-      ).finally(() => { entry.settled = true; });
-      selfMachineRef.current = entry;
-    }
-    return selfMachineRef.current;
+    const current = selfMachineRef.current;
+    if (current && !(current.settled && current.machineId === null)) return current;
+    const entry = { settled: false, machineId: null as string | null, ready: Promise.resolve() };
+    entry.ready = Promise.resolve().then(resolveSelfMachineId).then(
+      (machineId) => { entry.machineId = machineId ?? null; },
+      // No machine identity yet (or no IPC): local rows keep their legacy key.
+      () => undefined,
+    ).finally(() => {
+      entry.settled = true;
+      // A listing that stopped waiting for this id, or ran before it existed, is sent again with it.
+      if (entry.machineId !== null && selfMachineRef.current === entry) relistRef.current();
+    });
+    selfMachineRef.current = entry;
+    return entry;
   }, [resolveSelfMachineId]);
   // The owners the last listing carried, so a refused listing is not resent on every host change.
   const laneListedOwnersRef = useRef<string | null>(null);
   /** The owners a listing sent now would carry; undefined when no row has a known machine. */
   const currentLaneOwners = useCallback((): Record<string, LaneOwner> | undefined => {
-    const found = laneOwnersOf(laneListingRef.current.registeredProjects, selfMachine().machineId, remoteHostStore.getState());
+    const found = laneOwnersOf(laneListingRef.current.registeredProjects, selfMachineRef.current?.machineId ?? null, remoteHostStore.getState());
     return Object.keys(found).length > 0 ? found : undefined;
-  }, [selfMachine]);
+  }, []);
 
   const applyLaneLifecycleModel = useCallback((model: LaneLifecycleModel, fromRead = false) => {
     const rows: Record<string, LaneLifecycleState> = {};
@@ -3290,7 +3314,9 @@ function useWorkspaceStoreCore({
     if (!transport) return;
     try {
       const self = selfMachine();
-      if (!self.settled) await self.ready;
+      // Bounded: a daemon that does not answer `cmd_remote_status` must not keep lane state from
+      // loading. The listing then uses legacy keys, and the id relists once it arrives.
+      if (!self.settled) await settledWithin(self.ready, SELF_MACHINE_ID_WAIT_MS);
       const owners = currentLaneOwners();
       laneListedOwnersRef.current = JSON.stringify(owners ?? null);
       const listing = laneListingRef.current;
@@ -3312,7 +3338,9 @@ function useWorkspaceStoreCore({
           ? (error as { code: string }).code
           : undefined;
       if (code === "SUPERVISOR_STANDBY" || code === "SUPERVISOR_UNAVAILABLE") {
-        // Standby with no reachable holder or local hub stopped: keep local sidebar order quietly.
+        // Standby with no reachable holder or local hub stopped: keep the local order, and let the
+        // sidebar footer say it is not synced (no toast: this repeats on every listing).
+        dispatch({ type: "LANE_HOLDER_UNREACHABLE" });
         return;
       }
       console.error("Lane lifecycle read failed.", error);
@@ -3444,8 +3472,20 @@ function useWorkspaceStoreCore({
       const owners = JSON.stringify(currentLaneOwners() ?? null);
       if (laneListedOwnersRef.current !== null && laneListedOwnersRef.current !== owners) void refreshLaneLifecycles();
     };
+    relistRef.current = relist;
+    // A first sign-in during the session can create this machine's identity: read it again, and the
+    // answer relists so local rows move to their machine-qualified keys.
+    const rereadSelf = () => {
+      selfMachineRef.current = null;
+      selfMachine();
+    };
     relist();
-    return remoteHostStore.subscribe(relist);
+    window.addEventListener(ACCOUNT_SESSION_CHANGED_EVENT, rereadSelf);
+    const unsubscribe = remoteHostStore.subscribe(relist);
+    return () => {
+      window.removeEventListener(ACCOUNT_SESSION_CHANGED_EVENT, rereadSelf);
+      unsubscribe();
+    };
   }, [currentLaneOwners, refreshLaneLifecycles, registeredProjects, selfMachine]);
   const focusPane = useCallback((tabId: string, leafId: string) => dispatch({ type: "FOCUS_PANE", tabId, leafId }), [dispatch]);
   const setPaneView = useCallback(
@@ -5074,9 +5114,13 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       // The first answer that carries key format 2 switches this session to qualified keys, and an
       // answer without the field (an older holder) never switches it back.
       const laneKeyFormat = action.keyFormat === QUALIFIED_LANE_KEY_FORMAT ? QUALIFIED_LANE_KEY_FORMAT : state.laneKeyFormat;
-      return { ...state, laneLifecycle: rows, lanePinnedTabs: pinnedTabs, laneOrder: order, lanePullRequests: pullRequests, laneRevisions: revisions,
+      // Any answer or frame comes from a reachable holder.
+      const { laneHolderUnreachable: _reached, ...answered } = state;
+      return { ...answered, laneLifecycle: rows, lanePinnedTabs: pinnedTabs, laneOrder: order, lanePullRequests: pullRequests, laneRevisions: revisions,
         ...(laneKeyFormat !== undefined ? { laneKeyFormat } : {}) };
     }
+    case "LANE_HOLDER_UNREACHABLE":
+      return state.laneHolderUnreachable ? state : { ...state, laneHolderUnreachable: true };
     case "SET_LANE_OWNERS": {
       if (JSON.stringify(state.laneOwners ?? null) === JSON.stringify(action.owners ?? null)) return state;
       if (action.owners) return { ...state, laneOwners: action.owners };

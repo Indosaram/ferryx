@@ -139,7 +139,10 @@ function createServer() {
     document: null as AccountSidebarDocument | null,
     offline: false,
     unsupported: false,
+    unauthorized: false,
     eagerUnchanged: false,
+    /** A parked GET answered at once with the revision it named, as a lagging replica might. */
+    staleAnswer: false,
     conflicts: 0,
     reject: (_document: AccountSidebarDocument): 400 | 413 | null => null,
     beforePut: () => {},
@@ -162,6 +165,7 @@ function createServer() {
     server.requests.push({ method, afterRevision });
     if (server.offline) throw new TypeError("Failed to fetch");
     if (server.unsupported) return reply(404, { code: "NOT_FOUND", message: "no such route" });
+    if (server.unauthorized) return reply(401, { code: "UNAUTHORIZED", message: "session expired" });
     if (method === "PUT") {
       server.beforePut();
       const body = JSON.parse(String(init?.body));
@@ -181,6 +185,7 @@ function createServer() {
     }
     if (afterRevision === null || Number(afterRevision) !== server.revision) return reply(200, server.state());
     if (server.eagerUnchanged) return reply(200, { unchanged: true, revision: server.revision });
+    if (server.staleAnswer) return reply(200, { revision: Number(afterRevision), document: server.document });
     return new Promise<Response>((resolve, reject) => {
       const signal = init?.signal ?? null;
       const finish = () => {
@@ -617,6 +622,102 @@ describe("account sidebar sync", () => {
     expect(keys(server.document)).toEqual(["m-b/x", "m-a/z"]);
     expect(a.store.status).toBe("synced");
     expect(a.store.pending).toEqual([]);
+  });
+
+  it("a parked GET answered at once with no newer revision waits 1 s before the next GET", async () => {
+    const server = createServer();
+    server.write(doc(X));
+    server.staleAnswer = true;
+    createMachine("m-a").open();
+    await settle();
+    const gets = () => server.requests.filter((request) => request.method === "GET").length;
+    const count = gets();
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(gets()).toBe(count);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(gets()).toBe(count + 1);
+  });
+
+  it("a cached synced status shows connecting until the first GET answers", async () => {
+    const machineA = createMachine("m-a");
+    seedCache(machineA.storage, "acct-a", { revision: 1, document: doc(X) });
+    vi.stubGlobal("fetch", vi.fn((_input: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => reject(new DOMException("The operation was aborted.", "AbortError")));
+    })));
+    const holder = machineA.open();
+    const secondary = machineA.open();
+    await settle();
+
+    expect(holder.store.status).toBe("connecting");
+    expect(secondary.store.status).toBe("connecting");
+    expect(keys(holder.store.document)).toEqual(["m-b/x"]);
+    await vi.advanceTimersByTimeAsync(ACCOUNT_SIDEBAR_REQUEST_TIMEOUT_MS);
+    await settle();
+    expect(holder.store.status).toBe("offline");
+    expect(secondary.store.status).toBe("offline");
+  });
+
+  it("a 401 on the long-poll stops retrying as unauthorized and resumes only on an account session change", async () => {
+    const server = createServer();
+    server.write(doc(X));
+    server.unauthorized = true;
+    const machineA = createMachine("m-a");
+    const a = machineA.open();
+    await settle();
+    expect(a.store.status).toBe("unauthorized");
+    a.store.apply({ type: "addProject", project: Z });
+    const requests = server.requests.length;
+
+    await vi.advanceTimersByTimeAsync(2 * SIDEBAR_UNSUPPORTED_REPROBE_MS);
+    await settle();
+    expect(server.requests).toHaveLength(requests);
+    expect(a.store.status).toBe("unauthorized");
+    expect(a.store.pending).toHaveLength(1);
+
+    server.unauthorized = false;
+    machineA.setAccount({ ...ACCOUNT_A, sessionToken: "token-a2" });
+    a.target.dispatchEvent(new CustomEvent(ACCOUNT_SESSION_CHANGED_EVENT));
+    await settle();
+    expect(a.store.status).toBe("synced");
+    expect(keys(server.document)).toEqual(["m-b/x", "m-a/z"]);
+    expect(a.store.pending).toEqual([]);
+  });
+
+  it("a 401 on a write stops retrying as unauthorized and keeps the intent", async () => {
+    const server = createServer();
+    server.write(doc(X));
+    const a = createMachine("m-a").open();
+    await settle();
+    expect(a.store.status).toBe("synced");
+    server.unauthorized = true;
+
+    a.store.apply({ type: "addProject", project: Z });
+    await settle();
+    expect(server.requests.at(-1)?.method).toBe("PUT");
+    expect(a.store.status).toBe("unauthorized");
+    const requests = server.requests.length;
+    await vi.advanceTimersByTimeAsync(SIDEBAR_RECONNECT_MAX_MS * 4);
+    await settle();
+    expect(server.requests).toHaveLength(requests);
+    expect(a.store.pending).toEqual([{ type: "addProject", project: Z }]);
+  });
+
+  it("a refused change stops being the reason once a later flush lands every write", async () => {
+    const server = createServer();
+    server.write(doc(X));
+    const bad = project("m-a", "bad");
+    server.reject = (document) => document.projects.some((row) => row.key === bad.key) ? 400 : null;
+    const a = createMachine("m-a").open();
+    await settle();
+    a.store.apply({ type: "addProject", project: bad });
+    await settle();
+    expect(a.store.reason).toBe("rejected");
+
+    a.store.apply({ type: "addProject", project: Z });
+    await settle();
+    expect(keys(server.document)).toEqual(["m-b/x", "m-a/z"]);
+    expect(a.store.reason).toBeNull();
   });
 
   it("collapse, remove and import follow the rebase rules", () => {

@@ -36,6 +36,7 @@ import {
 } from "./sidebarSlots";
 import type { SidebarSessionSignals } from "./sidebarSessionSignals";
 import type { SidebarSlotState } from "./SidebarStateSlot";
+import type { SidebarSyncStatus } from "./sidebarSyncStatus";
 
 export type { SidebarStatus } from "./sidebarSlots";
 export { sidebarFooterSummary } from "./sidebarSlots";
@@ -103,6 +104,11 @@ export type SidebarModel = {
    */
   showWorktrees?: boolean;
   emptyState: "noProjects" | null;
+  /**
+   * Present only while the desktop is not synced (account document or lane holder). Older remote
+   * clients ignore it; snapshots from older desktops lack it and render as synced.
+   */
+  syncStatus?: SidebarSyncStatus;
   /** Set only on a published snapshot: the desktop's live-only signals at publish time. */
   signals?: SidebarSessionSignals;
 };
@@ -136,6 +142,8 @@ export type SidebarModelInput = SidebarRowsInput & {
   /** The owner's "Show worktrees in the sidebar" choice; builders without one list every row. */
   readonly showWorktrees?: boolean;
   readonly listingFailures: Readonly<Record<string, string>>;
+  /** Why the sidebar is not synced; absent when it is. */
+  readonly syncStatus?: SidebarSyncStatus;
 };
 
 /**
@@ -367,6 +375,7 @@ export function buildSidebarModel(input: SidebarModelInput): SidebarModel {
     advancedFeatures: input.advancedFeatures,
     showWorktrees: input.showWorktrees ?? true,
     emptyState: input.projects.length === 0 ? "noProjects" : null,
+    ...(input.syncStatus ? { syncStatus: input.syncStatus } : {}),
   };
 }
 

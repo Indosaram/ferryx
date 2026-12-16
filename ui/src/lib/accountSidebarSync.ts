@@ -2,7 +2,7 @@ import {
   ACCOUNT_SESSION_CHANGED_EVENT,
   AccountSessionError,
   getAccountSidebar,
-  isAccountSidebarProject,
+  isAccountProjectEntry,
   parseAccountSidebarState,
   putAccountSidebar,
   type AccountSidebarAnswer,
@@ -38,8 +38,16 @@ export type AccountSidebarIntent =
   | { type: "setShowWorktrees"; value: boolean | null }
   | { type: "importLocal"; projects: AccountProjectEntry[] };
 
-export type AccountSidebarSyncStatus = "synced" | "offline" | "unsupported" | "signedOut" | "conflictRetrying";
-/** Why the document may differ from what this desktop asked for: the server refused an intent. */
+/**
+ * `connecting`: started from a cached document and no answer yet this run. `unauthorized`: the
+ * server refused this session's token (401); nothing is retried until the account session changes.
+ */
+export type AccountSidebarSyncStatus =
+  | "synced" | "connecting" | "offline" | "unsupported" | "signedOut" | "unauthorized" | "conflictRetrying";
+/**
+ * Why the document may differ from what this desktop asked for: the server refused an intent. It
+ * clears on the next flush whose writes all land.
+ */
 export type AccountSidebarSyncReason = "rejected" | null;
 
 export interface AccountSidebarSnapshot {
@@ -73,12 +81,12 @@ export const ACCOUNT_SIDEBAR_LOCK_PREFIX = "ferryx.account.sidebar-poller.";
 export const SIDEBAR_RECONNECT_BASE_MS = 1_000;
 export const SIDEBAR_RECONNECT_MAX_MS = 30_000;
 export const SIDEBAR_UNSUPPORTED_REPROBE_MS = 10 * 60_000;
-/** An `unchanged` answer sooner than this after its request waits this long before the next GET. */
+/** An answer with nothing newer than the base, sooner than this after its request, waits this long before the next GET. */
 export const SIDEBAR_MIN_POLL_INTERVAL_MS = 1_000;
 const MAX_CONFLICT_ROUNDS = 4;
 const REJECTED_KEEP = 20;
 const PENDING_SUFFIX = /^\d{13,}-[0-9A-Za-z-]+$/;
-const STATUSES: readonly AccountSidebarSyncStatus[] = ["synced", "offline", "unsupported", "conflictRetrying"];
+const STATUSES: readonly AccountSidebarSyncStatus[] = ["synced", "connecting", "offline", "unsupported", "unauthorized", "conflictRetrying"];
 
 export function emptyAccountSidebarDocument(): AccountSidebarDocument {
   return { schemaVersion: 1, projects: [], collapsedKeys: [], showWorktrees: null, importedMachines: [] };
@@ -156,7 +164,7 @@ function parseIntent(raw: string | null): AccountSidebarIntent | null {
   const value = parsed as Record<string, unknown>;
   switch (value.type) {
     case "addProject":
-      return isAccountSidebarProject(value.project) ? { type: "addProject", project: value.project } : null;
+      return isAccountProjectEntry(value.project) ? { type: "addProject", project: value.project } : null;
     case "removeProject":
       return typeof value.key === "string" ? { type: "removeProject", key: value.key } : null;
     case "reorderProjects":
@@ -168,7 +176,7 @@ function parseIntent(raw: string | null): AccountSidebarIntent | null {
     case "setShowWorktrees":
       return value.value === null || typeof value.value === "boolean" ? { type: "setShowWorktrees", value: value.value } : null;
     case "importLocal":
-      return Array.isArray(value.projects) && value.projects.every(isAccountSidebarProject)
+      return Array.isArray(value.projects) && value.projects.every(isAccountProjectEntry)
         ? { type: "importLocal", projects: value.projects }
         : null;
     default:
@@ -214,6 +222,19 @@ function sameAccount(left: AccountSidebarAccount | null, right: AccountSidebarAc
     left.accountOrigin === right.accountOrigin && left.sessionToken === right.sessionToken);
 }
 
+/** A revoked or expired token: retrying cannot help until the account session changes. */
+function isUnauthorized(error: unknown): boolean {
+  return error instanceof AccountSessionError && error.status === 401;
+}
+
+/** Parks until the session stops; `restart` on an account session change starts a new one. */
+function untilStopped(signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) resolve();
+    else signal.addEventListener("abort", () => resolve(), { once: true });
+  });
+}
+
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) {
@@ -230,7 +251,7 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-type FlushOutcome = "ok" | "offline" | "conflict" | "unsupported" | "stopped";
+type FlushOutcome = "ok" | "offline" | "conflict" | "unsupported" | "unauthorized" | "stopped";
 
 interface Session {
   account: AccountSidebarAccount;
@@ -333,6 +354,8 @@ export function createAccountSidebarSync(options: AccountSidebarSyncOptions) {
   async function flush(s: Session): Promise<FlushOutcome> {
     const { signal } = s.controller;
     let conflicts = 0;
+    let written = false;
+    let refused = false;
     // A key that cannot be removed would be sent again at once; back off instead of spinning.
     const drop = (key: string): boolean => {
       if (removeKey(key)) return true;
@@ -342,8 +365,16 @@ export function createAccountSidebarSync(options: AccountSidebarSyncOptions) {
     for (;;) {
       if (signal.aborted) return "stopped";
       const [next] = pendingEntries(storage, s.account.accountId);
-      if (!next) return "ok";
+      if (!next) {
+        // Every write of this flush landed: an earlier refusal no longer describes the document.
+        if (written && !refused && s.reason !== null) {
+          s.reason = null;
+          publish(s);
+        }
+        return "ok";
+      }
       if (!next.intent) {
+        refused = true;
         if (!reject(s, next.key, null, "MALFORMED_INTENT", null)) return "offline";
         continue;
       }
@@ -361,6 +392,7 @@ export function createAccountSidebarSync(options: AccountSidebarSyncOptions) {
         if (signal.aborted) return "stopped";
         // Cache first, then drop the intent, so no window ever shows the edit missing.
         setBase(s, saved, "synced");
+        written = true;
         if (!drop(next.key)) return "offline";
         refresh();
       } catch (error) {
@@ -383,12 +415,17 @@ export function createAccountSidebarSync(options: AccountSidebarSyncOptions) {
           continue;
         }
         if (failure?.status === 400 || failure?.status === 413) {
+          refused = true;
           if (!reject(s, next.key, next.intent, failure.code, failure.status)) return "offline";
           continue;
         }
         if (failure?.status === 404) {
           setStatus(s, "unsupported");
           return "unsupported";
+        }
+        if (isUnauthorized(failure)) {
+          setStatus(s, "unauthorized");
+          return "unauthorized";
         }
         setStatus(s, "offline");
         return "offline";
@@ -413,6 +450,10 @@ export function createAccountSidebarSync(options: AccountSidebarSyncOptions) {
       if (pendingEntries(storage, s.account.accountId).length > 0) {
         const outcome = await flush(s);
         if (outcome === "stopped") return;
+        if (outcome === "unauthorized") {
+          await untilStopped(signal);
+          return;
+        }
         if (outcome === "unsupported") {
           immediate = true;
           await sleep(SIDEBAR_UNSUPPORTED_REPROBE_MS, signal);
@@ -430,14 +471,19 @@ export function createAccountSidebarSync(options: AccountSidebarSyncOptions) {
       signal.addEventListener("abort", stop, { once: true });
       s.parkedGet = get;
       const started = Date.now();
+      const afterRevision = immediate ? null : s.base?.revision ?? 0;
       let answer: AccountSidebarAnswer;
       try {
-        answer = await getAccountSidebar(s.account.accountOrigin, s.account.sessionToken,
-          immediate ? null : s.base?.revision ?? 0, get.signal);
-      } catch {
+        answer = await getAccountSidebar(s.account.accountOrigin, s.account.sessionToken, afterRevision, get.signal);
+      } catch (error) {
         if (signal.aborted) return;
         // Aborted by a new intent: flush it now rather than after the park.
         if (get.signal.aborted) continue;
+        if (isUnauthorized(error)) {
+          setStatus(s, "unauthorized");
+          await untilStopped(signal);
+          return;
+        }
         setStatus(s, "offline");
         await backoff();
         continue;
@@ -456,8 +502,10 @@ export function createAccountSidebarSync(options: AccountSidebarSyncOptions) {
       immediate = false;
       if (answer.kind === "state") setBase(s, { revision: answer.revision, document: answer.document }, "synced");
       else setStatus(s, "synced");
-      // A server that answers `unchanged` at once instead of parking must not make this spin.
-      if (answer.kind === "unchanged" && Date.now() - started < SIDEBAR_MIN_POLL_INTERVAL_MS) {
+      // A parked GET answered at once with nothing newer (a server that does not park, or a lagging
+      // replica answering an older revision) must not make this spin.
+      const nothingNewer = answer.kind === "unchanged" || (afterRevision !== null && answer.revision <= afterRevision);
+      if (nothingNewer && Date.now() - started < SIDEBAR_MIN_POLL_INTERVAL_MS) {
         await sleep(SIDEBAR_MIN_POLL_INTERVAL_MS, signal);
       }
     }
@@ -467,6 +515,12 @@ export function createAccountSidebarSync(options: AccountSidebarSyncOptions) {
     const run = async () => {
       if (s.controller.signal.aborted) return;
       s.holder = true;
+      // A cached `synced` (or a refusal of an older token) may be days old: nothing is confirmed
+      // until this run's first answer.
+      if (s.status === "synced" || s.status === "unauthorized") {
+        s.status = "connecting";
+        publish(s);
+      }
       try {
         await poll(s);
       } catch (error) {

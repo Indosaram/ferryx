@@ -279,6 +279,19 @@ describe("useDesktopSidebarPublisher", () => {
     expect(sentGroupIds()).toEqual([["hook"], ["hook"]]);
   });
 
+  it("publishes syncStatus while the sidebar is not synced and drops it once synced", async () => {
+    const { rerender } = renderHook(({ syncStatus }: { syncStatus?: { reason: "holderUnreachable" } }) =>
+      useDesktopSidebarPublisher({ ...input, ...(syncStatus ? { syncStatus } : {}) }), {
+      initialProps: { syncStatus: { reason: "holderUnreachable" } },
+    });
+    await act(async () => undefined);
+    const sent = () => (tauri.invoke.mock.calls.at(-1)?.[1] as { model: SidebarModel }).model;
+    expect(sent().syncStatus).toEqual({ reason: "holderUnreachable" });
+
+    await act(async () => { rerender({}); });
+    expect("syncStatus" in sent()).toBe(false);
+  });
+
   it("forces unchanged publication on re-enable before listener readiness", async () => {
     const { rerender } = renderHook(({ enabled }) => useDesktopSidebarPublisher({ ...input, enabled }), {
       initialProps: { enabled: true },

@@ -1909,7 +1909,7 @@ function isStringList(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
-export function isAccountSidebarProject(value: unknown): value is AccountProjectEntry {
+export function isAccountProjectEntry(value: unknown): value is AccountProjectEntry {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
   return [row.key, row.machineId, row.workspaceId, row.label].every((field) => typeof field === "string") &&
@@ -1919,7 +1919,7 @@ export function isAccountSidebarProject(value: unknown): value is AccountProject
 export function parseAccountSidebarDocument(value: unknown): AccountSidebarDocument {
   const row = value as Record<string, unknown> | null;
   if (!row || typeof row !== "object" || Array.isArray(row) || row.schemaVersion !== 1 ||
-    !Array.isArray(row.projects) || !row.projects.every(isAccountSidebarProject) ||
+    !Array.isArray(row.projects) || !row.projects.every(isAccountProjectEntry) ||
     !isStringList(row.collapsedKeys) || !isStringList(row.importedMachines) ||
     !(row.showWorktrees === null || typeof row.showWorktrees === "boolean")) {
     throw new AccountSessionError("INVALID_RESPONSE", "Invalid account sidebar document");

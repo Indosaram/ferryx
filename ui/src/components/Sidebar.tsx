@@ -68,6 +68,7 @@ import { applyLaneOrder, laneOrderScope, worktreeLifecycleKey, sidebarLiveState,
 import { applyWorktreeOrder, emptyProjectGroupIds, groupWorktreesByProject, initialCollapsedProjects, seedCollapsedProjects } from "./sidebar/sidebarRows";
 import { SidebarProjectHeader } from "./sidebar/SidebarProjectHeader";
 import { agentStatesByPath, useSidebarModel } from "./sidebar/useSidebarModel";
+import type { SidebarSyncStatus } from "./sidebar/sidebarSyncStatus";
 import { sidebarSessionSignals } from "./sidebar/sidebarSessionSignals";
 import { supervisorTypingIn } from "./sidebar/sidebarSupervisor";
 import { SidebarView, type SidebarReorder } from "./sidebar/SidebarView";
@@ -131,6 +132,8 @@ type SidebarProps = {
   unreadWorktreePaths?: Record<string, boolean>;
   activityByWorktreePath?: Record<string, ActivitySummary | undefined>;
   activityByWorktreeKey?: Record<string, ActivitySummary | undefined>;
+  /** Why the sidebar is not synced (`sidebarSyncStatus`); the footer names it. Absent when synced. */
+  syncStatus?: SidebarSyncStatus;
   /**
    * The server-owned section order (`workspaceId -> lifecycle keys`). A workspace it names is
    * ordered by the server and never by `localStorage` again, so a drag survives a restart.
@@ -235,6 +238,7 @@ export function Sidebar({
   unreadWorktreePaths,
   activityByWorktreePath,
   activityByWorktreeKey,
+  syncStatus,
   laneOrder,
   onRefreshLaneOrder,
   laneLifecycles,
@@ -405,7 +409,7 @@ export function Sidebar({
     [laneOrder, optimisticLaneOrder],
   );
   const { model, rowsInput } = useSidebarModel(
-    { projects, activeProjectId, worktrees, inactiveProjectWorktrees },
+    { projects, activeProjectId, worktrees, inactiveProjectWorktrees, ...(syncStatus ? { syncStatus } : {}) },
     {
       worktreeOrder: renderedLaneOrder
         ? Object.fromEntries(Object.entries(worktreeOrder).filter(([workspaceId]) => !renderedLaneOrder[workspaceId]))
@@ -812,8 +816,10 @@ export function Sidebar({
         const row = rows.find((worktree) =>
           worktreeSortableId(active.workspaceId, worktree.path, worktree.workspaceId) === id);
         if (row) return [worktreeLifecycleKey(row, active.workspaceId, laneOwnerOf)];
-        // A qualified section only takes machine-qualified identifiers: a viewer-relative sortable
-        // id cannot name its machine, so it is dropped rather than guessed onto another machine.
+        // Unreachable: every id in `nextOrder[active.workspaceId]` was taken from `rows` (the prune
+        // keeps only this group's sortable ids), so `row` is always found. Were one ever missing, a
+        // qualified section would drop it, because a viewer-relative id names no machine; a legacy
+        // section passes it through as before key format 2.
         return laneOwnerOf ? [] : [id];
       });
       const generation = (laneOrderGeneration.current.get(workspaceId) ?? 0) + 1;

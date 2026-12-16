@@ -4688,7 +4688,7 @@ export const RemoteHostConnection: React.FC<{
     [sidebarMachines, panelHostId, panelState],
   );
   const [sidebarRefreshKey, setSidebarRefreshKey] = useState(0);
-  const sidebarSections = useRemoteSidebarModel({ machines: sidebarMachines, supervisors: sidebarSupervisors, attention: sidebarAttention, refreshKey: sidebarRefreshKey });
+  const sidebarSections = useRemoteSidebarModel({ machines: sidebarMachines, accountMode: isAccountMode, supervisors: sidebarSupervisors, attention: sidebarAttention, refreshKey: sidebarRefreshKey });
   // The wide remote's Supervisor tab is the same panel the phone home shows: the pinned host's
   // PanelSurface, setup card included when no hub is running. No lanes list, no second surface.
   const sidebarSupervisor = isAccountMode && desktopSidebar
