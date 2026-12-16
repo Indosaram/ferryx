@@ -21,16 +21,17 @@ pub async fn supervisor_snapshot(state: &RemoteGatewayState) -> Value {
         })
         .take(SUPERVISOR_ACTIONS_MAX)
         .collect();
+    let memory_sync = super::memory_sync::snapshot().await;
     let Some((hub, running)) = supervisor_view() else {
         #[cfg(test)]
         let test_hub = state.supervisor_test_hub.read().clone();
         #[cfg(test)]
         if let Some((pool, _)) = test_hub {
             let lease = live_lease(Some(&pool)).await;
-            return json!({ "hub": snapshot_hub(json!({ "available": true, "running": true, "error": null }), &lease), "lanes": [], "watched": [], "actions": actions, "supervisor": unified_snapshot(&pool).await, "setup": snapshot_setup_unless_standby(&pool).await });
+            return json!({ "hub": snapshot_hub(json!({ "available": true, "running": true, "error": null }), &lease, memory_sync), "lanes": [], "watched": [], "actions": actions, "supervisor": unified_snapshot(&pool).await, "setup": snapshot_setup_unless_standby(&pool).await });
         }
         let lease = live_lease(None).await;
-        return json!({ "hub": snapshot_hub(json!({ "available": false, "running": false, "error": null }), &lease), "lanes": [], "watched": [], "actions": actions, "supervisor": null, "setup": null });
+        return json!({ "hub": snapshot_hub(json!({ "available": false, "running": false, "error": null }), &lease, memory_sync), "lanes": [], "watched": [], "actions": actions, "supervisor": null, "setup": null });
     };
     // A daemon that handed the hub to its successor no longer drives anything.
     let running = running.lock().await.is_some() && !HUB_TASKS.is_retired();
@@ -46,7 +47,7 @@ pub async fn supervisor_snapshot(state: &RemoteGatewayState) -> Value {
         supervisor_launch().and_then(|launch| launch.config.owner_telegram_id.clone());
     let telegram = snapshot_telegram(&hub.pool, &telegram_setup(config_owner).await).await;
     json!({
-        "hub": snapshot_hub(json!({ "available": true, "running": running, "error": error, "telegram": telegram }), &lease),
+        "hub": snapshot_hub(json!({ "available": true, "running": running, "error": error, "telegram": telegram }), &lease, memory_sync),
         "lanes": lanes.unwrap_or_default(),
         "watched": watched.unwrap_or_default(),
         "actions": actions,
@@ -94,12 +95,18 @@ pub(super) async fn snapshot_setup_unless_standby(pool: &ferryx_hub::goals::Sqli
 
 /// The snapshot's `hub` object: `base` plus the supervisor lease fields (camelCase), among
 /// them `holderPaired`, and next to it `holderPairing` (`"paired"`, `"not paired to holder"`
-/// or `"no holder"`).
-pub(super) fn snapshot_hub(mut base: Value, lease: &ferryx_hub::control::LiveLease) -> Value {
+/// or `"no holder"`), and `memorySync` (`memory_sync::snapshot`: the sync status, among it a
+/// holder without `supervisorMemorySyncV1`, and this store's sync peers).
+pub(super) fn snapshot_hub(
+    mut base: Value,
+    lease: &ferryx_hub::control::LiveLease,
+    memory_sync: Value,
+) -> Value {
     if let (Some(hub), Ok(Value::Object(fields))) =
         (base.as_object_mut(), serde_json::to_value(lease))
     {
         hub.extend(fields);
+        hub.insert("memorySync".into(), memory_sync);
         hub.insert("holderPairing".into(), json!(holder_pairing_state()));
         if let Some(reason) = holder_pairing_reason() {
             hub.insert("holderPairingReason".into(), json!(reason));

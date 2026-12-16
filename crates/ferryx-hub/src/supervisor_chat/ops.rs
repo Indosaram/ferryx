@@ -542,11 +542,39 @@ pub async fn run_op(
                     .map_err(hub_failure)?;
             Ok(json!({ "stamps": stamps }))
         }
+        op @ (ChatOp::QueryMemories { .. }
+        | ChatOp::PutMemory { .. }
+        | ChatOp::ForgetMemory { .. }) => run_memory_op(memory, op, &installed_machine_id())
+            .await
+            .map(|answer| answer.value),
+        ChatOp::OutboxList {} | ChatOp::OutboxDiscard { .. } => Err(RequestFailure::new(
+            "INVALID_REQUEST",
+            "the chat outbox is a daemon's own; a hub does not serve it",
+        )),
+    }
+}
+
+/// A memory op's answer and whether it wrote to the store.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryAnswer {
+    pub value: Value,
+    pub wrote: bool,
+}
+
+/// Runs one memory op (`queryMemories`, `putMemory`, `forgetMemory`) on `memory`. Writes are
+/// stamped with `writer_machine_id`: the hub passes its installed lease id, a daemon on any
+/// lease role passes its own lease machine id. Any other op is `INVALID_REQUEST`.
+pub async fn run_memory_op(
+    memory: &MemoryStore,
+    op: ChatOp,
+    writer_machine_id: &str,
+) -> Result<MemoryAnswer, RequestFailure> {
+    let (value, wrote) = match op {
         ChatOp::QueryMemories { query } => {
             let memories = sync::query_memories(memory, &query)
                 .await
                 .map_err(hub_failure)?;
-            Ok(json!({ "memories": memories }))
+            (json!({ "memories": memories }), false)
         }
         ChatOp::PutMemory { input } => {
             let written = sync::put_memory(
@@ -557,37 +585,114 @@ pub async fn run_op(
                     project_binding: input.project_binding,
                     thread_id: input.thread_id,
                     content: input.content,
-                    origin_host_id: installed_machine_id(),
+                    origin_host_id: writer_machine_id.to_owned(),
                     edited_by_user: input.edited_by_user,
                 },
             )
             .await
             .map_err(hub_failure)?;
-            Ok(json!({ "memory": written }))
+            (json!({ "memory": written }), true)
         }
         ChatOp::ForgetMemory { memory_id } => {
-            if sync::forget_memory(memory, &memory_id, &installed_machine_id())
+            if !sync::forget_memory(memory, &memory_id, writer_machine_id)
                 .await
                 .map_err(hub_failure)?
             {
-                Ok(json!({ "forgotten": true, "memoryId": memory_id }))
-            } else {
-                Err(RequestFailure::new(
+                return Err(RequestFailure::new(
                     "NOT_FOUND",
                     format!("memory not found: {memory_id}"),
-                ))
+                ));
             }
+            (json!({ "forgotten": true, "memoryId": memory_id }), true)
         }
-        ChatOp::OutboxList {} | ChatOp::OutboxDiscard { .. } => Err(RequestFailure::new(
-            "INVALID_REQUEST",
-            "the chat outbox is a daemon's own; a hub does not serve it",
-        )),
-    }
+        other => {
+            return Err(RequestFailure::new(
+                "INVALID_REQUEST",
+                format!("{} is not a memory op", other.name()),
+            ))
+        }
+    };
+    Ok(MemoryAnswer { value, wrote })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn put_op(content: &str) -> ChatOp {
+        serde_json::from_value(json!({
+            "op": "putMemory",
+            "input": {"scope": "all_projects", "content": content}
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn memory_ops_stamp_the_writer_they_are_given_not_the_installed_id() {
+        let memory = MemoryStore::in_memory().await.unwrap();
+        // A standby's hub has no installed lease id: the task-local id reads `local`.
+        let put = scope_machine_id(UNLEASED_MACHINE_ID.to_owned(), async {
+            run_memory_op(&memory, put_op("standby write"), "mach-standby").await
+        })
+        .await
+        .unwrap();
+        assert!(put.wrote);
+        assert_eq!(put.value["memory"]["originHostId"], "mach-standby");
+        let id = put.value["memory"]["memoryId"].as_str().unwrap().to_owned();
+
+        let query = run_memory_op(
+            &memory,
+            ChatOp::QueryMemories {
+                query: Default::default(),
+            },
+            "mach-standby",
+        )
+        .await
+        .unwrap();
+        assert!(!query.wrote);
+        assert_eq!(query.value["memories"][0]["memoryId"], id.as_str());
+
+        let forgot = run_memory_op(
+            &memory,
+            ChatOp::ForgetMemory {
+                memory_id: id.clone(),
+            },
+            "mach-standby",
+        )
+        .await
+        .unwrap();
+        assert_eq!(forgot.value, json!({"forgotten": true, "memoryId": id}));
+        let tombstone = sync::get_memory(&memory, &id).await.unwrap().unwrap();
+        assert_eq!(tombstone.origin_host_id, "mach-standby");
+
+        let refused = run_memory_op(&memory, ChatOp::ListHarnesses {}, "mach-standby")
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "INVALID_REQUEST");
+    }
+
+    #[tokio::test]
+    async fn the_hub_runs_memory_ops_through_the_shared_function_as_its_installed_id() {
+        let pool = crate::storage::memory().await.unwrap();
+        let memory = MemoryStore::in_memory().await.unwrap();
+        let written = scope_machine_id("mach-holder".to_owned(), async {
+            run_op(&pool, &memory, put_op("holder write"), ChatCaller::Owner).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(written["memory"]["originHostId"], "mach-holder");
+        let missing = run_op(
+            &pool,
+            &memory,
+            ChatOp::ForgetMemory {
+                memory_id: "mem-none".into(),
+            },
+            ChatCaller::Owner,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.code, "NOT_FOUND");
+    }
 
     #[test]
     fn ops_round_trip_with_camel_case_tags_and_fields() {

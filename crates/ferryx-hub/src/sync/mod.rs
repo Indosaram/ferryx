@@ -146,9 +146,10 @@ pub struct MemoryMergeResult {
 /// checkpoint, opened by the daemon on every lease role (plan rev 4, IS-9). Every memory function
 /// takes it; session events stay on the hub pool.
 ///
-/// [`MemoryStore::from_hub_pool`] is transitional (PR #66 behaviour, the hub database's own
-/// `synced_memories`, which lacks `received_from`: reads work, writes fail) and is removed at
-/// integration.
+/// [`MemoryStore::from_hub_pool`] serves only hub surfaces that never touch memory (the hub
+/// database's own `synced_memories` lacks `received_from`: reads work, writes fail); the daemon
+/// never serves memory from it. A daemon whose store cannot open hands its generation
+/// [`MemoryStore::unavailable`] instead.
 #[derive(Debug, Clone)]
 pub struct MemoryStore {
     pool: SqlitePool,
@@ -201,8 +202,19 @@ impl MemoryStore {
         Ok(Self { pool })
     }
 
-    /// The hub database's own memory tables, as PR #66 kept them. Transitional.
+    /// The hub database's own memory tables, as PR #66 kept them, for hub surfaces that never
+    /// read or write memory.
     pub fn from_hub_pool(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    /// A store that could not be opened: an empty, unmigrated database, so every memory read and
+    /// write fails (`STORAGE`) and nothing is ever read from or written to `hub.sqlite`.
+    pub fn unavailable() -> Self {
+        let options = SqliteConnectOptions::new().in_memory(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(options);
         Self { pool }
     }
 

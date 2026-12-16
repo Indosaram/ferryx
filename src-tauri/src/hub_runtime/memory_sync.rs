@@ -8,6 +8,9 @@
 //!   file, the profile and that repo, so neither ever reads or moves this file.
 //! - [`on_generation_open`]: a new hub generation moves any memory rows left in `hub.sqlite`
 //!   into the store (`ferryx_hub::sync::import_from_hub`) and serves its memory from the store.
+//!   When the store cannot open, the generation gets `MemoryStore::unavailable` (every memory
+//!   call fails) and [`status`] carries the open failure; memory is never served from
+//!   `hub.sqlite`.
 //! - [`StoreMemoryBackend`]: the [`MemoryBackend`] over the store, used by `chat_dispatch`, the
 //!   device routes and the `supervisor/peer/memory-sync` route on every role.
 //! - [`spawn_driver`]: a standby exchanges rounds with the holder (star topology); the holder
@@ -16,6 +19,10 @@
 //!   from [`BACKOFF_FIRST`] doubling to [`BACKOFF_MAX`]. A holder without
 //!   `supervisorMemorySyncV1` is skipped until the holder changes, reported once in the log and
 //!   kept in [`SyncStatus`]. A round that applied rows here emits `ChatEvent::MemoryChanged`.
+//! - [`snapshot`]: the supervisor snapshot's `hub.memorySync` (`{status, peers}`).
+//!
+//! Every memory write here is stamped with this machine's lease machine id
+//! ([`writer_machine_id`]) through `ops::run_memory_op`, the function the hub's `run_op` uses.
 //!
 //! A round is `ferryx_hub::sync::prepare_exchange`, one `HolderCall::MemorySync`, then
 //! `complete_exchange` (or `record_exchange_failure`): the cursors live in the store's
@@ -29,7 +36,7 @@ use ferryx_hub::supervisor::request::RequestFailure;
 use ferryx_hub::supervisor_chat::ops::{self, hub_failure, ChatEvent, ChatOp};
 use ferryx_hub::sync::{
     self, ExchangeOutcome, MemoryExchangeRequest, MemoryExchangeResponse, MemoryStore,
-    MemoryWriteInput, PreparedExchange,
+    PreparedExchange,
 };
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -66,21 +73,31 @@ static LOCAL_WRITE: LazyLock<Arc<Notify>> = LazyLock::new(|| Arc::new(Notify::ne
 static STATUS: LazyLock<Arc<Mutex<SyncStatus>>> = LazyLock::new(Arc::default);
 
 /// Opens this machine's memory store (any role) and keeps it for [`current_store`]; a store
-/// already open is returned as it is.
+/// already open is returned as it is. The outcome is kept in [`status`] (`storeError`).
 pub(crate) async fn open_daemon_store() -> Result<MemoryStore, RequestFailure> {
     let _opening = OPENING.lock().await;
     if let Some(store) = current_store() {
         return Ok(store);
     }
-    let path = store_path().ok_or_else(|| {
-        RequestFailure::new(
+    let opened = match store_path() {
+        Some(path) => open_store_at(&path).await,
+        None => Err(RequestFailure::new(
             "SUPERVISOR_UNAVAILABLE",
             "the Ferryx data directory cannot be resolved for the supervisor memory store",
-        )
-    })?;
-    let store = open_store_at(&path).await?;
+        )),
+    };
+    set_store_error(opened.as_ref().err());
+    let store = opened?;
     super::slot_set(&STORE, Some(store.clone()));
     Ok(store)
+}
+
+fn set_store_error(failure: Option<&RequestFailure>) {
+    STATUS.lock().unwrap_or_else(|e| e.into_inner()).store_error =
+        failure.map(|failure| StoreError {
+            code: failure.code.to_string(),
+            message: failure.message.to_string(),
+        });
 }
 
 /// The store [`open_daemon_store`] opened, if it did.
@@ -89,7 +106,8 @@ pub(crate) fn current_store() -> Option<MemoryStore> {
 }
 
 /// `<data dir>/supervisor-memory.sqlite`. Unit tests never open the machine's real store: a test
-/// that boots a hub generation keeps the hub-pool memory, and store tests use [`open_store_at`].
+/// that boots a hub generation gets `MemoryStore::unavailable`, and store tests use
+/// [`open_store_at`].
 fn store_path() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
@@ -137,7 +155,8 @@ pub(crate) fn prepare_owner_only(path: &Path) -> std::io::Result<()> {
 
 /// The memory store a new hub generation serves its memory and chat routes from: this
 /// machine's store, after moving any rows left in `hub.sqlite` into it. Without a store (it
-/// cannot be opened) the generation reads the memory left in `hub.sqlite`; writes then fail.
+/// cannot be opened) the generation gets `MemoryStore::unavailable`: every memory read and write
+/// fails, and [`status`] reports why. Memory is never served from `hub.sqlite`.
 pub(crate) async fn on_generation_open(hub_pool: &ferryx_hub::goals::SqlitePool) -> MemoryStore {
     let store = match open_daemon_store().await {
         Ok(store) => store,
@@ -145,9 +164,9 @@ pub(crate) async fn on_generation_open(hub_pool: &ferryx_hub::goals::SqlitePool)
             tracing::warn!(
                 code = %failure.code,
                 message = %failure.message,
-                "the supervisor memory store is not open; the hub serves memory from hub.sqlite"
+                "the supervisor memory store is not open; memory is unavailable in this generation"
             );
-            return MemoryStore::from_hub_pool(hub_pool.clone());
+            return MemoryStore::unavailable();
         }
     };
     match sync::import_from_hub(hub_pool, &store).await {
@@ -184,11 +203,43 @@ pub(crate) fn spawn_driver(state: Arc<RemoteGatewayState>) -> tokio::task::JoinH
 }
 
 /// What the exchange driver reports beyond the store's `memory_sync_peers` (last sync, last
-/// error): the holder it skips for want of `supervisorMemorySyncV1`.
+/// error): the holder it skips for want of `supervisorMemorySyncV1`, and why the store did not
+/// open, when it did not.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SyncStatus {
     pub holder_outdated: Option<String>,
+    pub store_error: Option<StoreError>,
+}
+
+/// Why this machine's memory store is not open (a `RequestFailure`'s code and message).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StoreError {
+    pub code: String,
+    pub message: String,
+}
+
+/// The daemon driver's [`SyncStatus`].
+pub(crate) fn status() -> SyncStatus {
+    STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The supervisor snapshot's `hub.memorySync`: [`status`] and this store's sync peers.
+pub(crate) async fn snapshot() -> Value {
+    snapshot_of(status(), current_store().as_ref()).await
+}
+
+/// `{status, peers}` for `status` and `store` (no store, or peers that cannot be read: `[]`).
+pub(crate) async fn snapshot_of(status: SyncStatus, store: Option<&MemoryStore>) -> Value {
+    let peers = match store {
+        Some(store) => sync::list_sync_peers(store).await.unwrap_or_else(|error| {
+            tracing::debug!(%error, "memory sync peers not listed");
+            Vec::new()
+        }),
+        None => Vec::new(),
+    };
+    json!({ "status": status, "peers": peers })
 }
 
 /// Tells the desktop and the machine socket that memory changed here (`applied` rows).
@@ -223,7 +274,30 @@ fn require_store() -> Result<MemoryStore, RequestFailure> {
     })
 }
 
-/// [`MemoryBackend`] over [`current_store`]. Writes are stamped with this machine's lease id and
+/// The writer id this machine stamps memory writes and exchange rounds with on every role: its
+/// lease machine id (`local` only while it has no enrollment), never the hub's installed id,
+/// which a standby does not have.
+async fn writer_machine_id() -> String {
+    #[cfg(test)]
+    if let Some(id) = TEST_LEASE_MACHINE_ID.with(|slot| slot.borrow().clone()) {
+        return id;
+    }
+    super::lease_machine_id().await
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LEASE_MACHINE_ID: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Makes [`writer_machine_id`] answer `id` on this test thread.
+#[cfg(test)]
+pub(crate) fn use_test_lease_machine_id(id: Option<&str>) {
+    TEST_LEASE_MACHINE_ID.with(|slot| *slot.borrow_mut() = id.map(str::to_owned));
+}
+
+/// [`MemoryBackend`] over [`current_store`]. Writes are stamped with [`writer_machine_id`] and
 /// wake the exchange driver.
 pub(crate) struct StoreMemoryBackend;
 
@@ -231,7 +305,7 @@ pub(crate) struct StoreMemoryBackend;
 impl MemoryBackend for StoreMemoryBackend {
     async fn run(&self, op: ChatOp) -> Result<Value, RequestFailure> {
         let store = require_store()?;
-        let answer = run_memory_op(&store, op, &super::lease_machine_id().await).await?;
+        let answer = ops::run_memory_op(&store, op, &writer_machine_id().await).await?;
         if answer.wrote {
             LOCAL_WRITE.notify_one();
         }
@@ -246,63 +320,6 @@ impl MemoryBackend for StoreMemoryBackend {
             .await
             .map_err(hub_failure)
     }
-}
-
-pub(crate) struct MemoryAnswer {
-    pub value: Value,
-    pub wrote: bool,
-}
-
-/// One memory op on `store`, answered as `ops::run_op` answers it; `machine_id` is the writer.
-pub(crate) async fn run_memory_op(
-    store: &MemoryStore,
-    op: ChatOp,
-    machine_id: &str,
-) -> Result<MemoryAnswer, RequestFailure> {
-    let (value, wrote) = match op {
-        ChatOp::QueryMemories { query } => {
-            let memories = sync::query_memories(store, &query)
-                .await
-                .map_err(hub_failure)?;
-            (json!({ "memories": memories }), false)
-        }
-        ChatOp::PutMemory { input } => {
-            let memory = sync::put_memory(
-                store,
-                MemoryWriteInput {
-                    memory_id: input.memory_id,
-                    scope: input.scope,
-                    project_binding: input.project_binding,
-                    thread_id: input.thread_id,
-                    content: input.content,
-                    origin_host_id: machine_id.to_owned(),
-                    edited_by_user: input.edited_by_user,
-                },
-            )
-            .await
-            .map_err(hub_failure)?;
-            (json!({ "memory": memory }), true)
-        }
-        ChatOp::ForgetMemory { memory_id } => {
-            if !sync::forget_memory(store, &memory_id, machine_id)
-                .await
-                .map_err(hub_failure)?
-            {
-                return Err(RequestFailure::new(
-                    "NOT_FOUND",
-                    format!("memory not found: {memory_id}"),
-                ));
-            }
-            (json!({ "forgotten": true, "memoryId": memory_id }), true)
-        }
-        other => {
-            return Err(RequestFailure::new(
-                "INVALID_REQUEST",
-                format!("{} is not a memory op", other.name()),
-            ))
-        }
-    };
-    Ok(MemoryAnswer { value, wrote })
 }
 
 /// What an answered round did here.
@@ -387,7 +404,7 @@ impl ExchangeLedger for StoreLedger {
     async fn prepare(&self, holder: &str) -> Result<PreparedExchange, RequestFailure> {
         let machine_id = match &self.machine_id {
             Some(id) => id.clone(),
-            None => super::lease_machine_id().await,
+            None => writer_machine_id().await,
         };
         sync::prepare_exchange(&self.store()?, &machine_id, holder, self.page_rows)
             .await

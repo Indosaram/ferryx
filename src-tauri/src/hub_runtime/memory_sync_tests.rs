@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ferryx_hub::sync::{MemoryScope, SyncedMemory};
+use ferryx_hub::sync::{MemoryScope, MemoryWriteInput, SyncedMemory};
 use tokio::sync::mpsc;
 
 use super::*;
@@ -482,65 +482,107 @@ async fn the_store_ledger_converges_with_a_holder_store_in_pages() {
     assert_eq!(peers[0].last_error.as_deref(), Some("UNAVAILABLE: gone"));
 }
 
+/// A standby has no installed hub machine id (the hub's `local`), yet every memory write the
+/// daemon serves is stamped with this machine's real lease id, through the hub's own function.
 #[tokio::test]
-async fn memory_ops_answer_like_the_hub_and_stamp_this_machine() {
+async fn a_standby_stamps_memory_writes_with_its_lease_machine_id() {
     let store = MemoryStore::in_memory().await.unwrap();
-    let put = run_memory_op(
-        &store,
+    super::super::slot_set(&STORE, Some(store.clone()));
+    use_test_lease_machine_id(Some("mach-standby-real"));
+    let backend = StoreMemoryBackend;
+    let (put, forgot) = ops::scope_machine_id(ops::UNLEASED_MACHINE_ID.to_owned(), async {
+        let put = backend
+            .run(
+                serde_json::from_value(json!({
+                    "op": "putMemory",
+                    "input": {"scope": "all_projects", "content": "deploys from omarchy"}
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let id = put["memory"]["memoryId"].as_str().unwrap().to_owned();
+        let forgot = backend
+            .run(ChatOp::ForgetMemory { memory_id: id })
+            .await
+            .unwrap();
+        (put, forgot)
+    })
+    .await;
+    use_test_lease_machine_id(None);
+    super::super::slot_set(&STORE, None);
+
+    assert_eq!(put["memory"]["originHostId"], "mach-standby-real");
+    let id = put["memory"]["memoryId"].as_str().unwrap();
+    assert_eq!(forgot, json!({"forgotten": true, "memoryId": id}));
+    let tombstone = sync::get_memory(&store, id).await.unwrap().unwrap();
+    assert!(tombstone.deleted);
+    assert_eq!(tombstone.origin_host_id, "mach-standby-real");
+    assert_ne!(tombstone.origin_host_id, ops::UNLEASED_MACHINE_ID);
+}
+
+/// Without a store the generation never serves the memory left in `hub.sqlite`: reads and
+/// writes fail, and the open failure is in the status.
+#[tokio::test]
+async fn a_generation_without_a_store_serves_no_memory_from_hub_sqlite() {
+    super::super::slot_set(&STORE, None);
+    let hub_pool = ferryx_hub::storage::memory().await.unwrap();
+    // The old fallback: `hub.sqlite`'s own memory table answers reads.
+    let legacy = ferryx_hub::sync::MemoryStore::from_hub_pool(hub_pool.clone());
+    assert!(sync::query_memories(&legacy, &Default::default())
+        .await
+        .is_ok());
+
+    let served = on_generation_open(&hub_pool).await;
+
+    let read = sync::query_memories(&served, &Default::default()).await;
+    assert!(read.is_err(), "an unavailable store reads nothing");
+    let failure = ops::hub_failure(read.unwrap_err());
+    assert_eq!(failure.code, "STORAGE");
+    let write = ops::run_memory_op(
+        &served,
         serde_json::from_value(json!({
             "op": "putMemory",
-            "input": {"scope": "all_projects", "content": "deploys from omarchy"}
+            "input": {"scope": "all_projects", "content": "lost"}
         }))
         .unwrap(),
         "mach-standby",
     )
     .await
-    .unwrap();
-    assert!(put.wrote);
-    assert_eq!(put.value["memory"]["originHostId"], "mach-standby");
-    let id = put.value["memory"]["memoryId"].as_str().unwrap().to_owned();
+    .unwrap_err();
+    assert_eq!(write.code, "STORAGE");
+    let error = status().store_error.expect("the open failure is reported");
+    assert_eq!(error.code, "SUPERVISOR_UNAVAILABLE");
+}
 
-    let query = run_memory_op(
-        &store,
-        ChatOp::QueryMemories {
-            query: Default::default(),
-        },
-        "mach-standby",
-    )
-    .await
-    .unwrap();
-    assert!(!query.wrote);
-    assert_eq!(query.value["memories"][0]["memoryId"], id.as_str());
-
-    let forgot = run_memory_op(
-        &store,
-        ChatOp::ForgetMemory {
-            memory_id: id.clone(),
-        },
-        "mach-standby",
-    )
-    .await
-    .unwrap();
-    assert!(forgot.wrote);
-    assert_eq!(forgot.value, json!({"forgotten": true, "memoryId": id}));
-
-    let unknown = run_memory_op(
-        &store,
-        ChatOp::ForgetMemory {
-            memory_id: "mem-none".into(),
-        },
-        "mach-standby",
-    )
-    .await
-    .err()
-    .unwrap();
-    assert_eq!(unknown.code, "NOT_FOUND");
-
-    let refused = run_memory_op(&store, ChatOp::ListHarnesses {}, "mach-standby")
+/// `hub.memorySync`: the outdated holder and the peers with their last error, camelCase.
+#[tokio::test]
+async fn the_snapshot_reports_an_outdated_holder_and_the_sync_peers() {
+    let store = MemoryStore::in_memory().await.unwrap();
+    sync::record_exchange_failure(&store, "mach-holder", "SUPERVISOR_HOLDER_OUTDATED: old")
         .await
-        .err()
         .unwrap();
-    assert_eq!(refused.code, "INVALID_REQUEST");
+    let status = SyncStatus {
+        holder_outdated: Some("mach-holder".into()),
+        store_error: None,
+    };
+    let memory_sync = snapshot_of(status, Some(&store)).await;
+    assert_eq!(memory_sync["status"]["holderOutdated"], "mach-holder");
+    assert_eq!(memory_sync["status"]["storeError"], Value::Null);
+    assert_eq!(memory_sync["peers"][0]["peerMachineId"], "mach-holder");
+    assert_eq!(
+        memory_sync["peers"][0]["lastError"],
+        "SUPERVISOR_HOLDER_OUTDATED: old"
+    );
+    assert_eq!(snapshot_of(SyncStatus::default(), None).await["peers"], json!([]));
+
+    let hub = super::super::panel::snapshot_hub(
+        json!({ "available": true }),
+        &ferryx_hub::control::LiveLease::default(),
+        memory_sync.clone(),
+    );
+    assert_eq!(hub["memorySync"], memory_sync);
+    assert_eq!(hub["available"], true);
 }
 
 #[tokio::test]
