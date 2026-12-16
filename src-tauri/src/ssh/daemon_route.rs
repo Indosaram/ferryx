@@ -46,12 +46,11 @@ pub(crate) fn upgrade_required_error(host_id: &str, version: Option<&str>) -> Ip
 }
 
 /// Whether a link failure means the target daemon is not running, as opposed to a trust or
-/// transport failure: `ferryx-cli remote ssh-grant` answers `HOST_UNAVAILABLE` when nothing
-/// listens on the daemon socket.
+/// transport failure: `ferryx-cli remote ssh-grant` exits `SSH_GRANT_EXIT_NO_DAEMON` when
+/// nothing listens on the daemon socket, and the link reports that as its error code.
 pub(crate) fn is_daemon_absent(error: &IpcError) -> bool {
-    error
-        .message
-        .contains("HOST_UNAVAILABLE: No daemon is running")
+    error.code
+        == IpcErrorCode::Custom(crate::paired_host::ssh_forward::SSH_DAEMON_NOT_RUNNING.into())
 }
 
 /// `Ok` when the probe found an attach-capable daemon; the typed todo 5 refusals otherwise.
@@ -253,6 +252,8 @@ pub(crate) struct DaemonSessionRequest {
     pub cols: u16,
     pub rows: u16,
     pub startup: crate::remote::machine_protocol::Startup,
+    /// The SSH machine's shell setting resolved for its platform; only a shell pane carries it.
+    pub shell: Option<String>,
 }
 
 /// Registers the project on the target daemon and creates the session there. Both request ids
@@ -302,6 +303,7 @@ pub(crate) async fn create_session(
             inherit_from_session_id: None,
             cwd_relative: request.cwd_relative,
             startup: request.startup,
+            shell: request.shell,
         },
     })
     .await
@@ -312,19 +314,50 @@ pub(crate) async fn create_session(
     }
 }
 
-/// Stops a target session the desktop could not take over, so no PTY is left without a pane.
+/// Stops a session on the target daemon. A session that is already gone counts as stopped (see
+/// [`close_answer_means_gone`]); any other answer is returned, because the PTY may still be running
+/// there. When this desktop's row for the host was forgotten, no stored credential can reach that
+/// PTY again, so the close counts as done; when the host was re-paired, the close is retried once
+/// under the row's current generation.
 pub(crate) async fn close_session(
     service: &PairedHostService,
-    view: &HostView,
+    host_id: &str,
+    generation: crate::scoped_contracts::Epoch,
     target: &crate::remote::machine_protocol::RemoteTerminalTarget,
-) {
+) -> Result<(), crate::paired_host::client::ClientError> {
+    let error = match close_once(service, host_id, generation, target).await {
+        Err(error) if error.code == "PAIRED_HOST_STALE_GENERATION" => error,
+        other => return other,
+    };
+    let current = service
+        .list()
+        .await
+        .map_err(crate::paired_host::client::ClientError::from)?
+        .into_iter()
+        .find(|host| host.host_id == host_id)
+        .map(|host| host.generation);
+    match current {
+        None => Ok(()),
+        Some(current) if current != generation => {
+            close_once(service, host_id, current, target).await
+        }
+        Some(_) => Err(error),
+    }
+}
+
+async fn close_once(
+    service: &PairedHostService,
+    host_id: &str,
+    generation: crate::scoped_contracts::Epoch,
+    target: &crate::remote::machine_protocol::RemoteTerminalTarget,
+) -> Result<(), crate::paired_host::client::ClientError> {
     use crate::paired_host::client::{MachineClient, Operation, OperationRequest};
     let result = MachineClient::new()
         .execute(
             service,
             OperationRequest {
-                host_id: view.host_id.clone(),
-                generation: view.generation,
+                host_id: host_id.to_string(),
+                generation,
                 operation: Operation::CloseSession {
                     session_id: target.session_id.clone(),
                     request: crate::remote::machine_protocol::CloseSessionRequest {
@@ -335,9 +368,21 @@ pub(crate) async fn close_session(
             },
         )
         .await;
-    if let Err(error) = result {
-        tracing::warn!(host_id = %view.host_id, code = %error.code, "Failed to close an untaken SSH daemon session");
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) if close_answer_means_gone(&error.code) => Ok(()),
+        Err(error) => Err(error),
     }
+}
+
+/// Whether a failed close proves nothing runs behind the pane any more: the target no longer has
+/// the session (`SESSION_NOT_FOUND`), restarted under a new epoch (`STALE_EPOCH`), or holds only
+/// an exited record whose process is gone (`SESSION_EXPIRED`).
+pub(crate) fn close_answer_means_gone(code: &str) -> bool {
+    matches!(
+        code,
+        "SESSION_NOT_FOUND" | "STALE_EPOCH" | "SESSION_EXPIRED"
+    )
 }
 
 /// A UUID the host journal accepts, stable for one client request and purpose.

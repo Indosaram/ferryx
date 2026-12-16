@@ -19,8 +19,8 @@ fn custom_code(error: &IpcError) -> Option<&str> {
 
 fn absent() -> IpcError {
     IpcError::new(
-        IpcErrorCode::HostUnavailable,
-        "HOST_UNAVAILABLE: No daemon is running",
+        IpcErrorCode::Custom(crate::paired_host::ssh_forward::SSH_DAEMON_NOT_RUNNING.into()),
+        "SSH command failed (exit 3)",
     )
 }
 
@@ -255,6 +255,20 @@ async fn trust_failure_is_not_treated_as_an_absent_daemon() {
         .await
         .unwrap_err();
     assert_eq!(error.message, "PAIRED_HOST_WRONG_MACHINE");
+    assert_eq!((calls.link.get(), calls.start.get()), (1, 0));
+}
+
+/// The old text of an absent daemon is not a signal: only the structured code starts it.
+#[tokio::test]
+async fn absent_daemon_text_without_its_code_does_not_start_the_daemon() {
+    let calls = Calls::new();
+    let text_only = IpcError::new(
+        IpcErrorCode::Custom("SSH_GRANT_FAILED".into()),
+        "SSH command failed (exit 1): HOST_UNAVAILABLE: No daemon is running on this machine",
+    );
+    route_answering(daemon(), &calls, vec![Err(text_only)], Ok(()))
+        .await
+        .unwrap_err();
     assert_eq!((calls.link.get(), calls.start.get()), (1, 0));
 }
 
@@ -553,4 +567,21 @@ async fn live_route_without_curl_or_wget_fails_at_download() {
         Some(crate::ipc::ssh::SSH_NODE_INSTALL_FAILED)
     );
     assert_eq!(error.details.as_ref().unwrap()["stage"], "download");
+}
+
+#[test]
+fn a_close_answer_counts_as_gone_only_when_nothing_can_still_run() {
+    for gone in ["SESSION_NOT_FOUND", "STALE_EPOCH", "SESSION_EXPIRED"] {
+        assert!(close_answer_means_gone(gone), "{gone}");
+    }
+    for running in [
+        "PAIRED_HOST_UNAVAILABLE",
+        "HOST_UNAVAILABLE",
+        "CONTROL_CONFLICT",
+        "OPERATION_OUTCOME_UNKNOWN",
+        "TIMEOUT",
+        "PAIRED_HOST_STALE_GENERATION",
+    ] {
+        assert!(!close_answer_means_gone(running), "{running}");
+    }
 }

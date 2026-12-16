@@ -6372,6 +6372,7 @@ fn gateway_capability_names(
             capabilities.push("terminalStreamV1");
             capabilities.push(super::machine_protocol::EXTERNAL_WORKTREE_SPAWN_CAPABILITY);
             capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY);
+            capabilities.push(super::machine_protocol::SHELL_PREFERENCE_CAPABILITY);
             capabilities.extend(reference_chat_control_capabilities());
         }
         if catalog_ok {

@@ -947,6 +947,10 @@ fn record_daemon_busy(channel: &crate::ipc::qa_barrier::QaBarrierChannel, error:
 /// endpoint (as opposed to one that exists but did not answer).
 pub const EXISTING_ONLY_NO_DAEMON_MESSAGE: &str = "No daemon is running on this machine";
 
+/// Code of the paired-host error an existing-only client returns when no daemon owns the
+/// endpoint.
+pub const DAEMON_NOT_RUNNING: &str = "DAEMON_NOT_RUNNING";
+
 /// Message of the HostUnavailable error an existing-only client returns when a daemon endpoint
 /// exists but cannot be reached (untrusted socket, or access refused).
 const EXISTING_ONLY_UNREACHABLE_MESSAGE: &str =
@@ -3807,18 +3811,41 @@ impl DaemonClient {
         .map_err(|_| ServiceError::new("TIMEOUT", "operation timed out"))?
     }
 
+    /// Why a paired-host request reached no daemon. An existing-only client (`remote ssh-grant`)
+    /// answers [`DAEMON_NOT_RUNNING`] when no daemon owns the endpoint, so `ssh-grant` can exit
+    /// with the code the SSH router starts the target's daemon on; every other failure keeps
+    /// `PAIRED_HOST_UNAVAILABLE`.
+    async fn paired_host_unreachable(&self) -> crate::paired_host::service::ServiceError {
+        use crate::paired_host::service::ServiceError;
+        if self.existing_only.is_none() {
+            return ServiceError::unavailable();
+        }
+        if self.existing_only_absence().await.message == EXISTING_ONLY_NO_DAEMON_MESSAGE {
+            ServiceError::new(DAEMON_NOT_RUNNING, EXISTING_ONLY_NO_DAEMON_MESSAGE)
+                .with_retryable(true)
+        } else {
+            ServiceError::unavailable()
+        }
+    }
+
     async fn paired_host_connection(
         &self,
     ) -> crate::paired_host::service::Result<ActiveConnection> {
         use crate::paired_host::service::ServiceError;
         let socket_path = self.socket_path.clone();
-        crate::ipc::run_blocking(move || Self::validate_existing_socket_path(&socket_path))
-            .await
-            .map_err(|_| ServiceError::unavailable())?;
+        let reachable =
+            crate::ipc::run_blocking(move || Self::validate_existing_socket_path(&socket_path))
+                .await
+                .is_ok();
+        let stream = if reachable {
+            Self::connect_socket(&self.socket_path).await.ok()
+        } else {
+            None
+        };
+        let Some(stream) = stream else {
+            return Err(self.paired_host_unreachable().await);
+        };
         let credential = read_transport_token_for(&self.socket_path);
-        let stream = Self::connect_socket(&self.socket_path)
-            .await
-            .map_err(|_| ServiceError::unavailable())?;
         let (reader, writer) = stream.into_split();
         let mut connection = ActiveConnection {
             reader: BufReader::new(reader),
@@ -9036,6 +9063,25 @@ mod tests {
         assert_eq!(unreachable.message, EXISTING_ONLY_UNREACHABLE_MESSAGE);
     }
 
+    /// `remote ssh-grant` on a target whose daemon is down must get the code it exits with
+    /// `SSH_GRANT_EXIT_NO_DAEMON` on; any other unreachable socket must not.
+    #[tokio::test]
+    async fn ssh_grant_names_an_absent_daemon_so_the_router_starts_it() {
+        let directory = tempdir().unwrap();
+        let socket = directory.path().join("daemon.sock");
+        let error = DaemonClient::existing_only_at(socket.clone(), Duration::ZERO)
+            .remote_issue_ssh_grant("key".into())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, DAEMON_NOT_RUNNING);
+
+        let error = DaemonClient::new_with_socket(socket)
+            .remote_issue_ssh_grant("key".into())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "PAIRED_HOST_UNAVAILABLE");
+    }
+
     #[tokio::test]
     async fn remote_input_socket_sessions_do_not_block_each_other() {
         let directory = tempdir().unwrap();
@@ -9430,6 +9476,7 @@ mod tests {
                     inherit_from_session_id: None,
                     cwd_relative: None,
                     startup: crate::remote::machine_protocol::Startup::Shell,
+                    shell: None,
                 },
             },
         };

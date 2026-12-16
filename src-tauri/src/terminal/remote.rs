@@ -463,7 +463,10 @@ impl RemoteRuntime {
         *self.agent_sink.write() = Some(sink);
     }
     /// Only this method invokes pty.spawn. Caller supplies an immutable, durable request ID.
-    pub async fn create(
+    /// A product SSH pane opens on the target's daemon instead, so only the transport QA
+    /// create reaches this.
+    #[cfg(feature = "local-split-qa")]
+    async fn create(
         &self,
         config: RemoteSessionConfig,
         mut params: SpawnParams,
@@ -492,7 +495,7 @@ impl RemoteRuntime {
             client
                 .project_register(&config.project_id, &config.project_path)
                 .await?;
-            client.pty_spawn_retry(&params, &client_request_id).await
+            client.pty_spawn(&params).await
         }
         .await;
         // No reconnect path is allowed to call create, including uncertain spawn results.

@@ -119,6 +119,7 @@ fn decode_create(body: &[u8]) -> Result<CreateSessionRequest, String> {
             "inheritFromSessionId",
             "cwdRelative",
             "startup",
+            "shell",
         ],
     )?;
     if !value["worktree"].is_null() {
@@ -160,6 +161,15 @@ fn decode_create(body: &[u8]) -> Result<CreateSessionRequest, String> {
             || !std::path::Path::new(worktree_path).is_absolute()
         {
             return Err("INVALID_PATH".into());
+        }
+    }
+    if let Some(shell) = &request.shell {
+        // Only a plain shell pane has a program to replace; an agent startup names its own.
+        if !matches!(request.startup, Startup::Shell)
+            || shell.len() > 4096
+            || shell.chars().any(char::is_control)
+        {
+            return Err("INVALID_REQUEST".into());
         }
     }
     if let Some(relative) = &request.cwd_relative {
@@ -524,6 +534,35 @@ mod tests {
             "startup": startup
         }))
         .expect("body")
+    }
+
+    #[test]
+    fn shell_is_accepted_only_on_a_shell_pane() {
+        let with_shell = |startup: serde_json::Value, shell: serde_json::Value| {
+            let mut value: serde_json::Value = serde_json::from_slice(&body(startup)).unwrap();
+            value["shell"] = shell;
+            decode_create(&serde_json::to_vec(&value).unwrap())
+        };
+        let shell = with_shell(serde_json::json!({"kind": "shell"}), "/bin/zsh".into())
+            .expect("a shell pane may name its program");
+        assert_eq!(shell.shell.as_deref(), Some("/bin/zsh"));
+        assert_eq!(
+            decode_create(&body(serde_json::json!({"kind": "shell"})))
+                .unwrap()
+                .shell,
+            None
+        );
+        let resume = serde_json::json!({
+            "kind": "agentResume",
+            "agentType": "claude",
+            "providerSession": {"key": "session_id", "id": "sess-1"}
+        });
+        assert_eq!(
+            with_shell(resume, "/bin/zsh".into()).unwrap_err(),
+            "INVALID_REQUEST"
+        );
+        assert!(with_shell(serde_json::json!({"kind": "shell"}), "a\nb".into()).is_err());
+        assert!(with_shell(serde_json::json!({"kind": "shell"}), " ".into()).is_err());
     }
 
     #[test]

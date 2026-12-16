@@ -784,6 +784,9 @@ impl Operation {
                     m::Startup::AgentContinue { .. } => {
                         crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY
                     }
+                    // An older host would refuse the unknown key; ask it only of a host that
+                    // reads it, and never drop the user's shell silently.
+                    _ if request.shell.is_some() => m::SHELL_PREFERENCE_CAPABILITY,
                     _ => "terminalCreateV1",
                 });
             }

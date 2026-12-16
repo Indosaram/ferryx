@@ -664,6 +664,10 @@ pub const LAYOUT_SYNC_CAPABILITY: &str = "layoutSyncV1";
 /// for verified external/unmanaged Git worktrees of the target workspace.
 pub const EXTERNAL_WORKTREE_SPAWN_CAPABILITY: &str = "externalWorktreeSpawnV1";
 
+/// Capability name a host advertises when `POST /api/v1/sessions` accepts `shell`, the program
+/// a shell pane starts instead of the host's default shell.
+pub const SHELL_PREFERENCE_CAPABILITY: &str = "terminalShellPreferenceV1";
+
 /// Capability name a host advertises when its machine event socket (`/api/v1/events`) carries a
 /// `panel.session` frame for every agent transition. A peer without it is polled instead.
 pub const PANEL_SESSION_EVENTS_CAPABILITY: &str = "panelSessionEventsV1";

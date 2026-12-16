@@ -340,6 +340,7 @@ fn request(workspace: String) -> CreateSessionRequest {
         inherit_from_session_id: None,
         cwd_relative: None,
         startup: Startup::Shell,
+        shell: None,
     }
 }
 
@@ -544,6 +545,54 @@ async fn a_close_names_its_target_by_the_issued_epoch_and_never_by_the_serving_o
     else {
         panic!("the close is journaled as completed, not left pending or unknown");
     };
+    drop(service);
+    drop(owner);
+    tokio::task::spawn_blocking(move || root.close().unwrap())
+        .await
+        .unwrap();
+}
+
+/// The SSH machine's shell setting reaches the target's daemon in `shell`, and the pane runs that
+/// program instead of the host's default shell.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_machine_create_with_a_shell_runs_that_program() {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, owner, mut request) = fixture().await;
+    let service = owner.session_service.clone();
+    let program = root.path().join("chosen shell");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\nprintf 'CHOSEN-%s\\n' SHELL\nexec cat\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    request.shell = Some(program.to_string_lossy().into_owned());
+    let id = service
+        .spawn_machine(
+            request,
+            "device".into(),
+            "digest".into(),
+            target(),
+            Instant::now() + Duration::from_secs(10),
+            Arc::new(|| Ok(())),
+        )
+        .await
+        .expect("the pane spawns with the chosen shell");
+    let (mut output, mut events) = service.terminal_service.attach(&id).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !String::from_utf8_lossy(&output).contains("CHOSEN-SHELL") {
+            match events.recv().await {
+                Ok(chunk) => output.extend_from_slice(&chunk.bytes),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(error) => panic!("pane output ended: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the pane runs the shell the request named");
+    service.terminal_service.close_session(&id).await.unwrap();
+    service.wait_machine_lifecycle(&id).await.unwrap();
     drop(service);
     drop(owner);
     tokio::task::spawn_blocking(move || root.close().unwrap())

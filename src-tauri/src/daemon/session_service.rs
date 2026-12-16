@@ -935,10 +935,10 @@ impl DurableRemoteSession {
 /// Blocking cross-process guard for durable remote snapshot read-modify-write
 /// cycles. During a drain chain two live daemons share one durable file; the
 /// in-process tokio mutex cannot serialize across processes.
-struct RemoteSnapshotFileLock(std::fs::File);
+pub(super) struct RemoteSnapshotFileLock(std::fs::File);
 
 impl RemoteSnapshotFileLock {
-    fn acquire(path: &std::path::Path) -> std::io::Result<Self> {
+    pub(super) fn acquire(path: &std::path::Path) -> std::io::Result<Self> {
         let with_path = |error: std::io::Error| {
             std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
         };
@@ -3001,7 +3001,7 @@ impl DaemonSessionService {
                         cwd: None,
                         cols: request.cols,
                         rows: request.rows,
-                        shell: None,
+                        shell: request.shell.clone(),
                     },
                     startup,
                 ),
@@ -3711,11 +3711,6 @@ impl DaemonSessionService {
         .map_err(|error| error.to_string())
     }
 
-    #[cfg(test)]
-    pub(super) fn watch_remote_session(&self, id: &str) -> Result<(), String> {
-        self.watch_remote_session_with_baseline(id, None)
-    }
-
     pub(super) fn watch_remote_session_with_baseline(
         &self,
         id: &str,
@@ -4096,6 +4091,12 @@ impl DaemonSessionService {
             .await
             .map_err(SpawnError::Structured)?;
         let relative = Self::remote_spawn_relative_path(&project.repo_root, &root);
+        let startup = crate::ipc::terminal::paired_resume_startup(fingerprint.startup.as_ref());
+        // The machine's shell setting means what the target platform says it means; an agent
+        // startup names its own program, so only a shell pane carries it.
+        let shell = matches!(startup, crate::remote::machine_protocol::Startup::Shell)
+            .then(|| host.shell_program(Some(environment.platform)))
+            .flatten();
         let session = crate::ssh::daemon_route::create_session(
             &paired_hosts,
             &view,
@@ -4105,7 +4106,8 @@ impl DaemonSessionService {
                 cwd_relative: (!relative.is_empty()).then_some(relative),
                 cols,
                 rows,
-                startup: crate::ipc::terminal::paired_resume_startup(fingerprint.startup.as_ref()),
+                startup,
+                shell,
             },
         )
         .await
@@ -4123,8 +4125,16 @@ impl DaemonSessionService {
         ) {
             Ok((id, _)) => id,
             Err(error) => {
-                crate::ssh::daemon_route::close_session(&paired_hosts, &view, &session.target)
-                    .await;
+                if let Err(close) = crate::ssh::daemon_route::close_session(
+                    &paired_hosts,
+                    &view.host_id,
+                    view.generation,
+                    &session.target,
+                )
+                .await
+                {
+                    tracing::warn!(host_id = %view.host_id, code = %close.code, "Failed to close an untaken SSH daemon session");
+                }
                 return Err(SpawnError::Structured(
                     crate::ipc::terminal::map_client_error(
                         &error,
@@ -4162,7 +4172,44 @@ impl DaemonSessionService {
             &project.workspace_id,
             Some(self.ssh_store_path.clone()),
         );
+        // The in-memory record above is lost on a restart while the target PTY lives on, so the
+        // pane's project is also kept on disk; without it Remove Project could not find the pane.
+        let panes = self.paired_ssh_panes_path();
+        let (pane, workspace) = (id.clone(), project.workspace_id.clone());
+        if let Err(error) = crate::ipc::run_blocking(move || {
+            super::paired_ssh_panes::insert(&panes, &pane, &workspace)
+                .map_err(crate::ipc::IpcError::internal)
+        })
+        .await
+        {
+            if let Err(close) = self.handle_close(&id).await {
+                tracing::warn!(session_id = %id, %close, "Failed to close an SSH pane whose ownership could not be recorded");
+            }
+            return Err(SpawnError::Structured(error));
+        }
         Ok(id)
+    }
+
+    fn paired_ssh_panes_path(&self) -> PathBuf {
+        self.remote_sessions_path
+            .with_file_name("paired_ssh_panes.json")
+    }
+
+    /// Drops the durable project record of a paired pane once nothing runs behind it. Only paired
+    /// ids can have one. Best effort: the pane is closed either way, so an unreadable record file
+    /// (which refuses every write) must not fail the close of this or any other paired pane.
+    async fn forget_paired_ssh_pane(&self, session_id: &str) {
+        if !crate::terminal::paired_runtime::Runtime::owns(session_id) {
+            return;
+        }
+        let (panes, pane) = (self.paired_ssh_panes_path(), session_id.to_owned());
+        if let Err(error) = crate::ipc::run_blocking(move || {
+            super::paired_ssh_panes::remove(&panes, &pane).map_err(crate::ipc::IpcError::internal)
+        })
+        .await
+        {
+            tracing::warn!(%session_id, error = %error.message, "Could not drop the SSH pane record of a closed pane");
+        }
     }
 
     /// Retires the capability minted for `principal` when the pane it was minted for never
@@ -4213,29 +4260,55 @@ impl DaemonSessionService {
     /// The session half of a workspace removal; the caller holds `spawn_lock`
     /// so no spawn can add a session of the workspace meanwhile.
     async fn close_workspace_sessions_locked(&self, workspace_id: &str) -> Result<(), String> {
-        let owned_sessions: Vec<String> = self
+        let mut owned_sessions: Vec<String> = self
             .session_metadata
             .read()
             .iter()
             .filter(|(_, meta)| meta.workspace_id == workspace_id)
             .map(|(session_id, _)| session_id.clone())
             .collect();
+        // Every session gets its close even when an earlier one fails; the first failure is
+        // reported once all were tried, so one unreachable target cannot strand the rest.
+        let mut first_error = None;
+        if crate::ssh::projects::is_remote(workspace_id) {
+            // After a restart only the durable record still ties an SSH pane to its project.
+            let panes = self.paired_ssh_panes_path();
+            match crate::ipc::run_blocking(move || {
+                super::paired_ssh_panes::load(&panes).map_err(crate::ipc::IpcError::internal)
+            })
+            .await
+            {
+                Ok(durable) => {
+                    for (session_id, project) in durable {
+                        if project == workspace_id && !owned_sessions.contains(&session_id) {
+                            owned_sessions.push(session_id);
+                        }
+                    }
+                }
+                Err(error) => first_error = Some(error.message),
+            }
+        }
         for session_id in owned_sessions {
-            if self.session_router.is_local_session(&session_id) {
+            let closed = if self.session_router.is_local_session(&session_id) {
                 self.handle_close(&session_id)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| e.to_string())
             } else if let Some(peer) = self
                 .session_router
                 .find_legacy_peer_for_session(&session_id)
             {
                 peer.close(&session_id).await.map_err(|message| {
                     format!("failed to close peer session '{session_id}': {message}")
-                })?;
+                })
+            } else {
+                Ok(())
+            };
+            if let Err(error) = closed {
+                first_error.get_or_insert(error);
             }
             self.release_session_ownership(&session_id);
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     pub(super) async fn handle_spawn_requested(
@@ -5511,11 +5584,26 @@ impl DaemonSessionService {
         session_id: &str,
     ) -> Result<(), crate::terminal::PtyError> {
         let remote = self.terminal_service.remote().contains(session_id);
+        // A pane on an SSH target's own daemon is a paired proxy. Closing it must end the PTY
+        // on the target too, whatever asked for the close (pane close, Remove Project, split
+        // cancel): the proxy detach alone leaves that PTY running with no pane. A pure detach
+        // (GUI disconnect, reattach, drag) goes through `PairedTerminalDetach`, never here.
+        let descriptor = self.paired_ssh_descriptor(session_id).await;
+        let paired_ssh = descriptor.is_some();
         let closed = self.terminal_service.close_session(session_id).await;
+        let target_closed = match descriptor {
+            Some(descriptor) => self.close_paired_ssh_target(session_id, descriptor).await,
+            // No descriptor: nothing on a target to stop, so a durable record has nothing to keep.
+            None => {
+                self.forget_paired_ssh_pane(session_id).await;
+                Ok(())
+            }
+        };
         // A failed local close leaves the session running, so it keeps its ownership for a
         // retry. A remote close forgets the session even when its target could not be stopped
         // (host unreachable or target already gone), so its ownership must be released too.
-        if closed.is_err() && !remote {
+        // A paired SSH pane is forgotten the same way.
+        if closed.is_err() && !remote && !paired_ssh {
             return closed;
         }
         self.release_session_ownership(session_id);
@@ -5526,7 +5614,74 @@ impl DaemonSessionService {
                 .await
                 .map_err(crate::terminal::PtyError::Other)?;
         }
-        closed
+        closed.and(target_closed)
+    }
+
+    /// The stored descriptor of `session_id` when it is a paired pane on an SSH target's daemon.
+    /// The pane's own record names an `ssh:` project; after a restart that record is gone, so
+    /// the durable pane record, then the inventory row reached over an SSH forward
+    /// (`ssh_host_id`), decide instead.
+    async fn paired_ssh_descriptor(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::terminal::paired_daemon::Descriptor> {
+        if !crate::terminal::paired_runtime::Runtime::owns(session_id) {
+            return None;
+        }
+        let descriptor = self.terminal_service.paired().descriptor(session_id)?;
+        let ssh_project = self
+            .session_metadata
+            .read()
+            .get(session_id)
+            .map(|meta| crate::ssh::projects::is_remote(&meta.workspace_id));
+        if let Some(ssh_project) = ssh_project {
+            return ssh_project.then_some(descriptor);
+        }
+        let panes = self.paired_ssh_panes_path();
+        let recorded = crate::ipc::run_blocking(move || {
+            super::paired_ssh_panes::load(&panes).map_err(crate::ipc::IpcError::internal)
+        })
+        .await
+        .is_ok_and(|panes| panes.contains_key(session_id));
+        if recorded {
+            return Some(descriptor);
+        }
+        let service = self.paired_hosts.lock().clone()?;
+        let hosts = service.list().await.ok()?;
+        hosts
+            .iter()
+            .any(|host| host.host_id == descriptor.host_id && host.ssh_host_id.is_some())
+            .then_some(descriptor)
+    }
+
+    /// Ends the target PTY behind a paired SSH pane, then drops the pane's stored descriptor and
+    /// its durable project record. Both stay while the target has not confirmed the stop, so a
+    /// later Remove Project or pane close (after a restart too) retries it instead of orphaning
+    /// a running PTY.
+    async fn close_paired_ssh_target(
+        &self,
+        session_id: &str,
+        descriptor: crate::terminal::paired_daemon::Descriptor,
+    ) -> Result<(), crate::terminal::PtyError> {
+        let service = self.paired_hosts.lock().clone().ok_or_else(|| {
+            crate::terminal::PtyError::Other("MACHINE_SERVICE_UNAVAILABLE".into())
+        })?;
+        crate::ssh::daemon_route::close_session(
+            &service,
+            &descriptor.host_id,
+            descriptor.generation,
+            &descriptor.target,
+        )
+        .await
+        .map_err(|error| {
+            crate::terminal::PtyError::Other(format!(
+                "REMOTE_CLOSE_FAILED: {} (host {}, session {})",
+                error.code, descriptor.host_id, descriptor.target.session_id
+            ))
+        })?;
+        self.terminal_service.paired().remove_descriptor(session_id);
+        self.forget_paired_ssh_pane(session_id).await;
+        Ok(())
     }
 
     pub(super) async fn handle_hibernate(
@@ -5740,6 +5895,66 @@ impl DaemonSessionService {
         metadata.insert(id.into(), meta);
         drop(metadata);
         self.prune_dead_spawn_ownership(Instant::now());
+    }
+
+    /// Records `id` as a pane of the SSH project `workspace_id`, the records `spawn_remote`
+    /// writes (in memory and on disk) for a pane it opened on the target's daemon.
+    #[cfg(test)]
+    pub(crate) fn record_ssh_paired_pane_for_test(&self, id: &str, workspace_id: &str) {
+        super::paired_ssh_panes::insert(&self.paired_ssh_panes_path(), id, workspace_id)
+            .expect("record the SSH pane on disk");
+        let fingerprint = SpawnRequestFingerprint {
+            workspace_id: workspace_id.into(),
+            worktree: None,
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            shell: None,
+            provider_claim: None,
+            startup: None,
+            requested_session_id: None,
+        };
+        self.session_metadata.write().insert(
+            id.into(),
+            StoredSessionMeta {
+                lineage: None,
+                spawned_agent: None,
+                client_request_id: uuid::Uuid::new_v4().to_string(),
+                machine_session: None,
+                workspace_id: workspace_id.into(),
+                worktree: None,
+                cwd: PathBuf::from("/"),
+                provider_claim: None,
+                spawn_fingerprint: fingerprint,
+            },
+        );
+    }
+
+    /// Replaces the SSH pane record file with bytes that do not parse, and returns its path.
+    #[cfg(test)]
+    pub(crate) fn corrupt_ssh_pane_records_for_test(&self) -> PathBuf {
+        let path = self.paired_ssh_panes_path();
+        std::fs::write(&path, b"{not json").expect("corrupt the SSH pane records");
+        path
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn close_for_test(
+        &self,
+        session_id: &str,
+    ) -> Result<(), crate::terminal::PtyError> {
+        self.handle_close(session_id).await
+    }
+
+    /// What a daemon restart leaves of a pane: its durable records, but no in-memory one.
+    #[cfg(test)]
+    pub(crate) fn forget_in_memory_ownership_for_test(&self, id: &str) {
+        self.release_session_ownership(id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn durable_ssh_panes_for_test(&self) -> std::collections::BTreeMap<String, String> {
+        super::paired_ssh_panes::load(&self.paired_ssh_panes_path()).expect("durable SSH panes")
     }
 
     #[cfg(test)]

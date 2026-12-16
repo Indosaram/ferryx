@@ -5321,6 +5321,7 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             inherit_from_session_id: resolved_inherit.clone(),
             cwd_relative: initial_cwd_relative,
             startup: paired_resume_startup(request.startup.as_ref()),
+            shell: None,
         };
 
         let mut active_request_id = client_request_id.clone();
@@ -8034,6 +8035,7 @@ mod tests {
             inherit_from_session_id: None,
             cwd_relative: Some("sub".into()),
             startup: crate::remote::machine_protocol::Startup::Shell,
+            shell: None,
         };
         apply_recovered_paired_workspace_id(&mut req, "fresh-ws-id", "new-req-id".into());
         assert_eq!(req.request_id, "new-req-id");

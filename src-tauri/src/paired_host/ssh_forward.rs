@@ -596,6 +596,25 @@ fn ssh_grant_budget(executor: RemoteExecutor, jump_host: bool) -> Duration {
     Duration::from_secs(base + if jump_host { 10 } else { 0 })
 }
 
+/// Code of the link error when `remote ssh-grant` found no daemon running on the target.
+pub const SSH_DAEMON_NOT_RUNNING: &str = "SSH_DAEMON_NOT_RUNNING";
+
+/// Maps a failed `remote ssh-grant` run. Its exit code, carried in the SSH error details, says
+/// whether the target's daemon is down; the text is never read. The details are kept.
+fn ssh_grant_error(error: IpcError) -> ServiceError {
+    let exit_code = error
+        .details
+        .as_ref()
+        .filter(|details| details["stage"] == "execution")
+        .and_then(|details| details["exitCode"].as_i64());
+    let code = if exit_code == Some(i64::from(crate::cli::SSH_GRANT_EXIT_NO_DAEMON)) {
+        SSH_DAEMON_NOT_RUNNING
+    } else {
+        "SSH_GRANT_FAILED"
+    };
+    ServiceError::new(code, error.message).with_details(error.details)
+}
+
 fn parse_ssh_grant(output: &[u8]) -> Result<SshGrant, ServiceError> {
     let malformed = || {
         ServiceError::new(
@@ -705,7 +724,7 @@ where
         ssh_grant_budget(executor, host.jump_host.is_some()),
     )
     .await
-    .map_err(|error| ServiceError::new("SSH_GRANT_FAILED", error.message))?;
+    .map_err(ssh_grant_error)?;
     let grant = parse_ssh_grant(&output)?;
     if grant.machine_id != identity.machine_id
         || grant.machine_attach_public_key != identity.attach_public_key
