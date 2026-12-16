@@ -246,3 +246,20 @@ fn derived_request_ids_are_stable_valid_and_purpose_bound() {
     let parsed = uuid::Uuid::parse_str(&register).unwrap();
     assert_eq!(parsed.get_version_num(), 4);
 }
+
+#[test]
+fn a_close_answer_counts_as_gone_only_when_nothing_can_still_run() {
+    for gone in ["SESSION_NOT_FOUND", "STALE_EPOCH", "SESSION_EXPIRED"] {
+        assert!(close_answer_means_gone(gone), "{gone}");
+    }
+    for running in [
+        "PAIRED_HOST_UNAVAILABLE",
+        "HOST_UNAVAILABLE",
+        "CONTROL_CONFLICT",
+        "OPERATION_OUTCOME_UNKNOWN",
+        "TIMEOUT",
+        "PAIRED_HOST_STALE_GENERATION",
+    ] {
+        assert!(!close_answer_means_gone(running), "{running}");
+    }
+}

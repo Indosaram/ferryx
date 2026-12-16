@@ -229,10 +229,38 @@ pub(crate) async fn create_session(
     }
 }
 
-/// Stops a session on the target daemon. A target that no longer has the session (it already
-/// exited, or the target daemon restarted under a new epoch) counts as stopped; any other answer
-/// is returned, because the PTY may still be running there.
+/// Stops a session on the target daemon. A session that is already gone counts as stopped (see
+/// [`close_answer_means_gone`]); any other answer is returned, because the PTY may still be running
+/// there. When this desktop's row for the host was forgotten, no stored credential can reach that
+/// PTY again, so the close counts as done; when the host was re-paired, the close is retried once
+/// under the row's current generation.
 pub(crate) async fn close_session(
+    service: &PairedHostService,
+    host_id: &str,
+    generation: crate::scoped_contracts::Epoch,
+    target: &crate::remote::machine_protocol::RemoteTerminalTarget,
+) -> Result<(), crate::paired_host::client::ClientError> {
+    let error = match close_once(service, host_id, generation, target).await {
+        Err(error) if error.code == "PAIRED_HOST_STALE_GENERATION" => error,
+        other => return other,
+    };
+    let current = service
+        .list()
+        .await
+        .map_err(crate::paired_host::client::ClientError::from)?
+        .into_iter()
+        .find(|host| host.host_id == host_id)
+        .map(|host| host.generation);
+    match current {
+        None => Ok(()),
+        Some(current) if current != generation => {
+            close_once(service, host_id, current, target).await
+        }
+        Some(_) => Err(error),
+    }
+}
+
+async fn close_once(
     service: &PairedHostService,
     host_id: &str,
     generation: crate::scoped_contracts::Epoch,
@@ -257,9 +285,16 @@ pub(crate) async fn close_session(
         .await;
     match result {
         Ok(_) => Ok(()),
-        Err(error) if matches!(error.code.as_str(), "SESSION_NOT_FOUND" | "STALE_EPOCH") => Ok(()),
+        Err(error) if close_answer_means_gone(&error.code) => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+/// Whether a failed close proves nothing runs behind the pane any more: the target no longer has
+/// the session (`SESSION_NOT_FOUND`), restarted under a new epoch (`STALE_EPOCH`), or holds only
+/// an exited record whose process is gone (`SESSION_EXPIRED`).
+pub(crate) fn close_answer_means_gone(code: &str) -> bool {
+    matches!(code, "SESSION_NOT_FOUND" | "STALE_EPOCH" | "SESSION_EXPIRED")
 }
 
 /// A UUID the host journal accepts, stable for one client request and purpose.

@@ -928,6 +928,104 @@ async fn removing_an_ssh_project_after_a_restart_still_stops_its_target_sessions
     outcome.unwrap();
 }
 
+/// A corrupt SSH pane record file must not break closes. A relay pane (a paired pane with no SSH
+/// project) closes cleanly, and an SSH pane whose target is gone still closes and drops its
+/// descriptor; the unreadable file is left as it is for diagnosis.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_corrupt_ssh_pane_record_does_not_break_paired_pane_closes() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(root.path())
+        .unwrap()
+        .join("relay-project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        let workspace_id = register_workspace(&fixture.host_state, &workspace).await?;
+        let created = MachineClient::new()
+            .execute(
+                &fixture.paired_service,
+                OperationRequest {
+                    host_id: host.host_id.clone(),
+                    generation: host.generation,
+                    operation: Operation::CreateSession {
+                        request: m::CreateSessionRequest {
+                            request_id: uuid::Uuid::new_v4().to_string(),
+                            workspace_id: workspace_id.clone(),
+                            worktree: None,
+                            worktree_path: None,
+                            cols: 80,
+                            rows: 24,
+                            inherit_from_session_id: None,
+                            cwd_relative: None,
+                            startup: m::Startup::Shell,
+                            shell: None,
+                        },
+                    },
+                },
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("create session: {error:?}"))?;
+        let OperationResult::CreateSession(session) = created.result else {
+            anyhow::bail!("expected a session, got {:?}", created.result);
+        };
+
+        let desktop_root = root.path().join("desktop-daemon");
+        let mut desktop = DaemonServer::new_with_paths(
+            Some(desktop_root.join("config")),
+            Some(desktop_root.join("auth")),
+        );
+        desktop.set_paired_hosts_for_test(fixture.paired_service.clone());
+        let terminal = desktop.terminal_service();
+        let sessions = desktop.session_service();
+        let install = |target: m::RemoteTerminalTarget| {
+            let proxy = Proxy::new(
+                Descriptor {
+                    host_id: host.host_id.clone(),
+                    generation: host.generation,
+                    target,
+                    after_sequence: None,
+                },
+                terminal.output_hub().clone(),
+            )
+            .unwrap();
+            terminal.paired().install(proxy).unwrap()
+        };
+        let relay_pane = install(session.target.clone());
+        let ssh_pane = install(m::RemoteTerminalTarget {
+            machine_id: session.target.machine_id.clone(),
+            daemon_epoch: session.target.daemon_epoch,
+            session_id: uuid::Uuid::new_v4().to_string(),
+        });
+        sessions.record_ssh_paired_pane_for_test(&ssh_pane, "ssh:corrupt-project");
+        let file = sessions.corrupt_ssh_pane_records_for_test();
+
+        sessions
+            .close_for_test(&relay_pane)
+            .await
+            .map_err(|error| anyhow::anyhow!("relay pane close: {error}"))?;
+        assert!(
+            fixture
+                .host
+                .terminal_service()
+                .list_sessions()
+                .contains(&session.target.session_id),
+            "a relay pane close is a detach on this path; its host session is the relay's to end"
+        );
+        sessions
+            .close_for_test(&ssh_pane)
+            .await
+            .map_err(|error| anyhow::anyhow!("SSH pane close: {error}"))?;
+        assert!(terminal.paired().descriptor(&ssh_pane).is_none());
+        assert_eq!(std::fs::read(&file)?, b"{not json");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 /// G1. One list across the loopback host, a host that fails, and a host that hangs.
 /// The hung host returns the seeded cache and is marked stale. The failure stays an entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

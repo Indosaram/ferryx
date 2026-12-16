@@ -51,13 +51,33 @@ fn update(path: &Path, change: impl FnOnce(&mut BTreeMap<String, String>)) -> Re
     }
     let bytes = serde_json::to_vec_pretty(&panes).map_err(|error| error.to_string())?;
     let temp = path.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&temp, bytes)
-        .and_then(|()| std::fs::File::open(&temp)?.sync_all())
+    write_synced(&temp, &bytes)
         .and_then(|()| std::fs::rename(&temp, path))
         .map_err(|error| {
             let _ = std::fs::remove_file(&temp);
             format!("PAIRED_SSH_PANES_WRITE: {}: {error}", path.display())
-        })
+        })?;
+    // The rename is durable only once the directory entry is; Windows has no directory flush.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        std::fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| format!("PAIRED_SSH_PANES_DIR_SYNC: {}: {error}", parent.display()))?;
+    }
+    Ok(())
+}
+
+/// Writes and flushes through one handle opened for writing: `sync_all` is `FlushFileBuffers` on
+/// Windows, which refuses a read-only handle.
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 #[cfg(test)]
