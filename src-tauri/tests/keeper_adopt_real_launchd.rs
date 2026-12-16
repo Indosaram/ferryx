@@ -262,9 +262,6 @@ impl KeeperRetirement for HoldOne {
     fn stop(&self) -> Result<(), String> {
         self.job.stop()
     }
-    fn restore(&self) -> Result<(), String> {
-        self.job.restore()
-    }
     fn wait_gone(&self, pid: u32) -> bool {
         self.job.wait_gone(pid)
     }
@@ -277,6 +274,36 @@ impl KeeperRetirement for HoldOne {
             drop(other.acquire(session_id, epoch).unwrap());
             *self.held.lock().unwrap() = Some(other);
         }
+    }
+}
+
+/// Wraps the production job so its first exit wait reports a timeout, as a keeper that dies only
+/// after the bounded wait does, and reports when the retirement finally finishes.
+struct LateWait {
+    job: LaunchdKeeperJob,
+    waits: std::sync::atomic::AtomicUsize,
+    finished: std::sync::Mutex<Option<mpsc::Sender<Vec<String>>>>,
+}
+
+impl KeeperRetirement for LateWait {
+    fn job_pid(&self) -> Result<Option<u32>, String> {
+        self.job.job_pid()
+    }
+    fn stop(&self) -> Result<(), String> {
+        self.job.stop()
+    }
+    fn wait_gone(&self, pid: u32) -> bool {
+        if self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            return false;
+        }
+        self.job.wait_gone(pid)
+    }
+    fn remove_generations(&self) -> Result<Vec<String>, String> {
+        let removed = self.job.remove_generations();
+        if let (Ok(versions), Some(sender)) = (&removed, self.finished.lock().unwrap().take()) {
+            let _ = sender.send(versions.clone());
+        }
+        removed
     }
 }
 
@@ -300,7 +327,7 @@ async fn adopt(
                 &runtime,
                 &views,
                 &store,
-                Some(retirement.as_ref()),
+                Some(retirement),
             )
         }),
     )
@@ -364,6 +391,46 @@ async fn a_launchd_keeper_with_three_sessions_is_adopted_and_booted_out() {
             .write_input(&view.session_id, b"after-adoption\n")
             .unwrap();
         hub_shows(&service, &view.session_id, b"after-adoption").await;
+    }
+    for view in &views {
+        service.close_session(&view.session_id).await.unwrap();
+    }
+}
+
+#[ignore = "needs a real Darwin launchd GUI session; set FERRYX_REAL_LAUNCHD_SUPERVISOR=1"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_launchd_keeper_that_outlives_the_exit_wait_leaves_every_session_with_the_daemon() {
+    let keeper = require_real_launchd();
+    let lab = Lab::start(&keeper, "late");
+    let keeper_pid = lab.job_pid().expect("launchd runs the keeper");
+    let views: Vec<_> = ["a", "b", "c"].iter().map(|id| lab.spawn(id)).collect();
+    let service = Arc::new(TerminalService::default());
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let late = Arc::new(LateWait {
+        job: lab.job(),
+        waits: std::sync::atomic::AtomicUsize::new(0),
+        finished: std::sync::Mutex::new(Some(finished_tx)),
+    });
+
+    let adoption = adopt(&service, &lab, &views, late).await;
+
+    assert!(adoption.exit_pending && !adoption.retired, "{adoption:?}");
+    assert_eq!(adoption.adopted, vec!["a", "b", "c"]);
+    assert!(adoption.kept.is_empty(), "{adoption:?}");
+    assert!(!lab.plist.exists(), "the plist stays deleted");
+    assert!(!lab.registered(), "the job stays unloaded");
+    let removed = tokio::task::spawn_blocking(move || finished_rx.recv_timeout(WAIT))
+        .await
+        .unwrap()
+        .expect("the watcher finishes the retirement once the keeper exits");
+    assert_eq!(removed, vec!["2026.1216.2"]);
+    assert!(!pid_alive(keeper_pid), "the keeper pid is gone");
+    for view in &views {
+        assert!(pid_alive(view.pid), "{} died with the keeper", view.session_id);
+        service
+            .write_input(&view.session_id, b"after-late-exit\n")
+            .unwrap();
+        hub_shows(&service, &view.session_id, b"after-late-exit").await;
     }
     for view in &views {
         service.close_session(&view.session_id).await.unwrap();

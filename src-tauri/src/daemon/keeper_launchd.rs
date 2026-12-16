@@ -542,10 +542,6 @@ impl crate::daemon::keeper_adopt::KeeperRetirement for LaunchdKeeperJob {
         }
     }
 
-    fn restore(&self) -> Result<(), String> {
-        self.put_plist_back()
-    }
-
     fn wait_gone(&self, pid: u32) -> bool {
         wait_for_exit(pid, KEEPER_EXIT_WAIT)
     }
@@ -1005,9 +1001,6 @@ mod tests {
             calls.lock().unwrap().last().map(String::as_str),
             Some(format!("bootout gui/{uid}/{PLIST_LABEL}").as_str())
         );
-        // A keeper that then fails to exit gets its plist back.
-        job.restore().unwrap();
-        assert_eq!(fs::read_to_string(&plist).unwrap(), "<plist/>");
     }
 
     #[test]

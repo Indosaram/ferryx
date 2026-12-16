@@ -9448,6 +9448,7 @@ impl DaemonServer {
                         adopted = report.adopted.len(),
                         kept = report.kept.len(),
                         retired = report.retired,
+                        exit_pending = report.exit_pending,
                         vanished = report.vanished.len(),
                         "keeper startup pass finished"
                     )

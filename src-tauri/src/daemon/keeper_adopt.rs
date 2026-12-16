@@ -15,11 +15,20 @@
 //! the keeper pid to exit. Only then is the handoff connection dropped, the stale socket removed and
 //! the keeper generations deleted.
 //!
-//! Any failure before that point leaves the keeper exactly as it was: every acquired PTY is handed
-//! back with `RELEASE_PTY`, every local adoption is undone without sending the child EOF, a deleted
-//! plist is restored, and the result names [`KEEPER_ADOPT_PARTIAL`].
+//! Any failure before the bootout leaves the keeper exactly as it was: every acquired PTY is handed
+//! back with `RELEASE_PTY`, every local adoption is undone without sending the child EOF, and the
+//! result names [`KEEPER_ADOPT_PARTIAL`].
+//!
+//! Once the bootout has run, nothing is ever handed back. The keeper has been signalled and may die
+//! at any moment, and a PTY it holds alone dies with it. So when its pid has not exited within the
+//! wait, this daemon keeps every adopted session and the handoff connection (which keeps the keeper
+//! off those PTYs while it lives), leaves the job unloaded, and a watcher thread finishes the
+//! retirement when the pid exits. Every ordering leaves each PTY with a holder: the keeper dying
+//! late, the daemon dying first (closing the connection hands the PTYs back to a live keeper), or
+//! the keeper never exiting.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ferryx_ptykeeper::handoff::{DirectPty, HandoffClient};
 
@@ -38,8 +47,6 @@ pub trait KeeperRetirement {
     /// Stops the job so it is neither relaunched now nor loaded at the next login. On `Err` the job
     /// must be left as it was found.
     fn stop(&self) -> Result<(), String>;
-    /// Undoes a successful [`Self::stop`] whose keeper did not exit, so the next login loads it again.
-    fn restore(&self) -> Result<(), String>;
     /// Waits, bounded, for `pid` to exit. `true` once it has.
     fn wait_gone(&self, pid: u32) -> bool;
     /// Deletes the keeper's installed generations, returning the versions removed. Called only once
@@ -61,6 +68,10 @@ pub struct KeeperAdoption {
     pub kept: Vec<(String, String)>,
     /// Whether the keeper process was stopped and is gone.
     pub retired: bool,
+    /// The keeper job was booted out and every session moved, but its pid had not exited within the
+    /// wait. A watcher thread holds the handoff connection until it does, then finishes the
+    /// retirement; no session is the keeper's.
+    pub exit_pending: bool,
     /// Why the keeper was not retired, when it was not.
     pub retire_refusal: Option<String>,
     /// Keeper generations deleted after it exited.
@@ -70,7 +81,7 @@ pub struct KeeperAdoption {
 impl KeeperAdoption {
     /// The [`KEEPER_ADOPT_PARTIAL`] line for a keeper that stays running, or `None` once it retired.
     pub fn partial_report(&self) -> Option<String> {
-        if self.retired {
+        if self.retired || self.exit_pending {
             return None;
         }
         let kept: Vec<String> = self
@@ -118,7 +129,7 @@ pub fn adopt_and_retire(
     runtime_dir: &Path,
     sessions: &[KeeperSessionView],
     store: &OwnershipStore,
-    retirement: Option<&dyn KeeperRetirement>,
+    retirement: Option<Arc<dyn KeeperRetirement + Send + Sync>>,
 ) -> Result<KeeperAdoption, String> {
     let socket = KeeperClient::socket_path(runtime_dir);
     let mut handoff = HandoffClient::connect(&socket)
@@ -147,7 +158,7 @@ pub fn adopt_and_retire(
     // The pid the job runs, the pid the keeper names and the pid the kernel reports for this
     // connection must be one process before anything is acquired or stopped. While this connection
     // stays open that process cannot be replaced, so the check holds until the bootout.
-    let keeper_pid = match verified_keeper_pid(&handoff, retirement) {
+    let keeper_pid = match verified_keeper_pid(&handoff, retirement.as_ref()) {
         Ok(pid) => pid,
         Err(reason) => {
             adoption.keep_all(sessions, reason);
@@ -171,7 +182,7 @@ pub fn adopt_and_retire(
                 keeper_pid,
                 view,
                 store,
-                retirement,
+                retirement.as_ref(),
             ) {
                 Ok(()) => adoption.adopted.push(view.session_id.clone()),
                 Err(reason) => {
@@ -197,21 +208,8 @@ pub fn adopt_and_retire(
         );
         return Ok(adoption);
     }
-    if !retirement.wait_gone(keeper_pid) {
-        let restored = retirement
-            .restore()
-            .err()
-            .map(|error| format!("; restoring its job failed: {error}"))
-            .unwrap_or_default();
-        give_all_back(service, &mut handoff, &adoption.adopted);
-        adoption.keep_all(
-            sessions,
-            format!("the keeper job was stopped but pid {keeper_pid} did not exit{restored}"),
-        );
-        return Ok(adoption);
-    }
-    adoption.retired = true;
-    drop(handoff);
+    // From here on every PTY stays with this daemon: the keeper was signalled, so handing one back
+    // would leave it with a process that may die at any moment.
     for session_id in &adoption.adopted {
         if let Err(error) = store.forget(session_id) {
             tracing::warn!(
@@ -221,15 +219,64 @@ pub fn adopt_and_retire(
             );
         }
     }
-    remove_stale_socket(&socket);
-    match retirement.remove_generations() {
-        Ok(removed) => adoption.removed_generations = removed,
-        Err(error) => tracing::warn!(
-            %error,
-            "the retired keeper's generations could not all be removed"
-        ),
+    if retirement.wait_gone(keeper_pid) {
+        adoption.retired = true;
+        adoption.removed_generations = finish_retirement(handoff, &socket, retirement.as_ref());
+        return Ok(adoption);
+    }
+    tracing::warn!(
+        keeper_pid,
+        adopted = adoption.adopted.len(),
+        "the booted-out keeper has not exited; this daemon keeps every session and holds the \
+         handoff connection until it does"
+    );
+    adoption.exit_pending = true;
+    let spawned = std::thread::Builder::new()
+        .name("keeper-exit-watch".into())
+        .spawn(move || watch_keeper_exit(handoff, socket, retirement, keeper_pid));
+    if let Err(error) = spawned {
+        // The connection closed with the closure. Every master is still open in this daemon, so
+        // the sessions live on whenever the keeper exits; only the socket and generation cleanup is
+        // left for the next start.
+        tracing::warn!(%error, "the keeper exit watcher could not start");
     }
     Ok(adoption)
+}
+
+/// Holds the handoff connection until the booted-out keeper `pid` exits, then finishes its
+/// retirement. Each wait is bounded; a keeper that never exits keeps this thread waiting, which is
+/// the price of never handing a PTY back to a process that was told to die.
+fn watch_keeper_exit(
+    handoff: HandoffClient,
+    socket: PathBuf,
+    retirement: Arc<dyn KeeperRetirement + Send + Sync>,
+    pid: u32,
+) {
+    while !retirement.wait_gone(pid) {}
+    let removed = finish_retirement(handoff, &socket, retirement.as_ref());
+    tracing::info!(
+        pid,
+        removed = removed.len(),
+        "the booted-out keeper exited; its retirement finished"
+    );
+}
+
+/// Runs once the keeper pid has exited: drops the connection, removes the stale socket and the
+/// keeper generations, and returns the versions removed.
+fn finish_retirement(
+    handoff: HandoffClient,
+    socket: &Path,
+    retirement: &dyn KeeperRetirement,
+) -> Vec<String> {
+    drop(handoff);
+    remove_stale_socket(socket);
+    retirement.remove_generations().unwrap_or_else(|error| {
+        tracing::warn!(
+            %error,
+            "the retired keeper's generations could not all be removed"
+        );
+        Vec::new()
+    })
 }
 
 fn verified_keeper_pid(
@@ -551,8 +598,12 @@ mod tests {
         child: Arc<Mutex<Child>>,
         pid: Option<u32>,
         stops: AtomicUsize,
-        restores: AtomicUsize,
         hold: Option<(PathBuf, String)>,
+        /// `stop` records the call but sends nothing, and the first `wait_gone` times out, so the
+        /// keeper outlives the exit wait and the test decides when it dies.
+        late_exit: bool,
+        waits: AtomicUsize,
+        retired: Mutex<Option<std::sync::mpsc::Sender<Vec<String>>>>,
         held: Mutex<Option<HandoffClient>>,
     }
 
@@ -562,8 +613,10 @@ mod tests {
                 child: Arc::clone(&keeper.child),
                 pid: Some(keeper.pid),
                 stops: AtomicUsize::new(0),
-                restores: AtomicUsize::new(0),
                 hold: None,
+                late_exit: false,
+                waits: AtomicUsize::new(0),
+                retired: Mutex::new(None),
                 held: Mutex::new(None),
             }
         }
@@ -576,6 +629,9 @@ mod tests {
 
         fn stop(&self) -> Result<(), String> {
             self.stops.fetch_add(1, Ordering::SeqCst);
+            if self.late_exit {
+                return Ok(());
+            }
             let pid = self.child.lock().unwrap().id();
             // SAFETY: the pid is this test's own child, which has not been reaped yet.
             (unsafe { libc::kill(pid as i32, libc::SIGTERM) } == 0)
@@ -583,17 +639,19 @@ mod tests {
                 .ok_or_else(|| std::io::Error::last_os_error().to_string())
         }
 
-        fn restore(&self) -> Result<(), String> {
-            self.restores.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
         fn wait_gone(&self, _pid: u32) -> bool {
+            if self.late_exit && self.waits.fetch_add(1, Ordering::SeqCst) == 0 {
+                return false;
+            }
             self.child.lock().unwrap().wait().is_ok()
         }
 
         fn remove_generations(&self) -> Result<Vec<String>, String> {
-            Ok(vec!["9.9.9".into()])
+            let removed = vec!["9.9.9".to_string()];
+            if let Some(sender) = self.retired.lock().unwrap().take() {
+                let _ = sender.send(removed.clone());
+            }
+            Ok(removed)
         }
 
         /// Takes the PTY first on a second connection, so the adoption's own `ACQUIRE_PTY` is
@@ -654,7 +712,8 @@ mod tests {
         tokio::time::timeout(
             Duration::from_secs(60),
             tokio::task::spawn_blocking(move || {
-                adopt_and_retire(&service, &runtime_dir, &views, &store, Some(job.as_ref()))
+                let job: Arc<dyn KeeperRetirement + Send + Sync> = job;
+                adopt_and_retire(&service, &runtime_dir, &views, &store, Some(job))
             }),
         )
         .await
@@ -798,6 +857,65 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_keeper_that_exits_after_the_wait_leaves_every_session_with_the_daemon() {
+        let keeper = KeeperProcess::start();
+        let views: Vec<_> = ["a", "b", "c"].iter().map(|id| keeper.spawn(id)).collect();
+        let service = Arc::new(TerminalService::default());
+        let (retired_tx, retired_rx) = std::sync::mpsc::channel();
+        let mut job = FakeJob::of(&keeper);
+        job.late_exit = true;
+        *job.retired.lock().unwrap() = Some(retired_tx);
+        let job = Arc::new(job);
+
+        let adoption = run_adoption(
+            &service,
+            keeper.dir.path(),
+            &views,
+            keeper.store(),
+            Arc::clone(&job),
+        )
+        .await;
+
+        assert!(adoption.exit_pending && !adoption.retired, "{adoption:?}");
+        assert_eq!(adoption.adopted, vec!["a", "b", "c"]);
+        assert!(adoption.kept.is_empty(), "{adoption:?}");
+        assert_eq!(adoption.partial_report(), None, "nothing is the keeper's");
+        // The watcher is now blocked reaping the keeper with its handle locked, so the keeper is
+        // probed and signalled by pid alone until the watcher reports.
+        assert!(pid_alive(keeper.pid), "the keeper outlived the wait");
+
+        // The keeper dies late, as a booted-out job whose SIGTERM landed after the wait does.
+        // SAFETY: the pid is this test's own child; the watcher reaps it only after it exits.
+        assert_eq!(unsafe { libc::kill(keeper.pid as i32, libc::SIGTERM) }, 0);
+        let removed = tokio::task::spawn_blocking(move || {
+            retired_rx.recv_timeout(Duration::from_secs(30))
+        })
+        .await
+        .unwrap()
+        .expect("the watcher finishes the retirement once the keeper exits");
+        assert_eq!(removed, vec!["9.9.9"]);
+        assert!(!keeper.running());
+        assert!(
+            !KeeperClient::socket_path(keeper.dir.path()).exists(),
+            "the exited keeper's socket is removed"
+        );
+        for view in &views {
+            assert!(pid_alive(view.pid), "{} died with the keeper", view.session_id);
+            service
+                .write_input(&view.session_id, b"after-late-exit\n")
+                .expect("write to the adopted session");
+            hub_shows(&service, &view.session_id, b"after-late-exit").await;
+        }
+        assert!(
+            keeper.store().load().unwrap().keeper_owned().is_empty(),
+            "no session is recorded as the keeper's"
+        );
+        for view in &views {
+            service.close_session(&view.session_id).await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_job_running_another_pid_keeps_the_keeper() {
         let keeper = KeeperProcess::start();
         let views = vec![keeper.spawn("a")];
@@ -876,9 +994,6 @@ mod tests {
             self.stops.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
-        fn restore(&self) -> Result<(), String> {
-            Ok(())
-        }
         fn wait_gone(&self, _pid: u32) -> bool {
             true
         }
@@ -905,9 +1020,11 @@ mod tests {
         let dir = hello_only_keeper(&["epoch-fenced-checkpoint-v1"]);
         let service = TerminalService::default();
         let store = OwnershipStore::in_runtime_dir(dir.path());
-        let job = RecordedJob::default();
+        let job = Arc::new(RecordedJob::default());
+        let retirement: Arc<dyn KeeperRetirement + Send + Sync> = job.clone();
         let adoption =
-            adopt_and_retire(&service, dir.path(), &[view("old")], &store, Some(&job)).unwrap();
+            adopt_and_retire(&service, dir.path(), &[view("old")], &store, Some(retirement))
+                .unwrap();
         assert!(!adoption.retired);
         assert_eq!(adoption.kept.len(), 1);
         assert!(
@@ -925,8 +1042,10 @@ mod tests {
         let dir = hello_only_keeper(&[]);
         let service = TerminalService::default();
         let store = OwnershipStore::in_runtime_dir(dir.path());
-        let job = RecordedJob::default();
-        let adoption = adopt_and_retire(&service, dir.path(), &[], &store, Some(&job)).unwrap();
+        let job = Arc::new(RecordedJob::default());
+        let retirement: Arc<dyn KeeperRetirement + Send + Sync> = job.clone();
+        let adoption =
+            adopt_and_retire(&service, dir.path(), &[], &store, Some(retirement)).unwrap();
         assert!(adoption.retired, "{adoption:?}");
         assert_eq!(job.stops.load(Ordering::SeqCst), 1);
     }

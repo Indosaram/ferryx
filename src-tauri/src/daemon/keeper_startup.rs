@@ -50,6 +50,9 @@ pub struct KeeperStartupReport {
     pub kept: Vec<String>,
     /// Whether the keeper job was stopped and its process is gone.
     pub retired: bool,
+    /// Every session moved and the job was booted out, but the keeper pid had not exited yet; a
+    /// watcher finishes the retirement when it does.
+    pub exit_pending: bool,
     /// The [`super::keeper_adopt::KEEPER_ADOPT_PARTIAL`] line when the keeper stays running.
     pub partial: Option<String>,
     /// Keeper generations deleted once the keeper exited.
@@ -196,8 +199,10 @@ pub fn start_production(
         &runtime_dir,
         &discovery.sessions,
         runtime.ownership().store(),
-        job.as_ref()
-            .map(|job| job as &dyn super::keeper_adopt::KeeperRetirement),
+        job.map(|job| {
+            std::sync::Arc::new(job)
+                as std::sync::Arc<dyn super::keeper_adopt::KeeperRetirement + Send + Sync>
+        }),
     )
     .unwrap_or_else(|error| super::keeper_adopt::KeeperAdoption {
         kept: discovery
@@ -212,6 +217,7 @@ pub fn start_production(
     report.adopted = adoption.adopted.clone();
     report.kept = adoption.kept.iter().map(|(id, _)| id.clone()).collect();
     report.retired = adoption.retired;
+    report.exit_pending = adoption.exit_pending;
     report.removed_generations = adoption.removed_generations.clone();
     report.partial = adoption.partial_report();
     if let Some(partial) = &report.partial {
