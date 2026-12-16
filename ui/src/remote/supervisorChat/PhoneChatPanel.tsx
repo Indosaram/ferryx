@@ -16,6 +16,7 @@ import { MobileSheet } from "../chat/MobileSheet";
 import type { SupervisorFrameBus } from "../home/machineSupervisorSources";
 import type { SupervisorMachineView } from "../home/phoneHomeModel";
 import type { SupervisorFetch } from "../remoteSupervisor";
+import { publishPhoneChatPresence } from "./phoneChatPresence";
 import { usePhoneChatTransport, type PhoneChatRoute } from "./usePhoneChatTransport";
 
 /** What the phone needs to reach supervisor chat on the account's machines. */
@@ -62,6 +63,7 @@ export function PhoneChatPanel({ chat, threadId, variant }: PhoneChatPanelProps)
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const [stamp, setStamp] = useState<{ stamp: RuntimeStamp; durationMs: number | null } | null>(null);
   const [children, setChildren] = useState<readonly FoldedChildSummary[]>([]);
+  const [threadTitle, setThreadTitle] = useState<string | null>(null);
   const [harnesses, setHarnesses] = useState<{ list: readonly HarnessView[]; error: string | null } | null>(null);
 
   useEffect(() => {
@@ -72,6 +74,7 @@ export function PhoneChatPanel({ chat, threadId, variant }: PhoneChatPanelProps)
   useEffect(() => {
     setStamp(null);
     setChildren([]);
+    setThreadTitle(null);
     if (!activeThreadId) return;
     let cancelled = false;
     const read = () => {
@@ -79,6 +82,7 @@ export function PhoneChatPanel({ chat, threadId, variant }: PhoneChatPanelProps)
         if (cancelled || !detail.ok) return;
         setStamp(latestStamp(detail.value.turns));
         setChildren(detail.value.children);
+        setThreadTitle(detail.value.thread.title);
       });
     };
     read();
@@ -88,6 +92,12 @@ export function PhoneChatPanel({ chat, threadId, variant }: PhoneChatPanelProps)
       stop();
     };
   }, [client, activeThreadId, routing.holder?.machineId]);
+
+  // The Session screen's strip names this thread and the queue after the panel is gone.
+  const queueMachineLabel = routing.queueMachine?.label ?? null;
+  useEffect(() => {
+    publishPhoneChatPresence({ threadTitle, queued: routing.queued, queueMachineLabel });
+  }, [threadTitle, routing.queued, queueMachineLabel]);
 
   useEffect(() => {
     if (sheet !== "harnesses") return;

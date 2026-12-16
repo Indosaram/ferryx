@@ -319,6 +319,7 @@ import { AccountButton } from "./home/AccountButton";
 import { optionForSession } from "./home/phoneHomeModel";
 import { PhoneHomeView } from "./home/PhoneHomeView";
 import { SupervisorSessionStrip } from "./home/SupervisorSessionStrip";
+import { usePhoneChatPresence } from "./supervisorChat/phoneChatPresence";
 import { usePhoneNavigation } from "./home/usePhoneNavigation";
 import { edgeSwipeHostSupported, useEdgeSwipeBack } from "./home/useEdgeSwipeBack";
 import { usePhoneSupervisor } from "./home/usePhoneSupervisor";
@@ -4343,6 +4344,7 @@ export const RemoteHostConnection: React.FC<{
       : null,
     [supervisorFeedEnabled, phoneSupervisor.machines, phoneSupervisor.host?.machineId, phoneSupervisor.fetchFor, supervisorBus],
   );
+  const stripChat = usePhoneChatPresence();
   // The panel lives on the one live machine whose snapshot names a supervisor. Several claimants
   // or none pin nothing (the setup card shows): no first-live-host guess.
   const panelHostId = pinPanelHost(phoneSupervisor.unified);
@@ -8451,6 +8453,7 @@ export const RemoteHostConnection: React.FC<{
           now={phoneSupervisor.now}
           onSetPaused={(laneKey, paused) => phoneSupervisor.setPaused(activeMachineId, laneKey, paused)}
           onFocusInput={focusSessionInput}
+          chat={phoneChat ? stripChat : null}
         />
       ) : null}
 
