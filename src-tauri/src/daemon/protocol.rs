@@ -407,6 +407,28 @@ pub struct HistorySegmentWire {
     pub bytes: Bytes,
 }
 
+/// Rebuilds the flat history of an answer to `Attach { historyAsSegments: true }` (an `AttachOk`
+/// or a `replayGap` frame), which leaves `history` empty when the segments tile it, and points
+/// each segment into the rebuilt buffer so the replay is held once. An answer that carries its
+/// flat history (an older daemon, a legacy peer) is left as it is.
+pub fn restore_segmented_history(history: &mut Bytes, segments: &mut [HistorySegmentWire]) {
+    if !history.is_empty() || segments.is_empty() {
+        return;
+    }
+    let mut flat = BytesMut::with_capacity(segments.iter().map(|s| s.bytes.len()).sum());
+    for segment in segments.iter() {
+        flat.extend_from_slice(&segment.bytes);
+    }
+    let flat = flat.freeze();
+    let mut start = 0;
+    for segment in segments.iter_mut() {
+        let end = start + segment.bytes.len();
+        segment.bytes = flat.slice(start..end);
+        start = end;
+    }
+    *history = flat;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentProviderSessionKey {
@@ -1751,6 +1773,12 @@ pub enum DaemonRequest {
         /// Omitted from the wire when false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         binary_output: bool,
+        /// Send the history once: `AttachOk` and every `replayGap` frame leave the flat
+        /// `history` empty when their segments tile it, and the client rebuilds it with
+        /// [`restore_segmented_history`]. An older daemon ignores the field and sends both.
+        /// Omitted from the wire when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        history_as_segments: bool,
     },
     #[serde(rename_all = "camelCase")]
     SaveSession {
@@ -5262,6 +5290,7 @@ mod tests {
             DaemonRequest::Attach {
                 binary_output: false,
                 control_only: false,
+                history_as_segments: false,
                 ..
             }
         ));
@@ -5270,15 +5299,17 @@ mod tests {
             after_sequence: None,
             control_only: false,
             binary_output: false,
+            history_as_segments: false,
         };
-        assert!(!serde_json::to_string(&plain)
-            .unwrap()
-            .contains("binaryOutput"));
+        let plain_wire = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_wire.contains("binaryOutput"), "{plain_wire}");
+        assert!(!plain_wire.contains("historyAsSegments"), "{plain_wire}");
         let binary = DaemonRequest::Attach {
             session_id: "s".into(),
             after_sequence: Some(3),
             control_only: false,
             binary_output: true,
+            history_as_segments: false,
         };
         let wire = serde_json::to_string(&binary).unwrap();
         assert!(wire.contains(r#""binaryOutput":true"#), "{wire}");
@@ -5289,6 +5320,47 @@ mod tests {
                 ..
             }
         ));
+        let segmented = DaemonRequest::Attach {
+            session_id: "s".into(),
+            after_sequence: None,
+            control_only: false,
+            binary_output: true,
+            history_as_segments: true,
+        };
+        let wire = serde_json::to_string(&segmented).unwrap();
+        assert!(wire.contains(r#""historyAsSegments":true"#), "{wire}");
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&wire).unwrap(),
+            DaemonRequest::Attach {
+                history_as_segments: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn segmented_history_is_rebuilt_only_when_the_flat_history_was_left_out() {
+        let segment = |cols, bytes: &'static [u8]| HistorySegmentWire {
+            cols: Some(cols),
+            rows: Some(24),
+            bytes: Bytes::from_static(bytes),
+        };
+        let mut history = Bytes::new();
+        let mut segments = vec![segment(80, b"before "), segment(120, b"after")];
+        restore_segmented_history(&mut history, &mut segments);
+        assert_eq!(history.as_ref(), b"before after");
+        assert_eq!(
+            segments,
+            vec![segment(80, b"before "), segment(120, b"after")]
+        );
+        // Each segment is now a view of the rebuilt history, not a second copy.
+        assert_eq!(segments[1].bytes.as_ptr(), history[7..].as_ptr());
+
+        // A legacy answer carries both; its flat history is kept as sent.
+        let mut history = Bytes::from_static(b"flat");
+        let mut segments = vec![segment(80, b"flat")];
+        restore_segmented_history(&mut history, &mut segments);
+        assert_eq!(history.as_ref(), b"flat");
     }
 
     fn decode_all(wire: &[u8], session_id: &str) -> Vec<DaemonStreamMessage<'static>> {

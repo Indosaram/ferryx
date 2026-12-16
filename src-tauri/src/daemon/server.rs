@@ -5494,11 +5494,26 @@ pub(crate) struct SequencedStream {
     pub(crate) hub: Arc<TerminalOutputHub>,
 }
 
-/// What one attach stream asked for: no output frames, and binary instead of JSON framing.
+/// What one attach stream asked for: no output frames, binary instead of JSON framing, and
+/// replays without their flat history.
 #[derive(Clone, Copy)]
 struct StreamMode {
     control_only: bool,
     binary_output: bool,
+    history_as_segments: bool,
+}
+
+/// Whether `ranges` cover `[0, len)` end to end, so the segments sliced from them carry every byte
+/// of the flat history they were cut from.
+fn ranges_tile(ranges: &[crate::terminal::output_hub::HistoryRange], len: usize) -> bool {
+    let mut next = 0;
+    for range in ranges {
+        if range.start != next || range.end < range.start {
+            return false;
+        }
+        next = range.end;
+    }
+    next == len
 }
 
 /// What `pump_sequenced_stream_inner` streams besides the session output itself.
@@ -5513,6 +5528,9 @@ struct StreamOptions {
     control_only: bool,
     /// Write binary frames instead of JSON lines; set only for an attach whose `AttachOk` said so.
     binary_output: bool,
+    /// Leave a lag replay's flat history out when its segments tile it (see
+    /// `Attach::history_as_segments`).
+    history_as_segments: bool,
     /// Screen readings for a pane that renders the stream (see [`ScreenReadings`]).
     screen: Option<ScreenReadings>,
 }
@@ -11249,6 +11267,7 @@ impl DaemonServer {
                     after_sequence,
                     control_only,
                     binary_output,
+                    history_as_segments,
                 }) => {
                     // Correct a retained identity the pane's process contradicts before the
                     // subscriber's snapshot is taken, so a reloaded `mhc` pane is labelled correctly
@@ -11326,13 +11345,20 @@ impl DaemonServer {
                                         bytes: history_flat.slice(r.start..r.end),
                                     })
                                     .collect();
+                                // A client that asked for the history once gets it as the segments
+                                // alone, provided they carry every byte of it.
+                                let history = if history_as_segments && ranges_tile(&history_ranges, history_flat.len()) {
+                                    Bytes::new()
+                                } else {
+                                    history_flat
+                                };
                                 let resp = DaemonResponse::AttachOk {
                                     epoch: self.epoch,
                                     session_id: session_id.clone(),
                                     start_sequence: attachment.snapshot.history_start_sequence,
                                     end_sequence: attachment.snapshot.history_end_sequence,
                                     gap: attachment.snapshot.gap,
-                                    history: history_flat,
+                                    history,
                                     pty_cols,
                                     pty_rows,
                                     history_segments,
@@ -11365,7 +11391,7 @@ impl DaemonServer {
                                     Some(agent_subscription),
                                     Some(&mut reader),
                                     exit_status,
-                                    StreamMode { control_only, binary_output },
+                                    StreamMode { control_only, binary_output, history_as_segments },
                                 )
                                 .await;
                                 return;
@@ -12779,6 +12805,8 @@ impl DaemonServer {
                         ok.push(b'\n');
                         if write_half.write_all(&ok).await.is_err() { return; }
                         let mut control = String::new();
+                        // The output stream closed after output this subscriber has not seen yet.
+                        let mut closed = false;
                         loop {
                             let frame = match hub.grid_frame(&session_id, &mut subscriber) {
                                 Ok(frame) => frame,
@@ -12787,6 +12815,7 @@ impl DaemonServer {
                             let Ok(mut json) = serde_json::to_vec(&frame) else { return; };
                             json.push(b'\n');
                             if write_half.write_all(&json).await.is_err() || write_half.flush().await.is_err() { return; }
+                            if closed { return; }
                             control.clear();
                             tokio::select! {
                                 read = reader.read_line(&mut control) => {
@@ -12796,7 +12825,19 @@ impl DaemonServer {
                                 }
                                 chunk = output.recv() => {
                                     match chunk {
-                                        Ok(_) => {},
+                                        // Output already queued is folded into the same frame: the
+                                        // mirror holds it all, so one frame covers the burst.
+                                        Ok(_) => loop {
+                                            match output.try_recv() {
+                                                Ok(_) => {}
+                                                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                                                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => subscriber.invalidate(),
+                                                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                                                    closed = true;
+                                                    break;
+                                                }
+                                            }
+                                        },
                                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => subscriber.invalidate(),
                                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                                     }
@@ -14500,6 +14541,7 @@ impl DaemonServer {
                 status_source,
                 control_only: mode.control_only,
                 binary_output: mode.binary_output,
+                history_as_segments: mode.history_as_segments,
                 screen,
             },
         )
@@ -14528,6 +14570,7 @@ impl DaemonServer {
                 status_source: None,
                 control_only: false,
                 binary_output: false,
+                history_as_segments: false,
                 screen: None,
             },
         )
@@ -14551,6 +14594,7 @@ impl DaemonServer {
             mut status_source,
             control_only,
             binary_output,
+            history_as_segments,
             mut screen,
         } = options;
         let SequencedStream {
@@ -14558,7 +14602,21 @@ impl DaemonServer {
             mut rx,
             hub,
         } = stream;
-        let mut writer = BufWriter::new(writer);
+        // The drain below stops absorbing chunks once a batch reaches this many bytes.
+        const BATCH_FLUSH_BUDGET_BYTES: usize = 64 * 1024;
+        // A batch is at most the budget plus one more PTY read (16 KiB) and its binary frame
+        // prefix. Sized for that, the whole batch leaves in one write; the default 8 KiB buffer
+        // sent every chunk of 8 KiB or more as a header write plus a payload write and never
+        // coalesced a burst. A control stream writes no output, so it keeps the small buffer.
+        let writer_capacity = if control_only {
+            8 * 1024
+        } else {
+            BATCH_FLUSH_BUDGET_BYTES
+                + 16 * 1024
+                + crate::daemon::protocol::BINARY_STREAM_HEADER_BYTES
+                + 8
+        };
+        let mut writer = BufWriter::with_capacity(writer_capacity, writer);
         // Reused serialization buffer: one allocation serves the whole stream instead of a
         // fresh String per frame (audit H2: optimized payload encoding). Shrink back after a
         // large burst or lag-snapshot frame so one spike cannot pin megabytes per subscriber.
@@ -14883,7 +14941,6 @@ impl DaemonServer {
                     // chunks into the buffered writer before flushing, so a burst costs one
                     // flush per batch instead of one per chunk. Flushing when the queue is
                     // empty keeps interactive latency at a single batch interval.
-                    const BATCH_FLUSH_BUDGET_BYTES: usize = 64 * 1024;
                     let mut batched_bytes = first_bytes;
                     let mut write_failed = false;
                     while batched_bytes < BATCH_FLUSH_BUDGET_BYTES {
@@ -14967,13 +15024,22 @@ impl DaemonServer {
                                 bytes: lag_history.slice(r.start..r.end),
                             })
                             .collect();
+                        // A client that asked for the history once gets it as the segments alone,
+                        // provided they carry every byte of it.
+                        let history = if history_as_segments
+                            && ranges_tile(&history_ranges, lag_history.len())
+                        {
+                            Bytes::new()
+                        } else {
+                            lag_history
+                        };
                         let msg = DaemonStreamMessage::Lagged {
                             session_id: Cow::Borrowed(&session_id),
                             requested_after_sequence,
                             available_from_sequence,
                             start_sequence: att.snapshot.history_start_sequence,
                             end_sequence: att.snapshot.history_end_sequence,
-                            history: lag_history,
+                            history,
                             segments,
                             replay_is_delta: Some(
                                 requested_cursor.is_some() && att.snapshot.gap.is_none(),
@@ -16912,6 +16978,7 @@ mod tests {
                     after_sequence: None,
                     control_only: false,
                     binary_output: false,
+                    history_as_segments: false,
                 },
             ] {
                 let attaching = matches!(request, DaemonRequest::Attach { .. });
@@ -17221,6 +17288,7 @@ mod tests {
                 status_source: None,
                 control_only: false,
                 binary_output: true,
+                history_as_segments: false,
                 screen: None,
             },
         ));
@@ -17268,6 +17336,72 @@ mod tests {
             .await
             .expect("pump completed")
             .expect("pump succeeded");
+    }
+
+    /// A burst of PTY reads leaves a binary stream in one write. With the default 8 KiB buffer
+    /// every 16 KiB chunk cost a header write plus a payload write, so the flush budget never
+    /// coalesced anything.
+    #[tokio::test]
+    async fn binary_stream_pump_writes_a_burst_in_one_write() {
+        struct CountingWriter(Arc<Mutex<Vec<usize>>>);
+        impl tokio::io::AsyncWrite for CountingWriter {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                self.0.lock().push(buf.len());
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        const CHUNK: usize = 16 * 1024;
+        let hub = Arc::new(TerminalOutputHub::new(1024 * 1024));
+        let rx = hub.register_session("burst");
+        for _ in 0..4 {
+            hub.publish("burst", vec![b'x'; CHUNK]);
+        }
+        hub.remove_session("burst");
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        DaemonServer::pump_sequenced_stream_inner(
+            SequencedStream {
+                session_id: "burst".to_string(),
+                rx,
+                hub,
+            },
+            CountingWriter(Arc::clone(&writes)),
+            None,
+            None::<tokio::io::Empty>,
+            StreamOptions {
+                incarnation: None,
+                exit_status: None,
+                status_source: None,
+                control_only: false,
+                binary_output: true,
+                history_as_segments: false,
+                screen: None,
+            },
+        )
+        .await;
+
+        let writes = writes.lock();
+        // The four chunks in one write, then the exit frame.
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert!(writes[0] >= 4 * CHUNK, "{writes:?}");
     }
 
     #[tokio::test]
@@ -19216,6 +19350,7 @@ mod tests {
                     after_sequence: None,
                     control_only: false,
                     binary_output: false,
+                    history_as_segments: false,
                 },
             ] {
                 let mut frame = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
@@ -20377,6 +20512,7 @@ mod tests {
             after_sequence: None,
             control_only: false,
             binary_output: false,
+            history_as_segments: false,
         };
         let mut attach_json = serde_json::to_string(&attach).unwrap();
         attach_json.push('\n');
@@ -20453,6 +20589,7 @@ mod tests {
                 after_sequence: None,
                 control_only: false,
                 binary_output: false,
+                history_as_segments: false,
             })
             .unwrap();
             attach_json.push('\n');
@@ -20553,6 +20690,7 @@ mod tests {
                     after_sequence: None,
                     control_only: false,
                     binary_output: binary,
+                    history_as_segments: false,
                 },
             ] {
                 let mut json = serde_json::to_string(&request).unwrap();
@@ -20619,6 +20757,179 @@ mod tests {
                 .expect("attach task ends")
                 .expect("attach task succeeds");
         }
+    }
+
+    /// An attach that asks for its history once gets an empty flat history and segments that
+    /// carry all of it; an attach that does not ask (an older client) still gets both.
+    #[tokio::test]
+    async fn attach_leaves_the_flat_history_out_only_when_asked() {
+        let server = Arc::new(DaemonServer::new());
+        let repo = init_test_git_repo();
+        server
+            .handle_register_workspace("default", repo.path().to_str().unwrap())
+            .unwrap();
+        let session_id = server
+            .handle_spawn(
+                "req-history-as-segments",
+                "default",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: Some("/bin/sh".to_string()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        // Two geometries, so the replay has two segments.
+        let hub = server.terminal_service().output_hub();
+        hub.publish(&session_id, b"SEGMENT-ONE\r\n".to_vec());
+        hub.record_resize(&session_id, 100, 30);
+        hub.publish(&session_id, b"SEGMENT-TWO\r\n".to_vec());
+
+        for once in [false, true] {
+            let (client_stream, server_stream) = UnixStream::pair().expect("isolated UDS pair");
+            let server_clone = Arc::clone(&server);
+            let server_task = tokio::spawn(async move {
+                server_clone.handle_client(server_stream).await;
+            });
+            let (read_half, mut write_half) = tokio::io::split(client_stream);
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            for request in [
+                DaemonRequest::Handshake {
+                    version: DAEMON_PROTOCOL_VERSION,
+                    token: None,
+                },
+                DaemonRequest::Attach {
+                    session_id: session_id.clone(),
+                    after_sequence: None,
+                    control_only: false,
+                    binary_output: false,
+                    history_as_segments: once,
+                },
+            ] {
+                let mut json = serde_json::to_string(&request).unwrap();
+                json.push('\n');
+                write_half.write_all(json.as_bytes()).await.unwrap();
+                write_half.flush().await.unwrap();
+                line.clear();
+                tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                    .await
+                    .expect("response within bound")
+                    .unwrap();
+            }
+            let response: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
+            let (history, segments) = match response {
+                DaemonResponse::AttachOk {
+                    history,
+                    history_segments,
+                    ..
+                } => (history, history_segments),
+                _ => panic!("once={once}: {line}"),
+            };
+            let tiled: Vec<u8> = segments
+                .iter()
+                .flat_map(|segment| segment.bytes.iter().copied())
+                .collect();
+            let text = String::from_utf8_lossy(&tiled);
+            assert!(
+                text.contains("SEGMENT-ONE") && text.contains("SEGMENT-TWO"),
+                "once={once}: {line}"
+            );
+            assert!(segments.len() >= 2, "once={once}: {line}");
+            if once {
+                assert!(history.is_empty(), "{line}");
+            } else {
+                assert_eq!(history.as_ref(), tiled.as_slice(), "{line}");
+            }
+            drop(reader);
+            drop(write_half);
+            tokio::time::timeout(Duration::from_secs(5), server_task)
+                .await
+                .expect("attach task ends")
+                .expect("attach task succeeds");
+        }
+        server
+            .terminal_service()
+            .close_session(&session_id)
+            .await
+            .unwrap();
+    }
+
+    /// Output queued behind a grid frame is folded into the next frame. One frame per chunk left
+    /// the subscriber still reading stale frames for the burst after newer output arrived.
+    #[tokio::test]
+    async fn subscribe_grid_folds_queued_output_into_one_frame() {
+        let server = Arc::new(DaemonServer::new_with_paths(None, None));
+        let hub = Arc::clone(server.terminal_service().output_hub());
+        hub.register_session("grid-burst");
+        let (client_stream, server_stream) = UnixStream::pair().expect("isolated UDS pair");
+        let server_clone = Arc::clone(&server);
+        let server_task = tokio::spawn(async move {
+            server_clone.handle_client(server_stream).await;
+        });
+        let (read_half, mut write_half) = tokio::io::split(client_stream);
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        for request in [
+            DaemonRequest::Handshake {
+                version: DAEMON_PROTOCOL_VERSION,
+                token: None,
+            },
+            DaemonRequest::SubscribeGrid {
+                session_id: "grid-burst".into(),
+                cols: 80,
+                rows: 24,
+            },
+        ] {
+            let mut json = serde_json::to_string(&request).unwrap();
+            json.push('\n');
+            write_half.write_all(json.as_bytes()).await.unwrap();
+            line.clear();
+            tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+                .await
+                .expect("response within bound")
+                .unwrap();
+        }
+        let response: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
+        assert!(
+            matches!(response, DaemonResponse::SubscribeGridOk),
+            "{line}"
+        );
+        // The initial frame.
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("initial frame within bound")
+            .unwrap();
+
+        // The whole burst is queued before the daemon runs again.
+        for index in 0..5 {
+            hub.publish("grid-burst", format!("BURST-{index}\r\n").into_bytes());
+        }
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("burst frame within bound")
+            .unwrap();
+        assert!(line.contains("BURST-4"), "{line}");
+        hub.publish("grid-burst", b"AFTER-BURST\r\n".to_vec());
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("next frame within bound")
+            .unwrap();
+        assert!(line.contains("AFTER-BURST"), "{line}");
+
+        drop(reader);
+        drop(write_half);
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("grid task ends")
+            .expect("grid task succeeds");
     }
 
     /// Todo 27: the pane's agent state comes from the daemon. A scripted fake agent on a real PTY,
@@ -20692,6 +21003,7 @@ mod tests {
                 after_sequence: None,
                 control_only: false,
                 binary_output: false,
+                history_as_segments: false,
             },
         ] {
             let mut json = serde_json::to_string(&request).unwrap();
@@ -22246,6 +22558,7 @@ mod instance_lock_deadline_tests {
                     StreamMode {
                         control_only: false,
                         binary_output: false,
+                        history_as_segments: false,
                     },
                 )
                 .await;
