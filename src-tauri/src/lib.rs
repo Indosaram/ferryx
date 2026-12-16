@@ -126,6 +126,26 @@ pub(crate) fn runtime_worker_threads() -> usize {
         .min(4)
 }
 
+/// Blocking-pool ceiling of the daemon and GUI runtimes (tokio's default is 512). Mostly short
+/// disk, git and keeper calls (and native dialogs in the GUI). The cap is shared with
+/// `block_in_place`, which hands its worker off through the same pool. It does not leave room for
+/// every job to hang at once: when more than 64 jobs are stalled together (for example
+/// keeper-bound calls waiting out their ~30 s permit plus ~30 s verb deadlines), further blocking
+/// work queues for up to those deadlines until a slot frees.
+///
+/// The cap is deliberately generous; a runtime's idle thread count is bounded by
+/// [`RUNTIME_BLOCKING_KEEP_ALIVE`], not by this ceiling, so a handful of stuck keeper calls never
+/// starves other blocking work (`daemon_runtime_runs_new_blocking_work_beside_stuck_jobs`).
+pub(crate) const RUNTIME_MAX_BLOCKING_THREADS: usize = 64;
+
+/// How long an idle blocking-pool thread lingers before it exits. A pane restore bursts the pool
+/// (11 threads for 50 panes on a 16-core Linux host, cpu-mem plan todo 22); 2 s lets that burst
+/// drain before the process settles, so an idle daemon with 50 panes holds only its workers, the
+/// PTY reactor and two service threads, while a busy pool keeps reusing its threads. Tokio's 10 s
+/// default would keep a GUI layout restore's threads alive five times as long.
+pub(crate) const RUNTIME_BLOCKING_KEEP_ALIVE: std::time::Duration =
+    std::time::Duration::from_secs(2);
+
 /// Raises the soft descriptor limit before a test binary reaches `main`.
 ///
 /// `cargo test --lib` links this library into an executable whose `main` belongs to libtest, not
@@ -4353,6 +4373,8 @@ pub fn run() {
     let runtime: &'static tokio::runtime::Runtime = Box::leak(Box::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(runtime_worker_threads())
+            .max_blocking_threads(RUNTIME_MAX_BLOCKING_THREADS)
+            .thread_keep_alive(RUNTIME_BLOCKING_KEEP_ALIVE)
             .enable_all()
             .build()
             .expect("error while building the app's async runtime"),
