@@ -301,7 +301,8 @@ import { switchDebug } from "./lib/switchDebug";
 import { useInactiveProjectWorktrees } from "./state/inactiveProjectWorktrees";
 import { useDesktopSidebarPublisher } from "./lib/desktopSidebarSync";
 import type { LaneLifecycleState, LanePullRequestView, SidebarLaneLifecycle } from "./lib/sidebarPersistence";
-import { worktreeLifecycleIdentity } from "./lib/sidebarPersistence";
+import { worktreeLifecycleIdentity, type LaneOwner } from "./lib/sidebarPersistence";
+import { laneOwnerLookup } from "./lib/accountProjectIdentity";
 import {
   isTerminalTab,
   worktreeIdentity,
@@ -332,7 +333,7 @@ import { useMailUnreadCount } from "./mail/unreadStore";
 import { useMailShellMonitor } from "./mail/useMailShellMonitor";
 import { requestOpenMailEmail, type MailOpenTarget } from "./mail/shellTransport";
 import { MailOtpBanner } from "./components/MailOtpBanner";
-import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, useWorkspaceActivity, LANE_LIFECYCLE_UNDO_MS, pendingLaneLifecycleState, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceActivitySource, type WorkspaceActivityViews, type WorkspaceState } from "./state/workspaceStore";
+import { getCloseBatchTabIds, getTabById, getTabLayoutById, getTabSessionIds, hasNavigableSession, selectNotificationWorkspaceLabel, selectSessionActivity, selectWorktreeActivitySummaries, setLocalRecoveryPersistence, wakeLocalSessionRecovery, useWorkspaceStore, useWorkspaceActivity, LANE_LIFECYCLE_UNDO_MS, pendingLaneLifecycleState, renderedLaneOwners, type LaneLifecycleAction, type PendingLaneLifecycle, type WorkspaceActivitySource, type WorkspaceActivityViews, type WorkspaceState } from "./state/workspaceStore";
 import { useExternalSelector } from "./state/workspaceStateStore";
 import { activityStateOfGroup, backendSessionIdOf, groupOf, hostIdOf, isLocalHostId, LOCAL_HOST_ID, type AttentionBySessionId } from "./lib/attentionGroup";
 
@@ -753,11 +754,13 @@ function useLaneActionHandler(
   projectWorkspaceId: string,
   begin: (request: { worktreeKey: string; workspaceId: string; path: string; action: LaneLifecycleAction; until?: string | null }) => void,
   cancel: (worktreeKey: string) => void,
+  laneOwners: Readonly<Record<string, LaneOwner>> | undefined,
 ): (worktree: Worktree, action: LaneLifecycleAction) => void {
   return useCallback((worktree: Worktree, action: LaneLifecycleAction) => {
     if (!worktree.path) return;
     const identity = worktreeIdentity(worktree);
-    const { workspaceId, worktreeKey } = worktreeLifecycleIdentity(worktree, projectWorkspaceId);
+    // The key the sidebar rendered the row under, so the action lands on the row the owner clicked.
+    const { workspaceId, worktreeKey } = worktreeLifecycleIdentity(worktree, projectWorkspaceId, laneOwnerLookup(laneOwners));
     begin({ worktreeKey, workspaceId, path: worktree.path, action });
     // The row's own name, without the sidebar's label helper: App already binds a local
     // `worktreeLabel` (line ~783) and importing that name here would shadow it.
@@ -767,7 +770,7 @@ function useLaneActionHandler(
       duration: LANE_LIFECYCLE_UNDO_MS,
       action: { label: "Undo", onClick: () => cancel(worktreeKey) },
     });
-  }, [begin, cancel, projectWorkspaceId]);
+  }, [begin, cancel, laneOwners, projectWorkspaceId]);
 }
 
 const LANE_ACTION_LABELS: Record<LaneLifecycleAction, string> = {
@@ -1880,7 +1883,11 @@ function WorkspaceApp({
   const { laneOrder, laneLifecycles } = useLaneLifecycleModel(state.laneOrder, state.laneLifecycle, state.lanePinnedTabs, state.lanePullRequests, state.lanePending);
   const laneOrderRef = useRef(laneOrder);
   laneOrderRef.current = laneOrder;
-  const handleLaneAction = useLaneActionHandler(activeProject.workspaceId, beginLaneLifecycle, cancelLaneLifecycle);
+  // Rows are keyed by their owning machine only once the holder answered with key format 2.
+  const laneOwners = renderedLaneOwners(state);
+  const laneOwnersRef = useRef(laneOwners);
+  laneOwnersRef.current = laneOwners;
+  const handleLaneAction = useLaneActionHandler(activeProject.workspaceId, beginLaneLifecycle, cancelLaneLifecycle, laneOwners);
   useBrowserSessionHydration(state, activeProject.workspaceId);
 
   // WorkspaceApp renders on structural changes only, so the volatile fields of `state` can be
@@ -5058,6 +5065,7 @@ function WorkspaceApp({
         inactiveProjectWorktrees: inactiveProjectWorktreesRef.current,
         worktreeOrder: loadWorktreeOrder(),
         ...(laneOrderRef.current ? { laneOrder: laneOrderRef.current } : {}),
+        ...(laneOwnersRef.current ? { laneOwners: laneOwnersRef.current } : {}),
       });
       const target = ladder[index];
       switchDebug("worktree.shortcut.select", {
@@ -7339,6 +7347,7 @@ function WorkspaceApp({
               inactiveProjectWorktrees: inactiveProjectWorktreesRef.current,
               worktreeOrder: loadWorktreeOrder(),
               ...(laneOrderRef.current ? { laneOrder: laneOrderRef.current } : {}),
+              ...(laneOwnersRef.current ? { laneOwners: laneOwnersRef.current } : {}),
             }),
           };
         }}
@@ -7373,6 +7382,7 @@ function WorkspaceApp({
           inactiveProjectWorktrees,
           ...(laneOrder ? { laneOrder } : {}),
           ...(laneLifecycles ? { laneLifecycles } : {}),
+          ...(laneOwners ? { laneOwners } : {}),
         }}
       />
       <UnifiedAttentionView attention={unifiedAttention} projects={projects} activeWorkspaceId={activeProject.workspaceId}>
@@ -7428,6 +7438,7 @@ function WorkspaceApp({
               statuses={worktreeStatuses}
               {...(laneOrder ? { laneOrder } : {})}
               {...(laneLifecycles ? { laneLifecycles } : {})}
+              {...(laneOwners ? { laneOwners } : {})}
               onLaneAction={handleLaneAction}
               onRefreshLaneOrder={refreshLaneLifecycles}
               onSelectProject={handleExplicitSelectProject}

@@ -2,8 +2,9 @@ import type { ActivitySummary } from "../../lib/activity";
 import { workspaceName } from "../../lib/branchFilter";
 import { projectRootWorktree } from "../../lib/projectIdentity";
 import { groupProjects, type ProjectGroup } from "../../lib/projectGrouping";
-import type { LaneLifecycleState, LanePullRequestView, SidebarLaneLifecycle, WorktreeOrder } from "../../lib/sidebarPersistence";
-import { laneLifecycleKey, worktreeLifecycleIdentity } from "../../lib/sidebarPersistence";
+import type { LaneLifecycleState, LaneOwner, LaneOwnerOf, LanePullRequestView, SidebarLaneLifecycle, WorktreeOrder } from "../../lib/sidebarPersistence";
+import { worktreeLifecycleIdentity } from "../../lib/sidebarPersistence";
+import { groupMemberSections, groupSectionId, laneOwnerLookup } from "../../lib/accountProjectIdentity";
 import type { RegisteredProject } from "../../lib/tauri";
 import { worktreeIdentity, type AgentOutcome, type AgentState, type HostConnectivity, type Worktree } from "../../lib/types";
 import type { HostPlatform } from "../../lib/platform";
@@ -124,6 +125,12 @@ export type SidebarModelInput = SidebarRowsInput & {
   readonly laneOrder?: Readonly<Record<string, readonly string[]>>;
   /** Each row's server state and folded pin set, keyed by lifecycle key. */
   readonly laneLifecycles?: Readonly<Record<string, SidebarLaneLifecycle>>;
+  /**
+   * Each project's lane owner by viewer workspace id (`laneOwnersOf`), present only once the
+   * holder answered with key format 2. Rows are then keyed `<machineId>~<workspaceId>` and each
+   * group is ordered under `groupSectionId`; absent, every key and section id is the legacy one.
+   */
+  readonly laneOwners?: Readonly<Record<string, LaneOwner>>;
   readonly collapsedGroupIds: ReadonlySet<string>;
   readonly advancedFeatures: boolean;
   /** The owner's "Show worktrees in the sidebar" choice; builders without one list every row. */
@@ -135,8 +142,8 @@ export type SidebarModelInput = SidebarRowsInput & {
  * A worktree row's lifecycle key, from the same function the model uses, so the drag handler and
  * the builder cannot disagree about which row a key names.
  */
-export function worktreeLifecycleKey(row: Worktree, workspaceId: string): string {
-  return worktreeLifecycleIdentity(row, workspaceId).worktreeKey;
+export function worktreeLifecycleKey(row: Worktree, workspaceId: string, ownerOf?: LaneOwnerOf): string {
+  return worktreeLifecycleIdentity(row, workspaceId, ownerOf).worktreeKey;
 }
 
 function memberKind(project: RegisteredProject): SidebarMemberKind {
@@ -167,12 +174,12 @@ function machineKey(project: RegisteredProject, input: SidebarModelInput, sshToP
   return machineId ? `machine:${machineId}` : `paired:${pairedHostId}`;
 }
 
-function worktreeNode(groupId: string, row: Worktree, input: SidebarModelInput, label = worktreeLabel(row)): SidebarWorktreeNode {
+function worktreeNode(groupId: string, row: Worktree, input: SidebarModelInput, label = worktreeLabel(row), ownerOf?: LaneOwnerOf): SidebarWorktreeNode {
   const workspaceId = row.workspaceId ?? groupId;
   const identity = worktreeIdentity(row);
   // A managed worktree keys on the branch's own workspace id, so the key does not depend on which
   // project group happens to render the row; anything else keys on the row's workspace and path.
-  const lifecycleKey = worktreeLifecycleIdentity(row, groupId).worktreeKey;
+  const lifecycleKey = worktreeLifecycleIdentity(row, groupId, ownerOf).worktreeKey;
   const lifecycle = input.laneLifecycles?.[lifecycleKey];
   return {
     key: worktreeSortableId(groupId, row.path, row.workspaceId),
@@ -197,7 +204,7 @@ function statusNode(slot: ReturnType<typeof projectStatus>): SidebarStatus | nul
   return slot.title === undefined ? slot.status : { ...slot.status, title: slot.title };
 }
 
-function projectNode(group: ProjectGroup, rows: readonly Worktree[], input: SidebarModelInput): SidebarProjectNode {
+function projectNode(group: ProjectGroup, rows: readonly Worktree[], input: SidebarModelInput, ownerOf?: LaneOwnerOf): SidebarProjectNode {
   const project = group.primaryProject;
   const hostLabel = projectHostLabel(project, input);
   const target = project.target;
@@ -218,8 +225,8 @@ function projectNode(group: ProjectGroup, rows: readonly Worktree[], input: Side
   };
   // A lone SSH project is one root row named after the folder, never a managed slug.
   const worktrees = standalone
-    ? [{ ...placed(root, worktreeNode(group.groupId, root, input, workspaceName(root))), root: true }]
-    : rows.map((row) => placed(row, worktreeNode(group.groupId, row, input)));
+    ? [{ ...placed(root, worktreeNode(group.groupId, root, input, workspaceName(root), ownerOf)), root: true }]
+    : rows.map((row) => placed(row, worktreeNode(group.groupId, row, input, undefined, ownerOf)));
   return {
     groupId: group.groupId,
     label: projectDisplayLabel(project, hostLabel, groupHeaderShowsHost(group)),
@@ -239,44 +246,77 @@ function projectNode(group: ProjectGroup, rows: readonly Worktree[], input: Side
 
 const laneOrderRanks = new WeakMap<readonly string[], ReadonlyMap<string, number>>();
 
+function sectionRank(keys: readonly string[] | undefined): ReadonlyMap<string, number> | null {
+  if (!keys || keys.length === 0) return null;
+  const cached = laneOrderRanks.get(keys);
+  if (cached) return cached;
+  const rank = new Map(keys.map((key, index) => [key, index] as const));
+  laneOrderRanks.set(keys, rank);
+  return rank;
+}
+
+/**
+ * Where one sidebar group's server order lives. `section` is the one it is read from and written
+ * to (`groupSectionId`); `fallbackSections` are the group's other member sections in id order,
+ * which rank the rows the group section does not; `ownerOf` keys each row the way the hub stores
+ * it. Before key format 2 the section is the primary's plain id and there are no fallbacks.
+ */
+export type LaneOrderScope = {
+  readonly section: string;
+  readonly fallbackSections: readonly string[];
+  readonly ownerOf?: LaneOwnerOf;
+};
+
+/** One group's scope: machine-qualified when `ownerOf` is given, the legacy plain section otherwise. */
+export function laneOrderScope(
+  group: Pick<ProjectGroup, "primaryProject" | "memberProjects">,
+  ownerOf?: LaneOwnerOf,
+): LaneOrderScope {
+  const section = groupSectionId(group, ownerOf);
+  return {
+    section,
+    fallbackSections: groupMemberSections(group, ownerOf).filter((member) => member !== section),
+    ...(ownerOf ? { ownerOf } : {}),
+  };
+}
+
+// Ranks stay below this per section, so a group-section rank always sorts before a fallback one.
+const LANE_RANK_TIER = 2 ** 24;
+
 /**
  * One project's rows in the server's section order.
  *
- * The server owns the order, so a workspace it orders is ordered ONLY by it: `worktreeOrder`
- * (the pre-import `localStorage` copy) is not consulted again for that workspace, which is what
- * stops the two from fighting. Rows the server has no lifecycle for follow in the stable local
- * order `applyWorktreeOrder` already produced, so a fresh checkout appears at the end of the
- * section instead of in an arbitrary place.
+ * Rows ranked in the group's section come first, in that order; rows it does not rank are ranked
+ * by the group's other member sections, in section id order and then server position. Rows the
+ * server ranks nowhere keep the order `rows` arrived in (the stable local order
+ * `applyWorktreeOrder` produced), so a fresh checkout appears at the end instead of anywhere.
  */
 export function applyLaneOrder(
   rows: Worktree[],
   workspaceId: string,
   laneOrder: Readonly<Record<string, readonly string[]>> | undefined,
+  scope: LaneOrderScope = { section: workspaceId, fallbackSections: [] },
 ): Worktree[] {
-  const keys = laneOrder?.[workspaceId];
-  if (!keys || keys.length === 0 || rows.length < 2) return rows;
-  const cachedRank = laneOrderRanks.get(keys);
-  const rank = cachedRank ?? new Map(keys.map((key, index) => [key, index] as const));
-  if (!cachedRank) {
-    laneOrderRanks.set(keys, rank);
-  }
-  const rowKey = (row: Worktree) => {
-    const identity = worktreeIdentity(row);
-    return laneLifecycleKey({
-      workspaceId: identity?.wsId ?? (row.workspaceId ?? workspaceId),
-      path: row.path,
-      worktreeSlug: identity?.slug ?? null,
-    });
+  if (!laneOrder || rows.length < 2) return rows;
+  const ranks = [scope.section, ...scope.fallbackSections].map((section) => sectionRank(laneOrder[section]));
+  if (ranks.every((rank) => rank === null)) return rows;
+  const rowRank = (row: Worktree) => {
+    const key = worktreeLifecycleKey(row, workspaceId, scope.ownerOf);
+    for (let tier = 0; tier < ranks.length; tier += 1) {
+      const index = ranks[tier]?.get(key);
+      if (index !== undefined) return tier * LANE_RANK_TIER + index;
+    }
+    return Number.MAX_SAFE_INTEGER;
   };
+  const rowRanks = new Map(rows.map((row) => [row, rowRank(row)] as const));
   let previousRank = -1;
   let ordered = true;
   for (const row of rows) {
-    const value = rank.get(rowKey(row)) ?? Number.MAX_SAFE_INTEGER;
+    const value = rowRanks.get(row) ?? Number.MAX_SAFE_INTEGER;
     if (value < previousRank) ordered = false;
     previousRank = value;
   }
   if (ordered) return rows;
-  const rowRanks = new Map(rows.map((row) => [row, rank.get(rowKey(row)) ?? Number.MAX_SAFE_INTEGER] as const));
   return [...rows].sort((left, right) =>
     (rowRanks.get(left) ?? Number.MAX_SAFE_INTEGER) - (rowRanks.get(right) ?? Number.MAX_SAFE_INTEGER),
   );
@@ -284,9 +324,12 @@ export function applyLaneOrder(
 
 /**
  * One project group's rows in the order the sidebar renders them: the server lane order where it
- * has one for the workspace, otherwise the local drag order, with unordered rows in a stable
+ * has one for the group, otherwise the local drag order, with unordered rows in a stable
  * (workspace, path) order. Anything that numbers rows by position (Cmd+1..9) must use this, or
  * its numbers drift whenever a refresh returns rows in a different arrival order.
+ *
+ * Under a legacy scope a section the server orders does not consult the local copy at all, as
+ * before key format 2; under a qualified scope only rows the server ranks nowhere fall back to it.
  */
 export function orderSidebarRows(
   rows: readonly Worktree[],
@@ -294,12 +337,13 @@ export function orderSidebarRows(
   order: {
     readonly worktreeOrder?: WorktreeOrder;
     readonly laneOrder?: Readonly<Record<string, readonly string[]>>;
+    readonly scope?: LaneOrderScope;
   },
 ): Worktree[] {
-  const laneKeys = order.laneOrder?.[workspaceId];
+  const laneKeys = order.scope?.ownerOf ? undefined : order.laneOrder?.[order.scope?.section ?? workspaceId];
   const localOrder: WorktreeOrder = laneKeys && laneKeys.length > 0 ? {} : (order.worktreeOrder ?? {});
   const local = applyWorktreeOrder(new Map([[workspaceId, [...rows]]]), localOrder).get(workspaceId) ?? [];
-  return applyLaneOrder(local, workspaceId, order.laneOrder);
+  return applyLaneOrder(local, workspaceId, order.laneOrder, order.scope);
 }
 
 /** The sidebar as the desktop renders it: groups, order, labels, rows and static states. */
@@ -307,10 +351,11 @@ export function buildSidebarModel(input: SidebarModelInput): SidebarModel {
   const dedupedProjects = deduplicateSidebarProjects(input.projects, input.hosts, input.remoteState);
   const groups = groupProjects(dedupedProjects);
   const rowsByProject = applyWorktreeOrder(groupWorktreesByProject({ ...input, projects: dedupedProjects }), input.worktreeOrder);
+  const ownerOf = laneOwnerLookup(input.laneOwners);
   const projects = groups.map((group) => {
     const workspaceId = group.primaryProject.workspaceId;
     const rows = rowsByProject.get(workspaceId) ?? [];
-    return projectNode(group, applyLaneOrder(rows, workspaceId, input.laneOrder), input);
+    return projectNode(group, applyLaneOrder(rows, workspaceId, input.laneOrder, laneOrderScope(group, ownerOf)), input, ownerOf);
   });
   return {
     schemaVersion: 1,

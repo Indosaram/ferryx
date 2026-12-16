@@ -2,6 +2,7 @@ import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } fro
 import { getMigratedItem, PROJECTS_STORAGE_KEY } from "./storageKeys";
 import { getRemoteStatus, listCatalogProjects, pairedDesktopWorkspaceId, type RegisteredProject } from "./tauri";
 import { persistProjects } from "./appShellPersistence";
+import { qualifiedLaneWorkspaceId, type LaneOwner, type LaneOwnerOf } from "./sidebarPersistence";
 import { resolveSshHostToPairedHost } from "../components/sidebar/sidebarDedup";
 import type { SidebarHost } from "../components/sidebar/sidebarLabels";
 import { projectPairedHostId, sameRoot } from "../components/sidebar/sidebarModel";
@@ -78,10 +79,12 @@ function storedProjects(): RegisteredProject[] {
   }
 }
 
+// The IPC functions are read when called, not when this module loads, so a test double of
+// `./tauri` that leaves them out can still import every module that reaches this one.
 const defaultDependencies: AccountProjectIdentityDependencies = {
-  remoteStatus: getRemoteStatus,
-  pairedDesktopWorkspaceId,
-  catalogProjects: listCatalogProjects,
+  remoteStatus: async () => getRemoteStatus(),
+  pairedDesktopWorkspaceId: (hostId, remoteWorkspaceId) => pairedDesktopWorkspaceId(hostId, remoteWorkspaceId),
+  catalogProjects: () => listCatalogProjects(),
   async hostProjects(host) {
     const adapter = createPairedDaemonProjectAdapter({ hostId: host.hostId, generation: host.generation });
     await adapter.capabilities();
@@ -153,7 +156,7 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
     /** This machine's account machine id, read once; null until the machine identity exists. */
     selfMachineId(): Promise<string | null> {
       selfMachine ??= deps.remoteStatus().then(
-        (status) => status.machineId ?? null,
+        (status) => status?.machineId ?? null,
         () => null,
       ).then((machineId) => {
         if (!machineId) selfMachine = null;
@@ -267,3 +270,64 @@ export const selfMachineId = desktopIdentity.selfMachineId;
 export const accountProjectKey = desktopIdentity.accountProjectKey;
 export const projectFromAccountEntry = desktopIdentity.projectFromAccountEntry;
 export const subscribeAccountProjectIdentity = desktopIdentity.subscribe;
+
+/**
+ * The owner a project's lane rows are keyed by: the machine and that machine's own workspace id,
+ * from the same rule as `accountProjectKey`, so a row has one key on every viewer. Null keeps the
+ * legacy key: an SSH project, or a machine id that is unknown or not a valid account id.
+ */
+export function projectLaneOwner(project: RegisteredProject, self: string | null, remoteState: RemoteHostState): LaneOwner | null {
+  if (project.target?.kind === "ssh") return null;
+  const key = desktopIdentity.accountProjectKey(project, self, remoteState);
+  if (!key) return null;
+  const [machineId, workspaceId] = key.split("/");
+  return { machineId, workspaceId };
+}
+
+/** Every project's lane owner, by its viewer-side workspace id; projects with no owner are left out. */
+export function laneOwnersOf(
+  projects: readonly RegisteredProject[],
+  self: string | null,
+  remoteState: RemoteHostState,
+): Record<string, LaneOwner> {
+  const owners: Record<string, LaneOwner> = {};
+  for (const project of projects) {
+    const owner = projectLaneOwner(project, self, remoteState);
+    if (owner) owners[project.workspaceId] = owner;
+  }
+  return owners;
+}
+
+/** A lookup over `laneOwnersOf`; absent owners keep every key legacy. */
+export function laneOwnerLookup(owners: Readonly<Record<string, LaneOwner>> | undefined): LaneOwnerOf | undefined {
+  return owners ? (workspaceId) => owners[workspaceId] ?? null : undefined;
+}
+
+/**
+ * The section a sidebar group's lane order is read from and written to.
+ *
+ * A group can hold members of several machines and each viewer picks its own primary, so the
+ * section is the lexicographically smallest qualified `<machineId>~<workspaceId>` among the
+ * members that have an owner: the same on every viewer. With none (or no owners at all, an older
+ * hub) it is the primary's plain workspace id, as before key format 2.
+ */
+export function groupSectionId(
+  group: { readonly primaryProject: RegisteredProject; readonly memberProjects: readonly RegisteredProject[] },
+  ownerOf?: LaneOwnerOf,
+): string {
+  return groupMemberSections(group, ownerOf)[0] ?? group.primaryProject.workspaceId;
+}
+
+/** The group members' qualified sections in id order, the first of which is `groupSectionId`. */
+export function groupMemberSections(
+  group: { readonly memberProjects: readonly RegisteredProject[] },
+  ownerOf?: LaneOwnerOf,
+): string[] {
+  if (!ownerOf) return [];
+  const sections = new Set<string>();
+  for (const member of group.memberProjects) {
+    const owner = ownerOf(member.workspaceId);
+    if (owner) sections.add(qualifiedLaneWorkspaceId(owner.machineId, owner.workspaceId));
+  }
+  return [...sections].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+}
