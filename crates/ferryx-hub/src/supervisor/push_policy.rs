@@ -1765,5 +1765,3 @@ mod tests {
         assert_eq!(SESSION_PANEL_DEEP_LINK, "/?panel=session");
     }
 }
-
-[Showing lines 303-1693 of 1693; earlier output dropped]
