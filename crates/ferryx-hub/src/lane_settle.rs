@@ -605,6 +605,27 @@ mod tests {
         );
     }
 
+    /// The sweep reads keys back as stored: a machine-qualified row settles on its lane's merged
+    /// PR (found through the slug) exactly like a legacy one, and keeps its key and section.
+    #[tokio::test]
+    async fn a_machine_qualified_row_settles_on_its_merged_pull_request() {
+        let pool = crate::storage::memory().await.unwrap();
+        lane(&pool, "ledger", "/code/ledger").await;
+        let key = "w:mach-pro~ferryx/ledger";
+        lifecycle::reorder(&pool, "mach-pro~ferryx", &[key.to_owned()], ANCHOR)
+            .await
+            .unwrap();
+        pull_request::record(&pool, &pr("ledger", "merged"))
+            .await
+            .unwrap();
+        let report = sweep(&pool, &day(1)).await.unwrap();
+        assert_eq!(report.settled_pr_merged, 1);
+        let saved = stored(&pool, key).await;
+        assert_eq!(saved.state, "settled");
+        assert_eq!(saved.settle_reason.as_deref(), Some(REASON_PR_MERGED));
+        assert_eq!(saved.workspace_id, "mach-pro~ferryx");
+    }
+
     /// A row that already settled is terminal: the pass counts it and writes nothing, so the
     /// reason recorded by the first settle stands even when both triggers now point at the row.
     #[tokio::test]

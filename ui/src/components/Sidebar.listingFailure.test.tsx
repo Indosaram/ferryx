@@ -2,6 +2,7 @@ import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Sidebar } from "./Sidebar";
+import { ACCOUNT_PLACEHOLDER_REASONS } from "../lib/useAccountProjects";
 import { updateListingFailures, worktreeListingFailureStore } from "../state/worktreeListingFailures";
 
 const failureStore = {
@@ -39,5 +40,17 @@ describe("Sidebar worktree listing failure badge", () => {
 
     act(() => failureStore.set({}));
     expect(within(qa).queryByTestId("project-worktrees-unavailable")).not.toBeInTheDocument();
+  });
+
+  it("lists an account entry this desktop cannot open as an unavailable row named by its workspace id", () => {
+    const placeholder = { workspaceId: "account:m-a/site", repoRoot: "", gitRoot: null };
+    failureStore.set({ [placeholder.workspaceId]: ACCOUNT_PLACEHOLDER_REASONS.machineOffline });
+    render(<Sidebar projects={[projects[0], placeholder]} activeProjectId="default" worktrees={[]} agents={[]} activePath=""
+      onSelectWorktree={vi.fn()} onCreateWorktree={vi.fn()} onOpenCommandPalette={vi.fn()} />);
+
+    expect(within(screen.getByRole("button", { name: "site" })).getByTestId("project-worktrees-unavailable")).toHaveAttribute(
+      "title",
+      `Couldn't load worktrees: ${ACCOUNT_PLACEHOLDER_REASONS.machineOffline}`,
+    );
   });
 });

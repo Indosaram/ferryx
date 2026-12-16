@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 
+import { getAccountSidebarView, useAccountSidebarDocument } from "./accountSidebarView";
 import {
   GENERAL_SETTINGS_STORAGE_KEY,
   SIDEBAR_OPEN_STORAGE_KEY,
@@ -157,6 +158,8 @@ export function saveSidebarShowWorktrees(show: boolean, storage: Storage | null 
   } catch (error) {
     console.warn("Failed to persist sidebar worktree visibility", error);
   }
+  // The owner's choice follows the account while its sidebar document is the source.
+  getAccountSidebarView()?.apply({ type: "setShowWorktrees", value: show });
   if (typeof window !== "undefined") window.dispatchEvent(new Event(SIDEBAR_SHOW_WORKTREES_EVENT));
   return show;
 }
@@ -173,9 +176,13 @@ function subscribeSidebarShowWorktrees(listener: () => void): () => void {
   };
 }
 
-/** Live value: toggling it in Settings shows or hides worktrees without a reload. */
+/**
+ * Live value: toggling it in Settings shows or hides worktrees without a reload. The account
+ * document's value, once one machine chose it, wins over this desktop's own.
+ */
 export function useSidebarShowWorktrees(): boolean {
-  return useSyncExternalStore(subscribeSidebarShowWorktrees, () => loadSidebarShowWorktrees(), () => false);
+  const local = useSyncExternalStore(subscribeSidebarShowWorktrees, () => loadSidebarShowWorktrees(), () => false);
+  return useAccountSidebarDocument().document?.showWorktrees ?? local;
 }
 
 export function useGeneralSettings() {

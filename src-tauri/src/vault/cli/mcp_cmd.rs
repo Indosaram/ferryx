@@ -100,7 +100,10 @@ fn handle_install(agent: &str, ctx: &mut McpCmdContext<'_>, json: bool) -> i32 {
         Err(error) => return write_register_error(ctx.stderr, &error),
     };
     match mcp_register::install(parsed, ctx.home_override, ctx.cli_runner) {
-        Ok(outcome) => finish_write(write_install(ctx.stdout, &outcome, json)),
+        Ok(outcome) => match record_opt_out(ctx.home_override, parsed, false) {
+            Ok(()) => finish_write(write_install(ctx.stdout, &outcome, json)),
+            Err(error) => write_register_error(ctx.stderr, &error),
+        },
         Err(error) => write_register_error(ctx.stderr, &error),
     }
 }
@@ -111,15 +114,21 @@ fn handle_uninstall_agent(agent: &str, ctx: &mut McpCmdContext<'_>, json: bool) 
         Err(error) => return write_register_error(ctx.stderr, &error),
     };
     match mcp_register::uninstall(parsed, ctx.home_override) {
-        Ok(outcome) => finish_write(write_uninstall(ctx.stdout, &outcome, json)),
+        Ok(outcome) => match record_opt_out(ctx.home_override, parsed, true) {
+            Ok(()) => finish_write(write_uninstall(ctx.stdout, &outcome, json)),
+            Err(error) => write_register_error(ctx.stderr, &error),
+        },
         Err(error) => write_register_error(ctx.stderr, &error),
     }
 }
 
 fn handle_uninstall_all(ctx: &mut McpCmdContext<'_>, json: bool) -> i32 {
     let outcome = mcp_register::uninstall_all(ctx.home_override);
+    let opt_out = McpAgent::ALL
+        .iter()
+        .try_for_each(|&agent| record_opt_out(ctx.home_override, agent, true));
     let written = write_uninstall_all(ctx.stdout, &outcome.outcomes, json);
-    match outcome.error {
+    match outcome.error.or_else(|| opt_out.err()) {
         None => finish_write(written),
         Some(error) => {
             if let Err(io_err) = written {
@@ -224,6 +233,16 @@ fn write_register_error(err: &mut dyn Write, error: &McpRegisterError) -> i32 {
         | McpRegisterError::CliFailed { .. }
         | McpRegisterError::Io { .. } => EXIT_FAILED,
     }
+}
+
+/// A CLI `install` opts the agent back into automatic registration and an `uninstall` opts it out,
+/// exactly like the settings toggle, so the broker never re-adds an entry the user just removed.
+fn record_opt_out(
+    home_override: Option<&Path>,
+    agent: McpAgent,
+    opted_out: bool,
+) -> Result<(), McpRegisterError> {
+    mcp_register::set_opted_out(&mcp_register::opt_out_path(home_override), agent, opted_out)
 }
 
 const fn state_label(state: RegistrationState) -> &'static str {

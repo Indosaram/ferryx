@@ -1,24 +1,23 @@
-import { useEffect, useState } from "react";
-import { Fingerprint, ShieldAlert } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { RefreshCw, ShieldAlert } from "lucide-react";
 
-import { AlertText, MicroButton } from "../primitives";
+import { AlertText, MicroButton, SubsectionHeading } from "../primitives";
 import {
-  approveVaultDeviceJoin,
   extractVaultError,
-  formatSasCode,
-  listVaultDeviceJoins,
+  getVaultSyncStatus,
   listVaultDevices,
   removeVaultDevice,
+  syncVaultNow,
   type VaultDevice,
-  type VaultDeviceJoin,
+  type VaultSyncHost,
 } from "../../../lib/vault";
 
-/** Paired devices plus pending joins. A join is never approved before both codes match. */
+/** How often the sync block re-reads host state while the section is open. */
+const SYNC_REFRESH_MS = 10_000;
+
+/** Paired devices plus the automatic sync state of each paired machine. */
 export function VaultDevicesSection() {
   const [devices, setDevices] = useState<VaultDevice[]>([]);
-  const [joins, setJoins] = useState<VaultDeviceJoin[]>([]);
-  const [sasConfirmed, setSasConfirmed] = useState<Record<string, boolean>>({});
-  const [typedSas, setTypedSas] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -26,10 +25,9 @@ export function VaultDevicesSection() {
   const load = () => {
     setError(null);
     setLoaded(false);
-    void Promise.all([listVaultDevices(), listVaultDeviceJoins()]).then(
-      ([nextDevices, nextJoins]) => {
-        setDevices(nextDevices);
-        setJoins(nextJoins);
+    void listVaultDevices().then(
+      (next) => {
+        setDevices(next);
         setLoaded(true);
       },
       (failure: unknown) => setError(describe(failure)),
@@ -38,11 +36,10 @@ export function VaultDevicesSection() {
 
   useEffect(() => {
     let cancelled = false;
-    void Promise.all([listVaultDevices(), listVaultDeviceJoins()]).then(
-      ([nextDevices, nextJoins]) => {
+    void listVaultDevices().then(
+      (next) => {
         if (cancelled) return;
-        setDevices(nextDevices);
-        setJoins(nextJoins);
+        setDevices(next);
         setLoaded(true);
       },
       (failure: unknown) => {
@@ -53,18 +50,6 @@ export function VaultDevicesSection() {
       cancelled = true;
     };
   }, []);
-
-  const approveJoin = (deviceId: string) => {
-    const sasCode = typedSas[deviceId] ?? "";
-    setError(null);
-    void approveVaultDeviceJoin(deviceId, sasCode).then(
-      (device) => {
-        setJoins((prev) => prev.filter((item) => item.deviceId !== deviceId));
-        setDevices((prev) => [...prev.filter((item) => item.deviceId !== device.deviceId), device]);
-      },
-      (failure: unknown) => setError(describe(failure)),
-    );
-  };
 
   const remove = (deviceId: string) => {
     setError(null);
@@ -84,125 +69,212 @@ export function VaultDevicesSection() {
   };
 
   return (
-    <div className="space-y-3">
-      {!loaded ? (
-        <div data-testid="vault-devices-unloaded" className="flex items-start gap-2 text-[11px] text-destructive">
-          <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
-          <div className="min-w-0">
-            {error ? <AlertText className="break-words">{error}</AlertText> : <p>Reading paired devices...</p>}
-            {error ? (
-              <MicroButton
-                type="button"
-                variant="outline"
-                onClick={load}
-                data-testid="vault-devices-retry"
-                className="mt-1"
-              >
-                Try again
-              </MicroButton>
-            ) : null}
-          </div>
-        </div>
-      ) : null}
+    <div className="space-y-5">
+      <VaultSyncBlock />
 
-      {joins.length > 0 ? (
-        <div className="space-y-2" data-testid="vault-device-joins">
-          {joins.map((join) => (
-            <div key={join.deviceId} className="rounded-md border border-border p-2 text-[11px]">
-              <p className="flex items-center gap-1.5 font-medium">
-                <Fingerprint className="size-3.5" aria-hidden />
-                {join.name ?? join.deviceId} wants to join this vault
-              </p>
-              <p className="mt-1 text-muted-foreground">Confirm the same code appears on both screens:</p>
-              <p data-testid="vault-sas-code" className="mt-0.5 font-mono text-[13px] tabular-nums">
-                {formatSasCode(join.sasCode)}
-              </p>
-              <label className="mt-1.5 block">
-                <span className="text-muted-foreground">Code shown on the other device</span>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  autoComplete="off"
-                  value={typedSas[join.deviceId] ?? ""}
-                  onChange={(event) =>
-                    setTypedSas((prev) => ({ ...prev, [join.deviceId]: event.target.value }))
-                  }
-                  placeholder="123-456"
-                  data-testid="vault-sas-typed"
-                  className="mt-0.5 w-24 rounded border border-border px-2 py-1 font-mono text-[12px] tabular-nums"
-                />
-              </label>
-              <label className="mt-1.5 flex items-start gap-2">
-                <input
-                  type="checkbox"
-                  checked={sasConfirmed[join.deviceId] === true}
-                  onChange={(event) =>
-                    setSasConfirmed((prev) => ({ ...prev, [join.deviceId]: event.target.checked }))
-                  }
-                  data-testid="vault-sas-confirm"
-                  className="mt-0.5"
-                />
-                <span>Codes match on both screens</span>
-              </label>
-              <div className="mt-2 flex justify-end">
-                <MicroButton
-                  type="button"
-                  disabled={
-                    sasConfirmed[join.deviceId] !== true ||
-                    !(typedSas[join.deviceId] ?? "").trim()
-                  }
-                  onClick={() => approveJoin(join.deviceId)}
-                  data-testid="vault-join-approve"
-                  className="px-3"
-                >
-                  Approve device
-                </MicroButton>
-              </div>
-            </div>
-          ))}
-        </div>
-      ) : null}
-
-      {loaded ? (
-        <div className="divide-y divide-border/40 border-t border-border">
-          {devices.length === 0 ? (
-            <p data-testid="vault-devices-empty" className="py-3 text-center text-[11px] text-muted-foreground">
-              No other devices paired.
-            </p>
-          ) : (
-            devices.map((device) => (
-              <div key={device.deviceId} data-testid="vault-device-row" className="flex items-center gap-2 py-2 text-[11px]">
-                <div className="min-w-0 flex-1">
-                  <div className="truncate font-medium">{device.name ?? device.deviceId}</div>
-                  <div className="truncate font-mono text-muted-foreground">{device.deviceId}</div>
-                </div>
+      <div className="space-y-3">
+        <SubsectionHeading>Paired devices</SubsectionHeading>
+        {!loaded ? (
+          <div data-testid="vault-devices-unloaded" className="flex items-start gap-2 text-[11px] text-destructive">
+            <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+            <div className="min-w-0">
+              {error ? <AlertText className="break-words">{error}</AlertText> : <p>Reading paired devices...</p>}
+              {error ? (
                 <MicroButton
                   type="button"
                   variant="outline"
-                  onClick={() => remove(device.deviceId)}
-                  data-testid="vault-device-remove"
+                  onClick={load}
+                  data-testid="vault-devices-retry"
+                  className="mt-1"
                 >
-                  Remove
+                  Try again
                 </MicroButton>
-              </div>
-            ))
-          )}
-        </div>
-      ) : null}
+              ) : null}
+            </div>
+          </div>
+        ) : null}
 
-      {note ? (
-        <p role="status" data-testid="vault-device-note" className="text-[11px] text-muted-foreground">
-          {note}
-        </p>
-      ) : null}
-      {loaded && error ? (
-        <AlertText className="flex items-start gap-1.5">
-          <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
-          {error}
-        </AlertText>
-      ) : null}
+        {loaded ? (
+          <div className="divide-y divide-border/40 border-t border-border">
+            {devices.length === 0 ? (
+              <p data-testid="vault-devices-empty" className="py-3 text-center text-[11px] text-muted-foreground">
+                No other devices paired.
+              </p>
+            ) : (
+              devices.map((device) => (
+                <div key={device.deviceId} data-testid="vault-device-row" className="flex items-center gap-2 py-2 text-[11px]">
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate font-medium">{device.name ?? device.deviceId}</div>
+                    <div className="truncate font-mono text-muted-foreground">{device.deviceId}</div>
+                  </div>
+                  <MicroButton
+                    type="button"
+                    variant="outline"
+                    onClick={() => remove(device.deviceId)}
+                    data-testid="vault-device-remove"
+                  >
+                    Remove
+                  </MicroButton>
+                </div>
+              ))
+            )}
+          </div>
+        ) : null}
+
+        {note ? (
+          <p role="status" data-testid="vault-device-note" className="text-[11px] text-muted-foreground">
+            {note}
+          </p>
+        ) : null}
+        {loaded && error ? (
+          <AlertText className="flex items-start gap-1.5">
+            <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+            {error}
+          </AlertText>
+        ) : null}
+      </div>
     </div>
   );
+}
+
+/** One row per paired machine with its automatic-sync state. */
+function VaultSyncBlock() {
+  const [hosts, setHosts] = useState<VaultSyncHost[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const visible = useVisibleDocument();
+
+  const read = useCallback(() => {
+    void getVaultSyncStatus().then(
+      (status) => {
+        setHosts(status.hosts);
+        setError(null);
+      },
+      (failure: unknown) => setError(describe(failure)),
+    );
+  }, []);
+
+  useEffect(() => {
+    read();
+  }, [read]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const timer = window.setInterval(read, SYNC_REFRESH_MS);
+    return () => window.clearInterval(timer);
+  }, [read, visible]);
+
+  const syncNow = () => {
+    setBusy(true);
+    setError(null);
+    void syncVaultNow()
+      .then(read, (failure: unknown) => setError(describe(failure)))
+      .finally(() => setBusy(false));
+  };
+
+  return (
+    <div className="space-y-2" data-testid="vault-sync-block">
+      <div className="flex items-center justify-between gap-2">
+        <SubsectionHeading>Sync</SubsectionHeading>
+        <MicroButton
+          type="button"
+          variant="outline"
+          disabled={busy}
+          onClick={syncNow}
+          data-testid="vault-sync-now"
+          className="gap-1"
+        >
+          <RefreshCw className="size-3" aria-hidden />
+          Sync now
+        </MicroButton>
+      </div>
+
+      {hosts === null ? (
+        <p data-testid="vault-sync-loading" className="py-2 text-[11px] text-muted-foreground">
+          Reading sync state...
+        </p>
+      ) : hosts.length === 0 ? (
+        <p data-testid="vault-sync-empty" className="py-2 text-[11px] text-muted-foreground">
+          No paired machines. Pair a machine in Settings &gt; Remote and its vault joins automatically.
+        </p>
+      ) : (
+        <div className="divide-y divide-border/40 border-t border-border">
+          {hosts.map((host) => {
+            const state = describeSyncHost(host);
+            return (
+              <div
+                key={host.hostId}
+                data-testid="vault-sync-host"
+                data-state={state.kind}
+                className="flex items-center gap-2 py-2 text-[11px]"
+              >
+                <div className="min-w-0 flex-1 truncate font-medium">{host.displayLabel}</div>
+                <div
+                  data-testid="vault-sync-host-state"
+                  className={`max-w-[55%] shrink-0 text-right ${state.kind === "error" ? "text-destructive" : "text-muted-foreground"}`}
+                >
+                  {state.text}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {error ? <AlertText>{error}</AlertText> : null}
+    </div>
+  );
+}
+
+type SyncHostState = { kind: "synced" | "enrolling" | "offline" | "pending" | "error"; text: string };
+
+/** What one host's row says. A recorded failure outranks reachability: it is what the owner has to act on. */
+function describeSyncHost(host: VaultSyncHost): SyncHostState {
+  if (host.lastError) return { kind: "error", text: describeSyncErrorCode(host.lastError) };
+  if (!host.online) return { kind: "offline", text: "Offline" };
+  if (!host.enrolled) return { kind: "enrolling", text: "Enrolling..." };
+  if (host.lastSyncAt === null) return { kind: "pending", text: "Waiting for first sync" };
+  return { kind: "synced", text: `Synced ${relativeTime(host.lastSyncAt)}` };
+}
+
+/**
+ * Sync failures are codes, not prose. The two the daemon names itself get plain words; anything
+ * else is shown as the code so an unexpected failure stays reportable.
+ */
+function describeSyncErrorCode(code: string): string {
+  switch (code) {
+    case "DEVICE_REMOVED":
+      return "Sync stopped: this vault removed that machine's device.";
+    case "HOST_VAULT_CHANGED":
+      return "Sync stopped: that machine has a different vault now.";
+    default:
+      return code;
+  }
+}
+
+/** `just now`, `4m ago`, `2h ago`, `3d ago` for a millisecond timestamp. */
+function relativeTime(atMs: number, now = Date.now()): string {
+  const seconds = Math.max(0, Math.round((now - atMs) / 1000));
+  if (seconds < 45) return "just now";
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  return `${Math.round(hours / 24)}d ago`;
+}
+
+/** True while the document is visible; the sync poll is suspended otherwise. */
+function useVisibleDocument(): boolean {
+  const [visible, setVisible] = useState(() =>
+    typeof document === "undefined" ? true : document.visibilityState !== "hidden",
+  );
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onChange = () => setVisible(document.visibilityState !== "hidden");
+    document.addEventListener("visibilitychange", onChange);
+    return () => document.removeEventListener("visibilitychange", onChange);
+  }, []);
+  return visible;
 }
 
 function describe(failure: unknown): string {

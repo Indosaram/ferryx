@@ -177,8 +177,49 @@ export interface TunnelTransport {
   readonly isClosed?: boolean;
 }
 
+/** What a tunnel carrier reports to the Noise layer above it. */
+export interface TunnelCarrierEvents {
+  open(): void;
+  message(data: ArrayBuffer | string): void;
+  error(detail: string): void;
+  close(event: TunnelCloseEvent): void;
+}
+
+/**
+ * The message carrier under the Noise and framing layers (D1.6): the relay WebSocket, or a WebRTC
+ * DataChannel to the host. Both deliver binary messages in order, and the encrypted byte stream
+ * above never depends on where one message ends.
+ */
+export interface TunnelCarrier {
+  /** Installs the tunnel's handlers. Called once, right after the carrier is created. */
+  listen(events: TunnelCarrierEvents): void;
+  send(frame: Uint8Array): void;
+  close(): void;
+  /** Resolves once the carrier can take more bytes. A WebSocket buffers without limit and has none. */
+  drain?(): Promise<void>;
+}
+
+/** Today's relay carrier: the browser WebSocket, with every frame sent exactly as before. */
+export function webSocketCarrier(socketUrl: string): TunnelCarrier {
+  const ws = new WebSocket(socketUrl);
+  ws.binaryType = "arraybuffer";
+  return {
+    listen(events) {
+      ws.onopen = () => events.open();
+      ws.onmessage = (event) => events.message(event.data);
+      ws.onerror = (event) => events.error(String(event));
+      ws.onclose = (event: TunnelCloseEvent) => events.close(event);
+    },
+    send: (frame) => ws.send(frame),
+    close: () => ws.close(),
+  };
+}
+
 export interface OpenAccountTunnelOpts {
-  socketUrl: string;
+  /** The relay attach socket; required unless `carrier` supplies another carrier. */
+  socketUrl?: string;
+  /** Opens the carrier the attach handshake runs on; defaults to a WebSocket to `socketUrl`. */
+  carrier?: () => TunnelCarrier;
   machineId: string;
   enrollmentEpoch: string;
   machineAttachPublicKey: string;
@@ -1175,7 +1216,7 @@ function createTunnelWebSocketInstance(
 export async function openAccountTunnel(
   opts: OpenAccountTunnelOpts,
 ): Promise<{ transport: TunnelTransport; stream?: TunnelByteStream; close(): void }> {
-  if (!opts.socketUrl) {
+  if (!opts.socketUrl && !opts.carrier) {
     throw new Error("MISSING_SOCKET_URL: socketUrl is required");
   }
   if (!opts.machineId) {
@@ -1217,8 +1258,7 @@ export async function openAccountTunnel(
 
   const initiator = createNoiseInitiator(primitives, config);
 
-  const ws = new WebSocket(opts.socketUrl);
-  ws.binaryType = "arraybuffer";
+  const ws = opts.carrier ? opts.carrier() : webSocketCarrier(opts.socketUrl!);
 
   const HANDSHAKE_TIMEOUT_MS = 10000;
 
@@ -1298,7 +1338,7 @@ export async function openAccountTunnel(
       }
     }, HANDSHAKE_TIMEOUT_MS);
 
-    ws.onopen = async () => {
+    const onOpen = async () => {
       try {
         const msg1 = await initiator.createHandshakeMessage1();
         const frame1 = encodeFrame(msg1);
@@ -1310,38 +1350,38 @@ export async function openAccountTunnel(
       }
     };
 
-    ws.onmessage = (event) => {
+    const onMessage = (data: ArrayBuffer | string) => {
       if (handshakeComplete) {
-        if (typeof event.data === "string") {
+        if (typeof data === "string") {
           enqueueIncoming(() => {
             throw new Error("NON_BINARY_MESSAGE: received non-binary WebSocket message");
           });
           return;
         }
-        const bytes = toCleanBytes(new Uint8Array(event.data as ArrayBuffer));
+        const bytes = toCleanBytes(new Uint8Array(data));
         enqueueIncoming(() => handleIncomingEncryptedBytes(bytes));
         return;
       }
-      enqueueIncoming(() => handleHandshakeMessage(event));
+      enqueueIncoming(() => handleHandshakeMessage(data));
     };
 
-    const handleHandshakeMessage = async (event: MessageEvent) => {
+    const handleHandshakeMessage = async (data: ArrayBuffer | string) => {
       if (handshakeComplete) {
         // A message queued behind message 2 is ordinary transport data.
-        if (typeof event.data === "string") {
+        if (typeof data === "string") {
           throw new Error("NON_BINARY_MESSAGE: received non-binary WebSocket message");
         }
-        await handleIncomingEncryptedBytes(toCleanBytes(new Uint8Array(event.data as ArrayBuffer)));
+        await handleIncomingEncryptedBytes(toCleanBytes(new Uint8Array(data)));
         return;
       }
-      if (typeof event.data === "string") {
+      if (typeof data === "string") {
         if (timeoutId) clearTimeout(timeoutId);
         ws.close();
         reject(new Error("NON_BINARY_MESSAGE: received non-binary WebSocket message during handshake"));
         return;
       }
 
-      const raw = toCleanBytes(new Uint8Array(event.data as ArrayBuffer));
+      const raw = toCleanBytes(new Uint8Array(data));
 
       rxBuffer = concatBytes(rxBuffer, raw);
       try {
@@ -1375,8 +1415,8 @@ export async function openAccountTunnel(
       }
     };
 
-    ws.onerror = (event) => {
-      const err = new Error(`WEBSOCKET_ERROR: ${String(event)}`);
+    const onError = (detail: string) => {
+      const err = new Error(`WEBSOCKET_ERROR: ${detail}`);
       if (!handshakeComplete) {
         if (timeoutId) clearTimeout(timeoutId);
         socketError = err;
@@ -1386,7 +1426,7 @@ export async function openAccountTunnel(
       enqueueIncoming(() => failTerminal(err));
     };
 
-    ws.onclose = (event: TunnelCloseEvent) => {
+    const onClose = (event: TunnelCloseEvent) => {
       if (!handshakeComplete) {
         if (timeoutId) clearTimeout(timeoutId);
         isClosed = true;
@@ -1400,6 +1440,8 @@ export async function openAccountTunnel(
       }
       enqueueIncoming(() => failTerminal(null));
     };
+
+    ws.listen({ open: onOpen, message: onMessage, error: onError, close: onClose });
   });
 
   const tunnelByteStream: TunnelByteStream = {
@@ -1421,6 +1463,7 @@ export async function openAccountTunnel(
         const ciphertext = await initiator.encrypt(chunk);
         const frame = encodeFrame(ciphertext);
         ws.send(frame);
+        if (ws.drain) await ws.drain();
       }
     },
 

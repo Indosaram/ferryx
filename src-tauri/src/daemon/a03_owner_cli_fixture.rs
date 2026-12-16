@@ -255,6 +255,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::daemon::protocol::LIST_SESSION_SUMMARIES_CAPABILITY);
     capabilities.push(crate::daemon::protocol::HANDSHAKE_FULL_CAPABILITIES_V1);
     capabilities.push(crate::daemon::protocol::LOCAL_SPLIT_LIFECYCLE_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY);
     capabilities.push(crate::daemon::control::CONTROL_CAPABILITY);
     capabilities
 }
@@ -379,6 +380,7 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
             let mut capabilities = vec!["directoryBrowseV1", "machineWorkspaceV1", "managedWorktreesV1", "pairedPasteUploadV1", "pairedPasteUploadV2", "pairedFileReadV1", "pairedFileWriteV1", "vaultSyncV1", "pairedFileListV1", "pairedFileMkdirV1", "layoutSyncV1"];
             capabilities.push(crate::remote::repo_discovery::REPO_DISCOVERY_CAPABILITY);
             capabilities.push(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
+            capabilities.push(crate::ipc::worktree::COMMIT_STAGE_ALL_CAPABILITY);
             if machine_terminal_ready { capabilities.push("terminalCreateV1"); capabilities.push("terminalStreamV1"); capabilities.push(crate::remote::machine_protocol::EXTERNAL_WORKTREE_SPAWN_CAPABILITY); capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1); capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1); capabilities.push(crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY); }
             // DAG streaming is advertised whenever the catalog that resolves remote
             // roots is readable, independent of terminal readiness.

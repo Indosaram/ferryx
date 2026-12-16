@@ -6,6 +6,7 @@ import { isLaneLifecycleModel } from "../lib/sidebarPersistence";
 import type { RegisteredProject } from "../lib/tauri";
 import type { AgentState, Worktree } from "../lib/types";
 import { AGENT_STATES, PUBLISHED_ATTENTION_ROWS_CAP } from "../components/sidebar/sidebarSessionSignals";
+import { isSidebarSyncStatus } from "../components/sidebar/sidebarSyncStatus";
 import type { SupervisorFetch, SupervisorHttpResponse } from "./remoteSupervisor";
 import { applyLaneLifecycleModel } from "./supervisorPanel/panelModel";
 
@@ -151,6 +152,7 @@ function isSidebarModel(value: unknown): value is SidebarModel {
     (m.source === "desktop" || m.source === "inventory") && isStringList(m.collapsedGroupIds) &&
     typeof m.advancedFeatures === "boolean" && (m.emptyState === null || m.emptyState === "noProjects") &&
     (m.showWorktrees === undefined || typeof m.showWorktrees === "boolean") &&
+    (m.syncStatus === undefined || isSidebarSyncStatus(m.syncStatus)) &&
     Array.isArray(m.projects) && m.projects.every(isProjectNode) &&
     // Optional: snapshots from desktops older than this field still parse.
     (m.signals === undefined || isSessionSignals(m.signals));

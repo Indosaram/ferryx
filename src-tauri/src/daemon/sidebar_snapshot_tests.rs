@@ -897,3 +897,65 @@ async fn sidebar_open_does_not_wait_for_stalled_close_persistence() {
     .unwrap();
     close(fixture).await;
 }
+
+#[tokio::test]
+async fn list_catalog_projects_returns_every_catalog_workspace_with_its_root() {
+    let fixture = fixture().await;
+    let base = fixture.root.path().join("repos");
+    let roots = crate::ipc::run_blocking(move || {
+        let mut roots = Vec::new();
+        for name in ["alpha", "beta"] {
+            let dir = base.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            roots.push((name.to_string(), std::fs::canonicalize(&dir).unwrap()));
+        }
+        Ok(roots)
+    })
+    .await
+    .unwrap();
+    for (workspace_id, root) in &roots {
+        let response = exchange(
+            &fixture.server,
+            &DaemonRequest::RegisterWorkspace {
+                workspace_id: workspace_id.clone(),
+                repo_root: root.to_string_lossy().into_owned(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(response, DaemonResponse::RegisterWorkspaceOk),
+            "{response:?}"
+        );
+    }
+    let projects = match exchange(&fixture.server, &DaemonRequest::ListCatalogProjects).await {
+        DaemonResponse::CatalogProjectsOk { projects } => projects,
+        other => panic!("expected the catalog listing, got {other:?}"),
+    };
+    let service = Arc::clone(
+        &fixture
+            .server
+            .remote_state()
+            .machine_services
+            .as_ref()
+            .unwrap()
+            .workspaces,
+    );
+    let catalog = service.catalog().unwrap();
+    assert_eq!(projects.len(), catalog.workspaces.len());
+    for project in &projects {
+        let row = &catalog.workspaces[&project.workspace_id];
+        assert_eq!(project.repo_root, row.repo_root);
+    }
+    for (workspace_id, repo_root) in roots {
+        let expected = crate::remote::workspace_catalog::CatalogProject {
+            workspace_id,
+            repo_root,
+        };
+        assert!(projects.contains(&expected), "{projects:?}");
+    }
+    let wire = serde_json::to_value(&projects[0]).unwrap();
+    assert!(wire["workspaceId"].is_string(), "{wire}");
+    assert!(wire["repoRoot"].is_string(), "{wire}");
+    drop(service);
+    close(fixture).await;
+}

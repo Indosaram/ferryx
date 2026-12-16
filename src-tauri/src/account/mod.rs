@@ -10,6 +10,7 @@ pub mod offer_sink;
 pub mod origin;
 pub mod peer_record;
 pub mod service;
+pub mod sidebar_doc;
 pub mod store;
 pub mod supervisor_lease;
 

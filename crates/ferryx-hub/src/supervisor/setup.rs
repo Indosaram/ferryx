@@ -31,6 +31,11 @@ pub const MHC_INSTALL_FAILED: &str = "MHC_INSTALL_FAILED";
 /// Longest owner principal ([`super::provision_identity`] refuses longer ones).
 const MAX_PRINCIPAL_CHARS: usize = 256;
 
+/// Prefix of the owner principal setup creates when it does not know the Slack owner
+/// (`local:<OS account>`); [`super::rekey_local_owner`] moves such an identity to the Slack
+/// owner once the hub knows him.
+pub const LOCAL_OWNER_PREFIX: &str = "local:";
+
 /// How far back the recorded engine calls are read, and how many of the newest count.
 const CALL_WINDOW_MINUTES: i64 = 30;
 const CALL_WINDOW_CALLS: i64 = 20;
@@ -673,26 +678,36 @@ fn principal_part(text: Option<&str>) -> Option<String> {
     (!cleaned.is_empty()).then(|| cleaned.to_owned())
 }
 
-/// The owner principal setup creates: the Slack owner `slack:<team>:<user>` when both are
-/// known (the principal the Slack adapter authenticates), else `local:<account>`. The result
-/// always passes the identity rules: no surrounding whitespace or control characters, at most
-/// 256 characters, never empty.
-pub fn default_owner_principal(
-    slack_team: Option<&str>,
-    slack_user: Option<&str>,
-    local_account: &str,
-) -> String {
-    let principal = match (principal_part(slack_team), principal_part(slack_user)) {
-        (Some(team), Some(user)) => format!("slack:{team}:{user}"),
-        _ => format!(
-            "local:{}",
-            principal_part(Some(local_account)).unwrap_or_else(|| "owner".to_owned())
-        ),
-    };
+/// `principal` cut to the identity length limit, without trailing whitespace.
+fn bounded_principal(principal: String) -> String {
     principal
         .chars()
         .take(MAX_PRINCIPAL_CHARS)
         .collect::<String>()
         .trim_end()
         .to_owned()
+}
+
+/// The Slack owner principal `slack:<team>:<user>` (the principal the Slack adapter
+/// authenticates) when both halves are known, else `None`. Bounded like
+/// [`default_owner_principal`].
+pub fn slack_owner_principal(slack_team: Option<&str>, slack_user: Option<&str>) -> Option<String> {
+    let (team, user) = (principal_part(slack_team)?, principal_part(slack_user)?);
+    Some(bounded_principal(format!("slack:{team}:{user}")))
+}
+
+/// The owner principal setup creates: the Slack owner ([`slack_owner_principal`]) when team and
+/// user are known, else `local:<account>`. The result always passes the identity rules: no
+/// surrounding whitespace or control characters, at most 256 characters, never empty.
+pub fn default_owner_principal(
+    slack_team: Option<&str>,
+    slack_user: Option<&str>,
+    local_account: &str,
+) -> String {
+    slack_owner_principal(slack_team, slack_user).unwrap_or_else(|| {
+        bounded_principal(format!(
+            "{LOCAL_OWNER_PREFIX}{}",
+            principal_part(Some(local_account)).unwrap_or_else(|| "owner".to_owned())
+        ))
+    })
 }

@@ -52,6 +52,8 @@ export const VOICE_DICTIONARY_HINTS_STORAGE_KEY = "ferryx.voice.dictionaryHints"
 export const AGENT_ACCOUNT_LAST_USED_STORAGE_KEY = "ferryx.agentAccount.lastUsed";
 /** Remote terminal typing surface: "direct" (keystrokes stream) or "line" (edit, then send). */
 export const REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY = "ferryx.remote.terminalInputMode";
+/** Web/mobile WebRTC direct path to an account machine: "0" turns it off; on when unset. */
+export const REMOTE_DIRECT_PATH_STORAGE_KEY = "ferryx.remote.directPath";
 /** Remote terminal "Keep screen on" (Screen Wake Lock) preference: "true" or "false". */
 export const REMOTE_KEEP_SCREEN_ON_STORAGE_KEY = "ferryx.remote.keepScreenOn";
 export const RD_STATS_OVERLAY_STORAGE_KEY = "ferryx.rd.statsOverlay";
@@ -69,6 +71,49 @@ export const ADVANCED_FEATURES_STORAGE_KEY = "ferryx.ui.advancedFeatures";
 export const SIDEBAR_REVEAL_ON_WORKTREE_CREATE_STORAGE_KEY = "ferryx.sidebar.revealOnWorktreeCreate";
 /** General > "Show worktrees in the sidebar": "true" lists every worktree; absent or "false" hides them. */
 export const SIDEBAR_SHOW_WORKTREES_STORAGE_KEY = "ferryx.sidebar.showWorktrees";
+/** Last account sidebar document seen by this desktop, per account: `<prefix><accountId>`. Never `ferryx.projects`. */
+export const ACCOUNT_SIDEBAR_DOC_PREFIX = "ferryx.account.sidebarDoc.";
+/** One queued account sidebar intent per key: `<prefix><accountId>.<epochMs>-<uuid>`. */
+export const ACCOUNT_SIDEBAR_PENDING_PREFIX = "ferryx.account.sidebarPending.";
+/** The last account sidebar intents the server refused (400/413), per account: `<prefix><accountId>`. */
+export const ACCOUNT_SIDEBAR_REJECTED_PREFIX = "ferryx.account.sidebarRejected.";
+/**
+ * This machine's own projects that belong in the account document but have no key yet (a paired
+ * host or SSH mapping still unknown), per account: `<prefix><accountId>`, a JSON list of workspace ids.
+ */
+export const ACCOUNT_SIDEBAR_UNKEYED_PREFIX = "ferryx.account.sidebarUnkeyed.";
+/**
+ * Collapse changes this desktop made by itself (an empty group, a reveal, a new unsynced project)
+ * while the account sidebar document is the source, per account: `<prefix><accountId>`. Local only.
+ */
+export const ACCOUNT_SIDEBAR_COLLAPSE_OVERRIDES_PREFIX = "ferryx.account.sidebarCollapseOverrides.";
+
+/**
+ * Workspace ids removed through the account whose sessions this desktop's daemon could not end
+ * because it predates `CloseWorkspaceSessions`: a JSON list, cleared as closes succeed.
+ */
+export const SESSIONS_KEPT_ON_REMOVE_STORAGE_KEY = "ferryx.account.sessionsKeptOnRemove";
+
+export function accountSidebarDocStorageKey(accountId: string): string {
+  return `${ACCOUNT_SIDEBAR_DOC_PREFIX}${accountId}`;
+}
+
+/** The key prefix shared by every queued intent of one account, ending in the `.` before `<epochMs>`. */
+export function accountSidebarPendingKeyPrefix(accountId: string): string {
+  return `${ACCOUNT_SIDEBAR_PENDING_PREFIX}${accountId}.`;
+}
+
+export function accountSidebarRejectedStorageKey(accountId: string): string {
+  return `${ACCOUNT_SIDEBAR_REJECTED_PREFIX}${accountId}`;
+}
+
+export function accountSidebarUnkeyedStorageKey(accountId: string): string {
+  return `${ACCOUNT_SIDEBAR_UNKEYED_PREFIX}${accountId}`;
+}
+
+export function accountSidebarCollapseOverridesStorageKey(accountId: string): string {
+  return `${ACCOUNT_SIDEBAR_COLLAPSE_OVERRIDES_PREFIX}${accountId}`;
+}
 
 /**
  * The per-mode sidebar width key: `ferryx.sidebar.width.<mode>`.

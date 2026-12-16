@@ -6,14 +6,19 @@ import {
   createEndpointRefreshController,
   detectDirectRuntime,
   fetchCapabilitiesPublishedOrigins,
+  isDirectPathEnabled,
   normalizeDirectCandidateOrigin,
+  setDirectPathEnabled,
   type CandidateEndpoint,
   type CandidateEndpointType,
+  type DirectRouteStats,
   type EndpointRefreshController,
   type TransportPreference,
 } from "../lib/directPathUpgrade";
 import { classifySchemaCompatibility } from "../lib/canonicalOutcome";
+import { cn } from "../lib/cn";
 import { SCHEMA_MAJOR, type SchemaCompatibility, type SchemaGate } from "../lib/scopedContracts";
+import { plainLaneWorkspaceId } from "../lib/sidebarPersistence";
 import {
   createDiagnosticsUploader,
   deviceDiagnosticsRing,
@@ -346,6 +351,7 @@ import {
   phoneFleetInvoke,
   usePhoneFleetAccounts,
 } from "./phoneMachineTools";
+import { COMMIT_STAGE_ALL_CAPABILITY } from "./RemoteGitConfirmSheet";
 import type { GitLandingAction } from "../lib/gitWriteTypes";
 import { raceNativeDirectRoute, type TunnelTransport, type TunnelWebSocket } from "./attachTunnel";
 import { getOrCreateAttachKey } from "./accountAttach";
@@ -2251,6 +2257,17 @@ export const RemoteHostConnection: React.FC<{
     () => (initialMagicLinkRequested ? null : getStoredAccountSessionToken(relayUrl)),
   );
   const [activeTunnelConnection, setActiveTunnelConnection] = useState<AccountConnection | null>(null);
+  const [directRouteStats, setDirectRouteStats] = useState<DirectRouteStats | null>(null);
+  useEffect(() => {
+    setDirectRouteStats(activeTunnelConnection?.routeStats?.() ?? null);
+    return activeTunnelConnection?.subscribeRoute?.(setDirectRouteStats);
+  }, [activeTunnelConnection]);
+  const [directPathOn, setDirectPathOn] = useState(() => isDirectPathEnabled());
+  const changeDirectPath = (enabled: boolean) => {
+    setDirectPathEnabled(enabled);
+    setDirectPathOn(enabled);
+    activeTunnelConnection?.refreshDirectPath?.();
+  };
   const resumeConnectionRef = useRef(activeTunnelConnection);
   // Account mode has no remoteHostStore record, so hostTransportUrl would leave this
   // pointing at the relay root. Every machine API then 404s there (the relay only serves
@@ -4702,7 +4719,7 @@ export const RemoteHostConnection: React.FC<{
     [sidebarMachines, panelHostId, panelState],
   );
   const [sidebarRefreshKey, setSidebarRefreshKey] = useState(0);
-  const sidebarSections = useRemoteSidebarModel({ machines: sidebarMachines, supervisors: sidebarSupervisors, attention: sidebarAttention, refreshKey: sidebarRefreshKey });
+  const sidebarSections = useRemoteSidebarModel({ machines: sidebarMachines, accountMode: isAccountMode, supervisors: sidebarSupervisors, attention: sidebarAttention, refreshKey: sidebarRefreshKey });
   // The wide remote's Supervisor tab is the same panel the phone home shows: the pinned host's
   // PanelSurface, setup card included when no hub is running. No lanes list, no second surface.
   const sidebarSupervisor = isAccountMode && desktopSidebar
@@ -7280,11 +7297,12 @@ export const RemoteHostConnection: React.FC<{
   const [deleteWorktreeTarget, setDeleteWorktreeTarget] = useState<WorktreeDeleteTarget | null>(null);
   const openDeleteWorktree = useCallback(({ machineId, node }: RemoteSidebarTarget) => {
     if (!node.worktreeSlug) return;
-    // A managed row's lifecycle key is `w:<wsId>/<slug>`: the branch's own workspace id, which can
-    // differ from the project group that lists the row.
+    // A managed row's lifecycle key is `w:<wsId>/<slug>` (`w:<machineId>~<wsId>/<slug>` under key
+    // format 2): the branch's own workspace id, which can differ from the project group that lists
+    // the row. The computer deletes by its own workspace id, so the machine part is dropped.
     const suffix = `/${node.worktreeSlug}`;
     const wsId = node.lifecycleKey.startsWith("w:") && node.lifecycleKey.endsWith(suffix)
-      ? node.lifecycleKey.slice(2, -suffix.length)
+      ? plainLaneWorkspaceId(node.lifecycleKey.slice(2, -suffix.length))
       : node.workspaceId;
     setDeleteWorktreeTarget({
       machineId: isAccountMode ? machineId : null,
@@ -7294,11 +7312,16 @@ export const RemoteHostConnection: React.FC<{
       label: node.label,
     });
   }, [isAccountMode]);
+  const retryAccountMachine = accountDiscovery.retryMachine;
   const onWorktreeDeleted = useCallback((target: WorktreeDeleteTarget, note: string | null) => {
     setDeleteWorktreeTarget(null);
     setSidebarRefreshKey((key) => key + 1);
+    // An account computer's rows come from discovery, which the sidebar refresh alone does not
+    // re-read: without an open tunnel the deleted row stayed until a reload. Re-probe it the way
+    // pull to refresh does.
+    if (target.machineId) void retryAccountMachine(target.machineId);
     toast.success(`Deleted ${target.label}`, note ? { description: note } : undefined);
-  }, []);
+  }, [retryAccountMachine]);
 
   /* Phone alerts speak to the paired gateway with this device's bearer. */
   const phonePushRequest = useCallback<PushRequest>((path, init = {}) => {
@@ -7894,16 +7917,27 @@ export const RemoteHostConnection: React.FC<{
     lan: "LAN",
     tailscale: "Tailscale",
   };
-  const activeRouteKind: CandidateEndpointType | null = activeTunnelConnection
-    ? "relay"
+  const accountDirect = activeTunnelConnection ? directRouteStats : null;
+  const activeRouteKind: CandidateEndpointType | "direct" | null = activeTunnelConnection
+    ? accountDirect?.route === "direct" ? "direct" : "relay"
     : transport.type !== "relay"
       ? transport.type
       : routeViaRelay ? "relay" : null;
   const activeRouteLabel = activeRouteKind === null
     ? null
-    : directRuntime !== "native-mobile" && activeRouteKind === "relay"
-      ? "Relay (browser)"
-      : ROUTE_LABEL[activeRouteKind];
+    : activeRouteKind === "direct"
+      ? "Direct"
+      : directRuntime !== "native-mobile" && activeRouteKind === "relay" && !activeTunnelConnection
+        ? "Relay (browser)"
+        : ROUTE_LABEL[activeRouteKind];
+  const activeRouteReason = accountDirect && accountDirect.route !== "direct" ? accountDirect.reason : null;
+  const activeRouteTitle = accountDirect
+    ? accountDirect.route === "direct"
+      ? "Connected directly to your computer (WebRTC)."
+      : accountDirect.route === "attempting"
+        ? "Trying a direct connection; traffic stays on the relay meanwhile."
+        : `Through the relay${activeRouteReason ? ` (${activeRouteReason.replace(/_/g, " ")})` : ""}.`
+    : directRuntime === "native-mobile" ? undefined : "Browsers reach your computer only through the relay.";
 
   const terminalTabs =
     effectiveModel.context.terminalTabs ?? model.context.terminalTabs ?? [];
@@ -8385,8 +8419,15 @@ export const RemoteHostConnection: React.FC<{
           onBack={phoneHome ? phoneNav.back : undefined}
         />
           </div>
-          <RemoteAppearanceButton open={appearanceOpen} onOpen={() => setAppearanceOpen(true)} />
-        <button type="button" onClick={() => setChatPreferencesOpen(true)} className="min-h-11 shrink-0 rounded px-2 text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">Chat preferences</button>
+          {/* The phone row has no room beside the top bar's own actions (at 390px they pushed the view
+              switch and More actions out of reach); these live in the overflow sheet instead, and stay
+              here only while the top bar hides its controls. */}
+          {accountPreselection ? (
+            <>
+              <RemoteAppearanceButton open={appearanceOpen} onOpen={() => setAppearanceOpen(true)} />
+              <button type="button" onClick={() => setChatPreferencesOpen(true)} className="min-h-11 shrink-0 rounded px-2 text-sm text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">Chat preferences</button>
+            </>
+          ) : null}
         </div>
       )}
       {phoneHome && sessionSupervision && activeMachineId ? (
@@ -8404,10 +8445,36 @@ export const RemoteHostConnection: React.FC<{
             <span
               data-testid="remote-active-route"
               data-route={activeRouteKind}
-              title={directRuntime === "native-mobile" ? undefined : "Browsers reach your computer only through the relay."}
+              data-reason={activeRouteReason ?? undefined}
+              title={activeRouteTitle}
+              className={accountDirect
+                ? cn(
+                  "shrink-0 rounded-full border px-2 py-0.5 text-[10.5px] font-medium leading-none",
+                  activeRouteKind === "direct"
+                    ? "border-status-success-border/40 bg-status-success-container text-status-success-on"
+                    : "border-status-warning-border/40 bg-status-warning-container text-status-warning-on",
+                )
+                : undefined}
             >
               {activeRouteLabel}
             </span>
+          ) : null}
+          {activeRouteReason && activeRouteReason !== "disabled" ? (
+            <span data-testid="remote-active-route-reason" className="truncate text-[11px] text-chat-foreground-secondary">
+              {activeRouteReason.replace(/_/g, " ")}
+            </span>
+          ) : null}
+          {activeTunnelConnection ? (
+            <select
+              aria-label="Connection route"
+              data-testid="remote-direct-path-setting"
+              value={directPathOn ? "auto" : "relay"}
+              onChange={(event) => changeDirectPath(event.target.value === "auto")}
+              className="h-8 rounded border border-chat-border bg-chat-surface px-1 text-xs text-chat-foreground"
+            >
+              <option value="auto">Auto</option>
+              <option value="relay">Relay</option>
+            </select>
           ) : null}
           {directRuntime === "native-mobile" && !isAccountMode ? (
             <select
@@ -8915,6 +8982,8 @@ export const RemoteHostConnection: React.FC<{
         mailReconnecting={mailReconnecting}
         onOpenPhoneAlerts={token && phoneAlertsSupported ? () => setPhoneAlertsOpen(true) : undefined}
         onOpenPreview={token ? () => setPreviewOpen(true) : undefined}
+        onOpenAppearance={() => setAppearanceOpen(true)}
+        onOpenChatPreferences={() => setChatPreferencesOpen(true)}
         onGitAction={canRunGitActions ? setGitAction : undefined}
         onSignOut={isAccountMode ? handleSignOut : undefined}
         connectionLabel={
@@ -8946,6 +9015,7 @@ export const RemoteHostConnection: React.FC<{
           workspaceId={gitWorktree.workspaceId}
           slug={gitWorktree.slug}
           action={gitAction}
+          commitStageAllSupported={chatGateway?.capabilities.includes(COMMIT_STAGE_ALL_CAPABILITY) === true}
           onClose={() => setGitAction(null)}
         />
       ) : null}

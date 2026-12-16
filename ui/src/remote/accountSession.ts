@@ -6,12 +6,31 @@ import {
   type AttachKeyPair,
 } from "./accountAttach";
 import {
+  createTunnelTransport,
   openAccountTunnel,
+  TunnelError,
   type FetchLikeInit,
   type TunnelResponse,
   type TunnelTransport,
   type TunnelWebSocket,
 } from "./attachTunnel";
+import { openTunnelMux } from "./tunnelMux";
+import {
+  DirectPathError,
+  negotiateWebRtcCarrier,
+  tunnelOfferSignal,
+  webRtcAvailable,
+  type CreatePeerConnection,
+} from "./webrtcCarrier";
+import {
+  createDirectUpgradeController,
+  DIRECT_RELAY_STANDBY_MS,
+  isDirectPathEnabled,
+  parseDirectWebRtcCapabilities,
+  type DirectLink,
+  type DirectRouteStats,
+  type DirectUpgradeController,
+} from "../lib/directPathUpgrade";
 import { getMigratedItem, getOrCreateInstallationId } from "../lib/storageKeys";
 import { suggestDeviceName } from "./deviceIdentity";
 import {
@@ -20,6 +39,7 @@ import {
   setRemoteAuthToken,
 } from "../lib/remoteClient";
 import { DEFAULT_RELAY_ORIGIN } from "../lib/pairedHostInventory";
+import type { AccountProjectEntry } from "../lib/accountProjectIdentity";
 
 export const ACCOUNT_TOKEN_HOST_ID = "account";
 
@@ -450,10 +470,20 @@ function dispatchAccountSessionChanged(origin: string, identityResolved = false)
   }
 }
 
-/** The account identity cache may name the token but must never carry it: this is what it stores. */
+let lastFingerprint: { token: string; hash: string } | null = null;
+
+/**
+ * The account identity cache may name the token but must never carry it: this is what it stores.
+ * `getStoredAccount` runs on every render and storage event, so the hash is kept for the last token.
+ */
 function accountIdentityFingerprint(token: string): string {
-  return Array.from(sha256(new TextEncoder().encode(token)),
-    (byte) => byte.toString(16).padStart(2, "0")).join("");
+  if (lastFingerprint?.token !== token) {
+    lastFingerprint = {
+      token,
+      hash: Array.from(sha256(new TextEncoder().encode(token)), (byte) => byte.toString(16).padStart(2, "0")).join(""),
+    };
+  }
+  return lastFingerprint.hash;
 }
 
 export function getStoredAccountId(origin: string = getConfiguredAccountOrigin()): string | null {
@@ -512,6 +542,14 @@ export async function resolveStoredAccountId(origin: string, token: string, sign
   migrateAccountSessionCache(issuer, token, accountId);
   dispatchAccountSessionChanged(issuer, true);
   return accountId;
+}
+
+/** The signed-in account of the configured origin, when its token and its identity are both stored. */
+export function getStoredAccount(): { accountOrigin: string; sessionToken: string; accountId: string } | null {
+  const accountOrigin = getConfiguredAccountOrigin();
+  const sessionToken = getStoredAccountSessionToken(accountOrigin);
+  const accountId = getStoredAccountId(accountOrigin);
+  return sessionToken && accountId ? { accountOrigin, sessionToken, accountId } : null;
 }
 
 export function storeAccountSessionToken(token: string, origin: string = getConfiguredAccountOrigin(), accountId?: string): void {
@@ -1573,6 +1611,7 @@ export async function openAccountWebSocket(
 }
 
 export interface AccountConnection {
+  /** Today's route for HTTP: the WebRTC direct path once it is up, else the relay tunnel. */
   readonly transport: TunnelTransport;
   readonly httpTransport: TunnelTransport;
   readonly machine: AccountMachineView;
@@ -1586,6 +1625,99 @@ export interface AccountConnection {
   close(): void;
   /** True once this connection or its tunnel transport has closed (for example a relay idle drop). */
   readonly isClosed: boolean;
+  /** The direct-path route and its last reason; null when this connection never upgrades. */
+  routeStats(): DirectRouteStats | null;
+  subscribeRoute(listener: (stats: DirectRouteStats) => void): () => void;
+  /** Applies a changed `ferryx.remote.directPath` setting to this live connection. */
+  refreshDirectPath(): void;
+}
+
+/** Terminal sockets move to the direct path by reconnecting through their own redial path. */
+const TERMINAL_SOCKET_PREFIX = "/api/v1/terminal/";
+/** Close code for a relay socket replaced by the direct path (RFC 6455 1012, service restart). */
+export const ROUTE_SWITCH_CLOSE_CODE = 1012;
+export const ROUTE_SWITCH_CLOSE_REASON = "ROUTE_SWITCH";
+
+export interface OpenAccountDirectLinkParams {
+  /** The relay tunnel the offer travels through; the gateway admits it only there (D1.12). */
+  relay: Pick<TunnelTransport, "fetchLike">;
+  deviceToken: string;
+  machine: AccountMachineView;
+  attachKey: AttachKeyPair;
+  stunServers: readonly string[];
+  createPeerConnection?: CreatePeerConnection;
+}
+
+/**
+ * Opens the WebRTC direct path to an account machine: the offer over the relay tunnel, the
+ * DataChannel, the Noise IK attach against the pinned machine key bound to the host's
+ * `fxw1|<uuid>` session id, then FXMUX1 so every request and socket shares the one channel.
+ */
+export async function openAccountDirectLink(params: OpenAccountDirectLinkParams): Promise<DirectLink> {
+  const session = await negotiateWebRtcCarrier({
+    iceServers: params.stunServers,
+    signal: tunnelOfferSignal(params.relay, params.deviceToken),
+    createPeerConnection: params.createPeerConnection,
+  });
+  let mux: Awaited<ReturnType<typeof openTunnelMux>>;
+  try {
+    const tunnel = await openAccountTunnel({
+      carrier: () => session.carrier,
+      machineId: params.machine.machineId,
+      enrollmentEpoch: String(params.machine.enrollmentEpoch),
+      machineAttachPublicKey: params.machine.attachPublicKey,
+      localKeyPair: params.attachKey,
+      sessionId: session.sessionId,
+    });
+    mux = await openTunnelMux(tunnel.stream!);
+  } catch (error) {
+    session.close();
+    throw new DirectPathError(
+      "attach_failed",
+      `direct attach failed: ${error instanceof Error ? error.message : String(error)}`,
+      error instanceof TunnelError ? error.code : undefined,
+    );
+  }
+  let http = createTunnelTransport(mux.openChannel());
+  const closed = Promise.race([session.closed, mux.closed.then(() => "channel_closed" as const)]);
+  return {
+    get transport() {
+      // A request that timed out closes its channel; the next one gets a fresh channel.
+      if (http.isClosed && !mux.isClosed) http = createTunnelTransport(mux.openChannel());
+      return http;
+    },
+    async openWebSocket(pathAndQuery, headers) {
+      const channel = createTunnelTransport(mux.openChannel());
+      try {
+        return await channel.openWebSocket(pathAndQuery, headers);
+      } catch (error) {
+        channel.close();
+        throw error;
+      }
+    },
+    closed,
+    close() {
+      mux.close();
+      session.close();
+    },
+  };
+}
+
+// Hosts that refused `/api/v1/workspace/projects?scope=auto`, keyed by the transport's `fetchLike`.
+// A connection's routed transport aliases the relay tunnel it was built on, so both share one answer.
+const autoScopeUnsupportedFetch = new WeakSet<object>();
+const autoScopeAliases = new WeakMap<object, object>();
+
+function autoScopeKey(transport: Pick<TunnelTransport, "fetchLike">): object {
+  return autoScopeAliases.get(transport.fetchLike) ?? transport.fetchLike;
+}
+
+export function isAutoScopeUnsupported(transport: Pick<TunnelTransport, "fetchLike">): boolean {
+  return autoScopeUnsupportedFetch.has(autoScopeKey(transport));
+}
+
+export function markAutoScopeUnsupported(transport: Pick<TunnelTransport, "fetchLike">): void {
+  autoScopeUnsupportedFetch.add(autoScopeKey(transport));
 }
 
 export function createAccountConnection(params: {
@@ -1596,8 +1728,16 @@ export function createAccountConnection(params: {
   httpTransport: TunnelTransport;
   httpClose: () => void;
   attachKey?: AttachKeyPair | null;
+  /**
+   * `false` keeps this connection on the relay. Tests inject a peer factory, or the whole direct
+   * path opener when the carrier is not what they exercise.
+   */
+  directPath?: false | {
+    createPeerConnection?: CreatePeerConnection;
+    openDirect?: (stunServers: readonly string[]) => Promise<DirectLink>;
+  };
 }): AccountConnection {
-  const openSockets = new Set<TunnelWebSocket>();
+  const openSockets = new Map<TunnelWebSocket, { path: string; direct: boolean }>();
   // Tunnels of sockets still opening: close() reaches them too, so a socket whose upgrade
   // resolves after the connection closed never leaves its tunnel open.
   const pendingTunnels = new Set<() => void>();
@@ -1626,14 +1766,176 @@ export function createAccountConnection(params: {
     return opened;
   };
 
-  return {
+  // The relay HTTP tunnel. It stays open for DIRECT_RELAY_STANDBY_MS after a switch to direct,
+  // then closes, and is reopened when the direct path fails or a request needs it.
+  let relay: { transport: TunnelTransport; close: () => void } | null = {
     transport: params.httpTransport,
-    httpTransport: params.httpTransport,
+    close: params.httpClose,
+  };
+  let relayOpening: Promise<{ transport: TunnelTransport; close: () => void }> | null = null;
+  let relayReopenFailed = false;
+  let standbyTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearStandby = () => {
+    if (standbyTimer !== null) clearTimeout(standbyTimer);
+    standbyTimer = null;
+  };
+
+  const reopenRelay = (): Promise<{ transport: TunnelTransport; close: () => void }> => {
+    if (isClosed) return Promise.reject(connectionClosed());
+    relayOpening ??= (async () => {
+      const attachKey = params.attachKey ?? (await getOrCreateAttachKey());
+      if (!attachKey) throw new AccountSessionError("ATTACH_KEY_UNSUPPORTED", "Failed to get or create attach key");
+      const session = await allocateSession(params.relayUrl, params.accountSessionToken, params.machine.machineId);
+      const opened = await openTunnel({
+        relayOrigin: params.machine.relayOrigin || params.relayUrl,
+        machineId: params.machine.machineId,
+        enrollmentEpoch: params.machine.enrollmentEpoch,
+        machineAttachPublicKey: params.machine.attachPublicKey,
+        localKeyPair: attachKey,
+        sessionId: session.sessionId,
+      });
+      if (isClosed) {
+        opened.close();
+        throw connectionClosed();
+      }
+      relay = opened;
+      relayReopenFailed = false;
+      return opened;
+    })().then(
+      (opened) => {
+        relayOpening = null;
+        return opened;
+      },
+      (error: unknown) => {
+        relayOpening = null;
+        relayReopenFailed = true;
+        throw error;
+      },
+    );
+    return relayOpening;
+  };
+
+  // Synchronous while the relay is open, so a request is queued in the order it was made.
+  const relayFetch = (pathAndQuery: string, init?: FetchLikeInit) =>
+    relay
+      ? relay.transport.fetchLike(pathAndQuery, init)
+      : reopenRelay().then((opened) => opened.transport.fetchLike(pathAndQuery, init));
+
+  const onSwitch = (link: DirectLink | null) => {
+    clearStandby();
+    if (link) {
+      standbyTimer = setTimeout(() => {
+        standbyTimer = null;
+        if (controller?.link !== link || !relay) return;
+        const standby = relay;
+        relay = null;
+        standby.close();
+      }, DIRECT_RELAY_STANDBY_MS);
+      // Open terminals redial through their own reconnect path, which now dials direct.
+      for (const [ws, socket] of Array.from(openSockets)) {
+        if (!socket.direct && socket.path.startsWith(TERMINAL_SOCKET_PREFIX)) {
+          try {
+            ws.close(ROUTE_SWITCH_CLOSE_CODE, ROUTE_SWITCH_CLOSE_REASON);
+          } catch {}
+        }
+      }
+      return;
+    }
+    // Back to the relay: sockets on the lost path close with it and redial over the relay.
+    if (!relay && !isClosed) void reopenRelay().catch(() => {});
+  };
+
+  const directPath = params.directPath ?? {};
+  const controller: DirectUpgradeController | null = directPath === false
+    ? null
+    : createDirectUpgradeController({
+      machineId: params.machine.machineId,
+      enabled: () => isDirectPathEnabled(),
+      webRtcAvailable: () =>
+        directPath.createPeerConnection !== undefined || directPath.openDirect !== undefined || webRtcAvailable(),
+      readCapabilities: async () => {
+        const response = await relayFetch("/api/v1/capabilities", {
+          headers: { Authorization: `Bearer ${params.deviceToken}` },
+        });
+        if (response.status < 200 || response.status >= 300) {
+          throw new TunnelError("CAPABILITIES_UNAVAILABLE", `HTTP ${response.status}`, response.status);
+        }
+        return parseDirectWebRtcCapabilities(JSON.parse(new TextDecoder().decode(response.body)));
+      },
+      openDirect: directPath.openDirect ?? (async (stunServers) => {
+        const attachKey = params.attachKey ?? (await getOrCreateAttachKey());
+        if (!attachKey) throw new DirectPathError("attach_failed", "no attach key");
+        return openAccountDirectLink({
+          relay: { fetchLike: relayFetch },
+          deviceToken: params.deviceToken,
+          machine: params.machine,
+          attachKey,
+          stunServers,
+          createPeerConnection: directPath.createPeerConnection,
+        });
+      }),
+      onSwitch,
+      publishStats: true,
+    });
+
+  const track = (ws: TunnelWebSocket, path: string, direct: boolean): TunnelWebSocket => {
+    openSockets.set(ws, { path, direct });
+    const prevClose = ws.close.bind(ws);
+    let socketClosed = false;
+    ws.close = (code?: number, reason?: string) => {
+      if (!socketClosed) {
+        socketClosed = true;
+        openSockets.delete(ws);
+      }
+      prevClose(code, reason);
+    };
+    return ws;
+  };
+
+  const routed: TunnelTransport = {
+    fetchLike(pathAndQuery, init) {
+      const link = controller?.link;
+      return link ? link.transport.fetchLike(pathAndQuery, init) : relayFetch(pathAndQuery, init);
+    },
+    openWebSocket(pathAndQuery, headers) {
+      const link = controller?.link;
+      if (link) return link.openWebSocket(pathAndQuery, headers);
+      return relay
+        ? relay.transport.openWebSocket(pathAndQuery, headers)
+        : reopenRelay().then((opened) => opened.transport.openWebSocket(pathAndQuery, headers));
+    },
+    close() {
+      connection.close();
+    },
+    get isClosed(): boolean {
+      if (isClosed) return true;
+      if (controller?.link) return false;
+      return relay ? relay.transport.isClosed === true : relayReopenFailed && relayOpening === null;
+    },
+  };
+
+  autoScopeAliases.set(routed.fetchLike, autoScopeKey(params.httpTransport));
+
+  const connection: AccountConnection = {
+    transport: routed,
+    httpTransport: routed,
     machine: params.machine,
     deviceToken: params.deviceToken,
     async openWebSocket(pathAndQuery: string): Promise<TunnelWebSocket> {
       if (isClosed) {
         throw new AccountSessionError("CONNECTION_CLOSED", "Account connection has been closed");
+      }
+      const link = controller?.link;
+      if (link) {
+        const ws = await link.openWebSocket(pathAndQuery, { Authorization: `Bearer ${params.deviceToken}` });
+        if (isClosed) {
+          try {
+            ws.close();
+          } catch {}
+          throw new AccountSessionError("CONNECTION_CLOSED", "Account connection has been closed");
+        }
+        return track(ws, pathAndQuery, true);
       }
       const pending: { closeTunnel: (() => void) | null } = { closeTunnel: null };
       let ws: TunnelWebSocket;
@@ -1661,17 +1963,7 @@ export function createAccountConnection(params: {
         } catch {}
         throw new AccountSessionError("CONNECTION_CLOSED", "Account connection has been closed");
       }
-      openSockets.add(ws);
-      const prevClose = ws.close.bind(ws);
-      let socketClosed = false;
-      ws.close = (code?: number, reason?: string) => {
-        if (!socketClosed) {
-          socketClosed = true;
-          openSockets.delete(ws);
-        }
-        prevClose(code, reason);
-      };
-      return ws;
+      return track(ws, pathAndQuery, false);
     },
     async fetchHeld(pathAndQuery: string, init?: FetchLikeInit): Promise<TunnelResponse> {
       if (isClosed) throw connectionClosed();
@@ -1693,10 +1985,14 @@ export function createAccountConnection(params: {
     close() {
       if (isClosed) return;
       isClosed = true;
-      params.httpClose();
+      clearStandby();
+      controller?.dispose();
+      const current = relay;
+      relay = null;
+      current?.close();
       heldTunnel?.close();
       heldTunnel = null;
-      for (const ws of Array.from(openSockets)) {
+      for (const ws of Array.from(openSockets.keys())) {
         try {
           ws.close();
         } catch {}
@@ -1710,9 +2006,14 @@ export function createAccountConnection(params: {
       pendingTunnels.clear();
     },
     get isClosed(): boolean {
-      return isClosed || params.httpTransport.isClosed === true;
+      return routed.isClosed === true;
     },
+    routeStats: () => controller?.stats() ?? null,
+    subscribeRoute: (listener) => controller?.subscribe(listener) ?? (() => {}),
+    refreshDirectPath: () => controller?.refresh(),
   };
+  controller?.start();
+  return connection;
 }
 
 function hashAccountCacheIdentity(identity: readonly string[]): string {
@@ -1954,6 +2255,130 @@ export async function putAccountContinuity(
   const pointer = parseAccountContinuity(await readJson(response, "Continuity"));
   if (!pointer) throw new AccountSessionError("INVALID_RESPONSE", "Missing continuity pointer");
   return pointer;
+}
+
+/**
+ * The account sidebar long-poll budget. The server parks a `GET ?afterRevision=` for up to 25 s,
+ * so the 15 s default would cut every quiet park.
+ */
+export const ACCOUNT_SIDEBAR_REQUEST_TIMEOUT_MS = 35_000;
+
+/** The account-wide sidebar document (`src-tauri/src/account/sidebar_doc.rs` `SidebarDocument`). */
+export interface AccountSidebarDocument {
+  schemaVersion: 1;
+  projects: AccountProjectEntry[];
+  collapsedKeys: string[];
+  showWorktrees: boolean | null;
+  importedMachines: string[];
+}
+
+/** The stored document, or revision 0 with no document before the first write. */
+export interface AccountSidebarState {
+  revision: number;
+  document: AccountSidebarDocument | null;
+}
+
+export type AccountSidebarAnswer =
+  | { kind: "unsupported" }
+  | { kind: "unchanged"; revision: number }
+  | ({ kind: "state" } & AccountSidebarState);
+
+export function isStringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+export function isAccountProjectEntry(value: unknown): value is AccountProjectEntry {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return [row.key, row.machineId, row.workspaceId, row.label].every((field) => typeof field === "string") &&
+    (row.remoteHash === undefined || typeof row.remoteHash === "string");
+}
+
+export function parseAccountSidebarDocument(value: unknown): AccountSidebarDocument {
+  const row = value as Record<string, unknown> | null;
+  if (!row || typeof row !== "object" || Array.isArray(row) || row.schemaVersion !== 1 ||
+    !Array.isArray(row.projects) || !row.projects.every(isAccountProjectEntry) ||
+    !isStringList(row.collapsedKeys) || !isStringList(row.importedMachines) ||
+    !(row.showWorktrees === null || typeof row.showWorktrees === "boolean")) {
+    throw new AccountSessionError("INVALID_RESPONSE", "Invalid account sidebar document");
+  }
+  return {
+    schemaVersion: 1,
+    projects: row.projects.map((project) => ({
+      key: project.key, machineId: project.machineId, workspaceId: project.workspaceId, label: project.label,
+      ...(project.remoteHash !== undefined ? { remoteHash: project.remoteHash } : {}),
+    })),
+    collapsedKeys: [...row.collapsedKeys],
+    showWorktrees: row.showWorktrees,
+    importedMachines: [...row.importedMachines],
+  };
+}
+
+export function parseAccountSidebarState(value: unknown): AccountSidebarState {
+  const row = value as Record<string, unknown> | null;
+  if (!row || typeof row !== "object" || !Number.isSafeInteger(row.revision) || (row.revision as number) < 0) {
+    throw new AccountSessionError("INVALID_RESPONSE", "Invalid account sidebar revision");
+  }
+  return {
+    revision: row.revision as number,
+    document: row.document === null ? null : parseAccountSidebarDocument(row.document),
+  };
+}
+
+/**
+ * Reads the account sidebar. With `afterRevision` the server answers at once when its revision
+ * differs and otherwise parks for up to 25 s before answering `{"unchanged":true}`. A server
+ * without the route (404) is `unsupported`; every other failure throws.
+ */
+export async function getAccountSidebar(
+  origin: string,
+  token: string,
+  afterRevision: number | null,
+  signal?: AbortSignal,
+): Promise<AccountSidebarAnswer> {
+  const query = afterRevision === null ? "" : `?afterRevision=${afterRevision}`;
+  const response = await fetchWithTimeout(`${cleanOrigin(origin)}/api/account/v1/sidebar${query}`, {
+    headers: bearerJson(token),
+    signal,
+    cache: "no-store",
+    redirect: "error",
+  }, ACCOUNT_SIDEBAR_REQUEST_TIMEOUT_MS);
+  if (response.status === 404) return { kind: "unsupported" };
+  if (!response.ok) await throwAccountResponseError(response, "SIDEBAR_READ_FAILED", "Failed to read the account sidebar");
+  const data = await readJsonObject(response, "Account sidebar");
+  if (data.unchanged === true) {
+    if (!Number.isSafeInteger(data.revision) || (data.revision as number) < 0) {
+      throw new AccountSessionError("INVALID_RESPONSE", "Invalid account sidebar revision", response.status);
+    }
+    return { kind: "unchanged", revision: data.revision as number };
+  }
+  return { kind: "state", ...parseAccountSidebarState(data) };
+}
+
+/**
+ * Compare-and-set write of the account sidebar. A stale `expectedRevision` throws status 409
+ * `SIDEBAR_CONFLICT` whose `details.current` is the stored state; a server without the route
+ * throws status 404 `SIDEBAR_UNSUPPORTED`.
+ */
+export async function putAccountSidebar(
+  origin: string,
+  token: string,
+  expectedRevision: number,
+  machineId: string,
+  document: AccountSidebarDocument,
+  signal?: AbortSignal,
+): Promise<AccountSidebarState> {
+  const response = await fetchWithTimeout(`${cleanOrigin(origin)}/api/account/v1/sidebar`, {
+    method: "PUT",
+    headers: bearerJson(token),
+    body: JSON.stringify({ expectedRevision, machineId, document }),
+    signal,
+    cache: "no-store",
+    redirect: "error",
+  });
+  if (response.status === 404) throw new AccountSessionError("SIDEBAR_UNSUPPORTED", "This account server does not support the sidebar", 404);
+  if (!response.ok) await throwAccountResponseError(response, "SIDEBAR_WRITE_FAILED", "Failed to write the account sidebar");
+  return parseAccountSidebarState(await readJson(response, "Account sidebar"));
 }
 
 export function makeAccountLastSelectedTargetKey(relayUrl: string): string {

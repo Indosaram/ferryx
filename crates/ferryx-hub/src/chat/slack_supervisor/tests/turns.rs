@@ -283,6 +283,60 @@ async fn an_owner_slash_turn_never_runs_omo_and_gets_a_typed_notice() {
     }
 }
 
+/// An installation set up before the hub knew its Slack owner has a `local:<account>` owner
+/// identity, which no Slack message matches. Once setup or the next hub start moved it to the
+/// Slack owner, the owner's DM is his supervisor's turn; while the Slack team or owner is
+/// unknown nothing moves and the DM still gets the setup notice. Slack is a scripted stand-in.
+#[tokio::test]
+async fn a_local_owner_identity_takes_the_owner_dm_once_it_moved_to_the_slack_owner() {
+    let config = slack_config(false);
+    for (team, user, channel, moves) in [
+        (None, Some("UOWNER"), "D-local-1", false),
+        (Some("T1"), None, "D-local-2", false),
+        (Some("T1"), Some("UOWNER"), "D-local-3", true),
+    ] {
+        let (pool, supervisor_id, _) = owner_pool_of("local:tester").await;
+        let moved = crate::supervisor::rekey_local_owner(&pool, team, user)
+            .await
+            .unwrap();
+        assert_eq!(moved.is_some(), moves, "{channel}");
+        if let Some(identity) = &moved {
+            assert_eq!(identity.supervisor_id, supervisor_id);
+            assert_eq!(identity.owner_principal, OWNER);
+        }
+        let fake = FakeConversation::new(&pool, false, "Thanks.");
+        let conversation: Arc<dyn SupervisorConversation> = fake.clone();
+        let admitted = admit(
+            &config,
+            &dm("UOWNER", channel, "8201.000001", "how did it go?"),
+            "UBOT",
+            false,
+        )
+        .expect("the owner DM is admitted");
+        let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
+        let turn = handle(&config, &pool, admitted);
+        let handled = with_test_api(base, "xoxb-test".into(), async {
+            TEST_CONVERSATION.scope(conversation, turn).await
+        })
+        .await;
+        assert!(handled, "{channel}");
+        let posts = posted(&calls);
+        if moves {
+            assert_eq!(fake.turns(), 1, "the supervisor takes the owner's DM");
+            assert!(
+                posts
+                    .iter()
+                    .all(|post| post["text"] != OWNER_NOT_SET_UP_NOTICE),
+                "{posts:?}"
+            );
+        } else {
+            assert_eq!(fake.turns(), 0, "{channel}");
+            assert_eq!(posts.len(), 1, "only the setup notice: {posts:?}");
+            assert_eq!(posts[0]["text"], OWNER_NOT_SET_UP_NOTICE, "{channel}");
+        }
+    }
+}
+
 #[test]
 fn only_a_ready_engine_with_every_capability_takes_slack_turns() {
     use crate::meta::mhc_supervisor::HealthState;

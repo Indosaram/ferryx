@@ -659,6 +659,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "layoutSyncV1",
             "repoDiscoveryV1",
             "resourceUsageV1",
+            "worktreeCommitStageAllV1",
             "terminalCreateV1",
             "terminalStreamV1",
             "externalWorktreeSpawnV1",

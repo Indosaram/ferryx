@@ -1,6 +1,6 @@
 import { createPairedDaemonProjectAdapter, PairedOperationError } from "../lib/pairedDaemonProject";
 import type { RegisteredProject, Worktree } from "../lib/types";
-import { remoteHostStore } from "./remoteHostStore";
+import { remoteHostStore, type HostEndpoint, type RemoteHostState } from "./remoteHostStore";
 
 export type PairedWorktreeFreshness = {
   stale: boolean;
@@ -9,13 +9,19 @@ export type PairedWorktreeFreshness = {
   cachedAt?: number;
 };
 
+/** The host when this desktop can ask it for its project inventory right now, else null. */
+export function readyPairedHost(state: RemoteHostState, hostId: string): HostEndpoint & { generation: string } | null {
+  const host = state.hosts[hostId];
+  if (state.machineFeaturesEnabled !== true || state.nativeStatus !== "ready" || !host?.online ||
+      host.authStatus !== "paired" || host.grantScope !== "machine" || !host.generation) return null;
+  return { ...host, generation: host.generation };
+}
+
 /** A missing/partial project inventory is not permission to erase cached rows. */
 export async function listPairedProjectWorktrees(project: RegisteredProject): Promise<Worktree[] | null> {
   if (project.target?.kind !== "pairedDaemon" || !project.remoteWorkspaceId) throw new Error("PAIRED_OWNER_REQUIRED");
-  const state = remoteHostStore.getState();
-  const host = state.hosts[project.target.hostId];
-  if (state.machineFeaturesEnabled !== true || state.nativeStatus !== "ready" || !host?.online ||
-      host.authStatus !== "paired" || host.grantScope !== "machine" || !host.generation) return null;
+  const host = readyPairedHost(remoteHostStore.getState(), project.target.hostId);
+  if (!host) return null;
   const adapter = createPairedDaemonProjectAdapter({ hostId: host.hostId, generation: host.generation });
   // The relay tunnel loses ~1 in 3 body-bearing responses right after a daemon
   // handover (measured 5 OK / 8 FAIL in 13 probes). Backend spawn carries a

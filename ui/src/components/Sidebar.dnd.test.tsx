@@ -143,6 +143,26 @@ describe("Sidebar drag reorder", () => {
     expect(onReorderProjects).toHaveBeenCalledExactlyOnceWith(["beta", "gamma", "alpha"]);
   });
 
+  it("moves a project group as a whole, by group id", () => {
+    const onReorderProjects = vi.fn();
+    const remote = "git@github.com:acme/alpha.git";
+    renderSidebar({
+      onReorderProjects,
+      projects: [
+        { workspaceId: "alpha", repoRoot: "/repos/alpha", gitRoot: "/repos/alpha", gitRemote: remote },
+        { workspaceId: "beta", repoRoot: "/repos/beta", gitRoot: "/repos/beta" },
+        { workspaceId: "alpha-copy", repoRoot: "/repos/alpha-copy", gitRoot: "/repos/alpha-copy", gitRemote: remote },
+      ],
+    });
+
+    drag(
+      { type: "sidebar-project", workspaceId: "alpha" },
+      { type: "sidebar-project", workspaceId: "beta" },
+    );
+
+    expect(onReorderProjects).toHaveBeenCalledExactlyOnceWith(["beta", "alpha"]);
+  });
+
   it("keeps project select and accordion toggle clicks usable after a non-dragging pointer press", () => {
     const onSelectProject = vi.fn();
     renderSidebar({ onSelectProject });

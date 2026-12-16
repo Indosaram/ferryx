@@ -102,12 +102,25 @@ export type VaultAuditVerification = {
 
 export type VaultDevice = { deviceId: string; name?: string; addedAtMs?: number; lastSeenAtMs?: number };
 
-export type VaultDeviceJoin = {
-  deviceId: string;
-  name?: string;
-  /** Six digits, shown as `XXX-XXX`. */
-  sasCode: string;
+/**
+ * Sync state of one paired machine, as the daemon reports it (`sync.status`).
+ *
+ * `lastError` is a stable code, never prose: the daemon names `DEVICE_REMOVED` when this vault
+ * dropped the host's device and `HOST_VAULT_CHANGED` when the host now serves a different vault.
+ * Anything else is a transport failure the daemon recorded verbatim.
+ */
+export type VaultSyncHost = {
+  hostId: string;
+  displayLabel: string;
+  online: boolean;
+  enrolled: boolean;
+  hostDeviceId: string | null;
+  /** Milliseconds since the epoch, or null when this host has not synced yet. */
+  lastSyncAt: number | null;
+  lastError: string | null;
 };
+
+export type VaultSyncStatus = { hosts: VaultSyncHost[] };
 
 export type VaultRotatedItem = { id: string; title: string };
 
@@ -155,13 +168,6 @@ export function extractVaultError(err: unknown): VaultError {
 
 export function vaultErrorCode(err: unknown): string {
   return extractVaultError(err).code;
-}
-
-/** The broker emits six raw digits; keep an already formatted code unchanged. */
-export function formatSasCode(raw: string): string {
-  const digits = raw.trim();
-  if (!/^\d{6}$/.test(digits)) return digits;
-  return `${digits.slice(0, 3)}-${digits.slice(3)}`;
 }
 
 function hasTauriInternals(): boolean {
@@ -402,93 +408,22 @@ export function listVaultDevices(): Promise<VaultDevice[]> {
   return ownerOp<VaultDevice[]>("devices.list");
 }
 
-export function listVaultDeviceJoins(): Promise<VaultDeviceJoin[]> {
-  return ownerOp<VaultDeviceJoin[]>("devices.pending_joins");
-}
-
-/**
- * Approves a pending join. `sasCode` is what the user typed after reading the code on both
- * screens; the broker re-derives it from the stored join and compares, so a wrong or missing
- * code refuses instead of enrolling a device.
- */
-export function approveVaultDeviceJoin(deviceId: string, sasCode: string): Promise<VaultDevice> {
-  return ownerOp<VaultDevice>("devices.approve_join", {
-    device_id: deviceId,
-    sas_confirmed: true,
-    sas_code: sasCode,
-  });
-}
-
 export function removeVaultDevice(deviceId: string): Promise<VaultRemovalResult> {
   return ownerOp<VaultRemovalResult>("devices.remove", { device_id: deviceId });
 }
 
 /**
- * The joining device's own derivation of the six-digit code, parked by
- * `ferryx-cli vault join begin` on this machine.
- *
- * It is not a host value: the digits were computed here from the host's public keys and this
- * device's own join request. A host that answered with a code would have failed to parse.
+ * Per-host state of the automatic vault sync. Paired machines only: a host that is not paired is
+ * not this vault's business, so it never appears here.
  */
-export type VaultJoinStart = {
-  deviceId: string;
-  name: string;
-  /** This device's own derivation, formatted `XXX-XXX`. Never the host's. */
-  sasCode: string;
-  /** Present for daemon-proxied paired-host joins; absent for CLI-parked joins. */
-  hostId?: string;
-};
-
-export type VaultJoinOutcome = {
-  sasCode: string;
-  hostDeviceId: string;
-  pulledItems: number;
-  pushedBatches: number;
-};
-
-export type VaultPairedJoinHost = {
-  hostId: string;
-  displayLabel: string;
-  generation: string;
-  status: string;
-  relayOrigin: string;
-};
-
-export type VaultJoinPendingState = {
-  pending: VaultJoinStart | null;
-  hosts: VaultPairedJoinHost[];
-};
-
-/**
- * Legacy/CLI-compatible confirm path. `bearer` is a host machine token and MUST NOT be supplied
- * by renderer UI. The in-app UI uses `confirmPairedVaultJoin`, which routes through the daemon
- * over the paired-host secure transport where the bearer stays daemon-side.
- */
-export function confirmVaultJoin(sasCode: string, bearer: string): Promise<VaultJoinOutcome> {
-  return ownerOp<VaultJoinOutcome>("join.confirm", { sas_code: sasCode, bearer });
+export async function getVaultSyncStatus(): Promise<VaultSyncStatus> {
+  const wire = await ownerOp<{ hosts?: VaultSyncHost[] }>("sync.status");
+  return { hosts: wire?.hosts ?? [] };
 }
 
-/** Lists machine-scoped paired hosts available for daemon-proxied in-app join. */
-export function listVaultPairedJoinHosts(): Promise<VaultJoinPendingState> {
-  return ownerOp<VaultJoinPendingState>("join.pending_hosts");
-}
-
-/** Starts a daemon-proxied join against an already paired machine host. No bearer reaches renderer. */
-export function beginPairedVaultJoin(hostId: string, name: string): Promise<VaultJoinStart & { hostId: string }> {
-  return ownerOp<VaultJoinStart & { hostId: string }>("join.begin_paired", { host_id: hostId, name });
-}
-
-/** Confirms a parked paired-host join through daemon-proxied secure transport. No bearer reaches renderer. */
-export function confirmPairedVaultJoin(hostId: string, sasCode: string): Promise<VaultJoinOutcome> {
-  return ownerOp<VaultJoinOutcome>("join.confirm_paired", { host_id: hostId, sas_code: sasCode });
-}
-
-export function cancelVaultJoin(): Promise<void> {
-  return ownerOp<void>("join.cancel");
-}
-
-export function pendingVaultJoin(): Promise<VaultJoinStart | null> {
-  return ownerOp<VaultJoinStart | null>("join.status");
+/** Runs one sync round now instead of waiting for the daemon's timer. */
+export function syncVaultNow(): Promise<{ ok: true }> {
+  return ownerOp<{ ok: true }>("sync.now");
 }
 
 export function getVaultMcpRegistrations(): Promise<VaultMcpRegistration[]> {

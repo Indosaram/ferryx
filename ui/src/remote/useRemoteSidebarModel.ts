@@ -190,6 +190,11 @@ export function mergeDiscoveredSidebarModel(
 
 export type RemoteSidebarModelInput = {
   readonly machines: readonly RemoteSidebarMachine[];
+  /**
+   * Account mode: every desktop of the account publishes every account project, so a project a
+   * section lists through a paired member is dropped there when its machine has a section of its own.
+   */
+  readonly accountMode?: boolean;
   /** Each machine's hub supervisor, by machine id; drives the "supervisor typing" row slot. */
   readonly supervisors?: Readonly<Record<string, RemoteSidebarSupervisor>>;
   /** Each machine's daemon attention groups by backend session id (its supervisor panel snapshot). */
@@ -198,7 +203,73 @@ export type RemoteSidebarModelInput = {
   readonly refreshKey?: number;
 };
 
-export function useRemoteSidebarModel({ machines, supervisors, attention, refreshKey = 0 }: RemoteSidebarModelInput): RemoteSidebarSection[] {
+/**
+ * Each member's filter labels, in member order, as `projectFilterLabels` wrote them: a local member
+ * adds its folder, any other its folder and host. Null when the snapshot does not line up.
+ */
+function memberFilterLabels(project: SidebarProjectNode): Map<string, readonly string[]> | null {
+  const width = (kind: SidebarProjectNode["members"][number]["kind"]) => (kind === "local" ? 1 : 2);
+  if (project.members.reduce((total, member) => total + width(member.kind), 0) !== project.filterLabels.length) return null;
+  const labels = new Map<string, readonly string[]>();
+  let at = 0;
+  for (const member of project.members) {
+    labels.set(member.workspaceId, project.filterLabels.slice(at, at + width(member.kind)));
+    at += width(member.kind);
+  }
+  return labels;
+}
+
+/**
+ * Drops from one machine's model the paired members (and their rows) whose machine has its own
+ * section, so each project appears once, under the machine that owns it. A project left with no
+ * member is dropped entirely; a paired member whose machine has no section stays. The header's
+ * label, host, status and filter labels then describe the members that are left.
+ */
+export function dropMembersShownElsewhere(model: SidebarModel, sectionMachineId: string, sectionIds: ReadonlySet<string>): SidebarModel {
+  let changed = false;
+  const projects: SidebarProjectNode[] = [];
+  for (const project of model.projects) {
+    const elsewhere = new Set(project.members
+      .filter((member) => member.kind === "paired" && member.machineId !== null
+        && member.machineId !== sectionMachineId && sectionIds.has(member.machineId))
+      .map((member) => member.workspaceId));
+    if (elsewhere.size === 0) {
+      projects.push(project);
+      continue;
+    }
+    changed = true;
+    const members = project.members.filter((member) => !elsewhere.has(member.workspaceId));
+    if (members.length === 0) continue;
+    const primaryDropped = elsewhere.has(project.primaryWorkspaceId);
+    const primary = primaryDropped ? members[0]! : members.find((member) => member.workspaceId === project.primaryWorkspaceId) ?? members[0]!;
+    const labels = memberFilterLabels(project);
+    const [folder, host = null] = labels?.get(primary.workspaceId) ?? [];
+    // A lone paired or SSH member names its host in the header (`groupHeaderShowsHost`).
+    const showHost = members.length === 1 && primary.kind !== "local";
+    projects.push({
+      ...project,
+      members,
+      primaryWorkspaceId: primary.workspaceId,
+      label: folder === undefined ? project.label : showHost && host ? `${folder} (${host})` : folder,
+      // The host and the paired status were the dropped primary's; a snapshot carries neither for
+      // the member that takes its place.
+      hostLabel: primaryDropped ? (host ?? null) : project.hostLabel,
+      status: primaryDropped ? null : project.status,
+      filterLabels: labels ? members.flatMap((member) => labels.get(member.workspaceId) ?? []) : [project.label],
+      worktrees: project.worktrees.filter((node) => !elsewhere.has(node.workspaceId)),
+    });
+  }
+  if (!changed) return model;
+  const kept = new Set(projects.map((project) => project.groupId));
+  return {
+    ...model,
+    projects,
+    collapsedGroupIds: model.collapsedGroupIds.filter((groupId) => kept.has(groupId)),
+    emptyState: projects.length > 0 ? null : "noProjects",
+  };
+}
+
+export function useRemoteSidebarModel({ machines, accountMode = false, supervisors, attention, refreshKey = 0 }: RemoteSidebarModelInput): RemoteSidebarSection[] {
   const machinesRef = useRef(machines);
   machinesRef.current = machines;
   const [settled, setSettled] = useState<Record<string, Settled>>({});
@@ -277,12 +348,14 @@ export function useRemoteSidebarModel({ machines, supervisors, attention, refres
   }, [key]);
 
   return useMemo(
-    () =>
-      machines.map((m): RemoteSidebarSection => {
+    () => {
+      const sectionIds = new Set(machines.map((m) => m.machineId));
+      return machines.map((m): RemoteSidebarSection => {
         const entry = m.fetchLike
           ? settled[m.machineId] ?? { state: "loading", model: null, error: null }
           : unconnected(m, settled[m.machineId]);
-        const baseModel = entry.model ? mergeDiscoveredSidebarModel(entry.model, m.discovered) : null;
+        const merged = entry.model ? mergeDiscoveredSidebarModel(entry.model, m.discovered) : null;
+        const baseModel = merged && accountMode ? dropMembersShownElsewhere(merged, m.machineId, sectionIds) : merged;
         // The gateway's OS says nothing about SSH/paired machines behind it. Older
         // snapshots lack per-row metadata; only those downstream rows get unknown.
         const model = baseModel ? {
@@ -307,7 +380,8 @@ export function useRemoteSidebarModel({ machines, supervisors, attention, refres
           model,
           signals: baseModel ? remoteSidebarSignals(baseModel, m.inventory, m.selection, supervisors?.[m.machineId] ?? null, attention?.[m.machineId]) : null,
         };
-      }),
-    [machines, settled, supervisors, attention],
+      });
+    },
+    [accountMode, machines, settled, supervisors, attention],
   );
 }

@@ -110,9 +110,11 @@ describe("BrowserPasswordsGroup", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("That saved login no longer exists.");
   });
 
-  it("opens the Agent MCP tab with the MCP registration panel", async () => {
+  it("keeps only the saved browser logins, with the vault moved to its own section", async () => {
     render(<BrowserPasswordsGroup />);
-    fireEvent.click(await screen.findByRole("tab", { name: "Agent MCP" }));
-    expect(await screen.findByTestId("vault-mcp-section")).toBeInTheDocument();
+    await screen.findAllByTestId("vault-row");
+    expect(screen.queryByRole("tab", { name: "Agent MCP" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Secrets" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "Browser logins" })).toBeNull();
   });
 });

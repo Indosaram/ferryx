@@ -178,7 +178,7 @@ export function useDesktopContinuity(options: {
       const requested = pending.current;
       void getRemoteStatus().then((status) => {
         if (controller.signal.aborted || pending.current !== requested) return;
-        machineId.current = (status as typeof status & { machineId?: string | null }).machineId ?? null;
+        machineId.current = status.machineId ?? null;
         setIntentVersion((version) => version + 1);
       }).catch((error: unknown) => {
         if (controller.signal.aborted || pending.current !== requested) return;

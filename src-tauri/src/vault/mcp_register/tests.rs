@@ -1001,3 +1001,184 @@ fn real_stub_claude_script_records_exact_argv_via_system_cli_runner() {
         ]
     );
 }
+
+fn auto_action(outcomes: &[AutoRegisterOutcome], agent: McpAgent) -> &AutoRegisterAction {
+    &outcomes
+        .iter()
+        .find(|outcome| outcome.agent == agent)
+        .expect("every supported agent has an outcome")
+        .action
+}
+
+#[test]
+fn auto_register_leaves_an_undetected_home_untouched() {
+    let home = TempDir::new().unwrap();
+    let outcomes = auto_register(Some(home.path()), &NoCliRunner);
+    assert_eq!(outcomes.len(), McpAgent::ALL.len());
+    for agent in McpAgent::ALL {
+        assert_eq!(
+            auto_action(&outcomes, agent),
+            &AutoRegisterAction::NotDetected,
+            "{agent}"
+        );
+    }
+    assert_eq!(
+        fs::read_dir(home.path()).unwrap().count(),
+        0,
+        "nothing is created for agents that are not installed"
+    );
+}
+
+#[test]
+fn auto_register_installs_detected_agents_and_a_second_run_is_a_no_op() {
+    let home = TempDir::new().unwrap();
+    fs::create_dir_all(home.path().join(".codex")).unwrap();
+    fs::create_dir_all(home.path().join(".config").join("opencode")).unwrap();
+    let runner = RecordingCliRunner::with_available(&["claude"]);
+
+    let first = auto_register(Some(home.path()), &runner);
+    for agent in [McpAgent::Codex, McpAgent::OpenCode] {
+        assert!(
+            matches!(
+                auto_action(&first, agent),
+                AutoRegisterAction::Installed {
+                    method: InstallMethod::ConfigFile,
+                    ..
+                }
+            ),
+            "{agent}: {:?}",
+            auto_action(&first, agent)
+        );
+    }
+    assert!(
+        matches!(
+            auto_action(&first, McpAgent::Claude),
+            AutoRegisterAction::Installed {
+                method: InstallMethod::Cli,
+                ..
+            }
+        ),
+        "a CLI on PATH counts as installed: {:?}",
+        auto_action(&first, McpAgent::Claude)
+    );
+    assert_eq!(
+        runner.recorded().len(),
+        1,
+        "claude was registered through its CLI"
+    );
+    assert_eq!(
+        auto_action(&first, McpAgent::Mhc),
+        &AutoRegisterAction::NotDetected
+    );
+
+    let codex_path = home.path().join(".codex").join("config.toml");
+    let codex = fs::read_to_string(&codex_path).unwrap();
+    assert!(codex.contains("ferryx-vault"), "{codex}");
+    let opencode_path = home
+        .path()
+        .join(".config")
+        .join("opencode")
+        .join("opencode.json");
+    let opencode = fs::read_to_string(&opencode_path).unwrap();
+    assert!(opencode.contains("ferryx-vault"), "{opencode}");
+
+    let second = auto_register(Some(home.path()), &NoCliRunner);
+    for agent in [McpAgent::Codex, McpAgent::OpenCode] {
+        assert_eq!(
+            auto_action(&second, agent),
+            &AutoRegisterAction::AlreadyEnabled,
+            "{agent}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&codex_path).unwrap(), codex);
+    assert_eq!(fs::read_to_string(&opencode_path).unwrap(), opencode);
+    let codex_dir = home.path().join(".codex");
+    assert!(backups_in(&codex_dir, "config.toml").is_empty());
+    assert_eq!(runner.recorded().len(), 1, "the second run ran no CLI");
+}
+
+#[test]
+fn auto_register_never_touches_an_opted_out_agent() {
+    let home = TempDir::new().unwrap();
+    let codex_dir = home.path().join(".codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let codex_path = codex_dir.join("config.toml");
+    let original = "model = \"o3\"\n";
+    fs::write(&codex_path, original).unwrap();
+    set_opted_out(&opt_out_path(Some(home.path())), McpAgent::Codex, true).unwrap();
+
+    let outcomes = auto_register(Some(home.path()), &NoCliRunner);
+    assert_eq!(
+        auto_action(&outcomes, McpAgent::Codex),
+        &AutoRegisterAction::OptedOut
+    );
+    assert_eq!(fs::read_to_string(&codex_path).unwrap(), original);
+    assert!(backups_in(&codex_dir, "config.toml").is_empty());
+}
+
+#[test]
+fn auto_register_never_overwrites_a_user_modified_entry() {
+    let home = TempDir::new().unwrap();
+    let cfg = home.path().join(".claude.json");
+    let user_entry = concat!(
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"ferryx-vault\": {\n",
+        "      \"command\": \"/opt/ferryx/ferryx-cli\",\n",
+        "      \"args\": [\"vault\", \"mcp\"],\n",
+        "      \"env\": { \"CUSTOM\": \"1\" }\n",
+        "    }\n",
+        "  }\n",
+        "}\n"
+    );
+    fs::write(&cfg, user_entry).unwrap();
+
+    let outcomes = auto_register(Some(home.path()), &NoCliRunner);
+    assert_eq!(
+        auto_action(&outcomes, McpAgent::Claude),
+        &AutoRegisterAction::UserModified
+    );
+    assert_eq!(fs::read_to_string(&cfg).unwrap(), user_entry);
+    assert!(backups_in(home.path(), ".claude.json").is_empty());
+}
+
+#[test]
+fn opt_out_set_round_trips_and_tolerates_a_corrupt_file() {
+    let home = TempDir::new().unwrap();
+    let path = opt_out_path(Some(home.path()));
+    assert!(load_opted_out(&path).is_empty(), "a missing file is empty");
+
+    set_opted_out(&path, McpAgent::Codex, true).unwrap();
+    set_opted_out(&path, McpAgent::Claude, true).unwrap();
+    let stored: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(stored, json!({ "optedOut": ["claude", "codex"] }));
+    set_opted_out(&path, McpAgent::Codex, false).unwrap();
+    assert_eq!(
+        load_opted_out(&path).into_iter().collect::<Vec<_>>(),
+        vec![McpAgent::Claude]
+    );
+
+    fs::write(&path, "{ not json").unwrap();
+    assert!(
+        load_opted_out(&path).is_empty(),
+        "a corrupt file reads as empty"
+    );
+    fs::create_dir_all(home.path().join(".codex")).unwrap();
+    let outcomes = auto_register(Some(home.path()), &NoCliRunner);
+    assert!(
+        matches!(
+            auto_action(&outcomes, McpAgent::Codex),
+            AutoRegisterAction::Installed { .. }
+        ),
+        "a corrupt opt-out file does not block registration: {:?}",
+        auto_action(&outcomes, McpAgent::Codex)
+    );
+
+    set_opted_out(&path, McpAgent::Mhc, true).unwrap();
+    let stored: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        stored,
+        json!({ "optedOut": ["mhc"] }),
+        "the next write replaces the corrupt file"
+    );
+}

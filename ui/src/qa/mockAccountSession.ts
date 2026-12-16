@@ -382,5 +382,8 @@ export function createAccountConnection(params: {
     get isClosed(): boolean {
       return isClosed || params.httpTransport.isClosed === true;
     },
+    routeStats: () => null,
+    subscribeRoute: () => () => {},
+    refreshDirectPath: () => {},
   };
 }

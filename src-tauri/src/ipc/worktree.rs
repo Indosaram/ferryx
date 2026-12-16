@@ -492,6 +492,9 @@ pub async fn cmd_worktree_status<R: Runtime>(
     Ok(status)
 }
 
+/// Advertised by a host whose remote commit accepts `stageAll`; an older host refuses the field.
+pub(crate) const COMMIT_STAGE_ALL_CAPABILITY: &str = "worktreeCommitStageAllV1";
+
 /// A remote commit (todo 39): the fence is required, and the target is only ever a workspace id
 /// and a worktree slug, never a path.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -503,6 +506,9 @@ pub(crate) struct RemoteCommitRequest {
     pub message: String,
     #[serde(default)]
     pub attribute_session_id: Option<String>,
+    /// Stage every change in the worktree before committing (the phone cannot stage files).
+    #[serde(default)]
+    pub stage_all: bool,
 }
 
 /// A remote push (todo 39): the fence is required; never forces.
@@ -606,6 +612,7 @@ pub(crate) async fn commit_for_remote(
             expected_head: Some(request.expected_head),
             expected_branch: Some(request.expected_branch),
             attribution_trailers: attribution,
+            stage_all: request.stage_all,
         };
         let ledger = GitWriteLedger {
             store: &store,
@@ -884,6 +891,7 @@ mod remote_git_write_tests {
             expected_branch: fx.branch.clone(),
             message: "from the phone".into(),
             attribute_session_id: Some("backend-session-1".into()),
+            stage_all: false,
         };
         let run_commit = |request: RemoteCommitRequest| {
             commit_for_remote(

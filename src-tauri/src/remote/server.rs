@@ -3193,6 +3193,57 @@ async fn machine_terminal_upgrade(
     Ok(([(header::CACHE_CONTROL, "no-store")], response).into_response())
 }
 
+/// D1.13: a direct-path switch redials an open terminal from the same device while its relayed
+/// socket may still hold the lease, so the occupancy check must hand the device its own lease
+/// instead of answering `CONTROL_CONFLICT`.
+#[cfg(test)]
+mod same_device_reconnect_tests {
+    use crate::daemon::session_service::DaemonSessionService;
+
+    #[test]
+    fn same_device_reconnect_takes_over_own_occupancy_lease() {
+        let mut controllers = std::collections::HashMap::new();
+        let relayed = DaemonSessionService::acquire_machine_controller_with(
+            &mut controllers,
+            "pane",
+            "phone",
+            false,
+        )
+        .expect("first attach");
+        // The relayed socket is still connected, so its lease is reserved.
+        assert!(controllers["pane"].reserved());
+        assert_eq!(
+            DaemonSessionService::machine_controller_holder(&controllers, "pane", "phone", false),
+            None
+        );
+
+        let direct = DaemonSessionService::acquire_machine_controller_with(
+            &mut controllers,
+            "pane",
+            "phone",
+            false,
+        )
+        .expect("a same-device reconnect is never CONTROL_CONFLICT");
+        assert_eq!(direct.generation, relayed.generation + 1);
+        assert!(*relayed.cancelled.borrow(), "the relayed socket is fenced");
+        assert!(!*direct.cancelled.borrow());
+        assert_eq!(controllers["pane"].device, "phone");
+
+        // Another device is still refused while the direct socket holds the pane.
+        assert_eq!(
+            DaemonSessionService::acquire_machine_controller_with(
+                &mut controllers,
+                "pane",
+                "laptop",
+                false
+            )
+            .err()
+            .as_deref(),
+            Some("CONTROL_CONFLICT")
+        );
+    }
+}
+
 #[cfg(all(test, unix))]
 #[path = "../../tests/support/machine_input_cancellation.rs"]
 pub(crate) mod machine_input_cancellation_tests;
@@ -6315,6 +6366,7 @@ fn gateway_capability_names(
         capabilities.push(super::machine_protocol::LAYOUT_SYNC_CAPABILITY);
         capabilities.push(super::repo_discovery::REPO_DISCOVERY_CAPABILITY);
         capabilities.push(super::resources_api::RESOURCE_USAGE_CAPABILITY);
+        capabilities.push(crate::ipc::worktree::COMMIT_STAGE_ALL_CAPABILITY);
         if terminal_ready {
             capabilities.push("terminalCreateV1");
             capabilities.push("terminalStreamV1");
@@ -14910,6 +14962,24 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             post(super::vault_sync_api::join_approve).layer(axum::extract::DefaultBodyLimit::max(
                 super::vault_sync_api::VAULT_JOIN_JSON_MAX_BYTES,
             )),
+        )
+        .route(
+            "/api/v1/vault/join/auto",
+            post(super::vault_sync_api::join_auto).layer(axum::extract::DefaultBodyLimit::max(
+                super::vault_sync_api::VAULT_JOIN_JSON_MAX_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/vault/devices/introduction",
+            get(super::vault_sync_api::devices_introduction),
+        )
+        .route(
+            "/api/v1/vault/devices/introduce",
+            post(super::vault_sync_api::devices_introduce).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    super::vault_sync_api::VAULT_INTRO_JSON_MAX_BYTES,
+                ),
+            ),
         )
         .route(
             "/api/v1/vault/join/reject",
