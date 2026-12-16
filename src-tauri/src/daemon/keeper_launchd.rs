@@ -540,7 +540,7 @@ impl crate::daemon::keeper_adopt::KeeperRetirement for LaunchdKeeperJob {
         }
     }
 
-    fn wait_gone(&self, pid: u32) -> bool {
+    fn wait_gone(&self, pid: u32) -> io::Result<bool> {
         wait_for_exit(pid, KEEPER_EXIT_WAIT)
     }
 
@@ -550,15 +550,16 @@ impl crate::daemon::keeper_adopt::KeeperRetirement for LaunchdKeeperJob {
 }
 
 /// Waits for `pid` to exit, on the kernel's `EVFILT_PROC`/`NOTE_EXIT` event, for at most
-/// `budget`. `true` once the process is gone, including when it was gone before the call.
-pub fn wait_for_exit(pid: u32, budget: std::time::Duration) -> bool {
-    let Ok(ident) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
+/// `budget`. `Ok(true)` once the process is gone, including when it was gone before the call;
+/// `Ok(false)` when `budget` ran out; `Err` when the exit cannot be awaited (a pid outside
+/// `pid_t`, no kqueue, a registration or wait failure other than ESRCH or EINTR).
+pub fn wait_for_exit(pid: u32, budget: std::time::Duration) -> io::Result<bool> {
+    let ident = libc::pid_t::try_from(pid)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pid does not fit pid_t"))?;
     // SAFETY: `kqueue` takes no arguments; the descriptor is owned and closed below.
     let queue = unsafe { libc::kqueue() };
     if queue < 0 {
-        return false;
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: `queue` was just returned by `kqueue` and nothing else owns it.
     let queue = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(queue) };
@@ -574,7 +575,11 @@ pub fn wait_for_exit(pid: u32, budget: std::time::Duration) -> bool {
         unsafe { libc::kevent(raw, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
     if registered < 0 {
         // ESRCH: the pid no longer names a process, which is the state being waited for.
-        return io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ESRCH) => Ok(true),
+            _ => Err(error),
+        };
     }
     let timeout = libc::timespec {
         tv_sec: budget.as_secs() as libc::time_t,
@@ -585,10 +590,17 @@ pub fn wait_for_exit(pid: u32, budget: std::time::Duration) -> bool {
     loop {
         // SAFETY: room for one event, a valid timeout and a valid queue descriptor.
         let ready = unsafe { libc::kevent(raw, std::ptr::null(), 0, &mut event, 1, &timeout) };
-        if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-            continue;
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
         }
-        return ready > 0 && event.fflags & libc::NOTE_EXIT != 0;
+        if ready > 0 && event.flags & libc::EV_ERROR != 0 {
+            return Err(io::Error::from_raw_os_error(event.data as i32));
+        }
+        return Ok(ready > 0 && event.fflags & libc::NOTE_EXIT != 0);
     }
 }
 
@@ -1042,18 +1054,24 @@ mod tests {
             .unwrap();
         let pid = child.id();
         assert!(
-            !wait_for_exit(pid, std::time::Duration::from_millis(50)),
+            !wait_for_exit(pid, std::time::Duration::from_millis(50)).unwrap(),
             "still running"
         );
         child.kill().unwrap();
         assert!(
-            wait_for_exit(pid, std::time::Duration::from_secs(10)),
+            wait_for_exit(pid, std::time::Duration::from_secs(10)).unwrap(),
             "the exit is an event"
         );
         child.wait().unwrap();
         assert!(
-            wait_for_exit(pid, std::time::Duration::from_millis(1)),
+            wait_for_exit(pid, std::time::Duration::from_millis(1)).unwrap(),
             "a reaped pid is gone"
         );
+    }
+
+    #[test]
+    fn a_pid_outside_pid_t_cannot_be_awaited() {
+        let error = wait_for_exit(u32::MAX, std::time::Duration::from_millis(1)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 }

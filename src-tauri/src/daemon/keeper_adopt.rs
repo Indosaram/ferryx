@@ -47,8 +47,20 @@ pub trait KeeperRetirement {
     /// Stops the job so it is neither relaunched now nor loaded at the next login. On `Err` the job
     /// must be left as it was found.
     fn stop(&self) -> Result<(), String>;
-    /// Waits, bounded, for `pid` to exit. `true` once it has.
-    fn wait_gone(&self, pid: u32) -> bool;
+    /// Waits, bounded, for `pid` to exit: `Ok(true)` once it has, `Ok(false)` when the wait ran
+    /// out, `Err` when this platform could not wait on `pid` at all.
+    fn wait_gone(&self, pid: u32) -> std::io::Result<bool>;
+    /// Whether `pid` still names a process; the fallback when [`Self::wait_gone`] cannot wait.
+    /// Only ESRCH from `kill(pid, 0)` counts as gone, so a process this daemon may not signal
+    /// stays alive.
+    fn pid_alive(&self, pid: u32) -> bool {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return true;
+        };
+        // SAFETY: signal 0 performs only the existence and permission check; nothing is sent.
+        unsafe { libc::kill(pid, 0) == 0 }
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
     /// Deletes the keeper's installed generations, returning the versions removed. Called only once
     /// the keeper process is gone.
     fn remove_generations(&self) -> Result<Vec<String>, String>;
@@ -219,10 +231,19 @@ pub fn adopt_and_retire(
             );
         }
     }
-    if retirement.wait_gone(keeper_pid) {
-        adoption.retired = true;
-        adoption.removed_generations = finish_retirement(handoff, &socket, retirement.as_ref());
-        return Ok(adoption);
+    match retirement.wait_gone(keeper_pid) {
+        Ok(true) => {
+            adoption.retired = true;
+            adoption.removed_generations =
+                finish_retirement(handoff, &socket, retirement.as_ref());
+            return Ok(adoption);
+        }
+        Ok(false) => {}
+        Err(error) => tracing::warn!(
+            keeper_pid,
+            %error,
+            "the booted-out keeper's exit cannot be awaited; probing its pid instead"
+        ),
     }
     tracing::warn!(
         keeper_pid,
@@ -252,13 +273,51 @@ fn watch_keeper_exit(
     retirement: Arc<dyn KeeperRetirement + Send + Sync>,
     pid: u32,
 ) {
-    while !retirement.wait_gone(pid) {}
+    wait_until_gone(retirement.as_ref(), pid, std::thread::sleep);
     let removed = finish_retirement(handoff, &socket, retirement.as_ref());
     tracing::info!(
         pid,
         removed = removed.len(),
         "the booted-out keeper exited; its retirement finished"
     );
+}
+
+/// First and longest pause between pid probes when the keeper's exit cannot be awaited.
+const EXIT_PROBE_BACKOFF_MIN: std::time::Duration = std::time::Duration::from_millis(100);
+const EXIT_PROBE_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Returns once `pid` has exited. Each `wait_gone` is bounded, so a running keeper is waited on
+/// without spinning; when the exit cannot be awaited at all, `pid` is probed with
+/// `pid_alive`, pausing through `pause` with a doubling backoff capped at
+/// [`EXIT_PROBE_BACKOFF_MAX`]. Nothing is handed back while it waits: the PTYs stay here.
+fn wait_until_gone(
+    retirement: &(dyn KeeperRetirement + Send + Sync),
+    pid: u32,
+    mut pause: impl FnMut(std::time::Duration),
+) {
+    let mut backoff = EXIT_PROBE_BACKOFF_MIN;
+    let mut warned = false;
+    loop {
+        match retirement.wait_gone(pid) {
+            Ok(true) => return,
+            Ok(false) => backoff = EXIT_PROBE_BACKOFF_MIN,
+            Err(error) => {
+                if !warned {
+                    warned = true;
+                    tracing::warn!(
+                        pid,
+                        %error,
+                        "the keeper's exit cannot be awaited; probing its pid with backoff"
+                    );
+                }
+                if !retirement.pid_alive(pid) {
+                    return;
+                }
+                pause(backoff);
+                backoff = (backoff * 2).min(EXIT_PROBE_BACKOFF_MAX);
+            }
+        }
+    }
 }
 
 /// Runs once the keeper pid has exited: drops the connection, removes the stale socket and the
@@ -639,11 +698,11 @@ mod tests {
                 .ok_or_else(|| std::io::Error::last_os_error().to_string())
         }
 
-        fn wait_gone(&self, _pid: u32) -> bool {
+        fn wait_gone(&self, _pid: u32) -> std::io::Result<bool> {
             if self.late_exit && self.waits.fetch_add(1, Ordering::SeqCst) == 0 {
-                return false;
+                return Ok(false);
             }
-            self.child.lock().unwrap().wait().is_ok()
+            Ok(self.child.lock().unwrap().wait().is_ok())
         }
 
         fn remove_generations(&self) -> Result<Vec<String>, String> {
@@ -669,6 +728,61 @@ mod tests {
 
     fn pid_alive(pid: u32) -> bool {
         unsafe { libc::kill(pid as i32, 0) == 0 }
+    }
+
+    /// A keeper whose exit can never be awaited and whose pid is reported alive for `alive_probes`
+    /// probes.
+    struct UnwaitableJob {
+        alive_probes: usize,
+        probes: AtomicUsize,
+        waits: AtomicUsize,
+    }
+
+    impl KeeperRetirement for UnwaitableJob {
+        fn job_pid(&self) -> Result<Option<u32>, String> {
+            Ok(None)
+        }
+        fn stop(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn wait_gone(&self, _pid: u32) -> std::io::Result<bool> {
+            self.waits.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::from_raw_os_error(libc::EBADF))
+        }
+        fn pid_alive(&self, _pid: u32) -> bool {
+            self.probes.fetch_add(1, Ordering::SeqCst) < self.alive_probes
+        }
+        fn remove_generations(&self) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// An exit that cannot be awaited falls back to pid probes with a doubling, capped backoff
+    /// and ends once the pid is gone, instead of spinning on the failed wait.
+    #[test]
+    fn an_unwaitable_exit_is_probed_with_backoff_until_the_pid_is_gone() {
+        let job = UnwaitableJob {
+            alive_probes: 8,
+            probes: AtomicUsize::new(0),
+            waits: AtomicUsize::new(0),
+        };
+        let mut pauses = Vec::new();
+        wait_until_gone(&job, 4242, |pause| pauses.push(pause));
+        assert_eq!(job.probes.load(Ordering::SeqCst), 9);
+        assert_eq!(job.waits.load(Ordering::SeqCst), 9);
+        let ms: Vec<u128> = pauses.iter().map(Duration::as_millis).collect();
+        assert_eq!(ms, vec![100, 200, 400, 800, 1600, 3200, 5000, 5000]);
+    }
+
+    /// The default probe treats only ESRCH as gone: this process is alive, a reaped child is not.
+    #[test]
+    fn the_default_pid_probe_reports_only_an_absent_pid_gone() {
+        let job = RecordedJob::default();
+        assert!(job.pid_alive(std::process::id()));
+        let mut child = Command::new("/bin/sh").arg("-c").arg("exit 0").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!job.pid_alive(pid));
     }
 
     /// Waits until the hub's history for `session_id` contains `needle`.
@@ -997,8 +1111,8 @@ mod tests {
             self.stops.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
-        fn wait_gone(&self, _pid: u32) -> bool {
-            true
+        fn wait_gone(&self, _pid: u32) -> std::io::Result<bool> {
+            Ok(true)
         }
         fn remove_generations(&self) -> Result<Vec<String>, String> {
             Ok(Vec::new())
