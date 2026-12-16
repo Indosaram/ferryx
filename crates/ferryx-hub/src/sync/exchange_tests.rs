@@ -259,7 +259,7 @@ async fn a_full_page_in_either_direction_fits_the_route_body_limit() {
         .unwrap();
     assert!(serde_json::to_vec(&row).unwrap().len() <= EXCHANGE_PAGE_BYTES);
     // The relay forwards at most 8 MiB, after end-to-end encoding (base64, 4/3).
-    assert!(EXCHANGE_BODY_MAX / 3 * 4 < 8 * 1024 * 1024);
+    const { assert!(EXCHANGE_BODY_MAX / 3 * 4 < 8 * 1024 * 1024) };
 }
 
 #[tokio::test]

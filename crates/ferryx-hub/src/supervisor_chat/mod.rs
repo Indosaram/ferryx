@@ -578,7 +578,7 @@ pub async fn send_turn(
     let in_flight = InFlight::enter(&request_id);
     let user_turn =
         match claim_request(pool, &thread, &request_id, &prompt, origin_machine_id).await? {
-            Claim::Inserted(turn) => turn,
+            Claim::Inserted(turn) => *turn,
             Claim::Existing(row) => return replay(pool, thread_id, &request_id, row).await,
         };
     // The claimed turn runs in its own task, so a caller that goes away (a dropped HTTP
@@ -685,7 +685,7 @@ pub(crate) fn in_flight_request_ids() -> Vec<String> {
 }
 
 enum Claim {
-    Inserted(SupervisorTurn),
+    Inserted(Box<SupervisorTurn>),
     Existing(TurnRow),
 }
 
@@ -738,7 +738,7 @@ async fn claim_request(
         .map_err(storage_failure)?;
     tx.commit().await.map_err(storage_failure)?;
 
-    Ok(Claim::Inserted(SupervisorTurn {
+    Ok(Claim::Inserted(Box::new(SupervisorTurn {
         turn_id,
         thread_id: thread.thread_id.clone(),
         role: "user".to_owned(),
@@ -750,7 +750,7 @@ async fn claim_request(
         duration_ms: None,
         error: None,
         created_at,
-    }))
+    })))
 }
 
 /// Answers a repeated `requestId` from the stored turns without running anything.
