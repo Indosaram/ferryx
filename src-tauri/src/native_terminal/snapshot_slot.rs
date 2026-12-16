@@ -51,6 +51,10 @@ pub struct SnapshotSlot {
     /// Whether the last completed frame found the surface occluded. Kitty animations are not
     /// ticked and arm no pump deadline while this holds.
     render_suspended: AtomicBool,
+    /// Whether the webview still waits for a presentation receipt: set by every attachment change,
+    /// every bounds or render request from the pane and the surface turning visible again, and
+    /// taken by the presented frame that emits the receipt. Output frames emit nothing.
+    receipt_wanted: AtomicBool,
     /// Set when output advanced the grid and no frame was built for it yet: the pump only marks
     /// the slot and schedules a render, and the render builds the frame when it actually runs, so
     /// a burst of output batches between two renders costs one snapshot. While set, the ready
@@ -84,6 +88,7 @@ impl SnapshotSlot {
             attached: AtomicBool::new(false),
             attachment_epoch: AtomicU64::new(1),
             render_suspended: AtomicBool::new(false),
+            receipt_wanted: AtomicBool::new(true),
             stale: AtomicBool::new(false),
             frame_builder: Mutex::new(None),
             animation_wake: tokio::sync::Notify::new(),
@@ -113,6 +118,7 @@ impl SnapshotSlot {
         self.attached.store(attached, Ordering::SeqCst);
         // A new attachment owns a new surface; its visibility is unknown until it renders.
         self.render_suspended.store(false, Ordering::Release);
+        self.receipt_wanted.store(true, Ordering::Release);
         if !attached {
             *ready = None;
         }
@@ -261,8 +267,19 @@ impl SnapshotSlot {
     /// Becoming visible again wakes the pump so a paused animation resumes.
     pub(crate) fn set_render_suspended(&self, suspended: bool) {
         if self.render_suspended.swap(suspended, Ordering::AcqRel) && !suspended {
+            self.receipt_wanted.store(true, Ordering::Release);
             self.animation_wake.notify_one();
         }
+    }
+
+    /// Asks for a presentation receipt from the next presented frame (see `receipt_wanted`).
+    pub(crate) fn request_presentation_receipt(&self) {
+        self.receipt_wanted.store(true, Ordering::Release);
+    }
+
+    /// Whether a presented frame must emit a presentation receipt; clears the request.
+    pub(crate) fn take_presentation_receipt_request(&self) -> bool {
+        self.receipt_wanted.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn render_suspended(&self) -> bool {

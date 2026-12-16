@@ -76,6 +76,21 @@ impl MachineReceiver {
             output = self.receiver.recv() => output.ok_or(MachineOutputError::Closed),
         }
     }
+
+    /// An already-queued chunk, without waiting: `Ok(None)` when nothing is queued. Like
+    /// [`Self::recv`], a fired overflow or close wins over queued output.
+    pub fn try_recv(&mut self) -> Result<Option<ChargedOutput<OutputChunk>>, MachineOutputError> {
+        if let Some(error) = *self.status.borrow() {
+            self.receiver.close();
+            while self.receiver.try_recv().is_ok() {}
+            return Err(error);
+        }
+        match self.receiver.try_recv() {
+            Ok(output) => Ok(Some(output)),
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(MachineOutputError::Closed),
+        }
+    }
 }
 
 pub(super) struct MachineSender {
@@ -231,6 +246,33 @@ impl TerminalOutputHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn machine_try_recv_drains_queued_output_until_overflow_or_close() {
+        let hub = TerminalOutputHub::new(4096);
+        hub.register_session("drain");
+        let mut attachment = hub
+            .subscribe_machine("drain", None)
+            .expect("session exists")
+            .expect("attach admitted");
+        let receiver = &mut attachment.receiver;
+        assert!(receiver.try_recv().expect("open").is_none());
+        hub.publish("drain", b"one".to_vec());
+        hub.publish("drain", b"two".to_vec());
+        let first = receiver.try_recv().expect("open").expect("queued");
+        let second = receiver.try_recv().expect("open").expect("queued");
+        assert_eq!(first.value.bytes.as_ref(), b"one");
+        assert_eq!(second.value.bytes.as_ref(), b"two");
+        assert!(receiver.try_recv().expect("open").is_none());
+
+        // A close wins over output still queued, exactly as `recv` reports it.
+        hub.publish("drain", b"three".to_vec());
+        hub.remove_session("drain");
+        assert_eq!(
+            receiver.try_recv().expect_err("closed"),
+            MachineOutputError::Closed
+        );
+    }
 
     #[test]
     fn machine_full_replay_strips_device_queries_and_remaps_ranges() {

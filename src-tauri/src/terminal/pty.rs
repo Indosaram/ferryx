@@ -1348,7 +1348,7 @@ impl PtyManager {
         }
         let mut child = PaneChildGuard(Some(child));
 
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(1024);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(crate::terminal::session::OUTPUT_QUEUE_CHUNKS);
         // Taken while the master is still in hand: the session keeps it for the whole of its life,
         // so a close can end the reader even after a failed export took the master away.
         let reader_interrupt = pair.master.interrupt_handle();
@@ -3099,6 +3099,11 @@ mod tests {
         let session = manager
             .get_session(&session_id)
             .expect("session registered");
+        // The reader runs at most the bounded queue (about 1 MiB) ahead of its output pump.
+        assert_eq!(
+            rx.max_capacity(),
+            crate::terminal::session::OUTPUT_QUEUE_CHUNKS
+        );
 
         // `yes` fills the output channel and nothing receives from it, so the reader ends up blocked
         // in its send with the next chunk in hand. Only a receive frees a slot, so once the channel is

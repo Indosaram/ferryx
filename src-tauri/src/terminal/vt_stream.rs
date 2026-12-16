@@ -242,6 +242,11 @@ impl VtUnitSplitter {
 
     pub fn push(&mut self, sequence: u64, bytes: &[u8], out: &mut Vec<Unit>) {
         self.sequence = sequence;
+        // Text is gathered a byte or a run at a time and leaves as one unit at the end of the push,
+        // so size it once instead of doubling from empty after every flush. Capped at the flush
+        // size, beyond which the text leaves early anyway, so a push that turns out to be an
+        // image never parks a chunk-sized buffer here.
+        self.text.reserve(bytes.len().min(self.text_flush_bytes));
         let mut index = 0;
         while index < bytes.len() {
             let byte = bytes[index];

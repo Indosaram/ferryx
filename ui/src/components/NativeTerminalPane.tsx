@@ -8,7 +8,7 @@ import { toast } from "sonner";
 import { cn } from "../lib/cn";
 import { matchesAttachTuple } from "../lib/localSplitContract";
 import { persistNativeBinding } from "../lib/localSplitLifecycle";
-import { appendNativeRecoveryEvent, nativeQaEnabled, observeNativeOutput, recordNativeBindingPersisted, writeNativeRecoverySnapshot, registerNativeSnapshotPane, installNativeSnapshotObserver, type NativeRecoverySnapshot } from "../lib/nativeQaReceipts";
+import { appendNativeRecoveryEvent, nativeQaEnabled, nativeQaKnownOff, observeNativeOutput, recordNativeBindingPersisted, writeNativeRecoverySnapshot, registerNativeSnapshotPane, installNativeSnapshotObserver, type NativeRecoverySnapshot } from "../lib/nativeQaReceipts";
 import type { PaneAttachTuple, PanePresentationReceipt } from "../lib/types";
 import type { LocalRecoveryAdmissionResult } from "../state/workspaceStore";
 import type { TerminalActivity } from "../lib/activity";
@@ -16,6 +16,7 @@ import {
   attachNativeTerminalLifecycle,
   detachNativeTerminalLifecycle,
   emitNativeTerminalPresentation,
+  nativeTerminalPresentationPending,
   settleNativeTerminalExit,
   presentNativeTerminalLifecycle,
   reattachNativeTerminalLifecycle,
@@ -747,6 +748,10 @@ export function NativeTerminalPane({
   }, []);
   const [scrollbar, setScrollbar] = useState<ScrollbarMetrics | null>(null);
   const [isScrollbarRevealed, setIsScrollbarRevealed] = useState(false);
+  // Output grows the scrollback on every batch, so the latest metrics live here and reach
+  // state only when the track would draw them (see storeScrollbar).
+  const scrollbarRef = useRef<ScrollbarMetrics | null>(null);
+  const isScrollbarRevealedRef = useRef(false);
   const [isCmdHeld, setIsCmdHeld] = useState(false);
   const [linkHover, setLinkHover] = useState<{
     left: number;
@@ -897,6 +902,9 @@ export function NativeTerminalPane({
     return () => { presentationIdentityRef.current = null; };
   }, [bindingKey, paneIdentity, surfaceSessionId, session?.incarnation, session?.daemonEpoch]);
 
+  // The backend can repeat a receipt for the tuple this pane already consumed. That changes
+  // nothing until bounds are sent again, the surface detaches, or a waiter still needs it.
+  const consumedPresentationRef = useRef<PaneAttachTuple | null>(null);
   // set_bounds stops waiting for the GPU after its deadline and answers `renderDeferred`,
   // which arms nothing. The frame still completes later and the backend announces it with
   // this receipt; without consuming it the pane keeps its opaque cover over a live surface
@@ -905,6 +913,7 @@ export function NativeTerminalPane({
     if (!isTauri() || !targetSessionId) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
+    consumedPresentationRef.current = null;
     void listen<PanePresentationReceipt>("pane_presentation_receipt", (event) => {
       const tuple = event.payload?.attachTuple;
       if (disposed || event.payload?.presented !== true || !tuple || tuple.backendSessionId !== targetSessionId) return;
@@ -914,6 +923,9 @@ export function NativeTerminalPane({
           identity.paneIdentity !== tuple.paneIdentity ||
           identity.backendSessionId !== tuple.backendSessionId ||
           identity.bindingKey !== tuple.bindingKey) return;
+      const consumed = consumedPresentationRef.current;
+      if (consumed && matchesAttachTuple(consumed, tuple) && !nativeTerminalPresentationPending(tuple)) return;
+      consumedPresentationRef.current = tuple;
       setPresentation((current) =>
         current?.backendSessionId === tuple.backendSessionId && current.paneIdentity === tuple.paneIdentity &&
         current.bindingKey === tuple.bindingKey
@@ -1012,7 +1024,10 @@ export function NativeTerminalPane({
       clearTimeout(scrollbarHideTimeoutRef.current);
       scrollbarHideTimeoutRef.current = null;
     }
+    isScrollbarRevealedRef.current = true;
     setIsScrollbarRevealed(true);
+    // Metrics that arrived while the track was hidden were kept out of state.
+    setScrollbar(scrollbarRef.current);
   }, []);
 
   const scheduleScrollbarHide = useCallback((delay = NATIVE_TERMINAL_SCROLLBAR_HIDE_DELAY_MS) => {
@@ -1022,6 +1037,7 @@ export function NativeTerminalPane({
     scrollbarHideTimeoutRef.current = setTimeout(() => {
       scrollbarHideTimeoutRef.current = null;
       if (!isScrollbarHoveredRef.current && scrollbarDragRef.current === null) {
+        isScrollbarRevealedRef.current = false;
         setIsScrollbarRevealed(false);
       }
     }, delay);
@@ -1058,12 +1074,15 @@ export function NativeTerminalPane({
     if (typeof receipt.cols === "number" && typeof receipt.rows === "number" && receipt.cols > 0 && receipt.rows > 0) {
       copyModeGridRef.current = { cols: receipt.cols, rows: receipt.rows };
     }
-    setImeAnchor({
+    const next = {
       left: (receipt.cursorCol * receipt.cellWidthPx) / scaleFactor,
       top: (receipt.cursorRow * receipt.cellHeightPx) / scaleFactor,
       width: receipt.cellWidthPx / scaleFactor,
       height: receipt.cellHeightPx / scaleFactor,
-    });
+    };
+    // Every keystroke and bounds receipt lands here; an unmoved cursor must not re-render.
+    setImeAnchor((prev) => prev && prev.left === next.left && prev.top === next.top &&
+      prev.width === next.width && prev.height === next.height ? prev : next);
   }, []);
 
   // The input receipt is no longer returned by the send command, so the anchor follows the
@@ -1085,12 +1104,25 @@ export function NativeTerminalPane({
     };
   }, [updateImeAnchor]);
 
+  // A hidden track only changes when its thumb appears or disappears, so other updates stay
+  // in the ref until it is revealed or dragged; revealScrollbar commits the latest.
+  const storeScrollbar = useCallback((metrics: ScrollbarMetrics) => {
+    const { total, offset, len } = metrics;
+    const prev = scrollbarRef.current;
+    if (prev && prev.total === total && prev.offset === offset && prev.len === len) return;
+    const next = { total, offset, len };
+    scrollbarRef.current = next;
+    if (isScrollbarRevealedRef.current || scrollbarDragRef.current !== null ||
+        nativeScrollbarThumb(prev).visible !== nativeScrollbarThumb(next).visible) {
+      setScrollbar(next);
+    }
+  }, []);
+
   const updateScrollbar = useCallback((metrics: NativeTerminalScrollbarPayload | undefined) => {
     if (!metrics) return;
     scrollbarRevisionRef.current += 1;
-    const { total, offset, len } = metrics;
-    setScrollbar((prev) => prev && prev.total === total && prev.offset === offset && prev.len === len ? prev : { total, offset, len });
-  }, []);
+    storeScrollbar(metrics);
+  }, [storeScrollbar]);
 
   const refreshScrollbar = useCallback(() => {
     if (!visible || !isTauri() || !targetSessionId) return;
@@ -1100,14 +1132,13 @@ export function NativeTerminalPane({
     })
       .then((metrics) => {
         if (reqRevision === scrollbarRevisionRef.current && metrics) {
-          const { total, offset, len } = metrics;
-          setScrollbar((prev) => prev && prev.total === total && prev.offset === offset && prev.len === len ? prev : { total, offset, len });
+          storeScrollbar(metrics);
         }
       })
       .catch((error: unknown) => {
         reportNativeTerminalIpcFailure("cmd_native_terminal_scrollbar", error);
       });
-  }, [targetSessionId, visible]);
+  }, [storeScrollbar, targetSessionId, visible]);
 
   const handleTerminalClick = useCallback(
     async (
@@ -2275,9 +2306,10 @@ export function NativeTerminalPane({
 
   const scrollToTrackPosition = useCallback((clientY: number, grabOffsetPx: number) => {
     const track = scrollbarTrackRef.current;
-    if (!track || !scrollbar || !targetSessionId || !isTauri()) return;
+    const metrics = scrollbarRef.current;
+    if (!track || !metrics || !targetSessionId || !isTauri()) return;
 
-    const thumb = nativeScrollbarThumb(scrollbar);
+    const thumb = nativeScrollbarThumb(metrics);
     const rect = track.getBoundingClientRect();
     const thumbHeightPx = Math.max(
       NATIVE_TERMINAL_SCROLLBAR_MIN_THUMB_PX,
@@ -2288,9 +2320,11 @@ export function NativeTerminalPane({
       availablePx,
       Math.max(0, clientY - rect.top - grabOffsetPx),
     );
-    const maxOffset = Math.max(0, scrollbar.total - scrollbar.len);
+    const maxOffset = Math.max(0, metrics.total - metrics.len);
     const offset = Math.round((topPx / availablePx) * maxOffset);
-    setScrollbar({ ...scrollbar, offset });
+    const next = { ...metrics, offset };
+    scrollbarRef.current = next;
+    setScrollbar(next);
 
     const generation = isRemoteWorkspaceId(session?.workspaceId) ? session?.remoteGeneration ?? null : null;
     void invoke("cmd_native_terminal_scroll", {
@@ -2303,7 +2337,7 @@ export function NativeTerminalPane({
         reportNativeTerminalIpcFailure("cmd_native_terminal_scroll", error);
         refreshScrollbar();
       });
-  }, [refreshScrollbar, scrollbar, targetSessionId]);
+  }, [refreshScrollbar, targetSessionId]);
 
   // Scrollbar drags fire a pointermove per input event; coalesce them to one scroll IPC per
   // animation frame carrying only the latest position.
@@ -2322,7 +2356,9 @@ export function NativeTerminalPane({
   useEffect(() => {
     if (!visible || !targetSessionId || !isTauri()) {
       scrollbarRevisionRef.current += 1;
+      scrollbarRef.current = null;
       setScrollbar(null);
+      isScrollbarRevealedRef.current = false;
       setIsScrollbarRevealed(false);
       if (scrollbarHideTimeoutRef.current !== null) {
         clearTimeout(scrollbarHideTimeoutRef.current);
@@ -2499,7 +2535,7 @@ export function NativeTerminalPane({
       pendingMotionRef.current = null;
       document.body.style.cursor = "";
     };
-  }, [handleTerminalClick, refreshScrollbar, scheduleScrollbarHide, scrollToTrackPosition, sendMouse, targetSessionId, visible]);
+  }, [handleTerminalClick, refreshScrollbar, scheduleScrollbarHide, sendMouse, targetSessionId, visible]);
 
   useEffect(() => {
     if (!visible) {
@@ -3161,8 +3197,8 @@ export function NativeTerminalPane({
       const dispatchedTuple = getDurableNativeBinding(targetSessionId);
       if (!dispatchedTuple) return;
       // The QA recovery snapshot measures the pane again, so it is only taken for geometry that
-      // is actually sent, never for a measurement the dedupe drops.
-      if (currentOwner.live) {
+      // is actually sent, never for a measurement the dedupe drops, and never once QA is known off.
+      if (currentOwner.live && !nativeQaKnownOff()) {
         const snapshot = writeCurrentNativeSnapshot();
         if (snapshot && matchesAttachTuple(snapshot.attachTuple, dispatchedTuple)) {
           void writeNativeRecoverySnapshot(snapshot).catch(() => {});
@@ -3180,6 +3216,8 @@ export function NativeTerminalPane({
       }
       rearmForAttemptGeneration = null;
       inFlight = true;
+      // The frame for these bounds may be announced by a receipt again.
+      consumedPresentationRef.current = null;
       scaleFactorRef.current = nextGeometry.scaleFactor;
       switchDebug("terminal.surface.bounds.start", {
         localSessionId: sessionId,
@@ -3794,10 +3832,15 @@ export function NativeTerminalPane({
 
     // ResizeObserver does not fire when only the monitor pixel density changes.
     let resolutionQuery: MediaQueryList | null = null;
+    let queriedScale: number | null = null;
     const updateDeviceScale = () => {
-      resolutionQuery?.removeEventListener("change", updateDeviceScale);
-      resolutionQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
-      resolutionQuery.addEventListener("change", updateDeviceScale);
+      // Window resizes fire continuously; the query only has to follow a density change.
+      if (window.devicePixelRatio !== queriedScale) {
+        queriedScale = window.devicePixelRatio;
+        resolutionQuery?.removeEventListener("change", updateDeviceScale);
+        resolutionQuery = window.matchMedia(`(resolution: ${queriedScale}dppx)`);
+        resolutionQuery.addEventListener("change", updateDeviceScale);
+      }
       if (isAttached) reportBounds();
     };
     updateDeviceScale();
@@ -3906,6 +3949,7 @@ export function NativeTerminalPane({
       )
         .then((detached) => {
           if (detached) {
+            consumedPresentationRef.current = null;
             setPresentation((current) =>
               current?.backendSessionId === targetSessionId ? null : current,
             );
@@ -4068,7 +4112,7 @@ export function NativeTerminalPane({
         if (event.deltaMode === WheelEvent.DOM_DELTA_LINE) {
           deltaRows = Math.trunc(event.deltaY * 3);
         } else if (event.deltaMode === WheelEvent.DOM_DELTA_PAGE) {
-          deltaRows = Math.trunc(event.deltaY * (scrollbar?.len ?? 0));
+          deltaRows = Math.trunc(event.deltaY * (scrollbarRef.current?.len ?? 0));
         } else {
           const pixels = wheelPixelRemainderRef.current + event.deltaY;
           deltaRows = Math.trunc(pixels / 20);

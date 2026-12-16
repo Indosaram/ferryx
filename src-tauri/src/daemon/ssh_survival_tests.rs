@@ -2325,6 +2325,7 @@ async fn retained_ssh_agent_state_changes_reach_clients_attached_through_the_suc
         after_sequence: None,
         control_only: false,
         binary_output: false,
+        history_as_segments: false,
     })
     .unwrap();
     attach.push(b'\n');

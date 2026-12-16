@@ -16,6 +16,14 @@ pub(crate) mod windows_input;
 #[path = "pty_reader.rs"]
 mod pty_reader;
 
+/// Chunks a session's reader may queue for its output pump before its send waits.
+///
+/// The pump parses, splits and records every chunk under the session lock, so it is slower than
+/// the reader's copy; a deeper queue only lets `cat bigfile` run further ahead of the screen, which
+/// Ctrl-C and a handover drain then wait out. At one `pty_reader::READ_BUFFER` read per chunk
+/// this bounds the queue at 1 MiB (64 chunks).
+pub(crate) const OUTPUT_QUEUE_CHUNKS: usize = 1024 * 1024 / pty_reader::READ_BUFFER;
+
 #[cfg(windows)]
 pub(crate) mod windows_suspend {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -2626,7 +2634,7 @@ impl PtySession {
             });
         }
 
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(1024);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(OUTPUT_QUEUE_CHUNKS);
         let output_tx = Arc::new(Mutex::new(Some(tx)));
         let reader_tx = output_tx
             .lock()
