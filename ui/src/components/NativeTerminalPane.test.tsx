@@ -974,6 +974,33 @@ describe("NativeTerminalPane geometry reporting contract", () => {
     });
   });
 
+  it("rebuilds the resolution query only when the pixel density changes", async () => {
+    const matchMedia = vi.spyOn(window, "matchMedia");
+    const session = createSession("term-session-dpr-query");
+    await renderNative(<NativeTerminalPane sessionId="term-session-dpr-query" session={session} />);
+    const queries = () => matchMedia.mock.calls
+      .map(([query]) => query)
+      .filter((query) => query.startsWith("(resolution:"));
+    const mounted = queries().length;
+    expect(queries().at(-1)).toBe("(resolution: 2dppx)");
+
+    // When: the window is dragged to a new size at the same density.
+    act(() => {
+      for (let event = 0; event < 5; event += 1) window.dispatchEvent(new Event("resize"));
+    });
+
+    // Then: the existing query keeps watching that density.
+    expect(queries()).toHaveLength(mounted);
+
+    // When: the window lands on a monitor with another density.
+    Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: 1.5 });
+    act(() => { window.dispatchEvent(new Event("resize")); });
+
+    // Then: the query follows the new density once.
+    expect(queries()).toHaveLength(mounted + 1);
+    expect(queries().at(-1)).toBe("(resolution: 1.5dppx)");
+  });
+
   it("omits geometry in cmd_native_terminal_attach when viewport has zero-area dimensions on mount", async () => {
     HTMLElement.prototype.getBoundingClientRect = function () {
       return {

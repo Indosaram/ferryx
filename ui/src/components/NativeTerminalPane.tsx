@@ -3822,10 +3822,15 @@ export function NativeTerminalPane({
 
     // ResizeObserver does not fire when only the monitor pixel density changes.
     let resolutionQuery: MediaQueryList | null = null;
+    let queriedScale: number | null = null;
     const updateDeviceScale = () => {
-      resolutionQuery?.removeEventListener("change", updateDeviceScale);
-      resolutionQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
-      resolutionQuery.addEventListener("change", updateDeviceScale);
+      // Window resizes fire continuously; the query only has to follow a density change.
+      if (window.devicePixelRatio !== queriedScale) {
+        queriedScale = window.devicePixelRatio;
+        resolutionQuery?.removeEventListener("change", updateDeviceScale);
+        resolutionQuery = window.matchMedia(`(resolution: ${queriedScale}dppx)`);
+        resolutionQuery.addEventListener("change", updateDeviceScale);
+      }
       if (isAttached) reportBounds();
     };
     updateDeviceScale();
