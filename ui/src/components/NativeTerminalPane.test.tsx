@@ -1008,6 +1008,8 @@ describe("NativeTerminalPane geometry reporting contract", () => {
   ])("measures the QA geometry snapshot on a bounds update only while QA is $qa", async ({ qa, measured }) => {
     resetNativeQaCapabilityForTest();
     onTestFinished(resetNativeQaCapabilityForTest);
+    // A QA run keeps an output listener on the pane; its byte channel is outside this contract.
+    vi.spyOn(terminalEventBus, "subscribeOutput").mockReturnValue(() => undefined);
     tauriCoreMocks.invoke.mockImplementation(async (command) =>
       command === "cmd_native_qa_enabled" ? qa === "on" : undefined,
     );
