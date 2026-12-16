@@ -31,7 +31,7 @@ use super::memory_sync::StoreMemoryBackend;
 use crate::remote::state::RemoteGatewayState;
 
 /// Where chat events go: the desktop and the owner machine sockets in production.
-pub(crate) type EventSink = dyn Fn(ChatEvent) + Send + Sync;
+pub(crate) type EventSink<'a> = dyn Fn(ChatEvent) + Send + Sync + 'a;
 
 /// Everything one chat op may reach.
 pub(crate) struct ChatRoute<'a> {
@@ -41,12 +41,12 @@ pub(crate) struct ChatRoute<'a> {
     pub outbox: &'a Outbox,
     /// This machine's lease machine id (`originMachineId` of what it queues).
     pub machine_id: String,
-    pub events: &'a EventSink,
+    pub events: &'a EventSink<'a>,
 }
 
 impl<'a> ChatRoute<'a> {
     /// This daemon's hub, memory store and holder link.
-    pub(crate) fn daemon(outbox: &'a Outbox, machine_id: String, events: &'a EventSink) -> Self {
+    pub(crate) fn daemon(outbox: &'a Outbox, machine_id: String, events: &'a EventSink<'a>) -> Self {
         Self {
             chat: &GenerationChatBackend,
             memory: &StoreMemoryBackend,

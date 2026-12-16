@@ -155,7 +155,7 @@ struct Fixture {
     holder: FakeHolder,
     memory: FakeMemory,
     events: Arc<Mutex<Vec<ChatEvent>>>,
-    sink: Box<EventSink>,
+    sink: Box<EventSink<'static>>,
 }
 
 impl Fixture {
