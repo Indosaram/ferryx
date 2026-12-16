@@ -157,9 +157,9 @@ fn clear_keeper_routing(
 ) -> Result<crate::daemon::keeper_session::ActivationOutcome, KeeperStartupError> {
     store
         .set_keeper_enabled(false)
-        .map(|_| {
-            crate::daemon::keeper_session::ActivationOutcome::Suppressed { keeper_sessions: 0 }
-        })
+        .map(
+            |_| crate::daemon::keeper_session::ActivationOutcome::Suppressed { keeper_sessions: 0 },
+        )
         .map_err(|error| KeeperStartupError::OwnershipWriteRefused {
             detail: error.to_string(),
         })

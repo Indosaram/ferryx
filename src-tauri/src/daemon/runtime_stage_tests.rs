@@ -331,7 +331,10 @@ fn a_macos_executable_outside_an_app_bundle_stages_as_a_single_file() {
     // A `MacOS` dir that is not inside an `.app` is still a bare install.
     let loose = temp.path().join("Contents/MacOS/ferryx-cli");
     write_exe(&loose, b"cli");
-    assert_eq!(source_for_target(&loose, true).unwrap(), file_source(&loose));
+    assert_eq!(
+        source_for_target(&loose, true).unwrap(),
+        file_source(&loose)
+    );
 }
 
 #[test]

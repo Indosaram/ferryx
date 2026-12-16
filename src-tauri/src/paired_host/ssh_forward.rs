@@ -746,8 +746,7 @@ where
         crate::ipc::run_blocking(|| Ok(super::secure_http::client_attach_public_key()))
             .await
             .map_err(|error| {
-                ServiceError::new(error.code.to_string(), error.message)
-                    .with_details(error.details)
+                ServiceError::new(error.code.to_string(), error.message).with_details(error.details)
             })?
             .map_err(|error| ServiceError::new(error.code, "client attach identity unavailable"))?;
     let mut input = client_key.into_bytes();

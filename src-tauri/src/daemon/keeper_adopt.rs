@@ -234,8 +234,7 @@ pub fn adopt_and_retire(
     match retirement.wait_gone(keeper_pid) {
         Ok(true) => {
             adoption.retired = true;
-            adoption.removed_generations =
-                finish_retirement(handoff, &socket, retirement.as_ref());
+            adoption.removed_generations = finish_retirement(handoff, &socket, retirement.as_ref());
             return Ok(adoption);
         }
         Ok(false) => {}
@@ -779,7 +778,11 @@ mod tests {
     fn the_default_pid_probe_reports_only_an_absent_pid_gone() {
         let job = RecordedJob::default();
         assert!(job.pid_alive(std::process::id()));
-        let mut child = Command::new("/bin/sh").arg("-c").arg("exit 0").spawn().unwrap();
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .unwrap();
         let pid = child.id();
         child.wait().unwrap();
         assert!(!job.pid_alive(pid));

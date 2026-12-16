@@ -656,17 +656,23 @@ fn ssh_grant_exit_code_alone_names_an_absent_daemon() {
 #[test]
 fn ssh_grant_outdated_daemon_exit_names_both_versions() {
     let failed = |stderr: &str| {
-        IpcError::new(crate::ipc::IpcErrorCode::IoError, "SSH command failed (exit 4)")
-            .with_details(serde_json::json!({
-                "stage": "execution",
-                "exitCode": crate::cli::SSH_GRANT_EXIT_DAEMON_OUTDATED,
-                "stderr": stderr,
-            }))
+        IpcError::new(
+            crate::ipc::IpcErrorCode::IoError,
+            "SSH command failed (exit 4)",
+        )
+        .with_details(serde_json::json!({
+            "stage": "execution",
+            "exitCode": crate::cli::SSH_GRANT_EXIT_DAEMON_OUTDATED,
+            "stderr": stderr,
+        }))
     };
     let outdated = ssh_grant_error(failed(
         "warning\n{\"runningVersion\":\"2026.1216.1\",\"installedVersion\":\"2026.1217.1\"}\n",
     ));
-    assert_eq!(outdated.code, crate::ssh::daemon_route::SSH_DAEMON_UPGRADE_REQUIRED);
+    assert_eq!(
+        outdated.code,
+        crate::ssh::daemon_route::SSH_DAEMON_UPGRADE_REQUIRED
+    );
     let details = outdated.details.as_deref().unwrap();
     assert_eq!(details["runningVersion"], "2026.1216.1");
     assert_eq!(details["installedVersion"], "2026.1217.1");
