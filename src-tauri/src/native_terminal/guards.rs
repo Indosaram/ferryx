@@ -1,7 +1,9 @@
 //! Safe RAII guard wrappers for foreign handles.
 
 use std::ptr::NonNull;
+use std::sync::Arc;
 
+use super::snapshot::CellSnapshot;
 use super::sys::ffi::{
     ghostty_key_encoder_free, ghostty_key_event_free, ghostty_mouse_encoder_free,
     ghostty_mouse_event_free, ghostty_render_state_free, ghostty_render_state_row_cells_free,
@@ -48,6 +50,10 @@ pub struct RenderPassHandles {
     pub row_cells: RowCellsGuard,
     pub row_iterator: RowIteratorGuard,
     pub render_state: RenderStateGuard,
+    /// Rows of the last snapshot captured through `render_state`. Ghostty's row dirty flags are
+    /// relative to that capture, so clean rows are shared from here instead of extracted again.
+    /// Dropped with the handles: a reset or released render state starts from a full capture.
+    pub grid: Vec<Arc<Vec<CellSnapshot>>>,
 }
 
 // SAFETY: Category: Thread Transfer Safety.
