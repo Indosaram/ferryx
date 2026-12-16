@@ -4719,7 +4719,7 @@ async fn pump_streamed_body(
             .map_err(|_| "malformed body framing")?;
         pending = pending.slice(consumed..);
         for piece in pieces {
-            send_body_piece(tx, piece).await?;
+            send_body_piece(tx, piece, suspension, deadline).await?;
         }
         if decoder.finished(eof) {
             return Ok((!eof && reusable_len == Some(wire)).then_some(socket));
@@ -4730,10 +4730,8 @@ async fn pump_streamed_body(
         let message = tokio::select! {
             biased;
             () = tx.closed() => return Err("the client dropped the body"),
-            _ = next_suspension_reason(suspension) => return Err("the session was suspended"),
-            () = tokio::time::sleep_until(deadline) => {
-                return Err("the streamed body deadline passed")
-            }
+            _ = next_suspension_reason(suspension) => return Err(STREAMED_BODY_SUSPENDED),
+            () = tokio::time::sleep_until(deadline) => return Err(STREAMED_BODY_DEADLINE_PASSED),
             message = timeout(TRANSFER_TIMEOUT, socket.recv()) => {
                 message.map_err(|_| "the host made no progress")?
             }
@@ -4760,16 +4758,29 @@ async fn pump_streamed_body(
     }
 }
 
+const STREAMED_BODY_SUSPENDED: &str = "the session was suspended";
+const STREAMED_BODY_DEADLINE_PASSED: &str = "the streamed body deadline passed";
+
 /// Queues one decoded piece for the client in parts of at most [`STREAM_CHUNK_MAX`]. A client
 /// that leaves the queue full for [`TRANSFER_TIMEOUT`] ends the body, so it cannot pin the
-/// channel.
-async fn send_body_piece(tx: &mpsc::Sender<Bytes>, mut piece: Bytes) -> Result<(), &'static str> {
+/// channel; a suspension or the body `deadline` ends it while it waits on the queue, too.
+async fn send_body_piece(
+    tx: &mpsc::Sender<Bytes>,
+    mut piece: Bytes,
+    suspension: &mut watch::Receiver<Option<String>>,
+    deadline: tokio::time::Instant,
+) -> Result<(), &'static str> {
     while !piece.is_empty() {
         let part = piece.split_to(piece.len().min(STREAM_CHUNK_MAX));
-        match timeout(TRANSFER_TIMEOUT, tx.send(part)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => return Err("the client dropped the body"),
-            Err(_) => return Err("the client stopped reading"),
+        tokio::select! {
+            biased;
+            _ = next_suspension_reason(suspension) => return Err(STREAMED_BODY_SUSPENDED),
+            () = tokio::time::sleep_until(deadline) => return Err(STREAMED_BODY_DEADLINE_PASSED),
+            sent = timeout(TRANSFER_TIMEOUT, tx.send(part)) => match sent {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Err("the client dropped the body"),
+                Err(_) => return Err("the client stopped reading"),
+            },
         }
     }
     Ok(())
@@ -8513,6 +8524,53 @@ mod tests {
         );
         assert_eq!(pooled(&state, "stream-suspend"), 0);
         server.abort();
+    }
+
+    // The client's queue is already full of earlier pieces, so the next piece waits on it. The
+    // paused clock would reach TRANSFER_TIMEOUT if the wait ignored the suspension or deadline.
+    #[tokio::test(start_paused = true)]
+    async fn streamed_body_stops_on_suspension_mid_body() {
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(Bytes::from_static(b"earlier piece")).unwrap();
+        let (signal, mut suspension) = watch::channel(None);
+        let deadline = tokio::time::Instant::now() + STREAMED_BODY_DEADLINE;
+        let started = tokio::time::Instant::now();
+        // join! polls the send first, so the suspension arrives while it waits on the queue.
+        let (sent, ()) = tokio::join!(
+            send_body_piece(
+                &tx,
+                Bytes::from_static(b"next piece"),
+                &mut suspension,
+                deadline,
+            ),
+            async {
+                signal.send_replace(Some(SUSPENSION_REASON.to_string()));
+            }
+        );
+        assert_eq!(sent, Err(STREAMED_BODY_SUSPENDED));
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streamed_body_stops_at_deadline_mid_body() {
+        let (tx, _rx) = mpsc::channel(1);
+        tx.try_send(Bytes::from_static(b"earlier piece")).unwrap();
+        let (_signal, mut suspension) = watch::channel(None);
+        let started = tokio::time::Instant::now();
+        let remaining = TRANSFER_TIMEOUT / 3;
+        let sent = send_body_piece(
+            &tx,
+            Bytes::from_static(b"next piece"),
+            &mut suspension,
+            started + remaining,
+        )
+        .await;
+        assert_eq!(sent, Err(STREAMED_BODY_DEADLINE_PASSED));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= remaining && elapsed < TRANSFER_TIMEOUT,
+            "{elapsed:?}"
+        );
     }
 
     #[tokio::test]

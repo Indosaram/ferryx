@@ -46,6 +46,10 @@ export class RemoteRequestTimeoutError extends Error {
  * `fetch` bounded by `timeoutMs` and the caller's signal (combined by hand: AbortSignal.any is
  * missing on older Safari and some test environments). A caller abort rejects as fetch does;
  * the deadline rejects with RemoteRequestTimeoutError.
+ *
+ * Both bounds cover the body too: a relay streams a large response, answering with the head
+ * before the body has arrived, so a stalled body read rejects the same way a stalled head does.
+ * The deadline stays one budget for the whole response, as it was when relays buffered bodies.
  */
 export async function fetchWithDeadline(
   input: string,
@@ -65,17 +69,82 @@ export async function fetchWithDeadline(
     clearTimeout(timer);
     controller.abort(callerSignal?.reason);
   };
-  if (callerSignal?.aborted) onCallerAbort();
-  else callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
-  try {
-    return await fetch(input, { ...init, signal: controller.signal });
-  } catch (error) {
-    if (timedOut) throw new RemoteRequestTimeoutError(timeoutMs);
-    throw error;
-  } finally {
+  const release = () => {
     clearTimeout(timer);
     callerSignal?.removeEventListener("abort", onCallerAbort);
+  };
+  if (callerSignal?.aborted) onCallerAbort();
+  else callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+  let response: Response;
+  try {
+    response = await fetch(input, { ...init, signal: controller.signal });
+  } catch (error) {
+    release();
+    if (timedOut) throw new RemoteRequestTimeoutError(timeoutMs);
+    throw error;
   }
+  const stopReason = () => (timedOut ? new RemoteRequestTimeoutError(timeoutMs) : controller.signal.reason);
+  return boundedBody(response, controller.signal, stopReason, release);
+}
+
+/**
+ * `response` with its body read under `signal`: an abort errors the body with `stopReason()` and
+ * cancels the source. `release` runs once the body ends, fails, is cancelled or is stopped.
+ */
+function boundedBody(
+  response: Response,
+  signal: AbortSignal,
+  stopReason: () => unknown,
+  release: () => void,
+): Response {
+  const source = response.body;
+  // No body to read (HEAD, 204, 304) or a test double without one: nothing is left to bound.
+  if (!source) {
+    release();
+    return response;
+  }
+  const reader = source.getReader();
+  let ended = false;
+  let onAbort = () => {};
+  const end = () => {
+    ended = true;
+    signal.removeEventListener("abort", onAbort);
+    release();
+  };
+  const body = new ReadableStream({
+    start(stream) {
+      onAbort = () => {
+        if (ended) return;
+        end();
+        const reason = stopReason();
+        stream.error(reason);
+        reader.cancel(reason).catch(() => {});
+      };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    },
+    async pull(stream) {
+      try {
+        const chunk = await reader.read();
+        if (ended) return;
+        if (chunk.done) {
+          end();
+          stream.close();
+        } else {
+          stream.enqueue(chunk.value);
+        }
+      } catch (error) {
+        if (ended) return;
+        end();
+        stream.error(error);
+      }
+    },
+    cancel(reason) {
+      if (!ended) end();
+      return reader.cancel(reason);
+    },
+  });
+  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 
 /** Response header carrying the host's replacement bearer token after a transparent rotation. */
