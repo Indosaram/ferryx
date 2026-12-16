@@ -155,11 +155,18 @@ plaintext gate behave as before. Clients that need end-to-end encryption use the
 
 ### When it takes effect
 
-The relay side is deployed (see [Production state](#production-state)). The splice is used only
-for daemons that advertise `wsBridgeV2`, which needs a desktop release that contains the daemon
-ws-bridge commit (`fbc6c8020`) and the batched-write fix (`bd74c2674`), followed by each user's
-normal daemon rolling handover. Until then every released daemon keeps the duplex bridge. Never
-force a daemon restart to speed this up.
+Not yet in production (see [Production state](#production-state)). The deployed relay
+(`6c6ff556a`) predates `wsBridgeV2`: it splices on `wsBridgeV1`, and it runs with
+`FERRYX_RELAY_WS_SPLICE=0`, so every browser bridge stays on the duplex path. The relay with the
+`wsBridgeV2` fence (`a45c8d841`) is not deployed. Turning the splice on takes, in this order:
+
+1. Deploy the `wsBridgeV2` relay.
+2. Remove the `FERRYX_RELAY_WS_SPLICE=0` drop-in (see [Item 2](#item-2-relay-first-then-daemon)).
+
+The splice is then used only for daemons that advertise `wsBridgeV2`, which needs a desktop
+release that contains the daemon ws-bridge commit (`fbc6c8020`) and the batched-write fix
+(`bd74c2674`), followed by each user's normal daemon rolling handover. Until then every released
+daemon keeps the duplex bridge. Never force a daemon restart to speed this up.
 
 ## Compatibility matrix
 
@@ -176,6 +183,7 @@ it.
 | 2 | new | old | any | No capability: duplex bridge |
 | 2 | new | `wsBridgeV1` only (v2026.1216.1, unbatched) | any | No `wsBridgeV2`: duplex bridge |
 | 2 | `wsBridgeV1` relay (before `wsBridgeV2`) | new | any | The header still lists `wsBridgeV1`: frame splice |
+| 2 | `wsBridgeV1` relay (before `wsBridgeV2`) | `wsBridgeV1` only (v2026.1216.1, unbatched) | any | Frame splice to an unbatched daemon, unless `FERRYX_RELAY_WS_SPLICE=0` (the production setting) |
 | 2 | new | new | any | Frame splice |
 | 2 | new, `FERRYX_RELAY_WS_SPLICE=0` | new | any | Duplex bridge |
 | 2 | new | new, `FERRYX_RELAY_WS_BRIDGE=0` | any | No capability: duplex bridge |
@@ -229,23 +237,31 @@ the feature on. What turns it off differs:
   then `sudo systemctl daemon-reload` and `sudo systemctl restart ferryx-relay`.
 - Full rollback: restore the `.bak-relay-perf-wave2` binary and restart.
 
-### Item 2 (relay first, then daemon; either order is safe)
+### Item 2 (relay first, then daemon)
 
-- The relay ships in the same binary as item 3 and stays inert until daemons advertise.
+- The relay ships in the same binary as item 3. A `wsBridgeV2` relay stays inert until daemons
+  advertise `wsBridgeV2`. A relay that predates `wsBridgeV2` splices for any daemon that sends
+  `wsBridgeV1`, including unbatched v2026.1216.1 daemons, so it needs `FERRYX_RELAY_WS_SPLICE=0`.
 - The daemon ships in the next desktop release through
   [the local release runbook](releases/LOCAL_RELEASE_RUNBOOK.md) and activates after the normal
   daemon rolling handover.
-- Relay rollback: the splice drop-in is kept disabled as
-  `/etc/systemd/system/ferryx-relay.service.d/80-relay-perf-wave2-ws-splice.conf.bak-9a`
-  (contents: `[Service]` and `Environment=FERRYX_RELAY_WS_SPLICE=0`). systemd reads only
-  `*.conf`, so re-enabling it is one move:
+- Relay kill switch: the drop-in
+  `/etc/systemd/system/ferryx-relay.service.d/80-relay-perf-wave2-ws-splice.conf`
+  (contents: `[Service]` and `Environment=FERRYX_RELAY_WS_SPLICE=0`) is active in production, so
+  the splice is off.
+- Re-enabling the splice: deploy the `wsBridgeV2` relay (`a45c8d841` or later) first. Only then
+  move the drop-in aside. systemd reads only `*.conf`, so that is one move:
 
   ```
-  sudo mv /etc/systemd/system/ferryx-relay.service.d/80-relay-perf-wave2-ws-splice.conf.bak-9a \
-          /etc/systemd/system/ferryx-relay.service.d/80-relay-perf-wave2-ws-splice.conf
+  sudo mv /etc/systemd/system/ferryx-relay.service.d/80-relay-perf-wave2-ws-splice.conf \
+          /etc/systemd/system/ferryx-relay.service.d/80-relay-perf-wave2-ws-splice.conf.bak-9a
   sudo systemctl daemon-reload
   sudo systemctl restart ferryx-relay
   ```
+
+  Never remove the drop-in while the relay still predates `wsBridgeV2`. It would splice for
+  v2026.1216.1 daemons, which advertise `wsBridgeV1` without batched writes. To turn the splice
+  off again, move the file back to `.conf`, then reload and restart the same way.
 
 - Daemon rollback: `FERRYX_RELAY_WS_BRIDGE=0` in the daemon's environment. The capability
   disappears at the next control reconnect.
@@ -263,14 +279,20 @@ the feature on. What turns it off differs:
 ## Production state
 
 From the deploy and verification evidence (`.omo/evidence/relay-perf-wave2/task-9-relay-perf-wave2.md`,
-`task-9a-relay-perf-wave2.md`, `verify-9a.md`):
+`task-9a-relay-perf-wave2.md`, `verify-9a.md`, `task-11b-splice-rollback.md`, `verify-18.md`):
 
-- The production relay runs the release binary built from `6c6ff556a` (sha256 `edcbd7cd...049d`)
-  with items 2 and 3 enabled. Its environment has none of `FERRYX_RELAY_STREAM_HTTP`,
-  `FERRYX_RELAY_WS_SPLICE` or `FERRYX_RELAY_WS_BRIDGE`.
+- The production relay runs the release binary built from `6c6ff556a` (sha256 `edcbd7cd...049d`).
+  Item 3 is on. Item 2 is off: the environment has `FERRYX_RELAY_WS_SPLICE=0`, and neither
+  `FERRYX_RELAY_STREAM_HTTP` nor `FERRYX_RELAY_WS_BRIDGE`.
 - The previous binary is kept as `ferryx-relay.bak-relay-perf-wave2`.
 - Item 2 shipped first with the splice drop-in, because the daemon CPU budget (M6) failed. After
   the daemon batching fix the drop-in was renamed to `.bak-9a` and the relay restarted once.
+- Released desktop v2026.1216.1 contains `fbc6c8020` (the daemon advertises `wsBridgeV1`) but not
+  the batching fix `bd74c2674`, so this relay spliced for unbatched daemons. At
+  2026-12-15T23:43:19Z the drop-in was moved back from `.bak-9a` to `.conf` and the relay
+  restarted once. The splice has been off since.
+- The `wsBridgeV2` relay (`a45c8d841`) is not deployed. To turn the splice back on, deploy it
+  first and remove the drop-in second (see [Item 2](#item-2-relay-first-then-daemon)).
 - The existing `70-direct-tls.conf` drop-in, DNS and user daemons were not touched.
 
 ## Measured results
