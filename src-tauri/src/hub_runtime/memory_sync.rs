@@ -46,6 +46,9 @@ use super::chat_seams::{HolderChannel, LinkHolderChannel, MemoryBackend};
 use super::holder_forward::HolderCall;
 use crate::remote::state::RemoteGatewayState;
 
+/// The one memory-op function the hub's `run_op` uses too; callers here pass the writer id.
+pub(crate) use ferryx_hub::supervisor_chat::ops::run_memory_op;
+
 /// The store's file name in the Ferryx data directory.
 pub(crate) const STORE_FILE: &str = "supervisor-memory.sqlite";
 /// A local write is exchanged this long after it, together with any write that follows it.
@@ -305,7 +308,7 @@ pub(crate) struct StoreMemoryBackend;
 impl MemoryBackend for StoreMemoryBackend {
     async fn run(&self, op: ChatOp) -> Result<Value, RequestFailure> {
         let store = require_store()?;
-        let answer = ops::run_memory_op(&store, op, &writer_machine_id().await).await?;
+        let answer = run_memory_op(&store, op, &writer_machine_id().await).await?;
         if answer.wrote {
             LOCAL_WRITE.notify_one();
         }
