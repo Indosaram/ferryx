@@ -82,6 +82,10 @@ const FOLD_LEFT_PX = 860;
 const PRIMARY = "text-[13px]";
 const SECONDARY = "text-xs";
 const SECTION_HEADING = "flex items-center justify-between px-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground";
+/** One read-only group of panel controls; laid out as the column it sits in. */
+const PANEL_FIELDSET = "m-0 flex min-w-0 flex-col gap-4 border-0 p-0";
+/** Why chat cannot start a thread while the view is read-only (the holder is out of reach). */
+const CHAT_HOLDER_AWAY = "The supervisor's computer is unreachable, so new threads can't start. Messages in open threads are queued and delivered when it returns.";
 
 /** How long an answered question stays as a confirmation, then how long it takes to fade out. */
 const CONFIRM_HOLD_MS = 1600;
@@ -587,281 +591,294 @@ export function DesktopSupervisorWorkspace({
             </div>
           </div>
         ) : (
-          // A read-only view disables every control of the panel body at once; the session list
-          // beside it still opens this computer's terminals.
-          <fieldset disabled={readOnly} data-testid="supervisor-panel-body" className="m-0 flex min-h-0 min-w-0 flex-1 border-0 p-0">
+          // A read-only view disables every control of the panel body at once (the session list
+          // beside it still opens this computer's terminals), except chat: its sends queue in this
+          // machine's outbox and memory stays local, so it keeps working while the holder is away.
+          <div data-testid="supervisor-panel-body" data-readonly={readOnly ? "true" : "false"} className="flex min-h-0 min-w-0 flex-1">
             <div className={cn("flex min-h-0 min-w-0 flex-1 flex-col", !foldRight && "border-r border-border")}>
               <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 py-4 scrollbar-sleek">
-                {lease}
-                <FeedbackLine feedback={feedback} />
-                {view.paused ? (
-                  <div className="flex items-center gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5">
-                    <Pause aria-hidden className="size-4 shrink-0 text-muted-foreground" />
-                    <div className="min-w-0 flex-1">
-                      <p className={cn("font-semibold text-foreground", PRIMARY)}>{SUPERVISOR_COPY.paused}</p>
-                      <p className={cn("text-muted-foreground", SECONDARY)}>{SUPERVISOR_COPY.pausedDetail}</p>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={controls.pausing}
-                      onClick={() => void controls.togglePause()}
-                      className="inline-flex h-7 items-center rounded-md bg-primary/15 px-3 text-xs font-semibold text-status-working disabled:opacity-50"
-                    >
-                      Resume
-                    </button>
-                  </div>
-                ) : null}
-
-                {selected ? (
-                  <section
-                    ref={detailRef}
-                    role="region"
-                    aria-label="Selected session"
-                    tabIndex={-1}
-                    data-testid="supervisor-session-detail"
-                    className="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  >
-                    <div className="flex items-start gap-2.5">
-                      <StatusGlyph state={selected.glyph} className="mt-0.5" />
+                <fieldset disabled={readOnly} className={PANEL_FIELDSET}>
+                  {lease}
+                  <FeedbackLine feedback={feedback} />
+                  {view.paused ? (
+                    <div className="flex items-center gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5">
+                      <Pause aria-hidden className="size-4 shrink-0 text-muted-foreground" />
                       <div className="min-w-0 flex-1">
-                        <p className={cn("truncate font-semibold text-foreground", PRIMARY)}>{selected.title}</p>
-                        <p className={cn("truncate text-muted-foreground", SECONDARY)}>
-                          {[selected.statusLabel, selected.detail].filter(Boolean).join(" · ")}
-                        </p>
+                        <p className={cn("font-semibold text-foreground", PRIMARY)}>{SUPERVISOR_COPY.paused}</p>
+                        <p className={cn("text-muted-foreground", SECONDARY)}>{SUPERVISOR_COPY.pausedDetail}</p>
                       </div>
                       <button
                         type="button"
-                        onClick={() => actions.openSession(selected.sessionRef)}
-                        className="inline-flex h-7 shrink-0 items-center rounded-md bg-primary px-3 text-xs font-semibold text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                        disabled={controls.pausing}
+                        onClick={() => void controls.togglePause()}
+                        className="inline-flex h-7 items-center rounded-md bg-primary/15 px-3 text-xs font-semibold text-status-working disabled:opacity-50"
                       >
-                        {SUPERVISOR_COPY.openTerminal}
+                        Resume
                       </button>
-                      <OverflowMenu
-                        label={`Actions for ${selected.title}`}
-                        trigger={<Ellipsis aria-hidden className="size-4" />}
-                        triggerClassName="min-h-7 min-w-7 rounded-md px-1.5"
-                        items={triageItemsFor(selected.sessionRef)}
-                      />
-                      <button
-                        type="button"
-                        aria-label="Close session details"
-                        onClick={() => setSelectedRef(null)}
-                        className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                      >
-                        <X aria-hidden className="size-4" />
-                      </button>
-                    </div>
-                    {selectedHandling ? (
-                      <div className="flex items-center gap-2.5 rounded-lg bg-muted/50 px-3 py-2">
-                        <StatusGlyph state="working" />
-                        <span className={cn("min-w-0 flex-1 truncate text-muted-foreground", SECONDARY)}>{selectedHandling.summary}</span>
-                        <StopControl title={selected.title} onStop={() => actions.stop(selected.sessionRef)} feedback={feedback} />
-                      </div>
-                    ) : null}
-                    {selectedDecision ? (
-                      <LiveDecision
-                        decision={selectedDecision}
-                        actions={actions}
-                        showShortcuts
-                        renderSecretRequest={secretRequestFor(selectedDecision)}
-                      />
-                    ) : null}
-                    {!selectedDecision && !selectedHandling ? (
-                      <p className={cn("text-muted-foreground", SECONDARY)}>Nothing is waiting on you here.</p>
-                    ) : null}
-                  </section>
-                ) : null}
-
-                <BlockerSummary
-                  blockers={view.blockers.filter((line) => line.kind === "stalled")}
-                  onOpen={(ref) => setSelectedRef(ref)}
-                />
-
-                <section aria-label={SUPERVISOR_COPY.needsYou} className="flex flex-col gap-3">
-                  <div className={SECTION_HEADING}>
-                    <span>{SUPERVISOR_COPY.needsYou}</span>
-                    <span className="tabular-nums">{needsYouCount(view)}</span>
-                  </div>
-                  {view.decisions
-                    // The selected session's question is shown in its details above, not twice.
-                    .filter((decision) => decision.sessionRef !== selectedDecision?.sessionRef)
-                    .map((decision) => (
-                      <LiveDecision
-                        key={decision.sessionRef}
-                        decision={decision}
-                        actions={confirmingActions(decision)}
-                        showShortcuts
-                        renderSecretRequest={secretRequestFor(decision)}
-                      />
-                    ))}
-                  {confirmed.map((entry) => (
-                    <ConfirmedDecision key={entry.promptId} entry={entry} onDone={() => dismissAnswered(entry.promptId)} />
-                  ))}
-                  {view.sessions
-                    .filter((row) => row.glyph === "needsYou" || row.glyph === "failed")
-                    .map((row) => {
-                      const chips = chipsFor(row.sessionRef);
-                      const heldDraft = heldDraftControlsFor(row.sessionRef, chips);
-                      return (
-                      <article
-                        key={row.sessionRef}
-                        data-testid="waiting-row"
-                        aria-label={`${row.title} is waiting`}
-                        className="flex flex-col gap-2.5 rounded-xl border border-border bg-card p-3.5"
-                      >
-                        <div className="flex items-center gap-1.5">
-                          <StatusGlyph state={row.glyph === "failed" ? "failed" : "needs"} />
-                          <p className={cn("min-w-0 flex-1 truncate font-medium text-foreground", SECONDARY)}>
-                            {row.title}
-                            {row.hostLabel ? <span className="font-normal text-muted-foreground">{` · ${row.hostLabel}`}</span> : null}
-                          </p>
-                          {row.age ? <span className={cn("shrink-0 tabular-nums text-muted-foreground", SECONDARY)}>{row.age}</span> : null}
-                        </div>
-                        {chipLine(chips)}
-                        {heldDraft ? <HeldDraftIndicator heldDraft={heldDraft} /> : null}
-                        {(row.reason ?? row.why) ? (
-                          <p className={cn("leading-snug text-foreground", PRIMARY)}>{row.reason ?? row.why}</p>
-                        ) : null}
-                        <div className="flex items-center gap-2">
-                          <Button
-                            type="button"
-                            size="sm"
-                            aria-label={`Open ${row.title} terminal`}
-                            onClick={() => actions.openSession(row.sessionRef)}
-                            className="h-7 flex-1 font-semibold"
-                          >
-                            {SUPERVISOR_COPY.openTerminal}
-                          </Button>
-                          <OverflowMenu
-                            label={`Actions for ${row.title}`}
-                            trigger={<Ellipsis aria-hidden className="size-4" />}
-                            triggerClassName="min-h-7 min-w-7 rounded-md px-1.5"
-                            items={triageItemsFor(row.sessionRef)}
-                          />
-                        </div>
-                      </article>
-                      );
-                    })}
-                  {needsYouCount(view) === 0 && confirmed.length === 0 ? (
-                    <div className="flex flex-col items-center gap-1.5 rounded-xl border border-border bg-card px-5 py-7 text-center">
-                      <StatusGlyph state="done" className="size-6" />
-                      <p className="text-sm font-semibold text-foreground">{SUPERVISOR_COPY.nothingNeedsYou}</p>
-                      <p className="text-xs text-muted-foreground">{SUPERVISOR_COPY.questionsShowHere}</p>
                     </div>
                   ) : null}
-                </section>
 
-                {work.length > 0 ? (
-                  <section aria-label={SUPERVISOR_COPY.work} className="flex flex-col gap-2">
-                    <div className={SECTION_HEADING}>
-                      <span>{SUPERVISOR_COPY.work}</span>
-                      <span className="tabular-nums">{work.length}</span>
-                    </div>
-                    {work.map((item) => (
-                      <div
-                        key={item.goalId}
-                        data-testid="work-row"
-                        data-origin={item.origin}
-                        className="flex items-start gap-2.5 rounded-lg border border-border bg-card px-3 py-2.5"
-                      >
-                        <StatusGlyph state={WORK_GLYPH[item.runState] ?? "idle"} className="mt-0.5" />
+                  {selected ? (
+                    <section
+                      ref={detailRef}
+                      role="region"
+                      aria-label="Selected session"
+                      tabIndex={-1}
+                      data-testid="supervisor-session-detail"
+                      className="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5 focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <StatusGlyph state={selected.glyph} className="mt-0.5" />
                         <div className="min-w-0 flex-1">
-                          <span className={cn("block truncate font-medium text-foreground", PRIMARY)}>{item.title}</span>
-                          <span className={cn("block truncate text-muted-foreground", SECONDARY)}>
-                            {WORK_ORIGIN_LABEL[item.origin] ?? item.origin} ·{" "}
-                            {WORK_STATE_LABEL[item.runState] ?? item.runState.replace(/_/g, " ")}
-                          </span>
-                          {item.detail ? (
-                            <span className={cn("block truncate text-muted-foreground", SECONDARY)}>{item.detail}</span>
-                          ) : null}
-                          {item.doneMeans.length > 0 ? (
-                            <ul
-                              aria-label={`Done means for ${item.title}`}
-                              className={cn("mt-1.5 flex list-disc flex-col gap-0.5 pl-4 leading-snug text-muted-foreground", SECONDARY)}
-                            >
-                              {item.doneMeans.map((text, index) => (
-                                <li key={index}>{text}</li>
-                              ))}
-                            </ul>
-                          ) : null}
+                          <p className={cn("truncate font-semibold text-foreground", PRIMARY)}>{selected.title}</p>
+                          <p className={cn("truncate text-muted-foreground", SECONDARY)}>
+                            {[selected.statusLabel, selected.detail].filter(Boolean).join(" · ")}
+                          </p>
                         </div>
-                      </div>
-                    ))}
-                  </section>
-                ) : null}
-
-                {view.handling.length > 0 ? (
-                  <section aria-label={SUPERVISOR_COPY.inProgress} className="flex flex-col gap-2">
-                    <div className={SECTION_HEADING}>
-                      <span>{SUPERVISOR_COPY.inProgress}</span>
-                      <span className="tabular-nums">{view.handling.length}</span>
-                    </div>
-                    {view.handling.map((entry) => {
-                      const ref = entry.sessionRef;
-                      const session = ref ? snapshot.sessions.find((s) => s.sessionRef === ref) : undefined;
-                      const title = session?.title ?? entry.summary;
-                      return (
-                        <div
-                          key={entry.id}
-                          data-testid="handling-row"
-                          className="flex items-center gap-2.5 rounded-lg border border-border bg-card px-3 py-2.5"
+                        <button
+                          type="button"
+                          onClick={() => actions.openSession(selected.sessionRef)}
+                          className="inline-flex h-7 shrink-0 items-center rounded-md bg-primary px-3 text-xs font-semibold text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                         >
+                          {SUPERVISOR_COPY.openTerminal}
+                        </button>
+                        <OverflowMenu
+                          label={`Actions for ${selected.title}`}
+                          trigger={<Ellipsis aria-hidden className="size-4" />}
+                          triggerClassName="min-h-7 min-w-7 rounded-md px-1.5"
+                          items={triageItemsFor(selected.sessionRef)}
+                        />
+                        <button
+                          type="button"
+                          aria-label="Close session details"
+                          onClick={() => setSelectedRef(null)}
+                          className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                        >
+                          <X aria-hidden className="size-4" />
+                        </button>
+                      </div>
+                      {selectedHandling ? (
+                        <div className="flex items-center gap-2.5 rounded-lg bg-muted/50 px-3 py-2">
                           <StatusGlyph state="working" />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (ref) setSelectedRef(ref);
-                            }}
-                            className="min-w-0 flex-1 text-left"
-                          >
-                            <span className={cn("block truncate font-medium text-foreground", PRIMARY)}>
-                              {title}
-                              {session?.hostLabel ? ` · ${session.hostLabel}` : ""}
-                            </span>
-                            <span className={cn("block truncate text-muted-foreground", SECONDARY)}>{entry.summary}</span>
-                          </button>
-                          {ref ? <StopControl title={title} onStop={() => actions.stop(ref)} feedback={feedback} /> : null}
+                          <span className={cn("min-w-0 flex-1 truncate text-muted-foreground", SECONDARY)}>{selectedHandling.summary}</span>
+                          <StopControl title={selected.title} onStop={() => actions.stop(selected.sessionRef)} feedback={feedback} />
                         </div>
-                      );
-                    })}
-                  </section>
-                ) : null}
+                      ) : null}
+                      {selectedDecision ? (
+                        <LiveDecision
+                          decision={selectedDecision}
+                          actions={actions}
+                          showShortcuts
+                          renderSecretRequest={secretRequestFor(selectedDecision)}
+                        />
+                      ) : null}
+                      {!selectedDecision && !selectedHandling ? (
+                        <p className={cn("text-muted-foreground", SECONDARY)}>Nothing is waiting on you here.</p>
+                      ) : null}
+                    </section>
+                  ) : null}
 
-                {prView ? <PrSection view={prView} actions={actions} checks={prChecks} status={prLane?.status} /> : null}
+                  <BlockerSummary
+                    blockers={view.blockers.filter((line) => line.kind === "stalled")}
+                    onOpen={(ref) => setSelectedRef(ref)}
+                  />
+
+                  <section aria-label={SUPERVISOR_COPY.needsYou} className="flex flex-col gap-3">
+                    <div className={SECTION_HEADING}>
+                      <span>{SUPERVISOR_COPY.needsYou}</span>
+                      <span className="tabular-nums">{needsYouCount(view)}</span>
+                    </div>
+                    {view.decisions
+                      // The selected session's question is shown in its details above, not twice.
+                      .filter((decision) => decision.sessionRef !== selectedDecision?.sessionRef)
+                      .map((decision) => (
+                        <LiveDecision
+                          key={decision.sessionRef}
+                          decision={decision}
+                          actions={confirmingActions(decision)}
+                          showShortcuts
+                          renderSecretRequest={secretRequestFor(decision)}
+                        />
+                      ))}
+                    {confirmed.map((entry) => (
+                      <ConfirmedDecision key={entry.promptId} entry={entry} onDone={() => dismissAnswered(entry.promptId)} />
+                    ))}
+                    {view.sessions
+                      .filter((row) => row.glyph === "needsYou" || row.glyph === "failed")
+                      .map((row) => {
+                        const chips = chipsFor(row.sessionRef);
+                        const heldDraft = heldDraftControlsFor(row.sessionRef, chips);
+                        return (
+                        <article
+                          key={row.sessionRef}
+                          data-testid="waiting-row"
+                          aria-label={`${row.title} is waiting`}
+                          className="flex flex-col gap-2.5 rounded-xl border border-border bg-card p-3.5"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <StatusGlyph state={row.glyph === "failed" ? "failed" : "needs"} />
+                            <p className={cn("min-w-0 flex-1 truncate font-medium text-foreground", SECONDARY)}>
+                              {row.title}
+                              {row.hostLabel ? <span className="font-normal text-muted-foreground">{` · ${row.hostLabel}`}</span> : null}
+                            </p>
+                            {row.age ? <span className={cn("shrink-0 tabular-nums text-muted-foreground", SECONDARY)}>{row.age}</span> : null}
+                          </div>
+                          {chipLine(chips)}
+                          {heldDraft ? <HeldDraftIndicator heldDraft={heldDraft} /> : null}
+                          {(row.reason ?? row.why) ? (
+                            <p className={cn("leading-snug text-foreground", PRIMARY)}>{row.reason ?? row.why}</p>
+                          ) : null}
+                          <div className="flex items-center gap-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              aria-label={`Open ${row.title} terminal`}
+                              onClick={() => actions.openSession(row.sessionRef)}
+                              className="h-7 flex-1 font-semibold"
+                            >
+                              {SUPERVISOR_COPY.openTerminal}
+                            </Button>
+                            <OverflowMenu
+                              label={`Actions for ${row.title}`}
+                              trigger={<Ellipsis aria-hidden className="size-4" />}
+                              triggerClassName="min-h-7 min-w-7 rounded-md px-1.5"
+                              items={triageItemsFor(row.sessionRef)}
+                            />
+                          </div>
+                        </article>
+                        );
+                      })}
+                    {needsYouCount(view) === 0 && confirmed.length === 0 ? (
+                      <div className="flex flex-col items-center gap-1.5 rounded-xl border border-border bg-card px-5 py-7 text-center">
+                        <StatusGlyph state="done" className="size-6" />
+                        <p className="text-sm font-semibold text-foreground">{SUPERVISOR_COPY.nothingNeedsYou}</p>
+                        <p className="text-xs text-muted-foreground">{SUPERVISOR_COPY.questionsShowHere}</p>
+                      </div>
+                    ) : null}
+                  </section>
+
+                  {work.length > 0 ? (
+                    <section aria-label={SUPERVISOR_COPY.work} className="flex flex-col gap-2">
+                      <div className={SECTION_HEADING}>
+                        <span>{SUPERVISOR_COPY.work}</span>
+                        <span className="tabular-nums">{work.length}</span>
+                      </div>
+                      {work.map((item) => (
+                        <div
+                          key={item.goalId}
+                          data-testid="work-row"
+                          data-origin={item.origin}
+                          className="flex items-start gap-2.5 rounded-lg border border-border bg-card px-3 py-2.5"
+                        >
+                          <StatusGlyph state={WORK_GLYPH[item.runState] ?? "idle"} className="mt-0.5" />
+                          <div className="min-w-0 flex-1">
+                            <span className={cn("block truncate font-medium text-foreground", PRIMARY)}>{item.title}</span>
+                            <span className={cn("block truncate text-muted-foreground", SECONDARY)}>
+                              {WORK_ORIGIN_LABEL[item.origin] ?? item.origin} ·{" "}
+                              {WORK_STATE_LABEL[item.runState] ?? item.runState.replace(/_/g, " ")}
+                            </span>
+                            {item.detail ? (
+                              <span className={cn("block truncate text-muted-foreground", SECONDARY)}>{item.detail}</span>
+                            ) : null}
+                            {item.doneMeans.length > 0 ? (
+                              <ul
+                                aria-label={`Done means for ${item.title}`}
+                                className={cn("mt-1.5 flex list-disc flex-col gap-0.5 pl-4 leading-snug text-muted-foreground", SECONDARY)}
+                              >
+                                {item.doneMeans.map((text, index) => (
+                                  <li key={index}>{text}</li>
+                                ))}
+                              </ul>
+                            ) : null}
+                          </div>
+                        </div>
+                      ))}
+                    </section>
+                  ) : null}
+
+                  {view.handling.length > 0 ? (
+                    <section aria-label={SUPERVISOR_COPY.inProgress} className="flex flex-col gap-2">
+                      <div className={SECTION_HEADING}>
+                        <span>{SUPERVISOR_COPY.inProgress}</span>
+                        <span className="tabular-nums">{view.handling.length}</span>
+                      </div>
+                      {view.handling.map((entry) => {
+                        const ref = entry.sessionRef;
+                        const session = ref ? snapshot.sessions.find((s) => s.sessionRef === ref) : undefined;
+                        const title = session?.title ?? entry.summary;
+                        return (
+                          <div
+                            key={entry.id}
+                            data-testid="handling-row"
+                            className="flex items-center gap-2.5 rounded-lg border border-border bg-card px-3 py-2.5"
+                          >
+                            <StatusGlyph state="working" />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (ref) setSelectedRef(ref);
+                              }}
+                              className="min-w-0 flex-1 text-left"
+                            >
+                              <span className={cn("block truncate font-medium text-foreground", PRIMARY)}>
+                                {title}
+                                {session?.hostLabel ? ` · ${session.hostLabel}` : ""}
+                              </span>
+                              <span className={cn("block truncate text-muted-foreground", SECONDARY)}>{entry.summary}</span>
+                            </button>
+                            {ref ? <StopControl title={title} onStop={() => actions.stop(ref)} feedback={feedback} /> : null}
+                          </div>
+                        );
+                      })}
+                    </section>
+                  ) : null}
+
+                  {prView ? <PrSection view={prView} actions={actions} checks={prChecks} status={prLane?.status} /> : null}
+                </fieldset>
 
                 {chat ? (
-                  <SupervisorChatSurface
-                    client={chat.client}
-                    variant="desktop"
-                    holderUnavailableReason={chat.holderUnavailableReason}
-                    readOnly={readOnly}
-                  />
+                  <section aria-label="Chat" data-testid="supervisor-chat-section" className="flex flex-col gap-2">
+                    <div className={SECTION_HEADING}>
+                      <span>Chat</span>
+                    </div>
+                    <SupervisorChatSurface
+                      client={chat.client}
+                      variant="desktop"
+                      holderUnavailableReason={chat.holderUnavailableReason ?? (readOnly ? CHAT_HOLDER_AWAY : null)}
+                    />
+                  </section>
                 ) : null}
 
                 {foldRight ? (
-                  <div data-testid="supervisor-folded-side" className="flex flex-col gap-4 border-t border-border pt-4">
+                  <fieldset
+                    disabled={readOnly}
+                    data-testid="supervisor-folded-side"
+                    className={cn(PANEL_FIELDSET, "border-t border-border pt-4")}
+                  >
                     {sideSections}
-                  </div>
+                  </fieldset>
                 ) : null}
               </div>
-              <div className="shrink-0 border-t border-border px-5 py-3">
+              <fieldset disabled={readOnly} className="m-0 min-w-0 shrink-0 border-0 border-t border-border px-5 py-3">
                 <Composer
                   sessions={mentions}
                   voiceConversation={voiceConversation}
                   onSend={async (text, refs) => toComposerResult(await actions.converse(text, refs))}
                 />
-              </div>
+              </fieldset>
             </div>
 
             {foldRight ? null : (
               <aside
                 data-testid="supervisor-side-column"
-                className="flex w-[368px] shrink-0 flex-col gap-4 overflow-y-auto bg-worktree-sidebar px-4 py-4 scrollbar-sleek"
+                className="flex w-[368px] shrink-0 flex-col overflow-y-auto bg-worktree-sidebar px-4 py-4 scrollbar-sleek"
               >
-                {sideSections}
+                <fieldset disabled={readOnly} className={PANEL_FIELDSET}>
+                  {sideSections}
+                </fieldset>
               </aside>
             )}
-          </fieldset>
+          </div>
         )}
       </section>
     </div>
