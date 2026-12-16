@@ -11,11 +11,14 @@ use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::error::Result;
+use crate::storage::WriteTx;
 
 /// Consecutive failing observations before the failure is reported.
 pub const FAIL_OBSERVATIONS: i64 = 2;
 /// Consecutive clean observations before the recovery is reported.
 pub const RECOVER_OBSERVATIONS: i64 = 2;
+/// A failure (or a recovery) this old is confirmed without a second observation.
+pub const CONFIRM_AFTER_MINUTES: i64 = 10;
 /// A relapse this soon after the last reported change edits the original alert.
 pub const FLAP_WINDOW_MINUTES: i64 = 60;
 /// The first characters of the flap line an edited alert ends with.
@@ -118,12 +121,11 @@ async fn amend_alert(
     }
 }
 
+/// A flap edit to make once the observation is committed: subject, alerted_at, flaps, failing.
+type Amend = (String, Option<String>, i64, bool);
+
 /// Records one observation of `subject` and returns the notice to send, if the reported state
-/// changed.
-///
-/// `failing` with `cause` opens or refreshes the `(subject, cause)` row. A success
-/// (`failing == false`) counts toward the recovery of every active row of `subject`; `cause`
-/// is then ignored.
+/// changed. See [`observe_final`].
 pub async fn observe(
     pool: &SqlitePool,
     subject: &str,
@@ -131,194 +133,328 @@ pub async fn observe(
     failing: bool,
     now: DateTime<Utc>,
 ) -> Result<Option<Notice>> {
-    let at = stamp(now);
-    if !failing {
-        return recover(pool, subject, &at).await;
-    }
-    loop {
-        let existing = sqlx::query(
-            "SELECT id, state, reported_at, last_reported_state, fail_streak, flap_count, alerted_at
-               FROM outages WHERE subject = ? AND cause = ?",
-        )
-        .bind(subject)
-        .bind(cause)
-        .fetch_optional(pool)
-        .await?;
-        let Some(row) = existing else {
-            let inserted = sqlx::query(
-                "INSERT INTO outages(id, subject, cause, state, first_seen, last_seen, fail_streak)
-                 VALUES(?,?,?,'active',?,?,1)
-                 ON CONFLICT(subject, cause) DO NOTHING",
-            )
-            .bind(Uuid::new_v4().to_string())
-            .bind(subject)
-            .bind(cause)
-            .bind(&at)
-            .bind(&at)
-            .execute(pool)
-            .await?;
-            if inserted.rows_affected() == 1 {
-                return Ok(None);
-            }
-            // A concurrent writer inserted first: this observation counts on its row.
-            continue;
-        };
-        let id: String = row.get("id");
-        let reported: Option<String> = row.get("reported_at");
-        let alerted_at: Option<String> = row.get("alerted_at");
-        if row.get::<String, _>("state") == "active" {
-            if reported.is_some() {
-                // Already reported: a repeat only moves `last_seen` and breaks a recovery streak.
-                sqlx::query("UPDATE outages SET last_seen = ?, ok_streak = 0 WHERE id = ?")
-                    .bind(&at)
-                    .bind(&id)
-                    .execute(pool)
-                    .await?;
-                return Ok(None);
-            }
-            let streak: i64 = row.get("fail_streak");
-            let next = streak + 1;
-            let confirmed = next >= FAIL_OBSERVATIONS;
-            let moved = sqlx::query(
-                "UPDATE outages SET fail_streak = ?, last_seen = ?,
-                        reported_at = CASE WHEN ? THEN ? END,
-                        last_reported_state = CASE WHEN ? THEN 'active' END,
-                        alerted_at = CASE WHEN ? THEN ? END, flap_count = 0
-                  WHERE id = ? AND state = 'active' AND reported_at IS NULL AND fail_streak = ?",
-            )
-            .bind(next)
-            .bind(&at)
-            .bind(confirmed)
-            .bind(&at)
-            .bind(confirmed)
-            .bind(confirmed)
-            .bind(&at)
-            .bind(&id)
-            .bind(streak)
-            .execute(pool)
-            .await?;
-            if moved.rows_affected() == 0 {
-                continue;
-            }
-            return Ok(confirmed.then(|| Notice {
-                body: active_body(subject, cause),
-                state: OutageState::Active,
-            }));
-        }
-        let flapping = row
-            .get::<Option<String>, _>("last_reported_state")
-            .as_deref()
-            == Some("recovered")
-            && alerted_at.is_some()
-            && reported
-                .as_deref()
-                .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
-                .is_some_and(|last| {
-                    now - last.with_timezone(&Utc) <= Duration::minutes(FLAP_WINDOW_MINUTES)
-                });
-        if flapping {
-            let flaps = row.get::<i64, _>("flap_count") + 1;
-            let relapsed = sqlx::query(
-                "UPDATE outages SET state = 'active', last_seen = ?, reported_at = ?,
-                        last_reported_state = 'active', flap_count = ?, ok_streak = 0
-                  WHERE id = ? AND state = 'recovered'",
-            )
-            .bind(&at)
-            .bind(&at)
-            .bind(flaps)
-            .bind(&id)
-            .execute(pool)
-            .await?;
-            if relapsed.rows_affected() == 0 {
-                continue;
-            }
-            amend_alert(pool, subject, alerted_at.as_deref(), flaps, true).await;
-            return Ok(None);
-        }
-        // A relapse after the flap window, or after a failure that was never reported, starts
-        // a new episode that has to be confirmed like the first one.
-        let reopened = sqlx::query(
-            "UPDATE outages SET state = 'active', first_seen = ?, last_seen = ?, reported_at = NULL,
-                    last_reported_state = NULL, fail_streak = 1, ok_streak = 0, flap_count = 0,
-                    alerted_at = NULL
-              WHERE id = ? AND state = 'recovered'",
-        )
-        .bind(&at)
-        .bind(&at)
-        .bind(&id)
-        .execute(pool)
-        .await?;
-        if reopened.rows_affected() == 0 {
-            continue;
-        }
-        return Ok(None);
-    }
+    observe_final(pool, subject, cause, failing, false, now).await
 }
 
-async fn recover(pool: &SqlitePool, subject: &str, at: &str) -> Result<Option<Notice>> {
-    let rows = sqlx::query(
-        "SELECT id, cause, reported_at, ok_streak, flap_count, alerted_at
-           FROM outages WHERE subject = ? AND state = 'active' ORDER BY first_seen",
+/// Records one observation of `subject`. `failing` with `cause` opens or refreshes the
+/// `(subject, cause)` row; the failure streak is the subject's, whatever its causes, and any
+/// failure ends a running recovery streak. A failure is confirmed at [`FAIL_OBSERVATIONS`] in a
+/// row, [`CONFIRM_AFTER_MINUTES`] after the subject started failing, or at once when `last`
+/// (no later observation is coming, e.g. a one-shot job). A success (`failing == false`)
+/// counts toward the recovery of every active row of `subject`; `cause` is then ignored, and
+/// `last` reports a reported failure recovered at once (a caller that already debounced the
+/// recovery itself, e.g. the disk watermark's re-arm level).
+pub async fn observe_final(
+    pool: &SqlitePool,
+    subject: &str,
+    cause: &str,
+    failing: bool,
+    last: bool,
+    now: DateTime<Utc>,
+) -> Result<Option<Notice>> {
+    let at = stamp(now);
+    let mut tx = pool.begin_write().await?;
+    let mut amend = None;
+    let notice = if failing {
+        fail_in(&mut tx, subject, cause, last, now, &at, &mut amend).await?
+    } else {
+        recover_in(
+            &mut tx,
+            subject,
+            &at,
+            &if last {
+                at.clone()
+            } else {
+                stamp(now - Duration::minutes(CONFIRM_AFTER_MINUTES))
+            },
+            &mut amend,
+        )
+        .await?
+    };
+    tx.commit().await?;
+    if let Some((subject, alerted_at, flaps, failing)) = amend {
+        amend_alert(pool, &subject, alerted_at.as_deref(), flaps, failing).await;
+    }
+    Ok(notice)
+}
+
+async fn fail_in(
+    tx: &mut sqlx::SqliteConnection,
+    subject: &str,
+    cause: &str,
+    last: bool,
+    now: DateTime<Utc>,
+    at: &str,
+    amend: &mut Option<Amend>,
+) -> Result<Option<Notice>> {
+    let (prior, since): (i64, Option<String>) = sqlx::query_as(
+        "SELECT COALESCE(MAX(fail_streak), 0), MIN(CASE WHEN fail_streak > 0 THEN failing_since END)
+           FROM outages WHERE subject = ? AND state = 'active'",
     )
     .bind(subject)
-    .fetch_all(pool)
+    .fetch_one(&mut *tx)
     .await?;
-    let mut recovered = Vec::new();
-    for row in rows {
-        let id: String = row.get("id");
-        if row.get::<Option<String>, _>("reported_at").is_none() {
-            // A failure that was never reported ends silently.
+    let streak = prior + 1;
+    let since = since.unwrap_or_else(|| at.to_owned());
+    sqlx::query(
+        "UPDATE outages SET ok_streak = 0, ok_since = NULL WHERE subject = ? AND state = 'active'",
+    )
+    .bind(subject)
+    .execute(&mut *tx)
+    .await?;
+    let row = sqlx::query(
+        "SELECT id, state, reported_at, last_reported_state, flap_count, alerted_at
+           FROM outages WHERE subject = ? AND cause = ?",
+    )
+    .bind(subject)
+    .bind(cause)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let id = match &row {
+        Some(row) => row.get::<String, _>("id"),
+        None => {
+            let id = Uuid::new_v4().to_string();
             sqlx::query(
-                "UPDATE outages SET state = 'recovered', last_seen = ?, fail_streak = 0, ok_streak = 0
-                  WHERE id = ? AND state = 'active' AND reported_at IS NULL",
+                "INSERT INTO outages(id, subject, cause, state, first_seen, last_seen) VALUES(?,?,?,'active',?,?)",
+            )
+            .bind(&id)
+            .bind(subject)
+            .bind(cause)
+            .bind(at)
+            .bind(at)
+            .execute(&mut *tx)
+            .await?;
+            id
+        }
+    };
+    sqlx::query(
+        "UPDATE outages SET fail_streak = ?, failing_since = ?, last_seen = ? WHERE id = ?",
+    )
+    .bind(streak)
+    .bind(&since)
+    .bind(at)
+    .bind(&id)
+    .execute(&mut *tx)
+    .await?;
+    if let Some(row) = &row {
+        let reported: Option<String> = row.get("reported_at");
+        if row.get::<String, _>("state") == "active" && reported.is_some() {
+            return Ok(None);
+        }
+        if row.get::<String, _>("state") == "recovered" {
+            let alerted_at: Option<String> = row.get("alerted_at");
+            let flapping = row
+                .get::<Option<String>, _>("last_reported_state")
+                .as_deref()
+                == Some("recovered")
+                && alerted_at.is_some()
+                && reported
+                    .as_deref()
+                    .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+                    .is_some_and(|last| {
+                        now - last.with_timezone(&Utc) <= Duration::minutes(FLAP_WINDOW_MINUTES)
+                    });
+            if flapping {
+                let flaps = row.get::<i64, _>("flap_count") + 1;
+                sqlx::query(
+                    "UPDATE outages SET state = 'active', reported_at = ?, last_reported_state = 'active',
+                            flap_count = ? WHERE id = ?",
+                )
+                .bind(at)
+                .bind(flaps)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+                *amend = Some((subject.to_owned(), alerted_at, flaps, true));
+                return Ok(None);
+            }
+            // A relapse after the flap window, or after a failure never reported, is a new
+            // episode that has to be confirmed like the first one.
+            sqlx::query(
+                "UPDATE outages SET state = 'active', first_seen = ?, reported_at = NULL,
+                        last_reported_state = NULL, flap_count = 0, alerted_at = NULL WHERE id = ?",
             )
             .bind(at)
             .bind(&id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
-            continue;
-        }
-        let streak: i64 = row.get("ok_streak");
-        let next = streak + 1;
-        if next < RECOVER_OBSERVATIONS {
-            sqlx::query("UPDATE outages SET ok_streak = ?, last_seen = ? WHERE id = ? AND state = 'active' AND ok_streak = ?")
-                .bind(next)
-                .bind(at)
-                .bind(&id)
-                .bind(streak)
-                .execute(pool)
-                .await?;
-            continue;
-        }
-        let closed = sqlx::query(
-            "UPDATE outages SET state = 'recovered', last_seen = ?, reported_at = ?,
-                    last_reported_state = 'recovered', fail_streak = 0, ok_streak = 0
-              WHERE id = ? AND state = 'active' AND ok_streak = ?",
-        )
-        .bind(at)
-        .bind(at)
-        .bind(&id)
-        .bind(streak)
-        .execute(pool)
-        .await?;
-        if closed.rows_affected() == 0 {
-            continue;
-        }
-        let flaps: i64 = row.get("flap_count");
-        if flaps == 0 {
-            recovered.push(row.get::<String, _>("cause"));
-        } else {
-            let alerted_at: Option<String> = row.get("alerted_at");
-            amend_alert(pool, subject, alerted_at.as_deref(), flaps, false).await;
         }
     }
-    if recovered.is_empty() {
+    let due = streak >= FAIL_OBSERVATIONS || last || is_due(&since, now);
+    if !due {
         return Ok(None);
     }
+    confirm_failure_in(tx, &id, at).await?;
     Ok(Some(Notice {
-        body: recovered_body(subject, &recovered.join(", ")),
+        body: active_body(subject, cause),
+        state: OutageState::Active,
+    }))
+}
+
+fn is_due(since: &str, now: DateTime<Utc>) -> bool {
+    DateTime::parse_from_rfc3339(since).is_ok_and(|since| {
+        now - since.with_timezone(&Utc) >= Duration::minutes(CONFIRM_AFTER_MINUTES)
+    })
+}
+
+async fn confirm_failure_in(tx: &mut sqlx::SqliteConnection, id: &str, at: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE outages SET reported_at = ?, last_reported_state = 'active', alerted_at = ?, flap_count = 0
+          WHERE id = ?",
+    )
+    .bind(at)
+    .bind(at)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// A clean observation: the subject's failure streak ends, a failure never reported closes
+/// silently, and a reported one recovers at [`RECOVER_OBSERVATIONS`] clean observations in a row
+/// or once it has been clean since `cutoff` ([`CONFIRM_AFTER_MINUTES`] ago).
+async fn recover_in(
+    tx: &mut sqlx::SqliteConnection,
+    subject: &str,
+    at: &str,
+    cutoff: &str,
+    amend: &mut Option<Amend>,
+) -> Result<Option<Notice>> {
+    sqlx::query(
+        "UPDATE outages SET state = 'recovered', last_seen = ?, fail_streak = 0, failing_since = NULL,
+                ok_streak = 0, ok_since = NULL
+          WHERE subject = ? AND state = 'active' AND reported_at IS NULL",
+    )
+    .bind(at)
+    .bind(subject)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE outages SET fail_streak = 0, failing_since = NULL, ok_streak = ok_streak + 1,
+                ok_since = COALESCE(ok_since, ?), last_seen = ?
+          WHERE subject = ? AND state = 'active'",
+    )
+    .bind(at)
+    .bind(at)
+    .bind(subject)
+    .execute(&mut *tx)
+    .await?;
+    close_recovered_in(tx, Some(subject), at, cutoff, amend).await
+}
+
+/// Closes the reported outages (of `subject`, or every subject) whose recovery held for
+/// [`RECOVER_OBSERVATIONS`] or since `cutoff`. A flapping episode only edits its alert.
+async fn close_recovered_in(
+    tx: &mut sqlx::SqliteConnection,
+    subject: Option<&str>,
+    at: &str,
+    cutoff: &str,
+    amend: &mut Option<Amend>,
+) -> Result<Option<Notice>> {
+    let rows = sqlx::query(
+        "SELECT id, subject, cause, flap_count, alerted_at FROM outages
+          WHERE state = 'active' AND reported_at IS NOT NULL AND ok_streak > 0
+            AND (? IS NULL OR subject = ?)
+            AND (ok_streak >= ? OR julianday(ok_since) <= julianday(?))
+          ORDER BY first_seen",
+    )
+    .bind(subject)
+    .bind(subject)
+    .bind(RECOVER_OBSERVATIONS)
+    .bind(cutoff)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut recovered = Vec::new();
+    let mut named = None;
+    for row in rows {
+        sqlx::query(
+            "UPDATE outages SET state = 'recovered', reported_at = ?, last_reported_state = 'recovered',
+                    ok_streak = 0, ok_since = NULL WHERE id = ?",
+        )
+        .bind(at)
+        .bind(row.get::<String, _>("id"))
+        .execute(&mut *tx)
+        .await?;
+        let flaps: i64 = row.get("flap_count");
+        let of: String = row.get("subject");
+        if flaps == 0 {
+            recovered.push(row.get::<String, _>("cause"));
+            named = Some(of);
+        } else {
+            *amend = Some((of, row.get("alerted_at"), flaps, false));
+        }
+    }
+    Ok(named.map(|subject| Notice {
+        body: recovered_body(&subject, &recovered.join(", ")),
         state: OutageState::Recovered,
     }))
+}
+
+/// The time-based half of the hysteresis, for a periodic sweep: a failure [`CONFIRM_AFTER_MINUTES`]
+/// old is confirmed although no second observation came (a daily job), and a recovery clean for as
+/// long is reported. Only the outages of `subjects` are swept; any other subject is left to its
+/// own caller. Returns `(subject, cause, notice)` per changed outage; the cause of a confirmed
+/// failure is the subject's latest one.
+pub async fn confirm_due(
+    pool: &SqlitePool,
+    subjects: &[String],
+    now: DateTime<Utc>,
+) -> Result<Vec<(String, String, Notice)>> {
+    let scope = serde_json::to_string(subjects)
+        .map_err(|error| crate::HubError::message(error.to_string()))?;
+    let at = stamp(now);
+    let cutoff = stamp(now - Duration::minutes(CONFIRM_AFTER_MINUTES));
+    let mut tx = pool.begin_write().await?;
+    let due: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT id, subject, cause FROM outages
+          WHERE state = 'active' AND reported_at IS NULL AND fail_streak > 0
+            AND julianday(failing_since) <= julianday(?)
+            AND subject IN (SELECT value FROM json_each(?))
+          ORDER BY subject, last_seen DESC",
+    )
+    .bind(&cutoff)
+    .bind(&scope)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut notices: Vec<(String, String, Notice)> = Vec::new();
+    for (id, subject, cause) in due {
+        confirm_failure_in(&mut tx, &id, &at).await?;
+        if notices.last().is_none_or(|(last, _, _)| *last != subject) {
+            let body = active_body(&subject, &cause);
+            notices.push((
+                subject,
+                cause,
+                Notice {
+                    body,
+                    state: OutageState::Active,
+                },
+            ));
+        }
+    }
+    let subjects: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT subject FROM outages WHERE state = 'active' AND reported_at IS NOT NULL
+            AND ok_streak > 0 AND julianday(ok_since) <= julianday(?)
+            AND subject IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&cutoff)
+    .bind(&scope)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut amends = Vec::new();
+    for subject in subjects {
+        let mut amend = None;
+        if let Some(notice) =
+            close_recovered_in(&mut tx, Some(&subject), &at, &cutoff, &mut amend).await?
+        {
+            notices.push((subject, String::new(), notice));
+        }
+        amends.extend(amend);
+    }
+    tx.commit().await?;
+    for (subject, alerted_at, flaps, failing) in amends {
+        amend_alert(pool, &subject, alerted_at.as_deref(), flaps, failing).await;
+    }
+    Ok(notices)
 }
 
 #[cfg(test)]
@@ -415,14 +551,17 @@ mod tests {
                 .expect("last_seen");
         assert_eq!(last_seen, "2026-10-28T04:00:00Z");
 
-        let other = fail_twice(
+        // The subject is already failing: a new cause is confirmed on its first observation.
+        let other = observe(
             &pool,
             subject,
             "2FA 코드 필요",
-            "2026-10-28T05:00:00Z",
-            "2026-10-28T05:10:00Z",
+            true,
+            at("2026-10-28T05:00:00Z"),
         )
-        .await;
+        .await
+        .expect("new cause")
+        .expect("a new cause of a failing subject is reported");
         assert_eq!(other.state, OutageState::Active);
 
         let recovered = recover_twice(
@@ -526,7 +665,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("row");
-        println!("outage row after recovery: {row:?}");
+        eprintln!("outage row after recovery: {row:?}");
         assert_eq!(
             row,
             (
@@ -534,6 +673,109 @@ mod tests {
                 Some("recovered".into()),
                 "2026-12-08T00:03:00Z".into()
             )
+        );
+    }
+
+    /// The verification gaps of the plan's "(or 10 minutes)": a one-shot alerts at once, a
+    /// failure or recovery 10 minutes old is confirmed by the sweep, a cause that changes every
+    /// run still alerts (with the latest cause), and a failure between clean runs resets the
+    /// recovery streak.
+    #[tokio::test]
+    async fn hysteresis_time_last_observation_changing_causes_and_reset() {
+        let pool = crate::storage::memory().await.expect("memory pool");
+        let once = observe_final(
+            &pool,
+            "once-job",
+            "boom",
+            true,
+            true,
+            at("2026-12-08T00:00:00Z"),
+        )
+        .await
+        .expect("observe");
+        assert_eq!(
+            once.map(|notice| notice.state),
+            Some(OutageState::Active),
+            "no later run: alert now"
+        );
+
+        let swept = vec!["daily".to_owned()];
+        assert_eq!(
+            observe(&pool, "daily", "boom", true, at("2026-12-08T00:00:00Z"))
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(confirm_due(&pool, &swept, at("2026-12-08T00:09:59Z"))
+            .await
+            .unwrap()
+            .is_empty());
+        let due = confirm_due(&pool, &swept, at("2026-12-08T00:10:00Z"))
+            .await
+            .unwrap();
+        eprintln!("sweep after 10 minutes: {due:?}");
+        assert_eq!(due.len(), 1, "{due:?}");
+        assert_eq!(
+            (due[0].0.as_str(), due[0].1.as_str(), due[0].2.state),
+            ("daily", "boom", OutageState::Active)
+        );
+        assert!(
+            confirm_due(&pool, &swept, at("2026-12-08T00:20:00Z"))
+                .await
+                .unwrap()
+                .is_empty(),
+            "confirmed once"
+        );
+        assert_eq!(
+            observe(&pool, "daily", "", false, at("2026-12-09T00:00:00Z"))
+                .await
+                .unwrap(),
+            None
+        );
+        let due = confirm_due(&pool, &swept, at("2026-12-09T00:10:00Z"))
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1, "{due:?}");
+        assert_eq!(due[0].2.state, OutageState::Recovered);
+
+        assert_eq!(
+            observe(&pool, "flaky", "cause A", true, at("2026-12-08T01:00:00Z"))
+                .await
+                .unwrap(),
+            None
+        );
+        let changed = observe(&pool, "flaky", "cause B", true, at("2026-12-08T01:01:00Z"))
+            .await
+            .unwrap()
+            .expect("a second failure in a row alerts whatever its cause");
+        assert!(changed.body.contains("cause B"), "{}", changed.body);
+
+        for (stamp, failing, cause) in [
+            ("01:02", false, ""),
+            ("01:03", true, "cause C"),
+            ("01:04", false, ""),
+        ] {
+            let notice = observe(
+                &pool,
+                "flaky",
+                cause,
+                failing,
+                at(&format!("2026-12-08T{stamp}:00Z")),
+            )
+            .await
+            .unwrap();
+            assert_eq!(notice, None, "ok, fail(C), ok is no recovery ({stamp})");
+        }
+        let states: Vec<(String, String)> = sqlx::query_as(
+            "SELECT cause, state FROM outages WHERE subject = 'flaky' ORDER BY cause",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        eprintln!("flaky rows after ok, fail(C), ok: {states:?}");
+        assert!(
+            states.contains(&("cause B".into(), "active".into())),
+            "{states:?}"
         );
     }
 
@@ -671,7 +913,7 @@ mod tests {
         })
         .await;
         let posts = calls_named(&calls, "chat.postMessage");
-        println!("QA happy: chat.postMessage bodies captured by the mock Slack: {posts:?}");
+        eprintln!("QA happy: chat.postMessage bodies captured by the mock Slack: {posts:?}");
         assert_eq!(posts.len(), 2, "{posts:?}");
         assert!(
             posts[0]["text"]
@@ -738,8 +980,8 @@ mod tests {
         .await;
         let posts = calls_named(&calls, "chat.postMessage");
         let edits = calls_named(&calls, "chat.update");
-        println!("QA failure: chat.postMessage bodies captured by the mock Slack: {posts:?}");
-        println!("QA failure: chat.update bodies captured by the mock Slack: {edits:?}");
+        eprintln!("QA failure: chat.postMessage bodies captured by the mock Slack: {posts:?}");
+        eprintln!("QA failure: chat.update bodies captured by the mock Slack: {edits:?}");
         assert_eq!(
             posts.len(),
             2,

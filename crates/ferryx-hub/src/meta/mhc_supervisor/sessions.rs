@@ -133,7 +133,8 @@ impl SessionTools {
             | WorkToolCall::Status { .. }
             | WorkToolCall::Correct { .. }
             | WorkToolCall::RecommendOption { .. }
-            | WorkToolCall::Secretary(_) => Err(WorkToolRejection::new(
+            | WorkToolCall::Secretary(_)
+            | WorkToolCall::Directive { .. } => Err(WorkToolRejection::new(
                 "SUPERVISOR_WORK_INVALID",
                 "not a session tool",
             )),

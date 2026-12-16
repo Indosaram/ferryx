@@ -151,6 +151,7 @@ function installFetch(options: {
   capabilities?: Record<string, unknown>;
   sessions?: () => unknown[];
   state?: () => unknown;
+  fileRead?: () => { status: number; body: unknown };
 } = {}): Harness {
   const calls: HarnessCall[] = [];
   interface Waiter {
@@ -252,6 +253,10 @@ function installFetch(options: {
       })))());
     }
     if (url.includes("/api/v1/workspace/state")) return jsonResponse((options.state ?? (() => remoteState))());
+    if (url.includes("/api/v1/workspace/worktree-file-read") && options.fileRead) {
+      const reply = options.fileRead();
+      return jsonResponse(reply.body, reply.status === 200, reply.status);
+    }
     return jsonResponse({});
   });
   vi.stubGlobal("fetch", impl as unknown as typeof fetch);
@@ -391,6 +396,27 @@ describe("reference chat lane (task 12)", () => {
     expect(history!.url).toContain(`ownerId=${REFERENCE_OWNER_ID}`);
     // the legacy agent-history path is not used by the chat any more
     expect(harness.calls.some((call) => call.url.includes("/api/v1/agent-history/"))).toBe(false);
+  });
+
+  it("todo 9: a chat file link opens the read-only viewer under this pane's session", async () => {
+    setWidth(390);
+    const text = Array.from({ length: 50 }, (_, index) => `line ${index + 1}`).join("\n");
+    const harness = installFetch({
+      page: () => nativePage({
+        turns: [
+          { role: "user", parts: [{ kind: "text", text: "where is the parser?" }], startedAt: "2026-10-06T00:00:00Z" },
+          { role: "assistant", parts: [{ kind: "text", text: "See [app.ts](src/app.ts:42)." }], startedAt: "2026-10-06T00:00:01Z" },
+        ],
+      }),
+      fileRead: () => ({ status: 200, body: { relPath: "src/app.ts", text, language: "ts", truncated: false, line: 42 } }),
+    });
+    render(<RemoteApp />);
+    const link = await screen.findByTestId("markdown-file-link");
+    const read = harness.whenCalled("/api/v1/workspace/worktree-file-read", 2000, "POST");
+    fireEvent.click(link);
+    expect((await read).body).toEqual({ sessionId: SESSION_ID, path: "src/app.ts", line: 42 });
+    expect(await screen.findByTestId("file-viewer-current-line")).toHaveTextContent("line 42");
+    expect(screen.getByTestId("mobile-chat-workspace")).toBeInTheDocument();
   });
 
   it("QA-02: an identity refusal discloses and clears instead of browsing another transcript", async () => {

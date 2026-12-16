@@ -55,6 +55,149 @@ pub fn classify(
     Class::parse(model_class.unwrap_or(""))
 }
 
+/// Endings after "오늘" that keep it meaning today ("오늘까지", "오늘 안에"); "오늘날" and
+/// "오늘의" do not.
+const TODAY_ENDINGS: &[&str] = &[
+    "",
+    "까지",
+    "중",
+    "중에",
+    "중으로",
+    "안",
+    "안에",
+    "안으로",
+    "내",
+    "내로",
+    "내에",
+    "은",
+    "는",
+    "도",
+    "이",
+    "밤",
+    "밤까지",
+    "저녁",
+    "오후",
+    "오전",
+    "부터",
+    "만",
+];
+/// Endings that report a deadline or a payment as already settled ("마감됨", "결제되었습니다").
+const SETTLED_ENDINGS: &[&str] = &["되", "됨", "된", "됐", "했", "함", "하였", "완료"];
+/// Words around "payment" that make it a receipt, not a request.
+const PAYMENT_SETTLED: &[&str] = &[
+    "received",
+    "receipt",
+    "successful",
+    "succeeded",
+    "confirmed",
+    "complete",
+    "completed",
+    "processed",
+];
+/// Words that turn a settled word back into a problem ("not received", "could not be processed").
+const NEGATIONS: &[&str] = &[
+    "not", "never", "failed", "declined", "unable", "cannot", "unpaid",
+];
+/// Korean pieces that negate a settled word ("되지 않았습니다", "못", "실패", "미납").
+const KOREAN_NEGATIONS: &[&str] = &["않", "못", "실패", "거절", "미납"];
+
+/// Whether `text` names a deadline today or money about to leave, read word by word so that
+/// "오늘날", "오늘의 추천", "무기한", "마감되었습니다", "결제 완료" and "payment received" do not
+/// count, while a negated settled word ("결제되지 않았습니다", "not received") still does.
+/// No model is asked.
+fn names_deadline_or_payment(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let is_settled = |word: &str| SETTLED_ENDINGS.iter().any(|done| word.starts_with(done));
+    // "couldn't" splits into "couldn" and "t".
+    let negated_at = |at: usize| {
+        let word = words[at];
+        NEGATIONS.contains(&word)
+            || (word.ends_with('n') && words.get(at + 1) == Some(&"t"))
+            || word == "안"
+            || KOREAN_NEGATIONS.iter().any(|piece| word.contains(piece))
+    };
+    let negated = |from: usize, to: usize| (from..to.min(words.len())).any(&negated_at);
+    words.iter().enumerate().any(|(at, word)| {
+        let next = words.get(at + 1).copied().unwrap_or_default();
+        if let Some(ending) = word.strip_prefix("오늘") {
+            if TODAY_ENDINGS.contains(&ending) {
+                return true;
+            }
+        }
+        if let Some((before, _)) = word.split_once("기한") {
+            if !before.ends_with('무') {
+                return true;
+            }
+        }
+        for stem in ["마감", "결제", "송금"] {
+            if let Some((before, ending)) = word.split_once(stem) {
+                let settled = is_settled(ending) || is_settled(next);
+                if !settled || before.ends_with('미') || negated(at, at + 3) {
+                    return true;
+                }
+            }
+        }
+        if let Some(ending) = word.strip_prefix("돈") {
+            let leaves = ["나가", "나간", "나갑", "나갈"];
+            if ["", "이", "은", "도"].contains(&ending)
+                && leaves.iter().any(|verb| next.starts_with(verb))
+            {
+                return true;
+            }
+        }
+        match *word {
+            "overdue" => true,
+            "due" => next == "today",
+            "payment" | "payments" => {
+                let from = at.saturating_sub(4);
+                let before = &words[from..at];
+                // A request to "complete" a payment comes before it; a receipt says so after.
+                let receipt = before
+                    .iter()
+                    .any(|word| *word != "complete" && PAYMENT_SETTLED.contains(word))
+                    || words[at + 1..]
+                        .iter()
+                        .take(4)
+                        .any(|word| PAYMENT_SETTLED.contains(word))
+                    || before.iter().any(|word| word.starts_with("thank"));
+                !receipt || negated(from, at + 5)
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Whether an owner item goes to the owner now instead of waiting for the digest: it arrived
+/// less than [`STALE_AFTER_HOURS`] ago and is due before the end of the owner's local day, or
+/// its text names a deadline or a payment ([`names_deadline_or_payment`]). Other classes are
+/// never urgent.
+pub fn is_urgent(
+    class: Class,
+    text: &str,
+    received: DateTime<Utc>,
+    due: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    if class != Class::Owner || is_stale(received, now) {
+        return false;
+    }
+    due.is_some_and(|due| due < end_of_owner_day(now)) || names_deadline_or_payment(text)
+}
+
+/// The next midnight in the owner's time zone after `now`.
+fn end_of_owner_day(now: DateTime<Utc>) -> DateTime<Utc> {
+    let zone = crate::locale::current().timezone;
+    let tomorrow = now.with_timezone(&zone).date_naive() + TimeDelta::days(1);
+    tomorrow
+        .and_hms_opt(0, 0, 0)
+        .and_then(|midnight| zone.from_local_datetime(&midnight).earliest())
+        .map_or(now + TimeDelta::hours(24), |end| end.with_timezone(&Utc))
+}
+
 /// JSON, then NDJSON, then YAML. Empty output is an empty list.
 pub fn decode_structured_output(bytes: &[u8]) -> Result<Value> {
     if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
@@ -429,6 +572,9 @@ struct PendingRow {
 /// `lead` is the session that receives an `inbox_urgent` event when an owner item is due
 /// within 24 hours (omo triage). Pass the owner DM; tests pass an explicit key so they do
 /// not depend on the process-wide default lead.
+///
+/// An owner item that [`is_urgent`] is marked `urgent`, so the next owner alert sweep sends it
+/// as an action at once ([`crate::owner_alert::alert_salience`]) instead of the digest.
 pub async fn classify_pending<F, Fut>(
     pool: &SqlitePool,
     judge: &crate::judge::Judge,
@@ -469,11 +615,8 @@ where
         let received = DateTime::parse_from_rfc3339(&received_at)
             .map(|value| value.with_timezone(&Utc))
             .unwrap_or(now);
-        let due = parse_due_at(
-            &format!("{} {}", title.as_deref().unwrap_or_default(), snippet),
-            received,
-        )
-        .filter(|due| *due >= now);
+        let text = format!("{} {}", title.as_deref().unwrap_or_default(), snippet);
+        let due = parse_due_at(&text, received).filter(|due| *due >= now);
         let thread = thread_ref.map(|thread| (source.clone(), thread, received_at.clone()));
         let subject = title.as_deref().unwrap_or(snippet.as_str());
         let rule = crate::report_rules::find_match(
@@ -496,12 +639,13 @@ where
                 None,
                 due,
                 thread,
+                false,
             ));
             continue;
         }
         let ci_failure = source == "github" && snippet.starts_with("[CI failed]");
         if !ci_failure && is_stale(received, now) {
-            ready.push((id, Class::Fyi, "stale".to_owned(), None, due, thread));
+            ready.push((id, Class::Fyi, "stale".to_owned(), None, due, thread, false));
             continue;
         }
         let judged = match &thread {
@@ -543,8 +687,9 @@ where
             Class::Owner | Class::Bot => action_for(&id, class).await?,
             Class::Fyi | Class::Ignore => None,
         };
+        let urgent = is_urgent(class, &text, received, due, now);
         judged_ids.push(id.clone());
-        ready.push((id, class, reason, action, due, thread));
+        ready.push((id, class, reason, action, due, thread, urgent));
     }
     for id in &judged_ids {
         // The report gate keys an inbox alert's topic `inbox:<item id>` (owner_alert).
@@ -552,8 +697,14 @@ where
             .await?;
     }
     let stored = ready.len();
-    for (id, class, reason, action, due, thread) in ready {
+    for (id, class, reason, action, due, thread, urgent) in ready {
         decide(pool, &id, class, &reason, action.as_deref()).await?;
+        if urgent {
+            sqlx::query("UPDATE inbox_decisions SET urgent = 1 WHERE item_id = ?")
+                .bind(&id)
+                .execute(pool)
+                .await?;
+        }
         if class == Class::Owner {
             if let Some((source, thread_ref, received_at)) = &thread {
                 supersede_in_thread(pool, &id, source, thread_ref, received_at).await?;
@@ -636,20 +787,154 @@ const DIGEST_OWNER_MAX_GROUPS: usize = 10;
 const DIGEST_OWNER_STALE_HOURS: i64 = 72;
 /// Open bot items newer than this are counted on the digest's bot line.
 const DIGEST_BOT_HOURS: i64 = 72;
+/// An open or proposed bot decision older than this is dismissed when the digest is built:
+/// nobody acted on it, and the bot backlog only grows otherwise.
+const BOT_DECISION_EXPIRY_DAYS: i64 = 7;
+/// Appended to the reason of a bot decision [`settle_digest_items`] dismissed for its age.
+const BOT_EXPIRED_SUFFIX: &str = " [expired after 7d]";
+/// Delivered digests in a row that may list an unchanged owner item; it is left out after that.
+const DIGEST_MAX_LISTINGS: i64 = 2;
+
+/// The SQL expression of an owner item's digest key over decision `d` and item `i`: what the
+/// owner line says. An item whose key changed counts as new and is listed again.
+macro_rules! digest_item_key {
+    () => {
+        "(COALESCE(d.proposed_action, '') || char(31) || COALESCE(d.due_at, '') || char(31) || d.reason || char(31) || i.snippet)"
+    };
+}
+
+/// Settles inbox decisions before a digest is built. Returns (expired, answered):
+/// - open or proposed bot decisions older than [`BOT_DECISION_EXPIRY_DAYS`] (both the item and
+///   its decision) are dismissed with [`BOT_EXPIRED_SUFFIX`] on their reason;
+/// - open owner items the owner already answered are done: a Slack or Discord item whose thread
+///   got an owner reply after it, or an item whose owner alert got an owner reply in its thread
+///   after the alert, the item and the item's joining the alert (its obligation's updated_at;
+///   unknown keeps it open), so an item coalesced into a posted alert is not closed by a reply
+///   written before it joined. Only the owner's replies count: his Slack transcript
+///   messages and the turns admitted for the installation's supervisor owner.
+///   Rows are never deleted.
+pub async fn settle_digest_items(pool: &SqlitePool, now: DateTime<Utc>) -> Result<(u64, u64)> {
+    let cutoff = (now - TimeDelta::days(BOT_DECISION_EXPIRY_DAYS)).to_rfc3339();
+    // The owner's Slack user id: the user of the supervisor owner `slack:<team>:<user>`.
+    let owner_slack_user = crate::supervisor::admission::installation_owner(pool)
+        .await
+        .ok()
+        .and_then(|owner| {
+            let (_, user) = owner.strip_prefix("slack:")?.rsplit_once(':')?;
+            Some(user.to_owned())
+        });
+    let mut tx = pool.begin_write().await?;
+    let expired = sqlx::query(
+        "UPDATE inbox_decisions SET status = 'dismissed', reason = reason || ?1
+          WHERE class = 'bot' AND status IN ('open', 'proposed')
+            AND julianday(decided_at) < julianday(?2)
+            AND item_id IN (SELECT id FROM inbox_items WHERE julianday(received_at) < julianday(?2))",
+    )
+    .bind(BOT_EXPIRED_SUFFIX)
+    .bind(&cutoff)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    // Each owner item's threads, with the time a reply has to follow. A Slack transcript key
+    // holds the thread and then the user as "|<len>:<thread>|<len>:<user>"
+    // (`chat::session::SessionKey::storage_key`); a turn counts when the supervisor admitted it
+    // for its owner (`supervisor_requests`), since only the owner's messages are admitted.
+    let answered = sqlx::query(
+        "WITH threads(item_id, platform, thread, since) AS (
+             SELECT i.id, i.source, i.thread_ref, julianday(i.received_at) FROM inbox_items i
+              WHERE i.source IN ('slack', 'discord') AND COALESCE(i.thread_ref, '') != ''
+             UNION ALL
+             SELECT i.id, o.platform, o.posted_ts,
+                    MAX(julianday(o.created_at), julianday(i.received_at), julianday(b.updated_at))
+               FROM delivery_obligations b
+               JOIN inbox_items i ON i.id = substr(b.id, length(?1) + 1)
+               JOIN report_delivery_parts p ON p.report_id = b.report_id
+               JOIN chat_outbox o ON o.id = p.outbox_id
+              WHERE substr(b.id, 1, length(?1)) = ?1 AND COALESCE(o.posted_ts, '') != '')
+         UPDATE inbox_decisions SET status = 'done'
+          WHERE class = 'owner' AND status IN ('open', 'proposed')
+            AND item_id IN (
+                SELECT t.item_id FROM threads t
+                 WHERE EXISTS (
+                           SELECT 1 FROM messages m
+                            WHERE ?2 IS NOT NULL AND t.platform = 'slack' AND m.role = 'user'
+                              AND substr(m.session_key, 1, 8) = '5:slack|'
+                              AND instr(m.session_key, '|' || length(t.thread) || ':' || t.thread
+                                        || '|' || length(?2) || ':' || ?2) > 0
+                              AND julianday(m.created_at) > t.since)
+                    OR EXISTS (
+                           SELECT 1 FROM owner_answer_obligations a
+                             JOIN supervisor_requests r
+                               ON r.source_adapter = a.adapter
+                              AND r.source_message_id = a.source_message_id
+                            WHERE a.adapter = t.platform AND a.thread_id = t.thread
+                              AND r.owner_principal IN (SELECT owner_principal FROM supervisor_identity)
+                              AND julianday(a.admitted_at) > t.since))",
+    )
+    .bind(crate::owner_alert::OBLIGATION_PREFIX)
+    .bind(owner_slack_user)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok((expired, answered))
+}
+
+/// Remembers the owner items the digest about to be delivered lists (`(item id, digest key)`);
+/// an earlier undelivered digest's list is forgotten. [`acknowledge_digest_items`] counts them
+/// once the digest reached the owner.
+async fn mark_digest_pending(pool: &SqlitePool, listed: &[(String, String)]) -> Result<()> {
+    let mut tx = pool.begin_write().await?;
+    sqlx::query(
+        "UPDATE inbox_decisions SET digest_pending_key = NULL WHERE digest_pending_key IS NOT NULL",
+    )
+    .execute(&mut *tx)
+    .await?;
+    for (id, key) in listed {
+        sqlx::query("UPDATE inbox_decisions SET digest_pending_key = ? WHERE item_id = ?")
+            .bind(key)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Called once the digest reached the owner (with `cron_remediate::acknowledge_digest`): every
+/// owner item it listed records `digest_seen_at` and one more listing of its key; a changed key
+/// starts the count again.
+pub async fn acknowledge_digest_items(pool: &SqlitePool) -> Result<()> {
+    sqlx::query(
+        "UPDATE inbox_decisions
+            SET digest_seen_at = ?,
+                digest_listed = CASE WHEN digest_listed_key IS digest_pending_key
+                                     THEN digest_listed + 1 ELSE 1 END,
+                digest_listed_key = digest_pending_key,
+                digest_pending_key = NULL
+          WHERE digest_pending_key IS NOT NULL",
+    )
+    .bind(now_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
 /// Bot conversations named on the bot line.
 const DIGEST_BOT_NAMES: usize = 3;
-/// The whole digest, in bytes, so it is at most this many characters and stays one Slack
-/// message (`chat::mrkdwn::MESSAGE_LIMIT` is 3900 bytes) after the mrkdwn conversion.
+/// The whole digest, in bytes of Slack text ([`slack_len`]), so it stays one Slack message
+/// (`chat::mrkdwn::MESSAGE_LIMIT` is 3900 bytes) after the mrkdwn conversion and escaping.
 const DIGEST_MAX_BYTES: usize = 3500;
 /// The cron and sign-in part of the digest, so the owner's own items always keep room.
 const DIGEST_TAIL_MAX_BYTES: usize = 1500;
 /// Characters of what to do on one owner line.
 const DIGEST_WHAT_CHARS: usize = 80;
-/// The dashboard address when `FERRYX_HUB_TRACKER_ADDR` is not set (the desktop's default).
-const DEFAULT_TRACKER_ADDR: &str = "127.0.0.1:9119";
 
 #[derive(sqlx::FromRow)]
 struct DigestRow {
+    /// `inbox_decisions.item_id`.
+    id: String,
+    /// The item's [`digest_item_key`].
+    item_key: String,
     source: String,
     author: Option<String>,
     title: Option<String>,
@@ -670,6 +955,8 @@ struct DigestGroup {
     /// The earliest due date of the conversation's items.
     due: Option<DateTime<Utc>>,
     link: Option<String>,
+    /// `(item id, digest key)` of every item the entry stands for.
+    items: Vec<(String, String)>,
 }
 
 /// Which conversation an item belongs to: a kakao room, a cron job, or a mail/GitHub thread.
@@ -704,13 +991,62 @@ fn digest_text_line(text: &str, max_chars: usize) -> String {
     crate::owner_alert::one_line(&kept.join("\n"), max_chars)
 }
 
-/// Where the owner reads the full list: the hub dashboard.
-fn dashboard_link() -> String {
-    let addr = crate::hub_env::var("FERRYX_HUB_TRACKER_ADDR")
-        .ok()
-        .filter(|addr| !addr.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_TRACKER_ADDR.to_owned());
-    format!("http://{}/", addr.trim())
+/// Where the owner reads the full list: the hub dashboard at the configured tracker address.
+fn dashboard_link() -> Option<String> {
+    dashboard_url(&crate::hub_env::var("FERRYX_HUB_TRACKER_ADDR").ok()?)
+}
+
+/// The dashboard URL of tracker address `addr` (`host:port` or a full URL), or None when the
+/// owner cannot open it from Slack: a loopback or unspecified address only works on the hub's
+/// own machine.
+fn dashboard_url(addr: &str) -> Option<String> {
+    let addr = addr.trim().trim_end_matches('/');
+    let (authority, url) = match addr.split_once("://") {
+        Some((_, rest)) => (rest, format!("{addr}/")),
+        None => (addr, format!("http://{addr}/")),
+    };
+    let authority = authority.split('/').next().unwrap_or_default();
+    let ip = authority
+        .parse::<std::net::SocketAddr>()
+        .map(|socket| socket.ip())
+        .or_else(|_| {
+            authority
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+        });
+    let local = match ip {
+        Ok(ip) => ip.is_loopback() || ip.is_unspecified(),
+        Err(_) => {
+            let host = authority
+                .rsplit_once(':')
+                .map_or(authority, |(host, _)| host);
+            host.is_empty() || host.eq_ignore_ascii_case("localhost")
+        }
+    };
+    (!local).then_some(url)
+}
+
+/// Bytes `text` takes in Slack once converted to mrkdwn, where `&`, `<` and `>` are escaped.
+fn slack_len(text: &str) -> usize {
+    crate::chat::mrkdwn::to_mrkdwn(text).len()
+}
+
+/// The line that counts the items a section leaves out, with the dashboard link if there is one.
+fn overflow_line(count: usize) -> String {
+    let locale = crate::locale::current();
+    let mut line = if locale.is_korean() {
+        format!("- 외 {count}건")
+    } else {
+        format!("- +{count} more")
+    };
+    if let Some(link) = dashboard_link() {
+        line.push_str(&if locale.is_korean() {
+            format!(" — 전체 목록: {link}")
+        } else {
+            format!(" — full list: {link}")
+        });
+    }
+    line
 }
 
 /// Rows arrive newest first; one entry per conversation keeps the newest action or message,
@@ -739,6 +1075,7 @@ fn group_digest_rows(rows: Vec<DigestRow>) -> Vec<DigestGroup> {
                     what: None,
                     due: None,
                     link: None,
+                    items: Vec::new(),
                 });
                 actions.push(None);
                 groups.len() - 1
@@ -746,6 +1083,7 @@ fn group_digest_rows(rows: Vec<DigestRow>) -> Vec<DigestGroup> {
         };
         let group = &mut groups[index];
         group.count += 1;
+        group.items.push((row.id, row.item_key));
         if group.link.is_none() {
             group.link = row.link.filter(|l| !l.trim().is_empty());
         }
@@ -763,16 +1101,10 @@ fn group_digest_rows(rows: Vec<DigestRow>) -> Vec<DigestGroup> {
             actions[index] = row
                 .action
                 .as_deref()
-                .map(|action| digest_text_line(action, DIGEST_WHAT_CHARS))
-                .filter(|action| !action.is_empty());
+                .and_then(|action| digest_what(&row.source, action));
         }
         if group.what.is_none() {
-            let snippet = match row.source.as_str() {
-                "cron" => strip_cron_boilerplate(&row.snippet),
-                _ => row.snippet.as_str(),
-            };
-            group.what =
-                Some(digest_text_line(snippet, DIGEST_WHAT_CHARS)).filter(|what| !what.is_empty());
+            group.what = digest_what(&row.source, &row.snippet);
         }
     }
     for (group, action) in groups.iter_mut().zip(actions) {
@@ -781,6 +1113,16 @@ fn group_digest_rows(rows: Vec<DigestRow>) -> Vec<DigestGroup> {
         }
     }
     groups
+}
+
+/// What to do on one owner line: `text` without the cron failure prefix (a cron item stores
+/// the same failure text as its snippet and its proposed action) as one clean line.
+fn digest_what(source: &str, text: &str) -> Option<String> {
+    let text = match source {
+        "cron" => strip_cron_boilerplate(text),
+        _ => text,
+    };
+    Some(digest_text_line(text, DIGEST_WHAT_CHARS)).filter(|what| !what.is_empty())
 }
 
 /// A cron failure snippet opens with "cron script failed [on HOST] with exit code N: " (or the
@@ -799,43 +1141,47 @@ struct DigestBlock {
     heading: String,
     lines: Vec<(String, usize)>,
     hidden: usize,
+    /// `(item id, digest key)` of the inbox items each line stands for, aligned with `lines`;
+    /// empty for a section not built from inbox items.
+    items: Vec<Vec<(String, String)>>,
 }
 
 impl DigestBlock {
-    /// The section within `budget` bytes. Entries that do not fit join the left-out items,
-    /// which are said once as "외 N건" with the dashboard link.
+    /// The section within `budget` bytes of Slack text ([`slack_len`]). Entries that do not
+    /// fit join the left-out items, which are said once on an [`overflow_line`].
     fn render(&self, budget: usize) -> String {
-        let locale = crate::locale::current();
-        let link = dashboard_link();
-        let overflow = |count: usize| {
-            if locale.is_korean() {
-                format!("- 외 {count}건 — 전체 목록: {link}")
-            } else {
-                format!("- +{count} more — full list: {link}")
-            }
-        };
+        self.render_listed(budget).0
+    }
+
+    /// [`Self::render`] and how many of its entries it shows.
+    fn render_listed(&self, budget: usize) -> (String, usize) {
         let mut out = self.heading.clone();
+        let mut used = slack_len(&out);
         let mut hidden = self.hidden;
+        let mut shown = 0;
         for (index, (line, _)) in self.lines.iter().enumerate() {
             let after: usize = self.lines[index + 1..].iter().map(|(_, count)| count).sum();
             let rest = hidden + after;
             let reserve = if rest > 0 {
-                overflow(rest).len() + 1
+                slack_len(&overflow_line(rest)) + 1
             } else {
                 0
             };
-            if out.len() + 1 + line.len() + reserve > budget {
+            let len = slack_len(line) + 1;
+            if used + len + reserve > budget {
                 hidden = rest + self.lines[index].1;
                 break;
             }
+            used += len;
             out.push('\n');
             out.push_str(line);
+            shown += 1;
         }
         if hidden > 0 {
             out.push('\n');
-            out.push_str(&overflow(hidden));
+            out.push_str(&overflow_line(hidden));
         }
-        out
+        (out, shown)
     }
 }
 
@@ -851,6 +1197,7 @@ fn owner_digest_section(heading: &str, rows: Vec<DigestRow>, max_groups: usize) 
             heading: format!("## {heading}\n{}", locale.pick("없음", "None")),
             lines: Vec::new(),
             hidden: 0,
+            items: Vec::new(),
         };
     }
     let places = groups.len();
@@ -890,10 +1237,16 @@ fn owner_digest_section(heading: &str, rows: Vec<DigestRow>, max_groups: usize) 
         .skip(max_groups)
         .map(|group| group.count)
         .sum();
+    let items = groups
+        .into_iter()
+        .take(max_groups)
+        .map(|group| group.items)
+        .collect();
     DigestBlock {
         heading,
         lines,
         hidden,
+        items,
     }
 }
 
@@ -926,14 +1279,17 @@ fn bot_digest_line(rows: Vec<DigestRow>) -> Option<String> {
 /// - it is a GitHub item whose pull request later recovered, merged or closed;
 /// - it is a cron job item (`cron:job:<job>`) whose job has no open problem any more, or whose
 ///   problem the digest's own `## Cron` section already lists (changed in the last day), so it
-///   is said once.
+///   is said once;
+/// - [`DIGEST_MAX_LISTINGS`] delivered digests in a row already listed it unchanged.
 async fn digest_owner_rows(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<DigestRow>> {
     let fresh = (now - TimeDelta::hours(DIGEST_OWNER_STALE_HOURS)).to_rfc3339();
     let cron_since = (now - TimeDelta::hours(24)).to_rfc3339();
-    let rows = sqlx::query_as::<_, DigestRow>(
-        "SELECT i.source, i.author, i.title, i.snippet, i.link, d.proposed_action AS action, d.due_at
+    let rows = sqlx::query_as::<_, DigestRow>(concat!(
+        "SELECT d.item_id AS id, ", digest_item_key!(), " AS item_key,
+                i.source, i.author, i.title, i.snippet, i.link, d.proposed_action AS action, d.due_at
            FROM inbox_decisions d JOIN inbox_items i ON i.id = d.item_id
           WHERE d.class = 'owner' AND d.status = 'open'
+            AND NOT (d.digest_listed >= ?4 AND d.digest_listed_key IS ", digest_item_key!(), ")
             AND (julianday(i.received_at) >= julianday(?1)
                  OR (d.due_at IS NOT NULL AND julianday(d.due_at) >= julianday(?2)))
             AND NOT EXISTS (
@@ -955,17 +1311,19 @@ async fn digest_owner_rows(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<
                           AND julianday(p.updated_at) >= julianday(?3)
                           AND julianday(p.updated_at) <= julianday(?2))))
           ORDER BY julianday(i.received_at) DESC, i.id",
-    )
+    ))
     .bind(fresh)
     .bind(now.to_rfc3339())
     .bind(cron_since)
+    .bind(DIGEST_MAX_LISTINGS)
     .fetch_all(pool)
     .await?;
     Ok(rows)
 }
 
 /// One digest per owner-local day. A succeeded run already stored today suppresses a second
-/// copy. Open owner items still worth his attention ([`digest_owner_rows`]) one line each, a
+/// copy. Inbox decisions are settled first ([`settle_digest_items`]). Open owner items still
+/// worth his attention ([`digest_owner_rows`]) one line each, a
 /// one-line count of the last [`DIGEST_BOT_HOURS`] hours' open bot decisions, the cron
 /// problems, auth-expired cursors and a closing usage line are the body: one message of at most
 /// [`DIGEST_MAX_BYTES`] bytes, the owner items that do not fit counted with the dashboard link.
@@ -987,14 +1345,23 @@ pub async fn build_scheduled_digest(
     if delivered > 0 {
         return Ok(None);
     }
+    let (expired, answered) = settle_digest_items(pool, now).await?;
+    if expired + answered > 0 {
+        tracing::info!(
+            expired,
+            answered,
+            "digest settled stale bot and answered owner items"
+        );
+    }
     let owner = digest_owner_rows(pool, now).await?;
-    let bot = sqlx::query_as::<_, DigestRow>(
-        "SELECT i.source, i.author, i.title, i.snippet, i.link, d.proposed_action AS action, d.due_at
+    let bot = sqlx::query_as::<_, DigestRow>(concat!(
+        "SELECT d.item_id AS id, ", digest_item_key!(), " AS item_key,
+                i.source, i.author, i.title, i.snippet, i.link, d.proposed_action AS action, d.due_at
            FROM inbox_decisions d JOIN inbox_items i ON i.id = d.item_id
           WHERE d.class = 'bot' AND d.status = 'open'
             AND julianday(i.received_at) >= julianday(?)
           ORDER BY julianday(i.received_at) DESC, i.id",
-    )
+    ))
     .bind((now - TimeDelta::hours(DIGEST_BOT_HOURS)).to_rfc3339())
     .fetch_all(pool)
     .await?;
@@ -1039,23 +1406,28 @@ pub async fn build_scheduled_digest(
             usage.digest_line()
         )
     };
-    let auth = (!errors.is_empty()).then(|| {
-        let mut block = locale
+    let auth = (!errors.is_empty()).then(|| DigestBlock {
+        heading: locale
             .pick("## 다시 로그인 필요", "## Source authentication")
-            .to_owned();
-        for (source,) in &errors {
-            let label = crate::owner_alert::source_label(source);
-            block.push_str(&if locale.is_korean() {
-                format!("\n- [{label}] 로그인 만료")
-            } else {
-                format!("\n- [{source}] login required")
-            });
-        }
-        block
+            .to_owned(),
+        lines: errors
+            .iter()
+            .map(|(source,)| {
+                let line = if locale.is_korean() {
+                    let label = crate::owner_alert::source_label(source);
+                    format!("- [{}] 로그인 만료", digest_text_line(label, 40))
+                } else {
+                    format!("- [{}] login required", digest_text_line(source, 40))
+                };
+                (line, 1)
+            })
+            .collect(),
+        hidden: 0,
+        items: Vec::new(),
     });
-    let mut tail: Vec<String> = bot_digest_line(bot).into_iter().collect();
+    let bot_line = bot_digest_line(bot);
     let remediation = crate::cron_remediate::digest_section(pool, now).await?;
-    if failed > 0 || remediation.is_some() {
+    let cron = (failed > 0 || remediation.is_some()).then(|| {
         let mut lines = Vec::new();
         if failed > 0 {
             let line = if locale.is_korean() {
@@ -1074,25 +1446,44 @@ pub async fn build_scheduled_digest(
                 lines.push((line, 1));
             }
         }
-        let fixed = tail
-            .iter()
-            .chain(&auth)
-            .map(|block| block.len() + 2)
-            .sum::<usize>()
-            + usage_line.len()
-            + 2;
-        let cron = DigestBlock {
+        DigestBlock {
             heading: locale.pick("## 크론", "## Cron").to_owned(),
             lines,
             hidden: 0,
-        };
-        tail.push(cron.render(DIGEST_TAIL_MAX_BYTES.saturating_sub(fixed)));
+            items: Vec::new(),
+        }
+    });
+    // The cron and sign-in sections share what the bot and usage lines leave of the tail.
+    let usage_room = slack_len(&usage_line) + 2;
+    let bot_room = bot_line.as_ref().map_or(0, |line| slack_len(line) + 2);
+    let mut budget = DIGEST_TAIL_MAX_BYTES.saturating_sub(bot_room + usage_room);
+    let mut tail: Vec<String> = bot_line.into_iter().collect();
+    for block in [cron, auth].into_iter().flatten() {
+        let text = block.render(budget.saturating_sub(2));
+        budget = budget.saturating_sub(slack_len(&text) + 2);
+        tail.push(text);
     }
-    tail.extend(auth);
-    tail.push(usage_line);
-    let tail = tail.join("\n\n");
-    let owner = owner.render(DIGEST_MAX_BYTES.saturating_sub(tail.len() + 2));
-    Ok(Some(format!("{owner}\n\n{tail}")))
+    let tail_room = tail.iter().map(|part| slack_len(part) + 2).sum::<usize>();
+    let (owner_text, shown) =
+        owner.render_listed(DIGEST_MAX_BYTES.saturating_sub(tail_room + usage_room));
+    let listed: Vec<(String, String)> = owner.items.into_iter().take(shown).flatten().collect();
+    mark_digest_pending(pool, &listed).await?;
+    let mut body = std::iter::once(owner_text)
+        .chain(tail)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    // Last resort, never reached within the budgets above: drop whole lines from the end of
+    // the body, never the usage line, until the message fits.
+    while slack_len(&body) + usage_room > DIGEST_MAX_BYTES {
+        match body.rfind('\n') {
+            Some(cut) => body.truncate(cut),
+            None => {
+                body.pop();
+            }
+        }
+    }
+    body.truncate(body.trim_end().len());
+    Ok(Some(format!("{body}\n\n{usage_line}")))
 }
 
 #[cfg(test)]
@@ -1127,6 +1518,8 @@ mod tests {
 
     fn digest_row(source: &str, author: &str, title: &str, snippet: &str) -> DigestRow {
         DigestRow {
+            id: snippet.into(),
+            item_key: snippet.into(),
             source: source.into(),
             author: Some(author.into()),
             title: Some(title.into()),
@@ -1185,10 +1578,7 @@ mod tests {
         many.push(row("kakao", "y", "방2", "s2"));
         let text =
             owner_digest_section("x", many, DIGEST_OWNER_MAX_GROUPS).render(DIGEST_MAX_BYTES);
-        assert!(
-            text.ends_with(&format!("\n- 외 8건 — 전체 목록: {}", dashboard_link())),
-            "{text}"
-        );
+        assert!(text.ends_with(&format!("\n{}", overflow_line(8))), "{text}");
     }
 
     #[test]
@@ -1206,8 +1596,8 @@ mod tests {
                     "## Needs you — 3 conversations, 4 items\n\
                      - [KakaoTalk] room0 (Ann): where are you?\n\
                      - [KakaoTalk] room1 (Ann): where are you?\n\
-                     - +1 more — full list: {}",
-                    dashboard_link()
+                     {}",
+                    overflow_line(1)
                 )
             );
             assert_eq!(
@@ -1260,23 +1650,17 @@ mod tests {
         let frame = crate::report_gate::stack_trace();
         let lines: Vec<&str> = text.lines().skip(1).collect();
         let (items, overflow) = lines.split_at(lines.len() - 1);
-        assert!(items.iter().all(|line| line.starts_with("- [메일] alert ")
-            && !frame.is_match(line)
-            && !line.contains(" at ")));
+        for line in items {
+            assert!(line.starts_with("- [메일] alert "), "{text}");
+            assert!(!frame.is_match(line) && !line.contains(" at "), "{text}");
+        }
         assert!(
             items
                 .iter()
                 .all(|line| line.contains(": TypeError: x is undefined https://mail.google.com/")),
             "{text}"
         );
-        assert_eq!(
-            overflow[0],
-            format!(
-                "- 외 {}건 — 전체 목록: {}",
-                40 - items.len(),
-                dashboard_link()
-            )
-        );
+        assert_eq!(overflow[0], overflow_line(40 - items.len()));
     }
 
     async fn owner_row(
@@ -1438,7 +1822,7 @@ mod tests {
             text.lines().filter(|line| line.starts_with("- [")).count(),
             DIGEST_OWNER_MAX_GROUPS
         );
-        assert!(text.contains("\n- 외 5건 — 전체 목록: "), "{text}");
+        assert!(text.ends_with(&format!("\n{}", overflow_line(5))), "{text}");
     }
 
     /// QA happy path: a day with forty open owner items, five bot items (one older than three
@@ -1464,8 +1848,13 @@ mod tests {
             )
             .await;
         }
-        sqlx::query("UPDATE inbox_decisions SET proposed_action = '세금계산서 발행 승인', due_at = ? WHERE item_id = 'o0'")
-            .bind((now + TimeDelta::hours(30)).to_rfc3339()).execute(&pool).await.unwrap();
+        sqlx::query(
+            "UPDATE inbox_decisions SET proposed_action = '세금계산서 발행 승인', due_at = ? WHERE item_id = 'o0'",
+        )
+        .bind((now + TimeDelta::hours(30)).to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::query("UPDATE inbox_items SET link = 'https://mail.example/o0' WHERE id = 'o0'")
             .execute(&pool)
             .await
@@ -1495,7 +1884,10 @@ mod tests {
         }
         let before: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
             "SELECT item_id, class, proposed_action, due_at FROM inbox_decisions WHERE item_id IN ('o0', 'b5') ORDER BY item_id",
-        ).fetch_all(&pool).await.unwrap();
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
         eprintln!("rows: {before:?}");
         let digest = build_scheduled_digest(&pool, now).await.unwrap().unwrap();
         eprintln!(
@@ -1519,10 +1911,7 @@ mod tests {
                 .count(),
             DIGEST_OWNER_MAX_GROUPS
         );
-        assert!(
-            lines.contains(&format!("- 외 30건 — 전체 목록: {}", dashboard_link()).as_str()),
-            "{digest}"
-        );
+        assert!(lines.contains(&overflow_line(30).as_str()), "{digest}");
         assert!(
             lines.contains(&"봇이 처리할 수 있는 항목 4건 (최근 72시간): 방A, 방B, 방C"),
             "{digest}"
@@ -1580,6 +1969,186 @@ mod tests {
             "{digest}"
         );
         eprintln!("QA failure: PASS");
+    }
+
+    /// A failing cron job stores "cron script failed with Some(1): boom" as both its snippet
+    /// and its proposed action; once its problem has been quiet for a day the owner section
+    /// lists it, and its line says only the cause.
+    #[tokio::test]
+    async fn a_cron_failure_line_says_only_the_cause() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        let at = (now - TimeDelta::hours(1)).to_rfc3339();
+        let quiet = (now - TimeDelta::hours(40)).to_rfc3339();
+        sqlx::query(
+            "INSERT INTO cron_problems(id, job_id, summary, created_at, status, kind, signature, detail, updated_at)
+             VALUES('p1', 'job-a', 'boom', ?, 'needs_owner', 'failed', 'sig', 'boom', ?)",
+        )
+        .bind(&quiet)
+        .bind(&quiet)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut tx = pool.begin_write().await.unwrap();
+        crate::schedule::upsert_cron_owner_item(
+            &mut tx,
+            &crate::schedule::CronOwnerItem {
+                job_id: "job-a",
+                title: "job-a: 확인 필요 - failed: cron script failed with Some(1): boom",
+                action: "cron script failed with Some(1): boom",
+                reason: "failed",
+                lane_key: None,
+                at: &at,
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let digest = build_scheduled_digest(&pool, now).await.unwrap().unwrap();
+        assert!(
+            digest.lines().any(|line| line == "- [크론] job-a: boom"),
+            "{digest}"
+        );
+    }
+
+    /// Slack escapes `&`, `<` and `>`, so forty owner items full of them still fit one message
+    /// only because the budget is measured on the escaped text.
+    #[tokio::test]
+    async fn an_escape_heavy_day_is_one_slack_message() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let at = (now - TimeDelta::hours(1)).to_rfc3339();
+        let snippet = "&<>".repeat(60);
+        for n in 0..40 {
+            let id = format!("o{n}");
+            let who = format!("<R&D> team {n}");
+            owner_row(&pool, &id, "mail", &id, (&who, &snippet), &at, "open").await;
+            sqlx::query("UPDATE inbox_items SET link = ? WHERE id = ?")
+                .bind(format!("https://e.com/?a=1&b=2&c={n:0>40}"))
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let digest = build_scheduled_digest(&pool, now).await.unwrap().unwrap();
+        assert!(
+            slack_len(&digest) <= DIGEST_MAX_BYTES,
+            "{}",
+            slack_len(&digest)
+        );
+        assert_eq!(crate::chat::mrkdwn::render(&digest).len(), 1, "{digest}");
+        assert!(
+            digest.lines().last().unwrap().starts_with("사용량: "),
+            "{digest}"
+        );
+    }
+
+    #[test]
+    fn only_an_address_the_owner_can_open_becomes_the_overflow_link() {
+        for local in [
+            "127.0.0.1:9119",
+            "0.0.0.0:9119",
+            "[::1]:9119",
+            "localhost:9119",
+            "",
+            "::1",
+            "::",
+            "http://127.0.0.1:9119/",
+        ] {
+            assert_eq!(dashboard_url(local), None, "{local}");
+        }
+        assert_eq!(
+            dashboard_url("100.64.0.7:9119").as_deref(),
+            Some("http://100.64.0.7:9119/")
+        );
+        assert_eq!(
+            dashboard_url("https://hub.example.com/").as_deref(),
+            Some("https://hub.example.com/")
+        );
+    }
+
+    /// Every section at once and each of them oversized (forty owner items with long links,
+    /// two hundred expired sign-ins with long source names, fifty failed cron runs, bot items)
+    /// still make one message of at most 3500 bytes that ends with the usage line.
+    #[tokio::test]
+    async fn an_oversized_day_still_fits_one_message() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ago = |h: i64| (now - TimeDelta::hours(h)).to_rfc3339();
+        for n in 0..40 {
+            let id = format!("o{n}");
+            let who = format!("발신자{n}");
+            owner_row(
+                &pool,
+                &id,
+                "mail",
+                &id,
+                (&who, "청구서 확인 부탁드립니다"),
+                &ago(1),
+                "open",
+            )
+            .await;
+            sqlx::query("UPDATE inbox_items SET link = ? WHERE id = ?")
+                .bind(format!("https://mail.google.com/mail/u/0/#inbox/{n:0>60}"))
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for n in 0..5 {
+            let id = format!("b{n}");
+            owner_row(&pool, &id, "kakao", &id, ("방", "예약"), &ago(2), "open").await;
+            sqlx::query("UPDATE inbox_decisions SET class = 'bot' WHERE item_id = ?")
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        for n in 0..200 {
+            sqlx::query(
+                "INSERT INTO inbox_cursors(source, cursor, updated_at, error) VALUES(?, 'c', ?, 'auth_expired')",
+            )
+            .bind(format!("source-with-a-rather-long-name-{n:0>40}"))
+            .bind(ago(1))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        for n in 0..50 {
+            sqlx::query(
+                "INSERT INTO cron_runs(id, job_id, status, started_at, finished_at, output) VALUES(?, 'job', 'failed', ?, ?, '')",
+            )
+            .bind(format!("r{n}"))
+            .bind(ago(2))
+            .bind(ago(2))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let digest = build_scheduled_digest(&pool, now).await.unwrap().unwrap();
+        assert!(digest.len() <= DIGEST_MAX_BYTES, "{} bytes", digest.len());
+        assert_eq!(crate::chat::mrkdwn::render(&digest).len(), 1);
+        assert!(
+            digest.starts_with("## 대표 확인 필요 — 40곳, 40건\n- [메일] "),
+            "{digest}"
+        );
+        assert!(digest.contains("\n## 다시 로그인 필요\n"), "{digest}");
+        assert!(
+            digest.contains("\n봇이 처리할 수 있는 항목 5건"),
+            "{digest}"
+        );
+        assert!(
+            digest
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("사용량: 최근 24시간 크론 실행 50회"),
+            "{digest}"
+        );
     }
 
     #[tokio::test]
@@ -2070,5 +2639,588 @@ mod tests {
             !capped.contains("- 0x"),
             "the oldest earlier line is dropped"
         );
+    }
+
+    /// 2026-12-14: 1161 open bot decisions piled up and nothing ever closed them. A bot item
+    /// left alone for 8 days is dismissed (never deleted) with the expired suffix when the
+    /// digest is built; a 6-day-old one and every owner item stay open.
+    #[tokio::test]
+    async fn a_stale_bot_decision_expires_at_digest_build_and_a_fresh_one_stays() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-14T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let days_ago = |d: i64| (now - TimeDelta::days(d)).to_rfc3339();
+        for (id, age, status) in [
+            ("old", 8, "open"),
+            ("old-proposed", 9, "proposed"),
+            ("fresh", 6, "open"),
+        ] {
+            owner_row(&pool, id, "mail", id, ("Ann", id), &days_ago(age), status).await;
+            sqlx::query("UPDATE inbox_decisions SET class = 'bot', reason = 'bot can reply' WHERE item_id = ?")
+                .bind(id).execute(&pool).await.unwrap();
+        }
+        owner_row(
+            &pool,
+            "owner-old",
+            "mail",
+            "owner-old",
+            ("Bob", "sign"),
+            &days_ago(30),
+            "open",
+        )
+        .await;
+        assert_eq!(settle_digest_items(&pool, now).await.unwrap(), (2, 0));
+        let rows: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT item_id, status, reason FROM inbox_decisions ORDER BY item_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let rows: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("fresh", "open", "bot can reply"),
+                ("old", "dismissed", "bot can reply [expired after 7d]"),
+                (
+                    "old-proposed",
+                    "dismissed",
+                    "bot can reply [expired after 7d]"
+                ),
+                ("owner-old", "open", "owner_must_act"),
+            ]
+        );
+        // Idempotent: the suffix is added once.
+        assert_eq!(settle_digest_items(&pool, now).await.unwrap(), (0, 0));
+        let items: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inbox_items")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(items, 4, "no row is deleted");
+    }
+
+    /// An owner item the owner already answered in Slack is done at digest build: a Slack item
+    /// whose thread got his message after it, and a mail item whose owner alert got his reply
+    /// (or an admitted owner turn) in the alert's thread. An unanswered item, a reply in another
+    /// thread, a message older than the item, another user's reply, a turn the supervisor did
+    /// not admit, and an item coalesced into the alert after the owner replied stay open.
+    #[tokio::test]
+    async fn an_owner_item_answered_in_its_thread_or_alert_thread_is_done() {
+        use crate::chat::session::SessionKey;
+        let pool = crate::storage::memory().await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-14T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let hours_ago = |h: i64| (now - TimeDelta::hours(h)).to_rfc3339();
+        let supervisor = "00000000-0000-0000-0000-000000000001";
+        sqlx::query(
+            "INSERT INTO supervisor_identity(supervisor_id, owner_principal, created_at)
+             VALUES(?, 'slack:T1:UOWNER', ?)",
+        )
+        .bind(supervisor)
+        .bind(hours_ago(100))
+        .execute(&pool)
+        .await
+        .unwrap();
+        owner_row(
+            &pool,
+            "slack-asked",
+            "slack",
+            "1700.1",
+            ("Kim", "review this?"),
+            &hours_ago(5),
+            "open",
+        )
+        .await;
+        owner_row(
+            &pool,
+            "slack-early",
+            "slack",
+            "1700.9",
+            ("Kim", "and this?"),
+            &hours_ago(2),
+            "open",
+        )
+        .await;
+        owner_row(
+            &pool,
+            "mail-alerted",
+            "mail",
+            "t-mail",
+            ("Ann", "sign by friday"),
+            &hours_ago(6),
+            "open",
+        )
+        .await;
+        owner_row(
+            &pool,
+            "mail-quiet",
+            "mail",
+            "t-quiet",
+            ("Bob", "call me"),
+            &hours_ago(6),
+            "open",
+        )
+        .await;
+        let say_as = |user: &'static str, id: &'static str, thread: &'static str, at: String| {
+            let pool = pool.clone();
+            async move {
+                let key = SessionKey::new("slack", None::<String>, "C1", Some(thread), user)
+                    .storage_key();
+                sqlx::query("INSERT INTO messages(id, session_key, role, content, created_at) VALUES(?, ?, 'user', 'done', ?)")
+                    .bind(id).bind(key).bind(at).execute(&pool).await.unwrap();
+            }
+        };
+        let say =
+            |id: &'static str, thread: &'static str, at: String| say_as("UOWNER", id, thread, at);
+        say("m1", "1700.1", hours_ago(4)).await;
+        // Older than the item it would answer.
+        say("m2", "1700.9", hours_ago(3)).await;
+        // The owner alert of mail-alerted was posted as 1800.5; he replied in its thread.
+        let alert_at = hours_ago(5);
+        sqlx::query("INSERT INTO chat_outbox(id, session_key, platform, text, created_at, delivered_at, posted_channel, posted_ts)
+                     VALUES(1, 'owner', 'slack', 'alert', ?, ?, 'D1', '1800.5'), (2, 'owner', 'slack', 'alert', ?, ?, 'D1', '1800.7')")
+            .bind(&alert_at).bind(&alert_at).bind(&alert_at).bind(&alert_at).execute(&pool).await.unwrap();
+        // mail-admitted's alert 1900.1 got an owner turn whose transcript was cleared since.
+        owner_row(
+            &pool,
+            "mail-admitted",
+            "mail",
+            "t-adm",
+            ("Cho", "pay the invoice"),
+            &hours_ago(6),
+            "open",
+        )
+        .await;
+        sqlx::query("INSERT INTO chat_outbox(id, session_key, platform, text, created_at, delivered_at, posted_channel, posted_ts)
+                     VALUES(3, 'owner', 'slack', 'alert', ?, ?, 'D1', '1900.1')")
+            .bind(&alert_at).bind(&alert_at).execute(&pool).await.unwrap();
+        // 1950.2 was admitted for the owner; 1960.3 (in mail-quiet's alert thread) was not.
+        sqlx::query("INSERT INTO owner_answer_obligations(adapter, conversation_id, source_message_id, channel_id, thread_id, admitted_at)
+                     VALUES('slack', 'D1', '1950.2', 'D1', '1900.1', ?), ('slack', 'D1', '1960.3', 'D1', '1800.7', ?)")
+            .bind(hours_ago(1)).bind(hours_ago(1)).execute(&pool).await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_requests(source_adapter, source_message_id, body, body_sha256,
+                    supervisor_id, goal_id, owner_principal, admitted_revision, created_at)
+             VALUES('slack', '1950.2', 'paid', ?, ?, 'g1', 'slack:T1:UOWNER', 1, ?)",
+        )
+        .bind("a".repeat(64))
+        .bind(supervisor)
+        .bind(hours_ago(1))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // mail-later arrived after the owner's reply and was coalesced into alert 1800.5.
+        owner_row(
+            &pool,
+            "mail-later",
+            "mail",
+            "t-mail",
+            ("Ann", "one more page"),
+            &hours_ago(3),
+            "open",
+        )
+        .await;
+        // kakao-held arrived before the reply but was held and joined alert 1800.5 only after it.
+        owner_row(
+            &pool,
+            "kakao-held",
+            "kakao",
+            "room-k",
+            ("Lee", "see you at 7"),
+            &hours_ago(6),
+            "open",
+        )
+        .await;
+        for (outbox, item, joined) in [
+            (1, "mail-alerted", alert_at.clone()),
+            (2, "mail-quiet", alert_at.clone()),
+            (3, "mail-admitted", alert_at.clone()),
+            (1, "mail-later", alert_at.clone()),
+            (1, "kakao-held", hours_ago(3)),
+        ] {
+            let report = format!("r-{item}");
+            sqlx::query("INSERT INTO delivery_obligations(id, state, body, updated_at, report_id) VALUES(?, 'delivered', '{}', ?, ?)")
+                .bind(format!("{}{item}", crate::owner_alert::OBLIGATION_PREFIX)).bind(&joined).bind(&report)
+                .execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO report_delivery_parts(outbox_id, report_id, report_json) VALUES(?, ?, '{}')")
+                .bind(outbox).bind(&report).execute(&pool).await.unwrap();
+        }
+        say("m3", "1800.5", hours_ago(4)).await;
+        // Another user's thread id that merely contains the alert ts is not its thread.
+        say("m4", "11800.7", hours_ago(1)).await;
+        // Another allowed user replied in mail-quiet's alert thread.
+        say_as("UOTHER", "m5", "1800.7", hours_ago(1)).await;
+        assert_eq!(settle_digest_items(&pool, now).await.unwrap(), (0, 3));
+        assert_eq!(
+            open_ids(&pool).await,
+            vec!["kakao-held", "mail-later", "mail-quiet", "slack-early"]
+        );
+    }
+
+    /// An owner item listed in two delivered digests without change is not listed in the
+    /// third; a digest that was not delivered does not count, and a changed item is listed
+    /// again. Each delivered listing records digest_seen_at.
+    #[tokio::test]
+    async fn an_item_listed_in_two_delivered_digests_is_not_listed_in_the_third() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-14T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let hours_ago = |h: i64| (now - TimeDelta::hours(h)).to_rfc3339();
+        owner_row(
+            &pool,
+            "repeat",
+            "mail",
+            "t-repeat",
+            ("Ann", "sign the lease"),
+            &hours_ago(2),
+            "open",
+        )
+        .await;
+        owner_row(
+            &pool,
+            "other",
+            "mail",
+            "t-other",
+            ("Bob", "call the bank"),
+            &hours_ago(1),
+            "open",
+        )
+        .await;
+        let listed =
+            |text: &Option<String>, what: &str| text.as_deref().is_some_and(|t| t.contains(what));
+        let first = build_scheduled_digest(&pool, now).await.unwrap();
+        assert!(listed(&first, "sign the lease"), "{first:?}");
+        // Delivery failed: built again, nothing counted yet.
+        let retry = build_scheduled_digest(&pool, now).await.unwrap();
+        assert!(listed(&retry, "sign the lease"));
+        acknowledge_digest_items(&pool).await.unwrap();
+        let (seen, count): (Option<String>, i64) = sqlx::query_as(
+            "SELECT digest_seen_at, digest_listed FROM inbox_decisions WHERE item_id = 'repeat'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(seen.is_some());
+        assert_eq!(count, 1);
+        let second = build_scheduled_digest(&pool, now).await.unwrap();
+        assert!(listed(&second, "sign the lease"));
+        // "other" changes between the second and the third digest and stays listed.
+        acknowledge_digest_items(&pool).await.unwrap();
+        sqlx::query("UPDATE inbox_decisions SET proposed_action = 'call the bank before 5pm' WHERE item_id = 'other'")
+            .execute(&pool).await.unwrap();
+        let third = build_scheduled_digest(&pool, now).await.unwrap();
+        assert!(!listed(&third, "sign the lease"), "{third:?}");
+        assert!(listed(&third, "call the bank before 5pm"), "{third:?}");
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM inbox_decisions WHERE item_id = 'repeat'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            status, "open",
+            "left out of the digest, never closed or deleted"
+        );
+        // A changed key starts the count again.
+        sqlx::query("UPDATE inbox_decisions SET due_at = ? WHERE item_id = 'repeat'")
+            .bind((now + TimeDelta::hours(10)).to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let fourth = build_scheduled_digest(&pool, now).await.unwrap();
+        assert!(listed(&fourth, "sign the lease"), "{fourth:?}");
+    }
+}
+
+#[cfg(test)]
+mod urgent {
+    use super::*;
+
+    fn at(stamp: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(stamp)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    async fn item(
+        pool: &SqlitePool,
+        id: &str,
+        source: &str,
+        room_type: Option<&str>,
+        snippet: &str,
+        received: DateTime<Utc>,
+    ) {
+        ingest(pool, id, source, id, snippet, &received.to_rfc3339())
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE inbox_items SET author = 'Kim', title = 'Room', thread_ref = ?, room_type = ?
+              WHERE id = ?",
+        )
+        .bind(format!("thread-{id}"))
+        .bind(room_type)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn gate_decision(pool: &SqlitePool, id: &str) -> Option<String> {
+        sqlx::query_scalar(
+            "SELECT decision FROM report_suppressions WHERE topic_key = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(format!("inbox:{id}"))
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn urgent_flag(pool: &SqlitePool, id: &str) -> bool {
+        sqlx::query_scalar("SELECT urgent FROM inbox_decisions WHERE item_id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn due_before_the_owners_midnight_or_money_words_make_an_owner_item_urgent() {
+        crate::locale::with(crate::locale::OwnerLocale::korean(), || {
+            // 2026-12-11 10:00 KST.
+            let now = at("2026-12-11T01:00:00Z");
+            let tonight = Some(at("2026-12-11T14:59:00Z"));
+            let tomorrow = Some(at("2026-12-11T15:00:00Z"));
+            assert!(is_urgent(
+                Class::Owner,
+                "서류 보내주세요",
+                now,
+                tonight,
+                now
+            ));
+            assert!(!is_urgent(
+                Class::Owner,
+                "서류 보내주세요",
+                now,
+                tomorrow,
+                now
+            ));
+            assert!(is_urgent(
+                Class::Owner,
+                "오늘 해줘여, 이거 돈 나가",
+                now,
+                None,
+                now
+            ));
+            assert!(is_urgent(
+                Class::Owner,
+                "Your invoice is OVERDUE",
+                now,
+                None,
+                now
+            ));
+            assert!(is_urgent(Class::Owner, "Payment failed", now, None, now));
+            assert!(!is_urgent(
+                Class::Owner,
+                "다음 주 회의 자료 검토 부탁드립니다",
+                now,
+                None,
+                now
+            ));
+            for class in [Class::Bot, Class::Fyi, Class::Ignore] {
+                assert!(
+                    !is_urgent(class, "오늘 결제 마감", now, tonight, now),
+                    "{class:?}"
+                );
+            }
+            let old = now - TimeDelta::hours(STALE_AFTER_HOURS + 1);
+            assert!(!is_urgent(
+                Class::Owner,
+                "오늘 결제 마감",
+                old,
+                tonight,
+                now
+            ));
+        });
+    }
+
+    /// 2026-12-15 verify: bare substrings escalated history, standing terms, closed deadlines
+    /// and receipts. Each word is read with its ending and the word after it.
+    #[test]
+    fn deadline_and_payment_words_are_read_as_words_not_substrings() {
+        let urgent = [
+            "오늘 해줘여, 이거 돈 나가",
+            "오늘까지 회신 부탁드립니다",
+            "오늘 안에 결제 부탁드립니다",
+            "제출 마감일까지 이틀 남았습니다",
+            "서류 마감 임박",
+            "납부기한이 지났습니다",
+            "카드 결제 실패",
+            "미결제 금액 안내",
+            "송금 부탁해요",
+            "Your invoice is OVERDUE",
+            "Payment failed",
+            "payment due today",
+            "The report is due today",
+            "Your payment could not be processed",
+            "We have not received your payment",
+            "Please complete your payment by Friday",
+            "Your payment couldn't be processed",
+            "결제되지 않았습니다",
+            "결제가 완료되지 않았습니다",
+            "송금이 완료되지 않았습니다",
+            "결제가 안 되었습니다",
+            "돈 나갑니다",
+            "돈이 나가요",
+        ];
+        let not_urgent = [
+            "오늘날의 기술 동향",
+            "오늘의 추천 상품",
+            "무기한 연기되었습니다",
+            "접수가 마감되었습니다",
+            "신청 마감됨",
+            "결제 완료",
+            "결제되었습니다",
+            "결제가 완료되었습니다",
+            "송금 완료 안내",
+            "Payment received",
+            "Payment successful",
+            "Your payment was received",
+            "Thank you for your payment",
+            "다음 주 회의 자료 검토 부탁드립니다",
+        ];
+        for text in urgent {
+            assert!(names_deadline_or_payment(text), "should be urgent: {text}");
+        }
+        for text in not_urgent {
+            assert!(
+                !names_deadline_or_payment(text),
+                "should not be urgent: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_due_today_item_is_sent_in_the_same_run_and_a_next_week_item_goes_to_the_digest() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        let next_week = (now + TimeDelta::days(7)).format("%Y-%m-%d").to_string();
+        item(
+            &pool,
+            "pay",
+            "mail",
+            None,
+            "오늘 안에 결제 부탁드립니다",
+            now,
+        )
+        .await;
+        item(
+            &pool,
+            "group",
+            "kakao",
+            Some("MultiChat"),
+            "오늘 해줘여, 이거 돈 나가",
+            now,
+        )
+        .await;
+        let later = format!("회의 자료 검토 부탁드립니다 {next_week}");
+        item(&pool, "later", "mail", None, &later, now).await;
+        let judge = crate::judge::Judge::forced("owner_must_act");
+        let stored = classify_pending(&pool, &judge, now, "owner-dm", |_id, _class| async move {
+            Ok(None)
+        })
+        .await
+        .unwrap();
+        assert_eq!(stored, 3);
+        assert!(urgent_flag(&pool, "pay").await);
+        assert!(urgent_flag(&pool, "group").await);
+        assert!(!urgent_flag(&pool, "later").await);
+
+        let rules = crate::inbox_prefilter::PrefilterRules::default();
+        let swept = crate::owner_alert::sweep_with(&pool, "owner-dm", now, &rules)
+            .await
+            .unwrap();
+
+        // A KakaoTalk group message that does not name the owner is neither held nor sent to
+        // the digest once it is urgent.
+        assert_eq!(swept, 3);
+        for id in ["pay", "group", "later"] {
+            eprintln!(
+                "item {id}: gate decision {:?}",
+                gate_decision(&pool, id).await
+            );
+        }
+        assert_eq!(gate_decision(&pool, "pay").await.as_deref(), Some("sent"));
+        assert_eq!(gate_decision(&pool, "group").await.as_deref(), Some("sent"));
+        assert_eq!(
+            gate_decision(&pool, "later").await.as_deref(),
+            Some("digest")
+        );
+        let queued: Vec<String> = sqlx::query_scalar("SELECT text FROM chat_outbox ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 2, "{queued:?}");
+        assert!(
+            queued.iter().any(|text| text.contains("돈 나가")),
+            "{queued:?}"
+        );
+        assert!(
+            queued.iter().all(|text| !text.contains("회의 자료")),
+            "{queued:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fyi_and_day_old_items_are_never_escalated() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        item(&pool, "news", "mail", None, "오늘 결제 마감 할인 안내", now).await;
+        let fyi = crate::judge::Judge::forced("fyi");
+        classify_pending(&pool, &fyi, now, "owner-dm", |_id, _class| async move {
+            Ok(None)
+        })
+        .await
+        .unwrap();
+        let day_old = now - TimeDelta::hours(30);
+        item(
+            &pool,
+            "old",
+            "imessage",
+            None,
+            "오늘 송금 부탁해요",
+            day_old,
+        )
+        .await;
+        let owner = crate::judge::Judge::forced("owner_must_act");
+        classify_pending(&pool, &owner, now, "owner-dm", |_id, _class| async move {
+            Ok(None)
+        })
+        .await
+        .unwrap();
+        assert!(!urgent_flag(&pool, "news").await);
+        assert!(!urgent_flag(&pool, "old").await);
+
+        let rules = crate::inbox_prefilter::PrefilterRules::default();
+        let swept = crate::owner_alert::sweep_with(&pool, "owner-dm", now, &rules)
+            .await
+            .unwrap();
+        assert_eq!(swept, 0);
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(queued, 0);
     }
 }

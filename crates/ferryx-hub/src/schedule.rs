@@ -732,6 +732,12 @@ async fn breaker_tripped(pool: &SqlitePool, job_id: &str, signature: &str) -> Re
         }))
 }
 
+/// The hub route that re-enables a paused job (`dashboard_api::resume_cron_job`). A paused job
+/// cannot be run by hand, so a pause alert names this as the one way back.
+pub fn cron_resume_route(job_id: &str) -> String {
+    format!("/api/cron/jobs/{job_id}/resume")
+}
+
 /// The owner item a pause opens: one per pause, so a later pause of the same job is news again.
 fn paused_owner_item_id(job_id: &str, paused_at: &str) -> String {
     format!("cron:paused:{job_id}:{paused_at}")
@@ -756,6 +762,7 @@ async fn notify_pause(
         .find(|line| !line.is_empty())
         .unwrap_or("");
     let excerpt: String = cause.chars().take(160).collect();
+    let route = cron_resume_route(job_id);
     let (why, resume) = if pending {
         (
             crate::locale::text(
@@ -763,8 +770,8 @@ async fn notify_pause(
                 &format!("it failed {CRON_BREAKER_THRESHOLD} times with the same cause; it pauses if it fails the same way again"),
             ),
             crate::locale::text(
-                "원인을 고친 뒤 한 번 직접 실행해 주세요. 성공하면 멈춤 예정이 취소됩니다",
-                "fix the cause, then run the job once by hand; a success cancels the pending pause",
+                "원인을 고쳐 주세요. 작업은 아직 예정대로 실행되며, 다음 실행이 성공하면 멈춤 예정이 취소됩니다",
+                "fix the cause; the job still runs on schedule, and its next successful run cancels the pending pause",
             ),
         )
     } else if reason == PAUSE_UNCERTAIN_PUBLISH {
@@ -774,8 +781,8 @@ async fn notify_pause(
                 "its publish outcome is uncertain and a rerun could publish twice, so it was paused",
             ),
             crate::locale::text(
-                "실제로 게시된 항목을 확인·정리한 뒤 작업을 다시 켜면(resume) 재개됩니다",
-                "reconcile what was actually published, then re-enable (resume) the job to run it again",
+                &format!("실제로 게시된 항목을 확인·정리한 뒤 대시보드에서 작업을 다시 켜면(resume, POST {route}) 재개됩니다"),
+                &format!("reconcile what was actually published, then resume the job from the dashboard (POST {route}) to run it again"),
             ),
         )
     } else {
@@ -785,8 +792,8 @@ async fn notify_pause(
                 &format!("it failed {CRON_BREAKER_THRESHOLD} times in a row with the same error, so it was paused"),
             ),
             crate::locale::text(
-                "원인을 고친 뒤 한 번 직접 실행해 주세요. 성공하면 자동으로 다시 켜집니다",
-                "fix the cause, then run the job once by hand; when it succeeds it is re-enabled",
+                &format!("원인을 고친 뒤 대시보드에서 작업을 다시 켜(resume, POST {route}) 주세요. 다시 켜면 실패 횟수가 초기화되고 일정이 재개됩니다"),
+                &format!("fix the cause, then resume the job from the dashboard (POST {route}); resuming restarts its failure count and its schedule"),
             ),
         )
     };
@@ -973,6 +980,104 @@ async fn clear_pause_after_success(pool: &SqlitePool, job_id: &str, at: &str) ->
         return Ok(());
     }
     clear_pause(pool, job_id, true, Utc::now()).await
+}
+
+/// Payload keys an owner directive never sets: the breaker owns the pause fields (a pause is
+/// cleared by resuming the job), and what a job runs changes only through `cron.run`.
+const DIRECTIVE_LOCKED_KEYS: &[&str] = &[
+    PAUSED_REASON_KEY,
+    PAUSED_AT_KEY,
+    PAUSED_SIGNATURE_KEY,
+    "command",
+    "script",
+    "shell",
+];
+
+/// RFC 7396 merge: a `null` removes the key, an object merges into an object, anything else
+/// replaces the value.
+fn merge_patch(target: &mut Value, patch: &Value) {
+    let Value::Object(patch) = patch else {
+        *target = patch.clone();
+        return;
+    };
+    if !target.is_object() {
+        *target = Value::Object(serde_json::Map::new());
+    }
+    if let Value::Object(target) = target {
+        for (key, value) in patch {
+            if value.is_null() {
+                target.remove(key);
+            } else {
+                merge_patch(target.entry(key.clone()).or_insert(Value::Null), value);
+            }
+        }
+    }
+}
+
+/// Applies an owner directive's settings `patch` (RFC 7396) to `job_id`'s payload in one write
+/// transaction. A patch that changes the schedule or its time zone must still parse, and an
+/// enabled job is rescheduled from it. Returns the top-level keys the patch named, or `None`
+/// when there is no such job.
+pub async fn patch_job_payload(
+    pool: &SqlitePool,
+    job_id: &str,
+    patch: &serde_json::Map<String, Value>,
+) -> Result<Option<Vec<String>>> {
+    if let Some(key) = patch
+        .keys()
+        .find(|key| DIRECTIVE_LOCKED_KEYS.contains(&key.as_str()))
+    {
+        return Err(HubError::message(format!(
+            "cron job setting {key} cannot be changed by a directive"
+        )));
+    }
+    let mut tx = pool.begin_write().await?;
+    let row: Option<(String, String, i64)> =
+        sqlx::query_as("SELECT expression, payload_json, enabled FROM scheduled_jobs WHERE id = ?")
+            .bind(job_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((expression, payload_json, enabled)) = row else {
+        return Ok(None);
+    };
+    let mut payload: Value = serde_json::from_str(&payload_json)
+        .map_err(|error| HubError::message(format!("invalid cron payload: {error}")))?;
+    let patch = Value::Object(patch.clone());
+    merge_patch(&mut payload, &patch);
+    let now = Utc::now();
+    let reschedules = ["schedule", "timezone", "tz"]
+        .iter()
+        .any(|key| patch.get(key).is_some());
+    let next_run_at = if reschedules {
+        let expression = job_expression(&expression, &payload);
+        Some(next_run_tz(&expression, now, payload_timezone(&payload))?.to_rfc3339())
+    } else {
+        None
+    };
+    let text = serde_json::to_string(&payload)
+        .map_err(|error| HubError::message(format!("encode cron payload: {error}")))?;
+    sqlx::query(
+        "UPDATE scheduled_jobs SET payload_json = ?,
+             next_run_at = CASE WHEN ? IS NOT NULL AND enabled = 1 THEN ? ELSE next_run_at END,
+             updated_at = ? WHERE id = ?",
+    )
+    .bind(&text)
+    .bind(&next_run_at)
+    .bind(&next_run_at)
+    .bind(now.to_rfc3339())
+    .bind(job_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if reschedules && enabled == 1 {
+        poke_scheduler();
+    }
+    Ok(Some(
+        patch
+            .as_object()
+            .map(|patch| patch.keys().cloned().collect())
+            .unwrap_or_default(),
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2420,6 +2525,9 @@ pub async fn drive_due_outcome_with(
     model: &dyn crate::lanes::kibitzer::ModelTurn,
     skills_root: Option<&std::path::Path>,
 ) -> Result<DriveOutcome> {
+    if let Err(error) = confirm_due_outages(pool, now).await {
+        tracing::warn!(%error, "due cron outages were not confirmed");
+    }
     let claimed = claim_due(pool, now, std::process::id()).await?;
     let claimed_count = claimed.len();
     if claimed.is_empty() {
@@ -2628,17 +2736,63 @@ pub(crate) async fn note_run_health(
     // The outage row, keyed by the failure signature, decides whether the owner hears about
     // this failure: once it held for two runs, never while it repeats or flaps, again only on a
     // new cause. It is confirmed on a later run than the one that opened the problem.
-    let notice = crate::outages::observe(pool, job_id, &signature, true, Utc::now()).await?;
+    // A job with no next run (a one-shot, or one past its retry limit) is never observed again,
+    // so its failure is confirmed now.
+    const NO_NEXT_RUN: &str = "SELECT next_run_at IS NULL FROM scheduled_jobs WHERE id = ?";
+    let last = sqlx::query_scalar::<_, bool>(NO_NEXT_RUN)
+        .bind(job_id)
+        .fetch_optional(pool)
+        .await?
+        .unwrap_or(false);
+    let notice =
+        crate::outages::observe_final(pool, job_id, &signature, true, last, Utc::now()).await?;
     if notice.is_some() {
-        // omo-gateway triages every new problem (cron_remediate via the queued event), so
-        // the announcement says remediation is under way when a remediator is running.
-        let remediating = crate::cron_remediate::installed().is_some();
-        let detail = crate::cron_remediate::strip_ansi(&detail);
-        let text = crate::locale::text(
-            &format!("실행이 실패했습니다. 오류: {detail}\n같은 원인으로 반복되는 동안은 다시 알리지 않고, 복구되면 알려드립니다."),
-            &format!("failed. Error: {detail}\nI will not repeat this while the same cause continues, and will tell you when it recovers."),
-        );
-        announce_cron_failure(pool, job_id, &text, remediating).await;
+        announce_outage(pool, job_id, &detail).await;
+    }
+    Ok(())
+}
+
+/// Announces a confirmed cron outage with the failure's detail.
+async fn announce_outage(pool: &SqlitePool, job_id: &str, detail: &str) {
+    // omo-gateway triages every new problem (cron_remediate via the queued event), so
+    // the announcement says remediation is under way when a remediator is running.
+    let remediating = crate::cron_remediate::installed().is_some();
+    let detail = crate::cron_remediate::strip_ansi(detail);
+    let text = crate::locale::text(
+        &format!("실행이 실패했습니다. 오류: {detail}\n같은 원인으로 반복되는 동안은 다시 알리지 않고, 복구되면 알려드립니다."),
+        &format!("failed. Error: {detail}\nI will not repeat this while the same cause continues, and will tell you when it recovers."),
+    );
+    announce_cron_failure(pool, job_id, &text, remediating).await;
+}
+
+/// The scheduler tick's half of the outage hysteresis: a cron failure 10 minutes old is
+/// announced although its job has not run again, and a recovery clean as long is reported. Only
+/// enabled cron jobs are swept: another subject (the PR lane) is no cron job, and a paused or
+/// deleted job runs no more, so neither is announced as a cron outage here.
+pub(crate) async fn confirm_due_outages(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
+    let jobs: Vec<String> = sqlx::query_scalar("SELECT id FROM scheduled_jobs WHERE enabled = 1")
+        .fetch_all(pool)
+        .await?;
+    for (job_id, cause, notice) in crate::outages::confirm_due(pool, &jobs, now).await? {
+        let detail: Option<String> = sqlx::query_scalar(
+            "SELECT detail FROM cron_problems WHERE job_id = ? AND signature = ?
+              ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 1",
+        )
+        .bind(&job_id)
+        .bind(&cause)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+        match notice.state {
+            crate::outages::OutageState::Active => {
+                announce_outage(pool, &job_id, detail.as_deref().unwrap_or(&cause)).await
+            }
+            crate::outages::OutageState::Recovered => {
+                let recovered =
+                    crate::locale::text("다시 정상적으로 실행됐습니다.", "runs normally again.");
+                announce_cron_failure(pool, &job_id, &recovered, false).await;
+            }
+        }
     }
     Ok(())
 }
@@ -3061,6 +3215,8 @@ async fn deliver_run_output(
         }
     }
     let error = (!errors.is_empty()).then(|| errors.join("; "));
+    // A digest the report gate held back (not Sent) reached nobody: it is not acknowledged.
+    let sent = error.is_none() && !delivered.is_empty();
     // omo's attach_to_session (default on): what the job posted joins that conversation.
     if payload
         .get("attach_to_session")
@@ -3082,7 +3238,7 @@ async fn deliver_run_output(
             }
         }
     }
-    if let Err(record) = remember_delivery(pool, job_id, error.as_deref()).await {
+    if let Err(record) = record_delivery(pool, job_id, error.as_deref(), sent).await {
         return Some(record.to_string());
     }
     if error.is_none() {
@@ -3147,8 +3303,20 @@ async fn post_discord_target(channel: &str, text: &str) -> Result<bool> {
 }
 
 pub async fn remember_delivery(pool: &SqlitePool, job_id: &str, error: Option<&str>) -> Result<()> {
-    if error.is_none() && job_id == crate::inbox::DIGEST_JOB_ID {
+    record_delivery(pool, job_id, error, error.is_none()).await
+}
+
+/// [`remember_delivery`]; `sent` says the output reached the owner, so a digest is
+/// acknowledged only then.
+async fn record_delivery(
+    pool: &SqlitePool,
+    job_id: &str,
+    error: Option<&str>,
+    sent: bool,
+) -> Result<()> {
+    if sent && job_id == crate::inbox::DIGEST_JOB_ID {
         crate::cron_remediate::acknowledge_digest(pool).await?;
+        crate::inbox::acknowledge_digest_items(pool).await?;
     }
     let payload_json: Option<String> =
         sqlx::query_scalar("SELECT payload_json FROM scheduled_jobs WHERE id = ?")
@@ -3497,7 +3665,7 @@ mod tests {
             )
             .await;
             let calls = calls.lock().unwrap().clone();
-            println!("mock slack captured after the boom failure: {calls:?}");
+            eprintln!("mock slack captured after the boom failure: {calls:?}");
             assert!(
                 calls.is_empty(),
                 "no stored home channel, so nothing is posted: {calls:?}"
@@ -4075,6 +4243,84 @@ mod tests {
         assert!(queued[0].1.contains("오류: socket refused"), "{queued:?}");
         let session = crate::chat::session::SessionKey::from_storage_key(&queued[0].0).unwrap();
         assert_eq!(session.channel_id, "CHOME");
+    }
+
+    /// A one-shot job is never observed again, so its failure is announced at once; a daily job
+    /// that failed once is announced by the scheduler tick 10 minutes later, not a day late.
+    #[tokio::test]
+    async fn a_one_shot_failure_is_announced_at_once_and_a_daily_one_after_ten_minutes() {
+        let pool = crate::storage::memory().await.unwrap();
+        let tomorrow = (Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+        sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at) VALUES('once-job','once:2026-12-08T00:00:00Z','{}',1,NULL), ('daily','0 9 * * *','{}',1,?)")
+            .bind(&tomorrow)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let logged = |pool: SqlitePool| async move {
+            sqlx::query_scalar::<_, String>("SELECT message FROM hub_log ORDER BY rowid")
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+        };
+        for job in ["once-job", "daily"] {
+            note_run_health(
+                &pool,
+                job,
+                "run-1",
+                "failed",
+                "",
+                Some("disk full"),
+                &serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        }
+        // A PR-lane outage, a paused job and a deleted job each fail once: the sweep is for
+        // enabled cron jobs only, so none of them is announced as a cron outage.
+        sqlx::query("INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at) VALUES('paused','0 9 * * *','{}',0,?)")
+            .bind(&tomorrow)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for subject in ["GitHub pull requests", "paused", "gone"] {
+            crate::outages::observe(&pool, subject, "boom", true, Utc::now())
+                .await
+                .unwrap();
+        }
+        let lines = logged(pool.clone()).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("[크론 once-job] 실행이 실패했습니다"),
+            "{lines:?}"
+        );
+        confirm_due_outages(&pool, Utc::now() + chrono::Duration::minutes(5))
+            .await
+            .unwrap();
+        assert_eq!(logged(pool.clone()).await.len(), 1, "not yet 10 minutes");
+        confirm_due_outages(&pool, Utc::now() + chrono::Duration::minutes(11))
+            .await
+            .unwrap();
+        let lines = logged(pool.clone()).await;
+        eprintln!("hub_log after the 10-minute sweep: {lines:?}");
+        for line in &lines {
+            for word in ["GitHub", "paused", "gone"] {
+                assert!(
+                    !line.contains(word),
+                    "only enabled cron jobs are swept: {lines:?}"
+                );
+            }
+        }
+        const UNREPORTED: &str = "SELECT subject FROM outages WHERE reported_at IS NULL ORDER BY 1";
+        let unreported: Vec<String> = sqlx::query_scalar(UNREPORTED)
+            .fetch_all(&pool)
+            .await
+            .expect("unreported outages");
+        assert_eq!(unreported, vec!["GitHub pull requests", "gone", "paused"]);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[1].starts_with("[크론 daily] 실행이 실패했습니다. 오류: disk full"),
+            "{lines:?}"
+        );
     }
 
     /// A failing job is one outage: one notice once it failed two runs in a row, nothing while
@@ -5254,16 +5500,7 @@ mod tests {
         assert!(paused_reason(&job_payload_of(&pool, "job").await).is_none());
         assert_eq!(paused_incidents(&pool, "job", "open").await, 0);
 
-        eprintln!(
-            "QA happy before run-3: (enabled, next_run_at) = {:?}",
-            job_row(&pool, "job").await
-        );
         fail_run(&pool, "job", "run-3", &same_failure(3)).await;
-        eprintln!(
-            "QA happy after run-3: (enabled, next_run_at) = {:?} paused_reason = {:?}",
-            job_row(&pool, "job").await,
-            paused_reason(&job_payload_of(&pool, "job").await).map(str::to_owned)
-        );
         assert_eq!(job_row(&pool, "job").await, (0, None));
         let payload = job_payload_of(&pool, "job").await;
         assert_eq!(payload[PAUSED_REASON_KEY], PAUSE_REPEATED_FAILURE);
@@ -5282,7 +5519,6 @@ mod tests {
         // The pause replaces the per-failure item: the alert sweep has exactly one line to post,
         // and it carries the failure's own first line, not its normalized signature.
         let alerts = job_alerts(&pool, "job").await;
-        eprintln!("QA happy owner alerts: {alerts:?}");
         assert_eq!(alerts.len(), 1, "{alerts:?}");
         assert!(
             alerts[0].item_id.starts_with("cron:paused:job:"),
@@ -5290,6 +5526,11 @@ mod tests {
         );
         assert!(
             alerts[0].snippet.contains("failed after 3.5s"),
+            "{alerts:?}"
+        );
+        // Its next action is the resume route, the one way a paused job comes back.
+        assert!(
+            alerts[0].snippet.contains(&cron_resume_route("job")),
             "{alerts:?}"
         );
         // A paused job opens no new remediation: only the first failure's problem was queued.
@@ -5338,7 +5579,12 @@ mod tests {
         assert_eq!(payload[PAUSED_REASON_KEY], PAUSE_UNCERTAIN_PUBLISH);
         assert_eq!(paused_incidents(&pool, "pub", "open").await, 1);
         assert_eq!(open_pause_items(&pool, "pub").await, 1);
-        assert_eq!(job_alerts(&pool, "pub").await.len(), 1, "one owner alert");
+        let alerts = job_alerts(&pool, "pub").await;
+        assert_eq!(alerts.len(), 1, "one owner alert");
+        assert!(
+            alerts[0].snippet.contains(&cron_resume_route("pub")),
+            "{alerts:?}"
+        );
         let problems: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM cron_problems WHERE job_id = 'pub'")
                 .fetch_one(&pool)
@@ -5448,10 +5694,6 @@ mod tests {
                 "disk full"
             };
             fail_run(&pool, "job", &format!("run-{n}"), cause).await;
-            eprintln!(
-                "QA failure run-{n} ({cause}): (enabled, next_run_at) = {:?}",
-                job_row(&pool, "job").await
-            );
             assert_eq!(
                 job_row(&pool, "job").await.0,
                 1,
@@ -5485,19 +5727,13 @@ mod tests {
         assert!(paused_reason(&payload).is_none());
         let pending = payload[PAUSE_PENDING_AT_KEY].as_str().unwrap().to_owned();
         let alerts = job_alerts(&pool, "pub").await;
-        eprintln!("QA pending alert: {alerts:?}");
         assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].item_id, paused_owner_item_id("pub", &pending));
+        // The job is still scheduled, so the pending notice does not send the owner to resume it.
         assert!(
-            alerts[0]
-                .snippet
-                .contains("다음에 또 같은 원인으로 실패하면 멈춥니다"),
+            !alerts[0].snippet.contains(&cron_resume_route("pub")),
             "{alerts:?}"
         );
-        assert!(
-            alerts[0].snippet.contains("멈춤 예정이 취소됩니다"),
-            "{alerts:?}"
-        );
-        assert!(!alerts[0].snippet.contains("멈췄습니다"), "{alerts:?}");
         assert_eq!(paused_incidents(&pool, "pub", "open").await, 0);
         // Another same-cause failure while the alert is undelivered neither pauses nor re-alerts.
         fail_run(&pool, "pub", "run-undelivered", &same_failure(7)).await;
@@ -5634,5 +5870,48 @@ mod tests {
             failure_backoff_ceiling("every 10m", now, None),
             Duration::from_secs(3600)
         );
+    }
+
+    /// A digest the report gate held back reached nobody: its listed inbox items stay pending
+    /// and uncounted. Once a digest is sent, they are acknowledged.
+    #[tokio::test]
+    async fn a_digest_held_back_by_the_report_gate_is_not_acknowledged() {
+        let pool = crate::storage::memory().await.unwrap();
+        let at = "2026-12-14T00:00:00+00:00";
+        sqlx::query(
+            "INSERT INTO inbox_items(id, source, source_ref, snippet, received_at, raw_hash, collected_at)
+             VALUES('i1', 'mail', 'i1', 'sign', ?, 'i1', ?)",
+        )
+        .bind(at)
+        .bind(at)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO inbox_decisions(item_id, class, reason, status, decided_at, digest_pending_key)
+             VALUES('i1', 'owner', 'r', 'open', ?, 'k')",
+        )
+        .bind(at)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let state = || async {
+            sqlx::query_as::<_, (Option<String>, i64, Option<String>)>(
+                "SELECT digest_pending_key, digest_listed, digest_seen_at FROM inbox_decisions",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        record_delivery(&pool, crate::inbox::DIGEST_JOB_ID, None, false)
+            .await
+            .unwrap();
+        assert_eq!(state().await, (Some("k".into()), 0, None));
+        record_delivery(&pool, crate::inbox::DIGEST_JOB_ID, None, true)
+            .await
+            .unwrap();
+        let (pending, listed, seen) = state().await;
+        assert_eq!((pending, listed), (None, 1));
+        assert!(seen.is_some());
     }
 }

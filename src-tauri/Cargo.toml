@@ -237,10 +237,19 @@ dirs = "6"
 aes-gcm = "0.10.3"
 zeroize = { version = "1.9", features = ["zeroize_derive"] }
 tempfile = "3.17"
+# Direct offer v2 host (LAN) candidates; the same version ferryx-rd-net uses.
+if-addrs = "0.13"
 quinn = { version = "=0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "=0.23.43", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "=1.15.1"
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
+# Host WebRTC DataChannel endpoint for browser and mobile direct sessions
+# (src/remote/webrtc_direct.rs). str0m's default aws-lc backend stays off in favour of its
+# RustCrypto backend, but that backend's DTLS crate (dimpl) enables aws-lc-rs through its rcgen
+# feature in every release. Feature unification then switches rcgen (above, QUIC direct certs
+# included) from ring to aws-lc-rs; accepted by the owner 2026-12-16, since aws-lc-rs was
+# already compiled through rustls and adds no new toolchain requirement.
+str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
 # Direct TLS termination for ferryx-relay (src/remote/relay_tls.rs). Both stay on ring; never
 # enable their aws-lc defaults.
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12", "logging"] }

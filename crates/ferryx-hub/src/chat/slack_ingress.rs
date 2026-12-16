@@ -434,10 +434,9 @@ async fn add_reply_context(
     };
     let root = root?;
     let parent_files = files_of(&root);
-    let mut quoted = str_field(&root, "text")
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
+    // The root is quoted like the thread context block quotes it: redacted, then capped.
+    let mut quoted =
+        super::slack_turn::thread_context::quote_text(str_field(&root, "text").unwrap_or_default());
     if let Some(summary) = attachment_summary(&parent_files) {
         quoted = if quoted.is_empty() {
             summary

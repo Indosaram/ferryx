@@ -16,6 +16,7 @@ use sqlx::SqlitePool;
 
 use crate::error::{HubError, Result};
 use crate::judge::{scrub_text, Judge, Purpose};
+use crate::storage::WriteTx;
 
 /// The projection never exceeds this many lines, fences and header included.
 pub const MAX_LINES: usize = 40;
@@ -1091,6 +1092,16 @@ fn is_stop_word(token: &str) -> bool {
     STOP_WORDS.contains(&token) || KOREAN_STOP_STEMS.iter().any(|stem| token.starts_with(stem))
 }
 
+/// Whether the text negates or prohibits what it says ([`NEGATION_PHRASES`], [`NEGATION_WORDS`]).
+fn negated(tokens: &[&str], compact: &str) -> bool {
+    NEGATION_PHRASES
+        .iter()
+        .any(|phrase| compact.contains(phrase))
+        || tokens.iter().any(|token| {
+            NEGATION_WORDS.contains(token) || token.starts_with('안') || token.starts_with('못')
+        })
+}
+
 /// The sources a whole-source stop directive names (`모든 메일 알림 stop`, `메일 보고 그만`,
 /// `stop all mail notifications`), in [`SOURCE_WORDS`] order; empty when the text is anything
 /// else. Deterministic, no model call: the text must name a source, the reports and a stop, and
@@ -1108,15 +1119,9 @@ pub fn source_mutes(text: &str) -> Vec<&'static str> {
         .filter(|token| !token.is_empty())
         .collect();
     let compact: String = lower.chars().filter(|ch| !ch.is_whitespace()).collect();
-    let negated = NEGATION_PHRASES
-        .iter()
-        .any(|phrase| compact.contains(phrase))
-        || tokens.iter().any(|token| {
-            NEGATION_WORDS.contains(token) || token.starts_with('안') || token.starts_with('못')
-        });
     let keep = KEEP_PHRASES.iter().any(|phrase| compact.contains(phrase))
         || tokens.iter().any(|token| KEEP_WORDS.contains(token));
-    if negated || keep {
+    if negated(&tokens, &compact) || keep {
         return Vec::new();
     }
     let mut sources = Vec::new();
@@ -1199,26 +1204,745 @@ pub async fn apply_source_mutes(pool: &SqlitePool, owner_words: &str) -> Result<
     if sources.is_empty() {
         return Ok(None);
     }
+    record_source_rules(
+        pool,
+        &sources,
+        crate::report_rules::Effect::Mute,
+        owner_words,
+    )
+    .await
+    .map(Some)
+}
+
+/// One source-wide rule per source (no sender, topic or pattern), each closing that source's
+/// narrower rules. Returns the reply quoting every rule created.
+async fn record_source_rules(
+    pool: &SqlitePool,
+    sources: &[&str],
+    effect: crate::report_rules::Effect,
+    owner_words: &str,
+) -> Result<String> {
     let mut replies = Vec::new();
     for source in sources {
         let scope = crate::report_rules::Scope {
-            source: source.to_owned(),
+            source: (*source).to_owned(),
             sender_key: None,
             topic_key: None,
             pattern: None,
         };
-        let rule = crate::report_rules::record(
-            pool,
-            &scope,
-            crate::report_rules::Effect::Mute,
-            owner_words,
-            None,
-        )
-        .await?;
-        let replaced = crate::report_rules::superseded(pool, &rule.id).await?.len();
-        replies.push(source_mute_reply(&rule, replaced));
+        let rule = crate::report_rules::record(pool, &scope, effect, owner_words, None).await?;
+        let replaced = crate::report_rules::superseded(pool, &rule.id).await?;
+        replies.push(match effect {
+            crate::report_rules::Effect::Mute => source_mute_reply(&rule, replaced.len()),
+            _ => crate::report_rules::confirmation_ko(&rule, replaced.first()),
+        });
     }
-    Ok(Some(replies.join("\n\n")))
+    Ok(replies.join("\n\n"))
+}
+
+/// A named setting value: its key, Korean and English names, and the words that name it.
+type Named = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+);
+
+/// Collector sites whose sign-in method the owner chooses. The keys are those of
+/// outsourcing-autopilot's `login.json`.
+const LOGIN_SITES: &[Named] = &[
+    ("kmong", "크몽", "Kmong", &["크몽", "kmong"]),
+    ("freemoa", "프리모아", "Freemoa", &["프리모아", "freemoa"]),
+    ("fiverr", "Fiverr", "Fiverr", &["파이버", "fiverr"]),
+];
+/// Sign-in methods outsourcing-autopilot can drive (`login-method.ts` `METHODS`).
+const LOGIN_METHODS: &[Named] = &[
+    (
+        "kakao",
+        "카카오",
+        "Kakao",
+        &["카카오톡", "카카오", "카톡", "kakaotalk", "kakao"],
+    ),
+    ("google", "구글", "Google", &["구글", "google"]),
+    ("naver", "네이버", "Naver", &["네이버", "naver"]),
+];
+/// The collectors' sign-in config, under the home directory. The only file a directive writes.
+const LOGIN_CONFIG: &str = ".config/outsourcing-autopilot/login.json";
+/// Words that only fill out a login-method directive (`크몽은 항상 카카오 계정으로 로그인해`).
+const LOGIN_FILLER: &[&str] = &[
+    "항상",
+    "계정",
+    "계정으로",
+    "방식",
+    "방식으로",
+    "방식은",
+    "할",
+    "때",
+    "써",
+    "써줘",
+    "사용",
+    "사용해",
+    "사용해줘",
+    "하기",
+    "with",
+    "using",
+    "use",
+    "method",
+    "account",
+    "always",
+    "should",
+    "be",
+    "is",
+    "in",
+];
+/// Words that only fill out a notify-policy directive (`메일 알림은 하루 요약에만 넣어줘`).
+const NOTIFY_FILLER: &[&str] = &[
+    "하루",
+    "매일",
+    "넣어",
+    "넣어줘",
+    "넣어주세요",
+    "only",
+    "just",
+    "in",
+    "into",
+    "put",
+    "them",
+];
+/// Words that only fill out a default-project directive (`기본 프로젝트는 ferryx로 해`).
+const PROJECT_FILLER: &[&str] = &[
+    "설정",
+    "설정해",
+    "설정해줘",
+    "정해",
+    "정해줘",
+    "바꿔",
+    "바꿔줘",
+    "변경",
+    "변경해",
+    "변경해줘",
+    "이제",
+    "앞으로",
+    "해",
+    "해줘",
+    "해라",
+    "set",
+    "make",
+    "is",
+    "to",
+    "the",
+    "my",
+    "as",
+    "please",
+    "change",
+    "use",
+];
+/// Words that make a request a standing policy (`앞으로`, `항상`, `from now on`). Without one
+/// a bare imperative (`요약해줘`, `보내줘`, `로그인해줘`) asks for something once and is the
+/// engine's to answer, never a setting.
+const STANDING_WORDS: &[&str] = &[
+    "앞으로",
+    "항상",
+    "계속",
+    "이제",
+    "매번",
+    "매일",
+    "언제나",
+    "늘",
+    "기본으로",
+    "기본적으로",
+    "always",
+    "anymore",
+    "default",
+    "only",
+];
+
+/// True when the words state a standing policy: a [`STANDING_WORDS`] word, a start time
+/// (`내일부터`, `지금부터`) or `from now on`.
+fn standing(tokens: &[String]) -> bool {
+    let has = |word: &str| tokens.iter().any(|token| token == word);
+    let marked = tokens.iter().any(|token| standing_filler(token));
+    marked || (has("from") && has("now"))
+}
+
+/// A word a standing marker fills out a directive with ([`standing`]).
+fn standing_filler(token: &str) -> bool {
+    STANDING_WORDS.contains(&token) || token.contains("부터")
+}
+
+/// The hub setting a default-project directive writes: the project id short answers resolve to.
+pub const DEFAULT_PROJECT_KEY: &str = "owner_default_project";
+
+/// A Korean particle after a word (`크몽은`, `kakao로`), or the word alone.
+fn names_word(token: &str, word: &str) -> bool {
+    is_word_with_particle(token, word)
+        || (word.is_ascii()
+            && token
+                .strip_prefix(word)
+                .is_some_and(|rest| KOREAN_PARTICLES.contains(&rest)))
+}
+
+/// The lowercased words of a directive, or `None` for a question or a negated text: neither
+/// is a standing instruction to apply.
+fn directive_words(text: &str) -> Option<Vec<String>> {
+    let lower = text.to_lowercase();
+    if lower.contains('?') {
+        return None;
+    }
+    let tokens: Vec<&str> = lower
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .collect();
+    let compact: String = lower.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if negated(&tokens, &compact) {
+        return None;
+    }
+    Some(tokens.into_iter().map(str::to_owned).collect())
+}
+
+/// The (site, method) a login-method directive names (`크몽은 카카오로 로그인해`, `log in to
+/// fiverr with google`): exactly one site, one method and a sign-in word, and no other word.
+pub fn login_method(text: &str) -> Option<(&'static str, &'static str)> {
+    let tokens = directive_words(text)?;
+    let (mut sites, mut methods, mut login) = (Vec::new(), Vec::new(), false);
+    for token in &tokens {
+        let token = token.as_str();
+        let named = |entries: &[Named]| {
+            entries
+                .iter()
+                .find(|(_, _, _, words)| words.iter().any(|word| names_word(token, word)))
+                .map(|(key, ..)| *key)
+        };
+        if let Some(site) = named(LOGIN_SITES) {
+            sites.push(site);
+        } else if let Some(method) = named(LOGIN_METHODS) {
+            methods.push(method);
+        } else if token.starts_with("로그인")
+            || matches!(token, "login" | "log" | "signin" | "sign" | "relogin")
+        {
+            login = true;
+        } else if !FILLER_WORDS.contains(&token)
+            && !LOGIN_FILLER.contains(&token)
+            && !standing_filler(token)
+        {
+            return None;
+        }
+    }
+    // A request to sign in once (`로그인해줘`, `지금`) is work for the engine; only standing
+    // phrasing (`로그인해`, `앞으로`, `항상`, `기본으로`) names the method to keep using.
+    let once = tokens.iter().any(|token| {
+        token.ends_with('줘')
+            || token.ends_with("주세요")
+            || token.ends_with("줄래")
+            || matches!(token.as_str(), "지금" | "당장" | "바로" | "now")
+    });
+    if once && !standing(&tokens) {
+        return None;
+    }
+    sites.dedup();
+    methods.dedup();
+    match (sites.as_slice(), methods.as_slice(), login) {
+        ([site], [method], true) => Some((*site, *method)),
+        _ => None,
+    }
+}
+
+/// The sources and policy a source-wide notify directive names: `digest` (`메일 알림은 요약만`,
+/// `mail alerts in the digest only`) or `send` (`메일 알림 다시 켜`, `앞으로 카톡 알림은 바로
+/// 보내줘`). Only standing wording is a policy: a digest-only word, an on switch or a
+/// [`standing`] marker; `요약해줘` and `다시 보내줘` ask for something once. A stop is
+/// [`source_mutes`]; this never mutes.
+pub fn notify_policy(text: &str) -> Option<(Vec<&'static str>, crate::report_rules::Effect)> {
+    let tokens = directive_words(text)?;
+    let (mut sources, mut report, mut digest, mut send) = (Vec::new(), false, false, false);
+    // A digest-only word (`요약만`, `요약에만`) or an on switch (`켜`, `enable`) is itself a
+    // standing state; a bare `요약해줘` or `다시 보내줘` asks for one summary or one resend.
+    let mut policy = standing(&tokens);
+    for token in &tokens {
+        let token = token.as_str();
+        let source = SOURCE_WORDS
+            .iter()
+            .find(|(_, words)| words.iter().any(|word| is_word_with_particle(token, word)));
+        if let Some((source, _)) = source {
+            if !sources.contains(source) {
+                sources.push(*source);
+            }
+        } else if is_report_word(token) {
+            report = true;
+        } else if token.starts_with("요약")
+            || token.starts_with("다이제스트")
+            || matches!(token, "digest" | "summary" | "summaries" | "daily")
+        {
+            digest = true;
+            policy |= token.ends_with('만');
+        } else if token.starts_with('켜') || matches!(token, "resume" | "unmute" | "enable" | "on")
+        {
+            send = true;
+            policy = true;
+        } else if token.starts_with("보내")
+            || matches!(
+                token,
+                "다시" | "바로" | "즉시" | "send" | "again" | "immediately"
+            )
+        {
+            send = true;
+        } else if !FILLER_WORDS.contains(&token)
+            && !NOTIFY_FILLER.contains(&token)
+            && !standing_filler(token)
+        {
+            return None;
+        }
+    }
+    if !policy {
+        return None;
+    }
+    let listed = sources.len() == 1
+        || tokens
+            .iter()
+            .any(|token| ALL_WORDS.contains(&token.as_str()));
+    let effect = if digest {
+        crate::report_rules::Effect::Digest
+    } else if send {
+        crate::report_rules::Effect::Send
+    } else {
+        return None;
+    };
+    (report && listed && !sources.is_empty()).then_some((sources, effect))
+}
+
+/// The project name a default-project directive names (`기본 프로젝트는 ferryx로 해`, `set the
+/// default project to ferryx`), lowercased, without its particle.
+pub fn default_project(text: &str) -> Option<String> {
+    let tokens = directive_words(text)?;
+    let (mut base, mut project, mut names) = (false, false, Vec::new());
+    for token in &tokens {
+        let token = token.as_str();
+        if token.starts_with("기본") || token.starts_with("디폴트") || token == "default" {
+            base = true;
+        } else if token.starts_with("프로젝트") || token == "project" {
+            project = true;
+        } else if !PROJECT_FILLER.contains(&token) {
+            let name = KOREAN_PARTICLES
+                .iter()
+                .find_map(|particle| token.strip_suffix(particle).filter(|stem| !stem.is_empty()))
+                .unwrap_or(token);
+            names.push(name.to_owned());
+        }
+    }
+    match (base, project, names.as_slice()) {
+        (true, true, [name]) => Some(name.clone()),
+        _ => None,
+    }
+}
+
+/// A configuration change an owner directive makes, instead of a memory note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectiveEffect {
+    /// Mute every report of these sources.
+    MuteSource { sources: Vec<&'static str> },
+    /// A source-wide report rule: mute, digest only, or send right away.
+    NotifyPolicy {
+        source: &'static str,
+        effect: crate::report_rules::Effect,
+    },
+    /// An RFC 7396 merge patch of a cron job's payload settings.
+    JobConfig {
+        job_id: String,
+        patch: serde_json::Map<String, serde_json::Value>,
+    },
+    /// The sign-in method a collector uses for a site (outsourcing-autopilot `login.json`).
+    LoginMethod {
+        site: &'static str,
+        method: &'static str,
+    },
+    /// The project short answers resolve to.
+    ProjectDefault { project: String },
+}
+
+fn known(entries: &[Named], value: &str, what: &str) -> Result<&'static str> {
+    entries
+        .iter()
+        .find(|(key, ..)| *key == value)
+        .map(|(key, ..)| *key)
+        .ok_or_else(|| HubError::message(format!("unknown {what} {value}")))
+}
+
+fn known_source(value: &str) -> Result<&'static str> {
+    SOURCE_WORDS
+        .iter()
+        .find(|(key, _)| *key == value)
+        .map(|(key, _)| *key)
+        .ok_or_else(|| HubError::message(format!("unknown report source {value}")))
+}
+
+impl DirectiveEffect {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::MuteSource { .. } => "mute_source",
+            Self::NotifyPolicy { .. } => "notify_policy",
+            Self::JobConfig { .. } => "job_config",
+            Self::LoginMethod { .. } => "login_method",
+            Self::ProjectDefault { .. } => "project_default",
+        }
+    }
+
+    /// The effect an owner's words make, deterministically and with no model call; `None` when
+    /// the words name no setting. A cron job setting is never read from words: it needs the
+    /// typed [`DirectiveEffect::from_json`] form naming the job.
+    pub fn classify(text: &str) -> Option<Self> {
+        if let Some((site, method)) = login_method(text) {
+            return Some(Self::LoginMethod { site, method });
+        }
+        let sources = source_mutes(text);
+        if !sources.is_empty() {
+            return Some(Self::MuteSource { sources });
+        }
+        if let Some((sources, effect)) = notify_policy(text) {
+            return match sources[..] {
+                [source] => Some(Self::NotifyPolicy { source, effect }),
+                _ => None,
+            };
+        }
+        default_project(text).map(|project| Self::ProjectDefault { project })
+    }
+
+    /// The typed form a caller passes (`{"kind": "login_method", "site": "kmong", "method":
+    /// "kakao"}`, ...), validated against the sources, sites and methods the hub knows.
+    pub fn from_json(value: &serde_json::Value) -> Result<Self> {
+        let field = |key: &str| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| HubError::message(format!("directive effect needs {key}")))
+        };
+        match field("kind")? {
+            "mute_source" => {
+                let sources = value
+                    .get("sources")
+                    .and_then(serde_json::Value::as_array)
+                    .filter(|sources| !sources.is_empty())
+                    .ok_or_else(|| HubError::message("directive effect needs sources"))?
+                    .iter()
+                    .map(|source| known_source(source.as_str().unwrap_or_default()))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Self::MuteSource { sources })
+            }
+            "notify_policy" => Ok(Self::NotifyPolicy {
+                source: known_source(field("source")?)?,
+                effect: crate::report_rules::Effect::parse(field("policy")?)?,
+            }),
+            "job_config" => Ok(Self::JobConfig {
+                job_id: field("jobId")?.to_owned(),
+                patch: value
+                    .get("patch")
+                    .and_then(serde_json::Value::as_object)
+                    .filter(|patch| !patch.is_empty())
+                    .cloned()
+                    .ok_or_else(|| HubError::message("directive effect needs a patch object"))?,
+            }),
+            "login_method" => Ok(Self::LoginMethod {
+                site: known(LOGIN_SITES, field("site")?, "login site")?,
+                method: known(LOGIN_METHODS, field("method")?, "login method")?,
+            }),
+            "project_default" => Ok(Self::ProjectDefault {
+                project: field("project")?.to_owned(),
+            }),
+            other => Err(HubError::message(format!(
+                "unknown directive effect {other}"
+            ))),
+        }
+    }
+}
+
+/// What one directive changed: the effect applied, or none when the words were only saved as a
+/// note, and the reply to the owner saying which.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectiveOutcome {
+    pub effect: Option<DirectiveEffect>,
+    pub reply: String,
+}
+
+impl DirectiveOutcome {
+    /// No setting changed: the words were saved as a note and behaviour is unchanged.
+    pub fn note_only(&self) -> bool {
+        self.effect.is_none()
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "applied": self.effect.as_ref().map(DirectiveEffect::kind),
+            "noteOnly": self.note_only(),
+            "reply": self.reply,
+        })
+    }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// The login config a test writes instead of the owner's real one.
+    static TEST_LOGIN_CONFIG: PathBuf;
+}
+
+/// Runs `future` with [`login_config_path`] answering `path`, never the real home directory.
+#[cfg(test)]
+pub(crate) async fn with_test_login_config<F: std::future::Future>(
+    path: PathBuf,
+    future: F,
+) -> F::Output {
+    TEST_LOGIN_CONFIG.scope(path, future).await
+}
+
+/// `<HOME>/.config/outsourcing-autopilot/login.json` for the real hub.
+pub fn login_config_path() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Ok(path) = TEST_LOGIN_CONFIG.try_with(PathBuf::clone) {
+        return Ok(path);
+    }
+    crate::hub_env::var("HOME")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(LOGIN_CONFIG))
+        .ok_or_else(|| HubError::message("HOME is not set; cannot find the collectors' login.json"))
+}
+
+/// Sets `site` to `method` in the collectors' login config, keeping every other key. The file
+/// is replaced whole by a rename, so a collector never reads half of it; a file that is not a
+/// JSON object is left alone.
+async fn write_login_method(path: &Path, site: &str, method: &str) -> Result<()> {
+    let (path, site, method) = (path.to_owned(), site.to_owned(), method.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let failed =
+            |error: std::io::Error| HubError::message(format!("{}: {error}", path.display()));
+        let mut config = match std::fs::read_to_string(&path) {
+            Ok(text) if text.trim().is_empty() => serde_json::Map::new(),
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(serde_json::Value::Object(config)) => config,
+                _ => {
+                    return Err(HubError::message(format!(
+                        "{} is not a JSON object; left unchanged",
+                        path.display()
+                    )))
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+            Err(error) => return Err(failed(error)),
+        };
+        config.insert(site, serde_json::Value::String(method));
+        let parent = path
+            .parent()
+            .ok_or_else(|| HubError::message(format!("{} has no directory", path.display())))?;
+        std::fs::create_dir_all(parent).map_err(failed)?;
+        let staged = parent.join(format!(".login.json.{}", uuid::Uuid::new_v4().simple()));
+        let body = format!("{:#}\n", serde_json::Value::Object(config));
+        let written = std::fs::write(&staged, body).and_then(|()| std::fs::rename(&staged, &path));
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&staged);
+            return Err(failed(error));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| HubError::message(format!("login config task failed: {error}")))?
+}
+
+/// The (id, name) of every project named `name`, case-insensitively.
+async fn projects_named(
+    conn: &mut sqlx::SqliteConnection,
+    name: &str,
+) -> Result<Vec<(String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT project_id, name FROM supervisor_projects WHERE lower(name) = lower(?) ORDER BY project_id",
+    )
+    .bind(name)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// Makes `name` (case-insensitive, exactly one project) the default project. Returns its name.
+async fn set_default_project(pool: &SqlitePool, name: &str) -> Result<String> {
+    let mut tx = pool.begin_write().await?;
+    let found = projects_named(&mut tx, name).await?;
+    let (project_id, project) = match found.as_slice() {
+        [one] => one.clone(),
+        [] => return Err(HubError::message(format!("no project is named {name}"))),
+        _ => {
+            return Err(HubError::message(format!(
+                "several projects are named {name}"
+            )))
+        }
+    };
+    sqlx::query("INSERT INTO hub_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .bind(DEFAULT_PROJECT_KEY)
+        .bind(&project_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(project)
+}
+
+fn entry_names(entries: &[Named], key: &str) -> (&'static str, &'static str) {
+    entries
+        .iter()
+        .find(|(name, ..)| *name == key)
+        .map(|(_, korean, english, _)| (*korean, *english))
+        .unwrap_or(("", ""))
+}
+
+/// Applies an owner directive with the collectors' real login config ([`login_config_path`]).
+pub async fn apply_directive(
+    pool: &SqlitePool,
+    owner_words: &str,
+    effect: Option<DirectiveEffect>,
+) -> Result<DirectiveOutcome> {
+    let needs_login = matches!(effect, Some(DirectiveEffect::LoginMethod { .. }))
+        || (effect.is_none() && login_method(owner_words).is_some());
+    let login_config = if needs_login {
+        Some(login_config_path()?)
+    } else {
+        None
+    };
+    apply_directive_with(pool, owner_words, effect, login_config.as_deref()).await
+}
+
+/// [`apply_directive`] for the supervisor engine's work action `apply_directive`: the result
+/// the model reports, or the refusal saying nothing changed.
+pub async fn apply_work_directive(
+    pool: &SqlitePool,
+    owner_words: &str,
+    effect: Option<DirectiveEffect>,
+) -> std::result::Result<serde_json::Value, crate::meta::mhc_supervisor::WorkToolRejection> {
+    apply_directive(pool, owner_words, effect)
+        .await
+        .map(|outcome| outcome.to_json())
+        .map_err(|error| {
+            crate::meta::mhc_supervisor::WorkToolRejection::new(
+                "DIRECTIVE_NOT_APPLIED",
+                &error.to_string(),
+            )
+        })
+}
+
+/// The owner's message before any engine turn: a directive whose words name a setting
+/// ([`DirectiveEffect::classify`]) is applied here, and the reply says what changed, or that
+/// nothing changed and why. `None` when the words name no setting; the engine then answers.
+/// A default-project directive whose name is not exactly one known project (`기본 프로젝트
+/// 알려줘`) is a question or a request, not a setting: the engine answers it.
+pub async fn apply_owner_message(pool: &SqlitePool, owner_words: &str) -> Option<String> {
+    let effect = DirectiveEffect::classify(owner_words)?;
+    let kind = effect.kind();
+    if let DirectiveEffect::ProjectDefault { project } = &effect {
+        let found = match pool.acquire().await {
+            Ok(mut conn) => projects_named(&mut conn, project).await,
+            Err(error) => Err(error.into()),
+        };
+        match found {
+            Ok(found) if found.len() == 1 => {}
+            Ok(_) => return None,
+            Err(error) => {
+                tracing::warn!(%error, "default-project lookup failed; the engine answers");
+                return None;
+            }
+        }
+    }
+    match apply_directive(pool, owner_words, Some(effect)).await {
+        Ok(outcome) => Some(outcome.reply),
+        Err(error) => {
+            tracing::warn!(%error, kind, "owner directive was not applied");
+            Some(crate::locale::text(
+                &format!("설정을 바꾸지 못했습니다. 바뀐 것은 없습니다: {error}"),
+                &format!("I could not change that setting; nothing changed: {error}"),
+            ))
+        }
+    }
+}
+
+/// Applies an owner directive as a configuration change: `effect` when the caller typed one,
+/// else what [`DirectiveEffect::classify`] reads from the words. Each effect is written in one
+/// step (a rule, a payload patch, a file replace, a setting) and the reply says what changed.
+/// Words that name no setting are saved as a memory note only, and the reply says so: they
+/// change no behaviour. `login_config` is the only file a directive may write.
+pub async fn apply_directive_with(
+    pool: &SqlitePool,
+    owner_words: &str,
+    effect: Option<DirectiveEffect>,
+    login_config: Option<&Path>,
+) -> Result<DirectiveOutcome> {
+    let owner_words = owner_words.trim();
+    if owner_words.is_empty() {
+        return Err(HubError::message("a directive needs the owner's words"));
+    }
+    let Some(effect) = effect.or_else(|| DirectiveEffect::classify(owner_words)) else {
+        crate::memory::MemoryStore::new(pool.clone())
+            .remember(
+                "meta",
+                owner_words,
+                serde_json::json!({"kind": "owner_directive_note"}),
+            )
+            .await?;
+        return Ok(DirectiveOutcome {
+            effect: None,
+            reply: crate::locale::text(
+                "설정으로 바꿀 수 있는 지시가 아니어서 메모로만 저장했습니다. 봇의 동작은 바뀌지 않았습니다.",
+                "This is not an instruction I can turn into a setting, so I saved it as a note only. The bot's behaviour has not changed.",
+            ),
+        });
+    };
+    let reply = match &effect {
+        DirectiveEffect::MuteSource { sources } => {
+            record_source_rules(
+                pool,
+                sources,
+                crate::report_rules::Effect::Mute,
+                owner_words,
+            )
+            .await?
+        }
+        DirectiveEffect::NotifyPolicy { source, effect } => {
+            record_source_rules(pool, &[*source], *effect, owner_words).await?
+        }
+        DirectiveEffect::JobConfig { job_id, patch } => {
+            let keys = crate::schedule::patch_job_payload(pool, job_id, patch)
+                .await?
+                .ok_or_else(|| HubError::message(format!("cron job {job_id} not found")))?
+                .join(", ");
+            crate::locale::text(
+                &format!("크론 작업 {job_id}의 설정을 바꿨습니다: {keys}."),
+                &format!("Changed the settings of cron job {job_id}: {keys}."),
+            )
+        }
+        DirectiveEffect::LoginMethod { site, method } => {
+            let path = login_config.ok_or_else(|| {
+                HubError::message("no login config path for a login-method directive")
+            })?;
+            write_login_method(path, site, method).await?;
+            let (site_ko, site_en) = entry_names(LOGIN_SITES, site);
+            let (method_ko, method_en) = entry_names(LOGIN_METHODS, method);
+            crate::locale::text(
+                &format!(
+                    "{site_ko} 로그인 방식을 {method_ko}로 바꿨습니다 ({}의 {site} 값). 다음 수집부터 로그아웃돼 있으면 이 방식으로 한 번 다시 로그인합니다.",
+                    path.display()
+                ),
+                &format!(
+                    "Changed the {site_en} sign-in method to {method_en} ({site} in {}). From the next collection a logged-out session signs in again this way once.",
+                    path.display()
+                ),
+            )
+        }
+        DirectiveEffect::ProjectDefault { project } => {
+            let project = set_default_project(pool, project).await?;
+            crate::locale::text(
+                &format!("기본 프로젝트를 설정했습니다: {project}."),
+                &format!("Default project set to {project}."),
+            )
+        }
+    };
+    Ok(DirectiveOutcome {
+        effect: Some(effect),
+        reply,
+    })
 }
 
 #[cfg(test)]
@@ -1676,9 +2400,9 @@ INSTRUCTION: Never handle credit card details directly.\n";
         .await
         .unwrap()
         .unwrap();
-        println!("메일 알림 보내지 마: reply {reply}");
+        eprintln!("메일 알림 보내지 마: reply {reply}");
         let rules = source_rules(&pool, "mail").await;
-        println!("mail rules {rules:?}");
+        eprintln!("mail rules {rules:?}");
         assert_eq!(rules, vec![(None, None, None, "mute".to_owned(), false)]);
         assert_eq!(
             crate::report_rules::active_rules(&pool)
@@ -1748,7 +2472,7 @@ INSTRUCTION: Never handle credit card details directly.\n";
             queue(&pool, "owner", &google, false).await.unwrap().0,
             Decision::Sent
         );
-        println!("before: mail rules {:?}", source_rules(&pool, "mail").await);
+        eprintln!("before: mail rules {:?}", source_rules(&pool, "mail").await);
 
         let judge = crate::judge::Judge::scripted(|_, _, _| {
             panic!("a source-wide directive needs no judge")
@@ -1764,9 +2488,9 @@ INSTRUCTION: Never handle credit card details directly.\n";
         .await
         .unwrap()
         .unwrap();
-        println!("reply: {reply}");
+        eprintln!("reply: {reply}");
         let rules = source_rules(&pool, "mail").await;
-        println!("after: mail rules {rules:?}");
+        eprintln!("after: mail rules {rules:?}");
         assert_eq!(rules.len(), 2);
         assert!(rules[0].4, "the narrower sender rule is closed");
         assert_eq!(rules[1], (None, None, None, "mute".to_owned(), false));
@@ -1807,7 +2531,7 @@ INSTRUCTION: Never handle credit card details directly.\n";
                 .await
                 .unwrap()
                 .0;
-            println!("mail report {id} from {sender}: {decision:?}");
+            eprintln!("mail report {id} from {sender}: {decision:?}");
             assert_eq!(decision, Decision::Muted, "{id}");
         }
         crate::locale::scope(crate::locale::OwnerLocale::english_utc(), async {
@@ -1830,14 +2554,14 @@ INSTRUCTION: Never handle credit card details directly.\n";
             )
             .await
             .unwrap();
-            println!("{text}: reply {reply:?}");
+            eprintln!("{text}: reply {reply:?}");
             assert!(reply.is_none(), "{text}");
         }
         let rules: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM owner_report_rules")
             .fetch_one(&pool)
             .await
             .unwrap();
-        println!("owner_report_rules rows: {rules}");
+        eprintln!("owner_report_rules rows: {rules}");
         assert_eq!(rules, 0);
     }
 
@@ -1859,8 +2583,8 @@ INSTRUCTION: Never handle credit card details directly.\n";
             .await
             .unwrap()
             .unwrap();
-        println!("reply: {reply}");
-        println!(
+        eprintln!("reply: {reply}");
+        eprintln!(
             "rules: mail {:?} kakao {:?}",
             source_rules(&pool, "mail").await,
             source_rules(&pool, "kakao").await
@@ -1875,7 +2599,7 @@ INSTRUCTION: Never handle credit card details directly.\n";
         )
         .with_sender("room-42");
         let decision = queue(&pool, "owner", &kakao, false).await.unwrap().0;
-        println!("kakao report k1: {decision:?}");
+        eprintln!("kakao report k1: {decision:?}");
         assert_eq!(decision, Decision::Sent);
         let mail = queue(
             &pool,
@@ -1886,7 +2610,445 @@ INSTRUCTION: Never handle credit card details directly.\n";
         .await
         .unwrap()
         .0;
-        println!("mail report m1: {mail:?}");
+        eprintln!("mail report m1: {mail:?}");
         assert_eq!(mail, Decision::Muted);
+    }
+
+    /// A fresh directory for one test's login config, never the owner's real one.
+    fn scratch_login_config(name: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!(
+                "owner-directive-{name}-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4().simple()
+            ))
+            .join("outsourcing-autopilot/login.json")
+    }
+
+    #[test]
+    fn directive_words_classify_into_typed_effects() {
+        use crate::report_rules::Effect;
+        let cases: &[(&str, Option<DirectiveEffect>)] = &[
+            (
+                "크몽은 카카오로 로그인해",
+                Some(DirectiveEffect::LoginMethod {
+                    site: "kmong",
+                    method: "kakao",
+                }),
+            ),
+            (
+                "프리모아는 항상 구글 계정으로 로그인해줘",
+                Some(DirectiveEffect::LoginMethod {
+                    site: "freemoa",
+                    method: "google",
+                }),
+            ),
+            (
+                "log in to Fiverr with Naver",
+                Some(DirectiveEffect::LoginMethod {
+                    site: "fiverr",
+                    method: "naver",
+                }),
+            ),
+            (
+                "메일 알림 꺼",
+                Some(DirectiveEffect::MuteSource {
+                    sources: vec!["mail"],
+                }),
+            ),
+            (
+                "메일 알림은 요약만 보내줘",
+                Some(DirectiveEffect::NotifyPolicy {
+                    source: "mail",
+                    effect: Effect::Digest,
+                }),
+            ),
+            (
+                "카톡 알림 다시 켜",
+                Some(DirectiveEffect::NotifyPolicy {
+                    source: "kakao",
+                    effect: Effect::Send,
+                }),
+            ),
+            (
+                "기본 프로젝트는 ferryx로 해",
+                Some(DirectiveEffect::ProjectDefault {
+                    project: "ferryx".into(),
+                }),
+            ),
+            // A task, a question, a prohibition and a style preference set nothing.
+            ("크몽 카카오로 로그인해서 메시지 확인해줘", None),
+            ("크몽은 카카오로 로그인해?", None),
+            ("크몽은 카카오로 로그인하지 마", None),
+            ("답장은 항상 존댓말로 해줘", None),
+            ("기본으로 ferryx 프로젝트에서 작업해", None),
+            // Standing wording turns a request into a policy.
+            (
+                "앞으로 메일 알림 요약해줘",
+                Some(DirectiveEffect::NotifyPolicy {
+                    source: "mail",
+                    effect: Effect::Digest,
+                }),
+            ),
+            (
+                "카톡 알림은 앞으로 바로 보내줘",
+                Some(DirectiveEffect::NotifyPolicy {
+                    source: "kakao",
+                    effect: Effect::Send,
+                }),
+            ),
+            // An on switch is a state, not a one-off request.
+            (
+                "메일 알림 켜줘",
+                Some(DirectiveEffect::NotifyPolicy {
+                    source: "mail",
+                    effect: Effect::Send,
+                }),
+            ),
+            (
+                "앞으로 크몽은 카카오로 로그인해줘",
+                Some(DirectiveEffect::LoginMethod {
+                    site: "kmong",
+                    method: "kakao",
+                }),
+            ),
+        ];
+        // Verification 2 of todo 23: one-off requests (a summary now, a resend now, a sign-in
+        // now) are the engine's to answer, never a setting.
+        for text in [
+            "메일 알림 요약해줘",
+            "메일 보고 요약해줘",
+            "카톡 알림 요약해서 보여줘",
+            "깃허브 알림 요약",
+            "github 알림 요약 보내줘",
+            "모든 알림 요약해줘",
+            "메일 알림 다시 보내줘",
+            "메일 알림 보내줘",
+            "카톡 알림 바로 보내줘",
+            "크몽 카카오로 로그인해줘",
+            "크몽 카카오 로그인 해줘",
+            "크몽에 카카오로 로그인 좀 해줘",
+            "크몽 카카오로 로그인해서 메시지 확인해줘",
+        ] {
+            assert_eq!(DirectiveEffect::classify(text), None, "{text}");
+        }
+        for (text, expected) in cases {
+            assert_eq!(&DirectiveEffect::classify(text), expected, "{text}");
+        }
+    }
+
+    /// Verification 2 of todo 23: on the owner-message path a one-off request, and a
+    /// default-project "name" that is no known project (`기본 프로젝트 알려줘`), change nothing
+    /// and go to the engine (`None`).
+    #[tokio::test]
+    async fn one_off_requests_reach_the_engine_and_change_nothing() {
+        let pool = crate::storage::memory().await.unwrap();
+        let identity = crate::supervisor::ensure_identity(&pool, "slack:T1:U-owner")
+            .await
+            .unwrap();
+        crate::supervisor::create_project(
+            &pool,
+            &identity.supervisor_id,
+            "Ferryx",
+            "github.com/example/ferryx",
+        )
+        .await
+        .unwrap();
+        let path = scratch_login_config("one-off");
+        for text in [
+            "메일 알림 요약해줘",
+            "메일 보고 요약해줘",
+            "카톡 알림 요약해서 보여줘",
+            "깃허브 알림 요약",
+            "github 알림 요약 보내줘",
+            "모든 알림 요약해줘",
+            "메일 알림 다시 보내줘",
+            "메일 알림 보내줘",
+            "카톡 알림 바로 보내줘",
+            "크몽 카카오로 로그인해줘",
+            "크몽 카카오 로그인 해줘",
+            "크몽에 카카오로 로그인 좀 해줘",
+            "크몽 카카오로 로그인해서 메시지 확인해줘",
+            "기본 프로젝트 알려줘",
+            "기본 프로젝트 뭐야",
+            "기본 프로젝트 보여줘",
+            "기본 프로젝트 정리해줘",
+            "기본 프로젝트 만들어줘",
+        ] {
+            let reply =
+                with_test_login_config(path.clone(), apply_owner_message(&pool, text)).await;
+            eprintln!("{text}: reply {reply:?}");
+            assert_eq!(reply, None, "{text}");
+        }
+        assert!(crate::report_rules::active_rules(&pool)
+            .await
+            .unwrap()
+            .is_empty());
+        let default: Option<String> =
+            sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+                .bind(DEFAULT_PROJECT_KEY)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert_eq!(default, None);
+        assert!(!path.exists());
+        // A known project name is still a setting.
+        let reply = apply_owner_message(&pool, "기본 프로젝트는 ferryx로 해")
+            .await
+            .unwrap();
+        assert!(reply.contains("Ferryx"), "{reply}");
+    }
+
+    #[test]
+    fn a_typed_effect_is_validated() {
+        let parsed = DirectiveEffect::from_json(
+            &serde_json::json!({"kind": "login_method", "site": "kmong", "method": "kakao"}),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            DirectiveEffect::LoginMethod {
+                site: "kmong",
+                method: "kakao"
+            }
+        );
+        for bad in [
+            serde_json::json!({"kind": "login_method", "site": "upwork", "method": "kakao"}),
+            serde_json::json!({"kind": "login_method", "site": "kmong", "method": "password"}),
+            serde_json::json!({"kind": "mute_source", "sources": ["mail", "sms"]}),
+            serde_json::json!({"kind": "notify_policy", "source": "mail", "policy": "loud"}),
+            serde_json::json!({"kind": "job_config", "jobId": "daily", "patch": {}}),
+            serde_json::json!({"kind": "remember"}),
+        ] {
+            assert!(DirectiveEffect::from_json(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// QA happy: "크몽은 카카오로 로그인해" writes kmong=kakao into the collectors' login.json,
+    /// keeps the other sites, and the reply says what changed.
+    #[tokio::test]
+    async fn a_login_directive_writes_the_collectors_login_config() {
+        let pool = crate::storage::memory().await.unwrap();
+        let path = scratch_login_config("login");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"freemoa":"google","fiverr":"naver"}"#).unwrap();
+        let outcome = apply_directive_with(&pool, "크몽은 카카오로 로그인해", None, Some(&path))
+            .await
+            .unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        eprintln!("reply: {}\nlogin.json: {written}", outcome.reply);
+        assert_eq!(
+            outcome.effect,
+            Some(DirectiveEffect::LoginMethod {
+                site: "kmong",
+                method: "kakao"
+            })
+        );
+        assert!(!outcome.note_only());
+        let config: serde_json::Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(
+            config,
+            serde_json::json!({"kmong": "kakao", "freemoa": "google", "fiverr": "naver"})
+        );
+        assert!(
+            outcome
+                .reply
+                .contains("크몽 로그인 방식을 카카오로 바꿨습니다"),
+            "{}",
+            outcome.reply
+        );
+        assert_eq!(outcome.to_json()["applied"], "login_method");
+        assert_eq!(outcome.to_json()["noteOnly"], false);
+        // Nothing else was written next to it, and no memory note was taken.
+        let siblings: Vec<_> = std::fs::read_dir(path.parent().unwrap()).unwrap().collect();
+        assert_eq!(siblings.len(), 1);
+        let notes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(notes, 0);
+
+        // A config that is not a JSON object is never overwritten.
+        std::fs::write(&path, "[1]").unwrap();
+        let refused =
+            apply_directive_with(&pool, "크몽은 카카오로 로그인해", None, Some(&path)).await;
+        assert!(refused.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[1]");
+        std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
+    }
+
+    /// "메일 알림 꺼" becomes a source-wide mute rule, and the next mail report is muted.
+    #[tokio::test]
+    async fn a_mute_directive_becomes_a_source_rule() {
+        use crate::report_gate::{queue, Decision};
+        let pool = crate::storage::memory().await.unwrap();
+        let outcome = apply_directive_with(&pool, "메일 알림 꺼", None, None)
+            .await
+            .unwrap();
+        eprintln!("reply: {}", outcome.reply);
+        assert_eq!(
+            outcome.effect,
+            Some(DirectiveEffect::MuteSource {
+                sources: vec!["mail"]
+            })
+        );
+        assert!(outcome.reply.contains("출처 mail"), "{}", outcome.reply);
+        assert_eq!(
+            source_rules(&pool, "mail").await,
+            vec![(None, None, None, "mute".to_owned(), false)]
+        );
+        let mail = queue(
+            &pool,
+            "owner",
+            &mail_report("m1", "a@b.test", "hello"),
+            false,
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(mail, Decision::Muted);
+
+        // "다시 켜" replaces it with a send rule; "요약만" with a digest rule.
+        let resumed = apply_directive_with(&pool, "메일 알림 다시 켜", None, None)
+            .await
+            .unwrap();
+        eprintln!("reply: {}", resumed.reply);
+        let digest = apply_directive_with(&pool, "메일 알림은 요약만 보내줘", None, None)
+            .await
+            .unwrap();
+        eprintln!("reply: {}", digest.reply);
+        assert!(digest.reply.contains("하루 요약에만"), "{}", digest.reply);
+        let active = crate::report_rules::active_rules(&pool).await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].effect, crate::report_rules::Effect::Digest);
+        assert_eq!(active[0].scope.sender_key, None);
+    }
+
+    /// QA failure: words that name no setting are saved as a note only, and the reply says so.
+    #[tokio::test]
+    async fn an_unknown_directive_is_reported_as_a_note_only() {
+        let pool = crate::storage::memory().await.unwrap();
+        let text = "답장은 항상 존댓말로 해줘";
+        let outcome = apply_directive_with(&pool, text, None, None).await.unwrap();
+        eprintln!("reply: {}\njson: {}", outcome.reply, outcome.to_json());
+        assert!(outcome.note_only());
+        assert_eq!(outcome.to_json()["noteOnly"], true);
+        assert!(outcome.to_json()["applied"].is_null());
+        assert!(outcome.reply.contains("메모로만 저장"), "{}", outcome.reply);
+        assert!(
+            outcome.reply.contains("바뀌지 않았습니다"),
+            "{}",
+            outcome.reply
+        );
+        let notes: Vec<String> = sqlx::query_scalar("SELECT content FROM memories")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(notes, vec![text.to_owned()]);
+        assert!(crate::report_rules::active_rules(&pool)
+            .await
+            .unwrap()
+            .is_empty());
+        let english = crate::locale::scope(crate::locale::OwnerLocale::english_utc(), async {
+            apply_directive_with(&pool, "always answer politely", None, None)
+                .await
+                .unwrap()
+        })
+        .await;
+        assert!(
+            english.reply.contains("saved it as a note only"),
+            "{}",
+            english.reply
+        );
+    }
+
+    async fn payload_of(pool: &SqlitePool) -> serde_json::Value {
+        let text: String =
+            sqlx::query_scalar("SELECT payload_json FROM scheduled_jobs WHERE id = 'digest'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// A typed job setting is merged into the job's payload in one step; what the job runs and
+    /// the breaker's pause fields are refused, and nothing changes then.
+    #[tokio::test]
+    async fn a_job_config_directive_patches_the_job_payload() {
+        let pool = crate::storage::memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json) VALUES('digest', 'every 1d', ?)",
+        )
+        .bind(r#"{"command":"echo hi","limit":5,"notify":{"quiet":false,"channel":"D1"}}"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let patch = |value: serde_json::Value| DirectiveEffect::JobConfig {
+            job_id: "digest".into(),
+            patch: value.as_object().unwrap().clone(),
+        };
+        let outcome = apply_directive_with(
+            &pool,
+            "다이제스트는 3개만, 조용히",
+            Some(patch(
+                serde_json::json!({"limit": 3, "notify": {"quiet": true}}),
+            )),
+            None,
+        )
+        .await
+        .unwrap();
+        eprintln!("reply: {}", outcome.reply);
+        assert!(outcome.reply.contains("digest"), "{}", outcome.reply);
+        let payload = || payload_of(&pool);
+        let expected = serde_json::json!({"command": "echo hi", "limit": 3,
+            "notify": {"quiet": true, "channel": "D1"}});
+        assert_eq!(payload().await, expected);
+        for locked in [
+            serde_json::json!({"command": "rm -rf /"}),
+            serde_json::json!({"paused_reason": null}),
+        ] {
+            assert!(apply_directive_with(&pool, "x", Some(patch(locked)), None)
+                .await
+                .is_err());
+        }
+        let missing = DirectiveEffect::JobConfig {
+            job_id: "nope".into(),
+            patch: serde_json::json!({"limit": 1}).as_object().unwrap().clone(),
+        };
+        assert!(apply_directive_with(&pool, "x", Some(missing), None)
+            .await
+            .is_err());
+        assert_eq!(payload().await, expected);
+    }
+
+    #[tokio::test]
+    async fn a_default_project_directive_names_one_known_project() {
+        let pool = crate::storage::memory().await.unwrap();
+        let identity = crate::supervisor::ensure_identity(&pool, "slack:T1:U-owner")
+            .await
+            .unwrap();
+        let project = crate::supervisor::create_project(
+            &pool,
+            &identity.supervisor_id,
+            "Ferryx",
+            "github.com/example/ferryx",
+        )
+        .await
+        .unwrap();
+        let outcome = apply_directive_with(&pool, "기본 프로젝트는 ferryx로 해", None, None)
+            .await
+            .unwrap();
+        eprintln!("reply: {}", outcome.reply);
+        let stored: String = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(DEFAULT_PROJECT_KEY)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stored, project.project_id);
+        assert!(
+            apply_directive_with(&pool, "기본 프로젝트는 kotoba로 해", None, None)
+                .await
+                .is_err()
+        );
     }
 }

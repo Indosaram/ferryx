@@ -181,6 +181,7 @@ pub(super) async fn handover_turn(
         Some(project_id) => Some(ProjectResolution {
             host_id: single_host(pool, &project_id).await?,
             project_id,
+            inferred: false,
         }),
         None => None,
     };

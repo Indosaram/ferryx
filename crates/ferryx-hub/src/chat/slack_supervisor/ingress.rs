@@ -184,6 +184,30 @@ pub async fn try_handle(
         prepared,
         briefings.as_ref().map(|briefings| briefings.text.as_str()),
     );
+    // Only the owner's own words close record items he names; quoted text closes nothing.
+    let mut message = crate::supervisor::project_record::owner_turn_message(
+        pool,
+        &owner_text,
+        &message,
+        chrono::Utc::now(),
+    )
+    .await;
+    // The bot's own latest posts in this thread (the root is already quoted in `prepared`).
+    // A block counts as seen per engine generation, so a restarted engine sees it again.
+    let engine = format!("supervisor:{}", conversation.engine_generation());
+    let thread_turn = super::slack_turn::thread_context::ThreadTurn {
+        key: &admitted.key,
+        bot: Some(admitted.bot_user.as_str()),
+        answering: Some(admitted.message_ts.as_str()),
+        root_quoted: thread_root.is_some(),
+        fresh_engine: false,
+        engine: &engine,
+    };
+    let thread = super::slack_turn::thread_context::load(&thread_turn).await;
+    if let Some(thread) = &thread {
+        message.push_str("\n\n");
+        message.push_str(&thread.block);
+    }
     // Only the owner's own words, without task-only lines, with their provenance, appended to
     // the owner-message log: no engine turn per message (the periodic digest learns them). A
     // source already queued or ingested (a backfill replay) is not queued again.
@@ -247,6 +271,9 @@ pub async fn try_handle(
         return Some(String::new());
     }
     if reply.is_ok() {
+        if let Some(thread) = &thread {
+            thread.delivered();
+        }
         if let Some(briefings) = &briefings {
             if let Err(error) =
                 crate::mirror::mark_cron_briefings_injected(pool, &briefings.message_ids).await
@@ -595,12 +622,20 @@ pub async fn try_dashboard(
             );
             let cause = crate::usage::CallCause::new("owner_message:dashboard")
                 .events([format!("dashboard:{storage_key}")]);
+            // The owner typed this in the dashboard: it closes the record items it names.
+            let message = crate::supervisor::project_record::owner_turn_message(
+                pool,
+                text,
+                text,
+                chrono::Utc::now(),
+            )
+            .await;
             let answer = crate::usage::with_cause(
                 cause,
                 conversation.converse(
                     &crate::supervisor::app_work::app_scope(),
                     guard.token(),
-                    text,
+                    &message,
                 ),
             )
             .await;

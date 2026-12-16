@@ -19,6 +19,8 @@ use crate::meta::omo_client::{self, OmoClientConfig, TurnRequest};
 
 #[path = "slack_turn_legacy.rs"]
 mod legacy;
+#[path = "slack_turn_thread_context.rs"]
+pub(crate) mod thread_context;
 
 const PLATFORM: &str = "slack";
 
@@ -477,14 +479,15 @@ async fn save_state(pool: &SqlitePool, key: &SessionKey, state: &SessionState) -
     Ok(())
 }
 
-/// omo-gateway's egress filters before rendering: report-claim markers, then reasoning tags.
+/// omo-gateway's egress filters before rendering: report-claim markers, reasoning tags, then
+/// agent scaffolding (banners, handoff block, `[SILENT]` tags).
 pub fn outgoing_text(text: &str) -> String {
     let stripped = if super::claims::report_claims_enabled() {
         super::claims::strip_and_extract_claims(text).0
     } else {
         text.to_owned()
     };
-    strip_handoff_block(&omo_client::filter_reasoning(&stripped))
+    crate::outbound_redact::strip_scaffolding(&omo_client::filter_reasoning(&stripped))
 }
 
 /// Binding reply rules every Slack session turn carries: in the thread's developer
@@ -515,28 +518,6 @@ fn with_turn_rules(system_prompt: Option<&str>) -> String {
         Some(prompt) => format!("{prompt}\n\n{}", turn_rules()),
         None => turn_rules(),
     }
-}
-
-/// Drops a leaked agent handoff block (`Ask: ... For you: ... Now: ... Next: ...`) at the start
-/// of a reply, keeping its `For you` report and everything after the block.
-fn strip_handoff_block(text: &str) -> String {
-    let trimmed = text.trim_start();
-    if !trimmed.trim_start_matches('*').starts_with("Ask:") {
-        return text.to_owned();
-    }
-    let (block, rest) = trimmed.split_once("\n\n").unwrap_or((trimmed, ""));
-    let Some((_, report)) = block.split_once("For you:") else {
-        return text.to_owned();
-    };
-    let report = report
-        .split_once("Now:")
-        .map_or(report, |(report, _)| report)
-        .trim_matches(|c: char| c == '*' || c == '—' || c.is_whitespace());
-    [report, rest.trim()]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
 }
 
 /// What became of one Slack reply the hub tried to post.
@@ -660,8 +641,18 @@ pub fn apply_commitments(report: &mut crate::report_gate::Report, commitments: C
 
 /// The one notice of a turn the hub truly cannot deliver: no resume lane could be queued, so
 /// the message will not be answered unless the owner sends it again. States what happened and
-/// what the owner should do, with no internal name in it.
-fn undeliverable_notice() -> String {
+/// what the owner should do, with no internal name in it. A `failure` that carries
+/// [`omo_client::REFLECTION_BUSY`] also names that cause: the bot's memory reflection run held
+/// the engine, which the owner can wait out instead of suspecting the message itself.
+fn undeliverable_notice(failure: &str) -> String {
+    if failure.contains(omo_client::REFLECTION_BUSY) {
+        let reason = omo_client::owner_failure_reason(failure);
+        let text = crate::locale::text(
+            &format!("메시지를 엔진에 전달하지 못했고 자동 재시도도 걸지 못했어요 ({reason}). 잠시 뒤 다시 보내 주세요."),
+            &format!("I couldn't hand the message to the engine or schedule an automatic retry ({reason}). Please send it again in a moment."),
+        );
+        return format!("\u{26a0}\u{fe0f} {text}");
+    }
     format!("\u{26a0}\u{fe0f} {}", crate::locale::text(
         "메시지를 엔진에 전달하지 못했고 자동 재시도도 걸지 못했어요. 잠시 뒤 다시 보내 주세요.",
         "I couldn't hand the message to the engine or schedule an automatic retry. Please send it again in a moment.",
@@ -761,7 +752,7 @@ async fn notify_unqueued(
             // A prompt the engine never acknowledged says that plainly; any other failure keeps
             // its own reason, which is the only thing the owner can act on.
             let notice = if failure.contains(omo_client::TURN_START_ACK_TIMEOUT) {
-                undeliverable_notice()
+                undeliverable_notice(failure)
             } else {
                 omo_client::owner_failure_text(failure)
             };
@@ -883,7 +874,7 @@ async fn notify_ack_failure_for(
         "owner",
     )
     .storage_key();
-    let notice = undeliverable_notice();
+    let notice = undeliverable_notice(&failure);
     // Several owner turns failing together would each claim a notice: the same text already
     // queued to this conversation within the window is recorded as a duplicate, not posted again.
     // The check, the outbox row and the receipt commit in one write transaction, so two
@@ -1215,7 +1206,10 @@ pub async fn run_session_turn(
         tracing::warn!(%error, "session message was not stored");
     }
     status(&turn, "eyes", true).await;
-    let mut state = load_state(pool, &turn.key).await.unwrap_or_default();
+    let stored = load_state(pool, &turn.key).await;
+    // A session's first Slack turn comes from ingress, which quoted the thread root already.
+    let root_quoted = stored.is_none();
+    let mut state = stored.unwrap_or_default();
     if state.system_prompt.is_none() {
         state.system_prompt = inherited_system_prompt(pool, &turn.key).await;
     }
@@ -1252,6 +1246,29 @@ pub async fn run_session_turn(
         },
         followups: Some(follow_ups(pool, &turn)),
     };
+    // A thread turn sees the thread root and the bot's own latest posts there, so a reply
+    // to a card or an earlier answer is read against it.
+    let bot = turn
+        .key
+        .bot_id
+        .clone()
+        .or_else(|| crate::hub_env::var("SLACK_BOT_USER_ID").ok());
+    let thread = if turn.reply_channel.is_some() {
+        thread_context::load(&thread_context::ThreadTurn {
+            key: &turn.key,
+            bot: bot.as_deref(),
+            answering: turn.status_ts.as_deref(),
+            root_quoted,
+            fresh_engine: request.thread_id.is_none(),
+            engine: "",
+        })
+        .await
+    } else {
+        None
+    };
+    if let Some(thread) = &thread {
+        request.text = format!("{}\n{}", thread.block, request.text);
+    }
     // omo: cron deliveries mirrored into this session ride on the next turn as context,
     // consumed only when that turn succeeds.
     let briefings = crate::mirror::peek_pending_cron_briefings(pool, &storage_key)
@@ -1430,6 +1447,9 @@ pub async fn run_session_turn(
         }
     }
     state.metadata.remove("legacy_recap_pending");
+    if let Some(thread) = &thread {
+        thread.delivered();
+    }
     state
         .metadata
         .insert("omo_thread_id".into(), json!(outcome.thread_id));
@@ -2569,6 +2589,12 @@ pub async fn intercept(config: &'static SlackTurnConfig, pool: &SqlitePool, fram
     let Some(admitted) = admit_for_hub(pool, config, payload).await else {
         return false;
     };
+    crate::outbound_rate::note_owner_message(
+        PLATFORM,
+        &admitted.channel,
+        admitted.reply_thread.as_deref(),
+        &admitted.message_ts,
+    );
     let pool = pool.clone();
     super::slack::spawn_carrying_test_api(async move {
         handle(config, &pool, admitted).await;
@@ -3804,8 +3830,80 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(text, undeliverable_notice());
+        assert_eq!(
+            text,
+            undeliverable_notice(omo_client::TURN_START_ACK_TIMEOUT)
+        );
         assert_eq!(outbox_count(&pool).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_reflection_busy_ack_notice_names_the_cause() {
+        let pool = crate::storage::memory().await.unwrap();
+        let (base, calls) = super::super::slack_web::mock::serve_scripted("UBOT", Vec::new()).await;
+        let busy = format!(
+            "{}: {}",
+            omo_client::REFLECTION_BUSY,
+            omo_client::TURN_START_ACK_TIMEOUT
+        );
+        let busy_result: Result<omo_client::TurnOutcome> =
+            Err(crate::HubError::message(busy.clone()));
+        // Supervised owner turns stay off the resume ladder, so their ACK timeout ends in the
+        // one undeliverable notice.
+        for ts in ["busy.1", "plain.1"] {
+            crate::supervisor::obligations::open_obligation(
+                &pool,
+                "slack",
+                "D1",
+                ts,
+                Some("D1"),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        super::super::slack::with_test_api(base, "xoxb-test".into(), async {
+            let turn = ack_turn("busy.1");
+            settle_failure(&pool, &turn, &busy, "busy.1", &busy_result).await;
+            // The same owner turn failing again keeps its one notice.
+            settle_failure(&pool, &turn, &busy, "busy.1", &busy_result).await;
+            settle_failure(
+                &pool,
+                &ack_turn("plain.1"),
+                omo_client::TURN_START_ACK_TIMEOUT,
+                "plain.1",
+                &ack_timeout(),
+            )
+            .await;
+        })
+        .await;
+        let texts: Vec<String> = sqlx::query_scalar("SELECT text FROM chat_outbox ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        eprintln!("QA: queued owner notices: {texts:#?}");
+        assert_eq!(texts.len(), 2, "one notice per owner turn: {texts:?}");
+        assert!(texts[0].contains("메모리 정리(reflection)"), "{}", texts[0]);
+        assert_eq!(texts[0], undeliverable_notice(&busy));
+        assert_eq!(
+            texts[1],
+            undeliverable_notice(omo_client::TURN_START_ACK_TIMEOUT)
+        );
+        assert!(!texts[1].contains("reflection"), "{}", texts[1]);
+        assert_eq!(ack_notices(&pool).await.len(), 2);
+        let posted = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method == "chat.postMessage")
+            .count();
+        assert_eq!(posted, 0, "the notice goes through the outbox only");
+        let english = crate::locale::with(crate::locale::OwnerLocale::english_utc(), || {
+            undeliverable_notice(&busy)
+        });
+        eprintln!("QA: English owner notice: {english:?}");
+        assert!(english.contains("memory reflection run"), "{english}");
+        assert!(!english.contains("REFLECTION_BUSY"), "{english}");
     }
 
     #[tokio::test]
@@ -4127,7 +4225,6 @@ mod tests {
             reply_thread: Some("100.1".into()),
             status_ts: Some(ts.into()),
             text: "deploy it".into(),
-            background: false,
         }
     }
 
@@ -4341,7 +4438,7 @@ mod tests {
             .filter(|(method, _)| method == "chat.postMessage")
             .map(|(_, body)| body.clone())
             .collect();
-        println!("ambiguous: Slack chat.postMessage bodies: {cards:#?}");
+        eprintln!("ambiguous: Slack chat.postMessage bodies: {cards:#?}");
         assert_eq!(cards.len(), 1, "one notice per owner turn: {cards:?}");
         assert_eq!(cards[0]["text"], ambiguous_notice());
         let value = cards[0]["blocks"][1]["elements"][0]["value"]
@@ -4435,7 +4532,7 @@ mod tests {
             .filter(|(method, _)| method == "chat.update")
             .map(|(_, body)| body["text"].as_str().unwrap_or_default().to_owned())
             .collect();
-        println!("ambiguous: Slack chat.update texts after the presses: {updates:#?}");
+        eprintln!("ambiguous: Slack chat.update texts after the presses: {updates:#?}");
         assert_eq!(updates.len(), 2, "{updates:?}");
         assert!(updates[0].contains("<@UOWNER>"), "{updates:?}");
         assert_eq!(updates[1], super::super::turn_approval::stale_retry());
@@ -4493,10 +4590,10 @@ mod tests {
             .await
             .unwrap();
         let row = ladder_row(&pool, &turn, "500.1").await;
-        println!("QA happy: turn results {replies:?}");
-        println!("QA happy: Slack chat.postMessage texts {posts:#?}");
-        println!("QA happy: chat_outbox texts {outbox:#?}");
-        println!(
+        eprintln!("QA happy: turn results {replies:?}");
+        eprintln!("QA happy: Slack chat.postMessage texts {posts:#?}");
+        eprintln!("QA happy: chat_outbox texts {outbox:#?}");
+        eprintln!(
             "QA happy: owner_turn_attempts row {row:?}; resume delays {:?}",
             release_minutes(&pool, "500.1").await
         );
@@ -4545,9 +4642,9 @@ mod tests {
         let posts = posted_texts(&calls);
         let row = ladder_row(&pool, &turn, "600.1").await;
         let delays = release_minutes(&pool, "600.1").await;
-        println!("QA failure: turn results {replies:?}");
-        println!("QA failure: Slack chat.postMessage texts {posts:#?}");
-        println!("QA failure: owner_turn_attempts row {row:?}; resume delays {delays:?}");
+        eprintln!("QA failure: turn results {replies:?}");
+        eprintln!("QA failure: Slack chat.postMessage texts {posts:#?}");
+        eprintln!("QA failure: owner_turn_attempts row {row:?}; resume delays {delays:?}");
         assert!(replies.iter().all(Option::is_none), "{replies:?}");
         let notices: Vec<&String> = posts
             .iter()

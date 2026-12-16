@@ -54,6 +54,8 @@ pub async fn enqueue(
     .bind(now_rfc3339())
     .execute(pool)
     .await?;
+    // A lane event may change a project's digest.
+    crate::supervisor::assistant::nudge();
     Ok(result.last_insert_rowid())
 }
 

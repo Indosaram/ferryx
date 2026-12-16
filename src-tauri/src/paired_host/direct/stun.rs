@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::time::Duration;
 use thiserror::Error;
 use tokio::net::UdpSocket;
@@ -147,10 +147,23 @@ pub fn create_binding_request(transaction_id: [u8; 12]) -> [u8; 20] {
     packet
 }
 
+/// The IPv4-only parser the v1 path uses: an IPv6 mapped address is refused.
 pub fn parse_binding_response(
     buf: &[u8],
     expected_transaction_id: &[u8; 12],
 ) -> Result<SocketAddrV4, StunError> {
+    match parse_binding_response_addr(buf, expected_transaction_id)? {
+        SocketAddr::V4(addr) => Ok(addr),
+        SocketAddr::V6(_) => Err(StunError::NonIpv4Address),
+    }
+}
+
+/// Parses a binding success response for either address family (RFC 5389 XOR-MAPPED-ADDRESS,
+/// or the legacy MAPPED-ADDRESS). The first address attribute decides, as in the v1 parser.
+pub fn parse_binding_response_addr(
+    buf: &[u8],
+    expected_transaction_id: &[u8; 12],
+) -> Result<SocketAddr, StunError> {
     if buf.len() < 20 {
         return Err(StunError::InvalidPacket("packet shorter than 20 bytes"));
     }
@@ -192,33 +205,61 @@ pub fn parse_binding_response(
 
         if attr_type == STUN_ATTR_XOR_MAPPED_ADDRESS && attr_val.len() >= 8 {
             let family = attr_val[1];
+            let raw_port = u16::from_be_bytes([attr_val[2], attr_val[3]]);
+            let port = raw_port ^ STUN_MAGIC_COOKIE_UPPER_16;
+            if family == 0x02 && attr_val.len() >= 20 {
+                // IPv6: XOR with the magic cookie followed by the transaction id.
+                let mut key = [0u8; 16];
+                key[..4].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+                key[4..].copy_from_slice(expected_transaction_id);
+                let mut octets = [0u8; 16];
+                for (index, byte) in octets.iter_mut().enumerate() {
+                    *byte = attr_val[4 + index] ^ key[index];
+                }
+                return Ok(SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::from(octets),
+                    port,
+                    0,
+                    0,
+                )));
+            }
             if family != 0x01 {
                 return Err(StunError::NonIpv4Address);
             }
-            let raw_port = u16::from_be_bytes([attr_val[2], attr_val[3]]);
-            let port = raw_port ^ STUN_MAGIC_COOKIE_UPPER_16;
 
             let raw_ip = u32::from_be_bytes([attr_val[4], attr_val[5], attr_val[6], attr_val[7]]);
             let ip = Ipv4Addr::from(raw_ip ^ STUN_MAGIC_COOKIE);
 
-            return Ok(SocketAddrV4::new(ip, port));
+            return Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)));
         }
 
         if attr_type == STUN_ATTR_MAPPED_ADDRESS && attr_val.len() >= 8 {
             let family = attr_val[1];
+            let port = u16::from_be_bytes([attr_val[2], attr_val[3]]);
+            if family == 0x02 && attr_val.len() >= 20 {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&attr_val[4..20]);
+                return Ok(SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::from(octets),
+                    port,
+                    0,
+                    0,
+                )));
+            }
             if family != 0x01 {
                 return Err(StunError::NonIpv4Address);
             }
-            let port = u16::from_be_bytes([attr_val[2], attr_val[3]]);
             let ip = Ipv4Addr::new(attr_val[4], attr_val[5], attr_val[6], attr_val[7]);
-            return Ok(SocketAddrV4::new(ip, port));
+            return Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)));
         }
     }
 
     Err(StunError::AddressNotFound)
 }
 
-fn is_transient_recv_error(err: &std::io::Error) -> bool {
+/// Receive errors a UDP socket survives: an ICMP unreachable reported on a later `recv_from`
+/// (Windows), an interrupted call, or a spurious wakeup.
+pub fn is_transient_recv_error(err: &std::io::Error) -> bool {
     matches!(
         err.kind(),
         std::io::ErrorKind::ConnectionReset
@@ -228,13 +269,37 @@ fn is_transient_recv_error(err: &std::io::Error) -> bool {
     )
 }
 
+/// IPv4 server-reflexive address of `socket` (the v1 path; IPv6 servers are skipped).
 pub async fn discover_public_endpoint(
     socket: &UdpSocket,
     stun_servers: &[SocketAddr],
 ) -> Result<SocketAddrV4, StunError> {
+    match discover_mapped(socket, stun_servers, false).await? {
+        SocketAddr::V4(addr) => Ok(addr),
+        SocketAddr::V6(_) => Err(StunError::NonIpv4Address),
+    }
+}
+
+/// IPv6 server-reflexive address of an IPv6 `socket` (v2 candidates); IPv4 servers are skipped.
+pub async fn discover_public_endpoint_v6(
+    socket: &UdpSocket,
+    stun_servers: &[SocketAddr],
+) -> Result<SocketAddrV6, StunError> {
+    match discover_mapped(socket, stun_servers, true).await? {
+        SocketAddr::V6(addr) => Ok(addr),
+        SocketAddr::V4(_) => Err(StunError::AddressNotFound),
+    }
+}
+
+/// First mapped address of the family `v6` any server in `stun_servers` reports for `socket`.
+async fn discover_mapped(
+    socket: &UdpSocket,
+    stun_servers: &[SocketAddr],
+    v6: bool,
+) -> Result<SocketAddr, StunError> {
     let mut pending = HashMap::new();
     for &server_addr in stun_servers {
-        if !server_addr.is_ipv4() || pending.contains_key(&server_addr) {
+        if server_addr.is_ipv6() != v6 || pending.contains_key(&server_addr) {
             continue;
         }
 
@@ -275,7 +340,15 @@ pub async fn discover_public_endpoint(
         match tokio::time::timeout_at(deadline, socket.recv_from(&mut recv_buf)).await {
             Ok(Ok((len, from))) => {
                 if let Some(tx_id) = pending.get(&from) {
-                    match parse_binding_response(&recv_buf[..len], tx_id) {
+                    let parsed =
+                        parse_binding_response_addr(&recv_buf[..len], tx_id).and_then(|addr| {
+                            if addr.is_ipv6() == v6 {
+                                Ok(addr)
+                            } else {
+                                Err(StunError::NonIpv4Address)
+                            }
+                        });
+                    match parsed {
                         Ok(addr) => {
                             tracing::trace!(%from, mapped = %addr, "STUN answer");
                             return Ok(addr);

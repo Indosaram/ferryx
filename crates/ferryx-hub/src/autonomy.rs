@@ -322,6 +322,11 @@ impl ActionLoop {
             let parsed = effect.parse::<Effect>().unwrap_or(class.effect);
             let yolo_on = crate::ledger::yolo(&self.pool, &session_key).await?;
             let listed = crate::ledger::is_allowed(&self.pool, &signature).await?;
+            let destructive = crate::security::destructive_or_external(
+                Some(parsed),
+                command.as_deref().unwrap_or(&summary),
+            )
+            .is_some();
             if !may_execute(
                 state.as_str(),
                 parsed,
@@ -329,6 +334,7 @@ impl ActionLoop {
                 ledger_on,
                 listed,
                 yolo_on,
+                destructive,
             ) {
                 continue;
             }
@@ -454,7 +460,12 @@ fn may_execute(
     ledger_on: bool,
     allowlisted: bool,
     yolo_on: bool,
+    destructive: bool,
 ) -> bool {
+    // A destructive or external action runs only on the owner's own approval of it.
+    if destructive {
+        return state == "approved";
+    }
     if state == "approved" || allowlisted {
         return true;
     }
@@ -743,12 +754,16 @@ impl Readback {
 }
 
 /// `verified` sticks only when `{program} cal get {external_id}` prints the item key.
+/// `told_owner` says the outcome claims the owner was told about an inbox item (for example
+/// "surfaced to owner"); whatever the status, that claim is refused until the item's owner
+/// alert is delivered (sent by the report gate and taken by the transport).
 pub async fn record_outcome(
     pool: &SqlitePool,
     item_key: &str,
     status: &str,
     external_id: Option<&str>,
     detail: Option<&str>,
+    told_owner: bool,
     readback: &Readback,
 ) -> Result<()> {
     if !matches!(status, "executed" | "verified" | "failed") {
@@ -771,18 +786,28 @@ pub async fn record_outcome(
             "{item_key} is already verified and cannot be overwritten with {status}"
         )));
     }
-    if status == "executed" && external_id.is_none() {
+    if let Some(item_id) = item_key.strip_prefix("inbox:") {
+        if told_owner && !crate::owner_alert::delivered(pool, item_id).await? {
+            return Err(HubError::message(format!(
+                "the gateway has no delivered owner alert for `{item_key}` yet, so this outcome would claim the owner was told when he was not"
+            )));
+        }
+    }
+    if status == "executed" {
         if let Some(item_id) = item_key.strip_prefix("inbox:") {
             let kind: Option<String> =
                 sqlx::query_scalar("SELECT kind FROM action_loop_outcomes WHERE item_key = ?")
                     .bind(item_key)
                     .fetch_optional(pool)
                     .await?;
-            if kind.as_deref() == Some("inbox_owner")
+            // An owner item closed without an external action claims the owner was told.
+            let owner_item = matches!(kind.as_deref(), Some("inbox_owner" | "inbox_urgent"));
+            if owner_item
+                && external_id.is_none()
                 && !crate::owner_alert::delivered(pool, item_id).await?
             {
                 return Err(HubError::message(format!(
-                    "`{item_key}` needs the owner and the gateway has no delivered owner alert for it yet, so `executed` would claim he was told when he was not"
+                    "the gateway has no delivered owner alert for `{item_key}` yet, so this `executed` would claim the owner was told when he was not"
                 )));
             }
         }
@@ -836,6 +861,28 @@ pub async fn record_outcome(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn destructive_proposals_run_only_on_the_owners_approval() {
+        // (state, effect, ledger on, allowlisted, yolo, destructive, runs): allowlisted, yolo
+        // and auto_allowed never run a destructive action; other actions are unchanged.
+        let send = Effect::ExternalSend;
+        let unknown = Effect::Unknown;
+        let local = Effect::WriteLocal;
+        let cases = [
+            ("auto_allowed", send, true, false, false, true, false),
+            ("auto_allowed", unknown, false, false, false, true, false),
+            ("pending", send, true, true, false, true, false),
+            ("pending", send, true, false, true, true, false),
+            ("approved", send, true, false, false, true, true),
+            ("pending", local, true, false, true, false, true),
+            ("pending", unknown, true, true, false, false, true),
+        ];
+        for (state, effect, ledger_on, listed, yolo, destructive, runs) in cases {
+            let decided = may_execute(state, effect, false, ledger_on, listed, yolo, destructive);
+            assert_eq!(decided, runs, "{state} {effect} {listed} {yolo}");
+        }
+    }
 
     #[test]
     fn the_two_flags_default_off() {
@@ -979,6 +1026,7 @@ mod tests {
             "verified",
             Some("evt"),
             None,
+            false,
             &Readback {
                 program: "false".into(),
             },
@@ -1006,6 +1054,7 @@ mod tests {
             "verified",
             Some("inbox:i9"),
             None,
+            false,
             &Readback {
                 program: script.to_string_lossy().into_owned(),
             },
@@ -1123,6 +1172,7 @@ mod tests {
             "executed",
             None,
             Some("surfaced"),
+            true,
             &Readback::from_env(),
         )
         .await
@@ -1142,6 +1192,7 @@ mod tests {
             "executed",
             None,
             Some("surfaced"),
+            true,
             &Readback::from_env(),
         )
         .await

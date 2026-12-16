@@ -47,13 +47,15 @@ fn is_loopback_api(value: &str) -> bool {
     !host.contains('@') && matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-/// Every Slack, Discord and Telegram transport checks its URL here before it sends. Under
-/// `cfg(test)` a live platform host (or a subdomain of one) is refused with `live endpoint in
-/// test`, so no test can post with a token the machine happens to hold; release builds never
-/// refuse. Only the host is named in the error: a Telegram URL carries the token in its path.
+/// Every Slack, Discord and Telegram transport, and the thread-context reply fetch that hub-voice
+/// also builds, checks its URL here before it sends. Under `cfg(test)` a live platform host (or a
+/// subdomain of one) is refused with `live endpoint in test`, so no test can post with a token the
+/// machine happens to hold; release builds never refuse. Only the host is named in the error: a
+/// Telegram URL carries the token in its path.
 #[cfg(any(
     feature = "hub-slack",
     feature = "hub-discord",
+    feature = "hub-voice",
     feature = "hub-telegram",
 ))]
 pub(crate) fn refuse_live_endpoint(url: &str) -> Result<()> {
@@ -877,6 +879,8 @@ async fn post_message_posted(
     if bot_token().is_none() {
         return Ok(None);
     }
+    // The voice reply and table images are rendered from this text too, not only the post.
+    let text = &crate::outbound_redact::redact(text);
     let (text, tables) = if blocks.is_none() {
         crate::table_image::transform_markdown_tables(text)
     } else {
@@ -892,6 +896,12 @@ async fn post_message_posted(
     let Some(response) = slack_call("chat.postMessage", body).await? else {
         return Ok(None);
     };
+    if crate::outbound_rate::was_held(&response) {
+        return Ok(Some(super::reply::PostedMessage {
+            channel: session.channel_id.clone(),
+            ts: None,
+        }));
+    }
     let _ = attach_voice_reply(
         &session.channel_id,
         session.thread_id.as_deref(),
@@ -1326,6 +1336,9 @@ async fn slack_call_checked(
     let Some(token) = bot_token() else {
         return Ok(None);
     };
+    if crate::outbound_rate::hold_slack_post(method, &body).await {
+        return Ok(Some(crate::outbound_rate::held_response(&body)));
+    }
     let base = api_base();
     refuse_live_endpoint(&base).map_err(CallFailure::Definite)?;
     let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15));
@@ -1442,6 +1455,7 @@ pub async fn post_chunk(
 pub async fn finish_outbox_post(session: &super::session::SessionKey, text: &str, tables: bool) {
     #[cfg(feature = "hub-slack")]
     {
+        let text = &crate::outbound_redact::redact(text);
         let (text, rendered) = if tables {
             crate::table_image::transform_markdown_tables(text)
         } else {
@@ -1467,8 +1481,20 @@ pub async fn deliver_omo(channel: &str, thread: Option<&str>, text: &str) -> Res
 
 /// omo-gateway's Slack send (`egress::send`): tables become images first, then each
 /// `mrkdwn::render` chunk is posted as is, and the table images follow in the thread.
+/// Every caller answers an owner message, so the outbound rate cap never holds it; `true`
+/// only when a chunk really reached Slack.
 #[cfg(feature = "hub-slack")]
 pub async fn deliver_omo(channel: &str, thread: Option<&str>, text: &str) -> Result<bool> {
+    crate::outbound_rate::keep(deliver_omo_chunks(channel, thread, text)).await
+}
+
+/// [`deliver_omo`] without its exemption from the rate cap: `false` when every chunk was held.
+#[cfg(feature = "hub-slack")]
+pub(crate) async fn deliver_omo_chunks(
+    channel: &str,
+    thread: Option<&str>,
+    text: &str,
+) -> Result<bool> {
     if bot_token().is_none() {
         return Ok(false);
     }
@@ -1479,20 +1505,23 @@ pub async fn deliver_omo(channel: &str, thread: Option<&str>, text: &str) -> Res
         thread.map(str::to_owned),
         "cron",
     );
-    let (text, tables) = crate::table_image::transform_markdown_tables(text);
-    let mut posted = false;
+    let (text, tables) =
+        crate::table_image::transform_markdown_tables(&crate::outbound_redact::redact(text));
+    let mut sent = false;
     for chunk in super::mrkdwn::render(&text) {
         let mut body = json!({ "channel": channel, "text": chunk });
         if let Some(thread) = thread {
             body["thread_ts"] = json!(thread);
         }
-        posted |= slack_method("chat.postMessage", body).await?;
+        if let Some(response) = slack_call("chat.postMessage", body).await? {
+            sent |= !crate::outbound_rate::was_held(&response);
+        }
     }
-    if posted {
+    if sent {
         let _ = attach_voice_reply(channel, thread, thread, &text).await;
         upload_tables(&session, &tables).await?;
     }
-    Ok(posted)
+    Ok(sent)
 }
 
 /// Posts one cron or lane delivery into a Slack channel or thread.
@@ -3638,6 +3667,7 @@ mod tests {
     #[cfg(any(
         feature = "hub-slack",
         feature = "hub-discord",
+        feature = "hub-voice",
         feature = "hub-telegram",
     ))]
     #[test]

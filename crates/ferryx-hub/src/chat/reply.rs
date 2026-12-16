@@ -394,6 +394,8 @@ async fn post_slack_chunks(
             let Some(text) = crate::report_gate::prepare_delivery(pool, id).await? else {
                 return Ok(None);
             };
+            // The chunks are stored and replayed as is, so they are cut from the masked text.
+            let text = crate::outbound_redact::redact(&text);
             let mut chunks = if telegram {
                 super::telegram::split_message(&text)
             } else if blocks.is_some() {

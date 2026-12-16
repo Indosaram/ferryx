@@ -690,10 +690,23 @@ fn narration_markers() -> (&'static NarrationMarkers, &'static Regex) {
     )
 }
 
+/// Openings of the 11-15 English narration posts (apostrophe normalized, lowercase). They are
+/// narration at any length and even when the line goes on to ask the owner something.
+const NARRATION_OPENINGS: [&str; 4] = [
+    "i'll run the command exactly",
+    "i'll run the requested",
+    "i'll start the requested",
+    "the terminal screen",
+];
+
 /// Progress narration, tool chatter, raw logs, or a body mostly not in the owner's language.
 pub fn is_leak(body: &str) -> bool {
     let body = body.trim();
+    let opening = body.to_lowercase().replace('\u{2019}', "'");
     if TOOL_NAMES.iter().any(|name| body.contains(name))
+        || NARRATION_OPENINGS
+            .iter()
+            .any(|marker| opening.starts_with(marker))
         || stack_trace().is_match(body)
         || raw_log_prefix().is_match(body)
         || [&KOREAN_NARRATION, &ENGLISH_NARRATION]
@@ -1574,7 +1587,7 @@ pub(crate) async fn prepare_delivery_with(
             tx.commit().await?;
             return Ok(None);
         }
-        text = digest_text_of(&day, &lines);
+        text = crate::outbound_redact::redact(&digest_text_of(&day, &lines));
         sqlx::query("UPDATE chat_outbox SET text = ? WHERE id = ?")
             .bind(&text)
             .bind(id)
@@ -2003,6 +2016,54 @@ mod tests {
             queue(&pool, &dm, &nothing, false).await.unwrap().0,
             Decision::Internal
         );
+    }
+
+    #[test]
+    fn is_leak_catches_the_11_15_narration_samples() {
+        use crate::locale::{with, OwnerLocale};
+        let long_tail = " Could you confirm the output looks right once it finishes? ".repeat(4);
+        with(OwnerLocale::english_utc(), || {
+            for opening in [
+                "I’ll run the command exactly as written",
+                "I'll run the command exactly as written",
+                "I’ll run the requested build now",
+                "I'll run the requested build now",
+                "I’ll start the requested lane",
+                "I'll start the requested lane",
+                "The terminal screen shows the prompt",
+            ] {
+                let body = format!("{opening}.{long_tail}");
+                assert!(is_leak(&body), "{body}");
+            }
+            assert!(!is_leak("The deploy finished and the site is live."));
+            assert!(!is_leak("Next week the invoice is due."));
+        });
+    }
+
+    /// Regression guard for the 11-15 flood (478 English narration posts): an unsolicited report
+    /// that opens like those lines is kept internal by the gate for a Korean and an English
+    /// owner alike, even at full length and when it ends with a question.
+    #[test]
+    fn the_11_15_narration_samples_are_held_internal_by_the_gate() {
+        use crate::locale::{with, OwnerLocale};
+        let samples = [
+            "I’ll run the command exactly as you wrote it and report back. Could you confirm the output once it finishes?",
+            "I'll run the requested build on the remote host now and share the log when it finishes.",
+            "I’ll start the requested lane in the worktree and watch it until the tests pass.",
+            "The terminal screen shows the prompt is waiting; I will keep watching the pane for you.",
+        ];
+        let check = || {
+            for body in samples {
+                assert!(is_leak(body), "{body}");
+                assert_eq!(
+                    decide(&action("t", body), None, None, false),
+                    Decision::Internal,
+                    "{body}"
+                );
+            }
+        };
+        check();
+        with(OwnerLocale::english_utc(), check);
     }
 
     #[test]

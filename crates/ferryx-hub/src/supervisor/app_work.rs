@@ -324,8 +324,18 @@ impl WorkToolHandler for AppWorkTools {
                     }
                     None => None,
                 };
-                if let Some((draft, selected)) = answered {
+                if let Some(super::questions::Answered {
+                    draft,
+                    selected,
+                    by_typo,
+                }) = answered
+                {
                     work = draft.work;
+                    let typo_project = if by_typo && draft.missing == "project" {
+                        Some(selected.clone())
+                    } else {
+                        None
+                    };
                     match draft.missing.as_str() {
                         "project" => {
                             work.project_id = Some(selected.clone());
@@ -344,10 +354,17 @@ impl WorkToolHandler for AppWorkTools {
                             ))
                         }
                     }
-                    let outcome = self
+                    let mut outcome = self
                         .admit(&actor, &work, request.engine_corrects)
                         .await
                         .map_err(|error| refused(&error))?;
+                    // A typo the hub read as a project name is named in the reply.
+                    if let Some(project_id) = &typo_project {
+                        let named = announce_inferred(&self.pool, project_id, &mut outcome);
+                        if let Err(error) = named.await {
+                            tracing::warn!(%error, "the typo-matched project was not named in the reply");
+                        }
+                    }
                     turns.push_outcome(turn, &outcome);
                     return serde_json::to_value(outcome).map_err(|error| {
                         WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
@@ -400,7 +417,7 @@ impl WorkToolHandler for AppWorkTools {
                         WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
                     });
                 }
-                let work = match resolve_for_turn(
+                let (mut work, inferred) = match resolve_for_turn(
                     &self.pool,
                     turns,
                     &self.channel,
@@ -412,10 +429,40 @@ impl WorkToolHandler for AppWorkTools {
                 )
                 .await
                 {
-                    Ok(work) => work,
+                    Ok(resolved) => resolved,
                     Err(error) => return Err(refused(&error)),
                 };
-                let outcome = self.admit(&actor, &work, request.engine_corrects).await;
+                let confirm = if inferred {
+                    inferred_needs_confirmation(&actor.source_body, &work)
+                } else {
+                    None
+                };
+                // The project the owner confirms first: option 1 of the question it asks.
+                let mut confirming = None;
+                let outcome = match (confirm, work.project_id.clone()) {
+                    // A destructive or external request waits for the owner to confirm the
+                    // project the hub chose; nothing is admitted yet.
+                    (Some(why), Some(project_id)) => {
+                        work.project_id = None;
+                        work.host_id = None;
+                        let outcome = confirm_inferred(&self.pool, &project_id, why).await;
+                        confirming = Some(project_id);
+                        outcome
+                    }
+                    _ => {
+                        let mut outcome = self.admit(&actor, &work, request.engine_corrects).await;
+                        if let (true, Ok(admitted), Some(project_id)) =
+                            (inferred, outcome.as_mut(), work.project_id.as_deref())
+                        {
+                            if let Err(error) =
+                                announce_inferred(&self.pool, project_id, admitted).await
+                            {
+                                tracing::warn!(%error, "the inferred project was not named in the reply");
+                            }
+                        }
+                        outcome
+                    }
+                };
                 let outcome = match outcome {
                     // Only the owner can answer a question; a hub event's choice stays open.
                     Ok(SubmitOutcome::NeedsChoice { missing, detail })
@@ -446,6 +493,14 @@ impl WorkToolHandler for AppWorkTools {
                                 .await
                         }
                         .map_err(|error| refused(&error))?;
+                        let options = match &confirming {
+                            Some(project_id) => {
+                                confirmation_options(&self.pool, project_id, options)
+                                    .await
+                                    .map_err(|error| refused(&error))?
+                            }
+                            None => options,
+                        };
                         sqlx::query("UPDATE supervisor_questions SET status = 'superseded' WHERE owner_principal = ? AND adapter = ? AND conversation_id = ? AND status = 'open'")
                             .bind(&owner)
                             .bind(self.channel.adapter.as_str())
@@ -471,6 +526,12 @@ impl WorkToolHandler for AppWorkTools {
                         )
                         .await
                         .map_err(|error| refused(&error))?;
+                        let question = match &confirming {
+                            Some(_) => {
+                                recommend_inferred(&self.pool, &owner, &question_id, question).await
+                            }
+                            None => question,
+                        };
                         SubmitOutcome::NeedsChoice {
                             missing,
                             detail: format!("{detail}\n{question}\nAnswer with question id {question_id} and an option number or name."),
@@ -532,6 +593,11 @@ impl WorkToolHandler for AppWorkTools {
                 // above.
                 let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
                 crate::secretary::handle_installed(&self.pool, &actor, call).await
+            }
+            WorkToolCall::Directive { text, effect } => {
+                // A setting is the owner's to change: his own live turn only.
+                turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
+                crate::owner_directives::apply_work_directive(&self.pool, &text, effect).await
             }
             WorkToolCall::Status { goal_id: None } => {
                 // This turn's own outcomes: not a statement about earlier work.

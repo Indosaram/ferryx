@@ -40,7 +40,7 @@ async fn make_mux_pair() -> (Arc<RelayMuxClient>, tokio::task::JoinHandle<()>) {
     let server_task = tokio::spawn({
         let machine = machine.clone();
         async move {
-            let SessionTransport::Attached(secure) =
+            let SessionTransport::Attached { secure, .. } =
                 establish_session(server_io, true, Some(&machine), "m1", "s1", "1", |_| true)
                     .await
                     .unwrap()
@@ -165,10 +165,11 @@ async fn unsupported_host_caches_legacy_fallback_without_redialing() {
         tokio::spawn({
             let machine = machine.clone();
             async move {
-                let SessionTransport::Attached(mut srv) =
-                    establish_session(server_io, true, Some(&machine), "m1", "s1", "1", |_| true)
-                        .await
-                        .unwrap()
+                let SessionTransport::Attached {
+                    secure: mut srv, ..
+                } = establish_session(server_io, true, Some(&machine), "m1", "s1", "1", |_| true)
+                    .await
+                    .unwrap()
                 else {
                     return;
                 };

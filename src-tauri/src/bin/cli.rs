@@ -235,7 +235,20 @@ fn main() -> std::process::ExitCode {
         } else if let Some(parsed) = ferryx_lib::cli::parse_browser_adapter_cli(&args) {
             parsed.and_then(ferryx_lib::cli::run_browser_adapter_cli)
         } else {
-            parse_browser_cli(&args).and_then(run_browser_cli)
+            match parse_browser_cli(&args) {
+                // A daemon-owned headless tab is served by the daemon, not the desktop app's
+                // browser socket, so it answers while no desktop app runs.
+                Ok(command) if ferryx_lib::cli::is_headless_browser_command(&command) => {
+                    match ferryx_lib::cli::run_browser_cli_on_daemon(command) {
+                        Ok(()) => return std::process::ExitCode::SUCCESS,
+                        Err(refusal) => {
+                            ferryx_lib::cli::print_browser_cli_error(refusal.code, refusal.message);
+                            std::process::exit(ferryx_lib::cli::host_ref::EXIT_REFUSED);
+                        }
+                    }
+                }
+                parsed => parsed.and_then(run_browser_cli),
+            }
         };
         match outcome {
             Ok(()) => return std::process::ExitCode::SUCCESS,

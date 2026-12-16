@@ -1,14 +1,14 @@
 use crate::paired_host::direct::{
-    bridge_quic_connection_to_tcp_with_registry, create_quic_endpoint, discover_public_endpoint,
-    execute_nonce_punch, spawn_datagram_reader, BridgeError, DatagramMux, DirectConnectionOffer,
-    EphemeralCert, LoopbackPeerRegistry,
+    bridge_quic_connection_to_tcp_with_registry, discover_public_endpoint, punch_and_handshake,
+    spawn_datagram_reader, BridgeError, DatagramMux, DirectConnectionOffer, EphemeralCert,
+    HandshakePlan, HandshakeSide, LoopbackPeerRegistry,
 };
+use crate::paired_host::direct_wire::DirectOfferV2;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
 
 pub(super) async fn discover(socket: &UdpSocket, servers: &[String]) -> Option<SocketAddrV4> {
     let mut resolved = Vec::new();
@@ -38,65 +38,78 @@ impl Drop for AbortOnDropUnit {
     }
 }
 
+/// The signed part of the initiator's offer the host punches and pins against.
+pub(super) struct PeerOffer {
+    /// v1: the one published IPv4 endpoint; v2: every signed candidate (D1.2).
+    pub candidates: Vec<SocketAddr>,
+    pub cert_der: Vec<u8>,
+    pub punch_nonce: [u8; 32],
+}
+
+impl From<DirectConnectionOffer> for PeerOffer {
+    fn from(offer: DirectConnectionOffer) -> Self {
+        Self {
+            candidates: vec![SocketAddr::V4(offer.public_endpoint)],
+            cert_der: offer.cert_der,
+            punch_nonce: offer.punch_nonce,
+        }
+    }
+}
+
+impl From<DirectOfferV2> for PeerOffer {
+    fn from(offer: DirectOfferV2) -> Self {
+        Self {
+            candidates: offer.candidates,
+            cert_der: offer.cert_der,
+            punch_nonce: offer.punch_nonce,
+        }
+    }
+}
+
 pub(super) struct HostJob {
-    pub socket: UdpSocket,
+    /// One socket per published address family (v1: the IPv4 socket only).
+    pub sockets: Vec<UdpSocket>,
     pub cert: EphemeralCert,
     pub local_nonce: [u8; 32],
-    pub offer: DirectConnectionOffer,
+    pub peer: PeerOffer,
     pub gateway: SocketAddr,
     pub deadline: Duration,
     pub cancellation: Option<tokio::sync::broadcast::Receiver<()>>,
     /// Where bridged loopback connections publish their direct datagram peer; `None` disables.
     pub datagram_peers: Option<Arc<LoopbackPeerRegistry>>,
+    /// Secondary bound on a v2 session (D1.8); `None` keeps v1 sessions unbounded as before.
+    pub lifetime: Option<Duration>,
 }
 
 impl HostJob {
     pub async fn run(mut self) {
-        let started = Instant::now();
-        let peer = self.offer.public_endpoint;
-        if let Err(error) = execute_nonce_punch(
-            &self.socket,
-            peer,
-            self.local_nonce,
-            self.offer.punch_nonce,
-            self.deadline,
-        )
-        .await
-        {
-            tracing::debug!("direct host punch failed; client stays on relay: {error}");
-            return;
-        }
-        let std_socket = match self.socket.into_std() {
-            Ok(socket) => socket,
-            Err(error) => {
-                tracing::debug!("direct host socket handoff failed: {error}");
+        let sockets = std::mem::take(&mut self.sockets);
+        // The first pinned handshake from ANY signed peer candidate wins (D1.2); with one v1
+        // candidate this is the old single-address punch and accept.
+        let handshake = punch_and_handshake(
+            sockets,
+            &self.peer.candidates,
+            HandshakePlan {
+                cert: &self.cert,
+                peer_cert_der: &self.peer.cert_der,
+                local_nonce: self.local_nonce,
+                peer_nonce: self.peer.punch_nonce,
+                punch_budget: self.deadline,
+                side: HandshakeSide::Server,
+            },
+        );
+        let (connection, endpoint) = match tokio::time::timeout(self.deadline, handshake).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    "direct host punch or QUIC accept failed; client stays on relay: {error}"
+                );
                 return;
             }
-        };
-        let endpoint =
-            match create_quic_endpoint(std_socket, &self.cert, &self.offer.cert_der, true) {
-                Ok(endpoint) => endpoint,
-                Err(error) => {
-                    tracing::debug!("direct host QUIC endpoint failed: {error}");
-                    return;
-                }
-            };
-        let remaining = self.deadline.saturating_sub(started.elapsed());
-        let connection = tokio::time::timeout(remaining, async {
-            loop {
-                let incoming = endpoint.accept().await?;
-                if incoming.remote_address() != SocketAddr::V4(peer) {
-                    incoming.refuse();
-                    continue;
-                }
-                return incoming.await.ok();
+            Err(_) => {
+                tracing::debug!("direct host QUIC accept timed out");
+                return;
             }
-        })
-        .await;
-        let Ok(Some(connection)) = connection else {
-            tracing::debug!("direct host QUIC accept timed out or failed");
-            endpoint.close(0u32.into(), b"accept failed");
-            return;
         };
         let mux = DatagramMux::new();
         let _dgram_reader =
@@ -107,23 +120,32 @@ impl HostJob {
             self.gateway,
             registry,
         ));
-        match self.cancellation.as_mut() {
-            Some(cancel_rx) => {
-                tokio::select! {
-                    res = &mut bridge.0 => {
-                        if let Ok(Err(error)) = res {
-                            tracing::debug!("direct host bridge ended: {error}");
-                        }
-                    }
-                    _ = cancel_rx.recv() => {
-                        tracing::debug!("direct host bridge cancelled by lease revocation");
-                    }
-                }
+        let lifetime = self.lifetime;
+        let session_cap = async move {
+            match lifetime {
+                Some(limit) => tokio::time::sleep(limit).await,
+                None => std::future::pending::<()>().await,
             }
-            None => {
-                if let Ok(Err(error)) = (&mut bridge.0).await {
+        };
+        let cancelled = async {
+            match self.cancellation.as_mut() {
+                Some(cancel_rx) => {
+                    let _ = cancel_rx.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            res = &mut bridge.0 => {
+                if let Ok(Err(error)) = res {
                     tracing::debug!("direct host bridge ended: {error}");
                 }
+            }
+            _ = cancelled => {
+                tracing::debug!("direct host bridge cancelled by lease revocation");
+            }
+            _ = session_cap => {
+                tracing::debug!("direct host session reached its lifetime cap");
             }
         }
         endpoint.close(0u32.into(), b"bridge closed");
@@ -133,7 +155,9 @@ impl HostJob {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::paired_host::direct::{generate_ephemeral_cert, DirectRole};
+    use crate::paired_host::direct::{
+        create_quic_endpoint, execute_nonce_punch, generate_ephemeral_cert, DirectRole,
+    };
     use ed25519_dalek::SigningKey;
     use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
@@ -263,14 +287,15 @@ mod tests {
             let mut registry_len = datagram_peers.subscribe_len();
 
             let host_job = HostJob {
-                socket: host_sock,
+                sockets: vec![host_sock],
                 cert: host_cert,
                 local_nonce: host_nonce,
-                offer: offer.clone(),
+                peer: offer.clone().into(),
                 gateway: echo_addr,
                 deadline: Duration::from_secs(5),
                 cancellation: Some(cancel_rx),
                 datagram_peers: Some(Arc::clone(&datagram_peers)),
+                lifetime: None,
             };
 
             let mut host_job_task = TaskGuard::new(tokio::spawn(host_job.run()));
@@ -419,14 +444,15 @@ mod tests {
             );
 
             let host_job2 = HostJob {
-                socket: host_sock2,
+                sockets: vec![host_sock2],
                 cert: host_cert2,
                 local_nonce: host_nonce2,
-                offer: offer2,
+                peer: offer2.into(),
                 gateway: echo_addr,
                 deadline: Duration::from_secs(5),
                 cancellation: None,
                 datagram_peers: None,
+                lifetime: None,
             };
 
             let mut host_job_task2 = TaskGuard::new(tokio::spawn(host_job2.run()));
@@ -743,14 +769,15 @@ mod tests {
                 &non_account_client_signing_key,
             );
             let non_account_host_job = HostJob {
-                socket: non_account_host_sock,
+                sockets: vec![non_account_host_sock],
                 cert: non_account_host_cert,
                 local_nonce: non_account_host_nonce,
-                offer: non_account_offer,
+                peer: non_account_offer.into(),
                 gateway: echo_addr,
                 deadline: Duration::from_secs(5),
                 cancellation: None, // No account cancellation watch wired
                 datagram_peers: None,
+                lifetime: None,
             };
             let mut non_account_host_job_task =
                 TaskGuard::new(tokio::spawn(non_account_host_job.run()));
@@ -856,14 +883,15 @@ mod tests {
             );
 
             let host_job = HostJob {
-                socket: host_sock,
+                sockets: vec![host_sock],
                 cert: host_cert,
                 local_nonce: host_nonce,
-                offer: offer.clone(),
+                peer: offer.clone().into(),
                 gateway: echo_addr,
                 deadline: Duration::from_secs(5),
                 cancellation: Some(cancel_tx.subscribe()),
                 datagram_peers: None,
+                lifetime: None,
             };
 
             let mut host_job_task = TaskGuard::new(tokio::spawn(host_job.run()));
@@ -1128,14 +1156,15 @@ mod tests {
             );
 
             let host_job2 = HostJob {
-                socket: host_sock2,
+                sockets: vec![host_sock2],
                 cert: host_cert2,
                 local_nonce: host_nonce2,
-                offer: offer2.clone(),
+                peer: offer2.clone().into(),
                 gateway: echo_addr,
                 deadline: Duration::from_secs(5),
                 cancellation: Some(cancel_tx.subscribe()),
                 datagram_peers: None,
+                lifetime: None,
             };
 
             let mut host_job_task2 = TaskGuard::new(tokio::spawn(host_job2.run()));
@@ -1219,5 +1248,178 @@ mod tests {
         })
         .await
         .expect("test completed within global bound");
+    }
+
+    struct V2Pair {
+        client: quinn::Connection,
+        client_endpoint: quinn::Endpoint,
+        host_task: TaskGuard<()>,
+        host_addr: SocketAddr,
+        _decoys: (UdpSocket, UdpSocket),
+    }
+
+    /// One v2 host job and one v2 client in this process. Each side also publishes a
+    /// server-reflexive decoy that swallows every packet (as a NAT that drops unsolicited UDP
+    /// does), so the pair connects only through the direct (LAN) candidate.
+    async fn start_v2_pair(
+        ip: std::net::IpAddr,
+        gateway: SocketAddr,
+        cancellation: Option<broadcast::Receiver<()>>,
+        lifetime: Option<Duration>,
+    ) -> std::io::Result<V2Pair> {
+        let host_sock = UdpSocket::bind((ip, 0)).await?;
+        let client_sock = UdpSocket::bind((ip, 0)).await?;
+        let host_decoy = UdpSocket::bind((ip, 0)).await?;
+        let client_decoy = UdpSocket::bind((ip, 0)).await?;
+        let host_addr = host_sock.local_addr()?;
+        let host_candidates = vec![host_decoy.local_addr()?, host_addr];
+        let client_candidates = vec![client_decoy.local_addr()?, client_sock.local_addr()?];
+        let host_cert = generate_ephemeral_cert().expect("host cert");
+        let host_cert_der = host_cert.cert_der.clone();
+        let client_cert = generate_ephemeral_cert().expect("client cert");
+        let job = HostJob {
+            sockets: vec![host_sock],
+            cert: host_cert,
+            local_nonce: [11; 32],
+            peer: PeerOffer {
+                candidates: client_candidates,
+                cert_der: client_cert.cert_der.clone(),
+                punch_nonce: [22; 32],
+            },
+            gateway,
+            deadline: Duration::from_secs(5),
+            cancellation,
+            datagram_peers: None,
+            lifetime,
+        };
+        let host_task = TaskGuard::new(tokio::spawn(job.run()));
+        let (client, client_endpoint) = punch_and_handshake(
+            vec![client_sock],
+            &host_candidates,
+            HandshakePlan {
+                cert: &client_cert,
+                peer_cert_der: &host_cert_der,
+                local_nonce: [22; 32],
+                peer_nonce: [11; 32],
+                punch_budget: Duration::from_secs(4),
+                side: HandshakeSide::Client("ferryx-direct"),
+            },
+        )
+        .await
+        .expect("v2 punch and pinned handshake");
+        Ok(V2Pair {
+            client,
+            client_endpoint,
+            host_task,
+            host_addr,
+            _decoys: (host_decoy, client_decoy),
+        })
+    }
+
+    async fn assert_round_trip(connection: &quinn::Connection, payload: &[u8]) {
+        let (mut send, mut recv) = connection.open_bi().await.expect("open bi stream");
+        send.write_all(payload).await.expect("write payload");
+        let mut echoed = vec![0u8; payload.len()];
+        recv.read_exact(&mut echoed).await.expect("read echo");
+        assert_eq!(echoed, payload);
+    }
+
+    #[tokio::test]
+    async fn v2_lan_candidate_wins_over_srflx_on_loopback_pair() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (echo_addr, echo_shutdown, _echo_server, _events) =
+                spawn_guarded_echo_server().await;
+            let pair = start_v2_pair([127, 0, 0, 1].into(), echo_addr, None, None)
+                .await
+                .expect("loopback sockets");
+            assert_eq!(
+                pair.client.remote_address(),
+                pair.host_addr,
+                "the reachable LAN candidate wins over the silent reflexive one"
+            );
+            assert_round_trip(&pair.client, b"FERRYX_V2_LAN").await;
+            pair.client_endpoint.close(0u32.into(), b"done");
+            let _ = echo_shutdown.send(());
+        })
+        .await
+        .expect("bounded");
+    }
+
+    #[tokio::test]
+    async fn v2_ipv6_candidate_connects_on_v6_loopback() {
+        if let Err(error) = std::net::UdpSocket::bind("[::1]:0") {
+            eprintln!("skipped: this host has no IPv6 loopback ({error})");
+            return;
+        }
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (echo_addr, echo_shutdown, _echo_server, _events) =
+                spawn_guarded_echo_server().await;
+            let pair = start_v2_pair(std::net::Ipv6Addr::LOCALHOST.into(), echo_addr, None, None)
+                .await
+                .expect("v6 loopback sockets");
+            assert!(pair.client.remote_address().is_ipv6());
+            assert_eq!(pair.client.remote_address(), pair.host_addr);
+            assert_round_trip(&pair.client, b"FERRYX_V2_IPV6").await;
+            pair.client_endpoint.close(0u32.into(), b"done");
+            let _ = echo_shutdown.send(());
+        })
+        .await
+        .expect("bounded");
+    }
+
+    #[tokio::test]
+    async fn v2_session_ends_on_lease_revoke() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (echo_addr, echo_shutdown, _echo_server, _events) =
+                spawn_guarded_echo_server().await;
+            let (cancel_tx, cancel_rx) = broadcast::channel(4);
+            let mut pair = start_v2_pair([127, 0, 0, 1].into(), echo_addr, Some(cancel_rx), None)
+                .await
+                .expect("loopback sockets");
+            assert_round_trip(&pair.client, b"FERRYX_V2_BEFORE_REVOKE").await;
+            // The lease watch fans a revoke out through the manager broadcast (D1.8).
+            cancel_tx.send(()).expect("cancel");
+            tokio::time::timeout(Duration::from_secs(3), pair.host_task.join())
+                .await
+                .expect("host session ended on revoke")
+                .expect("host task ok");
+            tokio::time::timeout(Duration::from_secs(3), pair.client.closed())
+                .await
+                .expect("client sees the direct session closed");
+            let _ = echo_shutdown.send(());
+        })
+        .await
+        .expect("bounded");
+    }
+
+    #[tokio::test]
+    async fn v2_session_lifetime_cap() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (echo_addr, echo_shutdown, _echo_server, _events) =
+                spawn_guarded_echo_server().await;
+            // Time is the behaviour under test: a short cap stands in for the one-hour one.
+            let cap = Duration::from_millis(300);
+            let (_cancel_tx, cancel_rx) = broadcast::channel(4);
+            let mut pair =
+                start_v2_pair([127, 0, 0, 1].into(), echo_addr, Some(cancel_rx), Some(cap))
+                    .await
+                    .expect("loopback sockets");
+            let established = tokio::time::Instant::now();
+            assert_round_trip(&pair.client, b"FERRYX_V2_CAPPED").await;
+            tokio::time::timeout(Duration::from_secs(5), pair.host_task.join())
+                .await
+                .expect("host session ended at its lifetime cap without a revoke")
+                .expect("host task ok");
+            assert!(
+                established.elapsed() >= cap.saturating_sub(Duration::from_millis(50)),
+                "the session must not end before its cap"
+            );
+            tokio::time::timeout(Duration::from_secs(3), pair.client.closed())
+                .await
+                .expect("client sees the capped session closed");
+            let _ = echo_shutdown.send(());
+        })
+        .await
+        .expect("bounded");
     }
 }

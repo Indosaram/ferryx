@@ -74,6 +74,7 @@ impl DirectFailureReason {
             402 => Self::Suspended,
             403 => Self::Untrusted,
             404 => Self::Unsupported,
+            409 => Self::SymmetricNat,
             429 => Self::Capacity,
             500..=599 => Self::Transport,
             _ => Self::Refused,
@@ -107,6 +108,10 @@ pub struct DirectPeerStatus {
     /// Failure count keyed by [`DirectFailureReason::as_str`]. A string key keeps reasons added
     /// later (for example by NAT diagnosis) readable by an older CLI.
     pub failures: BTreeMap<String, u64>,
+    /// Attempts not made because their outcome was already known (a `symmetric_nat` pair,
+    /// D1.14), keyed like `failures`. Counted neither as attempts nor as failures (M5).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub skips: BTreeMap<String, u64>,
     /// Client side only: the route requests to this host take now.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<HostRouteState>,
@@ -132,6 +137,7 @@ struct PeerEntry {
     attempts: u64,
     successes: u64,
     failures: BTreeMap<DirectFailureReason, u64>,
+    skips: BTreeMap<DirectFailureReason, u64>,
     route: Option<HostRouteState>,
     last_change_unix_ms: Option<u64>,
     rtt_ms: VecDeque<f64>,
@@ -217,6 +223,16 @@ impl DirectPathMetrics {
         }
     }
 
+    /// An attempt skipped before any offer or punch (D1.14): not an attempt and not a failure.
+    pub fn record_skip(&self, side: DirectSide, peer: &str, reason: DirectFailureReason) {
+        let mut registry = self.inner.lock();
+        let entry = registry.entry(side, peer);
+        *entry.skips.entry(reason).or_default() += 1;
+        if side == DirectSide::Host {
+            entry.last_change_unix_ms = Some(unix_now_ms());
+        }
+    }
+
     /// Client side: the route cache moved `host_id` to `state`.
     pub fn record_route(&self, host_id: &str, state: &RouteState) {
         let route = HostRouteState::from(state);
@@ -253,6 +269,11 @@ impl DirectPathMetrics {
                     successes: entry.successes,
                     failures: entry
                         .failures
+                        .iter()
+                        .map(|(reason, count)| (reason.as_str().to_owned(), *count))
+                        .collect(),
+                    skips: entry
+                        .skips
                         .iter()
                         .map(|(reason, count)| (reason.as_str().to_owned(), *count))
                         .collect(),
@@ -394,6 +415,28 @@ mod tests {
         assert!(!serde_json::to_string(&metrics.snapshot())
             .unwrap()
             .contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn skips_are_neither_attempts_nor_failures() {
+        let metrics = DirectPathMetrics::default();
+        metrics.record_skip(DirectSide::Client, "h", DirectFailureReason::SymmetricNat);
+        metrics.record_skip(DirectSide::Client, "h", DirectFailureReason::SymmetricNat);
+        metrics.record_attempt(DirectSide::Client, "h");
+        metrics.record_failure(DirectSide::Client, "h", DirectFailureReason::Transport);
+        let status = metrics.snapshot();
+        let entry = peer(&status, DirectSide::Client, "h");
+        assert_eq!(entry.attempts, 1);
+        assert_eq!(entry.failures.get("symmetric_nat"), None);
+        assert_eq!(entry.skips.get("symmetric_nat"), Some(&2));
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["peers"][0]["skips"]["symmetric_nat"], 2);
+        // A peer that never skipped carries no `skips` key, so older readers see today's shape.
+        let quiet = DirectPathMetrics::default();
+        quiet.record_attempt(DirectSide::Host, "q");
+        assert!(serde_json::to_value(quiet.snapshot()).unwrap()["peers"][0]
+            .get("skips")
+            .is_none());
     }
 
     #[test]

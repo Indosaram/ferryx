@@ -35,7 +35,8 @@ use crate::remote::protocol::{
     ControlChallenge, PairingState, RegisterPairingPin, RegisterPairingPinAck, SocketTicketRequest,
     SocketTicketResponse, SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseOutcome,
     SupervisorLeaseQuery, SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest,
-    SUPERVISOR_LEASE_CAPABILITY,
+    WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_CAPABILITY,
+    SUPERVISOR_LEASE_CAPABILITY, WS_BRIDGE_VERSION,
 };
 pub use crate::remote::state::DEFAULT_RELAY_URL;
 use axum::{
@@ -96,6 +97,14 @@ impl SessionKind {
 }
 const PAIRING_CLAIM_LEASE_DURATION: Duration = Duration::from_secs(45);
 const MAX_MESSAGE_SIZE: usize = 64 * 1024;
+/// Message limit on the daemon half of a ws-bridge session. The daemon forwards gateway
+/// messages whole, so this matches the gateway's largest message (browser screencast) and
+/// covers a terminal snapshot that carries the whole history ring as one message. Every other
+/// data half keeps [`MAX_MESSAGE_SIZE`].
+const WS_BRIDGE_DATA_MAX_MESSAGE: usize = 4 * 1024 * 1024;
+/// Most daemon capabilities read from one control upgrade, and the longest one kept.
+const MAX_DAEMON_CAPABILITIES: usize = 16;
+const MAX_DAEMON_CAPABILITY_LEN: usize = 64;
 /// WebSocket read buffers. tungstenite allocates and zero-fills its read buffer once per
 /// socket (128 KiB by default) and keeps it for the socket's life, so on a relay holding
 /// mostly idle control and pooled data sockets it dominated resident memory. Larger messages
@@ -441,6 +450,9 @@ struct WaitingHalf {
     /// splice watches this instead of vanishing when its socket is dropped, so the browser
     /// half still receives the exact reason.
     suspension: SuspensionSignal,
+    /// Largest message the data half may send: [`WS_BRIDGE_DATA_MAX_MESSAGE`] for a ws-bridge
+    /// session, [`MAX_MESSAGE_SIZE`] for every other session.
+    data_max_message: usize,
 }
 
 /// A data channel whose last HTTP exchange completed cleanly on a keep-alive
@@ -455,6 +467,35 @@ struct PooledDataSocket {
 struct ControlChannel {
     generation: u64,
     tx: mpsc::Sender<IncomingSessionNotice>,
+    /// What the daemon advertised on this control upgrade. It belongs to this generation only:
+    /// a reconnect registers a new channel with whatever that upgrade advertised.
+    capabilities: Arc<[String]>,
+}
+
+impl ControlChannel {
+    fn supports(&self, capability: &str) -> bool {
+        self.capabilities
+            .iter()
+            .any(|offered| offered == capability)
+    }
+}
+
+/// The daemon capabilities on a control upgrade: a comma-separated list, bounded in count and
+/// length. A missing or unreadable header advertises nothing.
+fn daemon_capabilities(headers: &HeaderMap) -> Arc<[String]> {
+    headers
+        .get(DAEMON_CAPABILITIES_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty() && item.len() <= MAX_DAEMON_CAPABILITY_LEN)
+                .take(MAX_DAEMON_CAPABILITIES)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Why a session could not be issued.
@@ -687,6 +728,9 @@ struct RelayInner {
     lease_contacts: LeaseContacts,
     #[cfg(test)]
     spliced_taps: Mutex<HashMap<String, Arc<Mutex<Vec<u8>>>>>,
+    /// Browser bridges served on the duplex path, so tests can tell it from the splice.
+    #[cfg(test)]
+    duplex_bridges: AtomicU64,
     #[cfg(test)]
     plaintext_deprecations: AtomicU64,
     #[cfg(test)]
@@ -805,6 +849,8 @@ impl RelayState {
                 #[cfg(test)]
                 spliced_taps: Mutex::new(HashMap::new()),
                 #[cfg(test)]
+                duplex_bridges: AtomicU64::new(0),
+                #[cfg(test)]
                 plaintext_deprecations: AtomicU64::new(0),
                 #[cfg(test)]
                 last_plaintext_build: Mutex::new(None),
@@ -863,6 +909,8 @@ impl RelayState {
                 lease_contacts: LeaseContacts::default(),
                 #[cfg(test)]
                 spliced_taps: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                duplex_bridges: AtomicU64::new(0),
                 #[cfg(test)]
                 plaintext_deprecations: AtomicU64::new(0),
                 #[cfg(test)]
@@ -1838,15 +1886,19 @@ impl RelayState {
         mpsc::Receiver<IncomingSessionNotice>,
         mpsc::Receiver<GrantDeliveryRequest>,
     ) {
-        let (generation, rx, grant_rx, _, _) = self.register_control_channel_handle(machine_id);
+        let (generation, rx, grant_rx, _, _) =
+            self.register_control_channel_handle(machine_id, Arc::default());
         (generation, rx, grant_rx)
     }
 
     /// [`Self::register_control_channel`], also returning the registered channel and grant
     /// sender so the owning socket can bind aliases to exactly its own registration.
+    /// `capabilities` is what this control upgrade advertised; it lives and dies with the
+    /// generation registered here.
     fn register_control_channel_handle(
         &self,
         machine_id: String,
+        capabilities: Arc<[String]>,
     ) -> (
         u64,
         mpsc::Receiver<IncomingSessionNotice>,
@@ -1857,7 +1909,11 @@ impl RelayState {
         let (tx, rx) = mpsc::channel(MAX_PENDING_SESSIONS);
         let (grant_tx, grant_rx) = mpsc::channel(1);
         let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
-        let channel = ControlChannel { generation, tx };
+        let channel = ControlChannel {
+            generation,
+            tx,
+            capabilities,
+        };
         {
             // One lock order everywhere: `control_channels` before `grant_channels`.
             let mut channels = self.inner.control_channels.lock();
@@ -2097,9 +2153,30 @@ impl RelayState {
                 notify: None,
                 active: false,
                 suspension: new_suspension_signal(),
+                data_max_message: MAX_MESSAGE_SIZE,
             },
         );
         Ok(())
+    }
+
+    /// True when the machine's live control generation advertised `capability`. A reconnect
+    /// replaces the channel, so nothing advertised by an earlier generation survives it.
+    fn machine_supports(&self, machine: &str, capability: &str) -> bool {
+        self.inner
+            .control_channels
+            .lock()
+            .get(machine)
+            .is_some_and(|channel| channel.supports(capability))
+    }
+
+    /// The largest message the data half of `session_id` may send; the default for an unknown
+    /// session.
+    fn session_data_max_message(&self, session_id: &str) -> usize {
+        self.inner
+            .pending_sessions
+            .lock()
+            .get(session_id)
+            .map_or(MAX_MESSAGE_SIZE, |waiting| waiting.data_max_message)
     }
 
     /// The lifetime a splice of `session_id` gets; the default for an unknown session.
@@ -2433,24 +2510,29 @@ impl RelayState {
     }
 
     /// Reserve the relay's HTTP half before notifying the daemon, so even an
-    /// immediate data connection hands its socket directly to this request.
-    async fn open_session_channel(
-        &self,
-        machine: &str,
-        expected_generation: Option<u64>,
-    ) -> Result<(WebSocket, SessionGuard), StatusCode> {
-        self.open_session_channel_at(machine, expected_generation)
-            .await
-            .map(|(socket, guard, _)| (socket, guard))
-    }
-
-    /// Like [`Self::open_session_channel`], also returning the control generation
-    /// the channel was issued under so it can be pooled against that fence.
+    /// immediate data connection hands its socket directly to this request. Also returns
+    /// the control generation the channel was issued under so it can be pooled against that
+    /// fence.
     async fn open_session_channel_at(
         &self,
         machine: &str,
         expected_generation: Option<u64>,
     ) -> Result<(WebSocket, SessionGuard, u64), StatusCode> {
+        self.open_session_channel_with(machine, expected_generation, false)
+            .await
+            .map(|(socket, guard, control_generation, _)| (socket, guard, control_generation))
+    }
+
+    /// Like [`Self::open_session_channel_at`]. With `ws_bridge` the session is offered as a
+    /// ws-bridge session, but only when the very control generation the notice goes to
+    /// advertised [`DAEMON_WS_BRIDGE_CAPABILITY`]; the returned flag says which kind the
+    /// daemon was told to serve.
+    async fn open_session_channel_with(
+        &self,
+        machine: &str,
+        expected_generation: Option<u64>,
+        requested_ws_bridge: bool,
+    ) -> Result<(WebSocket, SessionGuard, u64, bool), StatusCode> {
         // The relay's own proxied channel is plaintext by construction: this is the legacy
         // `/host/...` path, where the relay itself speaks HTTP to the machine. Encrypted
         // sessions are only issued to clients through `attach_session_handler` (`?e2e=1`),
@@ -2465,6 +2547,7 @@ impl RelayState {
             generation,
         };
         let control_generation;
+        let ws_bridge;
         {
             let channels = self.inner.control_channels.lock();
             let channel = channels.get(machine).ok_or(StatusCode::NOT_FOUND)?;
@@ -2474,6 +2557,7 @@ impl RelayState {
                 return Err(StatusCode::GONE);
             }
             control_generation = channel.generation;
+            ws_bridge = requested_ws_bridge && channel.supports(DAEMON_WS_BRIDGE_CAPABILITY);
             let mut sessions = self.inner.pending_sessions.lock();
             if pending_budget_exhausted(&sessions, machine) {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -2491,6 +2575,11 @@ impl RelayState {
                     opaque: false,
                     session_kind: SessionKind::Http,
                     suspension: new_suspension_signal(),
+                    data_max_message: if ws_bridge {
+                        WS_BRIDGE_DATA_MAX_MESSAGE
+                    } else {
+                        MAX_MESSAGE_SIZE
+                    },
                 },
             );
             channel
@@ -2498,7 +2587,7 @@ impl RelayState {
                 .try_send(IncomingSessionNotice {
                     session_id,
                     opaque: false,
-                    ws_bridge: false,
+                    ws_bridge,
                 })
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         }
@@ -2508,7 +2597,7 @@ impl RelayState {
             // dropped sender is the same pairing timeout, reported with its stage.
             Err(_) | Ok(Err(_)) => return Err(StatusCode::GATEWAY_TIMEOUT),
         };
-        Ok((socket, guard, control_generation))
+        Ok((socket, guard, control_generation, ws_bridge))
     }
 }
 
@@ -2856,9 +2945,18 @@ async fn browser_socket(
     } else {
         MAX_MESSAGE_SIZE
     };
-    let (data, guard) = state.open_session_channel(&machine, None).await?;
+    let splice =
+        ws_splice_enabled() && state.machine_supports(&machine, DAEMON_WS_BRIDGE_CAPABILITY);
+    let (data, guard, _, ws_bridge) = state
+        .open_session_channel_with(&machine, None, splice)
+        .await?;
+    tracing::debug!(ws_bridge, "relay browser bridge opened");
     let session_id = guard.session_id.clone();
     let mut suspension = state.session_suspension_receiver(&session_id);
+    #[cfg(test)]
+    if !ws_bridge {
+        state.inner.duplex_bridges.fetch_add(1, Ordering::Relaxed);
+    }
     Ok(ws
         .max_message_size(max_size)
         .max_frame_size(max_size)
@@ -2867,25 +2965,102 @@ async fn browser_socket(
             // The bridge ends itself at the deadline with a close frame; the outer bound only
             // backstops that best-effort close.
             let deadline = tokio::time::Instant::now() + SESSION_TRANSFER_TIMEOUT;
-            match timeout(
-                SESSION_TRANSFER_TIMEOUT + TRANSFER_TIMEOUT,
-                bridge_browser_socket(
-                    browser,
-                    data,
-                    &target,
-                    &device_token,
-                    &mut suspension,
-                    deadline,
-                ),
-            )
-            .await
-            {
+            let bridge = async {
+                if ws_bridge {
+                    splice_browser_socket(
+                        browser,
+                        data,
+                        &target,
+                        &device_token,
+                        suspension,
+                        deadline,
+                    )
+                    .await
+                } else {
+                    bridge_browser_socket(
+                        browser,
+                        data,
+                        &target,
+                        &device_token,
+                        &mut suspension,
+                        deadline,
+                    )
+                    .await
+                }
+            };
+            match timeout(SESSION_TRANSFER_TIMEOUT + TRANSFER_TIMEOUT, bridge).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => tracing::warn!(%error, "browser reverse WebSocket failed"),
                 Err(error) => tracing::warn!(%error, "browser reverse WebSocket lifetime exceeded"),
             }
             drop(guard);
         }))
+}
+
+/// `FERRYX_RELAY_WS_SPLICE=0` keeps every browser bridge on the duplex path. Read per session.
+fn ws_splice_enabled() -> bool {
+    !std::env::var("FERRYX_RELAY_WS_SPLICE").is_ok_and(|value| value.trim() == "0")
+}
+
+/// Serves a browser bridge whose daemon opens the gateway WebSocket itself (ws-bridge): asks
+/// for `target` with [`WsBridgeOpen`], waits for [`WsBridgeReady`], then splices the two sockets
+/// frame by frame with no second WebSocket codec. A refusal, a malformed answer or no answer
+/// within [`TRANSFER_TIMEOUT`] closes the browser as the duplex bridge does when its upgrade
+/// fails.
+async fn splice_browser_socket(
+    mut browser: WebSocket,
+    mut data: WebSocket,
+    target: &str,
+    device_token: &str,
+    suspension: watch::Receiver<Option<String>>,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<()> {
+    let open = WsBridgeOpen {
+        v: WS_BRIDGE_VERSION,
+        target: target.to_owned(),
+        authorization: format!("Bearer {device_token}"),
+    };
+    let answer = timeout(TRANSFER_TIMEOUT, async {
+        data.send(Message::Text(serde_json::to_string(&open)?.into()))
+            .await?;
+        loop {
+            match data.recv().await {
+                Some(Ok(Message::Text(text))) => {
+                    return Ok::<_, anyhow::Error>(serde_json::from_str::<WsBridgeReady>(&text)?)
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                Some(Ok(_)) => anyhow::bail!("ws bridge answered with a non-text frame"),
+                Some(Err(error)) => return Err(error.into()),
+                None => anyhow::bail!("ws bridge data half closed before it was ready"),
+            }
+        }
+    })
+    .await;
+    let refusal = match answer {
+        Ok(Ok(WsBridgeReady {
+            v: WS_BRIDGE_VERSION,
+            ready: true,
+            ..
+        })) => None,
+        Ok(Ok(ready)) => Some(anyhow::anyhow!("ws bridge refused: {ready:?}")),
+        Ok(Err(error)) => Some(error),
+        Err(_) => Some(anyhow::anyhow!("ws bridge was not ready in time")),
+    };
+    if let Some(error) = refusal {
+        let code = axum::extract::ws::close_code::ERROR;
+        close_browser(&mut browser, code, "host disconnected").await;
+        return Err(error);
+    }
+    proxy_sockets(
+        browser,
+        data,
+        BrowserSide::Own,
+        suspension,
+        deadline,
+        #[cfg(test)]
+        None,
+    )
+    .await
 }
 
 /// The existing daemon unwraps tunnel Binary messages onto a TCP stream.
@@ -3393,6 +3568,24 @@ fn device_token_unconfirmed(status: StatusCode) -> Response {
     .into_response()
 }
 
+/// `GET /host/{machine}/api/v1/browser/engine`, the headless engine's install status: forwarded
+/// like any other HTTP route. Its own route, because `browser/{browser_id}` is the screencast
+/// socket and would otherwise take `engine` as a browser id and demand a WebSocket upgrade.
+async fn host_browser_engine_handler(
+    state: State<RelayState>,
+    AxumPath(machine): AxumPath<String>,
+    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
+    request: Request<Body>,
+) -> Result<Response, StatusCode> {
+    host_http_handler(
+        state,
+        AxumPath((machine, "browser/engine".into())),
+        peer,
+        request,
+    )
+    .await
+}
+
 async fn host_http_handler(
     State(state): State<RelayState>,
     AxumPath((machine, path)): AxumPath<(String, String)>,
@@ -3860,6 +4053,13 @@ pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
             // command whitelist and driver-lease guard the remote UI already goes through.
             // `browserRemoteV1` is advertised by the host and required by the caller.
             | ("POST", ["browser", "command"])
+            // A host with no desktop app attached opens, closes and installs its own headless
+            // browser; the host refuses all three for a non-Control device.
+            | ("POST", ["browser", "sessions"])
+            | ("DELETE", ["browser", "sessions", _])
+            | ("POST", ["browser", "engine", "install"])
+            // ... and reads how that install stands, for a phone whose events socket missed it.
+            | ("GET", ["browser", "engine"])
             | ("POST", ["workspace", "select" | "selection"])
             // Paired desktop machine reads/uploads. Paste-upload and file-write chunks are
             // 32 KiB raw, which stays under the 64 KiB forwarded-body bound once base64 + JSON wrapped.
@@ -5334,7 +5534,7 @@ pub fn relay_router_with_account(
         )
         .route(
             "/host/{machine_id}/api/v1/browser/sessions",
-            get(browser_sessions_http_handler),
+            get(browser_sessions_http_handler).post(browser_sessions_http_handler),
         )
         .route(
             "/host/{machine_id}/api/v1/browser/command",
@@ -5343,6 +5543,11 @@ pub fn relay_router_with_account(
         .route(
             "/host/{machine_id}/api/v1/browser/identify",
             get(browser_identify_http_handler),
+        )
+        // Static, so it wins over the screencast's `{browser_id}` and reaches the HTTP forwarder.
+        .route(
+            "/host/{machine_id}/api/v1/browser/engine",
+            get(host_browser_engine_handler),
         )
         .route(
             "/host/{machine_id}/api/v1/browser/{browser_id}",
@@ -6097,6 +6302,7 @@ async fn control_handler(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let capabilities = daemon_capabilities(&headers);
     if let Some(token) = &token {
         // Legacy identities remain token-keyed. Never allow a bearer to replace
         // a previously bound Ed25519 identity, even if their strings coincide.
@@ -6113,7 +6319,7 @@ async fn control_handler(
         .max_frame_size(MAX_MESSAGE_SIZE)
         .read_buffer_size(CONTROL_READ_BUFFER)
         .on_upgrade(move |socket| {
-            authenticate_control_socket(socket, state, token, machine_id, ip)
+            authenticate_control_socket(socket, state, token, machine_id, capabilities, ip)
         }))
 }
 
@@ -6129,11 +6335,12 @@ async fn authenticate_control_socket(
     state: RelayState,
     token: Option<String>,
     machine_id: Option<String>,
+    capabilities: Arc<[String]>,
     ip: IpAddr,
 ) {
     if let Some(token) = token {
         state.record_auth(ip, true);
-        handle_control_socket(socket, state, token, machine_id, false).await;
+        handle_control_socket(socket, state, token, machine_id, capabilities, false).await;
         return;
     }
     let challenge = ControlChallenge {
@@ -6237,7 +6444,9 @@ async fn authenticate_control_socket(
         return;
     }
     match result {
-        Ok(machine_id) => handle_control_socket(socket, state, machine_id, None, true).await,
+        Ok(machine_id) => {
+            handle_control_socket(socket, state, machine_id, None, capabilities, true).await
+        }
         Err(ref err) => {
             if err == "REMOTE_SUSPENDED" {
                 let close_frame = axum::extract::ws::CloseFrame {
@@ -6269,12 +6478,14 @@ async fn handle_control_socket(
     state: RelayState,
     machine_token: String,
     machine_id: Option<String>,
+    // What this control upgrade advertised (`DAEMON_CAPABILITIES_HEADER`).
+    capabilities: Arc<[String]>,
     // True when `machine_token` is the Ed25519-authenticated machine id itself. Such a socket
     // speaks only for that id and may never bind an alias.
     key_authenticated: bool,
 ) {
     let (generation, mut notices, mut grants, own_channel, own_grant) =
-        state.register_control_channel_handle(machine_token.clone());
+        state.register_control_channel_handle(machine_token.clone(), capabilities);
     let mut pending_grant: Option<oneshot::Sender<AccountGrantOfferDelivered>> = None;
     // An announced alias another live generation still holds (for example this daemon's own
     // previous, half-open socket) is retried on later inbound frames until that holder is gone.
@@ -6550,9 +6761,15 @@ fn upgrade_half(
         generation,
     };
     let lifetime = guard.state.session_lifetime(&guard.session_id);
+    // Only a ws-bridge session's data half carries whole gateway messages above the default.
+    let max_message = if kind == HalfKind::Data {
+        guard.state.session_data_max_message(&guard.session_id)
+    } else {
+        MAX_MESSAGE_SIZE
+    };
     Ok(ws
-        .max_message_size(MAX_MESSAGE_SIZE)
-        .max_frame_size(MAX_MESSAGE_SIZE)
+        .max_message_size(max_message)
+        .max_frame_size(max_message)
         .read_buffer_size(SESSION_READ_BUFFER)
         .on_upgrade(move |socket| handle_half_socket(socket, guard, outcome, kind, lifetime)))
 }
@@ -7305,6 +7522,18 @@ mod tests {
         assert!(allowed_http_route(&Method::GET, "capabilities"));
     }
 
+    /// WebRTC signalling rides only inside the attach tunnel (D1.4): the plaintext `/host/` path
+    /// must not reach the offer route, whatever the method or spelling.
+    #[test]
+    fn webrtc_offer_route_not_relay_allowlisted() {
+        for method in [Method::POST, Method::GET, Method::PUT] {
+            assert!(!allowed_http_route(&method, "direct/webrtc/offer"));
+            assert!(!allowed_http_route(&method, "direct/webrtc/offer/"));
+            assert!(!allowed_http_route(&method, "direct/webrtc"));
+        }
+        assert!(allowed_http_route(&Method::POST, "direct/offer"));
+    }
+
     #[test]
     fn test_allowed_http_route_admits_push_registration() {
         assert!(allowed_http_route(&Method::POST, "vault/lease"));
@@ -7350,6 +7579,30 @@ mod tests {
         assert!(!allowed_http_route(&Method::POST, "browser/command/extra"));
         assert!(!allowed_http_route(&Method::POST, "browser"));
         assert!(!allowed_http_route(&Method::POST, "browser/../command"));
+    }
+
+    #[test]
+    fn test_allowed_http_route_admits_headless_browser_routes() {
+        assert!(allowed_http_route(&Method::POST, "browser/sessions"));
+        assert!(allowed_http_route(&Method::GET, "browser/sessions"));
+        assert!(allowed_http_route(
+            &Method::DELETE,
+            "browser/sessions/headless-1"
+        ));
+        assert!(!allowed_http_route(&Method::DELETE, "browser/sessions"));
+        assert!(!allowed_http_route(
+            &Method::GET,
+            "browser/sessions/headless-1"
+        ));
+        assert!(!allowed_http_route(&Method::DELETE, "browser/sessions/.."));
+        assert!(allowed_http_route(&Method::POST, "browser/engine/install"));
+        assert!(!allowed_http_route(&Method::GET, "browser/engine/install"));
+        assert!(!allowed_http_route(&Method::POST, "browser/engine"));
+        assert!(allowed_http_route(&Method::GET, "browser/engine"));
+        assert!(!allowed_http_route(
+            &Method::POST,
+            "browser/engine/install/extra"
+        ));
     }
 
     #[test]
@@ -7503,14 +7756,14 @@ mod tests {
             }
             let mut waiting = Vec::new();
             for _ in 0..MAX_PENDING_SESSIONS_PER_MACHINE {
-                let mut request = Box::pin(state.open_session_channel("load", Some(generation)));
+                let mut request = Box::pin(state.open_session_channel_at("load", Some(generation)));
                 tokio::select! {
                     result = &mut request => panic!("unexpected completion: {:?}", result.err()),
                     notice = timeout(Duration::from_secs(5), notices.recv()) => { notice.unwrap().unwrap(); }
                 }
                 waiting.push(request);
             }
-            assert_eq!(state.open_session_channel("load", Some(generation)).await.err(), Some(StatusCode::SERVICE_UNAVAILABLE));
+            assert_eq!(state.open_session_channel_at("load", Some(generation)).await.err(), Some(StatusCode::SERVICE_UNAVAILABLE));
             drop(waiting);
             assert!(state.inner.pending_sessions.lock().is_empty());
             state.unregister_control_channel("load", generation);
@@ -9191,6 +9444,25 @@ mod tests {
             0
         );
     }
+
+    /// The engine status poll is plain HTTP: through the real router it reaches the HTTP
+    /// forwarder (here refusing plaintext with its JSON envelope), not the screencast socket's
+    /// `browser/{browser_id}` route, which would refuse a non-upgrade GET with bare text.
+    #[tokio::test]
+    async fn the_engine_status_get_reaches_the_http_forwarder_not_the_screencast() {
+        let state = RelayState::with_key_store(vec![], None).unwrap();
+        state.inner.require_e2e.store(true, Ordering::Relaxed);
+        let (base, server) = spawn_test_relay_with_state(state).await;
+        let url = format!(
+            "{}/host/fresh-machine/api/v1/browser/engine",
+            base.replacen("ws://", "http://", 1)
+        );
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = client.get(url).send().await.unwrap().text().await.unwrap();
+        server.abort();
+        let body: serde_json::Value = serde_json::from_str(&body).expect("the forwarder's JSON");
+        assert_eq!(body["error"]["code"], "E2E_REQUIRED");
+    }
     use super::*;
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message as TMessage;
@@ -10204,15 +10476,18 @@ mod tests {
         let state = test_state(vec![]);
         let machine = "dispatch-window";
         let (tx, mut rx) = mpsc::channel(4);
-        state
-            .inner
-            .control_channels
-            .lock()
-            .insert(machine.to_owned(), ControlChannel { generation: 5, tx });
+        state.inner.control_channels.lock().insert(
+            machine.to_owned(),
+            ControlChannel {
+                generation: 5,
+                tx,
+                capabilities: Arc::default(),
+            },
+        );
 
         // A claim carrying a superseded generation must be refused outright.
         assert_eq!(
-            state.open_session_channel(machine, Some(4)).await.err(),
+            state.open_session_channel_at(machine, Some(4)).await.err(),
             Some(StatusCode::GONE),
             "dispatch must refuse a generation the current control channel never held"
         );
@@ -10223,7 +10498,7 @@ mod tests {
         ));
         assert!(state.inner.pending_sessions.lock().is_empty());
         // Observe the exact dispatch boundary, then cancel the pending request.
-        let mut dispatch = Box::pin(state.open_session_channel(machine, Some(5)));
+        let mut dispatch = Box::pin(state.open_session_channel_at(machine, Some(5)));
         let notice = tokio::select! {
             result = &mut dispatch => panic!("dispatch returned before its data half: {:?}", result.err()),
             notice = timeout(Duration::from_secs(5), rx.recv()) => notice.unwrap().unwrap(),
@@ -10255,6 +10530,7 @@ mod tests {
             ControlChannel {
                 generation: first_generation,
                 tx: first_tx,
+                capabilities: Arc::default(),
             },
         );
 
@@ -10266,6 +10542,7 @@ mod tests {
             ControlChannel {
                 generation: second_generation,
                 tx: second_tx,
+                capabilities: Arc::default(),
             },
         );
 
@@ -10318,6 +10595,7 @@ mod tests {
             ControlChannel {
                 generation: first_generation + 100,
                 tx: replacement_tx,
+                capabilities: Arc::default(),
             },
         );
         let stale_request = PublicPairExchangeRequest {
@@ -10345,11 +10623,14 @@ mod tests {
         let state = test_state(vec![]);
         let machine = "exchange-machine";
         let (tx, _rx) = mpsc::channel(1);
-        state
-            .inner
-            .control_channels
-            .lock()
-            .insert(machine.to_owned(), ControlChannel { generation: 3, tx });
+        state.inner.control_channels.lock().insert(
+            machine.to_owned(),
+            ControlChannel {
+                generation: 3,
+                tx,
+                capabilities: Arc::default(),
+            },
+        );
 
         let registration = RegisterPairingPin {
             generation: Some(3),
@@ -10377,6 +10658,7 @@ mod tests {
             ControlChannel {
                 generation: 4,
                 tx: new_tx,
+                capabilities: Arc::default(),
             },
         );
         assert_eq!(
@@ -10403,6 +10685,7 @@ mod tests {
             ControlChannel {
                 generation: 3,
                 tx: restored_tx,
+                capabilities: Arc::default(),
             },
         );
         let claim = state
@@ -10420,11 +10703,14 @@ mod tests {
         let state = test_state(vec![]);
         let machine = "kind-machine";
         let (tx, _rx) = mpsc::channel(4);
-        state
-            .inner
-            .control_channels
-            .lock()
-            .insert(machine.to_owned(), ControlChannel { generation: 1, tx });
+        state.inner.control_channels.lock().insert(
+            machine.to_owned(),
+            ControlChannel {
+                generation: 1,
+                tx,
+                capabilities: Arc::default(),
+            },
+        );
         assert!(state.issue_session_of_kind(
             machine,
             "rd",
@@ -10480,11 +10766,14 @@ mod tests {
         let state = test_state(vec![]);
         let machine = "generation-machine";
         let (tx, _rx) = mpsc::channel(4);
-        state
-            .inner
-            .control_channels
-            .lock()
-            .insert(machine.to_owned(), ControlChannel { generation: 7, tx });
+        state.inner.control_channels.lock().insert(
+            machine.to_owned(),
+            ControlChannel {
+                generation: 7,
+                tx,
+                capabilities: Arc::default(),
+            },
+        );
 
         assert!(state.issue_session(machine, "session-gen-7", Some(7), false));
         // Same generation still attaches.
@@ -10498,6 +10787,7 @@ mod tests {
             ControlChannel {
                 generation: 8,
                 tx: new_tx,
+                capabilities: Arc::default(),
             },
         );
         assert_eq!(
@@ -10571,11 +10861,14 @@ mod tests {
         let state = test_state(vec![]);
         let machine = "retry-machine";
         let (tx, _rx) = mpsc::channel(1);
-        state
-            .inner
-            .control_channels
-            .lock()
-            .insert(machine.to_owned(), ControlChannel { generation: 1, tx });
+        state.inner.control_channels.lock().insert(
+            machine.to_owned(),
+            ControlChannel {
+                generation: 1,
+                tx,
+                capabilities: Arc::default(),
+            },
+        );
 
         let registration = RegisterPairingPin {
             generation: Some(1),
@@ -10614,6 +10907,7 @@ mod tests {
             ControlChannel {
                 generation: 1,
                 tx: other_tx,
+                capabilities: Arc::default(),
             },
         );
         let mut hijack = registration.clone();
@@ -10633,11 +10927,14 @@ mod tests {
         let machine = "lease-machine";
         // Hold the receiver so the channel stays open for the duration of the test.
         let (tx, _rx) = mpsc::channel(1);
-        state
-            .inner
-            .control_channels
-            .lock()
-            .insert(machine.to_owned(), ControlChannel { generation: 1, tx });
+        state.inner.control_channels.lock().insert(
+            machine.to_owned(),
+            ControlChannel {
+                generation: 1,
+                tx,
+                capabilities: Arc::default(),
+            },
+        );
 
         let registration = |expires_at: u64| RegisterPairingPin {
             generation: Some(1),
@@ -10679,11 +10976,14 @@ mod tests {
         let state = test_state(vec![]);
         let machine = "skewed-machine";
         let (tx, _rx) = mpsc::channel(1);
-        state
-            .inner
-            .control_channels
-            .lock()
-            .insert(machine.to_owned(), ControlChannel { generation: 1, tx });
+        state.inner.control_channels.lock().insert(
+            machine.to_owned(),
+            ControlChannel {
+                generation: 1,
+                tx,
+                capabilities: Arc::default(),
+            },
+        );
         let daemon_clock_lead = 2;
         let registration = RegisterPairingPin {
             generation: Some(1),
@@ -10750,7 +11050,7 @@ mod tests {
                 )
                 .await
                 .expect("attached session");
-                let SessionTransport::Attached(mut secure) = transport else {
+                let SessionTransport::Attached { mut secure, .. } = transport else {
                     panic!("expected an attached transport");
                 };
                 let received = secure.recv_frame().await.expect("decrypted frame");
@@ -10866,7 +11166,7 @@ mod tests {
             )
             .await
             .expect("attached session");
-            let SessionTransport::Attached(secure) = transport else {
+            let SessionTransport::Attached { secure, .. } = transport else {
                 panic!("expected an attached transport");
             };
             let _ = proxy_secure_to_gateway(secure, gateway).await;
@@ -11445,11 +11745,14 @@ mod tests {
         let state = test_state(vec![]);
         let machine = "opaque-machine";
         let (tx, mut rx) = mpsc::channel(4);
-        state
-            .inner
-            .control_channels
-            .lock()
-            .insert(machine.to_owned(), ControlChannel { generation: 1, tx });
+        state.inner.control_channels.lock().insert(
+            machine.to_owned(),
+            ControlChannel {
+                generation: 1,
+                tx,
+                capabilities: Arc::default(),
+            },
+        );
 
         assert!(state.issue_session(machine, "session-opaque", Some(1), true));
         let notice = rx.try_recv().expect("opaque notice");
@@ -12996,6 +13299,370 @@ mod tests {
         )
         .await
         .unwrap();
+        server.abort();
+    }
+
+    // `FERRYX_RELAY_WS_SPLICE` is process-global: splice tests hold this for reading, and the
+    // kill-switch test holds it for writing while it flips the variable.
+    static WS_SPLICE_ENV_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+    /// A token-mode control socket that announces "browser-machine" and advertises
+    /// `capabilities` (nothing when `None`). Registered once it returns.
+    async fn bridge_control(base: &str, capabilities: Option<&str>) -> TestSocket {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!("{base}/tunnel/control")
+            .into_client_request()
+            .unwrap();
+        let headers = request.headers_mut();
+        headers.insert(
+            "authorization",
+            "Bearer test-machine-token".parse().unwrap(),
+        );
+        headers.insert("x-ferryx-machine-id", "browser-machine".parse().unwrap());
+        if let Some(capabilities) = capabilities {
+            headers.insert(DAEMON_CAPABILITIES_HEADER, capabilities.parse().unwrap());
+        }
+        let mut control = tokio_tungstenite::connect_async(request).await.unwrap().0;
+        control_barrier(&mut control).await;
+        control
+    }
+
+    /// The browser's bridge socket to "browser-machine" at `path`.
+    async fn connect_browser(base: &str, path: &str, ticket: &str) -> TestSocket {
+        let url = format!("{base}/host/browser-machine{path}?ticket={ticket}");
+        tokio_tungstenite::connect_async(url).await.unwrap().0
+    }
+
+    /// The next message other than keepalives.
+    async fn next_bridge_message(socket: &mut TestSocket) -> TMessage {
+        loop {
+            match timeout(Duration::from_secs(5), socket.next())
+                .await
+                .unwrap()
+            {
+                Some(Ok(TMessage::Ping(_) | TMessage::Pong(_))) => continue,
+                Some(Ok(message)) => return message,
+                other => panic!("bridge socket ended: {other:?}"),
+            }
+        }
+    }
+
+    fn bridge_ready(ready: bool, status: Option<u16>) -> WsBridgeReady {
+        WsBridgeReady {
+            v: WS_BRIDGE_VERSION,
+            ready,
+            status,
+        }
+    }
+
+    /// Plays a ws-bridge daemon for the next session notice: checks the relay's
+    /// `WsBridgeOpen` for `target`, answers `ready` and returns the data half and session id.
+    async fn accept_ws_bridge(
+        base: &str,
+        control: &mut TestSocket,
+        target: &str,
+        ready: WsBridgeReady,
+    ) -> (TestSocket, String) {
+        let notice: IncomingSessionNotice = receive_json(control).await;
+        assert!(notice.ws_bridge && !notice.opaque, "{notice:?}");
+        let (mut data, _) =
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{}", notice.session_id))
+                .await
+                .unwrap();
+        let open = next_bridge_message(&mut data).await;
+        let open: WsBridgeOpen = serde_json::from_str(open.to_text().unwrap()).unwrap();
+        assert_eq!(
+            open,
+            WsBridgeOpen {
+                v: WS_BRIDGE_VERSION,
+                target: target.into(),
+                authorization: "Bearer test-device-token".into(),
+            }
+        );
+        let answer = serde_json::to_string(&ready).unwrap();
+        data.send(TMessage::Text(answer.into())).await.unwrap();
+        (data, notice.session_id)
+    }
+
+    /// Opens a browser bridge at `path` against a ws-bridge daemon that answers `ready`.
+    async fn open_ws_bridge(
+        state: &RelayState,
+        base: &str,
+        control: &mut TestSocket,
+        path: &str,
+        ready: WsBridgeReady,
+    ) -> (TestSocket, TestSocket, String) {
+        let ticket = issue_test_ticket(state, path).await;
+        let (browser, (data, session_id)) = tokio::join!(
+            connect_browser(base, path, &ticket.ticket),
+            accept_ws_bridge(base, control, path, ready),
+        );
+        (browser, data, session_id)
+    }
+
+    /// Plays a legacy daemon for the next notice on a duplex bridge: the data half receives the
+    /// relay's inner WebSocket upgrade for `path`.
+    async fn expect_duplex_upgrade(base: &str, notice: IncomingSessionNotice, path: &str) {
+        assert!(!notice.ws_bridge && !notice.opaque, "{notice:?}");
+        let (mut data, _) =
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{}", notice.session_id))
+                .await
+                .unwrap();
+        let upgrade = next_bridge_message(&mut data).await.into_data();
+        assert!(upgrade.starts_with(format!("GET {path} HTTP/1.1\r\n").as_bytes()));
+    }
+
+    #[tokio::test]
+    async fn ws_bridge_session_splices_frames_end_to_end() {
+        let _env = WS_SPLICE_ENV_LOCK.read().await;
+        let state = test_state(vec!["test-machine-token".into()]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let mut control = bridge_control(&base, Some("futureCapV9, wsBridgeV1")).await;
+        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        let path = "/api/v1/terminal/t1";
+        let (mut browser, mut data, _) =
+            open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
+        for frame in [
+            TMessage::Text("input".into()),
+            TMessage::Binary(vec![0, 1, 255].into()),
+        ] {
+            browser.send(frame.clone()).await.unwrap();
+            assert_eq!(next_bridge_message(&mut data).await, frame);
+            data.send(frame.clone()).await.unwrap();
+            assert_eq!(next_bridge_message(&mut browser).await, frame);
+        }
+        let close = tokio_tungstenite::tungstenite::protocol::CloseFrame {
+            code: 4001.into(),
+            reason: "bye".into(),
+        };
+        data.send(TMessage::Close(Some(close))).await.unwrap();
+        timeout(
+            Duration::from_secs(5),
+            assert_close(&mut browser, 4001, "bye"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state.inner.duplex_bridges.load(Ordering::Relaxed),
+            0,
+            "a ws-bridge session never runs the duplex WebSocket client"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_daemon_keeps_duplex_bridge() {
+        let _env = WS_SPLICE_ENV_LOCK.read().await;
+        let state = test_state(vec!["test-machine-token".into()]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let mut control = bridge_control(&base, None).await;
+        assert!(!state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        let ticket = issue_test_ticket(&state, "/api/v1/events").await;
+        let (_browser, ()) = tokio::join!(
+            connect_browser(&base, "/api/v1/events", &ticket.ticket),
+            async {
+                let notice = receive_json(&mut control).await;
+                expect_duplex_upgrade(&base, notice, "/api/v1/events").await;
+            },
+        );
+        assert_eq!(state.inner.duplex_bridges.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_splice_kill_switch_keeps_duplex_bridge() {
+        let _env = WS_SPLICE_ENV_LOCK.write().await;
+        let state = test_state(vec!["test-machine-token".into()]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
+        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        let ticket = issue_test_ticket(&state, "/api/v1/events").await;
+        unsafe {
+            std::env::set_var("FERRYX_RELAY_WS_SPLICE", "0");
+        }
+        let (_browser, ()) = tokio::join!(
+            connect_browser(&base, "/api/v1/events", &ticket.ticket),
+            async {
+                let notice = receive_json(&mut control).await;
+                expect_duplex_upgrade(&base, notice, "/api/v1/events").await;
+            },
+        );
+        unsafe {
+            std::env::remove_var("FERRYX_RELAY_WS_SPLICE");
+        }
+        assert_eq!(state.inner.duplex_bridges.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_bridge_refusal_closes_browser_with_host_disconnected() {
+        let _env = WS_SPLICE_ENV_LOCK.read().await;
+        let state = test_state(vec!["test-machine-token".into()]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
+        let refused = bridge_ready(false, Some(403));
+        let (mut browser, _data, _) =
+            open_ws_bridge(&state, &base, &mut control, "/api/v1/events", refused).await;
+        timeout(
+            Duration::from_secs(5),
+            assert_close(&mut browser, 1011, "host disconnected"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.inner.duplex_bridges.load(Ordering::Relaxed), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_bridge_suspension_closes_with_remote_suspended_reason() {
+        let _env = WS_SPLICE_ENV_LOCK.read().await;
+        let state = test_state(vec!["test-machine-token".into()]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
+        let path = "/api/v1/events";
+        let (mut browser, mut data, session_id) =
+            open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
+        // The splice is live once a frame crosses it.
+        data.send(TMessage::Text("event".into())).await.unwrap();
+        assert_eq!(
+            next_bridge_message(&mut browser).await,
+            TMessage::Text("event".into())
+        );
+        let signal = state
+            .inner
+            .pending_sessions
+            .lock()
+            .get(&session_id)
+            .map(|entry| Arc::clone(&entry.suspension))
+            .expect("a live splice keeps its session registered");
+        signal.send_replace(Some(SUSPENSION_REASON.to_string()));
+        timeout(
+            Duration::from_secs(5),
+            assert_close(&mut browser, 1008, SUSPENSION_REASON),
+        )
+        .await
+        .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_bridge_browser_route_accepts_4mib_message_on_data_half() {
+        let _env = WS_SPLICE_ENV_LOCK.read().await;
+        let state = test_state(vec!["test-machine-token".into()]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
+        let path = "/api/v1/browser/b1";
+        let (mut browser, mut data, session_id) =
+            open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
+        assert_eq!(
+            state.session_data_max_message(&session_id),
+            WS_BRIDGE_DATA_MAX_MESSAGE
+        );
+        let frame: Vec<u8> = (0..WS_BRIDGE_DATA_MAX_MESSAGE)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        data.send(TMessage::Binary(frame.clone().into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_bridge_message(&mut browser).await,
+            TMessage::Binary(frame.into())
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_bridge_terminal_replay_512kib_snapshot_passes() {
+        let _env = WS_SPLICE_ENV_LOCK.read().await;
+        let state = test_state(vec!["test-machine-token".into()]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
+        let path = "/api/v1/terminal/replay";
+        let (mut browser, mut data, _) =
+            open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
+        // One snapshot message carrying the whole 512 KiB history ring.
+        let snapshot: Vec<u8> = (0..512 * 1024).map(|i| (i % 253) as u8).collect();
+        data.send(TMessage::Binary(snapshot.clone().into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_bridge_message(&mut browser).await,
+            TMessage::Binary(snapshot.into())
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn non_bridge_data_half_keeps_64kib_limit() {
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let (_generation, mut notices, _grants) = state.register_control_channel("plain".into());
+        assert!(state.notify_incoming_session("plain", "plain-session"));
+        assert!(!notices.try_recv().unwrap().ws_bridge);
+        assert_eq!(
+            state.session_data_max_message("plain-session"),
+            MAX_MESSAGE_SIZE
+        );
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/client/plain-session"))
+                .await
+                .unwrap();
+        let (mut data, _) =
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/data/plain-session"))
+                .await
+                .unwrap();
+        // The splice is live once a frame crosses it.
+        client.send(TMessage::Text("ping".into())).await.unwrap();
+        assert_eq!(
+            next_bridge_message(&mut data).await,
+            TMessage::Text("ping".into())
+        );
+        let largest = vec![7u8; MAX_MESSAGE_SIZE];
+        data.send(TMessage::Binary(largest.clone().into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_bridge_message(&mut client).await,
+            TMessage::Binary(largest.into())
+        );
+        let _ = data
+            .send(TMessage::Binary(vec![8u8; MAX_MESSAGE_SIZE + 1].into()))
+            .await;
+        let after = timeout(Duration::from_secs(5), client.next())
+            .await
+            .unwrap();
+        assert!(
+            !matches!(after, Some(Ok(TMessage::Binary(_)))),
+            "a message over 64 KiB must not cross a non-bridge splice: {after:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn capabilities_cleared_on_new_control_generation() {
+        let _env = WS_SPLICE_ENV_LOCK.read().await;
+        let state = test_state(vec!["test-machine-token".into()]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let _advertising = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
+        let first = state.inner.control_channels.lock()["browser-machine"].generation;
+        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        // The machine reconnects under a new generation that advertises nothing.
+        let (second, mut notices, _grants) =
+            state.register_control_channel("browser-machine".into());
+        assert_ne!(second, first);
+        assert!(!state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        let ticket = issue_test_ticket(&state, "/api/v1/events").await;
+        let (_browser, ()) = tokio::join!(
+            connect_browser(&base, "/api/v1/events", &ticket.ticket),
+            async {
+                let notice = timeout(Duration::from_secs(5), notices.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                expect_duplex_upgrade(&base, notice, "/api/v1/events").await;
+            },
+        );
+        assert_eq!(state.inner.duplex_bridges.load(Ordering::Relaxed), 1);
         server.abort();
     }
 
@@ -15252,6 +15919,7 @@ mod tests {
                         ControlChannel {
                             generation: gen_1 + 1,
                             tx: tx2,
+                            capabilities: Arc::default(),
                         },
                     );
                     grant_hold.insert("reconnect-machine".into(), gtx2);

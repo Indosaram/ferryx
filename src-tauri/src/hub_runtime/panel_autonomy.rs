@@ -177,9 +177,11 @@ async fn hand_over(
         &identity.supervisor_id,
         instruction,
         title,
-        std::slice::from_ref(&session_ref),
-        Some(installed.session_tools.as_ref()),
-        false,
+        &ferryx_hub::supervisor::app_work::TurnContext {
+            mentions: std::slice::from_ref(&session_ref),
+            sessions: Some(installed.session_tools.as_ref()),
+            ..Default::default()
+        },
     )
     .await?
     else {
@@ -358,10 +360,7 @@ fn local_host_ids() -> Vec<String> {
 /// this are owner-authorized (the panel and fleet routes, the owner socket); a non-owner never
 /// reaches it.
 pub async fn fleet_sessions(state: &Arc<RemoteGatewayState>) -> Vec<FleetSession> {
-    let mut sessions = super::local_fleet_sessions(state).await;
-    if let Some(watcher) = state.paired_fleet() {
-        sessions.extend(watcher.snapshot());
-    }
+    let sessions = raw_fleet_sessions(state).await;
     // The hub's handling entries and decisions decide who acts next on every session.
     let sources = panel_sources();
     let since_ms = super::unix_ms() - super::PANEL_LOG_WINDOW_MS;
@@ -377,9 +376,22 @@ pub async fn fleet_sessions(state: &Arc<RemoteGatewayState>) -> Vec<FleetSession
     overlaid
 }
 
+/// The fleet join under [`fleet_sessions`], with no overlay and no paired host asked: this
+/// computer's sessions, read in-process, plus the rows the daemon's paired-host fleet watcher
+/// already holds. The watcher follows only paired hosts with a machine grant, so a session on a
+/// host paired without one is never listed, and with no watcher (no paired host, or the daemon
+/// has not started it) only this computer's sessions are.
+pub(super) async fn raw_fleet_sessions(state: &Arc<RemoteGatewayState>) -> Vec<FleetSession> {
+    let mut sessions = super::local_fleet_sessions(state).await;
+    if let Some(watcher) = state.paired_fleet() {
+        sessions.extend(watcher.snapshot());
+    }
+    sessions
+}
+
 /// The engine's `FleetSource`: this computer plus the paired hosts.
-struct FullFleet {
-    state: Arc<RemoteGatewayState>,
+pub(super) struct FullFleet {
+    pub(super) state: Arc<RemoteGatewayState>,
 }
 
 #[async_trait]

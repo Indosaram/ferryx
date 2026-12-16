@@ -14,6 +14,12 @@
 //! path cannot be resolved here, so it is normalized lexically only (`remote_git_common_dir`):
 //! absolute, trailing separators stripped, no `.`/`..`/empty components, ending in `.git`
 //! (the common dir itself, never a checkout root), and stored as given.
+//!
+//! `ferryx-cli supervisor assistant ...` shows or sets the project assistant's switch and limits
+//! (`settings::set_assistant`, which refuses invalid settings and writes nothing) and prints a
+//! project's record. It opens the hub database like `setup`, needs no running daemon, and a
+//! running hub reads the new settings on its next tick, so no restart is needed. Changing the
+//! settings is refused inside a Ferryx pane like `setup`; reading is not.
 
 use std::path::{Path, PathBuf};
 
@@ -24,11 +30,14 @@ use crate::daemon::protocol::{
     DaemonRequest, DaemonResponse, SupervisorGoalAction, DAEMON_PROTOCOL_VERSION,
 };
 use ferryx_hub::goals::contract::RequirementSpec;
-use ferryx_hub::goals::GoalMode;
+use ferryx_hub::goals::{GoalMode, SqlitePool};
+use ferryx_hub::supervisor::settings::{self, AssistantSettings};
 
 pub const SUPERVISOR_USAGE: &str = "usage: ferryx-cli supervisor goal set <lane> (--requirement <id>|<text>|<verifier>)... [--requirements-json <json>] [--mode <off|supervised|full>] [--turn-limit <n>] [--json]\n       ferryx-cli supervisor goal show <lane> [--json]\n       ferryx-cli supervisor goal mode <lane> <off|supervised|full> [--json]\n       ferryx-cli supervisor goal approve <lane> [--json]\n       ferryx-cli supervisor goal discard <lane> [--json]\n       ferryx-cli supervisor goal accept-revision <id> [--json]\n       ferryx-cli supervisor goal reject-revision <id> [--json]";
 
 pub const SETUP_USAGE: &str = "usage: ferryx-cli supervisor setup --owner <principal> --project <name> --repo-identity <id> --host <host-id> --git-common-dir <absolute dir> [--remote] [--json]\n  --remote: --host is a paired host (not local) and --git-common-dir is its absolute <repo>/.git, stored as given";
+
+pub const ASSISTANT_USAGE: &str = "usage: ferryx-cli supervisor assistant [--enabled on|off] [--brief-times HH:MM,HH:MM] [--max-interrupts <n>] [--max-wakes <n>] [--json]\n       ferryx-cli supervisor assistant record <project> [--all] [--json]\n  with no flag it prints the project assistant's settings; --brief-times '' leaves only the morning brief\n  record: <project> is a project id or name; --all adds the entries closed in the last 30 days";
 
 /// The arguments of `ferryx-cli supervisor setup`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -300,27 +309,10 @@ async fn run_setup(setup: SetupArgs) -> (Value, i32) {
             return (value, setup_exit_code(code));
         }
     };
-    // The same database `ferryx-cli mcp` and the daemon's hub open: the config file path wins,
-    // then FERRYX_HUB_DB, then the default.
-    let config = match ferryx_hub::HubConfig::load() {
-        Ok(config) => config,
-        Err(error) => return failure("INVALID_REQUEST", &format!("hub config: {error}")),
-    };
-    let path = config
-        .database_path
-        .clone()
-        .unwrap_or_else(ferryx_hub::hub::default_database_path);
-    if let Some(parent) = path.parent() {
-        if let Err(error) = std::fs::create_dir_all(parent) {
-            return failure(
-                "STORAGE",
-                &format!("cannot create {}: {error}", parent.display()),
-            );
-        }
-    }
-    let pool = match ferryx_hub::storage::connect(&path).await {
+    // The same database `ferryx-cli mcp` and the daemon's hub open.
+    let pool = match open_hub_pool().await {
         Ok(pool) => pool,
-        Err(error) => return failure("STORAGE", &error.to_string()),
+        Err(failed) => return failed,
     };
     let provisioned = ferryx_hub::supervisor::provision_owner(
         &pool,
@@ -370,6 +362,216 @@ fn run_setup_cli(args: &[String]) -> i32 {
             .build()
         {
             Ok(runtime) => runtime.block_on(run_setup(setup)),
+            Err(error) => failure("INTERNAL", &error.to_string()),
+        },
+    };
+    println!("{value}");
+    code
+}
+
+/// The hub database `ferryx-cli mcp` and the daemon's hub open: the config file path wins, then
+/// FERRYX_HUB_DB, then the default. Its directory is created when missing.
+async fn open_hub_pool() -> Result<SqlitePool, (Value, i32)> {
+    let config = ferryx_hub::HubConfig::load()
+        .map_err(|error| failure("INVALID_REQUEST", &format!("hub config: {error}")))?;
+    let path = config
+        .database_path
+        .clone()
+        .unwrap_or_else(ferryx_hub::hub::default_database_path);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            failure(
+                "STORAGE",
+                &format!("cannot create {}: {error}", parent.display()),
+            )
+        })?;
+    }
+    ferryx_hub::storage::connect(&path)
+        .await
+        .map_err(|error| failure("STORAGE", &error.to_string()))
+}
+
+/// The owner's changes to the project assistant's settings; `None` keeps the stored value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssistantChanges {
+    pub enabled: Option<bool>,
+    pub brief_times: Option<Vec<String>>,
+    pub max_interrupts: Option<u32>,
+    pub max_wakes: Option<u32>,
+}
+
+impl AssistantChanges {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn applied_to(self, stored: AssistantSettings) -> AssistantSettings {
+        AssistantSettings {
+            enabled: self.enabled.unwrap_or(stored.enabled),
+            extra_brief_times: self.brief_times.unwrap_or(stored.extra_brief_times),
+            max_interrupts_per_day: self.max_interrupts.unwrap_or(stored.max_interrupts_per_day),
+            max_wakes_per_day: self.max_wakes.unwrap_or(stored.max_wakes_per_day),
+            ..stored
+        }
+    }
+}
+
+/// One `ferryx-cli supervisor assistant ...` command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssistantCommand {
+    /// Print the settings, after saving the changes when there are any.
+    Settings(AssistantChanges),
+    /// Print the record of the project named by id or name.
+    Record { project: String, all: bool },
+}
+
+/// Parse `ferryx-cli supervisor assistant ...`. Each flag may be given once; the values are
+/// checked by [`AssistantSettings::validate`] when they are saved.
+pub fn parse_assistant_cli(args: &[String]) -> Result<AssistantCommand, UsageError> {
+    if args.get(1).map(String::as_str) != Some("supervisor")
+        || args.get(2).map(String::as_str) != Some("assistant")
+    {
+        return Err(UsageError(ASSISTANT_USAGE.into()));
+    }
+    let usage = |message: String| UsageError(format!("{message}\n{ASSISTANT_USAGE}"));
+    let mut rest: Vec<String> = args
+        .iter()
+        .skip(3)
+        .filter(|arg| *arg != "--json")
+        .cloned()
+        .collect();
+    if rest.first().map(String::as_str) == Some("record") {
+        rest.remove(0);
+        let all = match rest.iter().filter(|arg| *arg == "--all").count() {
+            0 => false,
+            1 => true,
+            _ => return Err(usage("--all may be given once".into())),
+        };
+        rest.retain(|arg| arg != "--all");
+        return match rest.as_slice() {
+            [project] if !project.trim().is_empty() && !project.starts_with("--") => {
+                Ok(AssistantCommand::Record {
+                    project: project.trim().to_owned(),
+                    all,
+                })
+            }
+            _ => Err(usage("record takes one project id or name".into())),
+        };
+    }
+    let enabled = match take_value(&mut rest, "--enabled")?.as_deref() {
+        None => None,
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        Some(other) => return Err(usage(format!("--enabled takes on or off, got {other}"))),
+    };
+    let brief_times = take_value(&mut rest, "--brief-times")?.map(|times| {
+        times
+            .split(',')
+            .map(str::trim)
+            .filter(|time| !time.is_empty())
+            .map(str::to_owned)
+            .collect()
+    });
+    let count = |name: &str, value: Option<String>| -> Result<Option<u32>, UsageError> {
+        value
+            .map(|value| {
+                value
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| usage(format!("{name} takes a whole number, got {value}")))
+            })
+            .transpose()
+    };
+    let max_interrupts = count(
+        "--max-interrupts",
+        take_value(&mut rest, "--max-interrupts")?,
+    )?;
+    let max_wakes = count("--max-wakes", take_value(&mut rest, "--max-wakes")?)?;
+    if let Some(extra) = rest.first() {
+        return Err(usage(format!("unexpected argument {extra}")));
+    }
+    Ok(AssistantCommand::Settings(AssistantChanges {
+        enabled,
+        brief_times,
+        max_interrupts,
+        max_wakes,
+    }))
+}
+
+/// Runs one assistant command against the hub database `pool`: one JSON value and the exit
+/// code. Invalid settings exit 2 with the validation message and write nothing; an unknown
+/// project exits 3.
+pub async fn run_assistant(pool: &SqlitePool, command: AssistantCommand) -> (Value, i32) {
+    match command {
+        AssistantCommand::Settings(changes) => {
+            let stored = match settings::load(pool).await {
+                Ok(stored) => stored,
+                Err(error) => return failure("STORAGE", &error.to_string()),
+            };
+            let saved = if changes.is_empty() {
+                stored
+            } else {
+                let next = changes.applied_to(stored.assistant);
+                if let Err(error) = next.validate() {
+                    return failure("INVALID_REQUEST", &error.to_string());
+                }
+                match settings::set_assistant(pool, next).await {
+                    Ok(saved) => saved,
+                    Err(error) => return failure("STORAGE", &error.to_string()),
+                }
+            };
+            (
+                serde_json::json!({
+                    "ok": true,
+                    "assistant": saved.assistant,
+                    "supervisorEnabled": saved.enabled,
+                }),
+                EXIT_OK,
+            )
+        }
+        AssistantCommand::Record { project, all } => {
+            use ferryx_hub::supervisor::wakes::WakeClock as _;
+            let now = ferryx_hub::supervisor::wakes::SystemClock.now();
+            match ferryx_hub::supervisor::assistant::record_view(pool, &project, all, now).await {
+                Ok(Some(record)) => (serde_json::json!({ "ok": true, "record": record }), EXIT_OK),
+                Ok(None) => failure(
+                    "NOT_FOUND",
+                    &format!("no supervised project has the id or name {project:?}"),
+                ),
+                Err(error) => failure(error.code(), &error.to_string()),
+            }
+        }
+    }
+}
+
+/// Why a settings change is refused inside a pane: a worker runs as the same OS user.
+const ASSISTANT_IN_PANE: &str = "the project assistant's settings are the owner's to change and are refused inside a Ferryx pane (FERRYX_SESSION_ID is set)";
+
+/// Run `ferryx-cli supervisor assistant ...`: print one JSON value on stdout and return the exit
+/// code.
+fn run_assistant_cli(args: &[String]) -> i32 {
+    let (value, code) = match parse_assistant_cli(args) {
+        Err(UsageError(message)) => failure("INVALID_REQUEST", &message),
+        Ok(AssistantCommand::Settings(changes))
+            if !changes.is_empty()
+                && refused_in_pane(std::env::var_os("FERRYX_SESSION_ID").as_deref()) =>
+        {
+            failure("FORBIDDEN", ASSISTANT_IN_PANE)
+        }
+        Ok(command) => match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime.block_on(async {
+                match open_hub_pool().await {
+                    Ok(pool) => {
+                        let outcome = run_assistant(&pool, command).await;
+                        pool.close().await;
+                        outcome
+                    }
+                    Err(failed) => failed,
+                }
+            }),
             Err(error) => failure("INTERNAL", &error.to_string()),
         },
     };
@@ -683,6 +885,9 @@ pub async fn request_goal(action: SupervisorGoalAction) -> (Value, i32) {
 pub fn run_supervisor_cli(args: &[String]) -> i32 {
     if args.get(2).map(String::as_str) == Some("setup") {
         return run_setup_cli(args);
+    }
+    if args.get(2).map(String::as_str) == Some("assistant") {
+        return run_assistant_cli(args);
     }
     if matches!(args.get(2).map(String::as_str), Some("submit" | "dispatch")) {
         return super::supervisor_dispatch::run_dispatch_cli(args);
@@ -1385,5 +1590,138 @@ mod tests {
             details: None,
         });
         assert_eq!(code, EXIT_NOT_FOUND);
+    }
+
+    fn assistant_argv(words: &[&str]) -> Vec<String> {
+        let mut args = argv(&["ferryx-cli", "supervisor", "assistant"]);
+        args.extend(argv(words));
+        args
+    }
+
+    #[test]
+    fn the_assistant_cli_parses_settings_and_record() {
+        assert_eq!(
+            parse_assistant_cli(&assistant_argv(&[])).unwrap(),
+            AssistantCommand::Settings(AssistantChanges::default())
+        );
+        assert_eq!(
+            parse_assistant_cli(&assistant_argv(&[
+                "--enabled",
+                "off",
+                "--brief-times",
+                "09:30, 18:00",
+                "--max-interrupts",
+                "2",
+                "--max-wakes",
+                "10",
+                "--json",
+            ]))
+            .unwrap(),
+            AssistantCommand::Settings(AssistantChanges {
+                enabled: Some(false),
+                brief_times: Some(vec!["09:30".into(), "18:00".into()]),
+                max_interrupts: Some(2),
+                max_wakes: Some(10),
+            })
+        );
+        assert_eq!(
+            parse_assistant_cli(&assistant_argv(&["--brief-times", ""])).unwrap(),
+            AssistantCommand::Settings(AssistantChanges {
+                brief_times: Some(Vec::new()),
+                ..AssistantChanges::default()
+            })
+        );
+        assert_eq!(
+            parse_assistant_cli(&assistant_argv(&["record", "ferryx", "--all"])).unwrap(),
+            AssistantCommand::Record {
+                project: "ferryx".into(),
+                all: true,
+            }
+        );
+        let bad_inputs: [&[&str]; 8] = [
+            &["--enabled", "maybe"],
+            &["--enabled", "on", "--enabled", "off"],
+            &["--max-wakes", "-1"],
+            &["--max-wakes"],
+            &["--bogus"],
+            &["record"],
+            &["record", "a", "b"],
+            &["record", "a", "--all", "--all"],
+        ];
+        for bad in bad_inputs {
+            assert!(
+                parse_assistant_cli(&assistant_argv(bad)).is_err(),
+                "{bad:?} parsed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn assistant_enabled_off_persists() {
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let off = parse_assistant_cli(&assistant_argv(&["--enabled", "off"])).unwrap();
+        let (value, code) = run_assistant(&pool, off).await;
+        assert_eq!(code, EXIT_OK, "{value}");
+        assert_eq!(value["assistant"]["enabled"], false);
+        let stored = settings::load(&pool).await.unwrap().assistant;
+        assert_eq!(
+            stored,
+            AssistantSettings {
+                enabled: false,
+                ..AssistantSettings::default()
+            },
+            "only the switch changed"
+        );
+        let (shown, code) = run_assistant(
+            &pool,
+            AssistantCommand::Settings(AssistantChanges::default()),
+        )
+        .await;
+        assert_eq!(code, EXIT_OK, "{shown}");
+        assert_eq!(shown["assistant"]["enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_brief_time_is_refused_and_writes_nothing() {
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let late = parse_assistant_cli(&assistant_argv(&["--brief-times", "25:00"])).unwrap();
+        let (value, code) = run_assistant(&pool, late).await;
+        assert_eq!(code, EXIT_INVALID, "{value}");
+        assert_eq!(value["code"], "INVALID_REQUEST");
+        assert!(
+            value["message"].as_str().unwrap().contains("is not HH:MM"),
+            "{value}"
+        );
+        assert_eq!(
+            settings::load(&pool).await.unwrap().assistant,
+            AssistantSettings::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_assistant_record_names_a_project_or_exits_not_found() {
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let record = |project: &str| AssistantCommand::Record {
+            project: project.into(),
+            all: true,
+        };
+        let (value, code) = run_assistant(&pool, record("ferryx")).await;
+        assert_eq!(code, EXIT_NOT_FOUND, "{value}");
+        assert_eq!(value["code"], "NOT_FOUND");
+        let (_, project, _) = ferryx_hub::supervisor::provision_owner(
+            &pool,
+            "qa-owner",
+            "ferryx",
+            "id-ferryx",
+            "local",
+            "/srv/ferryx/.git",
+        )
+        .await
+        .unwrap();
+        let (value, code) = run_assistant(&pool, record("FERRYX")).await;
+        assert_eq!(code, EXIT_OK, "{value}");
+        assert_eq!(value["record"]["projectId"], project.project_id.as_str());
+        assert_eq!(value["record"]["open"], serde_json::json!([]));
+        assert_eq!(value["record"]["closed"], serde_json::json!([]));
     }
 }

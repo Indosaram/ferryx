@@ -100,7 +100,9 @@ async fn run_probe() -> Result<(), Box<dyn std::error::Error>> {
     ).await;
 
     let secure_stream = match transport_result {
-        Ok(ferryx_lib::remote::session_transport::SessionTransport::Attached(secure)) => secure,
+        Ok(ferryx_lib::remote::session_transport::SessionTransport::Attached { secure, .. }) => {
+            secure
+        }
         Ok(ferryx_lib::remote::session_transport::SessionTransport::Plain(_)) => {
             return Err("Unexpected plain transport returned".into());
         }

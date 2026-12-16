@@ -94,6 +94,20 @@ have) yourself, without submitting work.
 
 When nothing needs saying, answer exactly `NO_REPLY`. Nothing is posted.
 
+## Owner settings
+
+An owner instruction that changes how the hub behaves is a setting, not a memory: muting,
+digesting or resuming a whole report source, a collector's sign-in method, a cron job setting,
+the default project. The hub applies the plainly standing ones itself before your turn and
+answers the owner with what changed. A one-off request (summarize these alerts now, resend one,
+sign in now) is work for you, not a setting. For anything else of that kind, send the work action `apply_directive` with
+`text` (the owner's exact words) and a typed `effect`: `{kind: job_config, jobId, patch}` (an
+RFC 7396 merge into the job's settings), `{kind: notify_policy, source, policy: mute|digest|send}`,
+`{kind: mute_source, sources}`, `{kind: login_method, site: kmong|freemoa|fiverr, method:
+kakao|google|naver}` or `{kind: project_default, project}`. Reply with what its result says
+changed. When the result has `noteOnly`, the call is refused, or none of your tools sends that
+action, tell the owner the setting did not change; never say a memory note changed it.
+
 ## Handing over a session the owner already runs
 
 Some owner messages do not ask for new work: they hand you an agent session the owner is already
@@ -365,7 +379,8 @@ pub const DECISION_EXCLUDED_TOOLS: [&str; 3] = ["create_goal", "update_goal", "o
 /// deadline. The conversation asks in its reply instead.
 pub const CONVERSATION_EXCLUDED_TOOLS: [&str; 1] = ["ask_user_question"];
 /// Owner 2026-12-09: a hub-event turn (the system conversation,
-/// [`crate::supervisor::system_work::system_scope`]) only reads and reports status. On top of
+/// [`crate::supervisor::system_work::system_scope`], and the project assistant's,
+/// [`crate::supervisor::assistant::assistant_scope`]) only reads and reports status. On top of
 /// the conversation's exclusions it never registers the engine-native tools that act outside
 /// the hub's work-tool dispatch: [`DECISION_EXCLUDED_TOOLS`] (`create_goal`, `update_goal`,
 /// `omo_browser_bridge`). The engine takes only a deny-list (`tools_exclude`, plus the effect set
@@ -866,7 +881,11 @@ impl MhcProfile {
             SessionRole::Conversation(scope) => {
                 let scope_key = scope.key();
                 let hub_events = scope.project_id.is_none()
-                    && scope.channel_key == crate::supervisor::system_work::SYSTEM_CHANNEL;
+                    && [
+                        crate::supervisor::system_work::SYSTEM_CHANNEL,
+                        crate::supervisor::assistant::ASSISTANT_CHANNEL,
+                    ]
+                    .contains(&scope.channel_key.as_str());
                 let system_tools: &[&str] = if hub_events {
                     &SYSTEM_CONVERSATION_EXCLUDED_TOOLS
                 } else {
@@ -1345,6 +1364,24 @@ mod tests {
             crate::supervisor::system_work::system_scope(),
         ));
         assert_eq!(system.context["memory_write"], "deny");
+        // The project assistant's conversation is a hub-event turn too.
+        let assistant = profile.role_spec(&SessionRole::Conversation(
+            crate::supervisor::assistant::assistant_scope(),
+        ));
+        assert_eq!(
+            assistant.context["tools_exclude"],
+            "bash,edit,write,ask_user_question,create_goal,update_goal,omo_browser_bridge"
+        );
+        assert_eq!(assistant.context["memory_write"], "deny");
+        assert_ne!(assistant.key, system.key);
+        let project_assistant = profile.role_spec(&SessionRole::Conversation(ConversationScope {
+            project_id: Some("p-1".into()),
+            channel_key: crate::supervisor::assistant::ASSISTANT_CHANNEL.into(),
+        }));
+        assert_eq!(
+            project_assistant.context["tools_exclude"],
+            "bash,edit,write,ask_user_question"
+        );
     }
 
     /// mhc's configuration is the only source of a supervisor session's model: no role opens
@@ -1483,6 +1520,24 @@ mod tests {
     #[test]
     fn the_contract_teaches_the_inline_check_separator() {
         assert!(PROFILE_INSTRUCTIONS.contains(crate::lanes::checks::INLINE_CHECK));
+    }
+
+    /// The contract teaches the owner-settings work action and every effect kind it takes.
+    #[test]
+    fn the_contract_teaches_the_owner_settings_action() {
+        assert!(PROFILE_INSTRUCTIONS.contains("`apply_directive`"));
+        for kind in [
+            "mute_source",
+            "notify_policy",
+            "job_config",
+            "login_method",
+            "project_default",
+        ] {
+            assert!(
+                PROFILE_INSTRUCTIONS.contains(kind),
+                "the contract must name {kind}"
+            );
+        }
     }
 
     /// The two work tools every engine advertising `supervisor_work_tools` registers are named

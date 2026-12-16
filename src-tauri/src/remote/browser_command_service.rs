@@ -32,6 +32,8 @@ pub(crate) fn browser_error_response(
         E::SchemeDenied(_) => "BROWSER_URL_SCHEME_DENIED",
         E::ExecutionFailed(_) => "BROWSER_EXECUTION_FAILED",
         E::DialogBlocking { .. } => "BROWSER_DIALOG_BLOCKING",
+        E::EngineNotInstalled { .. } => "BROWSER_ENGINE_NOT_INSTALLED",
+        E::EngineOffscreenUnsupported { .. } => "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED",
         _ => "BROWSER_FAILED",
     };
     DaemonResponse::Error {

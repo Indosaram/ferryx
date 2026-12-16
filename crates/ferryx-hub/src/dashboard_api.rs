@@ -1515,7 +1515,7 @@ pub async fn pending_approvals(State(state): State<HttpState>) -> ApiResult<Json
 
 pub async fn allowlist(State(state): State<HttpState>) -> ApiResult<Json<Value>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT pattern_key, created_at FROM approval_allowlist
+        "SELECT pattern_key, created_at FROM approval_allowlist WHERE disabled_at IS NULL
          UNION SELECT signature, created_at FROM action_precedents WHERE decision = 'allow' AND revoked_at IS NULL
          ORDER BY 2 DESC, 1",
     )
@@ -1549,6 +1549,38 @@ pub async fn precedents(State(state): State<HttpState>) -> ApiResult<Json<Value>
         .collect();
     Ok(Json(json!({"items": items, "precedents": items})))
 }
+
+/// Posts the outbound rate cap held back (`crate::outbound_rate`), newest first, in full; the
+/// collapse line that replaced them points here.
+pub async fn outbound_overflow(State(state): State<HttpState>) -> ApiResult<Json<Value>> {
+    let rows: Vec<OverflowRow> = sqlx::query_as(
+        "SELECT id, platform, channel, thread, text, created_at, flushed_at
+         FROM outbound_overflow ORDER BY id DESC LIMIT ?",
+    )
+    .bind(i64::from(MAX_PAGE_SIZE))
+    .fetch_all(&state.pool)
+    .await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, platform, channel, thread, text, created, flushed)| {
+            json!({
+                "id": id, "platform": platform, "channel": channel, "thread": thread,
+                "text": text, "created_at": created, "flushed_at": flushed,
+            })
+        })
+        .collect();
+    Ok(Json(json!({"items": items})))
+}
+
+type OverflowRow = (
+    i64,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+);
 
 /// The dashboard web root: `DASHBOARD_WEB_ROOT` (the omo plist name) unless
 /// `FERRYX_HUB_WEB_ROOT` overrides it, else `~/.ferryx/hub/web`.
