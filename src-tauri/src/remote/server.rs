@@ -14930,9 +14930,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route(
             "/api/v1/supervisor/peer/memory-sync",
             post(supervisor_memory_peer_api::http_peer_memory_sync).layer(
-                axum::extract::DefaultBodyLimit::max(
-                    crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
-                ),
+                axum::extract::DefaultBodyLimit::max(ferryx_hub::sync::EXCHANGE_BODY_MAX),
             ),
         )
         .route(

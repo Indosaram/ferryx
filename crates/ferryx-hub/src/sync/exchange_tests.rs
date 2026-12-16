@@ -199,14 +199,14 @@ async fn pages_hold_at_most_500_rows_and_one_mebibyte() {
 
     let big = MemoryStore::in_memory().await.unwrap();
     let beta = MemoryStore::in_memory().await.unwrap();
-    let content = "memory note ".repeat(30_000);
-    for n in 0..5 {
+    let content = "memory note ".repeat(5_000);
+    for n in 0..20 {
         put_memory(&big, input(&format!("big{n}"), &content, "holder", false))
             .await
             .unwrap();
     }
     let first = round(&beta, "beta", &big, "holder", None).await;
-    assert_eq!((first.pulled, first.more), (2, true));
+    assert!(first.more && first.pulled < 20, "{first:?}");
     let rows_bytes: usize = all_rows(&beta)
         .await
         .iter()
@@ -214,7 +214,182 @@ async fn pages_hold_at_most_500_rows_and_one_mebibyte() {
         .sum();
     assert!(rows_bytes <= EXCHANGE_PAGE_BYTES);
     sync_until_quiet(&beta, "beta", &big).await;
-    assert_eq!(all_rows(&beta).await.len(), 5);
+    assert_eq!(all_rows(&beta).await.len(), 20);
+}
+
+#[tokio::test]
+async fn a_full_page_in_either_direction_fits_the_route_body_limit() {
+    // JSON escapes a control character to six bytes, the most a byte can grow.
+    let content = format!("note {}", "\u{1}".repeat(20_000));
+    let alpha = MemoryStore::in_memory().await.unwrap();
+    let holder = MemoryStore::in_memory().await.unwrap();
+    for n in 0..10 {
+        put_memory(&alpha, input(&format!("a{n}"), &content, "alpha", false))
+            .await
+            .unwrap();
+        put_memory(&holder, input(&format!("h{n}"), &content, "holder", false))
+            .await
+            .unwrap();
+    }
+    let prepared = prepare_exchange(&alpha, "alpha", "holder", None)
+        .await
+        .unwrap();
+    let page_bytes = |rows: &[SyncedMemory]| -> usize {
+        rows.iter()
+            .map(|m| serde_json::to_vec(m).unwrap().len())
+            .sum()
+    };
+    let pushed = page_bytes(&prepared.request.pushed);
+    assert!(pushed > EXCHANGE_PAGE_BYTES * 9 / 10 && pushed <= EXCHANGE_PAGE_BYTES);
+    let request_body = serde_json::to_vec(&prepared.request).unwrap().len();
+    assert!(request_body <= EXCHANGE_BODY_MAX, "{request_body}");
+
+    let response = apply_exchange(&holder, prepared.request.clone())
+        .await
+        .unwrap();
+    let pulled = page_bytes(&response.rows);
+    assert!(pulled > EXCHANGE_PAGE_BYTES * 9 / 10 && pulled <= EXCHANGE_PAGE_BYTES);
+    let response_body = serde_json::to_vec(&response).unwrap().len();
+    assert!(response_body <= EXCHANGE_BODY_MAX, "{response_body}");
+
+    // The largest memory a machine can write, fully escaped, still fits one page.
+    let widest = format!("x{}", "\u{1}".repeat(MEMORY_CONTENT_MAX_BYTES - 1));
+    let row = put_memory(&alpha, input("widest", &widest, "alpha", false))
+        .await
+        .unwrap();
+    assert!(serde_json::to_vec(&row).unwrap().len() <= EXCHANGE_PAGE_BYTES);
+    // The relay forwards at most 8 MiB, after end-to-end encoding (base64, 4/3).
+    assert!(EXCHANGE_BODY_MAX / 3 * 4 < 8 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn a_memory_over_the_text_cap_is_refused_with_a_typed_code() {
+    let store = MemoryStore::in_memory().await.unwrap();
+    let refused = put_memory(
+        &store,
+        input("huge", &"a".repeat(MEMORY_CONTENT_MAX_BYTES + 1), "alpha", false),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code(), Some(MEMORY_TOO_LARGE));
+    assert!(get_memory(&store, "huge").await.unwrap().is_none());
+    put_memory(
+        &store,
+        input("edge", &"a".repeat(MEMORY_CONTENT_MAX_BYTES), "alpha", false),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_oversize_row_never_holds_up_the_stream() {
+    let holder = MemoryStore::in_memory().await.unwrap();
+    // A row written before the cap existed, larger than a whole page.
+    sqlx::query(
+        "INSERT INTO synced_memories
+            (memory_id, scope, content, origin_host_id, edited_by_user, deleted, revision,
+             content_sha256, updated_at)
+         VALUES ('stored-huge', 'all_projects', ?, 'holder', 0, 0, 1, '', ?)",
+    )
+    .bind("a".repeat(EXCHANGE_PAGE_BYTES + 1))
+    .bind(now_rfc3339())
+    .execute(holder.pool())
+    .await
+    .unwrap();
+    for n in 0..2 {
+        put_memory(&holder, input(&format!("m{n}"), "plain note", "holder", false))
+            .await
+            .unwrap();
+    }
+    let beta = MemoryStore::in_memory().await.unwrap();
+    sync_until_quiet(&beta, "beta", &holder).await;
+    assert!(get_memory(&beta, "stored-huge").await.unwrap().is_none());
+    assert_eq!(all_rows(&beta).await.len(), 2);
+    assert_eq!(list_sync_peers(&beta).await.unwrap()[0].pulled_through, 3);
+
+    // Pushed the other way, it is passed over too.
+    let mut huge = get_memory(&holder, "m0").await.unwrap().unwrap();
+    huge.memory_id = "pushed-huge".into();
+    huge.content = "b".repeat(EXCHANGE_PAGE_BYTES + 1);
+    let answer = apply_exchange(
+        &holder,
+        MemoryExchangeRequest {
+            from_machine_id: "gamma".into(),
+            pushed: vec![huge],
+            pull_since: 0,
+            limit: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((answer.applied, answer.skipped), (0, 1));
+    assert!(get_memory(&holder, "pushed-huge").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn an_answer_lost_before_a_takeover_still_delivers_the_rows() {
+    let first_holder = MemoryStore::in_memory().await.unwrap();
+    let standby = MemoryStore::in_memory().await.unwrap();
+    for n in 0..3 {
+        put_memory(
+            &first_holder,
+            input(&format!("h{n}"), "written before failover", "first", false),
+        )
+        .await
+        .unwrap();
+    }
+    // The standby asks; the holder answers, but the answer never arrives.
+    let lost = prepare_exchange(&standby, "standby", "first", None)
+        .await
+        .unwrap();
+    let answer = apply_exchange(&first_holder, lost.request.clone())
+        .await
+        .unwrap();
+    assert_eq!(answer.rows.len(), 3);
+    record_exchange_failure(&standby, "first", "link down")
+        .await
+        .unwrap();
+
+    // Takeover: the standby holds the lease, so the old holder is the one that asks now.
+    for _ in 0..100 {
+        let outcome = round(&first_holder, "first", &standby, "standby", None).await;
+        if !outcome.more && !outcome.changed() {
+            break;
+        }
+    }
+    assert_eq!(
+        visible_rows(&standby).await,
+        visible_rows(&first_holder).await
+    );
+    assert_eq!(all_rows(&standby).await.len(), 3);
+}
+
+#[tokio::test]
+async fn a_replaced_holder_is_detected_even_when_the_round_pushes_rows() {
+    let alpha = MemoryStore::in_memory().await.unwrap();
+    let old_holder = MemoryStore::in_memory().await.unwrap();
+    for n in 0..2 {
+        put_memory(
+            &old_holder,
+            input(&format!("h{n}"), "holder note", "holder", false),
+        )
+        .await
+        .unwrap();
+    }
+    sync_until_quiet(&alpha, "alpha", &old_holder).await;
+    // More new rows than the pull cursor counts, all sent in the first round to the new store.
+    for n in 0..3 {
+        put_memory(&alpha, input(&format!("a{n}"), "alpha note", "alpha", false))
+            .await
+            .unwrap();
+    }
+
+    let new_holder = MemoryStore::in_memory().await.unwrap();
+    let reset = round(&alpha, "alpha", &new_holder, "holder", None).await;
+    assert!(reset.more, "a replaced peer asks for another round");
+    sync_until_quiet(&alpha, "alpha", &new_holder).await;
+    assert_eq!(visible_rows(&new_holder).await, visible_rows(&alpha).await);
+    assert_eq!(all_rows(&new_holder).await.len(), 5);
 }
 
 #[tokio::test]

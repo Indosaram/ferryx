@@ -19,8 +19,19 @@ use crate::supervisor::memory_import::looks_like_secret;
 
 /// Most rows one page of an exchange carries in either direction.
 pub const EXCHANGE_PAGE_ROWS: usize = 500;
-/// Most serialized bytes one page carries; a single larger row still goes alone.
+/// Most serialized bytes one page carries. A row larger than this is never exchanged: pushes and
+/// pulls pass over it (the cursor still moves), so it cannot hold the stream up.
+/// [`super::put_memory`] refuses text that could produce such a row.
 pub const EXCHANGE_PAGE_BYTES: usize = 1024 * 1024;
+/// Body limit of the peer exchange route: one full page plus the envelope around it, well under
+/// the relay's 8 MiB request cap even after end-to-end encoding.
+pub const EXCHANGE_BODY_MAX: usize = 2 * 1024 * 1024;
+
+fn serialized_len(memory: &SyncedMemory) -> Result<usize> {
+    serde_json::to_vec(memory)
+        .map(|bytes| bytes.len())
+        .map_err(|error| HubError::message(format!("serialize memory: {error}")))
+}
 
 type Tx = sqlx::Transaction<'static, sqlx::Sqlite>;
 
@@ -117,7 +128,8 @@ impl From<MergeCounts> for MemoryMergeResult {
 
 /// Merges `incoming` versions inside `tx`. A version is applied only when it outranks the stored
 /// one ([`VersionKey`]); the same version again (an echo) is skipped without a revision bump.
-/// Rows whose content looks like a secret are rejected, tombstones included. `received_from`
+/// Rows whose content looks like a secret are rejected, tombstones included, and a row larger
+/// than a page is skipped. `received_from`
 /// is recorded on every applied row so it is never sent back to that peer.
 pub(crate) async fn merge_in(
     tx: &mut Tx,
@@ -132,6 +144,10 @@ pub(crate) async fn merge_in(
     for item in incoming {
         if looks_like_secret(&item.content) {
             counts.rejected_secrets += 1;
+            continue;
+        }
+        if serialized_len(item)? > EXCHANGE_PAGE_BYTES {
+            counts.skipped += 1;
             continue;
         }
         let mut item = item.clone();
@@ -192,8 +208,9 @@ pub(crate) async fn merge_in(
     Ok(counts)
 }
 
-/// One page of this store's rows after `since`, for `peer`: rows that came from `peer` and rows
-/// that look like secrets are passed over (the cursor still moves past them). Returns the rows,
+/// One page of this store's rows after `since`, for `peer`: rows that came from `peer`, rows
+/// that look like secrets and rows larger than a page are passed over (the cursor still moves
+/// past them). Returns the rows,
 /// the revision the page covers and whether more rows follow.
 async fn page_for(
     tx: &mut Tx,
@@ -219,10 +236,12 @@ async fn page_for(
                 through = memory.revision;
                 continue;
             }
-            let size = serde_json::to_vec(&memory)
-                .map_err(|error| HubError::message(format!("serialize memory: {error}")))?
-                .len();
-            if rows.len() == max_rows || (!rows.is_empty() && bytes + size > EXCHANGE_PAGE_BYTES) {
+            let size = serialized_len(&memory)?;
+            if size > EXCHANGE_PAGE_BYTES {
+                through = memory.revision;
+                continue;
+            }
+            if rows.len() == max_rows || bytes + size > EXCHANGE_PAGE_BYTES {
                 return Ok((rows, through, true));
             }
             bytes += size;
@@ -305,9 +324,14 @@ pub(crate) async fn merge_from_peer(
 
 /// Serves one exchange round: merges the requester's rows, then answers one page of this store's
 /// rows after `pullSince` (never the requester's own rows back), all in one transaction. A
-/// `pullSince` beyond this store's newest revision means the requester knew a store that no
-/// longer exists here; the page then starts from the beginning, and its `rowsThrough` below
-/// `pullSince` tells the requester to push everything again.
+/// `pullSince` beyond this store's newest revision (read before anything is merged) means the
+/// requester knew a store that no longer exists here: its rows are not merged this round, and the
+/// page starts from the beginning, so its `rowsThrough` stays below `pullSince` and tells the
+/// requester to push everything again.
+///
+/// The responder records only what the requester has acknowledged: its push cursor for the peer
+/// becomes `pullSince`, never the page it is about to answer, because that answer may be lost and
+/// the cursor is the one this store pushes from when it becomes the requester.
 pub async fn apply_exchange(
     store: &MemoryStore,
     request: MemoryExchangeRequest,
@@ -318,21 +342,26 @@ pub async fn apply_exchange(
         .unwrap_or(EXCHANGE_PAGE_ROWS)
         .clamp(1, EXCHANGE_PAGE_ROWS);
     let mut tx = store.pool().begin_write().await?;
-    let counts = merge_in(&mut tx, Some(&peer), &request.pushed).await?;
     let newest: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(revision), 0) FROM synced_memories")
         .fetch_one(&mut *tx)
         .await?;
-    let since = if request.pull_since > newest {
+    let store_replaced = request.pull_since > newest;
+    let mut cursors = peer_cursors(&mut tx, &peer).await?;
+    let counts = if store_replaced {
+        MergeCounts::default()
+    } else {
+        if let Some(sent) = request.pushed.iter().map(|m| m.revision).max() {
+            cursors.pulled_through = cursors.pulled_through.max(sent);
+        }
+        merge_in(&mut tx, Some(&peer), &request.pushed).await?
+    };
+    let since = if store_replaced {
         0
     } else {
         request.pull_since.max(0)
     };
     let (rows, rows_through, more) = page_for(&mut tx, &peer, since, limit).await?;
-    let mut cursors = peer_cursors(&mut tx, &peer).await?;
-    if let Some(sent) = request.pushed.iter().map(|m| m.revision).max() {
-        cursors.pulled_through = cursors.pulled_through.max(sent);
-    }
-    cursors.pushed_through = rows_through;
+    cursors.pushed_through = since;
     save_peer(&mut tx, &peer, &cursors).await?;
     tx.commit().await?;
     Ok(MemoryExchangeResponse {

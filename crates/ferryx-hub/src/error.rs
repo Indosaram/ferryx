@@ -26,6 +26,10 @@ pub enum HubError {
     /// A contract entry point whose owning lane has not landed yet; wire code `NOT_IMPLEMENTED`.
     #[error("NOT_IMPLEMENTED: {0}")]
     NotImplemented(String),
+    /// A memory write larger than [`crate::sync::MEMORY_CONTENT_MAX_BYTES`]; wire code
+    /// `MEMORY_TOO_LARGE`.
+    #[error("MEMORY_TOO_LARGE: {0}")]
+    MemoryTooLarge(String),
 }
 
 pub type Result<T> = std::result::Result<T, HubError>;
@@ -44,6 +48,7 @@ impl HubError {
         match self {
             Self::LegacyLaneHistorical(_) => Some(crate::lanes::runner::LEGACY_LANE_HISTORICAL),
             Self::NotImplemented(_) => Some(crate::supervisor_chat::ops::NOT_IMPLEMENTED),
+            Self::MemoryTooLarge(_) => Some(crate::sync::MEMORY_TOO_LARGE),
             _ => None,
         }
     }

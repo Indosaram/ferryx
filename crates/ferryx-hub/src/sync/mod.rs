@@ -37,8 +37,15 @@ mod exchange_tests;
 pub use exchange::{
     apply_exchange, complete_exchange, import_from_hub, list_sync_peers, prepare_exchange,
     record_exchange_failure, ExchangeOutcome, MemorySyncPeer, PreparedExchange,
-    EXCHANGE_PAGE_BYTES, EXCHANGE_PAGE_ROWS,
+    EXCHANGE_BODY_MAX, EXCHANGE_PAGE_BYTES, EXCHANGE_PAGE_ROWS,
 };
+
+/// Most bytes one memory's text (content, project binding and thread id together) may hold.
+/// Even fully JSON-escaped (6 bytes a byte) such a row stays well under
+/// [`EXCHANGE_PAGE_BYTES`], so every memory a machine can write fits one exchange page.
+pub const MEMORY_CONTENT_MAX_BYTES: usize = 64 * 1024;
+/// Wire code of a memory write over [`MEMORY_CONTENT_MAX_BYTES`].
+pub const MEMORY_TOO_LARGE: &str = "MEMORY_TOO_LARGE";
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -402,6 +409,14 @@ async fn put_memory_at(
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_owned);
+    let text_bytes = content.len()
+        + project_binding.as_deref().map_or(0, str::len)
+        + thread_id.as_deref().map_or(0, str::len);
+    if text_bytes > MEMORY_CONTENT_MAX_BYTES {
+        return Err(HubError::MemoryTooLarge(format!(
+            "memory text is {text_bytes} bytes; at most {MEMORY_CONTENT_MAX_BYTES} are kept"
+        )));
+    }
     match input.scope {
         MemoryScope::Project if project_binding.is_none() => {
             return Err(HubError::message(
