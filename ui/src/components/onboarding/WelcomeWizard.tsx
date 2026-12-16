@@ -256,6 +256,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
         return (
           <SupervisorStep
             projects={supervisorProjects}
+            localAgents={agents}
             onReady={() => {
               setSupervisorReady(true);
               onStepCompleted("supervisor");
