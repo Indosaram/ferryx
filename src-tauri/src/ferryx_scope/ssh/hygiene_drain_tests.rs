@@ -6,6 +6,7 @@ const D_EMPTY: &str = "00000000000000000000000000000001";
 const D_BUSY: &str = "00000000000000000000000000000002";
 const D_FAIL: &str = "00000000000000000000000000000003";
 const D_DEAD: &str = "00000000000000000000000000000004";
+const D_CLIENT: &str = "00000000000000000000000000000005";
 
 fn id(tag: &str, digest: &str) -> RootId {
     RootId {
@@ -25,7 +26,9 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 const EMPTY_REPLY: &str = r#"{"ok":true,"data":[]}"#;
-const BUSY_REPLY: &str = r#"{"ok":true,"data":[{"target":"t1","pid":4242,"exited":false}]}"#;
+/// One session whose fields hold a nested empty `"data":[]`: still occupied.
+const BUSY_REPLY: &str =
+    r#"{"data":[{"target":{"data":[]},"pid":4242,"exited":false}],"ok":true}"#;
 
 fn root(tag: &str, digest: &str, pid: Option<u32>, listing: Listing) -> RootFacts {
     RootFacts {
@@ -169,6 +172,27 @@ fn hygiene_drain_removes_dead_root_but_not_one_a_helper_runs_from() {
 }
 
 #[test]
+fn hygiene_drain_never_retires_a_bridge_client_named_as_the_published_pid() {
+    // A reused pid, or a stale endpoint, can name a `bridge` client of the helper: same binary
+    // and name, but it belongs to another desktop's connection.
+    let survey = Survey {
+        roots: vec![root(TAG, D_EMPTY, Some(40), Listing::Sessions(0))],
+        processes: vec![HelperProcess {
+            pid: 40,
+            args: format!(
+                "/home/u/.ferryx/versions/{TAG}/bin/ferryx-remote-helper bridge --mux --root /home/u/.ferryx/r/{TAG}/{D_EMPTY}"
+            ),
+        }],
+        versions: vec![TAG.into()],
+    };
+    let plan = plan(&survey, Platform::Posix);
+    assert!(plan.retire.is_empty());
+    assert!(plan.remove.is_empty());
+    assert_eq!(plan.kept, vec![(id(TAG, D_EMPTY), UNPUBLISHED)]);
+    assert!(plan.versions.is_empty());
+}
+
+#[test]
 fn hygiene_drain_windows_markers_match_case_insensitively() {
     let survey = Survey {
         roots: vec![root(TAG, D_EMPTY, None, Listing::NotQueried)],
@@ -278,6 +302,10 @@ case "$1" in
     if [ -p "$3/ready" ]; then echo up > "$3/ready"; fi
     while :; do sleep 1; done ;;
   bridge)
+    if [ "$2" = --mux ]; then
+      if [ -p "$4/ready" ]; then echo up > "$4/ready"; fi
+      while :; do sleep 1; done
+    fi
     cat > /dev/null
     if [ -e "$4/fake-fail" ]; then echo 'REMOTE_UNAVAILABLE: fake' >&2; exit 1; fi
     cat "$4/fake-reply" ;;
@@ -320,15 +348,16 @@ esac
     }
 
     // Starts the fake detached (reparented away from the test) and returns once it runs.
-    fn spawn_helper(fake: &Path, root: &Path) -> u32 {
+    fn spawn_helper(fake: &Path, root: &Path, mode: &str) -> u32 {
         let output = Command::new("/bin/sh")
             .arg("-c")
             .arg(
-                "mkfifo \"$1/ready\" || exit 1; \"$0\" daemon --root \"$1\" </dev/null >/dev/null 2>&1 & \
+                "mkfifo \"$1/ready\" || exit 1; \"$0\" $2 --root \"$1\" </dev/null >/dev/null 2>&1 & \
                  echo $!; timeout 10 sh -c 'read _ < \"$0\"' \"$1/ready\" || exit 1; rm -f \"$1/ready\"",
             )
             .arg(fake)
             .arg(root)
+            .arg(mode)
             .output()
             .expect("spawn fake helper");
         assert!(output.status.success(), "fake helper did not start");
@@ -376,13 +405,19 @@ esac
     )
     .unwrap();
 
+    let client = make_root(TAG, D_CLIENT);
+    std::fs::write(client.join("fake-reply"), frame(EMPTY_REPLY)).unwrap();
+
     let mut helpers = Helpers(Vec::new());
-    let empty_pid = spawn_helper(&fake, &empty);
+    let empty_pid = spawn_helper(&fake, &empty, "daemon");
     helpers.0.push(empty_pid);
-    let busy_pid = spawn_helper(&fake, &busy);
+    let busy_pid = spawn_helper(&fake, &busy, "daemon");
     helpers.0.push(busy_pid);
-    let failing_pid = spawn_helper(&fake, &failing);
+    let failing_pid = spawn_helper(&fake, &failing, "daemon");
     helpers.0.push(failing_pid);
+    // A mux bridge client whose pid the root's endpoint names: never a helper to stop.
+    let client_pid = spawn_helper(&fake, &client, "bridge --mux");
+    helpers.0.push(client_pid);
 
     let quoted_home = format!("'{}'", home.path().display());
     let survey = parse_survey(&sh(&survey_script(Platform::Posix, &quoted_home))).unwrap();
@@ -391,6 +426,7 @@ esac
     assert_eq!(drain.remove, vec![id(OLD, D_DEAD)]);
     assert!(drain.kept.contains(&(id(TAG, D_BUSY), OCCUPIED)));
     assert!(drain.kept.contains(&(id(TAG, D_FAIL), LIST_FAILED)));
+    assert!(drain.kept.contains(&(id(TAG, D_CLIENT), LIST_FAILED)));
     assert_eq!(drain.versions, vec![OLD.to_string()]);
 
     // A stale plan that names the occupied and the failing helper: the host re-checks
@@ -399,13 +435,14 @@ esac
         retire: vec![
             (busy_pid, vec![id(TAG, D_BUSY)]),
             (failing_pid, vec![id(TAG, D_FAIL)]),
+            (client_pid, vec![id(TAG, D_CLIENT)]),
         ],
         ..DrainPlan::default()
     };
     let refused = parse_outcome(&sh(&action_script(&stale, Platform::Posix, &quoted_home)));
     assert!(refused.stopped.is_empty(), "{refused:?}");
     assert!(refused.removed_roots.is_empty(), "{refused:?}");
-    assert_eq!(refused.kept.len(), 2, "{refused:?}");
+    assert_eq!(refused.kept.len(), 3, "{refused:?}");
 
     let outcome = parse_outcome(&sh(&action_script(&drain, Platform::Posix, &quoted_home)));
     assert_eq!(outcome.stopped, vec![empty_pid], "{outcome:?}");
@@ -422,6 +459,8 @@ esac
     assert!(!fx.join("r").join(OLD).exists());
     assert!(running(busy_pid));
     assert!(running(failing_pid));
+    assert!(running(client_pid));
+    assert!(client.join("endpoint.json").is_file());
     assert!(busy.join("endpoint.json").is_file());
     assert!(failing.join("endpoint.json").is_file());
     assert!(fake.is_file());

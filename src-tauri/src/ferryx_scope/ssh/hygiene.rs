@@ -468,6 +468,12 @@ pub mod drain {
     /// Bytes of a `pty.list` reply the survey reports; a longer reply lists sessions anyway.
     const LIST_REPLY_LIMIT: usize = 4096;
 
+    /// The only replies the host-side re-check accepts as "no session": the helper's whole
+    /// `pty.list` answer with an empty list, in either key order serde_json may emit. The host has
+    /// no JSON parser, so anything else - more sessions, a nested `"data":[]`, an error - counts
+    /// as occupied. The survey's reply is parsed as JSON by [`parse_listing`].
+    const EMPTY_REPLIES: [&str; 2] = [r#"{"data":[],"ok":true}"#, r#"{"ok":true,"data":[]}"#];
+
     pub const OCCUPIED: &str = "its helper lists sessions";
     pub const LIST_FAILED: &str = "its helper did not answer pty.list";
     pub const UNPUBLISHED: &str = "a helper runs from it without publishing it";
@@ -623,6 +629,16 @@ pub mod drain {
         }
     }
 
+    /// A reply frame (4-byte big-endian length, then `body`) as the lowercase hex `od` prints.
+    fn frame_hex(body: &str) -> String {
+        (body.len() as u32)
+            .to_be_bytes()
+            .iter()
+            .chain(body.as_bytes())
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
     fn decode_hex(hex: &str) -> Option<Vec<u8>> {
         if hex.len() % 2 != 0 {
             return None;
@@ -698,11 +714,20 @@ pub mod drain {
         }
     }
 
+    /// A helper daemon, as opposed to a `bridge` client of one (same binary, same name).
+    fn is_daemon(args: &str) -> bool {
+        args.split_whitespace().any(|word| word == "daemon")
+    }
+
     /// The live helper serving `root`: its published pid when that process is a live helper,
     /// else any live helper whose command line names the root.
     fn live_pid(survey: &Survey, platform: Platform, root: &RootFacts) -> Option<u32> {
         if let Some(pid) = root.endpoint_pid {
-            if survey.processes.iter().any(|process| process.pid == pid) {
+            if survey
+                .processes
+                .iter()
+                .any(|process| process.pid == pid && is_daemon(&process.args))
+            {
                 return Some(pid);
             }
         }
@@ -828,7 +853,7 @@ pub mod drain {
             r#"fx={home}/.ferryx
 fx_out=$(mktemp "${{TMPDIR:-/tmp}}/ferryx-drain.XXXXXX") || exit 1
 trap 'rm -f "$fx_out"' EXIT
-fx_alive() {{ kill -0 "$1" 2>/dev/null || return 1; s=$(ps -p "$1" -o stat= -o comm= 2>/dev/null | sed 's/^ *//') || return 1; case "$s" in Z*|'') return 1;; esac; printf '%s\n' "$s" | grep -Eq '[ /]ferryx-remote-h(elper)? *$'; }}
+fx_alive() {{ kill -0 "$1" 2>/dev/null || return 1; s=$(ps -p "$1" -o stat= -o comm= 2>/dev/null | sed 's/^ *//') || return 1; case "$s" in Z*|'') return 1;; esac; printf '%s\n' "$s" | grep -Eq '[ /]ferryx-remote-h(elper)? *$' || return 1; ps -p "$1" -o args= 2>/dev/null | grep -Eq '(^| )daemon( |$)'; }}
 fx_ep_pid() {{ [ -f "$1/endpoint.json" ] && tr -d ' \t\r\n' < "$1/endpoint.json" 2>/dev/null | sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p'; }}
 fx_procs() {{ ps -A -o pid= -o stat= -o comm= 2>/dev/null | while read -r p st c; do case "$st" in Z*) continue;; esac; case "$c" in *ferryx-remote-h|*ferryx-remote-helper) printf '%s\t%s\n' "$p" "$(ps -p "$p" -o args= 2>/dev/null)";; esac; done; }}
 fx_mentioned() {{ fx_procs | cut -f2- | grep -Eq -- "$1"; }}
@@ -846,10 +871,12 @@ fx_list() {{
   if [ "$rc" -ne 0 ]; then fx_err="bridge exited $rc"; return 1; fi
   if [ ! -s "$fx_out" ]; then fx_err='empty reply'; return 1; fi
 }}
-fx_empty() {{ LC_ALL=C grep -a -q '"ok":true' "$fx_out" && LC_ALL=C grep -a -q '"data":\[\]' "$fx_out"; }}
+fx_empty() {{ h=$(od -An -v -tx1 "$fx_out" | tr -d ' \n'); [ "$h" = "{empty_a}" ] || [ "$h" = "{empty_b}" ]; }}
 "#,
             frame = posix_list_frame(),
             list_secs = LIST_TIMEOUT_SECS,
+            empty_a = frame_hex(EMPTY_REPLIES[0]),
+            empty_b = frame_hex(EMPTY_REPLIES[1]),
         )
     }
 
@@ -859,7 +886,7 @@ fx_empty() {{ LC_ALL=C grep -a -q '"ok":true' "$fx_out" && LC_ALL=C grep -a -q '
             r#"$fx = Join-Path {home} '.ferryx'
 function FxOut([string]$line) {{ [Console]::Out.WriteLine($line) }}
 function FxProcs {{ @(Get-CimInstance Win32_Process -Filter "Name='ferryx-remote-helper.exe'" -ErrorAction SilentlyContinue | ForEach-Object {{ [pscustomobject]@{{ Id = [int]$_.ProcessId; Args = [string]$_.CommandLine }} }}) }}
-function FxAlive([int]$id) {{ $p = Get-Process -Id $id -ErrorAction SilentlyContinue; [bool]($p -and $p.ProcessName -eq 'ferryx-remote-helper') }}
+function FxAlive([int]$id) {{ $p = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction SilentlyContinue; [bool]($p -and $p.Name -eq 'ferryx-remote-helper.exe' -and ([string]$p.CommandLine) -match '(^|\s)daemon(\s|$)') }}
 function FxEp([string]$root) {{ $f = Join-Path $root 'endpoint.json'; if (-not [IO.File]::Exists($f)) {{ return $null }}; try {{ [IO.File]::ReadAllText($f) | ConvertFrom-Json }} catch {{ $null }} }}
 function FxMentioned([string]$re) {{ [bool](FxProcs | Where-Object {{ $_.Args -match $re }}) }}
 function FxRead($s, [byte[]]$b) {{ $o = 0; while ($o -lt $b.Length) {{ $n = $s.Read($b, $o, $b.Length - $o); if ($n -le 0) {{ throw 'helper closed the connection' }}; $o += $n }} }}
@@ -881,9 +908,11 @@ function FxCall([string]$root, [string]$op) {{
     return ,([byte[]]($rh + $rb))
   }} finally {{ $c.Close() }}
 }}
-function FxEmpty([byte[]]$frame) {{ $t = [Text.Encoding]::UTF8.GetString($frame, 4, $frame.Length - 4); $t.Contains('"ok":true') -and $t.Contains('"data":[]') }}
+function FxEmpty([byte[]]$frame) {{ $t = [Text.Encoding]::UTF8.GetString($frame, 4, $frame.Length - 4); $t -ceq '{empty_a}' -or $t -ceq '{empty_b}' }}
 "#,
             limit = LIST_REPLY_LIMIT,
+            empty_a = EMPTY_REPLIES[0],
+            empty_b = EMPTY_REPLIES[1],
         )
     }
 
