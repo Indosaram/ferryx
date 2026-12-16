@@ -306,6 +306,25 @@ fn a_frame_that_is_no_json_object_or_no_panel_frame_is_not_relayed() {
     );
 }
 
+/// A standby's desktop learns the holder's lane rows from this relay, and gates qualified keys
+/// on `keyFormat`: the frame must reach it whole, capability included.
+#[test]
+fn a_holder_panel_lanes_frame_reaches_the_desktop_with_its_key_format() {
+    let model = json!({
+        "sections": [{"workspaceId": "mach-pro~ferryx", "rows": [{
+            "worktreeKey": "w:mach-pro~ferryx/polish", "workspaceId": "mach-pro~ferryx",
+            "effectiveState": "pinned",
+        }]}],
+        "revision": 3,
+        "keyFormat": 2,
+    });
+    let frame = json!({"type": "panel.lanes", "model": model});
+    assert_eq!(
+        relayed(&names(), &frame.to_string()),
+        Some((SUPERVISOR_PANEL_EVENT, frame))
+    );
+}
+
 #[test]
 fn only_session_entries_of_this_machines_panes_are_dropped() {
     let names = names();

@@ -1205,11 +1205,15 @@ export function AddWorktreeDialog({
 
 type RemoveProjectDialogProps = {
   project: RegisteredProject;
+  /** The project is listed from the account sidebar, so removing it removes it on every machine. */
+  allMachines?: boolean;
+  /** This desktop's daemon cannot end this project's sessions on removal; they keep running. */
+  sessionsKept?: boolean;
   onClose: () => void;
   onConfirm: () => void;
 };
 
-export function RemoveProjectDialog({ project, onClose, onConfirm }: RemoveProjectDialogProps) {
+export function RemoveProjectDialog({ project, allMachines = false, sessionsKept = false, onClose, onConfirm }: RemoveProjectDialogProps) {
   const { hosts } = useSshHosts();
   const target = project.target;
   const isRemote = target?.kind === "ssh";
@@ -1255,10 +1259,18 @@ export function RemoveProjectDialog({ project, onClose, onConfirm }: RemoveProje
           <p className="text-foreground">
             Are you sure you want to remove <span className="font-semibold">{displayName}</span> from Ferryx?
           </p>
-          <p className="text-[11px] text-muted-foreground">
-            This removes the project from your sidebar and terminates all running terminal sessions and processes in this project. Your repository files at{" "}
+          <p className="text-[11px] text-muted-foreground" data-testid="remove-project-sessions" data-sessions-kept={sessionsKept}>
+            {sessionsKept
+              ? "This removes the project from your sidebar. Its terminal sessions on this machine keep running until you close them; after the background service is updated, choose Retry in the notice to end them."
+              : "This removes the project from your sidebar and terminates all running terminal sessions and processes in this project."}{" "}
+            Your repository files at{" "}
             <span className="break-all font-mono text-muted-foreground">{project.repoRoot}</span> will not be deleted.
           </p>
+          {allMachines ? (
+            <p className="text-[11px] text-muted-foreground">
+              The project is removed from the sidebar on all machines signed in to your account.
+            </p>
+          ) : null}
         </div>
         <div className="flex justify-end gap-2 border-t border-border px-3 py-2">
           <button

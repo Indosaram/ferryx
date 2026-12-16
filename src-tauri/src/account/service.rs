@@ -68,6 +68,7 @@ pub struct AccountState {
     challenges: Mutex<HashMap<String, EnrollChallenge>>,
     signing_key: Mutex<Option<Arc<SigningKey>>>,
     liveness_probe: Mutex<Option<MachineLivenessProbe>>,
+    sidebar_watches: Mutex<HashMap<String, tokio::sync::watch::Sender<i64>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -145,6 +146,7 @@ impl AccountState {
             challenges: Mutex::new(HashMap::new()),
             signing_key: Mutex::new(None),
             liveness_probe: Mutex::new(None),
+            sidebar_watches: Mutex::new(HashMap::new()),
         }
     }
 
@@ -315,6 +317,67 @@ impl AccountState {
 
     pub(crate) fn load(&self) -> Result<AccountStore, String> {
         AccountStore::load(&self.data_dir)
+    }
+
+    /// Subscribes to `user_id`'s sidebar revision. The registry is bounded like the rate maps:
+    /// when it is full, entries without a reader go first, then any entry, whose parked readers
+    /// wake and re-read the store.
+    pub(crate) fn subscribe_sidebar(&self, user_id: &str) -> tokio::sync::watch::Receiver<i64> {
+        let mut watches = self.sidebar_watches.lock();
+        if let Some(sender) = watches.get(user_id) {
+            return sender.subscribe();
+        }
+        if watches.len() >= RATE_TABLE_MAX_ENTRIES {
+            watches.retain(|_, sender| sender.receiver_count() > 0);
+        }
+        if watches.len() >= RATE_TABLE_MAX_ENTRIES {
+            if let Some(evicted) = watches.keys().next().cloned() {
+                watches.remove(&evicted);
+            }
+        }
+        let (sender, receiver) = tokio::sync::watch::channel(0);
+        watches.insert(user_id.to_string(), sender);
+        receiver
+    }
+
+    /// Wakes every reader parked on `user_id`; called only after the write committed.
+    pub(crate) fn notify_sidebar(&self, user_id: &str, revision: i64) {
+        let mut watches = self.sidebar_watches.lock();
+        if let Some(sender) = watches.get(user_id) {
+            sender.send_replace(revision);
+            if sender.receiver_count() == 0 {
+                watches.remove(user_id);
+            }
+        }
+    }
+
+    /// Drops `user_id`'s entry once its last reader is gone.
+    pub(crate) fn release_sidebar_watch(&self, user_id: &str) {
+        let mut watches = self.sidebar_watches.lock();
+        if watches
+            .get(user_id)
+            .is_some_and(|sender| sender.receiver_count() == 0)
+        {
+            watches.remove(user_id);
+        }
+    }
+
+    /// Removes `user_id`'s entry; dropping its sender wakes every parked reader.
+    pub(crate) fn close_sidebar_watch(&self, user_id: &str) {
+        self.sidebar_watches.lock().remove(user_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sidebar_watch_count(&self) -> usize {
+        self.sidebar_watches.lock().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sidebar_receivers(&self, user_id: &str) -> usize {
+        self.sidebar_watches
+            .lock()
+            .get(user_id)
+            .map_or(0, |sender| sender.receiver_count())
     }
 
     pub(crate) fn mutate<T>(
@@ -2304,6 +2367,16 @@ pub fn router(state: Arc<AccountState>) -> Router {
                 // `413` where the handler types `400 INVALID_CONTINUITY`.
                 .layer(DefaultBodyLimit::max(
                     super::continuity::MAX_BODY_BYTES.max(limit),
+                )),
+        )
+        .route(
+            "/api/account/v1/sidebar",
+            get(super::sidebar_doc::get)
+                .put(super::sidebar_doc::put)
+                // The handler answers a typed `413 SIDEBAR_TOO_LARGE` past 64 KiB, so the route
+                // limit sits above it, like continuity's.
+                .layer(DefaultBodyLimit::max(
+                    super::sidebar_doc::MAX_BODY_BYTES.max(limit),
                 )),
         )
         .route("/api/account/v1/login/consume", post(login_consume))

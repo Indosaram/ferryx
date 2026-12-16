@@ -45,8 +45,9 @@ class IdleSocket implements TunnelWebSocket {
 }
 
 /** One machine whose worktree routes answer from `status` and `remove`; a 2xx delete drops the row. */
-function mountMachine(options: { status: Reply; remove?: Reply }) {
-  let rows: FixtureWorktree[] = [ROOT, FEATURE];
+function mountMachine(options: { status: Reply; remove?: Reply; feature?: FixtureWorktree }) {
+  const feature = options.feature ?? FEATURE;
+  let rows: FixtureWorktree[] = [ROOT, feature];
   const requests: Request[] = [];
   const decode = (body: FetchLikeInit["body"]) =>
     body === undefined ? null : typeof body === "string" ? body : new TextDecoder().decode(body);
@@ -63,7 +64,7 @@ function mountMachine(options: { status: Reply; remove?: Reply }) {
       if (path.startsWith("/api/v1/workspace/worktrees/status?")) return respond(options.status.body, options.status.status);
       if (path === "/api/v1/workspace/worktrees" && method === "DELETE") {
         const reply = options.remove ?? { status: 204, body: null };
-        if (reply.status >= 200 && reply.status < 300) rows = rows.filter((row) => row !== FEATURE);
+        if (reply.status >= 200 && reply.status < 300) rows = rows.filter((row) => row !== feature);
         return reply.body === null ? { status: reply.status, headers: {}, body: new Uint8Array(0) } : respond(reply.body, reply.status);
       }
       if (path === "/api/v1/workspace/projects") {
@@ -185,6 +186,21 @@ describe("phone worktree delete", () => {
     await waitFor(() => expect(machine.listReads()).toBeGreaterThan(listReadsBefore));
     await waitFor(() => expect(querySidebarRow(WS, "feat")).toBeNull());
     expect(querySidebarRow(WS, null)).not.toBeNull();
+  }, 20000);
+
+  it("deletes by the plain wsId when the row's lifecycle key names its machine", async () => {
+    // Key format 2 publishes `w:<machineId>~<wsId>/<slug>`; the computer deletes by its own wsId.
+    const machine = mountMachine({ status: { status: 200, body: READY }, feature: { ...FEATURE, machineId: MACHINE } });
+    const sheet = await openDeleteSheet();
+    const confirm = within(sheet).getByTestId("delete-worktree-confirm");
+    await waitFor(() => expect(confirm).toBeEnabled());
+    const statusRead = machine.requests.find((request) => request.path.startsWith("/api/v1/workspace/worktrees/status?"));
+    expect(new URLSearchParams(statusRead?.path.split("?")[1])).toEqual(new URLSearchParams({ workspaceId: WS, wsId: WS, slug: "feat" }));
+    await act(async () => {
+      fireEvent.click(confirm);
+    });
+    await waitFor(() => expect(machine.deletes()).toHaveLength(1));
+    expect(JSON.parse(machine.deletes()[0].body ?? "null")).toMatchObject({ workspaceId: WS, worktree: { wsId: WS, slug: "feat" } });
   }, 20000);
 
   it("sends deleteBranch only when the person opts in", async () => {

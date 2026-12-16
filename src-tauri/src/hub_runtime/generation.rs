@@ -764,23 +764,45 @@ pub(super) async fn spawn_generation(
     }
     let cron_pool = launch.hub.pool.clone();
     tasks.push(tokio::spawn(async move {
+        let fast_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+        let slow_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
         loop {
-            match ferryx_hub::schedule::drive_due_now(&cron_pool).await {
-                Ok(deliveries) => {
-                    for item in deliveries {
-                        let error = post_cron_delivery(&item).await;
-                        if let Err(error) = ferryx_hub::schedule::remember_delivery(
-                            &cron_pool,
-                            &item.job_id,
-                            error.as_deref(),
-                        )
-                        .await
-                        {
-                            tracing::warn!(%error, job_id = %item.job_id, "cron delivery was not recorded");
-                        }
+            match ferryx_hub::schedule::claim_due_now(&cron_pool).await {
+                Ok(claimed) => {
+                    for job in claimed {
+                        let pool = cron_pool.clone();
+                        let sem = if ferryx_hub::schedule::is_long_running_job(&cron_pool, &job.id).await {
+                            slow_sem.clone()
+                        } else {
+                            fast_sem.clone()
+                        };
+                        tokio::spawn(async move {
+                            let Ok(_permit) = sem.acquire_owned().await else {
+                                return;
+                            };
+                            let job_id = job.id.clone();
+                            match ferryx_hub::schedule::execute_claimed_now(&pool, job).await {
+                                Ok(Some(item)) => {
+                                    let error = post_cron_delivery(&item).await;
+                                    if let Err(error) = ferryx_hub::schedule::remember_delivery(
+                                        &pool,
+                                        &item.job_id,
+                                        error.as_deref(),
+                                    )
+                                    .await
+                                    {
+                                        tracing::warn!(%error, job_id = %item.job_id, "cron delivery was not recorded");
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    tracing::warn!(%error, job_id = %job_id, "cron job execution failed");
+                                }
+                            }
+                        });
                     }
                 }
-                Err(error) => tracing::warn!(%error, "cron drive failed"),
+                Err(error) => tracing::warn!(%error, "cron claim failed"),
             }
             let wait = ferryx_hub::schedule::next_wait_now(&cron_pool)
                 .await

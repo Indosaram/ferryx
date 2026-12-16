@@ -1441,6 +1441,7 @@ fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::SupervisorSettings { enabled: None }
             // A read either answered the stored revision or parked; either answer is repeatable.
             | DaemonRequest::LayoutGet { .. }
+            | DaemonRequest::ListCatalogProjects
             | DaemonRequest::ReferenceChatIdentity
             // Readiness never mutates and answers the same either side of a handover gap.
             | DaemonRequest::VaultStatusV1
@@ -1479,6 +1480,43 @@ fn team_machine_kind(req: &DaemonRequest) -> Option<TeamMachineRequestKind> {
     })
 }
 
+/// The error for a code-less daemon `Error` answer to a request that shipped with
+/// `closeWorkspaceSessionsV1` (`CloseWorkspaceSessions`, `ListCatalogProjects`). A daemon from
+/// before them answers a code-less "Malformed request", so only a daemon that does not
+/// advertise the capability is `DaemonUpgradeRequired`; a code-less failure from one that does
+/// stays an internal error.
+fn close_workspace_sessions_capability_error(message: String, advertised: bool) -> IpcError {
+    let code = if advertised {
+        IpcErrorCode::InternalError
+    } else {
+        IpcErrorCode::DaemonUpgradeRequired
+    };
+    IpcError::new(code, message)
+}
+
+/// The answer to `CloseWorkspaceSessions`; `advertised` is whether the daemon advertises
+/// `closeWorkspaceSessionsV1`. A failure of the request itself carries
+/// `CLOSE_WORKSPACE_SESSIONS_FAILED`.
+fn close_workspace_sessions_reply(
+    response: DaemonResponse,
+    advertised: bool,
+) -> Result<(), IpcError> {
+    match response {
+        DaemonResponse::CloseWorkspaceSessionsOk => Ok(()),
+        DaemonResponse::Error {
+            code: None,
+            message,
+            ..
+        } => Err(close_workspace_sessions_capability_error(
+            message, advertised,
+        )),
+        DaemonResponse::Error { message, .. } => {
+            Err(IpcError::new(IpcErrorCode::InternalError, message))
+        }
+        _ => Err(IpcError::internal("Unexpected daemon response")),
+    }
+}
+
 fn request_type_name(req: &DaemonRequest) -> &'static str {
     match req {
         DaemonRequest::SshPassword { .. } => "sshPassword",
@@ -1507,8 +1545,10 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::LayoutGet { .. } => "layoutGet",
         DaemonRequest::LayoutPut { .. } => "layoutPut",
         DaemonRequest::SyncDesktopLocalProjects { .. } => "syncDesktopLocalProjects",
+        DaemonRequest::ListCatalogProjects => "listCatalogProjects",
         DaemonRequest::SyncDesktopSidebar { .. } => "syncDesktopSidebar",
         DaemonRequest::UnregisterWorkspace { .. } => "unregisterWorkspace",
+        DaemonRequest::CloseWorkspaceSessions { .. } => "closeWorkspaceSessions",
         DaemonRequest::Spawn { .. } => "spawn",
         DaemonRequest::SpawnOperationStatus { .. } => "spawnOperationStatus",
         DaemonRequest::CancelSpawnOperation { .. } => "cancelSpawnOperation",
@@ -5777,6 +5817,27 @@ impl DaemonClient {
         }
     }
 
+    pub async fn list_catalog_projects(
+        &self,
+    ) -> Result<Vec<crate::remote::workspace_catalog::CatalogProject>, IpcError> {
+        match self
+            .send_request(DaemonRequest::ListCatalogProjects)
+            .await?
+        {
+            DaemonResponse::CatalogProjectsOk { projects } => Ok(projects),
+            DaemonResponse::Error {
+                code: None,
+                message,
+                ..
+            } => Err(close_workspace_sessions_capability_error(
+                message,
+                self.supports_close_workspace_sessions().await,
+            )),
+            DaemonResponse::Error { message, .. } => Err(IpcError::internal(message)),
+            _ => Err(IpcError::internal("Unexpected daemon response")),
+        }
+    }
+
     pub async fn sync_desktop_sidebar(&self, model: serde_json::Value) -> Result<u64, IpcError> {
         match self
             .send_request(DaemonRequest::SyncDesktopSidebar { model })
@@ -5824,6 +5885,20 @@ impl DaemonClient {
                 "Unexpected daemon response",
             )),
         }
+    }
+
+    /// Ends every live PTY the daemon owns for the workspace and keeps its
+    /// catalog row (idempotent). An older daemon cannot parse the request.
+    pub async fn close_workspace_sessions(&self, workspace_id: &str) -> Result<(), IpcError> {
+        let resp = self
+            .send_request(DaemonRequest::CloseWorkspaceSessions {
+                workspace_id: workspace_id.to_string(),
+            })
+            .await?;
+        // Only a code-less error needs the capability to tell an older daemon from a failure.
+        let advertised = !matches!(resp, DaemonResponse::Error { code: None, .. })
+            || self.supports_close_workspace_sessions().await;
+        close_workspace_sessions_reply(resp, advertised)
     }
 
     /// Revokes a workspace binding in the daemon (idempotent: an unknown
@@ -6973,6 +7048,14 @@ impl DaemonClient {
             .unwrap_or(false)
     }
 
+    /// Whether the daemon serves `CloseWorkspaceSessions`. An older daemon cannot end a removed
+    /// project's sessions, so the remove dialog says they keep running.
+    pub async fn supports_close_workspace_sessions(&self) -> bool {
+        self.supports_capability(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY)
+            .await
+            .unwrap_or(false)
+    }
+
     pub async fn supports_terminal_continue(&self) -> bool {
         self.supports_capability(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY)
             .await
@@ -7825,6 +7908,58 @@ impl DaemonClient {
 #[cfg(all(test, unix))]
 #[path = "client_handover_tests.rs"]
 mod client_handover_tests;
+
+#[cfg(test)]
+mod close_workspace_sessions_tests {
+    use super::*;
+
+    fn code_less(message: &str) -> DaemonResponse {
+        DaemonResponse::Error {
+            message: message.into(),
+            code: None,
+            details: None,
+        }
+    }
+
+    #[test]
+    fn an_older_daemon_reports_upgrade_required_and_a_failure_stays_internal() {
+        assert!(
+            close_workspace_sessions_reply(DaemonResponse::CloseWorkspaceSessionsOk, true).is_ok()
+        );
+        let older = close_workspace_sessions_reply(
+            code_less("Malformed request: unknown variant `closeWorkspaceSessions`"),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(older.code, IpcErrorCode::DaemonUpgradeRequired);
+        let failed = close_workspace_sessions_reply(
+            DaemonResponse::Error {
+                message: "failed to close session".into(),
+                code: Some(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_FAILED.into()),
+                details: None,
+            },
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(failed.code, IpcErrorCode::InternalError);
+    }
+
+    #[test]
+    fn a_code_less_error_from_a_daemon_that_advertises_the_capability_stays_internal() {
+        let failed =
+            close_workspace_sessions_reply(code_less("daemon is shutting down"), true).unwrap_err();
+        assert_eq!(failed.code, IpcErrorCode::InternalError);
+        assert_eq!(failed.message, "daemon is shutting down");
+    }
+
+    #[test]
+    fn a_catalog_error_is_upgrade_required_only_without_the_capability() {
+        let older = close_workspace_sessions_capability_error("Malformed request".into(), false);
+        assert_eq!(older.code, IpcErrorCode::DaemonUpgradeRequired);
+        let failed = close_workspace_sessions_capability_error("catalog unreadable".into(), true);
+        assert_eq!(failed.code, IpcErrorCode::InternalError);
+    }
+}
 
 #[cfg(test)]
 mod local_control_isolation_tests {

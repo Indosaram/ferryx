@@ -93,6 +93,12 @@ export type RegisteredProject = {
   gitBranch?: string | null;
   gitHead?: string | null;
   hostLabel?: string;
+  /**
+   * `remoteHash` of the account sidebar document (SHA-256 of the normalized git remote). Set only
+   * on the account-derived list, where it groups one repository across machines even when this
+   * desktop does not know the other machine's remote URL. Never persisted.
+   */
+  gitRemoteHash?: string;
 } & (
   | { target?: Exclude<RunTarget, { kind: "pairedDaemon" }>; remoteWorkspaceId?: never }
   | { target: Extract<RunTarget, { kind: "pairedDaemon" }>; remoteWorkspaceId: string }
@@ -287,6 +293,16 @@ export async function syncDesktopLocalProjects(projects: readonly { workspaceId:
   return invokeCommand<void>("cmd_sync_desktop_local_projects", { projects });
 }
 
+/** Every workspace in this machine's daemon catalog with its root; an older daemon rejects it. */
+export async function listCatalogProjects(): Promise<{ workspaceId: string; repoRoot: string }[]> {
+  return invokeCommand<{ workspaceId: string; repoRoot: string }[]>("cmd_project_catalog");
+}
+
+/** The `daemon:` id this desktop gives a paired host's workspace; only Rust mints it. */
+export async function pairedDesktopWorkspaceId(hostId: string, remoteWorkspaceId: string): Promise<string> {
+  return invokeCommand<string>("cmd_paired_desktop_workspace_id", { hostId, remoteWorkspaceId });
+}
+
 /** Publishes the desktop sidebar model; resolves with the revision the daemon assigned. */
 export async function syncDesktopSidebar(model: SidebarModel): Promise<number> {
   return invokeCommand<number>("cmd_sync_desktop_sidebar", { model });
@@ -297,6 +313,21 @@ export async function unregisterProject(request: { workspaceId: string }) {
   if (request.workspaceId.startsWith("daemon:")) return;
   if (!isTauri()) return;
   return invokeCommand<void>("cmd_project_unregister", { request });
+}
+
+/**
+ * Ends every session this machine's daemon runs for a workspace and keeps its catalog row: an
+ * account removal takes the project off every sidebar without unregistering it anywhere.
+ */
+export async function closeProjectSessions(request: { workspaceId: string }) {
+  if (!isTauri()) return;
+  return invokeCommand<void>("cmd_project_close_sessions", { request });
+}
+
+/** Whether this desktop's daemon can end a removed project's sessions (an older one cannot). */
+export async function projectCloseSessionsSupported(): Promise<boolean> {
+  if (!isTauri()) return true;
+  return invokeCommand<boolean>("cmd_project_close_sessions_supported");
 }
 
 export async function revealPath(path: string) {
@@ -1776,6 +1807,8 @@ export type RemoteGatewayStatus = {
   boundAddress: string | null;
   localIp: string | null;
   relayUrl: string | null;
+  /** This machine's account machine id; absent until the machine identity exists. */
+  machineId?: string;
   // N5 (round 2): direct-gateway gate projection — lets the UI distinguish a
   // gated LAN listener from ordinary running status.
   gateStatus?: RemoteGatewayGateStatus | null;

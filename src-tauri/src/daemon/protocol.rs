@@ -63,6 +63,11 @@ pub const SSH_TUNNEL_CAPABILITY: &str = "sshTunnelV1";
 pub const LOCAL_SPLIT_LIFECYCLE_CAPABILITY: &str = "localSplitLifecycleV1";
 /// Advertised in `GetCapabilities` by a daemon that serves `PasteWrite`/`CancelPaste`.
 pub const PASTE_CANCEL_CAPABILITY: &str = "pasteCancelV1";
+/// The `Error` code of a `CloseWorkspaceSessions` that failed, so it is never mistaken for the
+/// code-less "Malformed request" of a daemon that predates the request.
+pub const CLOSE_WORKSPACE_SESSIONS_FAILED: &str = "CLOSE_WORKSPACE_SESSIONS_FAILED";
+/// Advertised in `GetCapabilities` by a daemon that serves `CloseWorkspaceSessions`.
+pub const CLOSE_WORKSPACE_SESSIONS_CAPABILITY: &str = "closeWorkspaceSessionsV1";
 /// Optional desktop lifecycle operations; never send them without negotiating this capability.
 pub const LANE_LIFECYCLE_CAPABILITY: &str = "laneLifecycleV1";
 /// Advertised in `GetCapabilities` by a daemon that serves `AgentPromptGet`/`AgentPromptAnswer`.
@@ -1498,6 +1503,8 @@ pub enum DaemonRequest {
     SyncDesktopLocalProjects {
         projects: Vec<crate::remote::workspace_catalog::DesktopLocalProject>,
     },
+    /// Every workspace in this daemon's catalog with its root (read-only).
+    ListCatalogProjects,
     /// The desktop's rendered sidebar model (opaque JSON, schemaVersion 1).
     SyncDesktopSidebar {
         model: serde_json::Value,
@@ -1509,6 +1516,13 @@ pub enum DaemonRequest {
     },
     #[serde(rename_all = "camelCase")]
     UnregisterWorkspace {
+        workspace_id: String,
+    },
+    /// Ends every session of a workspace and forgets its layout, keeping its catalog row. A
+    /// failure answers `Error` with code [`CLOSE_WORKSPACE_SESSIONS_FAILED`]; an older daemon
+    /// answers a code-less "Malformed request".
+    #[serde(rename_all = "camelCase")]
+    CloseWorkspaceSessions {
         workspace_id: String,
     },
     /// Reads one workspace's layout document, parking until it is newer than `after_revision`
@@ -2698,10 +2712,14 @@ pub enum DaemonResponse {
         received_version: u32,
     },
     RegisterWorkspaceOk,
+    CatalogProjectsOk {
+        projects: Vec<crate::remote::workspace_catalog::CatalogProject>,
+    },
     SyncDesktopSidebarOk {
         revision: u64,
     },
     UnregisterWorkspaceOk,
+    CloseWorkspaceSessionsOk,
     #[serde(rename_all = "camelCase")]
     LayoutOk {
         layout: crate::remote::machine_protocol::SharedLayout,

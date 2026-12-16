@@ -21,6 +21,26 @@ pub struct DesktopLocalProject {
     pub repo_root: PathBuf,
 }
 
+/// One registered workspace as `ListCatalogProjects` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogProject {
+    pub workspace_id: String,
+    pub repo_root: PathBuf,
+}
+
+impl Catalog {
+    pub fn projects(&self) -> Vec<CatalogProject> {
+        self.workspaces
+            .iter()
+            .map(|(workspace_id, row)| CatalogProject {
+                workspace_id: workspace_id.clone(),
+                repo_root: row.repo_root.clone(),
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Ownership {
