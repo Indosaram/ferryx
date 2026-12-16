@@ -427,7 +427,6 @@ fn transient(failure: &RequestFailure) -> bool {
             | "INVENTORY_INCOMPLETE"
             | ops::SUPERVISOR_STANDBY
             | ops::TURN_IN_PROGRESS
-            | ops::NOT_IMPLEMENTED
             | ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED
             | ferryx_hub::holder::SUPERVISOR_HOLDER_REPAIR_REQUIRED
             | ferryx_hub::supervisor::request::MEMORY_UNAVAILABLE

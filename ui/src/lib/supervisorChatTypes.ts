@@ -9,7 +9,6 @@ export const SUPERVISOR_CHAT_FRAME = "supervisorChat";
 export const SUPERVISOR_STANDBY = "SUPERVISOR_STANDBY";
 export const TURN_IN_PROGRESS = "TURN_IN_PROGRESS";
 export const CHAT_OUTBOX_FULL = "CHAT_OUTBOX_FULL";
-export const NOT_IMPLEMENTED = "NOT_IMPLEMENTED";
 /** The transport threw before any answer arrived. */
 export const CHAT_OFFLINE = "OFFLINE";
 /** The op has no route on this transport (harness writes on the phone). */

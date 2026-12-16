@@ -48,8 +48,6 @@ pub const SUPERVISOR_STANDBY: &str = crate::holder::SUPERVISOR_STANDBY;
 pub const TURN_IN_PROGRESS: &str = "TURN_IN_PROGRESS";
 /// The daemon's chat outbox is at its entry or byte bound; nothing was queued (409).
 pub const CHAT_OUTBOX_FULL: &str = "CHAT_OUTBOX_FULL";
-/// A contract entry point whose owning lane has not landed yet (501).
-pub const NOT_IMPLEMENTED: &str = "NOT_IMPLEMENTED";
 
 /// The machine id `RuntimeStamp.hostId` names when this hub runs unleased.
 pub const UNLEASED_MACHINE_ID: &str = "local";
@@ -58,11 +56,6 @@ pub const UNLEASED_MACHINE_ID: &str = "local";
 pub const SUPERVISOR_CHAT_EVENT: &str = "supervisor_chat_event";
 /// The `/api/v1/events` machine-socket frame type carrying a [`ChatEvent`] as its `payload`.
 pub const SUPERVISOR_CHAT_FRAME: &str = "supervisorChat";
-
-/// The refusal of an entry point whose owning lane has not landed yet.
-pub fn not_implemented(what: &str) -> RequestFailure {
-    RequestFailure::new(NOT_IMPLEMENTED, format!("{what} is not implemented yet"))
-}
 
 /// One supervisor chat operation. Tagged by `op`; every other field is camelCase.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -800,10 +793,6 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&event).unwrap(),
             json!({"kind": "outboxChanged", "machineId": "m", "queued": 1, "failed": 0})
-        );
-        assert_eq!(
-            crate::supervisor::request::status_for_code(NOT_IMPLEMENTED),
-            501
         );
         assert_eq!(
             crate::supervisor::request::status_for_code(TURN_IN_PROGRESS),

@@ -159,7 +159,6 @@ pub fn status_for_code(code: &str) -> u16 {
         // the hub handed over): a conflict the caller can see, never a server fault.
         "INVALID_STATE" => 409,
         "STORAGE" | "INTERNAL" => 500,
-        crate::supervisor_chat::ops::NOT_IMPLEMENTED => 501,
         "SUPERVISOR_UNAVAILABLE" | "JUDGE_UNAVAILABLE" | "INVENTORY_INCOMPLETE" => 503,
         // The fleet or the session tools could not be read right now.
         "SUPERVISOR_FLEET_UNAVAILABLE" | "SUPERVISOR_SESSIONS_UNAVAILABLE" => 503,
