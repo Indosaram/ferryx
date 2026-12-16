@@ -7310,11 +7310,16 @@ export const RemoteHostConnection: React.FC<{
       label: node.label,
     });
   }, [isAccountMode]);
+  const retryAccountMachine = accountDiscovery.retryMachine;
   const onWorktreeDeleted = useCallback((target: WorktreeDeleteTarget, note: string | null) => {
     setDeleteWorktreeTarget(null);
     setSidebarRefreshKey((key) => key + 1);
+    // An account computer's rows come from discovery, which the sidebar refresh alone does not
+    // re-read: without an open tunnel the deleted row stayed until a reload. Re-probe it the way
+    // pull to refresh does.
+    if (target.machineId) void retryAccountMachine(target.machineId);
     toast.success(`Deleted ${target.label}`, note ? { description: note } : undefined);
-  }, []);
+  }, [retryAccountMachine]);
 
   /* Phone alerts speak to the paired gateway with this device's bearer. */
   const phonePushRequest = useCallback<PushRequest>((path, init = {}) => {

@@ -111,6 +111,7 @@ function mountMachine(options: { status: Reply; remove?: Reply }) {
     requests,
     deletes: () => requests.filter((request) => request.method === "DELETE"),
     sidebarReads: () => requests.filter((request) => request.path === SIDEBAR_PATH).length,
+    listReads: () => requests.filter((request) => request.method === "GET" && request.path.startsWith("/api/v1/workspace/worktrees?")).length,
   };
 }
 
@@ -164,6 +165,7 @@ describe("phone worktree delete", () => {
     const statusRead = machine.requests.find((request) => request.path.startsWith("/api/v1/workspace/worktrees/status?"));
     expect(new URLSearchParams(statusRead?.path.split("?")[1])).toEqual(new URLSearchParams({ workspaceId: WS, wsId: WS, slug: "feat" }));
     const readsBefore = machine.sidebarReads();
+    const listReadsBefore = machine.listReads();
 
     await act(async () => {
       fireEvent.click(confirm);
@@ -179,6 +181,8 @@ describe("phone worktree delete", () => {
       expectedRevision: "7",
     });
     await waitFor(() => expect(machine.sidebarReads()).toBeGreaterThan(readsBefore));
+    // The account computer's own listing is re-read too, so its row does not wait for a reload.
+    await waitFor(() => expect(machine.listReads()).toBeGreaterThan(listReadsBefore));
     await waitFor(() => expect(querySidebarRow(WS, "feat")).toBeNull());
     expect(querySidebarRow(WS, null)).not.toBeNull();
   }, 20000);
