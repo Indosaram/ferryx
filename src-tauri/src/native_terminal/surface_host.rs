@@ -2625,17 +2625,21 @@ fn dispatch_owned_render_inner<R: Runtime>(
                                 // The product's own receipt is the one value that
                                 // carries the authoritative seven-field tuple; the
                                 // frontend emit and the private QA settlement both
-                                // consume it unchanged.
+                                // consume it unchanged. The webview only gets it when a
+                                // pane waits for one; every other frame of the same
+                                // attachment would repeat what it already knows.
                                 if let Some(presentation_receipt) =
                                     pane_liveness_presentation_receipt(frame_attach_tuple.clone(), true)
                                 {
-                                    if let Err(error) = emit_to_session_owner(
-                                        completion_window_for_closure.app_handle(),
-                                        &completion_session_id,
-                                        crate::ipc::native_terminal::NATIVE_TERMINAL_PRESENTATION_RECEIPT_EVENT,
-                                        presentation_receipt.clone(),
-                                    ) {
-                                        tracing::debug!(%error, "Failed to emit pane presentation receipt");
+                                    if completion_snapshot_slot.take_presentation_receipt_request() {
+                                        if let Err(error) = emit_to_session_owner(
+                                            completion_window_for_closure.app_handle(),
+                                            &completion_session_id,
+                                            crate::ipc::native_terminal::NATIVE_TERMINAL_PRESENTATION_RECEIPT_EVENT,
+                                            presentation_receipt.clone(),
+                                        ) {
+                                            tracing::debug!(%error, "Failed to emit pane presentation receipt");
+                                        }
                                     }
                                     #[cfg(feature = "local-split-qa")]
                                     if let Some(channel) = crate::ipc::qa_barrier::active_channel() {
@@ -2722,6 +2726,7 @@ fn dispatch_owned_render_inner<R: Runtime>(
                         {
                             if let Some(receipt) =
                                 pane_liveness_presentation_receipt(frame_attach_tuple, true)
+                                    .filter(|_| slot.take_presentation_receipt_request())
                             {
                                 if let Err(error) = emit_to_session_owner(
                                     surface_window.app_handle(),
@@ -7860,10 +7865,11 @@ impl NativeTerminalSurfaceHostState {
 
             host.render_snapshot(window, layout, &render_input)?
         };
-        if receipt.render_deferred && !render_input.synchronized_output {
-            let schedule_info = self.attached_render_target(&session_id);
-            if let Some((coordinator, slot)) = schedule_info {
-                if coordinator.schedule_render() {
+        if receipt.render_deferred {
+            if let Some((coordinator, slot)) = self.attached_render_target(&session_id) {
+                // The pane learns of the deferred frame only through its receipt.
+                slot.request_presentation_receipt();
+                if !render_input.synchronized_output && coordinator.schedule_render() {
                     let window = window.clone();
                     let hosts = Arc::clone(&self.hosts);
                     let session_id = session_id.clone();
@@ -7971,10 +7977,11 @@ impl NativeTerminalSurfaceHostState {
             host.update_viewport(Some(logical_bounds));
             let receipt = host.render_snapshot(window, layout, &render_input)?;
             drop(hosts);
-            if receipt.render_deferred && !render_input.synchronized_output {
-                let schedule_info = self.attached_render_target(session_id);
-                if let Some((coordinator, slot)) = schedule_info {
-                    if coordinator.schedule_render() {
+            if receipt.render_deferred {
+                if let Some((coordinator, slot)) = self.attached_render_target(session_id) {
+                    // The pane learns of the deferred frame only through its receipt.
+                    slot.request_presentation_receipt();
+                    if !render_input.synchronized_output && coordinator.schedule_render() {
                         let window = window.clone();
                         let hosts = Arc::clone(&self.hosts);
                         let session_id = session_id.to_string();
@@ -9811,6 +9818,117 @@ mod tests {
             *harness.events.lock(),
             vec![FrameEvent::Acquire, FrameEvent::Presented]
         );
+        harness._app.unlisten(listener);
+    }
+
+    #[tokio::test]
+    async fn presentation_receipt_is_emitted_only_when_the_pane_waits_for_one() {
+        use tauri::Listener;
+        let mut harness = DirectRenderHarness::with_deferred_direct_frames(vec![
+            SimulatedAcquisition::Frame,
+            SimulatedAcquisition::Frame,
+            SimulatedAcquisition::Frame,
+            SimulatedAcquisition::Frame,
+            SimulatedAcquisition::Frame,
+        ]);
+        let session_id = harness.request.session_id.clone();
+        let tuple = crate::daemon::protocol::PaneAttachTuple {
+            backend_session_id: session_id.clone(),
+            incarnation: Some("incarnation".into()),
+            daemon_epoch: "1".into(),
+            frontend_session_id: "frontend".into(),
+            pane_identity: "pane".into(),
+            binding_key: "binding".into(),
+            attempt_generation: 1,
+        };
+        harness
+            .state
+            .test_session(&session_id)
+            .lock()
+            .active_attach_tuple = Some(tuple);
+        let (sender, mut receipts) = tokio::sync::mpsc::unbounded_channel();
+        let listener = harness._app.listen(
+            crate::ipc::native_terminal::NATIVE_TERMINAL_PRESENTATION_RECEIPT_EVENT,
+            move |event| {
+                sender.send(event.payload().to_string()).unwrap();
+            },
+        );
+        let no_more_receipts = |receipts: &mut tokio::sync::mpsc::UnboundedReceiver<String>| {
+            matches!(
+                receipts.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            )
+        };
+
+        // A deferred set_bounds: the pane waits for the receipt of the frame painted later.
+        let submitted = harness
+            .state
+            .render(&harness.window, harness.request.clone())
+            .unwrap();
+        assert!(submitted.render_deferred);
+        harness.execute_dispatched().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), receipts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(no_more_receipts(&mut receipts));
+
+        // Output frames of the same attachment present without anybody waiting for them.
+        harness
+            .window
+            .state::<RenderDispatch>()
+            .require_deferred
+            .store(false, Ordering::SeqCst);
+        harness
+            .state
+            .test_session(&session_id)
+            .lock()
+            .pty_resized_at = None;
+        for (sequence, text) in [(2, "first-output"), (3, "second-output")] {
+            send_applied_batch(&harness, sequence, text).await;
+            harness
+                .dispatched
+                .try_recv()
+                .expect("output scheduled a render")();
+        }
+        assert_eq!(
+            harness
+                .events
+                .lock()
+                .iter()
+                .filter(|event| **event == FrameEvent::Presented)
+                .count(),
+            3,
+            "every output frame was presented"
+        );
+        assert!(
+            no_more_receipts(&mut receipts),
+            "frames nobody waits for emit no receipt"
+        );
+
+        // A deferred direct render and a later set_bounds each ask for exactly one more.
+        let current = harness
+            .state
+            .render_current(&harness.window, &session_id)
+            .unwrap();
+        assert!(current.render_deferred);
+        harness.execute_dispatched().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), receipts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(no_more_receipts(&mut receipts));
+        let resubmitted = harness
+            .state
+            .render(&harness.window, harness.request.clone())
+            .unwrap();
+        assert!(resubmitted.render_deferred);
+        harness.execute_dispatched().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), receipts.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(no_more_receipts(&mut receipts));
         harness._app.unlisten(listener);
     }
 
