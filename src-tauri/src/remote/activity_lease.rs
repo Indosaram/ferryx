@@ -19,8 +19,9 @@
 //! module's process-wide lock, and dropping it joins a thread on Linux, so neither ever happens on
 //! a runtime thread or in a request path: one driver task owns the guard and moves every
 //! acquire, drop and battery read onto a blocking thread. Callers only update counters. A failed
-//! OS assertion is logged and published in [`LeaseStatus::inhibiting`]; it never fails a remote
-//! request or socket.
+//! OS assertion is logged and published in [`LeaseStatus::inhibiting`] with its reason in
+//! [`LeaseStatus::refused`] (the `awake` field of `GET /api/v1/capabilities`); it never fails a
+//! remote request or socket.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,7 +32,7 @@ use parking_lot::Mutex;
 use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 
-use crate::power::sleep_inhibit::{on_battery_below, SystemAwakeGuard};
+use crate::power::sleep_inhibit::{on_battery_below, InhibitRefusal, SystemAwakeGuard};
 
 /// How long one remote user write, a detach or a finished turn keeps the host awake.
 pub const HTTP_ACTIVITY_LEASE: Duration = Duration::from_secs(5 * 60);
@@ -48,19 +49,34 @@ const TURN_START_GRACE: Duration = Duration::from_secs(60);
 /// The reason the OS lists beside Ferryx's assertion.
 const REASON: &str = "remote client active";
 
-/// What the lease currently holds, for logs and tests.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What the lease currently holds, as paired clients read it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LeaseStatus {
     /// The lease holds a [`SystemAwakeGuard`].
     pub held: bool,
     /// The OS accepted the sleep assertion behind the guard.
     pub inhibiting: bool,
+    /// Why the OS refused the assertion of a held lease; `None` while it is accepted or the
+    /// lease is not held.
+    pub refused: Option<InhibitRefusal>,
+}
+
+impl LeaseStatus {
+    /// The status of a held lease whose OS assertion was accepted or refused.
+    fn holding(refused: Option<InhibitRefusal>) -> Self {
+        Self {
+            held: true,
+            inhibiting: refused.is_none(),
+            refused,
+        }
+    }
 }
 
 /// The OS side of the lease. Both calls may block and run on a blocking thread only.
 pub(crate) trait AwakePower: Send + Sync + 'static {
-    /// Takes one awake guard and reports whether an OS assertion backs it.
-    fn acquire(&self) -> (Box<dyn Send>, bool);
+    /// Takes one awake guard and reports why no OS assertion backs it, `None` when one does.
+    fn acquire(&self) -> (Box<dyn Send>, Option<InhibitRefusal>);
     /// True while the host runs on battery below [`BATTERY_FLOOR_PERCENT`].
     fn battery_low(&self) -> bool;
 }
@@ -68,10 +84,10 @@ pub(crate) trait AwakePower: Send + Sync + 'static {
 struct SystemPower;
 
 impl AwakePower for SystemPower {
-    fn acquire(&self) -> (Box<dyn Send>, bool) {
+    fn acquire(&self) -> (Box<dyn Send>, Option<InhibitRefusal>) {
         let guard = SystemAwakeGuard::acquire(REASON);
-        let inhibiting = guard.is_effective();
-        (Box::new(guard), inhibiting)
+        let refused = guard.refusal();
+        (Box::new(guard), refused)
     }
 
     fn battery_low(&self) -> bool {
@@ -269,6 +285,11 @@ impl ActivityLease {
     pub fn subscribe(&self) -> watch::Receiver<LeaseStatus> {
         self.shared.status.subscribe()
     }
+
+    /// What the lease holds now.
+    pub fn status(&self) -> LeaseStatus {
+        *self.shared.status.borrow()
+    }
 }
 
 impl Drop for ActivityLease {
@@ -364,18 +385,15 @@ async fn drive(shared: Arc<Shared>) {
         let hold = wanted && !battery_low;
         if hold && held.is_none() {
             let power = Arc::clone(&shared.power);
-            if let Some((guard, inhibiting)) = blocking("acquire", move || power.acquire()).await {
+            if let Some((guard, refused)) = blocking("acquire", move || power.acquire()).await {
                 held = Some(guard);
-                shared.status.send_replace(LeaseStatus {
-                    held: true,
-                    inhibiting,
-                });
-                if inhibiting {
-                    tracing::debug!("remote awake lease acquired");
-                } else {
-                    tracing::warn!(
+                shared.status.send_replace(LeaseStatus::holding(refused));
+                match refused {
+                    None => tracing::debug!("remote awake lease acquired"),
+                    Some(refused) => tracing::warn!(
+                        ?refused,
                         "remote awake lease acquired, but the OS refused the sleep assertion"
-                    );
+                    ),
                 }
             }
         } else if !hold {
@@ -409,8 +427,8 @@ pub(crate) mod tests {
     pub(crate) struct NoPower;
 
     impl AwakePower for NoPower {
-        fn acquire(&self) -> (Box<dyn Send>, bool) {
-            (Box::new(()), true)
+        fn acquire(&self) -> (Box<dyn Send>, Option<InhibitRefusal>) {
+            (Box::new(()), None)
         }
 
         fn battery_low(&self) -> bool {
@@ -423,6 +441,7 @@ pub(crate) mod tests {
         acquired: AtomicUsize,
         released: Arc<AtomicUsize>,
         battery_low: AtomicBool,
+        refused: Mutex<Option<InhibitRefusal>>,
     }
 
     struct FakeGuard(Arc<AtomicUsize>);
@@ -434,9 +453,12 @@ pub(crate) mod tests {
     }
 
     impl AwakePower for FakePower {
-        fn acquire(&self) -> (Box<dyn Send>, bool) {
+        fn acquire(&self) -> (Box<dyn Send>, Option<InhibitRefusal>) {
             self.acquired.fetch_add(1, Ordering::SeqCst);
-            (Box::new(FakeGuard(Arc::clone(&self.released))), true)
+            (
+                Box::new(FakeGuard(Arc::clone(&self.released))),
+                *self.refused.lock(),
+            )
         }
 
         fn battery_low(&self) -> bool {
@@ -466,6 +488,7 @@ pub(crate) mod tests {
         let socket = lease.attach();
         until_held(&mut status, true, SOON).await;
         assert!(status.borrow().inhibiting);
+        assert_eq!(status.borrow().refused, None);
 
         let detached = Instant::now();
         drop(socket);
@@ -477,6 +500,40 @@ pub(crate) mod tests {
         );
         assert_eq!(power.acquired.load(Ordering::SeqCst), 1);
         assert_eq!(power.released.load(Ordering::SeqCst), 1);
+    }
+
+    /// A held lease the OS refused reports why, on the wire as the phone reads it, and the
+    /// refusal is gone once the lease is released.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_assertion_is_reported_until_the_lease_is_released() {
+        let (lease, power, mut status) = lease();
+        *power.refused.lock() = Some(InhibitRefusal::AuthorizationRequired);
+        let socket = lease.attach();
+        until_held(&mut status, true, SOON).await;
+        let held = lease.status();
+        assert_eq!(
+            held,
+            LeaseStatus {
+                held: true,
+                inhibiting: false,
+                refused: Some(InhibitRefusal::AuthorizationRequired),
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(held).unwrap(),
+            serde_json::json!({
+                "held": true,
+                "inhibiting": false,
+                "refused": "authorizationRequired",
+            })
+        );
+        drop(socket);
+        until_held(&mut status, false, HTTP_ACTIVITY_LEASE + SOON).await;
+        assert_eq!(lease.status(), LeaseStatus::default());
+        assert_eq!(
+            serde_json::to_value(lease.status()).unwrap()["refused"],
+            serde_json::Value::Null
+        );
     }
 
     #[tokio::test(start_paused = true)]

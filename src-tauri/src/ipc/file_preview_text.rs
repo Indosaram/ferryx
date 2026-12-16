@@ -23,7 +23,7 @@ pub mod limits {
     pub const TEXT_MAX_BYTES: u64 = 2 * 1024 * 1024;
     /// Rendered line ceiling before `TooLarge`.
     pub const MAX_RENDERED_LINES: usize = 50_000;
-    /// Compressed image ceiling: 100 MiB.
+    /// Compressed image ceiling: 32 MiB.
     pub const IMAGE_MAX_BYTES: u64 = 32 * 1024 * 1024;
     /// Decoded image ceiling: 40 megapixels per frame.
     pub const IMAGE_MAX_PIXELS: u64 = 40_000_000;

@@ -46,6 +46,11 @@ export class RemoteRequestTimeoutError extends Error {
  * `fetch` bounded by `timeoutMs` and the caller's signal (combined by hand: AbortSignal.any is
  * missing on older Safari and some test environments). A caller abort rejects as fetch does;
  * the deadline rejects with RemoteRequestTimeoutError.
+ *
+ * `timeoutMs` bounds the head as a whole. A relay streams a large response, answering with the
+ * head before the body has arrived, so the body is bounded too, but by progress: a read that gets
+ * no chunk for `timeoutMs` rejects with RemoteRequestTimeoutError, while a slow body that keeps
+ * arriving is never cut. A caller abort errors the body at once.
  */
 export async function fetchWithDeadline(
   input: string,
@@ -65,17 +70,89 @@ export async function fetchWithDeadline(
     clearTimeout(timer);
     controller.abort(callerSignal?.reason);
   };
-  if (callerSignal?.aborted) onCallerAbort();
-  else callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
-  try {
-    return await fetch(input, { ...init, signal: controller.signal });
-  } catch (error) {
-    if (timedOut) throw new RemoteRequestTimeoutError(timeoutMs);
-    throw error;
-  } finally {
+  const release = () => {
     clearTimeout(timer);
     callerSignal?.removeEventListener("abort", onCallerAbort);
+  };
+  if (callerSignal?.aborted) onCallerAbort();
+  else callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+  let response: Response;
+  try {
+    response = await fetch(input, { ...init, signal: controller.signal });
+  } catch (error) {
+    release();
+    if (timedOut) throw new RemoteRequestTimeoutError(timeoutMs);
+    throw error;
   }
+  // The head arrived in time; from here on only the caller's abort and body progress bound it.
+  clearTimeout(timer);
+  return boundedBody(response, controller.signal, timeoutMs, release);
+}
+
+/**
+ * `response` with its body read under `signal` (a caller abort errors the body with the abort
+ * reason) and an idle bound: a read that gets no chunk within `idleMs` errors the body with
+ * RemoteRequestTimeoutError. Either cancels the source. `release` runs once the body ends, fails,
+ * is cancelled or is stopped. Chunks are pulled only while the consumer reads, so an unread body
+ * holds no timer and data that already arrived stays readable later.
+ */
+function boundedBody(
+  response: Response,
+  signal: AbortSignal,
+  idleMs: number,
+  release: () => void,
+): Response {
+  const source = response.body;
+  // No body to read (HEAD, 204, 304) or a test double without one: nothing is left to bound.
+  if (!source) {
+    release();
+    return response;
+  }
+  const reader = source.getReader();
+  let ended = false;
+  let stop: (reason: unknown) => void = () => {};
+  const onAbort = () => stop(signal.reason);
+  const end = () => {
+    ended = true;
+    signal.removeEventListener("abort", onAbort);
+    release();
+  };
+  const body = new ReadableStream({
+    start(stream) {
+      stop = (reason) => {
+        if (ended) return;
+        end();
+        stream.error(reason);
+        reader.cancel(reason).catch(() => {});
+      };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    },
+    async pull(stream) {
+      const idle = setTimeout(() => stop(new RemoteRequestTimeoutError(idleMs)), idleMs);
+      try {
+        const chunk = await reader.read();
+        if (ended) return;
+        if (chunk.done) {
+          end();
+          stream.close();
+        } else {
+          stream.enqueue(chunk.value);
+        }
+      } catch (error) {
+        if (ended) return;
+        end();
+        stream.error(error);
+      } finally {
+        clearTimeout(idle);
+      }
+    },
+    cancel(reason) {
+      if (!ended) end();
+      return reader.cancel(reason);
+    },
+  }, { highWaterMark: 0 });
+  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 
 /** Response header carrying the host's replacement bearer token after a transparent rotation. */

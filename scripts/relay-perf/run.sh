@@ -27,6 +27,10 @@
 #   --advertise-ws-bridge   pass --advertise-ws-bridge to the harness daemon
 #   --truncated             after M1, run the harness `truncated` check (a body cut after 1 MiB)
 #                           into raw/truncated.jsonl
+#   --split-gateway         run the harness daemon's synthetic gateway on its own named thread and
+#                           report M6 as gateway and bridge (relay client) shares as well
+# The staging relay logs which bridge path each browser socket took (relay_server debug); the
+# result's meta.wsBridgeEffective and meta.bridgePaths are counted from this run's relay journal.
 # Env: RELAY_PERF_VPS - ssh alias of the relay host (oracle-vps).
 # Exit: 0 done; 2 usage or a missing precondition; 3 relay not reachable or no idle Linux host;
 # 4 staging port reachable from outside; 1 anything else.
@@ -43,10 +47,10 @@ MACHINE_ID=relay-perf-harness
 # Evaluated on the relay host: run as the relay's service user against its user manager.
 AS_FERRYX='sudo -n -u ferryx env XDG_RUNTIME_DIR=/run/user/$(id -u ferryx)'
 
-usage() { sed -n '2,32p' "$0" >&2; exit 2; }
+usage() { sed -n '2,36p' "$0" >&2; exit 2; }
 
 label='' relay_bin='' port=18443 connect_port='' runs_m1=20 runs_m2=20 m2_secs=60
-rev=relay-perf-wave2 harness_host='' out_root=$REPO/.omo/evidence/relay-perf-wave2/relay-perf advertise=0 truncated=0
+rev=relay-perf-wave2 harness_host='' out_root=$REPO/.omo/evidence/relay-perf-wave2/relay-perf advertise=0 truncated=0 split=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --label) label=${2:?}; shift 2 ;;
@@ -61,6 +65,7 @@ while [ $# -gt 0 ]; do
     --out) out_root=${2:?}; shift 2 ;;
     --advertise-ws-bridge) advertise=1; shift ;;
     --truncated) truncated=1; shift ;;
+    --split-gateway) split=1; shift ;;
     *) usage ;;
   esac
 done
@@ -93,6 +98,16 @@ vps "sudo -n test -x '$relay_bin'" || fail 2 "precondition missing: $relay_bin i
   || fail 2 "precondition missing: $UNIT is already running on $VPS"
 
 staging=0 rule_inserted=0 agent_pid='' harness_target='' remote_run=''
+relay_pid='' staging_epoch='' journal_fetched=0
+RELAY_LOG=warn,ferryx_lib::remote::relay_server=debug
+# The unit name is reused by every run, so the journal is scoped to this run's relay process (or,
+# before its pid is known, to the time the unit was started).
+fetch_journal() {
+  local scope="--since=@${staging_epoch:-0}"
+  [ -z "$relay_pid" ] || scope="_PID=$relay_pid"
+  vps "sudo -n journalctl _SYSTEMD_USER_UNIT=$UNIT.service $scope --no-pager -o short-iso" >"$out/relay-journal.txt" 2>&1
+  journal_fetched=1
+}
 picked=()
 release_hosts() {
   local h
@@ -113,7 +128,7 @@ teardown() {
     ssh -o BatchMode=yes "$harness_target" "pkill -f -- '$remote_run/relay_perf'; rm -f '$remote_run/token'" 2>/dev/null
   fi
   if [ "$staging" = 1 ]; then
-    vps "sudo -n journalctl _SYSTEMD_USER_UNIT=$UNIT.service --no-pager -o short-iso" >"$out/relay-journal.txt" 2>&1
+    [ "$journal_fetched" = 1 ] || fetch_journal
     vps "$AS_FERRYX systemctl --user stop $UNIT 2>/dev/null; $AS_FERRYX systemctl --user reset-failed $UNIT 2>/dev/null;
          sudo -n rm -rf $PERF_DIR/home $PERF_DIR/account $PERF_DIR/machine_keys.json $PERF_DIR/token.env"
   fi
@@ -217,7 +232,7 @@ exit 0
 fi
 
 vps_addr=$5 vps_ip=$6 relay_pid=$7 port=$8 cport=$9 runs_m1=${10} runs_m2=${11} m2_secs=${12} machine=${13}
-advertise=${14} relay_sha=${15} relay_bin=${16} relay_clk=${17} truncated=${18:-0}
+advertise=${14} relay_sha=${15} relay_bin=${16} relay_clk=${17} truncated=${18:-0} gateway=${19:-0}
 harness_commit=$(cat harness-commit.txt)
 
 if command -v nc >/dev/null 2>&1; then
@@ -237,6 +252,7 @@ relay=http://127.0.0.1:$LPORT
 ./relay_perf probe --relay "$relay" --timeout-secs 15 || { rc=$?; cat tunnel.err; exit "$rc"; }
 
 ws_flag=(); [ "$advertise" = 1 ] && ws_flag=(--advertise-ws-bridge)
+[ "$gateway" = 1 ] && ws_flag+=(--gateway-thread)
 ./relay_perf daemon --relay "$relay" --machine-id "$machine" --token-file token "${ws_flag[@]}" \
   >daemon.out 2>daemon.err &
 dpid=$!
@@ -261,11 +277,18 @@ ssh -o BatchMode=yes "$vps_addr" "timeout 7200 bash -s -- $relay_pid" <relay-sam
   > >(while IFS= read -r line; do printf '%s %s\n' "$(date +%s%3N)" "$line"; done >relay-samples.txt) &
 pids+=($!)
 sample_daemon() {
-  local now f
+  local now f g s line gw
   while kill -0 "$dpid" 2>/dev/null; do
     now=$(date +%s%3N)
     read -r -a f <"/proc/$dpid/stat"
-    echo "$now $((f[13] + f[14])) $(awk '/^VmRSS:/ {r=$2} /^VmHWM:/ {h=$2} END {print r, h}' "/proc/$dpid/status")" >>daemon-samples.txt
+    # utime+stime of the --gateway-thread gateway (0 without it); fields after "comm) " start
+    # at stat field 3, so utime and stime are [11] and [12].
+    gw=0
+    for s in /proc/"$dpid"/task/*/stat; do
+      read -r line <"$s" 2>/dev/null || continue
+      case "$line" in *" (relay-perf-gw) "*) read -r -a g <<<"${line##*) }"; gw=$((gw + g[11] + g[12])) ;; esac
+    done
+    echo "$now $((f[13] + f[14])) $(awk '/^VmRSS:/ {r=$2} /^VmHWM:/ {h=$2} END {print r, h}' "/proc/$dpid/status") $gw" >>daemon-samples.txt
     ss -Htinp "( dport = :$LPORT )" 2>/dev/null | awk -v now="$now" -v owner="pid=$dpid," '
       $0 !~ /^[ \t]/ { keep = index($0, owner) > 0; n = split($4, a, ":"); port = a[n]; next }
       keep {
@@ -303,7 +326,7 @@ cat >meta.json <<META
 {"label":"$label","relayBin":"$relay_bin","relaySha256":"$relay_sha","relayPid":$relay_pid,
  "stagingPort":$port,"connectPort":$cport,"relayMode":"legacy token, FERRYX_DEPLOYMENT_MODE=selfhost, FERRYX_RELAY_REQUIRE_E2E=0, plain HTTP",
  "harnessHost":"$(uname -n)","harnessKernel":"$(uname -sr)","harnessRev":"$rev","harnessCommit":"$harness_commit",
- "advertiseWsBridge":$advertise,"wsBridgeEffective":false,"m1Runs":$runs_m1,"m2Runs":$runs_m2,"m2Secs":$m2_secs,
+ "advertiseWsBridge":$advertise,"gatewayThread":$gateway,"m1Runs":$runs_m1,"m2Runs":$runs_m2,"m2Secs":$m2_secs,
  "m2BytesPerSec":2097152,"m2MsgBytes":1024,"m2ProbeHz":10,"m2Direction":"host to browser (terminal output)",
  "sampler":"/proc/<pid>/stat utime+stime and /proc/<pid>/status VmRSS/VmHWM every 200 ms; pidstat is not installed on the relay host",
  "relayClock":"each relay sample is stamped with the harness host's receive time",
@@ -339,6 +362,7 @@ fi
 vps "sudo -n iptables -C $rule" 2>/dev/null || fail 1 "iptables DROP rule for port $port is not in place"
 
 staging=1
+staging_epoch=$(( $(date +%s) - 5 ))
 printf 'FERRYX_RELAY_MACHINE_TOKENS=%s\n' "$token" | vps "set -e
   sudo -n install -d -o ferryx -g ferryx -m 700 ${PERF_DIR%/*} $PERF_DIR $PERF_DIR/home $PERF_DIR/account
   sudo -n -u ferryx sh -c 'umask 077; cat > $PERF_DIR/token.env'
@@ -351,7 +375,7 @@ printf 'FERRYX_RELAY_MACHINE_TOKENS=%s\n' "$token" | vps "set -e
     --setenv=FERRYX_DEPLOYMENT_MODE=selfhost \
     --setenv=FERRYX_RELAY_REQUIRE_E2E=0 \
     --setenv=MALLOC_ARENA_MAX=2 \
-    --setenv=RUST_LOG=warn \
+    --setenv=RUST_LOG=$RELAY_LOG \
     '$relay_bin'" || fail 1 "cannot start the staging unit $UNIT"
 if ! vps "for i in \$(seq 1 75); do [ -n \"\$(sudo -n ss -Htln 'sport = :$port')\" ] && exit 0; sleep 0.2; done; exit 1"; then
   vps "sudo -n journalctl _SYSTEMD_USER_UNIT=$UNIT.service -n 30 --no-pager" >>"$out/run.log" 2>&1 || true
@@ -364,7 +388,7 @@ log "staging relay up: pid $relay_pid, port $port, binary $relay_bin ($relay_sha
 harness_rc=0
 ssh -A -o BatchMode=yes "$harness_target" bash -l "$remote_run/harness.sh" measure "$remote_run" "$rev" "$label" \
   "$vps_addr" "$vps_ip" "$relay_pid" "$port" "$connect_port" "$runs_m1" "$runs_m2" "$m2_secs" "$MACHINE_ID" \
-  "$advertise" "$relay_sha" "$relay_bin" "$relay_clk" "$truncated" </dev/null >>"$out/harness.log" 2>&1 || harness_rc=$?
+  "$advertise" "$relay_sha" "$relay_bin" "$relay_clk" "$truncated" "$split" </dev/null >>"$out/harness.log" 2>&1 || harness_rc=$?
 
 ssh -o BatchMode=yes "$harness_target" "rm -f '$remote_run/token' '$remote_run/relay_perf'; tar -C '$remote_run' -czf - ." \
   | tar -xzf - -C "$out/raw" || log "could not copy the raw results back from $harness_host"
@@ -374,5 +398,19 @@ if [ "$harness_rc" != 0 ]; then
   fail "$harness_rc" "harness run exited $harness_rc; see $out/harness.log"
 fi
 [ -s "$out/raw/$label.json" ] || fail 1 "harness finished without $label.json"
-mv "$out/raw/$label.json" "$out/$label.json"
+fetch_journal
+bridged=$(grep -c 'relay browser bridge opened ws_bridge=true' "$out/relay-journal.txt" || true)
+duplex=$(grep -c 'relay browser bridge opened ws_bridge=false' "$out/relay-journal.txt" || true)
+effective=false
+[ "$bridged" -gt 0 ] && [ "$duplex" = 0 ] && effective=true
+jq --argjson bridged "$bridged" --argjson duplex "$duplex" --argjson effective "$effective" \
+  --argjson runs "$runs_m2" --arg pid "$relay_pid" --arg log "$RELAY_LOG" \
+  '.meta.wsBridgeEffective = $effective
+   | .meta.relayRustLog = $log
+   | .meta.bridgePaths = {wsBridge: $bridged, duplex: $duplex, m2Runs: $runs,
+       source: ("relay-journal.txt, relay_server debug lines of pid " + $pid)}' \
+  "$out/raw/$label.json" >"$out/$label.json.partial" || fail 1 "cannot add the bridge paths to $label.json"
+rm "$out/raw/$label.json"
+mv "$out/$label.json.partial" "$out/$label.json"
+log "bridge paths from the relay journal: ws_bridge=true $bridged, ws_bridge=false $duplex (m2 runs $runs_m2)"
 log "done: $out/$label.json"

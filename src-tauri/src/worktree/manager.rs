@@ -889,11 +889,7 @@ impl WorktreeManager {
         Ok(worktrees
             .into_iter()
             .filter_map(|mut wt| {
-                if naming::all_worktree_dirs().any(|dir| {
-                    let root = self.repo_root.join(dir);
-                    wt.path.starts_with(root.join(naming::WORKTREE_ARCHIVE_DIR))
-                        || wt.path.starts_with(root.join(naming::WORKTREE_TRASH_DIR))
-                }) {
+                if naming::is_retired_checkout(&self.repo_root, &wt.path) {
                     return None;
                 }
                 let canonical = self.canonical_allowed_path(&wt.path).ok()?;

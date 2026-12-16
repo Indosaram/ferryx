@@ -5,7 +5,9 @@
 //! (use the relay) unless a verified direct connection is already published.
 //! Attempts run in the background (see `direct_connect`); a lost connection is
 //! marked `Disconnected` synchronously from its `closed()` watcher, which also
-//! drops the loopback adapter, so the next request goes back to the relay.
+//! drops the loopback adapter, so the next request goes back to the relay. A path
+//! that goes silent is closed by the client's liveness watch
+//! (`direct::quic::spawn_liveness_watch`), so it takes the same way out.
 use super::direct::datagram::{DatagramMux, DirectDatagramPeer};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -32,6 +34,9 @@ pub struct RouteEvent {
     pub epoch: u64,
     pub state: RouteState,
 }
+
+/// Longest [`DirectGuard::shutdown`] waits for the endpoint to drain after the close.
+pub const CLOSE_FLUSH_BUDGET: Duration = Duration::from_secs(1);
 
 /// Owns everything a live direct route keeps alive. Dropping it aborts the
 /// loopback adapter and watcher tasks and closes the QUIC connection/endpoint;
@@ -60,6 +65,17 @@ impl DirectGuard {
     pub fn with_datagram_mux(mut self, mux: Arc<DatagramMux>) -> Self {
         self.datagram_mux = Some(mux);
         self
+    }
+    /// Closes the route like a drop, then waits (at most [`CLOSE_FLUSH_BUDGET`]) until the
+    /// endpoint has sent its CONNECTION_CLOSE. The host frees the peer's session slot when that
+    /// close arrives; a process that exits right after a plain drop never sends it, so the host
+    /// keeps the slot until the QUIC idle timeout and back-to-back offers hit its 429.
+    pub async fn shutdown(self) {
+        let endpoint = self.endpoint.clone();
+        drop(self);
+        if let Some(endpoint) = endpoint {
+            let _ = tokio::time::timeout(CLOSE_FLUSH_BUDGET, endpoint.wait_idle()).await;
+        }
     }
     /// `None` without a connection or a datagram mux.
     pub fn datagram_peer(&self) -> Option<DirectDatagramPeer> {
