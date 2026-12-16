@@ -854,7 +854,11 @@ mod tests {
 
     /// A hub chat event as the bus sends it (built from its wire form, so fields a later hub adds
     /// with defaults do not break the test).
-    fn chat_event(kind: &str, thread_id: &str, parent: Option<&str>) -> crate::supervisor_chat::ChatStreamEvent {
+    fn chat_event(
+        kind: &str,
+        thread_id: &str,
+        parent: Option<&str>,
+    ) -> crate::supervisor_chat::ChatStreamEvent {
         serde_json::from_value(json!({
             "eventType": kind,
             "threadId": thread_id,
@@ -872,7 +876,10 @@ mod tests {
     fn a_chat_reply_pushes_once_with_its_thread_link_and_turn_length() {
         let mut watch = ChatReplyWatch::new();
         let t0 = Instant::now();
-        assert_eq!(watch.observe(&chat_event("turn_user", "thr-123", None), t0, false), None);
+        assert_eq!(
+            watch.observe(&chat_event("turn_user", "thr-123", None), t0, false),
+            None
+        );
         let push = watch
             .observe(
                 &chat_event("turn_assistant", "thr-123", None),
@@ -894,7 +901,11 @@ mod tests {
     fn a_chat_reply_without_a_seen_user_turn_does_not_push() {
         let mut watch = ChatReplyWatch::new();
         assert_eq!(
-            watch.observe(&chat_event("turn_assistant", "thr-1", None), Instant::now(), false),
+            watch.observe(
+                &chat_event("turn_assistant", "thr-1", None),
+                Instant::now(),
+                false
+            ),
             None
         );
     }
@@ -917,7 +928,11 @@ mod tests {
 
         watch.observe(&chat_event("turn_user", "thr-c", Some("thr-1")), t0, false);
         assert_eq!(
-            watch.observe(&chat_event("turn_assistant", "thr-c", Some("thr-1")), t0, false),
+            watch.observe(
+                &chat_event("turn_assistant", "thr-c", Some("thr-1")),
+                t0,
+                false
+            ),
             None,
             "a delegated child thread never pushes"
         );
@@ -940,7 +955,11 @@ mod tests {
         }
         assert_eq!(watch.pending["thr-busy"].len(), TRACKED_TURNS_PER_THREAD);
         for index in 0..TRACKED_CHAT_THREADS {
-            watch.observe(&chat_event("turn_user", &format!("thr-{index}"), None), t0, false);
+            watch.observe(
+                &chat_event("turn_user", &format!("thr-{index}"), None),
+                t0,
+                false,
+            );
         }
         assert!(watch.pending.len() <= TRACKED_CHAT_THREADS);
     }

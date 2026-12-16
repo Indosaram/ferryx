@@ -201,7 +201,10 @@ mod tests {
         tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
         let push = received.try_recv().expect("one push");
         assert_eq!(push.url, "/?panel=chat&thread=thr-123");
-        assert!(received.try_recv().is_err(), "a second reply without a user turn is quiet");
+        assert!(
+            received.try_recv().is_err(),
+            "a second reply without a user turn is quiet"
+        );
     }
 
     #[tokio::test]
@@ -342,7 +345,10 @@ mod tests {
         state
             .push
             .store
-            .subscribe(&long_only, mock.subscription("long", FinishedMode::LongTurns))
+            .subscribe(
+                &long_only,
+                mock.subscription("long", FinishedMode::LongTurns),
+            )
             .unwrap();
         let reply = |turn: Duration| ChatReplyPush {
             thread_id: "thr-123".into(),
