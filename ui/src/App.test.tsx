@@ -7231,6 +7231,37 @@ describe("App project workspace flow", () => {
       expect(storedProjectIds(a)).toEqual(["alpha", "apex"]);
     });
 
+    it("the published sidebar carries the account's collapsed groups and Show worktrees", async () => {
+      const { a } = await syncBothMachines();
+      server.edit(ACCOUNT_1.token, (document) => ({ ...document, collapsedKeys: ["m-b/beta"], showWorktrees: true }));
+      // Only the desktop shell publishes the sidebar snapshot.
+      native.isTauriRuntime.mockReturnValue(true);
+      type Published = { collapsedGroupIds: string[]; showWorktrees?: boolean };
+      const accountValues = (model: Published) =>
+        JSON.stringify(model.collapsedGroupIds) === JSON.stringify(["account:m-b/beta"]) && model.showWorktrees === true;
+      // Subscribed before boot: resolves on the publish that carries the account's values.
+      let carried!: (model: Published) => void;
+      const published = new Promise<Published>((resolve) => { carried = resolve; });
+      native.syncDesktopSidebar.mockImplementation(async (model: Published) => {
+        if (accountValues(model)) carried(model);
+        return 1;
+      });
+      try {
+        await boot(a);
+        let bound: ReturnType<typeof setTimeout> | undefined;
+        let model: Published | undefined;
+        await act(async () => {
+          model = await Promise.race([
+            published,
+            new Promise<never>((_, reject) => { bound = setTimeout(() => reject(new Error("no publish carried the account values")), settled.timeout); }),
+          ]).finally(() => clearTimeout(bound));
+        });
+        expect(model).toMatchObject({ collapsedGroupIds: ["account:m-b/beta"], showWorktrees: true });
+      } finally {
+        native.syncDesktopSidebar.mockReset().mockResolvedValue(1);
+      }
+    });
+
     it("signing in to account 2 imports nothing from account 1", async () => {
       const { a } = await syncBothMachines();
       await boot(a);

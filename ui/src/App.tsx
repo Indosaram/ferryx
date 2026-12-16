@@ -32,6 +32,7 @@ import { pairedHostInventory } from "./lib/pairedHostInventory";
 import { WorktreeDeleteDialog } from "./components/WorktreeDeleteDialog";
 import { isSameWorktreePath } from "./components/sidebar/sidebarSupervisor";
 import { sidebarSyncStatus } from "./components/sidebar/sidebarSyncStatus";
+import { useAccountCollapse } from "./components/sidebar/useAccountCollapse";
 import { WorkspaceContextChip } from "./components/sidebar/WorkspaceContextChip";
 import { WorktreeDiskDialog } from "./components/WorktreeDiskDialog";
 import { AgentHistoryDialog } from "./components/AgentHistoryDialog";
@@ -1521,7 +1522,14 @@ function DesktopSidebarPublisher({
     (views) => emptySidebarWorkspaceIds(input.projects, input.activeProjectId, liveStateOf(views, state), views.parkedSnapshots),
     sameStrings,
   );
-  useDesktopSidebarPublisher({ ...input, emptyWorkspaceIds, ...live, ...(activityByWorktreeKey ? { activityByWorktreeKey } : {}) });
+  // The account's collapsed groups as the Sidebar shows them, so a remote client follows them.
+  const projectGroups = useMemo(() => groupProjects(input.projects), [input.projects]);
+  const accountCollapsed = useAccountCollapse(projectGroups).collapsed;
+  useDesktopSidebarPublisher({
+    ...input, emptyWorkspaceIds, ...live,
+    ...(activityByWorktreeKey ? { activityByWorktreeKey } : {}),
+    ...(accountCollapsed ? { collapsedGroupIds: accountCollapsed } : {}),
+  });
   return null;
 }
 

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
+import { useMemo } from "react";
 
 const tauri = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke: tauri.invoke }));
@@ -10,8 +11,14 @@ vi.mock("./sshHosts", async (importOriginal) => ({
 }));
 
 import { buildSidebarModel, type SidebarModel } from "../components/sidebar/sidebarModel";
+import { useAccountCollapse } from "../components/sidebar/useAccountCollapse";
+import type { AccountSidebarDocument } from "../remote/accountSession";
 import type { RemoteHostState } from "../state/remoteHostStore";
 import { createDesktopSidebarSync, useDesktopSidebarPublisher, type DesktopSidebarInput } from "./desktopSidebarSync";
+import type { AccountSidebarSnapshot } from "./accountSidebarSync";
+import { setAccountSidebarView, type AccountSidebarView } from "./accountSidebarView";
+import { groupProjects } from "./projectGrouping";
+import { SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, SIDEBAR_SHOW_WORKTREES_STORAGE_KEY } from "./storageKeys";
 import type { RegisteredProject } from "./tauri";
 
 const remoteState: RemoteHostState = {
@@ -304,5 +311,47 @@ describe("useDesktopSidebarPublisher", () => {
     await act(async () => { rerender({ enabled: true }); });
     expect(tauri.invoke).toHaveBeenCalledTimes(count + 1);
     await act(async () => { attached.resolve(() => undefined); await attached.promise; });
+  });
+
+  it("publishes the account's collapsed groups and Show worktrees while the document is the source", async () => {
+    localStorage.setItem(SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, "[]");
+    localStorage.setItem(SIDEBAR_SHOW_WORKTREES_STORAGE_KEY, "false");
+    const projects = [project("hook"), project("other")];
+    const document: AccountSidebarDocument = {
+      schemaVersion: 1,
+      projects: projects.map((entry) => ({ key: `m/${entry.workspaceId}`, machineId: "m", workspaceId: entry.workspaceId, label: entry.workspaceId })),
+      collapsedKeys: ["m/other"], showWorktrees: true, importedMachines: ["m"],
+    };
+    const view: AccountSidebarView = {
+      accountId: "acct",
+      sync: { subscribe: () => () => undefined, getSnapshot: () => ({ document }) as AccountSidebarSnapshot },
+      keyOf: (entry) => `m/${entry.workspaceId}`,
+      apply: () => true,
+    };
+    // The composition App's DesktopSidebarPublisher renders.
+    const usePublisher = () => {
+      const groups = useMemo(() => groupProjects(projects), []);
+      const collapsed = useAccountCollapse(groups).collapsed;
+      useDesktopSidebarPublisher({ ...input, projects, ...(collapsed ? { collapsedGroupIds: collapsed } : {}) });
+    };
+    const sent = () => (tauri.invoke.mock.calls.at(-1)?.[1] as { model: SidebarModel }).model;
+    try {
+      setAccountSidebarView(view);
+      const { rerender } = renderHook(usePublisher);
+      await act(async () => undefined);
+      expect(sent().collapsedGroupIds).toEqual(["other"]);
+      expect(sent().showWorktrees).toBe(true);
+
+      // Without the account (signed out), this desktop's stored values are published again.
+      await act(async () => {
+        setAccountSidebarView(null);
+        rerender();
+      });
+      expect(sent().collapsedGroupIds).toEqual([]);
+      expect(sent().showWorktrees).toBe(false);
+    } finally {
+      setAccountSidebarView(null);
+      localStorage.clear();
+    }
   });
 });

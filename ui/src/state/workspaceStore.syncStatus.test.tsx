@@ -3,25 +3,27 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { sidebarSyncStatus } from "../components/sidebar/sidebarSyncStatus";
 import { toast } from "../components/ui/sonner";
-import { setLaneLifecycleTransport, type LaneLifecycleTransport } from "../lib/sidebarPersistence";
+import { setLaneLifecycleTransport, type LaneLifecycleModel, type LaneLifecycleTransport, type ListedLaneIdentity } from "../lib/sidebarPersistence";
 import type { RegisteredProject } from "../lib/tauri";
 import type { Worktree } from "../lib/types";
 import { ACCOUNT_SESSION_CHANGED_EVENT, clearStoredAccountSessionToken, storeAccountSessionToken } from "../remote/accountSession";
 import { createFakeLaneHub } from "../test/fakeLaneHub";
+import { createLockManager } from "../test/fakeLockManager";
 import { remoteHostStore } from "./remoteHostStore";
-import { LANE_HOLDER_RETRY_MS, renderedLaneOwners, SELF_MACHINE_ID_WAIT_MS, useWorkspaceStore, type WorkspaceServices } from "./workspaceStore";
+import { LANE_HOLDER_RETRY_LOCK, LANE_HOLDER_RETRY_MS, LANE_LISTING_TIMEOUT_MS, renderedLaneOwners, SELF_MACHINE_ID_WAIT_MS, useWorkspaceStore, type WorkspaceServices } from "./workspaceStore";
 
 const ferryx: RegisteredProject = { workspaceId: "ferryx", repoRoot: "/code/ferryx", gitRoot: "/code/ferryx" };
 const root: Worktree = { path: "/code/ferryx", head: "abc", branch: "main", bare: false, detached: false, locked: null, prunable: null };
 const LEGACY = { worktreeKey: "p:ferryx/code/ferryx", workspaceId: "ferryx", path: root.path };
 const QUALIFIED = { worktreeKey: "p:mach-me~ferryx/code/ferryx", workspaceId: "mach-me~ferryx", legacyKey: "p:ferryx/code/ferryx" };
 
-function renderStore(selfMachineId: () => Promise<string | null>) {
+function renderStore(selfMachineId: () => Promise<string | null>, extra: Partial<WorkspaceServices> = {}) {
   const services: WorkspaceServices = {
     ensureTerminalEvents: vi.fn(async () => undefined), spawnTerminal: vi.fn(async () => "unused"),
     getTerminalCwd: vi.fn(async () => null), closeTerminal: vi.fn(async () => undefined),
     waitForTerminalExit: vi.fn(async () => undefined),
     selfMachineId,
+    ...extra,
   };
   return renderHook(() => useWorkspaceStore({
     workspaceId: "ferryx", initialWorktrees: [root], services, registeredProjects: [ferryx], inactiveProjectWorktrees: {},
@@ -33,13 +35,14 @@ async function flush() {
   await act(async () => { for (let round = 0; round < 10; round += 1) await vi.advanceTimersByTimeAsync(0); });
 }
 
-/** A hub whose listing fails with `code` until `reachable` is set. */
+/** A hub whose listing fails with `code` until `reachable` is set; `attempts` counts every listing. */
 function holderTransport(code: string) {
   const hub = createFakeLaneHub();
-  const holder = { reachable: false };
+  const holder = { reachable: false, attempts: 0 };
   const transport: LaneLifecycleTransport = {
     ...hub.transport,
     reconcileIdentities: async (listed) => {
+      holder.attempts += 1;
       if (!holder.reachable) throw Object.assign(new Error("no reachable holder"), { code });
       return hub.transport.reconcileIdentities!(listed);
     },
@@ -124,6 +127,146 @@ describe("lane holder sync state", () => {
     setLaneLifecycleTransport(null);
     await act(async () => { await result.current.refreshLaneLifecycles(); });
     expect(result.current.state.laneHolderUnreachable).toBeUndefined();
+    unmount();
+  });
+
+  it("retries only in the lock holder window, and the next window takes over when it closes", async () => {
+    vi.useFakeTimers();
+    const { holder, transport } = holderTransport("SUPERVISOR_STANDBY");
+    setLaneLifecycleTransport(transport);
+    const locks = createLockManager();
+    const first = renderStore(async () => null, { locks: locks.manager });
+    const second = renderStore(async () => null, { locks: locks.manager });
+    await flush();
+    expect(first.result.current.state.laneHolderUnreachable).toBe(true);
+    expect(second.result.current.state.laneHolderUnreachable).toBe(true);
+    expect(locks.heldBy(LANE_HOLDER_RETRY_LOCK)).not.toBeNull();
+
+    let listed = holder.attempts;
+    await act(async () => { await vi.advanceTimersByTimeAsync(LANE_HOLDER_RETRY_MS); });
+    await flush();
+    expect(holder.attempts - listed).toBe(1);
+
+    first.unmount();
+    await flush();
+    listed = holder.attempts;
+    await act(async () => { await vi.advanceTimersByTimeAsync(LANE_HOLDER_RETRY_MS); });
+    await flush();
+    expect(holder.attempts - listed).toBe(1);
+    second.unmount();
+  });
+
+  it("skips a retry tick while a listing is still waiting for its answer", async () => {
+    vi.useFakeTimers();
+    const hub = createFakeLaneHub();
+    let attempts = 0;
+    let hang = false;
+    setLaneLifecycleTransport({
+      ...hub.transport,
+      reconcileIdentities: () => {
+        attempts += 1;
+        if (hang) return new Promise(() => undefined);
+        return Promise.reject(Object.assign(new Error("no reachable holder"), { code: "SUPERVISOR_STANDBY" }));
+      },
+    });
+    const { result, unmount } = renderStore(async () => null, { locks: null });
+    await flush();
+    expect(result.current.state.laneHolderUnreachable).toBe(true);
+
+    // A listing sent 5 s before the tick is still waiting when the tick comes.
+    hang = true;
+    await act(async () => { await vi.advanceTimersByTimeAsync(LANE_HOLDER_RETRY_MS - 5_000); });
+    const listed = attempts;
+    await act(async () => { void result.current.refreshLaneLifecycles(); });
+    await flush();
+    expect(attempts).toBe(listed + 1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    await flush();
+    expect(attempts).toBe(listed + 1);
+    unmount();
+  });
+
+  it("gives up a listing that does not answer within 10 s, so the next retry tick lists again", async () => {
+    vi.useFakeTimers();
+    const hub = createFakeLaneHub();
+    let attempts = 0;
+    let hang = false;
+    setLaneLifecycleTransport({
+      ...hub.transport,
+      reconcileIdentities: () => {
+        attempts += 1;
+        if (hang) return new Promise(() => undefined);
+        return Promise.reject(Object.assign(new Error("no reachable holder"), { code: "SUPERVISOR_STANDBY" }));
+      },
+    });
+    const toastError = vi.spyOn(toast, "error");
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { result, unmount } = renderStore(async () => null, { locks: null });
+    await flush();
+    expect(result.current.state.laneHolderUnreachable).toBe(true);
+
+    hang = true;
+    const listed = attempts;
+    let done = false;
+    await act(async () => { void result.current.refreshLaneLifecycles().then(() => { done = true; }); });
+    await flush();
+    expect(attempts).toBe(listed + 1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(LANE_LISTING_TIMEOUT_MS - 1); });
+    expect(done).toBe(false);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    await flush();
+    expect(done).toBe(true);
+
+    // The guard is free again: the next tick lists, and the line and toasts are as before.
+    await act(async () => { await vi.advanceTimersByTimeAsync(LANE_HOLDER_RETRY_MS); });
+    await flush();
+    expect(attempts).toBe(listed + 2);
+    expect(result.current.state.laneHolderUnreachable).toBe(true);
+    expect(toastError).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  it("ignores a standby refusal from a listing older than the latest answer", async () => {
+    vi.useFakeTimers();
+    const hub = createFakeLaneHub();
+    const calls: { listed: readonly ListedLaneIdentity[]; resolve(model: LaneLifecycleModel): void; reject(error: unknown): void }[] = [];
+    setLaneLifecycleTransport({
+      ...hub.transport,
+      reconcileIdentities: (listed) => new Promise((resolve, reject) => { calls.push({ listed, resolve, reject }); }),
+    });
+    const standby = () => Object.assign(new Error("no reachable holder"), { code: "SUPERVISOR_STANDBY" });
+    const answer = async (index: number) => {
+      const call = calls[index]!;
+      call.resolve(await hub.transport.reconcileIdentities!(call.listed));
+    };
+    const { result, unmount } = renderStore(async () => null);
+    await flush();
+    // Answer the mount's listings, and any listing an answer leads to.
+    for (let answered = 0; answered < calls.length; answered += 1) {
+      await act(async () => { await answer(answered); });
+      await flush();
+    }
+
+    const first = calls.length;
+    await act(async () => {
+      void result.current.refreshLaneLifecycles();
+      void result.current.refreshLaneLifecycles();
+    });
+    await flush();
+    expect(calls).toHaveLength(first + 2);
+    // The newer listing is answered, then the older one is refused: the holder answered last.
+    await act(async () => { await answer(first + 1); });
+    await flush();
+    await act(async () => { calls[first]!.reject(standby()); });
+    await flush();
+    expect(result.current.state.laneHolderUnreachable).toBeUndefined();
+
+    // A refusal of the newest listing still flags the line.
+    await act(async () => { void result.current.refreshLaneLifecycles(); });
+    await flush();
+    await act(async () => { calls[first + 2]!.reject(standby()); });
+    await flush();
+    expect(result.current.state.laneHolderUnreachable).toBe(true);
     unmount();
   });
 });

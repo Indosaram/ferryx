@@ -32,6 +32,7 @@ const SIDEBAR_KEYBOARD_SENSOR_OPTIONS = { coordinateGetter: sortableKeyboardCoor
 import {
   clampSidebarWidth,
   loadCollapsedProjects,
+  loadCollapseOverrides,
   loadSidebarWidth,
   loadSidebarWidthForMode,
   loadWorktreeOrder,
@@ -39,6 +40,8 @@ import {
   SIDEBAR_RANGE_BY_MODE,
   SUPERVISOR_SIDEBAR_RANGE,
   persistCollapsedProjects,
+  persistCollapseOverrides,
+  dropCollapseOverrides,
   persistSidebarWidth,
   persistWorktreeOrder,
   persistLaneOrder,
@@ -65,7 +68,8 @@ import { projectSortableId, SortableProjectSection } from "./sidebar-dnd/Sortabl
 import { SupervisorPanelHost } from "./supervisorPanel/SupervisorPanelHost";
 import { isStandaloneRemoteGroup, projectDisplayLabel, projectHostLabel } from "./sidebar/sidebarLabels";
 import { applyLaneOrder, laneOrderScope, worktreeLifecycleKey, sidebarLiveState, type SidebarProjectNode, type SidebarRowLive, type SidebarWorktreeNode } from "./sidebar/sidebarModel";
-import { applyWorktreeOrder, emptyProjectGroupIds, groupWorktreesByProject, initialCollapsedProjects, seedCollapsedProjects } from "./sidebar/sidebarRows";
+import { applyWorktreeOrder, effectiveCollapsedGroupIds, emptyProjectGroupIds, groupAccountKeys, groupWorktreesByProject, initialCollapsedProjects, recordCollapseOverrides, seedCollapsedProjects } from "./sidebar/sidebarRows";
+import { liveAccountCollapse, useAccountCollapse } from "./sidebar/useAccountCollapse";
 import { SidebarProjectHeader } from "./sidebar/SidebarProjectHeader";
 import { agentStatesByPath, useSidebarModel } from "./sidebar/useSidebarModel";
 import type { SidebarSyncStatus } from "./sidebar/sidebarSyncStatus";
@@ -339,10 +343,30 @@ export function Sidebar({
 
   // Accordion state is the set of *collapsed* groups. The container owns it and persists every
   // change (toggles, seeding of new projects, empty-group transitions) so the published model
-  // (desktopSidebarSync) always matches what this sidebar shows.
+  // (desktopSidebarSync) always matches what this sidebar shows. While the account document is the
+  // source, the account's set is shown instead: an explicit toggle writes the document, and the
+  // automatic changes below stay on this desktop as overrides of it (`useAccountCollapse`).
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() =>
     initialCollapsedProjects({ stored: loadCollapsedProjects(), projects, activeProjectId, emptyGroupIds }));
+  const accountCollapse = useAccountCollapse(projectGroups);
+  const shownCollapsed = accountCollapse.collapsed ?? collapsedProjects;
+  const projectGroupsRef = useRef(projectGroups);
+  projectGroupsRef.current = projectGroups;
+  // The automatic changes read the account live (`liveAccountCollapse`), so in the commit that
+  // makes the document the source they already go to the account's overrides, never to the
+  // signed-out set.
   const updateCollapsed = useCallback((update: (current: Set<string>) => Set<string>) => {
+    const live = liveAccountCollapse();
+    if (live) {
+      const { view, account } = live;
+      // Read storage, not the last render, so two changes in one commit both land.
+      const groups = projectGroupsRef.current;
+      const overrides = loadCollapseOverrides(view.accountId);
+      const current = effectiveCollapsedGroupIds(groups, account, overrides);
+      const next = update(current);
+      if (next !== current) persistCollapseOverrides(view.accountId, recordCollapseOverrides(groups, account, overrides, next));
+      return;
+    }
     setCollapsedProjects((current) => {
       const next = update(current);
       if (next !== current) persistCollapsedProjects(next);
@@ -366,19 +390,35 @@ export function Sidebar({
     // cannot replay an old reveal over a group the user collapsed in the meantime.
     onRevealGroupHandled?.();
   }, [onRevealGroupHandled, panelMode, revealGroupRequest, updateCollapsed]);
-  const previousEmptyGroupIds = useRef(emptyGroupIds);
+  // A switch to or from the account's set starts the transitions over: in the account's set every
+  // group that is empty now is newly empty, as every empty group starts collapsed on a mount.
+  const collapseScope = accountCollapse.view?.accountId ?? null;
+  const previousEmptyGroupIds = useRef<{ scope: string | null; ids: ReadonlySet<string> }>({ scope: null, ids: emptyGroupIds });
   useEffect(() => {
-    const newlyEmpty = [...emptyGroupIds].filter((id) => !previousEmptyGroupIds.current.has(id));
-    const restored = [...previousEmptyGroupIds.current].filter((id) => !emptyGroupIds.has(id));
-    previousEmptyGroupIds.current = emptyGroupIds;
+    const live = liveAccountCollapse();
+    const scope = live?.view.accountId ?? null;
+    const previous = previousEmptyGroupIds.current.scope === scope ? previousEmptyGroupIds.current.ids : new Set<string>();
+    const newlyEmpty = [...emptyGroupIds].filter((id) => !previous.has(id));
+    const restored = [...previous].filter((id) => !emptyGroupIds.has(id));
+    previousEmptyGroupIds.current = { scope, ids: emptyGroupIds };
     if (newlyEmpty.length === 0 && restored.length === 0) return;
+    if (live) {
+      // A group that has rows again shows the account's state again, unless this desktop expanded
+      // it on purpose meanwhile (a reveal of the row just created): only the empty collapse goes.
+      if (newlyEmpty.length > 0) {
+        updateCollapsed((current) => new Set([...current, ...newlyEmpty]));
+      }
+      const overrides = loadCollapseOverrides(live.view.accountId);
+      dropCollapseOverrides(live.view.accountId, restored.filter((id) => overrides[id]?.collapsed === true));
+      return;
+    }
     updateCollapsed((current) => {
       const next = new Set(current);
       for (const id of newlyEmpty) next.add(id);
       for (const id of restored) next.delete(id);
       return next;
     });
-  }, [emptyGroupIds, updateCollapsed]);
+  }, [collapseScope, emptyGroupIds, updateCollapsed]);
   const knownProjectsRef = useRef<Set<string> | null>(null);
   if (knownProjectsRef.current === null) {
     knownProjectsRef.current = new Set(projects.map((project) => project.workspaceId));
@@ -386,20 +426,39 @@ export function Sidebar({
   useEffect(() => {
     const known = knownProjectsRef.current ?? new Set<string>();
     knownProjectsRef.current = known;
-    // Projects registered after mount inherit the same default as the initial seed.
+    // Projects registered after mount inherit the same default as the initial seed. A project in
+    // the account document has its state there, so the seed applies only to the ones without a key.
     const unseen = projects.filter((project) => !known.has(project.workspaceId));
     if (unseen.length === 0) return;
     for (const project of unseen) known.add(project.workspaceId);
-    updateCollapsed((current) => seedCollapsedProjects(current, unseen, activeProjectId));
+    const live = liveAccountCollapse();
+    const seeded = live ? unseen.filter((project) => live.view.keyOf(project) === null) : unseen;
+    if (seeded.length === 0) return;
+    updateCollapsed((current) => seedCollapsedProjects(current, seeded, activeProjectId));
   }, [activeProjectId, projects, updateCollapsed]);
 
   const toggleProject = useCallback((groupId: string) => {
-    updateCollapsed((current) => {
+    const toggle = (current: Set<string>) => {
       const next = new Set(current);
       if (next.has(groupId)) next.delete(groupId);
       else next.add(groupId);
       return next;
-    });
+    };
+    const live = liveAccountCollapse();
+    const groups = projectGroupsRef.current;
+    const group = groups.find((candidate) => candidate.groupId === groupId);
+    // Every member's key: each viewer names the group by its own primary, so one key would miss
+    // the viewer whose primary is another member.
+    const keys = live && group ? groupAccountKeys(group, live.account.keyOf) : [];
+    if (live && keys.length > 0) {
+      const { view, account } = live;
+      const collapsed = effectiveCollapsedGroupIds(groups, account, loadCollapseOverrides(view.accountId)).has(groupId);
+      if (view.apply({ type: "setCollapsed", keys, collapsed: !collapsed })) {
+        dropCollapseOverrides(view.accountId, [groupId]);
+        return;
+      }
+    }
+    updateCollapsed(toggle);
   }, [updateCollapsed]);
 
   const { hosts } = useSshHosts();
@@ -414,7 +473,7 @@ export function Sidebar({
       worktreeOrder: renderedLaneOrder
         ? Object.fromEntries(Object.entries(worktreeOrder).filter(([workspaceId]) => !renderedLaneOrder[workspaceId]))
         : worktreeOrder,
-      collapsedGroupIds: collapsedProjects,
+      collapsedGroupIds: shownCollapsed,
       ...(renderedLaneOrder ? { laneOrder: renderedLaneOrder } : {}),
       ...(laneLifecycles ? { laneLifecycles } : {}),
       ...(laneOwners ? { laneOwners } : {}),
@@ -1019,7 +1078,7 @@ export function Sidebar({
               <SidebarProjectHeader
                 label={projectDisplayLabel(activeProjectOverlay, projectHostLabel(activeProjectOverlay, { hosts, remoteState }), true)}
                 active={activeProjectOverlay.workspaceId === activeProjectId}
-                expanded={!collapsedProjects.has(activeProjectOverlay.workspaceId)}
+                expanded={!shownCollapsed.has(activeProjectOverlay.workspaceId)}
                 slot={live.projects[activeProjectOverlay.workspaceId] ?? { kind: "none" }}
                 onAddWorktree={activeProjectOverlay.gitRoot !== null ? noop : undefined}
                 addWorktreeLabel={`Add worktree to ${activeProjectOverlay.workspaceId}`}

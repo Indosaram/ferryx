@@ -513,6 +513,9 @@ export function createAccountSidebarSync(options: AccountSidebarSyncOptions) {
       s.parkedGet = get;
       const started = Date.now();
       const afterRevision = immediate ? null : s.base?.revision ?? 0;
+      // The revision no answer may go below: the one this GET names, else the base it was sent
+      // from (a GET without `afterRevision` after start from a cache, a backoff or a reprobe).
+      const floor = afterRevision ?? s.base?.revision ?? null;
       let answer: AccountSidebarAnswer;
       try {
         answer = await getAccountSidebar(s.account.accountOrigin, s.account.sessionToken, afterRevision, get.signal);
@@ -541,14 +544,15 @@ export function createAccountSidebarSync(options: AccountSidebarSyncOptions) {
       }
       failures = 0;
       immediate = false;
-      // A lagging replica can answer a parked GET with a revision older than the base it named:
-      // keep the newer base rather than rewinding every window to the older document.
-      const newer = afterRevision === null || answer.revision >= afterRevision;
+      // A lagging replica can answer with a revision older than the base: keep the newer base
+      // rather than rewinding every window to the older document.
+      const newer = floor === null || answer.revision >= floor;
       if (answer.kind === "state" && newer) setBase(s, { revision: answer.revision, document: answer.document }, "synced");
       else setStatus(s, "synced");
-      // A parked GET answered at once with nothing newer (a server that does not park, or a lagging
-      // replica answering an older revision) must not make this spin.
-      const nothingNewer = answer.kind === "unchanged" || (afterRevision !== null && answer.revision <= afterRevision);
+      // An answer at once with nothing newer (a server that does not park, or a lagging replica
+      // answering an older revision) must not make this spin.
+      const nothingNewer = answer.kind === "unchanged" ||
+        (floor !== null && (answer.revision < floor || (afterRevision !== null && answer.revision === floor)));
       if (nothingNewer && Date.now() - started < SIDEBAR_MIN_POLL_INTERVAL_MS) {
         await sleep(SIDEBAR_MIN_POLL_INTERVAL_MS, signal);
       }
