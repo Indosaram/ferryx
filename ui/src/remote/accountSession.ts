@@ -18,6 +18,7 @@ import {
   setRemoteAuthToken,
 } from "../lib/remoteClient";
 import { DEFAULT_RELAY_ORIGIN } from "../lib/pairedHostInventory";
+import type { AccountProjectEntry } from "../lib/accountProjectIdentity";
 
 export const ACCOUNT_TOKEN_HOST_ID = "account";
 
@@ -1876,6 +1877,130 @@ export async function putAccountContinuity(
   const pointer = parseAccountContinuity(await readJson(response, "Continuity"));
   if (!pointer) throw new AccountSessionError("INVALID_RESPONSE", "Missing continuity pointer");
   return pointer;
+}
+
+/**
+ * The account sidebar long-poll budget. The server parks a `GET ?afterRevision=` for up to 25 s,
+ * so the 15 s default would cut every quiet park.
+ */
+export const ACCOUNT_SIDEBAR_REQUEST_TIMEOUT_MS = 35_000;
+
+/** The account-wide sidebar document (`src-tauri/src/account/sidebar_doc.rs` `SidebarDocument`). */
+export interface AccountSidebarDocument {
+  schemaVersion: 1;
+  projects: AccountProjectEntry[];
+  collapsedKeys: string[];
+  showWorktrees: boolean | null;
+  importedMachines: string[];
+}
+
+/** The stored document, or revision 0 with no document before the first write. */
+export interface AccountSidebarState {
+  revision: number;
+  document: AccountSidebarDocument | null;
+}
+
+export type AccountSidebarAnswer =
+  | { kind: "unsupported" }
+  | { kind: "unchanged"; revision: number }
+  | ({ kind: "state" } & AccountSidebarState);
+
+function isStringList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+export function isAccountSidebarProject(value: unknown): value is AccountProjectEntry {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return [row.key, row.machineId, row.workspaceId, row.label].every((field) => typeof field === "string") &&
+    (row.remoteHash === undefined || typeof row.remoteHash === "string");
+}
+
+export function parseAccountSidebarDocument(value: unknown): AccountSidebarDocument {
+  const row = value as Record<string, unknown> | null;
+  if (!row || typeof row !== "object" || Array.isArray(row) || row.schemaVersion !== 1 ||
+    !Array.isArray(row.projects) || !row.projects.every(isAccountSidebarProject) ||
+    !isStringList(row.collapsedKeys) || !isStringList(row.importedMachines) ||
+    !(row.showWorktrees === null || typeof row.showWorktrees === "boolean")) {
+    throw new AccountSessionError("INVALID_RESPONSE", "Invalid account sidebar document");
+  }
+  return {
+    schemaVersion: 1,
+    projects: row.projects.map((project) => ({
+      key: project.key, machineId: project.machineId, workspaceId: project.workspaceId, label: project.label,
+      ...(project.remoteHash !== undefined ? { remoteHash: project.remoteHash } : {}),
+    })),
+    collapsedKeys: [...row.collapsedKeys],
+    showWorktrees: row.showWorktrees,
+    importedMachines: [...row.importedMachines],
+  };
+}
+
+export function parseAccountSidebarState(value: unknown): AccountSidebarState {
+  const row = value as Record<string, unknown> | null;
+  if (!row || typeof row !== "object" || !Number.isSafeInteger(row.revision) || (row.revision as number) < 0) {
+    throw new AccountSessionError("INVALID_RESPONSE", "Invalid account sidebar revision");
+  }
+  return {
+    revision: row.revision as number,
+    document: row.document === null ? null : parseAccountSidebarDocument(row.document),
+  };
+}
+
+/**
+ * Reads the account sidebar. With `afterRevision` the server answers at once when its revision
+ * differs and otherwise parks for up to 25 s before answering `{"unchanged":true}`. A server
+ * without the route (404) is `unsupported`; every other failure throws.
+ */
+export async function getAccountSidebar(
+  origin: string,
+  token: string,
+  afterRevision: number | null,
+  signal?: AbortSignal,
+): Promise<AccountSidebarAnswer> {
+  const query = afterRevision === null ? "" : `?afterRevision=${afterRevision}`;
+  const response = await fetchWithTimeout(`${cleanOrigin(origin)}/api/account/v1/sidebar${query}`, {
+    headers: bearerJson(token),
+    signal,
+    cache: "no-store",
+    redirect: "error",
+  }, ACCOUNT_SIDEBAR_REQUEST_TIMEOUT_MS);
+  if (response.status === 404) return { kind: "unsupported" };
+  if (!response.ok) await throwAccountResponseError(response, "SIDEBAR_READ_FAILED", "Failed to read the account sidebar");
+  const data = await readJsonObject(response, "Account sidebar");
+  if (data.unchanged === true) {
+    if (!Number.isSafeInteger(data.revision) || (data.revision as number) < 0) {
+      throw new AccountSessionError("INVALID_RESPONSE", "Invalid account sidebar revision", response.status);
+    }
+    return { kind: "unchanged", revision: data.revision as number };
+  }
+  return { kind: "state", ...parseAccountSidebarState(data) };
+}
+
+/**
+ * Compare-and-set write of the account sidebar. A stale `expectedRevision` throws status 409
+ * `SIDEBAR_CONFLICT` whose `details.current` is the stored state; a server without the route
+ * throws status 404 `SIDEBAR_UNSUPPORTED`.
+ */
+export async function putAccountSidebar(
+  origin: string,
+  token: string,
+  expectedRevision: number,
+  machineId: string,
+  document: AccountSidebarDocument,
+  signal?: AbortSignal,
+): Promise<AccountSidebarState> {
+  const response = await fetchWithTimeout(`${cleanOrigin(origin)}/api/account/v1/sidebar`, {
+    method: "PUT",
+    headers: bearerJson(token),
+    body: JSON.stringify({ expectedRevision, machineId, document }),
+    signal,
+    cache: "no-store",
+    redirect: "error",
+  });
+  if (response.status === 404) throw new AccountSessionError("SIDEBAR_UNSUPPORTED", "This account server does not support the sidebar", 404);
+  if (!response.ok) await throwAccountResponseError(response, "SIDEBAR_WRITE_FAILED", "Failed to write the account sidebar");
+  return parseAccountSidebarState(await readJson(response, "Account sidebar"));
 }
 
 export function makeAccountLastSelectedTargetKey(relayUrl: string): string {
