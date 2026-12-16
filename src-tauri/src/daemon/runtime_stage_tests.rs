@@ -550,7 +550,7 @@ mod macos_signature {
         let staged = stage_from(&root, &bundle_source(&helper), "1.0.0").unwrap();
 
         let staged_bundle = root.join(&staged.key).join(HELPER_BUNDLE_NAME);
-        verify_signature(&staged_bundle).unwrap();
+        verify_signature(&staged_bundle, &helper).unwrap();
         assert_eq!(
             fs::read(&staged.executable).unwrap(),
             fs::read(helper.join("Contents/MacOS").join(HELPER_EXECUTABLE)).unwrap()
@@ -573,7 +573,7 @@ mod macos_signature {
         flip_signed_byte(&staged.executable);
 
         assert!(matches!(
-            verify_signature(&staged_bundle),
+            verify_signature(&staged_bundle, &helper),
             Err(RuntimeStageError::SignatureInvalid { ref path, .. }) if *path == staged_bundle
         ));
     }
@@ -591,6 +591,149 @@ mod macos_signature {
         // No generation dir and no leftover temp dir: there is no fallback to anything unsigned.
         assert!(dir_names(&root).is_empty());
     }
+
+    /// An ad-hoc (dev) app shipping an ad-hoc helper at `<App>.app/Contents/Helpers`: real
+    /// `codesign -dvv` reports no team for either, so the team check admits it.
+    #[test]
+    fn an_ad_hoc_app_stages_its_ad_hoc_helper() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = temp.path().join("Ferryx.app");
+        let helper = signed_helper(&app.join("Contents/Helpers"));
+        let gui = app.join("Contents/MacOS/ferryx");
+        fs::create_dir_all(gui.parent().unwrap()).unwrap();
+        fs::copy("/usr/bin/true", &gui).unwrap();
+        fs::copy(
+            helper.join("Contents/Info.plist"),
+            app.join("Contents/Info.plist"),
+        )
+        .unwrap();
+        let status = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&app)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ad-hoc signing the test app failed");
+        let app_display = codesign_display(&app).unwrap().expect("signed app");
+        assert_eq!(team_identifier(&app_display), None);
+        let root = temp.path().join("runtime");
+
+        let staged = stage_from(&root, &macos_helper_source(&gui).unwrap(), "1.0.0").unwrap();
+
+        let staged_bundle = root.join(&staged.key).join(HELPER_BUNDLE_NAME);
+        let staged_display = codesign_display(&staged_bundle)
+            .unwrap()
+            .expect("signed copy");
+        assert_eq!(team_identifier(&staged_display), None);
+    }
+}
+
+#[test]
+fn team_identifier_reads_codesign_display_output() {
+    let developer_id = "Identifier=com.ferryx.app.daemon\nFormat=app bundle with Mach-O thin (arm64)\nAuthority=Developer ID Application: Indo Yoon (5DUM8WPB4C)\nTeamIdentifier=5DUM8WPB4C\n";
+    let ad_hoc = "Identifier=com.ferryx.app.daemon\nSignature=adhoc\nTeamIdentifier=not set\n";
+    assert_eq!(team_identifier(developer_id), Some("5DUM8WPB4C"));
+    assert_eq!(team_identifier(ad_hoc), None);
+    assert_eq!(team_identifier("Identifier=x\n"), None);
+    assert_eq!(team_identifier("TeamIdentifier=\n"), None);
+}
+
+/// A helper laid out exactly as the release ships it, found through [`macos_helper_source`].
+fn shipped_helper_source(root: &Path) -> (PathBuf, PathBuf) {
+    let app = root.join("Ferryx.app");
+    let gui = app.join("Contents/MacOS/ferryx");
+    write_exe(&gui, b"gui");
+    let helper = app.join("Contents/Helpers").join(HELPER_BUNDLE_NAME);
+    write_exe(
+        &helper.join("Contents/MacOS").join(HELPER_EXECUTABLE),
+        b"helper exe",
+    );
+    match macos_helper_source(&gui).unwrap() {
+        StageSource::Bundle { bundle, .. } => (app, bundle),
+        other => panic!("expected a bundle source, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_shipping_app_is_found_from_the_stagers_helper_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let (app, helper) = shipped_helper_source(temp.path());
+
+    assert_eq!(shipping_app_bundle(&helper), Some(app.as_path()));
+    // Any other layout names no app, so its team reads as none.
+    let not_an_app = temp.path().join("Ferryx/Contents/Helpers");
+    let other_layouts = [
+        temp.path().join(HELPER_BUNDLE_NAME),
+        app.join("Contents/Resources").join(HELPER_BUNDLE_NAME),
+        not_an_app.join(HELPER_BUNDLE_NAME),
+    ];
+    for path in other_layouts {
+        assert_eq!(shipping_app_bundle(&path), None, "{}", path.display());
+    }
+}
+
+fn team_display(team: Option<&str>) -> String {
+    let team = team.unwrap_or("not set");
+    format!("Identifier=x\nTeamIdentifier={team}\n")
+}
+
+/// `codesign -dvv` stand-in: the staged copy and the shipping app answer with their team; every
+/// other path is unsigned, so a lookup at the wrong depth reads as no team.
+fn describe_with(
+    staged: PathBuf,
+    staged_team: Option<&'static str>,
+    app: PathBuf,
+    app_team: Option<&'static str>,
+) -> impl Fn(&Path) -> Result<Option<String>, RuntimeStageError> {
+    move |path: &Path| {
+        let team = if path == staged {
+            staged_team
+        } else if path == app {
+            app_team
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(team_display(team)))
+    }
+}
+
+#[test]
+fn the_team_check_reads_the_shipping_app_and_refuses_a_mismatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let (app, helper) = shipped_helper_source(temp.path());
+    let staged = temp.path().join("runtime/key").join(HELPER_BUNDLE_NAME);
+    let team = Some("5DUM8WPB4C");
+    let check = |staged_team, app_team| {
+        let describe = describe_with(staged.clone(), staged_team, app.clone(), app_team);
+        verify_same_team(&staged, &helper, describe)
+    };
+
+    // Passes only if the app's team is read from the shipping app itself.
+    check(team, team).unwrap();
+    check(None, None).unwrap();
+    for (staged_team, app_team) in [(team, None), (None, team), (team, Some("AAAAAAAAAA"))] {
+        assert!(matches!(
+            check(staged_team, app_team),
+            Err(RuntimeStageError::SignatureInvalid { ref path, .. }) if *path == staged
+        ));
+    }
+    // A staged copy codesign cannot describe is refused outright.
+    let error = verify_same_team(&staged, &helper, |_: &Path| Ok(None)).unwrap_err();
+    assert!(matches!(error, RuntimeStageError::SignatureInvalid { .. }));
+}
+
+#[test]
+fn only_the_apps_own_team_may_be_staged() {
+    assert_eq!(
+        check_same_team(Some("5DUM8WPB4C"), Some("5DUM8WPB4C")),
+        Ok(())
+    );
+    // Dev: an ad-hoc app stages an ad-hoc runtime.
+    assert_eq!(check_same_team(None, None), Ok(()));
+    let foreign = check_same_team(Some("5DUM8WPB4C"), Some("AAAAAAAAAA")).unwrap_err();
+    assert!(foreign.contains("AAAAAAAAAA") && foreign.contains("5DUM8WPB4C"));
+    // A Developer ID app never stages an ad-hoc daemon, whose TCC grants a later build loses.
+    assert!(check_same_team(Some("5DUM8WPB4C"), None).is_err());
+    assert!(check_same_team(None, Some("5DUM8WPB4C")).is_err());
 }
 
 fn write_bundled_mhc(mhc: &Path, marker: &[u8]) -> PathBuf {

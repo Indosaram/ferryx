@@ -9,7 +9,8 @@
 //! Layout under [`crate::daemon::server::daemon_runtime_root`]:
 //! - macOS: `<root>/<key>/Ferryx Daemon.app`, a byte-for-byte `ditto` copy of the signed helper
 //!   bundle the release ships at `<App>.app/Contents/Helpers/Ferryx Daemon.app`. The staged copy
-//!   must pass `codesign --verify --strict`; nothing here builds or edits a bundle.
+//!   must pass `codesign --verify --strict` and carry the same `TeamIdentifier` as the app it ships
+//!   in; nothing here builds or edits a bundle.
 //! - Linux: `<root>/<key>/ferryx` (source: the AppImage path when running from one).
 //! - Windows: `<root>\\<key>\\ferryx-daemon.exe`.
 //!
@@ -692,7 +693,7 @@ fn reuse_existing(
         let bundle_name = bundle
             .file_name()
             .unwrap_or_else(|| OsStr::new(HELPER_BUNDLE_NAME));
-        verify_signature(&final_dir.join(bundle_name))?;
+        verify_signature(&final_dir.join(bundle_name), bundle)?;
     }
     Ok(StagedRuntime {
         key: key.to_string(),
@@ -748,7 +749,7 @@ fn fill_tmp_dir(
         let bundle_name = bundle
             .file_name()
             .unwrap_or_else(|| OsStr::new(HELPER_BUNDLE_NAME));
-        verify_signature(&tmp_dir.join(bundle_name))?;
+        verify_signature(&tmp_dir.join(bundle_name), bundle)?;
     }
 
     let staged_at = SystemTime::now()
@@ -810,27 +811,118 @@ fn copy_bundle(source: &Path, destination: &Path) -> Result<(), RuntimeStageErro
     Ok(())
 }
 
-/// `codesign --verify --strict` on a staged bundle; there is no fallback to the GUI executable.
+/// `codesign --verify --strict` on a staged bundle, then the same-team check against the app that
+/// ships `source_bundle` (`<App>.app/Contents/Helpers/<bundle>`); there is no fallback to the GUI
+/// executable.
+///
+/// TCC keys the daemon's grants by bundle id plus a designated requirement. A Developer ID build's
+/// requirement names the team, so every later build of the same team still satisfies it; an ad-hoc
+/// build's requirement is its cdhash, which the next build never matches, so each upgrade loses
+/// the grants and macOS records new rows. A strict verify alone admits ad-hoc code, hence the team
+/// check.
 #[cfg(target_os = "macos")]
-fn verify_signature(bundle: &Path) -> Result<(), RuntimeStageError> {
+fn verify_signature(bundle: &Path, source_bundle: &Path) -> Result<(), RuntimeStageError> {
     let output = std::process::Command::new("/usr/bin/codesign")
         .args(["--verify", "--strict"])
         .arg(bundle)
         .output()
         .map_err(io_error("run codesign"))?;
-    if output.status.success() {
-        return Ok(());
+    if !output.status.success() {
+        return Err(RuntimeStageError::SignatureInvalid {
+            path: bundle.to_path_buf(),
+            detail: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        });
     }
-    Err(RuntimeStageError::SignatureInvalid {
+    verify_same_team(bundle, source_bundle, codesign_display)
+}
+
+/// The team half of [`verify_signature`], with `describe` (`codesign -dvv` in production) injected
+/// so the wiring is testable everywhere.
+#[cfg(any(target_os = "macos", test))]
+fn verify_same_team(
+    bundle: &Path,
+    source_bundle: &Path,
+    describe: impl Fn(&Path) -> Result<Option<String>, RuntimeStageError>,
+) -> Result<(), RuntimeStageError> {
+    let Some(staged_display) = describe(bundle)? else {
+        return Err(RuntimeStageError::SignatureInvalid {
+            path: bundle.to_path_buf(),
+            detail: "codesign -dvv failed on a verified bundle".into(),
+        });
+    };
+    // An app that cannot be found or described is treated as unsigned (a dev build): it admits
+    // only an ad-hoc runtime, so a failed read can never let a foreign-team daemon in.
+    let app_display = match shipping_app_bundle(source_bundle) {
+        Some(app) => describe(app)?,
+        None => None,
+    };
+    let app_team = app_display.as_deref().and_then(team_identifier);
+    let staged_team = team_identifier(&staged_display);
+    check_same_team(app_team, staged_team).map_err(|detail| RuntimeStageError::SignatureInvalid {
         path: bundle.to_path_buf(),
-        detail: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        detail,
     })
+}
+
+/// The app that ships a helper bundle laid out as [`macos_helper_source`] finds it
+/// (`<App>.app/Contents/Helpers/<bundle>`), or `None` for any other layout.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn shipping_app_bundle(source_bundle: &Path) -> Option<&Path> {
+    let helpers = source_bundle.parent()?;
+    let contents = helpers.parent()?;
+    let app = contents.parent()?;
+    if helpers.file_name() != Some(OsStr::new("Helpers"))
+        || contents.file_name() != Some(OsStr::new("Contents"))
+        || app.extension() != Some(OsStr::new("app"))
+    {
+        return None;
+    }
+    Some(app)
+}
+
+/// `codesign -dvv` output (it writes to stderr), or `None` when `path` is not signed code.
+#[cfg(target_os = "macos")]
+fn codesign_display(path: &Path) -> Result<Option<String>, RuntimeStageError> {
+    let output = std::process::Command::new("/usr/bin/codesign")
+        .arg("-dvv")
+        .arg(path)
+        .output()
+        .map_err(io_error("run codesign"))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&output.stderr).into_owned()))
 }
 
 /// Only macOS ships the runtime as a signed bundle; the hash check covers the other platforms.
 #[cfg(not(target_os = "macos"))]
-fn verify_signature(_bundle: &Path) -> Result<(), RuntimeStageError> {
+fn verify_signature(_bundle: &Path, _source_bundle: &Path) -> Result<(), RuntimeStageError> {
     Ok(())
+}
+
+/// The `TeamIdentifier=` value of `codesign -dvv` output; `None` for ad-hoc code (`not set`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn team_identifier(display: &str) -> Option<&str> {
+    display
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("TeamIdentifier="))
+        .map(str::trim)
+        .filter(|team| !team.is_empty() && *team != "not set")
+}
+
+/// A staged runtime must carry the app's team: a Developer ID app never stages an ad-hoc or
+/// foreign-team daemon, and only an ad-hoc (dev) app stages an ad-hoc one.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn check_same_team(app: Option<&str>, staged: Option<&str>) -> Result<(), String> {
+    if app == staged {
+        return Ok(());
+    }
+    let name = |team: Option<&str>| team.unwrap_or("none (ad-hoc)").to_string();
+    Err(format!(
+        "staged TeamIdentifier {} does not match the app's TeamIdentifier {}",
+        name(staged),
+        name(app)
+    ))
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
