@@ -285,13 +285,6 @@ describe('--gates is', () => {
     expect(evaluateIsGates(quiet).some((gate) => gate.status === 'fail')).toBe(true);
   });
 
-  test('helper: cpu and unix thread ceiling; windows skips threads', () => {
-    const helper = result({ scenario: 'helper', processes: { helper: { ...result().processes.daemon, cpuPctAvg: 0.04, threadsMax: 13 } } });
-    const gates = evaluateIsGates(helper);
-    expect(gates.map((gate) => gate.status)).toEqual(['pass', 'fail']);
-    expect(evaluateIsGates(helper, null, 'win32-x64').map((gate) => gate.status)).toEqual(['pass', 'skipped']);
-  });
-
   test('busy needs a baseline; with one it compares the summed roles', () => {
     const busy = result({ scenario: 'busy', outBytes: MIB });
     busy.processes.daemon.cpuSecPerMiBOut = 0.5;
@@ -365,12 +358,6 @@ describe('baseline compatibility', () => {
     expect(baselineMismatches(shape({ scenario: 'busy' }), shape())).toEqual(['scenario busy != idle']);
     expect(baselineMismatches(null, shape()).length).toBeGreaterThan(0);
   });
-
-  test('helper runs compare PTYs and DAG subscriptions, not daemon sessions', () => {
-    const helper = (ptys) => ({ platform: 'linux-x64', scenario: 'helper', params: { sessions: 20, minutes: 10, bytesPerTick: 0, ptys, dagSubs: 4 } });
-    expect(baselineMismatches({ ...helper(40), params: { ...helper(40).params, sessions: 3 } }, helper(40))).toEqual([]);
-    expect(baselineMismatches(helper(4), helper(40))).toEqual(['params.ptys 4 != 40']);
-  });
 });
 
 describe('Success-criteria gate preconditions', () => {
@@ -383,10 +370,9 @@ describe('Success-criteria gate preconditions', () => {
     expect(gates[0].detail).toContain('minutes >= 10 (got 1)');
   });
 
-  test('rows: idle 20 x 10 min, busy 50 sessions (IS-3 also 10 min), helper 40 PTYs 4 DAG subs 10 min', () => {
+  test('rows: idle 20 x 10 min, busy 50 sessions (IS-3 also 10 min)', () => {
     expect(GATE_ROWS).toEqual({
       idle: { sessions: 20, minutes: 10 },
-      helper: { ptys: 40, dagSubs: 4, minutes: 10 },
       busy: { sessions: 50, minutes: 10 },
       gui: { sessions: 50 },
     });
@@ -395,8 +381,6 @@ describe('Success-criteria gate preconditions', () => {
     const baseline = result({ scenario: 'busy' });
     baseline.processes.daemon.cpuSecPerMiBOut = 1;
     expect(evaluateIsGates(busy, baseline).map((gate) => gate.status)).toEqual(['pass', 'unverified']);
-    const helper = result({ scenario: 'helper', params: { ptys: 40, dagSubs: 4, minutes: 10, bytesPerTick: 4096 }, processes: { helper: { ...result().processes.daemon, threadsMax: 12 } } });
-    expect(evaluateIsGates(helper).map((gate) => gate.status)).toEqual(['skipped', 'pass']);
   });
 });
 

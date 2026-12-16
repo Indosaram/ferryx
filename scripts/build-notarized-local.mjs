@@ -20,7 +20,7 @@
  *
  * A preflight runs first and fails in seconds instead of after the 20-minute build:
  * clean worktree, version newer than the installed app (an equal version never triggers
- * the daemon handover), bundled remote helpers match their source, the updater key is in
+ * the daemon handover), the updater key is in
  * .env (its value is never printed), the signing identity is in the keychain, and the
  * build tools are on PATH. `--check` runs only the preflight.
  *
@@ -114,9 +114,6 @@ export function preflight({
     failures.push(...progression.failures);
     notes.push(`version ${version}${installedVersion ? ` (installed ${installedVersion})` : ""}`);
   }
-
-  const helpers = exec("node", [path.join(worktree, "scripts/build-remote-helpers.mjs"), "--check-bundled", worktree], { cwd: worktree });
-  if (helpers.exit !== 0) failures.push(`bundled remote helpers do not match source: ${helpers.out.trim().slice(-400)}`);
 
   const envFile = path.join(mainRepo, ".env");
   const envText = exists(envFile) ? readFile(envFile) : "";

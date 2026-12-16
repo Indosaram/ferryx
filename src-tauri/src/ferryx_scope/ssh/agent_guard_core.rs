@@ -1,6 +1,5 @@
 //! Local pre-exec policy. Evaluation never reads disk, invokes Git, or contacts a daemon.
 //! Callers collect checkout/path facts on a blocking worker before calling `evaluate`.
-// SIZE_OK: the standalone helper includes this single dependency-limited policy module.
 
 use std::fmt::Write as _;
 use std::io::{Read, Write};

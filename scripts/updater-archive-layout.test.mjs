@@ -46,6 +46,24 @@ test("rejects an archive that still carries the retired keeper payload", () => {
   }
 });
 
+test("rejects an archive that still carries the retired remote helper payload", () => {
+  const { archive, dir } = archiveFixture(false);
+  try {
+    const helpersDir = join(dir, "Ferryx.app", "Contents", "Resources", "helpers");
+    mkdirSync(helpersDir, { recursive: true });
+    writeFileSync(join(helpersDir, "manifest.json"), "{}");
+    execFileSync("tar", ["-czf", archive, "Ferryx.app"], {
+      cwd: dir,
+      env: { ...process.env, COPYFILE_DISABLE: "1" },
+    });
+    const result = inspect(archive);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /retired SSH remote helper payload: Ferryx\.app\/Contents\/Resources\/helpers\//);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("rejects updater archives containing a top-level AppleDouble entry", () => {
   const { archive, dir } = archiveFixture(true);
   try {

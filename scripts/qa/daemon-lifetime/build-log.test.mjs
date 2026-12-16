@@ -8,7 +8,6 @@ import { createAgent } from './lib/agent.mjs';
 import { scpSource, fetchHostFile } from './lib/remote.mjs';
 import { runBuildStep, buildFailureDetail } from './run.mjs';
 import { hostFor } from './lib/hosts.mjs';
-import { findSshHelpers, sshHelperDigest } from './lib/sshd.mjs';
 
 const RUN = '20261019t064512z';
 const tmp = () => mkdtempSync(path.join(os.tmpdir(), 'qa-build-log-'));
@@ -188,80 +187,6 @@ test('fetchHostFile: scp for SSH hosts, a plain copy for the local host, a faile
   assert.equal(readFileSync(path.join(dir, 'dst.log'), 'utf8'), 'local bytes');
   rmSync(dir, { recursive: true, force: true });
 });
-
-test('ssh helper match: exact executable, root and host id of this run only (posix and Windows)', () => {
-  const host = 'qa-sshd-20261021t123034z';
-  assert.equal(sshHelperDigest(host), '5dd1ed31c397244416c027ffe07264fd'); // measured on omarchy, pid 470221
-  const exe = '/home/indo/.ferryx/versions/2026.1017.1/bin/ferryx-remote-helper';
-  const root = '/home/indo/.ferryx/r/2026.1017.1/5dd1ed31c397244416c027ffe07264fd';
-  const row = (pid, commandLine, executable = exe) => ({ pid, executable, commandLine });
-  const rows = [
-    row(470221, `${exe} daemon --root ${root} --host-id ${host}`),
-    row(2, `${exe} daemon --root /home/indo/.ferryx/r/2026.1017.1/e81eaed965c4a3e95680bfbfff3af0c7 --host-id omarchy`),
-    row(3, `${exe} daemon --root ${root} --host-id qa-sshd-20261021t000000z`),
-    row(4, `${exe} daemon --root /home/indo/.ferryx/r/2026.1017.1/${'0'.repeat(32)} --host-id ${host}`),
-    row(5, `/tmp/fake daemon --root ${root} --host-id ${host}`, '/tmp/fake'),
-    row(6, `${exe} daemon --root /home/indo/.ferryx/r/../r/2026.1017.1/5dd1ed31c397244416c027ffe07264fd --host-id ${host}`),
-  ];
-  assert.deepEqual(findSshHelpers(rows, { platform: 'linux', home: '/home/indo/', hostId: host }), [{ pid: 470221, executable: exe, root }]);
-  const wexe = 'C:\\Users\\sook\\.ferryx\\versions\\2026.1017.1\\bin\\ferryx-remote-helper.exe';
-  const wroot = 'C:\\Users\\sook\\.ferryx\\r\\2026.1017.1\\5dd1ed31c397244416c027ffe07264fd';
-  const wrow = { pid: 9, executable: wexe.toLowerCase(), commandLine: `"${wexe}" "daemon" "--root" "${wroot}" "--host-id" "${host}"` };
-  assert.deepEqual(findSshHelpers([wrow], { platform: 'windows', home: 'C:\\Users\\sook', hostId: host }), [{ pid: 9, executable: wexe.toLowerCase(), root: wroot }]);
-});
-
-test('ssh helper teardown: recorded by exact identity, killed by recorded pid, root removed only after it exited', async () => {
-  const runDir = tmp();
-  const home = tmp();
-  const host = `qa-sshd-${RUN}`;
-  const tag = '2026.1017.1';
-  const exe = path.join(home, '.ferryx', 'versions', tag, 'bin', 'ferryx-remote-helper');
-  const root = path.join(home, '.ferryx', 'r', tag, sshHelperDigest(host));
-  const other = path.join(home, '.ferryx', 'r', tag, 'e81eaed965c4a3e95680bfbfff3af0c7');
-  mkdirSync(root, { recursive: true });
-  mkdirSync(other, { recursive: true });
-  writeFileSync(path.join(root, 'endpoint.json'), '{}');
-  const live = new Map([[41, exe], [42, exe]]);
-  const signals = [];
-  let exitCb = null;
-  const agent = createAgent({
-    platform: 'linux', runId: RUN, runDir, home,
-    table: async () => [
-      { pid: 41, executable: exe, commandLine: `${exe} daemon --root ${root} --host-id ${host}` },
-      { pid: 42, executable: exe, commandLine: `${exe} daemon --root ${other} --host-id omarchy` },
-    ],
-    probe: async (pid) => (live.has(pid) ? { executable: live.get(pid), startTime: '7' } : null),
-    signal: async (pid, sig) => { signals.push([pid, sig]); live.delete(pid); exitCb?.(); },
-  });
-  await assert.rejects(agent.methods.recordSshHelper({ hostId: 'qa-sshd-20261021t000000z' }), /SSH_HELPER_NOT_OURS/);
-  assert.deepEqual((await agent.methods.recordSshHelper({ hostId: host })).map((h) => h.pid), [41]);
-  assert.deepEqual((await agent.methods.recordSshHelper({ hostId: host })).map((h) => h.pid), [41], 'recording twice is idempotent');
-  assert.deepEqual(agent.methods.recorded ? (await agent.methods.recorded()).map((e) => [e.pid, e.role]) : [], [[41, 'ssh-helper']]);
-  const t = await agent.methods.teardownRecorded();
-  assert.deepEqual(t.killed.map((e) => e.pid), [41]);
-  assert.deepEqual(signals, [[41, 'SIGTERM']], 'the foreign helper 42 is never signalled');
-  const r = await agent.methods.removeSshHelperRoots({ deadlineMs: 1000 });
-  assert.deepEqual(r, { removed: [{ root, pid: 41 }], kept: [] });
-  assert.equal(existsSync(root), false);
-  assert.equal(existsSync(other), true, 'a foreign helper root stays');
-  // A recorded helper that is still running keeps its root and is reported as kept.
-  const runDir2 = tmp();
-  const live2 = new Map([[51, exe]]);
-  mkdirSync(root, { recursive: true });
-  const stuck = createAgent({
-    platform: 'linux', runId: RUN, runDir: runDir2, home,
-    table: async () => [{ pid: 51, executable: exe, commandLine: `${exe} daemon --root ${root} --host-id ${host}` }],
-    probe: async (pid) => (live2.has(pid) ? { executable: exe, startTime: '8' } : null),
-    signal: async () => {},
-  });
-  await stuck.methods.recordSshHelper({ hostId: host });
-  const kept = await stuck.methods.removeSshHelperRoots({ deadlineMs: 200 });
-  assert.deepEqual(kept.removed, []);
-  assert.equal(kept.kept[0].reason, 'helper pid still running');
-  assert.equal(existsSync(root), true);
-  for (const d of [runDir, runDir2, home]) rmSync(d, { recursive: true, force: true });
-});
-
 
 
 // Run 20261112t072829z: Q08b blocked with ARTIFACT_MISSING on maho-win because the v1bump build ran

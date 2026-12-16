@@ -260,8 +260,7 @@ async fn try_existing(key: &MuxKey) -> Option<Acquired> {
     }
 }
 
-/// True when a live mux already reaches the helper for `host`/`location`: the helper daemon is
-/// running, so `ensure_started` (one more `ssh` round trip) can be skipped.
+/// True when a live mux already reaches the helper for `host`/`location`.
 pub fn is_live(host: &SshHost, location: &HelperLocation) -> bool {
     let key = MuxKey::of(host, location);
     matches!(

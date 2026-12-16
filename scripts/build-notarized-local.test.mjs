@@ -19,7 +19,6 @@ function fakeHost({
   version = "2026.1022.6",
   installed = "2026.1022.5",
   dirty = "",
-  helpers = 0,
   identity = true,
   envText = `TAURI_SIGNING_PRIVATE_KEY=${SECRET}\nTAURI_SIGNING_PRIVATE_KEY_PASSWORD=pw\n`,
   tauri = 0,
@@ -44,7 +43,6 @@ function fakeHost({
       if (cmd === "cargo" && args[0] === "tauri") return { exit: tauri, out: "" };
       if (cmd === "git") return { exit: 0, out: dirty };
       if (cmd === "plutil") return { exit: 0, out: `${installed}\n` };
-      if (cmd === "node") return { exit: helpers, out: helpers ? "fingerprint mismatch" : "verified" };
       if (cmd === "security") {
         return { exit: 0, out: identity ? `  1) ABC "${DEFAULT_SIGNING_IDENTITY}"\n` : "0 valid identities found\n" };
       }
@@ -53,12 +51,11 @@ function fakeHost({
   };
 }
 
-test("a ready host passes the preflight and checks the helper fingerprint", () => {
+test("a ready host passes the preflight", () => {
   const host = fakeHost();
   const result = preflight(host);
   assert.deepEqual(result.failures, []);
   assert.equal(result.ok, true);
-  assert.ok(host.calls.some((call) => call.includes("build-remote-helpers.mjs --check-bundled /wt")));
 });
 
 test("an equal or older version than the installed app fails before the build", () => {
@@ -73,11 +70,10 @@ test("an equal or older version than the installed app fails before the build", 
 
 test("each missing prerequisite is named", () => {
   const result = preflight(
-    fakeHost({ dirty: " M src/lib.rs", helpers: 1, identity: false, envText: "", tauri: 1 }),
+    fakeHost({ dirty: " M src/lib.rs", identity: false, envText: "", tauri: 1 }),
   );
   const text = result.failures.join("\n");
   assert.match(text, /uncommitted changes/);
-  assert.match(text, /bundled remote helpers do not match source/);
   assert.match(text, /TAURI_SIGNING_PRIVATE_KEY missing/);
   assert.match(text, /signing identity not in the keychain/);
   assert.match(text, /cargo tauri is not available/);
@@ -177,7 +173,7 @@ test("--finalize-only signs the copied bundle and never spawns a compiler", asyn
   const compilers = calls.filter((call) => /^(cargo|rustc|tauri|bun|node|npx)\b/.test(call));
   assert.deepEqual(compilers, [], `finalize-only must not spawn a build command, saw: ${compilers.join("; ")}`);
   assert.ok(
-    !calls.some((call) => /\btauri build\b/.test(call) || /\bbuild-remote-helpers\.mjs\b/.test(call)),
+    !calls.some((call) => /\btauri build\b/.test(call)),
     "skips the preflight and the tauri build step",
   );
 });
@@ -192,7 +188,6 @@ test("the build mode does spawn cargo tauri build, so the spy is not vacuous", a
   writeFileSync(join(worktree, "src-tauri", "tauri.conf.json"), JSON.stringify({ version: "9999.999.9" }));
   writeFileSync(join(worktree, "scripts", "fetch-mhc.mjs"), "");
   writeFileSync(join(worktree, "scripts", "stage-ffmpeg.mjs"), "");
-  writeFileSync(join(worktree, "scripts", "build-remote-helpers.mjs"), "");
   writeFileSync(join(repoDir, ".env"), `TAURI_SIGNING_PRIVATE_KEY=${SECRET}\n`);
 
   const { spawn, calls } = recordingSpawn({ cargoTauriBuild: 1 });
@@ -210,7 +205,7 @@ test("a default build downloads no mhc; --offline-mhc fetches it and builds with
   mkdirSync(join(worktree, "scripts"), { recursive: true });
   mkdirSync(repoDir, { recursive: true });
   writeFileSync(join(worktree, "src-tauri", "tauri.conf.json"), JSON.stringify({ version: "9999.999.9" }));
-  for (const script of ["fetch-mhc.mjs", "stage-ffmpeg.mjs", "build-remote-helpers.mjs"]) {
+  for (const script of ["fetch-mhc.mjs", "stage-ffmpeg.mjs"]) {
     writeFileSync(join(worktree, "scripts", script), "");
   }
   writeFileSync(join(repoDir, ".env"), `TAURI_SIGNING_PRIVATE_KEY=${SECRET}\n`);

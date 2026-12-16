@@ -2,7 +2,7 @@
 # push-triggered job runs here. Signing, notarization, and release publication stay local
 # per docs/releases/LOCAL_RELEASE_RUNBOOK.md:
 #   - `macos-gate` runs clippy + unit tests on real Apple Silicon macOS.
-#   - `macos-app` compiles an unsigned aarch64-apple-darwin Ferryx.app + keeper + FFmpeg
+#   - `macos-app` compiles an unsigned aarch64-apple-darwin Ferryx.app + FFmpeg
 #     payload + dSYM archive as downloadable Codemagic artifacts, ready for local signing
 #     and notarization with:
 #       bun scripts/build-notarized-local.mjs --finalize-only <Ferryx.app> --ffmpeg-payload <ffmpeg-payload>
@@ -71,12 +71,6 @@ workflows:
           echo "TMPDIR=$ISOLATED_TMPDIR" >> "$CM_ENV"
           echo "GIT_CEILING_DIRECTORIES=$ISOLATED_TMPDIR" >> "$CM_ENV"
           echo "TMPDIR=$ISOLATED_TMPDIR GIT_CEILING_DIRECTORIES=$ISOLATED_TMPDIR"
-
-      - name: Build remote helper
-        script: |
-          set -e
-          . "$HOME/.cargo/env"
-          cargo build --manifest-path remote-helper/Cargo.toml
 
       - name: Fetch FFmpeg SDK
         script: |
@@ -188,14 +182,12 @@ workflows:
           echo "BUILT_ARCHS=$ARCHS"
           test "$ARCHS" = "arm64"
 
-      - name: Install keeper, verify dSYM gate, and package artifacts
+      - name: Verify dSYM gate and package artifacts
         script: |
           set -euo pipefail
           bun -e '
             import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
             import { join } from "node:path";
-            import { buildKeeperUniversal, installKeeperIntoApp, assertKeeperInApp, keeperExpectations, refreshKeeperDigest } from "./scripts/lib/keeper-bundle.mjs";
-            import { writeKeeperRollbackManifest, assertKeeperRollbackManifest } from "./scripts/lib/keeper-rollback-manifest.mjs";
             import { produceDsymFromSlices, strippedForShipping, assertDsymGate, isFile } from "./scripts/lib/release-dsym.mjs";
 
             const src = process.cwd();
@@ -209,7 +201,6 @@ workflows:
             const stageDir = join(outRoot, "stage");
             const appPath = join(stageDir, "Ferryx.app");
             const ffmpegDst = join(stageDir, "ffmpeg-payload");
-            const keeperDir = join(outRoot, "keeper-arm");
             const dsymDir = join(outRoot, "dsyms");
 
             rmSync(outRoot, { recursive: true, force: true });
@@ -218,35 +209,17 @@ workflows:
             cpSync(builtAppBundle, appPath, { recursive: true, verbatimSymlinks: true });
             cpSync(join(src, "src-tauri", "resources", "ffmpeg", "payload", triple), ffmpegDst, { recursive: true, verbatimSymlinks: true });
 
-            const env = { ...process.env, CARGO_PROFILE_RELEASE_STRIP: "none", CARGO_PROFILE_RELEASE_DEBUG: "1" };
-            buildKeeperUniversal({ sourceDir: src, targetDir, destDir: keeperDir, triples: [triple], appVersion, env });
-            const keeperResourceDir = installKeeperIntoApp({ appPath, stagedDir: keeperDir });
-            const keeper = assertKeeperInApp({ appPath, ...keeperExpectations({ sourceDir: src, appVersion }) });
-            writeKeeperRollbackManifest({ appPath, appVersion, sourceDir: src });
-            assertKeeperRollbackManifest({ appPath, appVersion, sourceDir: src });
-
             const shippedBinary = join(appPath, "Contents", "MacOS", "ferryx");
-            const keeperBinary = join(keeperResourceDir, "ferryx-ptykeeper");
-            const keeperSlice = join(targetDir, triple, "release", "ferryx-ptykeeper");
             produceDsymFromSlices({ slices: isFile(builtAppBin) ? [builtAppBin] : [shippedBinary], outPath: join(dsymDir, "ferryx.dSYM") });
-            produceDsymFromSlices({ slices: isFile(keeperSlice) ? [keeperSlice] : [keeperBinary], outPath: join(dsymDir, "ferryx-ptykeeper.dSYM") });
             strippedForShipping(shippedBinary);
             const appGate = assertDsymGate({ binaryPath: shippedBinary, dsymDir });
-            strippedForShipping(keeperBinary);
-            // strip rewrote the keeper, so keeper.json must describe the bytes that ship; local
-            // finalize refuses a stale digest (KEEPER_DIGEST_MISMATCH).
-            refreshKeeperDigest({ resourceDir: keeperResourceDir });
-            assertKeeperInApp({ appPath });
-            const keeperGate = assertDsymGate({ binaryPath: keeperBinary, dsymDir });
 
             const meta = {
               version: appVersion,
               commit: process.env.CM_COMMIT || "",
               branch: process.env.CM_BRANCH || "",
               target: triple,
-              keeperVersion: keeper.manifest.version,
               appUuids: appGate.binaryUuids,
-              keeperUuids: keeperGate.binaryUuids,
               finalizeCommand: "bun scripts/build-notarized-local.mjs --finalize-only <stage>/Ferryx.app --ffmpeg-payload <stage>/ffmpeg-payload",
             };
             writeFileSync(join(outRoot, "build-meta.json"), JSON.stringify(meta, null, 2) + "\n");

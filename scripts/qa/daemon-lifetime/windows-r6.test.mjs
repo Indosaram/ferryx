@@ -168,16 +168,6 @@ test('waitLog read: a real missing file is not yet written, a real directory is 
   assert.throws(() => readLogText(dir), (e) => e.code === 'EISDIR');
 });
 
-test('Q11 teardown: a Windows helper whose --root is a verbatim \\\\?\\ path is still this run\'s helper', async () => {
-  const { findSshHelpers, sshHelperDigest } = await import('./lib/sshd.mjs');
-  const host = 'qa-sshd-20261021t172546z';
-  const exe = 'C:\\Users\\sook\\.ferryx\\versions\\2026.1017.1\\bin\\ferryx-remote-helper.exe';
-  const root = `C:\\Users\\sook\\.ferryx\\r\\2026.1017.1\\${sshHelperDigest(host)}`;
-  const row = { pid: 4040, executable: exe, commandLine: `"${exe}" "daemon" "--root" "\\\\?\\${root}" "--host-id" "${host}"` };
-  assert.deepEqual(findSshHelpers([row], { platform: 'windows', home: 'C:\\Users\\sook', hostId: host }), [{ pid: 4040, executable: exe, root }]);
-  assert.deepEqual(findSshHelpers([{ ...row, commandLine: row.commandLine.replace(host, 'omarchy') }], { platform: 'windows', home: 'C:\\Users\\sook', hostId: host }), []);
-});
-
 test('Q12: the stream Exit message is recorded per session and wakes its waiters', () => {
   const route = createOutputRoute({ platform: 'linux', output: new Map(), waiters: new Set(), send: async () => {} });
   const woke = [];

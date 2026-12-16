@@ -14,7 +14,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
@@ -1012,9 +1012,7 @@ ${targetLock}${foreignWait}${ffmpegPrelude}mkdir "$out_dir"
 ${targetDirCode}
 export SOURCE_DATE_EPOCH=${quoteSh(String(plan.sourceDateEpoch))}
 export NO_STRIP=true
-# The AppDir carries the remote helpers for every SSH target (aarch64 among them), so
-# linuxdeploy-plugin-appimage sees more than one architecture and refuses to guess. The
-# AppImage itself is x86_64.
+# The AppImage is x86_64; name it so linuxdeploy-plugin-appimage never has to guess.
 export ARCH=x86_64
 rm -rf "$CARGO_TARGET_DIR/release/bundle"
 cd "$source_dir"
@@ -1487,75 +1485,36 @@ export function recreateDmgFromApp({ appPath, dmgPath, stagingDir, exec = macExe
 }
 
 /**
+ * A bundle that still carries a retired payload is refused: the daemon installs neither a PTY
+ * keeper nor SSH remote helpers, so shipping either would only ship dead bytes under a signature.
+ */
+function assertNoRetiredPayload(appPath) {
+  for (const [dir, what] of [
+    ["keeper", "the PTY keeper is retired and the daemon installs none"],
+    ["helpers", "the SSH remote helper is retired and the daemon installs none"],
+  ]) {
+    if (existsSync(join(appPath, "Contents", "Resources", dir))) {
+      throw new Error(`bundle ${appPath} carries Contents/Resources/${dir}: ${what}, so that payload must not ship`);
+    }
+  }
+}
+
+/**
  * Re-signs, notarizes, and staples the macOS app bundle, then rebuilds and
  * notarizes the DMG from that final app so the image never ships the bundler's
  * pre-signing copy of the embedded helpers.
  *
- * Signing is inside-out, in the order a manual reseal proved Accepted on
- * 2026-11-18: the helper payload Mach-O files under Contents/Resources/helpers
- * (helper_assets hashes those bytes), then the helper manifest is re-derived
- * from those now-signed bytes, then every remaining loose Mach-O file (the
- * bundled bun with BUN_ENTITLEMENTS, see machoEntitlements, and the main
- * executables), then every nested bundle under Contents/Helpers/*.app (signed as
- * a bundle), and only then the outer app. The manifest rewrite is a byte change
- * inside the bundle, so it can never happen after the outer seal (measured
- * 2026-11-18: the first notarization of 2026.1118.2 came back Invalid because
- * codesign --verify --strict reported
- * "file modified: Contents/Resources/helpers/manifest.json"). The outer seal is
- * then deep-verified before anything is zipped for Apple.
+ * Signing is inside-out: every loose Mach-O file (the bundled bun with
+ * BUN_ENTITLEMENTS, see machoEntitlements, and the main executables), then every
+ * nested bundle under Contents/Helpers/*.app (signed as a bundle), and only then
+ * the outer app. Nothing in the bundle may change after the outer seal. The outer
+ * seal is then deep-verified before anything is zipped for Apple.
  * No --deep.
  * `entitlements` is the outer-entitlements file recorded by
  * assembleDaemonHelper (scripts/macos-daemon-helper.mjs): when it is non-empty
  * both bundle signatures carry it, and after signing the outer app's
  * entitlements must equal it exactly. An empty file means the app has none.
  */
-/**
- * Rewrites one artifact entry in the bundled helper manifest so it describes the bytes that are
- * actually inside the signed app. Entries whose file is absent keep their staged values.
- */
-export function refreshBundledHelperManifest(appPath) {
-  const helpersDir = join(appPath, "Contents", "Resources", "helpers");
-  const manifestPath = join(helpersDir, "manifest.json");
-  if (!existsSync(manifestPath)) return null;
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-  let changed = 0;
-  for (const artifact of manifest.artifacts ?? []) {
-    const artifactPath = join(helpersDir, artifact.target, artifact.filename ?? "ferryx-remote-helper");
-    if (!existsSync(artifactPath)) continue;
-    const bytes = readFileSync(artifactPath);
-    const sha256 = createHash("sha256").update(bytes).digest("hex");
-    if (sha256 !== artifact.sha256 || bytes.length !== artifact.byteLength) {
-      artifact.sha256 = sha256;
-      artifact.byteLength = bytes.length;
-      changed += 1;
-    }
-  }
-  if (changed > 0) writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
-  return changed;
-}
-
-/**
- * Re-derives `helpers/manifest.json` from the bytes as they now stand.
- *
- * The manifest carries each helper's sha256 and byte length (measured: aarch64 1590640 -> 1599648
- * when the signature blob is appended). `helper_assets::resolve_helper_asset` compares the bundled
- * bytes against those values, so a stale entry makes every SSH spawn fail with
- * helper_asset_length_mismatch. It runs after the last signature that rewrites a helper and before
- * the outer app is sealed, because the manifest sits inside the bundle's sealed resource envelope.
- *
- * A bundle that still carries the retired PTY keeper payload is refused: the daemon no longer
- * installs a keeper, so shipping one would only ship dead bytes under a signature.
- */
-function refreshBundleSidecars(appPath) {
-  const keeperResourceDir = join(appPath, "Contents", "Resources", "keeper");
-  if (existsSync(keeperResourceDir)) {
-    throw new Error(
-      `bundle ${appPath} carries Contents/Resources/keeper: the PTY keeper is retired and the daemon installs none, so that payload must not ship`,
-    );
-  }
-  return { helperChanges: refreshBundledHelperManifest(appPath) };
-}
-
 export function finalizeMacosBundle({
   appPath,
   dmgPath = null,
@@ -1569,12 +1528,11 @@ export function finalizeMacosBundle({
   const recordedEntitlements = entitlements === null ? null : readFileSync(entitlements, "utf8");
   const bundleEntitlements = recordedEntitlements && recordedEntitlements.trim() !== "" ? entitlements : null;
 
-  // Re-sign inside-out. Pass 1 seals the helper payload the bundled manifest
-  // describes; the manifest is then re-derived while that subtree's bytes are
-  // final. Pass 2 seals the remaining loose Mach-O files,
-  // the nested helper bundles, and finally the outer app, so the seal covers
-  // every byte written above (a later write to any file is what invalidated the
-  // 2026.11.18 seal).
+  assertNoRetiredPayload(appPath);
+
+  // Re-sign inside-out: the loose Mach-O files, the nested helper bundles, and finally the outer
+  // app, so the seal covers every byte written above (a later write to any file is what
+  // invalidated the 2026.11.18 seal).
   const machoFiles = signingIdentity
     ? exec("find", [appPath, "-type", "f"])
         .stdout.trim()
@@ -1583,36 +1541,14 @@ export function finalizeMacosBundle({
     : [];
   const signLooseMachO = (itemPath) =>
     exec("codesign", [...codesignArgs(signingIdentity, machoEntitlements(appPath, itemPath)), itemPath]);
-  // helper_assets::resolve_helper_asset hashes exactly these files.
-  const isHelperPayload = (itemPath) =>
-    relative(appPath, itemPath).split(sep).join("/").startsWith("Contents/Resources/helpers/");
-
-  for (const itemPath of machoFiles.filter(isHelperPayload)) {
-    signLooseMachO(itemPath);
-  }
-
-  // Signing rewrites each helper's code-signature blob, which changes its file length (measured:
-  // aarch64 1590640 -> 1599648) and its sha256. helper_assets::resolve_helper_asset compares the
-  // bundled bytes against manifest.json byteLength/sha256, so a stale manifest makes every SSH
-  // spawn fail with helper_asset_length_mismatch. Re-derive the manifest from the signed bytes
-  // here, while the outer bundle is still unsealed: the rewrite is a byte change the seal covers,
-  // so it must never run after the seal. It lands before pass 2 because nothing in pass 2 touches
-  // the helper payload.
-  refreshBundledHelperManifest(appPath);
-
   if (signingIdentity) {
-    for (const itemPath of machoFiles.filter((itemPath) => !isHelperPayload(itemPath))) {
+    for (const itemPath of machoFiles) {
       signLooseMachO(itemPath);
     }
     for (const bundlePath of nestedHelperBundles(appPath)) {
       exec("codesign", [...codesignArgs(signingIdentity, bundleEntitlements), bundlePath]);
     }
   }
-
-  // Every signature above appended a blob to the files it sealed, so the manifest that describes
-  // those bytes must be current before the outer seal. The pass-1 refresh above already made it so;
-  // this call is idempotent and also refuses a bundle that still carries the retired keeper.
-  const sidecars = refreshBundleSidecars(appPath);
 
   if (signingIdentity) {
     exec("codesign", [...codesignArgs(signingIdentity, bundleEntitlements), appPath]);
@@ -1714,7 +1650,6 @@ export function finalizeMacosBundle({
     appPath,
     dmgPath,
     notarizations,
-    helperManifestChanges: sidecars.helperChanges,
   };
 }
 

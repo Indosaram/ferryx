@@ -1,9 +1,7 @@
 //! `ferryx agent-hook <agent> <event>`: the reporter hook-style agents run on each lifecycle hook.
 //!
-//! The mapping and the wire line live in `ferryx_scope/ssh/agent_hook_core.rs`, which the SSH
-//! remote helper compiles too (`ferryx-remote-helper agent-hook`), so a hook on an SSH host reports
-//! exactly what this reporter reports. The tests stay here because they decode through daemon-only
-//! types.
+//! The mapping and the wire line live in `ferryx_scope/ssh/agent_hook_core.rs`. The tests stay
+//! here because they decode through daemon-only types.
 
 pub use crate::ssh::helper_runtime::agent_hook_core::*;
 

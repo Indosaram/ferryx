@@ -39,7 +39,6 @@ import { assembleDaemonHelper } from '../../macos-daemon-helper.mjs';
 import { finalizeMacosBundle } from '../../lib/release-platforms.mjs';
 import { connectMahord, createMacLocalInput } from './lib/mahord.mjs';
 import { createAppReplacer } from './lib/replace.mjs';
-import { sshHostId } from './lib/sshd.mjs';
 import { run } from './lib/proc.mjs';
 import * as g1 from './scenarios/q00-q03.mjs';
 import { Q03b } from './scenarios/q03b.mjs';
@@ -116,9 +115,6 @@ export function signMacQaBundle({ appPath, entitlements, workspaceDir, exec = sy
     for (const name of readdirSync(frameworksDir).sort()) stripRuntime(joinFor('mac', frameworksDir, name));
   }
   // Contents/Helpers holds the daemon helper .app and MUST stay signed, or launchd refuses to exec it.
-  // The SSH remote-helper that IS integrity-checked (sha256 + byte_length against
-  // resources/helpers/manifest.json) lives in Contents/Resources/helpers/<triple>/ and is left untouched
-  // by this function: re-signing it changed its length (measured 1590640 -> 1581520) and broke Q08.
   const helpersDir = joinFor('mac', appPath, 'Contents', 'Helpers');
   if (existsSync(helpersDir)) {
     for (const name of readdirSync(helpersDir).sort()) {
@@ -409,24 +405,6 @@ export function windowsArtifactCopyCommand(guiExecutable, cliExecutable, destRoo
 }
 
 /**
- * The remote helper assets an installed Windows or Linux app carries next to its executable
- * (tauri.conf.json bundle.resources maps resources/helpers to helpers). A debug --no-bundle build
- * does not copy resources, so without this copy runtime_stage finds no assets near the QA GUI, the
- * staged daemon generation has no helpers dir, and every SSH spawn fails with
- * CLI_EXECUTABLE_NOT_FOUND (run 20261210t010626z Q11). macOS bundles already hold them.
- */
-export function helperAssetsCopyCommand(platform, worktree, destRoot) {
-  const source = joinFor(platform, worktree, 'src-tauri', 'resources', 'helpers');
-  const destination = joinFor(platform, destRoot, 'helpers');
-  if (platform !== 'windows') return { command: 'cp', args: ['-R', source, destination] };
-  const literal = (s) => `'${s.replaceAll("'", "''")}'`;
-  return {
-    command: 'powershell.exe',
-    args: ['-NoProfile', '-Command', `$ErrorActionPreference='Stop'; Copy-Item -LiteralPath ${literal(source)} -Destination ${literal(destination)} -Recurse`],
-  };
-}
-
-/**
  * Windows Defender Firewall asks "allow this app on public and private networks?" the first time
  * an executable it has no rule for listens beyond loopback, and the QA daemon does (the paired-host
  * direct socket binds 0.0.0.0, paired_host/direct/bind.rs). Every run stages its daemon under a new
@@ -608,11 +586,6 @@ export async function teardownRun({ summary, agent, jobs, host, layout, runDirs,
     const text = await agent.call('readFile', { file });
     if (text !== null) writeFileSync(path.join(localEvidence, 'runlog-daemon.log'), text);
   });
-  // The private sshd's remote-helper daemon outlives the session that started it (it daemonises
-  // outside the run dirs): record any not yet recorded before the kill, remove its root after.
-  await step('record-ssh-helper', async () => {
-    await agent.call('recordSshHelper', { hostId: sshHostId(summary.runId) });
-  });
   const removeJobs = async () => {
     for (const name of await jobs.listQaJobs()) {
       await jobs.remove(name);
@@ -644,11 +617,6 @@ export async function teardownRun({ summary, agent, jobs, host, layout, runDirs,
   // before the kill (only4: task file rewritten at 09:05:49, after remove-jobs, kept as a
   // leftover). Sweep again once every recorded pid is gone; the leftover check below still runs.
   if (host.platform === 'windows') await step('remove-jobs-after-kill', removeJobs);
-  await step('remove-ssh-helper-roots', async () => {
-    const r = await agent.call('removeSshHelperRoots');
-    summary.teardown.dirsRemoved.push(...(r?.removed ?? []).map((h) => h.root));
-    summary.teardown.leftovers.push(...(r?.kept ?? []).map((h) => ({ kind: 'ssh-helper-root', ...h })));
-  });
   if (host.platform !== 'windows') await step('remove-jobs', removeJobs);
   await step('leftovers', async () => {
     summary.teardown.leftovers = [
@@ -751,7 +719,6 @@ async function buildVariants({ opts, host, agent, worktree, runId, runDir, local
     else await copy(host.platform === 'windows'
       ? windowsArtifactCopyCommand(fresh.guiExecutable, fresh.cliExecutable, destRoot)
       : { command: 'cp', args: [fresh.guiExecutable, fresh.cliExecutable, destRoot] });
-    if (host.platform !== 'mac') await copy(helperAssetsCopyCommand(host.platform, step.cwd, destRoot));
     const art = host.platform === 'mac'
       ? { name, appPath: joinFor(host.platform, destRoot, path.basename(src)), guiExecutable: macGuiExecutable(joinFor(host.platform, destRoot, path.basename(src))), cliExecutable: joinFor(host.platform, destRoot, path.basename(fresh.cliExecutable)) }
       : { name, appPath: null, guiExecutable: joinFor(host.platform, destRoot, hostPath.basename(fresh.guiExecutable)), cliExecutable: joinFor(host.platform, destRoot, hostPath.basename(fresh.cliExecutable)) };

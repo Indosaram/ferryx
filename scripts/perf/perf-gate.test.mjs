@@ -22,7 +22,6 @@ import {
   shownOutputLine,
   guiPanesHeld,
   guiRestoreProven,
-  helperPtysHeld,
   liveSessionCount,
   main,
   guiSessionState,
@@ -38,7 +37,7 @@ const EXE = process.platform === 'win32' ? '.exe' : '';
 
 function fakeBins() {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'perf-gate-test-'));
-  for (const name of ['ferryx', 'ferryx-ptykeeper', 'ferryx-remote-helper']) {
+  for (const name of ['ferryx']) {
     writeFileSync(path.join(dir, name + EXE), '#!/bin/sh\n');
     chmodSync(path.join(dir, name + EXE), 0o755);
   }
@@ -49,15 +48,13 @@ describe('parseGateArgs', () => {
   const dir = fakeBins();
   const daemon = path.join(dir, `ferryx${EXE}`);
 
-  test('defaults per scenario and sibling binaries of --daemon-bin', () => {
+  test('defaults per scenario; the GUI binary defaults to --daemon-bin', () => {
     const idle = parseGateArgs(['idle', '--daemon-bin', daemon, '--out', '/tmp/o'], {});
     expect(idle).toMatchObject({ scenario: 'idle', sessions: 20, minutes: 10, bytesPerTick: 0, maxRegress: 5, gates: 'none', settleS: 10 });
-    expect(idle.helperBin).toBe(path.join(dir, `ferryx-remote-helper${EXE}`));
     expect(idle.guiBin).toBe(daemon);
     const busy = parseGateArgs(['busy', '--daemon-bin', daemon, '--out', '/tmp/o', '--sessions', '50'], {});
     expect(busy.bytesPerTick).toBe(12288);
-    const helper = parseGateArgs(['helper', '--daemon-bin', daemon, '--out', '/tmp/o', '--sessions', '4', '--dag-subs', '2'], {});
-    expect(helper).toMatchObject({ ptys: 4, dagSubs: 2 });
+    expect(() => parseGateArgs(['helper', '--daemon-bin', daemon, '--out', '/tmp/o'], {})).toThrow(/scenario must be one of idle\|busy\|gui/);
     const gated = parseGateArgs(['idle', '--daemon-bin', daemon, '--out', '/tmp/o', '--gates', 'is', '--compare', 'b.json', '--max-regress', '10'], {});
     expect(gated).toMatchObject({ gates: 'is', compare: 'b.json', maxRegress: 10 });
   });
@@ -219,17 +216,6 @@ describe('end-of-window workload check', () => {
     expect(liveSessionCount(null, ['a'])).toBe(0);
   });
 
-  test('helper PTYs are matched by target value, not object identity', () => {
-    const spawned = [{ hostId: 'h', ownerId: 'o', sessionId: 's1' }, { hostId: 'h', ownerId: 'o', sessionId: 's2' }];
-    const listed = [
-      { target: { sessionId: 's1', ownerId: 'o', hostId: 'h' }, exited: false },
-      { target: { hostId: 'h', ownerId: 'o', sessionId: 's2' }, exited: true },
-      { target: { hostId: 'h', ownerId: 'o', sessionId: 'other' }, exited: false },
-    ];
-    expect(helperPtysHeld(listed, spawned)).toBe(1);
-    expect(helperPtysHeld(null, spawned)).toBe(0);
-  });
-
   test('GUI panes still held in session_state.json', () => {
     expect(guiPanesHeld('{"x":"a","y":"c"}', ['a', 'b', 'c'])).toBe(2);
     expect(guiPanesHeld(null, ['a'])).toBe(0);
@@ -239,7 +225,6 @@ describe('end-of-window workload check', () => {
     const expected = { liveSessions: 4, keeperOwned: 4, guiPanes: 4 };
     expect(workloadShortfall(expected, { liveSessions: 4, keeperOwned: 4, guiPanes: 4 })).toEqual([]);
     expect(workloadShortfall(expected, { liveSessions: 3, keeperOwned: 4 })).toEqual(['liveSessions 3/4', 'guiPanes unknown/4']);
-    expect(workloadShortfall({ helperPtys: 4 }, { helperPtys: 0 })).toEqual(['helperPtys 0/4']);
   });
 });
 

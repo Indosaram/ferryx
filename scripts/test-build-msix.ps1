@@ -105,28 +105,16 @@ $scratchDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ferryx-test-scratch-
 New-Item -ItemType Directory -Force -Path $scratchDir | Out-Null
 
 try {
-    # Run the actual script in an isolated repository layout, not against ui/dist
-    # or helper binaries owned by a developer's checkout.
+    # Run the actual script in an isolated repository layout, not against the ui/dist
+    # owned by a developer's checkout.
     $fixtureRoot = Join-Path $scratchDir "repo"
     $fixtureScripts = Join-Path $fixtureRoot "scripts"
     $fixtureDist = Join-Path $fixtureRoot "ui/dist"
-    $fixtureHelpers = Join-Path $fixtureRoot "src-tauri/resources/helpers"
-    New-Item -ItemType Directory -Force -Path $fixtureScripts, (Join-Path $fixtureDist "assets"), $fixtureHelpers | Out-Null
+    New-Item -ItemType Directory -Force -Path $fixtureScripts, (Join-Path $fixtureDist "assets") | Out-Null
     Copy-Item -LiteralPath $buildMsixScript -Destination (Join-Path $fixtureScripts "build-msix.ps1")
     $buildMsixScript = Join-Path $fixtureScripts "build-msix.ps1"
     [System.IO.File]::WriteAllText((Join-Path $fixtureDist "index.html"), '<html><script src="assets/app.js"></script></html>')
     [System.IO.File]::WriteAllText((Join-Path $fixtureDist "assets/app.js"), 'window.fixture = 17;')
-    $artifacts = @()
-    foreach ($target in @("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")) {
-        $filename = if ($target -eq "x86_64-pc-windows-msvc") { "ferryx-remote-helper.exe" } else { "ferryx-remote-helper" }
-        $targetDir = Join-Path $fixtureHelpers $target
-        New-Item -ItemType Directory -Path $targetDir | Out-Null
-        $binary = Join-Path $targetDir $filename
-        [System.IO.File]::WriteAllBytes($binary, [System.Text.Encoding]::UTF8.GetBytes("fixture-helper-$target"))
-        $artifacts += @{ target = $target; filename = $filename; byteLength = (Get-Item -LiteralPath $binary).Length; sha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant() }
-    }
-    $helperManifest = @{ schemaVersion = 1; protocolVersion = 1; helperVersion = "2026.908.1"; artifacts = $artifacts }
-    [System.IO.File]::WriteAllText((Join-Path $fixtureHelpers "manifest.json"), ($helperManifest | ConvertTo-Json -Depth 5))
     $fixtureMhc = Join-Path $fixtureRoot "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc"
     New-Item -ItemType Directory -Force -Path (Join-Path $fixtureMhc "mhc/skills"), (Join-Path $fixtureMhc "bun") | Out-Null
     [System.IO.File]::WriteAllText((Join-Path $fixtureMhc "fetch.json"), '{"mhc":{},"bun":{}}')
@@ -393,15 +381,11 @@ try {
             $expectedResources = @{
                 "ui/dist/index.html" = (Join-Path $fixtureDist "index.html")
                 "ui/dist/assets/app.js" = (Join-Path $fixtureDist "assets/app.js")
-                "helpers/manifest.json" = (Join-Path $fixtureHelpers "manifest.json")
                 "mhc/x86_64-pc-windows-msvc/mhc/mhc.exe" = (Join-Path $fixtureMhc "mhc/mhc.exe")
                 "mhc/x86_64-pc-windows-msvc/mhc/skills/SKILL.md" = (Join-Path $fixtureMhc "mhc/skills/SKILL.md")
                 "mhc/x86_64-pc-windows-msvc/bun/bun.exe" = (Join-Path $fixtureMhc "bun/bun.exe")
             }
-            foreach ($artifact in $artifacts) {
-                $relative = "$($artifact.target)/$($artifact.filename)"
-                $expectedResources["helpers/$relative"] = Join-Path $fixtureHelpers $relative
-            }
+            if ($zip.Entries | Where-Object { $_.FullName -like "helpers/*" }) { throw "Packaged MSIX still carries the retired helpers/ payload" }
             foreach ($relative in $expectedResources.Keys) {
                 $resource = $zip.GetEntry($relative)
                 if (-not $resource) { throw "Missing packaged resource: $relative" }
@@ -412,11 +396,6 @@ try {
                 try {
                     $hash = [BitConverter]::ToString($sha.ComputeHash($resourceStream)).Replace("-", "")
                     if ($hash -ne (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash) { throw "Packaged resource hash mismatch: $relative" }
-                    foreach ($artifact in $artifacts) {
-                        if ($relative -eq "helpers/$($artifact.target)/$($artifact.filename)") {
-                            if ($hash -ne $artifact.sha256 -or $resource.Length -ne $artifact.byteLength) { throw "Packaged helper disagrees with manifest: $relative" }
-                        }
-                    }
                 } finally {
                     $sha.Dispose()
                     $resourceStream.Dispose()
@@ -555,7 +534,7 @@ try {
         } "Packaged manifest Identity ProcessorArchitecture.*does not match expected 'x64'"
     }
 
-    foreach ($relative in @("ui/dist/index.html", "src-tauri/resources/helpers/manifest.json", "src-tauri/resources/helpers/x86_64-pc-windows-msvc/ferryx-remote-helper.exe", "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/fetch.json", "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/mhc/mhc.exe", "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/bun/bun.exe")) {
+    foreach ($relative in @("ui/dist/index.html", "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/fetch.json", "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/mhc/mhc.exe", "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/bun/bun.exe")) {
         Run-Test "Missing required resource fails before packaging: $relative" {
             $resource = Join-Path $fixtureRoot $relative
             $saved = [System.IO.File]::ReadAllBytes($resource)
@@ -569,22 +548,6 @@ try {
             } finally {
                 [System.IO.File]::WriteAllBytes($resource, $saved)
             }
-        }
-    }
-    Run-Test "Corrupt helper bytes fail before packaging" {
-        $resource = Join-Path $fixtureHelpers "x86_64-pc-windows-msvc/ferryx-remote-helper.exe"
-        $saved = [System.IO.File]::ReadAllBytes($resource)
-        $out = Join-Path $scratchDir "corrupt-helper"
-        try {
-            $corrupt = $saved.Clone()
-            $corrupt[0] = $corrupt[0] -bxor 255
-            [System.IO.File]::WriteAllBytes($resource, $corrupt)
-            Assert-Throws {
-                & $buildMsixScript -ExePath (Join-Path $scratchDir "ferryx.exe") -Version "2026.908.1" -OutputDir $out -ManifestTemplate (Join-Path $scratchDir "AppxManifest.xml") -IconsDir (Join-Path $scratchDir "icons") -SkipSigning
-            } "ferryx-remote-helper.exe"
-            if (Test-Path (Join-Path $out "Ferryx_2026.908.1_x64.msix")) { throw "Corrupt helper produced a package" }
-        } finally {
-            [System.IO.File]::WriteAllBytes($resource, $saved)
         }
     }
 } finally {

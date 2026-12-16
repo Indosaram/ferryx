@@ -1460,19 +1460,18 @@ fi
 function createMacFinalizeFixture(tmp, { notaryStatus = "Accepted" } = {}) {
   const macosDir = join(tmp, "bundle", "macos");
   const appPath = join(macosDir, "Ferryx.app");
-  const helperDir = join(appPath, "Contents", "Resources", "helpers");
+  const payloadDir = join(appPath, "Contents", "Resources", "mhc", "aarch64-apple-darwin", "mhc");
   mkdirSync(join(appPath, "Contents", "MacOS"), { recursive: true });
-  mkdirSync(join(helperDir, "aarch64-apple-darwin"), { recursive: true });
-  mkdirSync(join(helperDir, "x86_64-apple-darwin"), { recursive: true });
+  mkdirSync(payloadDir, { recursive: true });
   writeFileSync(join(appPath, "Contents", "MacOS", "ferryx"), "macho:main");
-  writeFileSync(join(helperDir, "aarch64-apple-darwin", "ferryx-remote-helper"), "macho:helper-arm");
-  writeFileSync(join(helperDir, "x86_64-apple-darwin", "ferryx-remote-helper"), "macho:helper-x86");
+  writeFileSync(join(payloadDir, "mhc"), "macho:mhc");
+  writeFileSync(join(payloadDir, "README"), "text:readme");
 
   const dmgDir = join(tmp, "bundle", "dmg");
   mkdirSync(dmgDir, { recursive: true });
   const dmgPath = join(dmgDir, "Ferryx_2026.920.3_aarch64.dmg");
   // Simulates the Tauri bundler's DMG: a snapshot of the app taken before the
-  // coordinator's re-sign pass, so its helpers are unsigned.
+  // coordinator's re-sign pass, so its bundled binaries are unsigned.
   writeFileSync(dmgPath, JSON.stringify(snapshotTree(appPath)));
 
   const workspaceDir = join(tmp, "workspace");
@@ -1485,8 +1484,8 @@ function createMacFinalizeFixture(tmp, { notaryStatus = "Accepted" } = {}) {
       return { status: 0, stdout: listFiles(args[0]).join("\n") + "\n", stderr: "" };
     }
     if (command === "file") {
-      // Real `file` reports a Mach-O only for the executables; the helper
-      // manifest.json next to them is JSON, so it is never signed.
+      // Real `file` reports a Mach-O only for the executables; the README next to
+      // them is text, so it is never signed.
       const target = args[args.length - 1];
       const isMachO = existsSync(target) && readFileSync(target, "utf8").startsWith("macho:");
       return { status: 0, stdout: `${isMachO ? "Mach-O 64-bit executable" : "JSON data"}\n`, stderr: "" };
@@ -1570,15 +1569,15 @@ function snapshotTree(root) {
   return snapshot;
 }
 
-test("finalizeMacosBundle: DMG is rebuilt from the signed+stapled app, so helpers inside it are signed", () => {
+test("finalizeMacosBundle: DMG is rebuilt from the signed+stapled app, so binaries inside it are signed", () => {
   const tmp = mkdtempSync(join(tmpdir(), "ferryx-dmg-order-"));
   try {
     const fixture = createMacFinalizeFixture(tmp);
     const staleDmg = JSON.parse(readFileSync(fixture.dmgPath, "utf8"));
     assert.equal(
-      staleDmg["Contents/Resources/helpers/aarch64-apple-darwin/ferryx-remote-helper"],
-      "macho:helper-arm",
-      "fixture precondition: bundler DMG starts with unsigned helpers",
+      staleDmg["Contents/Resources/mhc/aarch64-apple-darwin/mhc/mhc"],
+      "macho:mhc",
+      "fixture precondition: bundler DMG starts with unsigned binaries",
     );
 
     finalizeMacosBundle({
@@ -1592,15 +1591,10 @@ test("finalizeMacosBundle: DMG is rebuilt from the signed+stapled app, so helper
     });
 
     const shippedDmg = JSON.parse(readFileSync(fixture.dmgPath, "utf8"));
-    for (const arch of ["aarch64-apple-darwin", "x86_64-apple-darwin"]) {
-      const key = `Ferryx.app/Contents/Resources/helpers/${arch}/ferryx-remote-helper`;
-      assert.ok(key in shippedDmg, `DMG must contain the embedded helper for ${arch}`);
-      assert.match(
-        shippedDmg[key],
-        /\+signed$/,
-        `helper for ${arch} inside the DMG must come from the re-signed app`,
-      );
-    }
+    const key = "Ferryx.app/Contents/Resources/mhc/aarch64-apple-darwin/mhc/mhc";
+    assert.ok(key in shippedDmg, "DMG must contain the bundled mhc");
+    assert.match(shippedDmg[key], /\+signed$/, "the bundled mhc inside the DMG must come from the re-signed app");
+    assert.equal(shippedDmg["Ferryx.app/Contents/Resources/mhc/aarch64-apple-darwin/mhc/README"], "text:readme");
     assert.match(shippedDmg["Ferryx.app/Contents/MacOS/ferryx"], /\+signed$/);
     assert.ok("Applications" in shippedDmg, "DMG must keep the /Applications drop target");
   } finally {
@@ -1629,9 +1623,9 @@ test("finalizeMacosBundle: orders DMG creation after app staple and before DMG n
       return idx;
     };
 
-    const helperSign = indexOf(
-      (c) => c.startsWith("codesign --force") && c.includes("--timestamp") && c.includes("ferryx-remote-helper"),
-      "codesign of embedded helper with --timestamp",
+    const looseSign = indexOf(
+      (c) => c.startsWith("codesign --force") && c.includes("--timestamp") && c.endsWith("/mhc/mhc"),
+      "codesign of the bundled mhc with --timestamp",
     );
     const appStaple = indexOf((c) => c.startsWith("xcrun stapler staple") && c.endsWith(".app"), "stapler staple app");
     const dmgCreate = indexOf((c) => c.startsWith("hdiutil create"), "hdiutil create for DMG");
@@ -1641,7 +1635,7 @@ test("finalizeMacosBundle: orders DMG creation after app staple and before DMG n
     );
     const dmgStaple = indexOf((c) => c.startsWith("xcrun stapler staple") && c.includes(".dmg"), "stapler staple DMG");
 
-    assert.ok(helperSign < appStaple, "helpers must be re-signed before the app is stapled");
+    assert.ok(looseSign < appStaple, "bundled binaries must be re-signed before the app is stapled");
     assert.ok(appStaple < dmgCreate, "DMG must be created after the app is notarized and stapled");
     assert.ok(dmgCreate < dmgSubmit, "DMG must be recreated before it is submitted for notarization");
     assert.ok(dmgSubmit < dmgStaple, "DMG staple must follow its notarization");
@@ -1713,145 +1707,6 @@ test("finalizeMacosBundle: signs the nested daemon helper bundle before the oute
   }
 });
 
-test("finalizeMacosBundle: refreshes the helper manifest after helper signing and before sealing the app", () => {
-  const tmp = mkdtempSync(join(tmpdir(), "ferryx-manifest-seal-order-"));
-  try {
-    const fixture = createMacFinalizeFixture(tmp);
-    const helpersDir = join(fixture.appPath, "Contents", "Resources", "helpers");
-    const manifestPath = join(helpersDir, "manifest.json");
-    // Staged manifest describing the unsigned helper bytes, as build-remote-helpers stages it.
-    writeFileSync(
-      manifestPath,
-      JSON.stringify(
-        {
-          schemaVersion: 1,
-          helperVersion: "2026.1118.1",
-          artifacts: ["aarch64-apple-darwin", "x86_64-apple-darwin"].map((target) => {
-            const bytes = readFileSync(join(helpersDir, target, "ferryx-remote-helper"));
-            return {
-              target,
-              filename: "ferryx-remote-helper",
-              sha256: createHash("sha256").update(bytes).digest("hex"),
-              byteLength: bytes.length,
-            };
-          }),
-        },
-        null,
-        2,
-      ) + "\n",
-    );
-    // helper_assets::resolve_helper_asset hashes these exact bytes.
-    const manifestDescribesShippedHelpers = () => {
-      const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-      return manifest.artifacts.every((artifact) => {
-        const bytes = readFileSync(join(helpersDir, artifact.target, artifact.filename));
-        return (
-          artifact.sha256 === createHash("sha256").update(bytes).digest("hex") &&
-          artifact.byteLength === bytes.length
-        );
-      });
-    };
-    assert.equal(manifestDescribesShippedHelpers(), true, "fixture precondition: manifest starts in sync");
-    const manifestBytes = () => readFileSync(manifestPath);
-    const manifestDigest = () => createHash("sha256").update(manifestBytes()).digest("hex");
-
-    // The refresh writes the manifest directly, so it is invisible to the exec
-    // fake. Bracket every spawn with the manifest's bytes and sync state: the
-    // refresh then shows up as the change between two spawns.
-    const boundaries = [];
-    const exec = (command, args, opts) => {
-      const before = { digest: manifestDigest(), inSync: manifestDescribesShippedHelpers() };
-      const result = fixture.exec(command, args, opts);
-      boundaries.push({ before, after: { digest: manifestDigest(), inSync: manifestDescribesShippedHelpers() } });
-      return result;
-    };
-
-    finalizeMacosBundle({
-      appPath: fixture.appPath,
-      dmgPath: fixture.dmgPath,
-      workspaceDir: fixture.workspaceDir,
-      signingIdentity: "Developer ID Application: Indo Yoon (5DUM8WPB4C)",
-      notaryProfile: "FerryxNotary",
-      approveNotarization: true,
-      exec,
-    });
-
-    const calls = fixture.calls;
-    assert.equal(calls.length, boundaries.length, "one boundary recorded per spawn");
-    const indexOf = (predicate, label) => {
-      const idx = calls.findIndex(predicate);
-      assert.notEqual(idx, -1, `expected command not issued: ${label}`);
-      return idx;
-    };
-    const helperSigns = calls
-      .map((call, index) => ({ call, index }))
-      .filter(({ call }) =>
-        call.startsWith("codesign --force") &&
-        call.includes("Contents/Resources/helpers/") &&
-        call.endsWith("ferryx-remote-helper"),
-      );
-    assert.equal(helperSigns.length, 2, "both embedded helpers are signed");
-    const lastHelperSign = helperSigns[helperSigns.length - 1].index;
-    assert.equal(
-      boundaries[lastHelperSign].after.inSync,
-      false,
-      "signing a helper invalidates the staged manifest",
-    );
-
-    const mainExecutableSign = indexOf(
-      (c) => c.startsWith("codesign --force") && c.endsWith(join("Contents", "MacOS", "ferryx")),
-      "codesign of the app's main executable",
-    );
-    const outerSeal = indexOf(
-      (c) => c.startsWith("codesign --force") && c.endsWith(fixture.appPath),
-      "codesign of the outer app bundle",
-    );
-    const deepVerify = indexOf(
-      (c) => c.startsWith("codesign --verify --deep --strict"),
-      "codesign --verify --deep --strict of the app",
-    );
-    const notaryZip = indexOf((c) => c.startsWith("ditto -c -k --keepParent"), "ditto zip for notarization");
-    const notarySubmit = indexOf((c) => c.startsWith("xcrun notarytool submit"), "notarytool submit for the app");
-
-    // The refresh lands between the last helper signature and the next spawn,
-    // so it precedes the main executables and the outer seal.
-    assert.equal(
-      boundaries[mainExecutableSign].before.inSync,
-      true,
-      "the manifest is re-derived from the signed helpers before the main executables are signed",
-    );
-    assert.notEqual(
-      boundaries[mainExecutableSign].before.digest,
-      boundaries[lastHelperSign].after.digest,
-      "the manifest was actually rewritten, not left at its staged contents",
-    );
-    assert.ok(mainExecutableSign < outerSeal, "the main executables are signed before the outer seal");
-    assert.ok(outerSeal < deepVerify, "the seal is deep-verified after it is written");
-    assert.ok(deepVerify < notaryZip, "nothing is zipped for Apple before the seal verifies");
-    assert.ok(deepVerify < notarySubmit, "nothing is submitted for notarization before the seal verifies");
-
-    // Nothing rewrites the manifest once the outer seal is in place: any later
-    // write would be exactly the 2026.11.18 "file modified" Invalid submission.
-    const sealedManifestDigest = boundaries[outerSeal].after.digest;
-    for (const [index, boundary] of boundaries.entries()) {
-      if (index < outerSeal) continue;
-      assert.equal(boundary.after.inSync, true, `spawn ${index} left the manifest inconsistent: ${calls[index]}`);
-      assert.equal(
-        boundary.after.digest,
-        sealedManifestDigest,
-        `spawn ${index} rewrote the manifest after the outer seal: ${calls[index]}`,
-      );
-      assert.equal(
-        boundary.before.digest,
-        sealedManifestDigest,
-        `spawn ${index} ran against a manifest that differs from the sealed one: ${calls[index]}`,
-      );
-    }
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
 test("finalizeMacosBundle: fails loudly when the sealed bundle does not deep-verify", () => {
   const tmp = mkdtempSync(join(tmpdir(), "ferryx-seal-verify-fail-"));
   try {
@@ -1864,7 +1719,7 @@ test("finalizeMacosBundle: fails loudly when the sealed bundle does not deep-ver
         return {
           status: 1,
           stdout: "",
-          stderr: `${args[args.length - 1]}: a sealed resource is missing or invalid\nIn subcomponent: /tmp/Ferryx.app/Contents/MacOS/ferryx\nfile modified: Contents/Resources/helpers/manifest.json\n`,
+          stderr: `${args[args.length - 1]}: a sealed resource is missing or invalid\nIn subcomponent: /tmp/Ferryx.app/Contents/MacOS/ferryx\nfile modified: Contents/Resources/mhc/aarch64-apple-darwin/mhc/README\n`,
         };
       }
       return fixture.exec(command, args, opts);
@@ -1881,7 +1736,7 @@ test("finalizeMacosBundle: fails loudly when the sealed bundle does not deep-ver
           approveNotarization: true,
           exec,
         }),
-      /Sealed app bundle does not verify.*file modified: Contents\/Resources\/helpers\/manifest\.json/s,
+      /Sealed app bundle does not verify.*file modified: Contents\/Resources\/mhc\/aarch64-apple-darwin\/mhc\/README/s,
     );
     assert.equal(
       fixture.calls.some((c) => c.startsWith("xcrun notarytool submit")),
@@ -2161,7 +2016,6 @@ test("machoEntitlements: only Contents/Resources/mhc/<triple>/bun/bun gets the b
     "/Contents/MacOS/ferryx",
     "/Contents/Resources/mhc/aarch64-apple-darwin/mhc/mhc",
     "/Contents/Resources/mhc/aarch64-apple-darwin/mhc/bun",
-    "/Contents/Resources/helpers/aarch64-apple-darwin/ferryx-remote-helper",
     "/Contents/Helpers/Ferryx Daemon.app/Contents/MacOS/ferryx",
   ]) {
     assert.equal(machoEntitlements(app, `${app}${other}`), null, other);
@@ -2263,31 +2117,41 @@ test("verifyMacosFfmpegBundle: fails closed on missing dylib, absolute install n
   }
 });
 
-test("finalizeMacosBundle: refuses a bundle that still carries the retired keeper payload", () => {
-  const tmp = mkdtempSync(join(tmpdir(), "ferryx-keeper-retired-"));
-  try {
-    const fixture = createMacFinalizeFixture(tmp);
-    const keeperDir = join(fixture.appPath, "Contents", "Resources", "keeper");
-    mkdirSync(keeperDir, { recursive: true });
-    writeFileSync(join(keeperDir, "ferryx-ptykeeper"), "keeper-bytes");
+for (const [dir, file, message] of [
+  ["keeper", "ferryx-ptykeeper", /carries Contents\/Resources\/keeper: the PTY keeper is retired/],
+  ["helpers", "manifest.json", /carries Contents\/Resources\/helpers: the SSH remote helper is retired/],
+]) {
+  test(`finalizeMacosBundle: refuses a bundle that still carries the retired ${dir} payload`, () => {
+    const tmp = mkdtempSync(join(tmpdir(), `ferryx-${dir}-retired-`));
+    try {
+      const fixture = createMacFinalizeFixture(tmp);
+      const retiredDir = join(fixture.appPath, "Contents", "Resources", dir);
+      mkdirSync(retiredDir, { recursive: true });
+      writeFileSync(join(retiredDir, file), "retired-bytes");
 
-    assert.throws(
-      () =>
-        finalizeMacosBundle({
-          appPath: fixture.appPath,
-          dmgPath: null,
-          workspaceDir: fixture.workspaceDir,
-          signingIdentity: "Developer ID Application: Indo Yoon (5DUM8WPB4C)",
-          notaryProfile: "FerryxNotary",
-          approveNotarization: true,
-          exec: fixture.exec,
-        }),
-      /carries Contents\/Resources\/keeper: the PTY keeper is retired/,
-    );
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
+      assert.throws(
+        () =>
+          finalizeMacosBundle({
+            appPath: fixture.appPath,
+            dmgPath: null,
+            workspaceDir: fixture.workspaceDir,
+            signingIdentity: "Developer ID Application: Indo Yoon (5DUM8WPB4C)",
+            notaryProfile: "FerryxNotary",
+            approveNotarization: true,
+            exec: fixture.exec,
+          }),
+        message,
+      );
+      assert.equal(
+        fixture.calls.some((c) => c.startsWith("codesign --force")),
+        false,
+        "a retired payload is refused before anything is signed",
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+}
 
 test("finalizeMacosBundle: refuses a signed release that skips notarization", () => {
   // A Developer ID build without a notarization ticket is rejected by Gatekeeper on end-user

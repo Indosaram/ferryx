@@ -4,9 +4,12 @@ import { gunzipSync } from "node:zlib";
 
 const BLOCK_SIZE = 512;
 
-// The retired PTY keeper's payload dir. The daemon adopts any keeper still running and installs
-// none, so an archive that still carries one ships dead bytes.
-const KEEPER_DIR = "Ferryx.app/Contents/Resources/keeper/";
+// Retired payload dirs. The daemon adopts any keeper still running and installs none, and it no
+// longer installs SSH remote helpers, so an archive that still carries either ships dead bytes.
+const RETIRED_DIRS = [
+  ["Ferryx.app/Contents/Resources/keeper/", "the retired PTY keeper payload"],
+  ["Ferryx.app/Contents/Resources/helpers/", "the retired SSH remote helper payload"],
+];
 
 function field(block, offset, length) {
   return block
@@ -69,10 +72,12 @@ function main() {
     return 1;
   }
 
-  const keeper = payloadEntries.find(({ path }) => path.startsWith(KEEPER_DIR));
-  if (keeper !== undefined) {
-    process.stderr.write(`Updater archive carries the retired PTY keeper payload: ${keeper.path}\n`);
-    return 1;
+  for (const [dir, what] of RETIRED_DIRS) {
+    const retired = payloadEntries.find(({ path }) => path.startsWith(dir));
+    if (retired !== undefined) {
+      process.stderr.write(`Updater archive carries ${what}: ${retired.path}\n`);
+      return 1;
+    }
   }
 
   process.stdout.write(`updater archive layout OK: ${archiveEntries.length} entries\n`);
