@@ -935,13 +935,15 @@ pub(crate) const SSH_HELPER_DRAIN_FAILED: &str = "SSH_HELPER_DRAIN_FAILED";
 /// command line: as an `-EncodedCommand` argument the Windows survey alone (UTF-16, then base64)
 /// is longer than the 8191 characters cmd.exe, the default OpenSSH shell on Windows, accepts
 /// ("The command line is too long"), and a POSIX action for many roots can pass the 128 KiB a
-/// single Linux argument may hold.
+/// single Linux argument may hold. Windows reads it with `[Console]::In`: a
+/// `[Console]::OpenStandardInput()` stream never sees the end of more than 4096 bytes from Windows
+/// OpenSSH (measured on maho-win, PowerShell 5.1).
 fn drain_invocation(executor: RemoteExecutor, script: String) -> (String, Vec<u8>) {
     let command = match executor {
         RemoteExecutor::Sh => executor.command("sh -s"),
         RemoteExecutor::Powershell | RemoteExecutor::Pwsh => executor.command(
-            "$fxIn = New-Object IO.MemoryStream; [Console]::OpenStandardInput().CopyTo($fxIn); \
-             & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($fxIn.ToArray())))",
+            "[Console]::InputEncoding = New-Object Text.UTF8Encoding($false); \
+             & ([scriptblock]::Create([Console]::In.ReadToEnd()))",
         ),
     };
     (command, script.into_bytes())

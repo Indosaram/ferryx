@@ -757,9 +757,11 @@ print "$1\n";
         }
     }
 
-    /// A helper daemon, as opposed to a `bridge` client of one (same binary, same name).
+    /// A helper daemon, as opposed to a `bridge` client of one (same binary, same name). Windows
+    /// reports a command line with every argument quoted (`"daemon" "--root" ...`).
     fn is_daemon(args: &str) -> bool {
-        args.split_whitespace().any(|word| word == "daemon")
+        args.split_whitespace()
+            .any(|word| word.trim_matches('"') == "daemon")
     }
 
     /// The live helper serving `root`: its published pid when that process is a live helper,
@@ -944,7 +946,7 @@ fx_empty() {{ h=$(od -An -v -tx1 "$fx_out" | tr -d ' \n'); [ "$h" = "{empty_a}" 
             r#"$fx = Join-Path {home} '.ferryx'
 function FxOut([string]$line) {{ [Console]::Out.WriteLine($line) }}
 function FxProcs {{ @(Get-CimInstance Win32_Process -Filter "Name='ferryx-remote-helper.exe'" -ErrorAction SilentlyContinue | ForEach-Object {{ [pscustomobject]@{{ Id = [int]$_.ProcessId; Args = [string]$_.CommandLine }} }}) }}
-function FxAlive([int]$id) {{ $p = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction SilentlyContinue; [bool]($p -and $p.Name -eq 'ferryx-remote-helper.exe' -and ([string]$p.CommandLine) -match '(^|\s)daemon(\s|$)') }}
+function FxAlive([int]$id) {{ $p = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction SilentlyContinue; [bool]($p -and $p.Name -eq 'ferryx-remote-helper.exe' -and ([string]$p.CommandLine) -match '(^|\s)"?daemon"?(\s|$)') }}
 function FxEp([string]$root) {{ $f = Join-Path $root 'endpoint.json'; if (-not [IO.File]::Exists($f)) {{ return $null }}; try {{ [IO.File]::ReadAllText($f) | ConvertFrom-Json }} catch {{ $null }} }}
 function FxLinked([string]$p) {{ (([IO.File]::GetAttributes($p)) -band [IO.FileAttributes]::ReparsePoint) -ne 0 }}
 function FxMentioned([string]$re) {{ [bool](FxProcs | Where-Object {{ $_.Args -match $re }}) }}
@@ -1136,12 +1138,26 @@ function FxJailed([string]$base, [string[]]$parts) {{
   foreach ($c in $parts) {{ $p = Join-Path $p $c; if (-not [IO.Directory]::Exists($p) -or (FxLinked $p)) {{ return $false }} }}
   [IO.Path]::GetFullPath($p) -eq ($b + '\' + ($parts -join '\'))
 }}
+function FxDeleteTree([string]$dir) {{
+  # Never descends into a reparse point: a junction or symlink is removed as a link. Directory.Delete
+  # with recursion stops with "The parameter is incorrect" at a junction on .NET Framework.
+  foreach ($e in [IO.Directory]::GetFileSystemEntries($dir)) {{
+    $a = [IO.File]::GetAttributes($e)
+    if (($a -band [IO.FileAttributes]::Directory) -ne 0) {{
+      if (($a -band [IO.FileAttributes]::ReparsePoint) -ne 0) {{ [IO.Directory]::Delete($e) }} else {{ FxDeleteTree $e }}
+    }} else {{
+      if (($a -band [IO.FileAttributes]::ReadOnly) -ne 0) {{ [IO.File]::SetAttributes($e, [IO.FileAttributes]::Normal) }}
+      [IO.File]::Delete($e)
+    }}
+  }}
+  [IO.Directory]::Delete($dir)
+}}
 function FxRemoveRoot([string]$root, [string]$re) {{
   if (-not [IO.Directory]::Exists($root) -and -not [IO.File]::Exists($root)) {{ return }}
   if (-not (FxJailed 'r' @([IO.Path]::GetFileName([IO.Path]::GetDirectoryName($root)), [IO.Path]::GetFileName($root)))) {{ FxKeep $root '{not_jailed}'; return }}
   if (FxMentioned $re) {{ FxKeep $root '{unpublished}'; return }}
   $ep = FxEp $root; if ($ep -and $ep.pid -and (FxAlive ([int]$ep.pid))) {{ FxKeep $root 'its helper is live'; return }}
-  try {{ [IO.Directory]::Delete($root, $true); FxOut ("FERRYX_DRAIN_REMOVED`t" + $root) }} catch {{ FxKeep $root ('remove failed: ' + $_.Exception.Message); return }}
+  try {{ FxDeleteTree $root; FxOut ("FERRYX_DRAIN_REMOVED`t" + $root) }} catch {{ FxKeep $root ('remove failed: ' + $_.Exception.Message); return }}
   $parent = [IO.Path]::GetDirectoryName($root); if (@([IO.Directory]::GetFileSystemEntries($parent)).Count -eq 0) {{ try {{ [IO.Directory]::Delete($parent) }} catch {{}} }}
 }}
 function FxRetire([int]$id, [string[]]$pairs) {{
@@ -1165,7 +1181,7 @@ function FxRemoveVersion([string]$tag, [string]$re) {{
   if ([IO.Directory]::Exists($rt) -and @([IO.Directory]::GetFileSystemEntries($rt)).Count -gt 0) {{ FxKeep $vt 'runtime roots remain'; return }}
   if (-not (FxJailed 'versions' @($tag))) {{ FxKeep $vt '{not_jailed}'; return }}
   if (FxMentioned $re) {{ FxKeep $vt 'a helper runs from it'; return }}
-  try {{ [IO.Directory]::Delete($vt, $true); FxOut ("FERRYX_DRAIN_VERSION_REMOVED`t" + $tag) }} catch {{ FxKeep $vt ('remove failed: ' + $_.Exception.Message); return }}
+  try {{ FxDeleteTree $vt; FxOut ("FERRYX_DRAIN_VERSION_REMOVED`t" + $tag) }} catch {{ FxKeep $vt ('remove failed: ' + $_.Exception.Message); return }}
   if ([IO.Directory]::Exists($rt) -and -not (FxLinked $rt)) {{ try {{ [IO.Directory]::Delete($rt) }} catch {{}} }}
 }}
 "#,

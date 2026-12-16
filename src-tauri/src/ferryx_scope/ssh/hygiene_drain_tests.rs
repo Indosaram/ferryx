@@ -209,6 +209,28 @@ fn hygiene_drain_windows_markers_match_case_insensitively() {
 }
 
 #[test]
+fn hygiene_drain_windows_retires_a_helper_whose_arguments_are_quoted() {
+    // Live maho-win 2026-12-16: Win32_Process reports every argument quoted, so a helper whose
+    // `daemon` word was matched bare was never seen as a daemon and never drained.
+    let survey = Survey {
+        roots: vec![root(TAG, D_EMPTY, Some(30), Listing::Sessions(0))],
+        processes: vec![HelperProcess {
+            pid: 30,
+            args: format!(
+                r#""C:\Users\u\.ferryx\versions\{TAG}\bin\ferryx-remote-helper.exe" "daemon" "--root" "\\?\C:\Users\u\.ferryx\r\{TAG}\{D_EMPTY}" "--host-id" "h""#
+            ),
+        }],
+        versions: vec![TAG.into()],
+    };
+    let plan = plan(&survey, Platform::Windows);
+    assert_eq!(plan.retire, vec![(30, vec![id(TAG, D_EMPTY)])]);
+    assert_eq!(plan.versions, vec![TAG.to_string()]);
+    assert!(
+        survey_script(Platform::Windows, "'C:\\Users\\u'").contains(r#"'(^|\s)"?daemon"?(\s|$)'"#)
+    );
+}
+
+#[test]
 fn hygiene_drain_survey_requires_end_marker_and_skips_unsafe_names() {
     let listing = hex(&frame(EMPTY_REPLY));
     let report = format!(
@@ -304,7 +326,9 @@ fn hygiene_drain_scripts_refuse_links_and_stop_through_retire() {
     let windows = action_script(&plan, Platform::Windows, "'C:\\Users\\u'");
     assert!(windows.contains("FxJailed 'r'"));
     assert!(windows.contains("FxJailed 'versions'"));
-    assert!(windows.contains("[IO.Directory]::Delete($root, $true)"));
+    assert!(windows.contains("FxDeleteTree $root"));
+    assert!(windows.contains("FxDeleteTree $vt"));
+    assert!(!windows.contains(", $true)"));
     assert!(!windows.contains("Remove-Item"));
     assert!(survey_script(Platform::Windows, "'C:\\Users\\u'").contains("if (FxLinked $root)"));
     assert!(survey_script(Platform::Posix, "'/home/u'").contains("[ -L \"$root\" ]"));
