@@ -1065,7 +1065,8 @@ mod tests {
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let dir = std::env::temp_dir().join(format!("ferryx-slack-download-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("ferryx-slack-download-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let fetch = |url: String, name: &str| {
             let dest = dir.join(name);

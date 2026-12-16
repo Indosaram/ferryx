@@ -874,7 +874,10 @@ mod tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert!(marker.starts_with(&format!("v{SCRUB_VERSION}:")), "{marker}");
+        assert!(
+            marker.starts_with(&format!("v{SCRUB_VERSION}:")),
+            "{marker}"
+        );
 
         // A row this scan never saw stays as it is: under the same rules nothing is rescanned.
         seed(&pool, dirty).await;
@@ -885,7 +888,11 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert_eq!(scrub_stored(&pool).await.unwrap(), 1, "new rules scan again");
+        assert_eq!(
+            scrub_stored(&pool).await.unwrap(),
+            1,
+            "new rules scan again"
+        );
         let raw: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM chat_outbox WHERE text != '인증번호 [redacted]'",
         )
