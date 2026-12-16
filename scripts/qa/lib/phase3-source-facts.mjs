@@ -298,7 +298,7 @@ export async function readSourceFacts(root) {
       [protocol, keeperClient, daemonServer].join('\n'),
     ),
     // The rollback decision: `daemon/rollback.rs::decide_rollback` refuses while a keeper-owned session
-    // lives. It replaced `keeper_launchd::rollback_gate` when the keeper was retired.
+    // lives.
     rollbackGateDefined: /pub fn decide_rollback\(/.test(rollback),
     // Enable and disable are different seams and must not be measured as one. New PTYs are opened in
     // the daemon process: `start_production` calls `reconcile_and_route_new_sessions_to_daemon`, which

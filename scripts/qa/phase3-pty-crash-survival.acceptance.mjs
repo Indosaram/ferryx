@@ -6350,8 +6350,8 @@ async function buildPrerequisites(ctx, options, binaries) {
     // rollback::run_rollback` is that path and `ferryx-cli service rollback` calls it, so both halves
     // are required; a gate nobody invokes would report a refusal no user could ever see.
     if (surfaces.rollbackGateDefined && surfaces.rollbackCliReachesGate) state.rollback = null;
-    // A rollback refusal is observable only through a verb a user can invoke; the pure
-    // `rollback_gate` with no call site outside its own tests is not one.
+    // A rollback refusal is observable only through a verb a user can invoke; a `decide_rollback`
+    // with no call site outside its own tests is not one.
     if (surfaces.rollbackGateDefined && (surfaces.rollbackGateCallSitesOutsideDefinition > 0 || surfaces.rollbackCliVerb)) {
       state.rollback = null;
     }
