@@ -2020,7 +2020,8 @@ fn receipted_commit_crashed_in_flight_stays_terminal_outcome_unknown() {
         request_id: Some("req-commit".into()),
         expected_head: Some(base.clone()),
         expected_branch: Some("main".into()),
-        ..CommitOptions::new("add a")
+        message: "add a".into(),
+        ..CommitOptions::default()
     };
     let applied = git_commit_with_receipt(repo.path(), &options, &ledger).expect("commit");
     assert_eq!(applied.status, GitWriteStatus::Applied);

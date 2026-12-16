@@ -15,6 +15,11 @@
 use serde::Serialize;
 use sqlx::SqlitePool;
 
+use super::panel_contract::{FleetSession, SessionRef};
+use super::project_record;
+use super::system_work::project_of;
+use super::SupervisorError;
+
 /// Most items one block carries: the newest ones.
 pub const MAX_ITEMS: usize = 8;
 /// Longest single item line in a block; a longer one is cut.
@@ -66,13 +71,171 @@ pub async fn injection_enabled(
     pool: &SqlitePool,
     repo_identity: &str,
 ) -> Result<bool, sqlx::Error> {
+    Ok(injection_switch(pool, repo_identity).await? == Some(true))
+}
+
+/// The owner's switch row for `repo_identity`: `None` when the owner never set it.
+pub async fn injection_switch(
+    pool: &SqlitePool,
+    repo_identity: &str,
+) -> Result<Option<bool>, sqlx::Error> {
     let enabled: Option<i64> = sqlx::query_scalar(
         "SELECT enabled FROM supervisor_project_memory_injection WHERE repo_identity = ?",
     )
     .bind(repo_identity)
     .fetch_optional(pool)
     .await?;
-    Ok(enabled == Some(1))
+    Ok(enabled.map(|enabled| enabled == 1))
+}
+
+/// Whether any project has an open record entry: when none has (and no switch is on), a caller
+/// can skip resolving the session's repository at all.
+pub async fn any_open_record(pool: &SqlitePool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_project_record WHERE closed_at IS NULL)",
+    )
+    .fetch_one(pool)
+    .await
+}
+
+/// What follows [`project_record::PICTURE_HEADER`] on the first line of a
+/// [`session_project_picture`], telling the session who wrote it.
+pub const SESSION_PICTURE_SOURCE: &str = "(from the Ferryx supervisor):";
+/// How the line a [`session_project_picture`] puts before its session lines starts; it ends
+/// with [`SESSION_PICTURE_OTHERS`] or [`SESSION_PICTURE_MAYBE_YOURS`].
+pub const SESSION_PICTURE_SESSIONS: &str = "Agent sessions of this project now";
+/// The session lines' heading ending when the asking session was left out.
+pub const SESSION_PICTURE_OTHERS: &str = " (other than yours):";
+/// The session lines' heading ending when the asking session is unknown and may be listed.
+pub const SESSION_PICTURE_MAYBE_YOURS: &str = " (yours may be one of them):";
+/// Most open record entries a session picture carries: the newest ones.
+pub const SESSION_PICTURE_MAX_ENTRIES: usize = 12;
+/// Longest session picture, in characters; lines past it are dropped and the last one is cut.
+pub const SESSION_PICTURE_MAX_CHARS: usize = 3000;
+/// Longest session title in a session picture line.
+const SESSION_LINE_TITLE_CHARS: usize = 80;
+
+/// The picture of the project whose repository is `repo_identity` for a new agent session (the
+/// owner-facing one is [`project_record::project_picture`]): its open record entries
+/// ([`project_record::render_block`], at most [`SESSION_PICTURE_MAX_ENTRIES`]) and, when
+/// `sessions` is given, one line per non-stale one of them in this project. `None` when no
+/// project has that repository, the project has no open entry, or the owner explicitly switched
+/// its injection off. At most [`SESSION_PICTURE_MAX_CHARS`] characters.
+///
+/// `asking` is the session the picture is for, and its own row is left out of `sessions`. A
+/// request from an older hook names no session; then nothing is left out and the heading says
+/// the list may name the asking session.
+pub async fn session_project_picture(
+    pool: &SqlitePool,
+    repo_identity: &str,
+    sessions: Option<&[FleetSession]>,
+    asking: Option<&SessionRef>,
+) -> Result<Option<String>, SupervisorError> {
+    if injection_switch(pool, repo_identity).await? == Some(false) {
+        return Ok(None);
+    }
+    let project_id: Option<String> = sqlx::query_scalar(
+        "SELECT project_id FROM supervisor_projects WHERE repo_identity = ?
+          ORDER BY project_id LIMIT 1",
+    )
+    .bind(repo_identity)
+    .fetch_optional(pool)
+    .await?;
+    let Some(project_id) = project_id else {
+        return Ok(None);
+    };
+    let block = project_record::render_block(pool, &project_id).await?;
+    let mut record = block.lines();
+    let header = record.next().unwrap_or(project_record::BLOCK_HEADER);
+    let entries: Vec<&str> = record.take(SESSION_PICTURE_MAX_ENTRIES).collect();
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let mut lines = vec![
+        format!(
+            "{} {SESSION_PICTURE_SOURCE}",
+            project_record::PICTURE_HEADER
+        ),
+        header.to_owned(),
+    ];
+    lines.extend(entries.into_iter().map(str::to_owned));
+    if let Some(sessions) = sessions {
+        let hosts: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT project_id, host_id, git_common_dir FROM supervisor_project_hosts
+              ORDER BY project_id, host_id",
+        )
+        .fetch_all(pool)
+        .await?;
+        let own: Vec<String> = sessions
+            .iter()
+            .filter(|session| {
+                !session.stale
+                    && asking != Some(&session.session_ref)
+                    && project_of(&hosts, &session.host_id, &session.cwd)
+                        .is_some_and(|(project, _)| project == project_id)
+            })
+            .map(picture_session_line)
+            .collect();
+        if !own.is_empty() {
+            let ending = if asking.is_some() {
+                SESSION_PICTURE_OTHERS
+            } else {
+                SESSION_PICTURE_MAYBE_YOURS
+            };
+            lines.push(format!("{SESSION_PICTURE_SESSIONS}{ending}"));
+            lines.extend(own);
+        }
+    }
+    Ok(Some(capped(&lines, SESSION_PICTURE_MAX_CHARS)))
+}
+
+fn picture_session_line(session: &FleetSession) -> String {
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let or_dash = |text: String| {
+        if text.is_empty() {
+            "-".to_owned()
+        } else {
+            text
+        }
+    };
+    format!(
+        "- {} | {} | {} | {} | branch {}",
+        or_dash(one_line(&session.host_label)),
+        or_dash(
+            one_line(&session.title)
+                .chars()
+                .take(SESSION_LINE_TITLE_CHARS)
+                .collect()
+        ),
+        or_dash(one_line(&session.agent)),
+        or_dash(one_line(&session.state)),
+        or_dash(one_line(session.branch.as_deref().unwrap_or_default())),
+    )
+}
+
+/// `lines` joined by newlines, whole lines while they fit in `max` characters, then the first
+/// line that does not fit cut to the room left.
+fn capped(lines: &[String], max: usize) -> String {
+    let mut text = String::new();
+    let mut used = 0;
+    for line in lines {
+        let separator = usize::from(!text.is_empty());
+        let room = max.saturating_sub(used + separator);
+        if room == 0 {
+            break;
+        }
+        if separator == 1 {
+            text.push('\n');
+        }
+        let length = line.chars().count();
+        if length > room {
+            text.extend(line.chars().take(room));
+            break;
+        }
+        text.push_str(line);
+        used += separator + length;
+    }
+    text
 }
 
 /// Whether any project has injection on: when none has, a caller can skip resolving the

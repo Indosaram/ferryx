@@ -174,6 +174,7 @@ export default {
         "drawer-in": "drawer-in 260ms var(--motion-ease-sheet)",
         "fade-in": "fade-in var(--motion-duration-fast) var(--motion-ease-out)",
         "fade-out": "fade-out var(--motion-duration-fast) var(--motion-ease-out)",
+        "spin-slow": "spin 3s linear infinite",
       },
     },
   },

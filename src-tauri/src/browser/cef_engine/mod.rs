@@ -60,6 +60,22 @@ pub const HEADLESS_PARENT: isize = -1;
 /// The engine switch that makes every tab windowless (off screen).
 const OSR_SWITCH: &str = "--ferryx-osr";
 
+/// What a headless engine ([`HEADLESS_PARENT`]) adds to its command line: windowless tabs
+/// painted in software. Nothing it paints is shown, and a headless host has no GPU (a daemon may
+/// not reach one either), so no GPU process is started.
+const HEADLESS_SWITCHES: [&str; 3] = [OSR_SWITCH, "--disable-gpu", "--disable-gpu-compositing"];
+
+/// Starts a headless engine: [`HEADLESS_SWITCHES`], and on Linux no display in its environment.
+/// The engine picks Chromium's X11 platform whenever `DISPLAY` is set and its headless platform
+/// otherwise (`engine/osr.rs`, `ozone_platform`); a daemon's `DISPLAY` is inherited and may
+/// name a server that is gone (or never existed), and Chromium's X11 platform exits at startup
+/// without one. A headless engine shows nothing, so it never needs an X server.
+fn configure_headless(command: &mut Command) {
+    command.args(HEADLESS_SWITCHES);
+    #[cfg(target_os = "linux")]
+    command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+}
+
 /// A pane rectangle in the units the engine places windows in: pixels relative to the Ferryx
 /// window on Windows, screen points from the top-left on macOS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -894,7 +910,7 @@ pub fn ensure_running(
                 command.env("FERRYX_CEF_CACHE", cache_dir);
             }
             if launch.parent == HEADLESS_PARENT {
-                command.arg(OSR_SWITCH);
+                configure_headless(&mut command);
             } else {
                 platform::configure(&mut command, launch.parent);
             }
@@ -2399,6 +2415,33 @@ mod tests {
             restart_delay(&mut recent, start + Duration::from_secs(200)),
             Some(Duration::ZERO)
         );
+    }
+
+    /// A headless engine paints off screen in software, and on Linux it never sees a display,
+    /// so it never selects Chromium's X11 platform (which exits without an X server).
+    #[test]
+    fn a_headless_engine_paints_in_software_without_a_display() {
+        let mut command = Command::new(ENGINE_EXE);
+        configure_headless(&mut command);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, HEADLESS_SWITCHES);
+        let removed: Vec<_> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        if cfg!(target_os = "linux") {
+            assert!(removed.iter().any(|key| key == "DISPLAY"), "{removed:?}");
+            assert!(
+                removed.iter().any(|key| key == "WAYLAND_DISPLAY"),
+                "{removed:?}"
+            );
+        } else {
+            assert!(removed.is_empty(), "{removed:?}");
+        }
     }
 
     #[test]

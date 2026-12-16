@@ -226,7 +226,7 @@ export interface RemoteGitConfirmSheetProps {
 }
 
 const INPUT_CLASS =
-  "min-h-11 w-full rounded-md border border-input bg-transparent px-3 text-sm outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring";
+  "min-h-11 w-full rounded-md border border-input bg-transparent px-3 text-phone-input outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring";
 
 export function RemoteGitConfirmSheet({
   baseUrl,
@@ -376,7 +376,7 @@ export function RemoteGitConfirmSheet({
                 rows={3}
                 disabled={submitting}
                 onChange={(event) => setBody(event.target.value)}
-                className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-phone-input outline-none focus-visible:ring-1 focus-visible:ring-ring"
               />
             </label>
           </>

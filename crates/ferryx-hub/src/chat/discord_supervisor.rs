@@ -645,8 +645,15 @@ async fn converse(
         }
         false => None,
     };
+    // Only the owner's own words close record items he names; a forward closes nothing.
     let turn_text = if owner_authored {
-        inbound.text.clone()
+        crate::supervisor::project_record::owner_turn_message(
+            pool,
+            &inbound.text,
+            &inbound.text,
+            chrono::Utc::now(),
+        )
+        .await
     } else {
         super::telegram::quote_forwarded("a Discord forward", &inbound.text)
     };

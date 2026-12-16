@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const { invoke, listen, channels } = vi.hoisted(() => ({
+const { invoke, listen, channels, tauriState } = vi.hoisted(() => ({
   invoke: vi.fn(),
   listen: vi.fn(),
   channels: [] as Array<{ onmessage: (payload: unknown) => void }>,
+  tauriState: { active: true },
 }));
 vi.mock("@tauri-apps/api/core", () => ({
   invoke,
-  isTauri: () => true,
+  isTauri: () => tauriState.active,
   Channel: class {
     onmessage: (payload: unknown) => void;
     constructor(handler: (payload: unknown) => void) {
@@ -20,11 +21,23 @@ vi.mock("@tauri-apps/api/event", () => ({ listen }));
 
 import {
   __resetRdSupportedForTests,
+  classifyWheelEvent,
+  domEventModifiersMask,
   forwardCapturedRemoteDesktopShortcut,
+  isCrossOsRemapApplicable,
   mapClientPointToFrame,
   parseRdFrameMessage,
+  RD_FRAME_KIND_NOTICE,
+  RD_MOD_ALT,
+  RD_MOD_CAPS_LOCK,
+  RD_MOD_CTRL,
+  RD_MOD_META,
+  RD_MOD_SHIFT,
   rdModeForViewport,
+  rdReadLocalClipboard,
   rdSetDisplayMode,
+  rdSetInputCapture,
+  rdWriteLocalClipboard,
   onRdDisplayRefreshChanged,
   rdClipboardSend,
   rdConnect,
@@ -83,6 +96,7 @@ function cursorFrame(json: string): Uint8Array {
 }
 
 afterEach(() => {
+  tauriState.active = true;
   invoke.mockReset();
   listen.mockReset();
   channels.length = 0;
@@ -178,7 +192,16 @@ describe("parseRdFrameMessage", () => {
     metaBytes.set(metaPayload, 1);
     expect(parseRdFrameMessage(metaBytes)).toEqual({
       kind: "meta",
-      meta: expect.objectContaining({ route: "direct", hostName: "Studio", fps: 30, rttMs: 8.2 }),
+      meta: expect.objectContaining({ route: "direct", hostName: "Studio", hostOs: null, fps: 30, rttMs: 8.2 }),
+    });
+
+    const hostOsMetaPayload = new TextEncoder().encode(JSON.stringify({ hostOs: "windows" }));
+    const hostOsMetaBytes = new Uint8Array(1 + hostOsMetaPayload.length);
+    hostOsMetaBytes[0] = 0x03;
+    hostOsMetaBytes.set(hostOsMetaPayload, 1);
+    expect(parseRdFrameMessage(hostOsMetaBytes)).toEqual({
+      kind: "meta",
+      meta: expect.objectContaining({ hostOs: "windows" }),
     });
 
     const audioBytes = new Uint8Array(7 + 8);
@@ -261,12 +284,34 @@ describe("parseRdFrameMessage", () => {
     expect(invoke).toHaveBeenCalledWith("cmd_rd_set_display_mode", { rdSessionId: "rd-1", displayIndex: 1, mode: null });
   });
 
+  it("decodes notice frames and rejects malformed notice payloads", () => {
+    const encodeNotice = (json: string) => {
+      const body = new TextEncoder().encode(json);
+      const bytes = new Uint8Array(1 + body.length);
+      bytes[0] = RD_FRAME_KIND_NOTICE;
+      bytes.set(body, 1);
+      return bytes;
+    };
+    expect(parseRdFrameMessage(encodeNotice('{"level":"error","message":"Clipboard limit reached"}'))).toEqual({
+      kind: "notice",
+      level: "error",
+      message: "Clipboard limit reached",
+    });
+    expect(parseRdFrameMessage(encodeNotice('{"level":"info","message":"Synced"}'))).toEqual({
+      kind: "notice",
+      level: "info",
+      message: "Synced",
+    });
+    expect(() => parseRdFrameMessage(encodeNotice('{"level":"warn","message":"nope"}'))).toThrow();
+    expect(() => parseRdFrameMessage(encodeNotice('{"level":"info"}'))).toThrow();
+  });
+
   it("rejects malformed frames", () => {
     expect(() => parseRdFrameMessage(new Uint8Array())).toThrow();
     expect(() => parseRdFrameMessage(new Uint8Array([0x01, 1, 2]))).toThrow(/too short/);
     expect(() => parseRdFrameMessage(new Uint8Array([0x04, 1, 2]))).toThrow(/too short/);
     expect(() => parseRdFrameMessage(statusFrame('{"state":"bogus"}'))).toThrow(/unknown remote desktop state/);
-    expect(() => parseRdFrameMessage(new Uint8Array([0x09]))).toThrow(/unknown remote desktop frame kind/);
+    expect(() => parseRdFrameMessage(new Uint8Array([0x0a]))).toThrow(/unknown remote desktop frame kind/);
   });
 });
 
@@ -306,6 +351,70 @@ describe("input helpers", () => {
     expect(wheelDeltaPixels(3, 0, 800)).toBe(3);
     expect(wheelDeltaPixels(3, 1, 800)).toBe(48);
     expect(wheelDeltaPixels(1, 2, 800)).toBe(800);
+  });
+
+  it("encodes DOM modifier flags matching ferryx_rd_proto::Modifiers bit layout", () => {
+    expect(domEventModifiersMask({ shiftKey: false, ctrlKey: false, altKey: false, metaKey: false })).toBe(0);
+    expect(
+      domEventModifiersMask({
+        shiftKey: true,
+        ctrlKey: true,
+        altKey: true,
+        metaKey: true,
+        getModifierState: (key) => key === "CapsLock",
+      }),
+    ).toBe(RD_MOD_SHIFT | RD_MOD_CTRL | RD_MOD_ALT | RD_MOD_META | RD_MOD_CAPS_LOCK);
+    expect([RD_MOD_SHIFT, RD_MOD_CTRL, RD_MOD_ALT, RD_MOD_META, RD_MOD_CAPS_LOCK]).toEqual([1, 2, 4, 8, 16]);
+  });
+
+  it("computes cross-OS Cmd/Ctrl remap applicability", () => {
+    expect(isCrossOsRemapApplicable(true, "windows")).toBe(true);
+    expect(isCrossOsRemapApplicable(true, "linux")).toBe(true);
+    expect(isCrossOsRemapApplicable(true, "macos")).toBe(false);
+    expect(isCrossOsRemapApplicable(true, null)).toBe(false);
+    expect(isCrossOsRemapApplicable(false, "macos")).toBe(true);
+    expect(isCrossOsRemapApplicable(false, "windows")).toBe(false);
+    expect(isCrossOsRemapApplicable(false, "linux")).toBe(false);
+    expect(isCrossOsRemapApplicable(false, undefined)).toBe(false);
+  });
+
+  it("classifies discrete mouse wheels, continuous trackpads, and Shift+Wheel without double-swapping", () => {
+    // Line mode: 1-line and 3-line notches normalize to a full 100px detent; 6 lines -> 200px.
+    expect(classifyWheelEvent({ deltaX: 0, deltaY: 1, deltaMode: 1, shiftKey: false }, 800, 1, false)).toEqual({
+      dx: 0, dy: 100, discrete: true,
+    });
+    expect(classifyWheelEvent({ deltaX: 0, deltaY: -3, deltaMode: 1, shiftKey: false }, 800, 1, false)).toEqual({
+      dx: 0, dy: -100, discrete: true,
+    });
+    expect(classifyWheelEvent({ deltaX: 0, deltaY: 6, deltaMode: 1, shiftKey: false }, 800, 1, false)).toEqual({
+      dx: 0, dy: 200, discrete: true,
+    });
+    // Page mode: discrete page-sized step.
+    expect(classifyWheelEvent({ deltaX: 0, deltaY: 1, deltaMode: 2, shiftKey: false }, 600, 1, false)).toEqual({
+      dx: 0, dy: 600, discrete: true,
+    });
+    // Pixel mode: exact single-axis multiples of 100/120 are discrete mouse wheel detents.
+    expect(classifyWheelEvent({ deltaX: 0, deltaY: 120, deltaMode: 0, shiftKey: false }, 800, 1, false)).toEqual({
+      dx: 0, dy: 120, discrete: true,
+    });
+    expect(classifyWheelEvent({ deltaX: 0, deltaY: -100, deltaMode: 0, shiftKey: false }, 800, 2, false)).toEqual({
+      dx: 0, dy: -200, discrete: true,
+    });
+    // Small/diagonal trackpad deltas stay continuous (`discrete: false`) and are never dropped.
+    expect(classifyWheelEvent({ deltaX: 0, deltaY: 1, deltaMode: 0, shiftKey: true }, 800, 1, true)).toEqual({
+      dx: 0, dy: 1, discrete: false,
+    });
+    expect(classifyWheelEvent({ deltaX: 3, deltaY: 100, deltaMode: 0, shiftKey: false }, 800, 1, true)).toEqual({
+      dx: 3, dy: 100, discrete: false,
+    });
+    // Shift+Wheel double-swap guard: when macOS/Chromium already swapped vertical wheel into
+    // deltaX (deltaY === 0 && deltaX !== 0), keep horizontal dx intact with dy === 0.
+    expect(classifyWheelEvent({ deltaX: 120, deltaY: 0, deltaMode: 0, shiftKey: true }, 800, 1, true)).toEqual({
+      dx: 120, dy: 0, discrete: true,
+    });
+    expect(classifyWheelEvent({ deltaX: -14, deltaY: 0, deltaMode: 0, shiftKey: true }, 800, 1, true)).toEqual({
+      dx: -14, dy: 0, discrete: false,
+    });
   });
 
   it("keeps one batch in flight and collapses queued mouse moves", async () => {
@@ -392,6 +501,32 @@ describe("relative input coalescing", () => {
       { kind: "wheel", dx: 1, dy: 7 },
       { kind: "key", code: "ControlLeft", down: false },
       { kind: "wheel", dx: 0, dy: -2 },
+    ]);
+    sender.close();
+  });
+
+  it("keeps discrete and pixel wheel events separate when coalescing", async () => {
+    const batches: RdInputEvent[][] = [];
+    let release!: () => void;
+    let nextBatch!: () => void;
+    const drained = new Promise<void>((resolve) => { nextBatch = resolve; });
+    const send = vi.fn((_: string, events: RdInputEvent[]) => {
+      batches.push(events);
+      if (batches.length === 1) return new Promise<void>((resolve) => { release = resolve; });
+      nextBatch();
+      return Promise.resolve();
+    });
+    const sender = new RdInputSender("rd-wheel-mixed", send);
+    sender.push({ kind: "mouseButton", button: 0, down: true });
+    sender.push({ kind: "wheel", dx: 0, dy: 100, discrete: true });
+    sender.push({ kind: "wheel", dx: 0, dy: 100, discrete: true });
+    sender.push({ kind: "wheel", dx: 0, dy: 4, discrete: false });
+    sender.push({ kind: "wheel", dx: 0, dy: 6, discrete: false });
+    release();
+    await drained;
+    expect(batches[1]).toEqual([
+      { kind: "wheel", dx: 0, dy: 200, discrete: true },
+      { kind: "wheel", dx: 0, dy: 10, discrete: false },
     ]);
     sender.close();
   });
@@ -559,5 +694,46 @@ describe("commands", () => {
       rdSessionId: "rd-1",
       remotePath: "/tmp/a.txt",
     });
+  });
+
+  it("invokes input capture and local clipboard IPC commands in Tauri and falls back in web mode", async () => {
+    invoke.mockResolvedValueOnce(undefined);
+    await rdSetInputCapture("rd-1", true, true);
+    expect(invoke).toHaveBeenCalledWith("cmd_rd_set_input_capture", {
+      sessionId: "rd-1",
+      captureShortcuts: true,
+      remapCmdToCtrl: true,
+    });
+
+    invoke.mockResolvedValueOnce("from-native-clipboard");
+    await expect(rdReadLocalClipboard()).resolves.toBe("from-native-clipboard");
+    expect(invoke).toHaveBeenCalledWith("cmd_rd_read_local_clipboard", undefined);
+
+    invoke.mockResolvedValueOnce(undefined);
+    await rdWriteLocalClipboard("to-native-clipboard");
+    expect(invoke).toHaveBeenCalledWith("cmd_rd_write_local_clipboard", { text: "to-native-clipboard" });
+
+    // Non-Tauri fallback: rdSetInputCapture is a no-op; clipboard helpers fall back to navigator.clipboard.
+    tauriState.active = false;
+    invoke.mockClear();
+    await rdSetInputCapture("rd-1", true, true);
+    expect(invoke).not.toHaveBeenCalled();
+
+    const readText = vi.fn(async () => "from-web-clipboard");
+    const writeText = vi.fn(async (_text: string) => undefined);
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { readText, writeText },
+    });
+    try {
+      await expect(rdReadLocalClipboard()).resolves.toBe("from-web-clipboard");
+      await rdWriteLocalClipboard("to-web-clipboard");
+      expect(readText).toHaveBeenCalledOnce();
+      expect(writeText).toHaveBeenCalledWith("to-web-clipboard");
+    } finally {
+      if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
   });
 });

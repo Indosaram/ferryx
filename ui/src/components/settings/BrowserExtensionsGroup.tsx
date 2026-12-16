@@ -24,11 +24,10 @@ import {
 } from "../../lib/browserSettings";
 import { extractBrowserErrorCode } from "../../lib/browserTauri";
 import { isStructuredIpcError } from "../../lib/tauri";
-import { Button } from "../ui/button";
 import { IconButton } from "../ui/IconButton";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
+import { Select, SelectContent, SelectItem, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
-import { SettingRow, SettingsGroup } from "./primitives";
+import { AlertText, FieldSelectTrigger, MicroButton, SettingRow, SettingsGroup } from "./primitives";
 
 type ExtensionChange = { kind: "enabled"; enabled: boolean } | { kind: "pinned"; pinned: boolean } | { kind: "remove" };
 
@@ -166,11 +165,9 @@ function ExtensionRow({
             Remove {extension.name}? Chrome may ask once more to confirm.
           </p>
           <div className="flex items-center gap-2">
-            <Button
+            <MicroButton
               type="button"
               variant="destructive"
-              size="sm"
-              className="h-7 px-2 text-[11px]"
               onClick={() => {
                 setConfirmingRemove(false);
                 onChange({ kind: "remove" });
@@ -178,30 +175,27 @@ function ExtensionRow({
               data-testid="browser-extension-remove-confirm-yes"
             >
               Remove
-            </Button>
-            <Button
+            </MicroButton>
+            <MicroButton
               type="button"
               variant="outline"
-              size="sm"
-              className="h-7 px-2 text-[11px]"
               onClick={() => setConfirmingRemove(false)}
               data-testid="browser-extension-remove-confirm-cancel"
             >
               Cancel
-            </Button>
+            </MicroButton>
           </div>
         </div>
       ) : null}
 
       {error ? (
-        <div
-          role="alert"
-          className="mt-2 text-[11px] text-destructive"
+        <AlertText
+          className="mt-2"
           data-testid="browser-extension-error"
           data-reason={error.reason ?? undefined}
         >
           {error.message}
-        </div>
+        </AlertText>
       ) : null}
     </div>
   );
@@ -326,17 +320,16 @@ export function BrowserExtensionsGroup() {
 
   const actions = ready ? (
     <>
-      <Button
+      <MicroButton
         type="button"
         variant="outline"
-        size="sm"
-        className="h-7 gap-1.5 px-2 text-[11px]"
+        className="gap-1.5"
         onClick={() => openBrowserUrlInNewTab(CHROME_WEB_STORE_URL, activeProfileId)}
         data-testid="browser-extensions-store"
       >
         <Store className="size-3.5" aria-hidden="true" />
         Open Chrome Web Store
-      </Button>
+      </MicroButton>
       <IconButton
         label="Open Chrome's extensions page"
         onClick={() => open({ kind: "manage" })}
@@ -360,14 +353,13 @@ export function BrowserExtensionsGroup() {
       {profiles.length > 1 ? (
         <SettingRow label="Profile" description="Extensions are installed per browser profile.">
           <Select value={activeProfileId} onValueChange={setProfileId}>
-            <SelectTrigger
+            <FieldSelectTrigger
               id="browser-extensions-profile"
               aria-label="Extensions profile"
-              className="h-8 w-[180px] text-[11px]"
               data-testid="browser-extensions-profile"
             >
               <SelectValue />
-            </SelectTrigger>
+            </FieldSelectTrigger>
             <SelectContent>
               {profiles.map((profile) => (
                 <SelectItem key={profile.id} value={profile.id}>
@@ -408,17 +400,16 @@ export function BrowserExtensionsGroup() {
           data-testid="browser-extensions-not-installed"
         >
           <p className="min-w-0 text-[12px] text-foreground">Extensions need the full browser engine</p>
-          <Button
+          <MicroButton
             type="button"
             variant="outline"
-            size="sm"
-            className="h-7 shrink-0 gap-1.5 px-2 text-[11px]"
+            className="shrink-0 gap-1.5"
             onClick={focusEngineInstall}
             data-testid="browser-extensions-install-engine"
           >
             <ExternalLink className="size-3.5" aria-hidden="true" />
             Install engine
-          </Button>
+          </MicroButton>
         </div>
       ) : null}
 
@@ -444,9 +435,9 @@ export function BrowserExtensionsGroup() {
       ) : null}
 
       {openError ? (
-        <div role="alert" className="mt-2 text-[11px] text-destructive" data-testid="browser-extensions-open-error">
+        <AlertText className="mt-2" data-testid="browser-extensions-open-error">
           {openError}
-        </div>
+        </AlertText>
       ) : null}
     </SettingsGroup>
   );

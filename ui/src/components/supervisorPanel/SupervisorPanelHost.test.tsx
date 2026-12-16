@@ -74,7 +74,7 @@ describe("SupervisorPanelHost", () => {
     expect(await screen.findAllByTestId("decision-card")).toHaveLength(2);
     expect(screen.getByTestId("supervisor-status-line")).toBeInTheDocument();
     expect(screen.getByTestId("rules-line")).toBeInTheDocument();
-    expect(screen.getByRole("combobox", { name: "Tell the supervisor anything" })).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Tell the supervisor anything" })).toBeInTheDocument();
     expect(screen.getAllByTestId("handling-row")).toHaveLength(1);
   });
 
@@ -131,7 +131,7 @@ describe("SupervisorPanelHost", () => {
     fireEvent.click(screen.getByRole("button", { name: /^All \d+$/ }));
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Undo: Answered Release notes: v2026.1102.1" })));
     expect(actions.undo).toHaveBeenCalledWith(4);
-    const input = screen.getByRole("combobox", { name: "Tell the supervisor anything" });
+    const input = screen.getByRole("textbox", { name: "Tell the supervisor anything" });
     fireEvent.change(input, { target: { value: "@roblox stop" } });
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send" })));
     expect(actions.converse).toHaveBeenCalledWith("@roblox stop", ["win:roblox"]);
@@ -202,7 +202,7 @@ describe("SupervisorPanelHost", () => {
     expect(screen.getByText("Done: retrying every 5 min.")).toBeInTheDocument();
     expect(loadTranscript).toHaveBeenCalledWith(0);
     expect(screen.getAllByTestId("decision-card")).toHaveLength(2);
-    expect(screen.getByRole("combobox", { name: "Tell the supervisor anything" })).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Tell the supervisor anything" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Export transcript" })).toBeInTheDocument();
   });
 

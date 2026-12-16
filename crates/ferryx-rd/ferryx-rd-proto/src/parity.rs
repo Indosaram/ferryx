@@ -7,6 +7,9 @@ pub const MAX_ACTIVE_GUESTS: usize = 64;
 pub const MAX_GUEST_NAME_BYTES: usize = 1024;
 pub const MAX_CLIPBOARD_IMAGE_BYTES: u32 = 8 * 1024 * 1024;
 pub const MAX_CLIPBOARD_IMAGE_CHUNK_BYTES: usize = 64 * 1024;
+pub const MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES: u32 = 2 * 1024 * 1024;
+pub const MAX_CLIPBOARD_TEXT_CHUNK_BYTES: usize = 64 * 1024;
+pub const MAX_UNICODE_TEXT_BYTES: usize = 4096;
 pub const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -393,6 +396,124 @@ impl WireCodec for ClipboardImageChunk {
     }
 }
 
+/// Chunked UTF-8 clipboard text payload for texts exceeding the legacy 4 KiB
+/// single-message `ClipboardSyncRequest` / `ClipboardSyncUpdate` cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardTextChunk {
+    pub transfer_id: u32,
+    pub total_bytes: u32,
+    pub offset: u32,
+    pub utf8_bytes: Vec<u8>,
+}
+
+impl ClipboardTextChunk {
+    fn validate(&self) -> Result<(), CodecError> {
+        if self.total_bytes == 0 || self.total_bytes > MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES {
+            return Err(CodecError::InvalidValue {
+                field: "clipboard text total bytes",
+                value: self.total_bytes.into(),
+            });
+        }
+        if self.utf8_bytes.is_empty() || self.utf8_bytes.len() > MAX_CLIPBOARD_TEXT_CHUNK_BYTES {
+            return Err(CodecError::LengthLimit {
+                field: "clipboard text chunk",
+                actual: self.utf8_bytes.len(),
+                max: MAX_CLIPBOARD_TEXT_CHUNK_BYTES,
+            });
+        }
+        if u64::from(self.offset) + self.utf8_bytes.len() as u64 > u64::from(self.total_bytes) {
+            return Err(CodecError::InvalidValue {
+                field: "clipboard text offset",
+                value: self.offset.into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl WireCodec for ClipboardTextChunk {
+    fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        self.validate()?;
+        let mut output = Vec::with_capacity(12 + self.utf8_bytes.len());
+        push_u32(&mut output, self.transfer_id);
+        push_u32(&mut output, self.total_bytes);
+        push_u32(&mut output, self.offset);
+        output.extend_from_slice(&self.utf8_bytes);
+        Ok(output)
+    }
+
+    fn decode(input: &[u8]) -> Result<Self, CodecError> {
+        let mut decoder = Decoder::new(input);
+        let transfer_id = decoder.u32("clipboard text transfer ID")?;
+        let total_bytes = decoder.u32("clipboard text total bytes")?;
+        let offset = decoder.u32("clipboard text offset")?;
+        if decoder.remaining() > MAX_CLIPBOARD_TEXT_CHUNK_BYTES {
+            return Err(CodecError::LengthLimit {
+                field: "clipboard text chunk",
+                actual: decoder.remaining(),
+                max: MAX_CLIPBOARD_TEXT_CHUNK_BYTES,
+            });
+        }
+        let value = Self {
+            transfer_id,
+            total_bytes,
+            offset,
+            utf8_bytes: decoder.take_remaining().to_vec(),
+        };
+        value.validate()?;
+        Ok(value)
+    }
+}
+
+/// Bulk UTF-8 Unicode text injection payload (IME commits, CJK, emoji, dead-key strings).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnicodeText {
+    pub text: String,
+}
+
+impl UnicodeText {
+    fn validate(&self) -> Result<&[u8], CodecError> {
+        if self.text.is_empty() {
+            return Err(CodecError::InvalidValue {
+                field: "unicode text length",
+                value: 0,
+            });
+        }
+        checked_bytes(&self.text, "unicode text", MAX_UNICODE_TEXT_BYTES)
+    }
+}
+
+impl WireCodec for UnicodeText {
+    fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        let bytes = self.validate()?;
+        let mut output = Vec::with_capacity(2 + bytes.len());
+        push_u16(&mut output, usize_to_u16(bytes.len(), "unicode text")?);
+        output.extend_from_slice(bytes);
+        Ok(output)
+    }
+
+    fn decode(input: &[u8]) -> Result<Self, CodecError> {
+        let mut decoder = Decoder::new(input);
+        let len = decoder.u16("unicode text length")? as usize;
+        if len == 0 {
+            return Err(CodecError::InvalidValue {
+                field: "unicode text length",
+                value: 0,
+            });
+        }
+        if len > MAX_UNICODE_TEXT_BYTES {
+            return Err(CodecError::LengthLimit {
+                field: "unicode text",
+                actual: len,
+                max: MAX_UNICODE_TEXT_BYTES,
+            });
+        }
+        let text = decoder.utf8(len, "unicode text")?;
+        decoder.finish("unicode text")?;
+        Ok(Self { text })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RttProbe {
     pub timestamp_us: u64,
@@ -557,6 +678,99 @@ mod tests {
         }),
         31
     );
+    control_case!(
+        unicode_text_roundtrip_and_malformed,
+        ControlMessage::UnicodeText(UnicodeText {
+            text: "안녕하세요 🚀".into()
+        }),
+        39
+    );
+
+    #[test]
+    fn clipboard_text_chunk_roundtrip_and_bounds() {
+        let chunk = ClipboardTextChunk {
+            transfer_id: 9,
+            total_bytes: 15,
+            offset: 0,
+            utf8_bytes: "안녕하세요".as_bytes().to_vec(),
+        };
+        let message = ControlMessage::ClipboardTextChunk(chunk.clone());
+        let encoded = message.encode().unwrap();
+        assert_eq!(encoded[0], 38);
+        assert_eq!(ControlMessage::decode(&encoded).unwrap(), message);
+        // Header + at least 1 payload byte required.
+        for len in 0..=13 {
+            assert!(
+                ControlMessage::decode(&encoded[..len]).is_err(),
+                "prefix {len}"
+            );
+        }
+        assert!(ClipboardTextChunk {
+            transfer_id: 1,
+            total_bytes: 10,
+            offset: 8,
+            utf8_bytes: vec![b'a'; 3],
+        }
+        .encode()
+        .is_err());
+    }
+
+    #[test]
+    fn clipboard_text_chunk_and_unicode_text_enforce_capabilities_and_bounds() {
+        assert_eq!(
+            ControlMessageType::ClipboardTextChunk.required_capability(),
+            Some(Capabilities::CLIPBOARD_TEXT_CHUNK)
+        );
+        assert_eq!(
+            ControlMessageType::UnicodeText.required_capability(),
+            Some(Capabilities::UNICODE_TEXT)
+        );
+        assert!(ControlMessageType::ClipboardTextChunk
+            .supported_by(Capabilities::all(), Capabilities::all()));
+        assert!(!ControlMessageType::ClipboardTextChunk
+            .supported_by(Capabilities::all(), Capabilities::CLIPBOARD_SYNC));
+        assert!(
+            ControlMessageType::UnicodeText.supported_by(Capabilities::all(), Capabilities::all())
+        );
+        assert!(!ControlMessageType::UnicodeText
+            .supported_by(Capabilities::all(), Capabilities::empty()));
+
+        assert!(ClipboardTextChunk {
+            transfer_id: 1,
+            total_bytes: 0,
+            offset: 0,
+            utf8_bytes: vec![b'a'],
+        }
+        .encode()
+        .is_err());
+        assert!(ClipboardTextChunk {
+            transfer_id: 1,
+            total_bytes: MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES + 1,
+            offset: 0,
+            utf8_bytes: vec![b'a'],
+        }
+        .encode()
+        .is_err());
+        assert!(UnicodeText {
+            text: String::new()
+        }
+        .encode()
+        .is_err());
+        assert!(UnicodeText {
+            text: "a".repeat(MAX_UNICODE_TEXT_BYTES + 1)
+        }
+        .encode()
+        .is_err());
+
+        assert_eq!(Capabilities::HOST_OS_MACOS.host_os_name(), Some("macos"));
+        assert_eq!(
+            Capabilities::HOST_OS_WINDOWS.host_os_name(),
+            Some("windows")
+        );
+        assert_eq!(Capabilities::HOST_OS_LINUX.host_os_name(), Some("linux"));
+        assert_eq!(Capabilities::all().host_os_name(), None);
+        assert!(Capabilities::current_host_os().host_os_name().is_some());
+    }
 
     #[test]
     fn clock_messages_are_not_sent_to_old_peers() {

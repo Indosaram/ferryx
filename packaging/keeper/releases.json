@@ -25,6 +25,11 @@
       "appVersion": "2026.1214.3",
       "protocolMajor": 1,
       "oldestSafeRollbackVersion": "2026.1203.1"
+    },
+    {
+      "appVersion": "2026.1216.1",
+      "protocolMajor": 1,
+      "oldestSafeRollbackVersion": "2026.1203.1"
     }
   ]
 }

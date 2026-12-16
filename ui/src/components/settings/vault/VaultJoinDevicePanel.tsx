@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Fingerprint, ShieldAlert } from "lucide-react";
 
-import { Button } from "../../ui/button";
+import { AlertText, MicroButton } from "../primitives";
 import {
   beginPairedVaultJoin,
   cancelVaultJoin,
@@ -166,12 +166,12 @@ export function VaultJoinDevicePanel() {
               />
             </label>
             <div className="flex gap-2">
-              <Button type="button" size="sm" disabled={busy || !selectedHostId} onClick={begin} data-testid="vault-join-begin-btn" className="h-7 px-2 text-[11px]">
+              <MicroButton type="button" disabled={busy || !selectedHostId} onClick={begin} data-testid="vault-join-begin-btn">
                 Begin join
-              </Button>
-              <Button type="button" variant="outline" size="sm" disabled={busy} onClick={refresh} data-testid="vault-join-refresh" className="h-7 px-2 text-[11px]">
+              </MicroButton>
+              <MicroButton type="button" variant="outline" disabled={busy} onClick={refresh} data-testid="vault-join-refresh">
                 Refresh
-              </Button>
+              </MicroButton>
             </div>
           </>
         ) : (
@@ -179,9 +179,9 @@ export function VaultJoinDevicePanel() {
             <p className="text-[11px] text-muted-foreground">
               No machine-scoped paired hosts available. Pair a host first, or use CLI: <code className="font-mono">ferryx-cli vault join begin --host &lt;base-url&gt; --token-stdin</code> with the machine bearer piped on stdin.
             </p>
-            <Button type="button" variant="outline" size="sm" disabled={busy} onClick={refresh} data-testid="vault-join-refresh" className="h-7 px-2 text-[11px]">
+            <MicroButton type="button" variant="outline" disabled={busy} onClick={refresh} data-testid="vault-join-refresh">
               Refresh
-            </Button>
+            </MicroButton>
           </div>
         )}
         {note ? <p role="status" className="text-[11px] text-muted-foreground">{note}</p> : null}
@@ -226,15 +226,15 @@ export function VaultJoinDevicePanel() {
         <span>Codes match on both screens</span>
       </label>
       <div className="flex justify-end gap-2">
-        <Button type="button" variant="outline" size="sm" disabled={busy} onClick={cancel} data-testid="vault-join-cancel" className="h-7 px-2 text-[11px]">
+        <MicroButton type="button" variant="outline" disabled={busy} onClick={cancel} data-testid="vault-join-cancel">
           Cancel
-        </Button>
-        <Button type="button" size="sm" disabled={busy || !sasConfirmed || !typedSas.trim() || !pendingHostId} onClick={confirm} data-testid="vault-join-confirm" className="h-7 px-2 text-[11px]">
+        </MicroButton>
+        <MicroButton type="button" disabled={busy || !sasConfirmed || !typedSas.trim() || !pendingHostId} onClick={confirm} data-testid="vault-join-confirm">
           Confirm join
-        </Button>
+        </MicroButton>
       </div>
       {!pendingHostId ? (
-        <p className="text-[11px] text-amber-600">Pending join host metadata missing; cancel and restart join from a paired host.</p>
+        <p className="text-[11px] text-status-warning">Pending join host metadata missing; cancel and restart join from a paired host.</p>
       ) : null}
       {error ? <Failure message={error} /> : null}
     </div>
@@ -243,10 +243,10 @@ export function VaultJoinDevicePanel() {
 
 function Failure({ message }: { message: string }) {
   return (
-    <p role="alert" className="flex items-start gap-1.5 text-destructive">
+    <AlertText className="flex items-start gap-1.5">
       <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
       {message}
-    </p>
+    </AlertText>
   );
 }
 

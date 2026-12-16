@@ -91,7 +91,7 @@ function renderHost(layout: Layout, extra: Partial<SupervisorPanelHostProps> = {
 }
 
 const banner = () => screen.getByTestId("supervisor-holder-banner");
-const composer = () => screen.getByRole("combobox", { name: "Tell the supervisor anything" });
+const composer = () => screen.getByRole("textbox", { name: "Tell the supervisor anything" });
 
 describe("SupervisorPanelHost on a standby paired to the holder", () => {
   it("renders the holder's work list and chat in the workspace, with the holder banner", async () => {

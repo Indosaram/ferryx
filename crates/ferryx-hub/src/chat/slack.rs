@@ -31,7 +31,7 @@ pub fn api_base() -> String {
         .unwrap_or_else(|| "https://slack.com/api".into())
 }
 
-fn is_loopback_api(value: &str) -> bool {
+pub(super) fn is_loopback_api(value: &str) -> bool {
     let rest = value
         .strip_prefix("http://")
         .or_else(|| value.strip_prefix("https://"))
@@ -47,13 +47,15 @@ fn is_loopback_api(value: &str) -> bool {
     !host.contains('@') && matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-/// Every Slack, Discord and Telegram transport checks its URL here before it sends. Under
-/// `cfg(test)` a live platform host (or a subdomain of one) is refused with `live endpoint in
-/// test`, so no test can post with a token the machine happens to hold; release builds never
-/// refuse. Only the host is named in the error: a Telegram URL carries the token in its path.
+/// Every Slack, Discord and Telegram transport, and the thread-context reply fetch that hub-voice
+/// also builds, checks its URL here before it sends. Under `cfg(test)` a live platform host (or a
+/// subdomain of one) is refused with `live endpoint in test`, so no test can post with a token the
+/// machine happens to hold; release builds never refuse. Only the host is named in the error: a
+/// Telegram URL carries the token in its path.
 #[cfg(any(
     feature = "hub-slack",
     feature = "hub-discord",
+    feature = "hub-voice",
     feature = "hub-telegram",
 ))]
 pub(crate) fn refuse_live_endpoint(url: &str) -> Result<()> {
@@ -982,7 +984,7 @@ pub async fn upload_external(
             .get("upload_url")
             .and_then(Value::as_str)
             .ok_or_else(|| HubError::message("slack upload ticket has no upload_url"))?;
-        if !upload_host_allowed(upload_url) {
+        if !file_host_allowed(upload_url) {
             return Err(HubError::message(
                 "slack upload_url host is not slack or loopback",
             ));
@@ -1026,8 +1028,10 @@ pub async fn upload_external(
     slack_method("files.completeUploadExternal", body).await
 }
 
+/// Hosts a Slack file transfer (upload ticket or attachment download) may reach with the bot
+/// token: Slack's API and file hosts, or a loopback stand-in.
 #[cfg(feature = "hub-slack")]
-fn upload_host_allowed(url: &str) -> bool {
+pub(super) fn file_host_allowed(url: &str) -> bool {
     is_loopback_api(url)
         || url.starts_with("https://slack.com/")
         || url.starts_with("https://files.slack.com/")
@@ -3665,6 +3669,7 @@ mod tests {
     #[cfg(any(
         feature = "hub-slack",
         feature = "hub-discord",
+        feature = "hub-voice",
         feature = "hub-telegram",
     ))]
     #[test]

@@ -405,6 +405,17 @@ impl LinuxInputInjector {
             Self::X11(x) => x.inject(event),
         }
     }
+
+    pub fn inject_unicode_text(&mut self, text: &str) -> io::Result<()> {
+        match self {
+            Self::Uinput(u) => u.inject_unicode_text(text),
+            Self::X11(x) => x.inject_unicode_text(text),
+        }
+    }
+}
+
+fn virtual_wheel_keys() -> AttributeSet<KeyCode> {
+    AttributeSet::from_iter([KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE])
 }
 
 pub struct UinputInputInjector {
@@ -452,6 +463,7 @@ impl UinputInputInjector {
             .with_absolute_axis(&abs_y)?
             .build()?;
 
+        let wheel_keys = virtual_wheel_keys();
         let relative_axes = AttributeSet::from_iter([
             RelativeAxisCode::REL_WHEEL,
             RelativeAxisCode::REL_HWHEEL,
@@ -462,6 +474,7 @@ impl UinputInputInjector {
         ]);
         let wheel = VirtualDevice::builder()?
             .name("MahoRD Virtual Wheel")
+            .with_keys(&wheel_keys)?
             .with_relative_axes(&relative_axes)?
             .build()?;
 
@@ -536,6 +549,80 @@ impl UinputInputInjector {
     /// Hands text to the ordered `wtype` worker; never blocks the input thread.
     fn type_unicode(&mut self, text: &str) {
         self.unicode_worker.submit(text.to_owned());
+    }
+
+    fn inject_ctrl_v(&mut self) -> io::Result<()> {
+        let held_mods: Vec<u16> = self.modifiers.held_keys().to_vec();
+        if !held_mods.is_empty() {
+            let releases: Vec<KeyAction> =
+                held_mods.iter().copied().map(KeyAction::Release).collect();
+            self.emit_modifiers(&releases)?;
+        }
+        let result = (|| -> io::Result<()> {
+            self.keyboard.emit(&[InputEvent::new(
+                EventType::KEY.0,
+                KeyCode::KEY_LEFTCTRL.code(),
+                1,
+            )])?;
+            self.keyboard
+                .emit(&[InputEvent::new(EventType::KEY.0, KeyCode::KEY_V.code(), 1)])?;
+            self.keyboard
+                .emit(&[InputEvent::new(EventType::KEY.0, KeyCode::KEY_V.code(), 0)])?;
+            self.keyboard.emit(&[InputEvent::new(
+                EventType::KEY.0,
+                KeyCode::KEY_LEFTCTRL.code(),
+                0,
+            )])?;
+            Ok(())
+        })();
+        if !held_mods.is_empty() {
+            let presses: Vec<KeyAction> = held_mods.into_iter().map(KeyAction::Press).collect();
+            let _ = self.emit_modifiers(&presses);
+        }
+        result
+    }
+
+    /// Injects bulk UTF-8 Unicode text through a single consistent text-typing
+    /// backend without splitting mixed ASCII + non-ASCII strings across uinput.
+    /// Falls back to clipboard-save -> write -> Ctrl+V -> restore when `wtype`
+    /// or `xdotool` is unavailable or unsupported by the compositor.
+    pub fn inject_unicode_text(&mut self, text: &str) -> io::Result<()> {
+        self.flush_pending_text();
+        self.unicode_worker.wait_idle();
+        self.pending_surrogate = None;
+        let backend = select_unicode_backend(
+            env::var_os("WAYLAND_DISPLAY").as_deref(),
+            env::var_os("DISPLAY").as_deref(),
+        );
+        inject_unicode_text_with(
+            text,
+            |whole| match backend {
+                Some(LinuxUnicodeBackend::WaylandWtype) => inject_wayland_unicode(whole),
+                Some(LinuxUnicodeBackend::X11Xdotool) => {
+                    inject_x11_unicode_for_display(None, whole)
+                }
+                None => Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no WAYLAND_DISPLAY or DISPLAY set for Linux Unicode input",
+                )),
+            },
+            |whole| {
+                let clip_backend = match backend {
+                    Some(LinuxUnicodeBackend::WaylandWtype) => {
+                        crate::clipboard_linux::ClipboardBackend::Wayland
+                    }
+                    Some(LinuxUnicodeBackend::X11Xdotool) => {
+                        crate::clipboard_linux::ClipboardBackend::X11
+                    }
+                    None => {
+                        crate::clipboard_linux::ClipboardBackend::detect().map_err(|error| {
+                            io::Error::new(io::ErrorKind::NotFound, error.to_string())
+                        })?
+                    }
+                };
+                clipboard_paste_fallback(clip_backend, None, whole, || self.inject_ctrl_v())
+            },
+        )
     }
 
     pub fn inject(&mut self, event: &WireInputEvent) -> io::Result<()> {
@@ -665,9 +752,13 @@ impl UinputInputInjector {
                 Ok(())
             }
             InputEventType::ScrollWheel => {
-                let (vertical, vertical_notches) = self.vertical_wheel.convert(-event.scroll_dy);
-                let (horizontal, horizontal_notches) =
-                    self.horizontal_wheel.convert(event.scroll_dx);
+                let discrete = event.is_discrete_wheel();
+                let (vertical, vertical_notches) = self
+                    .vertical_wheel
+                    .convert_for_unit(-event.scroll_dy, discrete);
+                let (horizontal, horizontal_notches) = self
+                    .horizontal_wheel
+                    .convert_for_unit(event.scroll_dx, discrete);
                 let mut events = Vec::with_capacity(4);
                 if vertical_notches != 0 {
                     events.push(InputEvent::new(
@@ -964,8 +1055,19 @@ pub(crate) fn select_unicode_backend(
     }
 }
 
-const WAYLAND_UNICODE_TIMEOUT: Duration = Duration::from_millis(100);
-const X11_UNICODE_TIMEOUT: Duration = Duration::from_millis(250);
+const WAYLAND_UNICODE_TIMEOUT: Duration = Duration::from_millis(500);
+const X11_UNICODE_BASE_TIMEOUT: Duration = Duration::from_millis(500);
+const CLIPBOARD_PASTE_SETTLE: Duration = Duration::from_millis(80);
+
+fn xdotool_type_args(text: &str) -> [&str; 6] {
+    ["type", "--clearmodifiers", "--delay", "12", "--", text]
+}
+
+fn x11_unicode_timeout(text: &str) -> Duration {
+    X11_UNICODE_BASE_TIMEOUT
+        + Duration::from_millis((text.chars().count() as u64).saturating_mul(20))
+            .min(Duration::from_secs(5))
+}
 
 fn run_unicode_command(
     program: &str,
@@ -1045,13 +1147,74 @@ pub(crate) fn inject_x11_unicode_for_display(
         .map(|value| ("DISPLAY", value))
         .into_iter()
         .collect();
+    let args = xdotool_type_args(text);
     run_unicode_command(
         "xdotool",
-        &["type", "--clearmodifiers", "--delay", "0", "--", text],
+        &args,
         &["DISPLAY", "XAUTHORITY"],
         &overrides,
-        X11_UNICODE_TIMEOUT,
+        x11_unicode_timeout(text),
     )
+}
+
+/// Dispatches bulk UTF-8 text whole to `primary`, falling back cleanly to
+/// `paste_fallback` on failure without splitting ASCII from non-ASCII.
+pub(crate) fn inject_unicode_text_with<FPrimary, FPaste>(
+    text: &str,
+    primary: FPrimary,
+    paste_fallback: FPaste,
+) -> io::Result<()>
+where
+    FPrimary: FnOnce(&str) -> io::Result<()>,
+    FPaste: FnOnce(&str) -> io::Result<()>,
+{
+    let sanitized: std::borrow::Cow<'_, str> = if text.contains('\0') {
+        std::borrow::Cow::Owned(text.replace('\0', ""))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    if sanitized.is_empty() {
+        return Ok(());
+    }
+    match primary(&sanitized) {
+        Ok(()) => Ok(()),
+        Err(primary_err) => {
+            tracing::debug!(
+                %primary_err,
+                "primary Linux Unicode text backend failed; trying clipboard paste fallback"
+            );
+            paste_fallback(&sanitized).map_err(|fallback_err| {
+                io::Error::new(
+                    fallback_err.kind(),
+                    format!(
+                        "Unicode text injection failed (primary: {primary_err}; clipboard fallback: {fallback_err})"
+                    ),
+                )
+            })
+        }
+    }
+}
+
+/// Saves current clipboard text (if any), writes `text`, triggers `send_ctrl_v`,
+/// waits briefly for the focused client to read the selection, and restores the
+/// previous clipboard value.
+pub(crate) fn clipboard_paste_fallback(
+    backend: crate::clipboard_linux::ClipboardBackend,
+    x11_display: Option<&OsStr>,
+    text: &str,
+    mut send_ctrl_v: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    let saved = crate::clipboard_linux::read_text_once(backend, x11_display)
+        .ok()
+        .flatten();
+    crate::clipboard_linux::write_text_once(backend, x11_display, text)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let paste_result = send_ctrl_v();
+    thread::sleep(CLIPBOARD_PASTE_SETTLE);
+    if let Some(previous) = saved {
+        let _ = crate::clipboard_linux::write_text_once(backend, x11_display, &previous);
+    }
+    paste_result
 }
 
 fn inject_session_unicode(text: &str) -> io::Result<()> {
@@ -1107,6 +1270,24 @@ impl WheelAccumulator {
         let notches = self.notch_units / 120;
         self.notch_units %= 120;
         (high_res, notches)
+    }
+
+    fn convert_for_unit(&mut self, pixels: f32, discrete: bool) -> (i32, i32) {
+        if !discrete {
+            return self.convert(pixels);
+        }
+        if !pixels.is_finite() || pixels == 0.0 {
+            return (0, 0);
+        }
+        let notches = (pixels / 100.0).round() as i32;
+        let notches = if notches == 0 {
+            pixels.signum() as i32
+        } else {
+            notches
+        };
+        let max_notches = 32767 / 120;
+        let notches = notches.clamp(-max_notches, max_notches);
+        (notches * 120, notches)
     }
 }
 
@@ -1440,5 +1621,64 @@ mod tests {
         assert_eq!(ascii_to_evdev(' '), Some((KeyCode::KEY_SPACE, false)));
         assert_eq!(ascii_to_evdev('\n'), Some((KeyCode::KEY_ENTER, false)));
         assert_eq!(ascii_to_evdev('한'), None);
+    }
+
+    #[test]
+    fn virtual_wheel_registers_pointer_buttons_for_libinput_mouse_classification() {
+        let keys = virtual_wheel_keys();
+        assert!(keys.contains(KeyCode::BTN_LEFT));
+        assert!(keys.contains(KeyCode::BTN_RIGHT));
+        assert!(keys.contains(KeyCode::BTN_MIDDLE));
+    }
+
+    #[test]
+    fn discrete_wheel_emits_full_notch_immediately_while_pixel_accumulates() {
+        let mut wheel = WheelAccumulator::default();
+        assert_eq!(wheel.convert_for_unit(-10.0, true), (-120, -1));
+        assert_eq!(wheel.convert_for_unit(10.0, true), (120, 1));
+        assert_eq!(wheel.convert_for_unit(-120.0, true), (-120, -1));
+        assert_eq!(wheel.convert_for_unit(-200.0, true), (-240, -2));
+        // Pixel mode still uses accumulator and does not jump to a notch on tiny delta.
+        assert_eq!(wheel.convert_for_unit(10.0, false), (12, 0));
+    }
+
+    #[test]
+    fn unicode_text_keeps_mixed_string_intact_uses_delay_12_and_falls_back() {
+        assert_eq!(WAYLAND_UNICODE_TIMEOUT, Duration::from_millis(500));
+        assert_eq!(
+            xdotool_type_args("hi 한글"),
+            ["type", "--clearmodifiers", "--delay", "12", "--", "hi 한글"]
+        );
+
+        // Primary receives entire mixed ASCII + CJK + emoji string without splitting.
+        let mut primary_seen = String::new();
+        let mut fallback_called = false;
+        inject_unicode_text_with(
+            "hello 안녕 🚀",
+            |s| {
+                primary_seen = s.to_owned();
+                Ok(())
+            },
+            |_| {
+                fallback_called = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(primary_seen, "hello 안녕 🚀");
+        assert!(!fallback_called);
+
+        // Primary failure triggers clipboard paste fallback with the full string.
+        let mut fallback_seen = String::new();
+        inject_unicode_text_with(
+            "test 한글",
+            |_| Err(io::Error::new(io::ErrorKind::NotFound, "wtype missing")),
+            |s| {
+                fallback_seen = s.to_owned();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(fallback_seen, "test 한글");
     }
 }

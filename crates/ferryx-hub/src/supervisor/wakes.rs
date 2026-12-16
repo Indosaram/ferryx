@@ -1078,6 +1078,8 @@ impl WakeScheduler {
                 }
                 report.events += 1;
             }
+            // Goal state is part of every project's digest.
+            crate::supervisor::assistant::nudge();
             sqlx::query(
                 "INSERT INTO supervisor_event_cursors(consumer, last_seq, updated_at)
                  VALUES(?,?,?)

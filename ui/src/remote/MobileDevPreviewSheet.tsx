@@ -326,7 +326,7 @@ export function MobileDevPreviewSheet({
             inputMode="numeric"
             value={port}
             onChange={(event) => setPort(event.target.value.replace(/[^0-9]/g, "").slice(0, 5))}
-            className="h-11 w-28 rounded-lg border border-chat-border bg-chat-surface-raised px-3 text-[0.9375rem] text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="h-11 w-28 rounded-lg border border-chat-border bg-chat-surface-raised px-3 text-phone-input text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
           />
           <button
             type="submit"
@@ -343,7 +343,7 @@ export function MobileDevPreviewSheet({
                 key={hint}
                 type="button"
                 onClick={() => setPort(String(hint))}
-                className="flex h-9 items-center rounded-lg border border-chat-border px-3 text-sm hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className="flex min-h-11 items-center rounded-lg border border-chat-border px-3 text-sm hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 {hint}
               </button>

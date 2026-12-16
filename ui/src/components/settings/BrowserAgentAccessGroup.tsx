@@ -11,9 +11,8 @@ import {
   setBrowserAgentSettings,
   type BrowserAgentOverview,
 } from "../../lib/browserAgent";
-import { Button } from "../ui/button";
 import { Switch } from "../ui/switch";
-import { SettingRow, SettingsGroup } from "./primitives";
+import { AlertText, MicroButton, SettingRow, SettingsGroup } from "./primitives";
 import { BrowserMcpRegistrationSection } from "./BrowserMcpRegistrationSection";
 
 /** Settings > Browser > Agent access: paired controllers, their site grants, and revocation. */
@@ -67,17 +66,15 @@ export function BrowserAgentAccessGroup() {
           <div key={controller.id} className="border-t border-border px-3 py-2" data-testid="browser-agent-controller">
             <div className="flex items-center justify-between gap-2">
               <span className="truncate text-[13px] font-medium">{controller.label}</span>
-              <Button
+              <MicroButton
                 type="button"
                 variant="outline"
-                size="sm"
                 disabled={busy}
                 onClick={() => run(() => revokeBrowserAgent(controller.id))}
-                className="h-7 px-2 text-[11px]"
                 aria-label={`Remove ${controller.label}`}
               >
                 Remove
-              </Button>
+              </MicroButton>
             </div>
             {controller.grants.length === 0 ? (
               <p className="mt-1 text-[11px] text-muted-foreground">No sites allowed.</p>
@@ -97,9 +94,9 @@ export function BrowserAgentAccessGroup() {
                     >
                       <span className="min-w-0 break-words" title={grant.origin}>
                         {grant.breadth === "allSites" ? (
-                          <span className="mr-1 rounded bg-amber-500/20 px-1 text-[10px] font-semibold uppercase">All sites</span>
+                          <span className="mr-1 rounded bg-status-warning-container px-1 text-[10px] font-semibold text-status-warning-on">All sites</span>
                         ) : grant.breadth === "domain" ? (
-                          <span className="mr-1 rounded bg-amber-500/20 px-1 text-[10px] font-semibold uppercase">Domain</span>
+                          <span className="mr-1 rounded bg-status-warning-container px-1 text-[10px] font-semibold text-status-warning-on">Domain</span>
                         ) : null}
                         {target}
                         <span className="text-muted-foreground">
@@ -114,17 +111,15 @@ export function BrowserAgentAccessGroup() {
                           </span>
                         ) : null}
                       </span>
-                      <Button
+                      <MicroButton
                         type="button"
                         variant="ghost"
-                        size="sm"
                         disabled={busy}
                         onClick={() => run(() => revokeBrowserAgent(controller.id, grant.origin))}
-                        className="h-6 px-2 text-[11px]"
                         aria-label={`Revoke ${target} for ${controller.label}`}
                       >
                         Revoke access
-                      </Button>
+                      </MicroButton>
                     </li>
                   );
                 })}
@@ -134,9 +129,9 @@ export function BrowserAgentAccessGroup() {
         ))
       )}
       {error ? (
-        <p role="alert" className="px-3 pb-2 text-[11px] text-destructive">
+        <AlertText className="px-3 pb-2">
           {error}
-        </p>
+        </AlertText>
       ) : null}
       <BrowserMcpRegistrationSection />
     </SettingsGroup>

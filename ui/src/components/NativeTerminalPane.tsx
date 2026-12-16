@@ -142,6 +142,14 @@ export interface NativeTerminalPaneProps {
   onBackendSessionUnavailable?: (backendSessionId: string, reason: string, bindingKey?: string | null) => void;
 }
 
+/** Why the daemon stream of the attached session ended (`NativeTerminalStreamEndCause` in surface_host.rs). */
+type NativeTerminalStreamEndCause = "exited" | "daemonDisconnected";
+
+const STREAM_END_LABEL: Record<NativeTerminalStreamEndCause, string> = {
+  exited: "Terminal process exited",
+  daemonDisconnected: "Terminal daemon disconnected",
+};
+
 interface GeometryState {
   bounds: TerminalBounds;
   scaleFactor: number;
@@ -722,6 +730,8 @@ export function NativeTerminalPane({
   const externalInputOwned = useExternalInputOwner();
   const [imeAnchor, setImeAnchor] = useState<ImeAnchor | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The last stream end of the attached session, shown until an attach succeeds again.
+  const [streamEndCause, setStreamEndCause] = useState<NativeTerminalStreamEndCause | null>(null);
   const overflowReportedRef = useRef(false);
   const lastOverflowReportAtRef = useRef(0);
   const lastGateLogAtRef = useRef(0);
@@ -1385,7 +1395,7 @@ export function NativeTerminalPane({
       const frame = requestAnimationFrame(focusInput);
       const timer = window.setTimeout(focusInput, 40);
       if (isTauri()) {
-        sendFocus(true);
+        sendFocus(!externalInputOwned);
       }
 
       const handleWindowFocus = () => {
@@ -3568,6 +3578,7 @@ export function NativeTerminalPane({
           if (quarantinedBindingRef.current?.sessionId === targetSessionId) return;
 
           isAttached = true;
+          setStreamEndCause(null);
           cancelRetry();
           if (capturedAttachTuple) {
             void appendNativeRecoveryEvent({
@@ -3797,8 +3808,11 @@ export function NativeTerminalPane({
     let streamRegistration: Promise<void> | null = null;
     ensureStreamListenerRef.current = () => {
       if (streamRegistration) return streamRegistration;
-      streamRegistration = listen<{ sessionId: string }>("native_terminal_stream_ended", (event) => {
+      streamRegistration = listen<{ sessionId: string; cause: NativeTerminalStreamEndCause }>("native_terminal_stream_ended", (event) => {
       if (!isSubscribed || event.payload.sessionId !== targetSessionId) return;
+      // Shown before the reattach below runs: a killed daemon and an exited shell both end the
+      // stream, and only the cause tells the user which one happened.
+      setStreamEndCause(event.payload.cause);
       streamRecoveryRequested = true;
       if (streamRecoveryPending) return;
       const streamOwner = attachmentOwnerRef.current;
@@ -4448,6 +4462,16 @@ export function NativeTerminalPane({
         ) : null}
       </div>
       {copyMode.active ? <TerminalCopyModeBadge /> : null}
+      {streamEndCause ? (
+        <div
+          role="status"
+          data-testid="native-terminal-stream-ended"
+          data-cause={streamEndCause}
+          className="pointer-events-none absolute bottom-3 left-3 z-50 rounded-md border border-border bg-popover px-2 py-1 text-[11px] text-muted-foreground shadow-sm"
+        >
+          {STREAM_END_LABEL[streamEndCause]}
+        </div>
+      ) : null}
       {error ? (
         <button
           type="button"

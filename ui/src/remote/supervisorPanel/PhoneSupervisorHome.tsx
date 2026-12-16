@@ -98,7 +98,7 @@ const ROW_BUTTON =
   "flex min-h-[54px] w-full min-w-0 items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-chat-row-hover active:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 const INSET_DIVIDER = "relative before:pointer-events-none before:absolute before:left-[52px] before:right-0 before:top-0 before:h-px before:bg-chat-border/50";
 const PLAIN_DIVIDER = "relative before:pointer-events-none before:absolute before:left-4 before:right-0 before:top-0 before:h-px before:bg-chat-border/50";
-const GROUP_HEADING = "flex items-center justify-between px-3.5 text-[12.5px] uppercase tracking-[0.02em] text-chat-foreground-secondary";
+const GROUP_HEADING = "flex items-center justify-between px-3.5 text-phone-label uppercase tracking-[0.02em] text-chat-foreground-secondary";
 const HEADER_ICON = "grid size-11 shrink-0 place-items-center rounded-full text-chat-link transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 /** Subviews slide in from the right; reduced motion shows them at once. */
 const SUBVIEW_ENTER = "animate-in fade-in slide-in-from-right-4 duration-200 motion-reduce:animate-none";
@@ -110,7 +110,7 @@ function SubviewHeader({ title, onBack, action }: { title: string; onBack: () =>
         <button type="button" aria-label="Back to Supervisor" onClick={onBack} className={HEADER_ICON}>
           <ChevronLeft aria-hidden className="size-6" />
         </button>
-        <h1 className="min-w-0 truncate text-[20px] font-bold leading-7 tracking-[-0.015em] text-chat-foreground">{title}</h1>
+        <h1 className="min-w-0 truncate text-xl font-bold leading-7 tracking-[-0.015em] text-chat-foreground">{title}</h1>
       </div>
       {action}
     </header>
@@ -318,12 +318,12 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
         <StatusGlyph state={item.glyph} />
       </span>
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-[16px] leading-[21px] text-chat-foreground">{item.title}</span>
-        <span className="block truncate text-[13.5px] leading-[18px] text-chat-foreground-secondary">{item.detail}</span>
+        <span className="block truncate text-phone-input text-chat-foreground">{item.title}</span>
+        <span className="block truncate text-phone-label text-chat-foreground-secondary">{item.detail}</span>
         {chipLine(chips)}
       </span>
       {item.statusLabel ? (
-        <span className={cn("shrink-0 text-[13.5px] font-medium", item.retrying ? "text-status-working" : "text-status-warning")}>
+        <span className={cn("shrink-0 text-phone-label font-medium", item.retrying ? "text-status-working" : "text-status-warning")}>
           {item.statusLabel}
         </span>
       ) : null}
@@ -336,10 +336,10 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     <button type="button" data-testid={testId} onClick={onOpen} className={cn(ROW_BUTTON, idx > 0 && INSET_DIVIDER)}>
       <span className="grid size-6 shrink-0 place-items-center text-chat-foreground-secondary">{icon}</span>
       <span className="min-w-0 flex-1">
-        <span className="block text-[16.5px] leading-[21px] text-chat-foreground">{label}</span>
-        {detail ? <span className="block truncate text-[13.5px] leading-[18px] text-chat-foreground-secondary">{detail}</span> : null}
+        <span className="block text-phone-input text-chat-foreground">{label}</span>
+        {detail ? <span className="block truncate text-phone-label text-chat-foreground-secondary">{detail}</span> : null}
       </span>
-      <span className="text-[16.5px] tabular-nums text-chat-foreground-secondary">{count}</span>
+      <span className="text-phone-input tabular-nums text-chat-foreground-secondary">{count}</span>
       <ChevronRight aria-hidden className="size-4 shrink-0 text-chat-foreground-tertiary" />
     </button>
   );
@@ -360,7 +360,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
         <div
           data-testid="phone-panel-error"
           role="alert"
-          className="flex flex-col gap-3 rounded-[14px] bg-status-warning-container px-4 py-3 text-sm text-status-warning-on"
+          className="flex flex-col gap-3 rounded-xl bg-status-warning-container px-4 py-3 text-sm text-status-warning-on"
         >
           <p>
             {state.kind === "error" ? state.message : "The supervisor is not available on this computer yet."} You can also
@@ -369,7 +369,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
           <button
             type="button"
             onClick={() => void props.onRefresh()}
-            className="inline-flex min-h-11 items-center justify-center gap-2 self-start rounded-[10px] bg-chat-surface-raised px-4 text-sm font-semibold text-chat-foreground"
+            className="inline-flex min-h-11 items-center justify-center gap-2 self-start rounded-lg bg-chat-surface-raised px-4 text-sm font-semibold text-chat-foreground"
           >
             <RotateCw aria-hidden className="size-4" />
             {SUPERVISOR_COPY.tryAgain}
@@ -392,17 +392,17 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     return (
       <>
         {view.paused ? (
-          <div className="flex items-center gap-3 rounded-[14px] bg-chat-surface-raised px-4 py-3">
+          <div className="flex items-center gap-3 rounded-xl bg-chat-surface-raised px-4 py-3">
             <Pause aria-hidden className="size-5 shrink-0 text-chat-foreground-secondary" />
             <div className="min-w-0 flex-1">
-              <p className="text-[16px] font-semibold text-chat-foreground">{SUPERVISOR_COPY.paused}</p>
+              <p className="text-phone-input font-semibold text-chat-foreground">{SUPERVISOR_COPY.paused}</p>
               <p className="text-sm text-chat-foreground-secondary">{SUPERVISOR_COPY.pausedDetail}</p>
             </div>
             <button
               type="button"
               disabled={controls.pausing}
               onClick={() => void controls.togglePause()}
-              className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-[10px] bg-primary/15 px-3.5 text-sm font-semibold text-chat-link disabled:opacity-50"
+              className="inline-flex min-h-11 shrink-0 items-center justify-center rounded-lg bg-primary/15 px-3.5 text-sm font-semibold text-chat-link disabled:opacity-50"
             >
               Resume
             </button>
@@ -441,7 +441,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                         if (!port || !machineId) return null;
                         if (deniedSecrets.has(activeDecision.promptId)) {
                           return (
-                            <p role="status" data-testid="secret-request-denied" className="px-1 text-[15px] text-chat-foreground-secondary">
+                            <p role="status" data-testid="secret-request-denied" className="px-1 text-phone-body text-chat-foreground-secondary">
                               Denied. Nothing was shared.
                             </p>
                           );
@@ -476,7 +476,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                 >
                   <ChevronLeft aria-hidden className="size-4" />
                 </button>
-                <span role="status" className="min-w-[8rem] text-center text-[13.5px] tabular-nums text-chat-foreground-secondary">
+                <span role="status" className="min-w-[8rem] text-center text-phone-label tabular-nums text-chat-foreground-secondary">
                   {`Question ${clampedDecisionIdx + 1} of ${decisionCount} · swipe for more`}
                 </span>
                 <button
@@ -491,7 +491,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
               </div>
             ) : null}
             {waitingRows.length > 0 ? (
-              <div className="overflow-hidden rounded-[14px] bg-chat-surface-raised">
+              <div className="overflow-hidden rounded-xl bg-chat-surface-raised">
                 <HeldRowList
                   label={SUPERVISOR_COPY.waitingForYou}
                   rows={waitingRows}
@@ -513,8 +513,8 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                       <StatusGlyph state={row.glyph === "failed" ? "failed" : "needs"} />
                     </span>
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[16px] leading-[21px] text-chat-foreground">{row.title}</span>
-                      <span className="block truncate text-[13.5px] leading-[18px] text-chat-foreground-secondary">
+                      <span className="block truncate text-phone-input text-chat-foreground">{row.title}</span>
+                      <span className="block truncate text-phone-label text-chat-foreground-secondary">
                         {[row.hostLabel, row.reason ?? row.why, row.age].filter(Boolean).join(" · ")}
                       </span>
                       {chipLine(chips)}
@@ -530,7 +530,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
         ) : (
           <div className="flex flex-col items-center gap-1.5 rounded-[20px] bg-chat-surface-raised px-5 py-7 text-center">
             <StatusGlyph state="done" className="size-6" />
-            <p className="text-[17px] font-semibold text-chat-foreground">{SUPERVISOR_COPY.nothingNeedsYou}</p>
+            <p className="text-phone-title font-semibold text-chat-foreground">{SUPERVISOR_COPY.nothingNeedsYou}</p>
             <p className="text-sm text-chat-foreground-secondary">{SUPERVISOR_COPY.questionsShowHere}</p>
           </div>
         )}
@@ -541,13 +541,13 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
               <span>{SUPERVISOR_COPY.runningNow}</span>
               <span className="tabular-nums">{runningSessions.length}</span>
             </h2>
-            <div className="overflow-hidden rounded-[14px] bg-chat-surface-raised">
+            <div className="overflow-hidden rounded-xl bg-chat-surface-raised">
               {runningSessions.slice(0, RUNNING_PREVIEW).map(renderSessionRow)}
               {runningSessions.length > RUNNING_PREVIEW ? (
                 <button
                   type="button"
                   onClick={() => goSessions("running")}
-                  className={cn(ROW_BUTTON, PLAIN_DIVIDER, "min-h-11 text-[15px] text-chat-link")}
+                  className={cn(ROW_BUTTON, PLAIN_DIVIDER, "min-h-11 text-phone-body text-chat-link")}
                 >
                   {`See all ${runningSessions.length}`}
                 </button>
@@ -556,7 +556,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
           </section>
         ) : null}
 
-        <nav aria-label="Supervisor sections" className="overflow-hidden rounded-[14px] bg-chat-surface-raised">
+        <nav aria-label="Supervisor sections" className="overflow-hidden rounded-xl bg-chat-surface-raised">
           {navRow("phone-supervisor-open-sessions", <Layers aria-hidden className="size-4" />, SUPERVISOR_COPY.allSessions, allSessions.length, () => goSessions("all"), 0)}
           {navRow(
             "phone-supervisor-open-activity",
@@ -592,7 +592,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
           <span>{label}</span>
           <span className="tabular-nums">{items.length}</span>
         </h2>
-        <div className="overflow-hidden rounded-[14px] bg-chat-surface-raised">{items.map(renderSessionRow)}</div>
+        <div className="overflow-hidden rounded-xl bg-chat-surface-raised">{items.map(renderSessionRow)}</div>
       </section>
     ) : null;
 
@@ -606,7 +606,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
               <>
                 <header className="flex flex-col gap-0.5" data-testid="supervisor-status-line">
                   <div className="flex min-h-11 items-center justify-between gap-2">
-                    <h1 className="min-w-0 truncate pl-1 text-[20px] font-bold leading-7 tracking-[-0.015em] text-chat-foreground">
+                    <h1 className="min-w-0 truncate pl-1 text-xl font-bold leading-7 tracking-[-0.015em] text-chat-foreground">
                       {SUPERVISOR_COPY.title}
                     </h1>
                     <div className="-mr-1 flex shrink-0 items-center gap-0.5">
@@ -647,7 +647,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                       {headerAction}
                     </div>
                   </div>
-                  {subtitle ? <p className="pl-1 text-[13.5px] leading-snug text-chat-foreground-secondary">{subtitle}</p> : null}
+                  {subtitle ? <p className="pl-1 text-phone-label leading-snug text-chat-foreground-secondary">{subtitle}</p> : null}
                 </header>
 
                 {props.lease}
@@ -669,7 +669,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                     ) : undefined
                   }
                 />
-                <div role="tablist" aria-label="Filter sessions" className="grid grid-cols-3 rounded-[9px] bg-chat-surface p-0.5">
+                <div role="tablist" aria-label="Filter sessions" className="grid grid-cols-3 rounded-lg bg-chat-surface p-0.5">
                   {(
                     [
                       ["all", `All · ${allSessions.length}`],
@@ -684,7 +684,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                       aria-selected={sessionFilter === key}
                       onClick={() => setSessionFilter(key)}
                       className={cn(
-                        "min-h-11 rounded-[7px] text-[13px] font-semibold transition-colors",
+                        "min-h-11 rounded-md text-phone-label font-semibold transition-colors",
                         sessionFilter === key ? "bg-chat-surface-raised text-chat-foreground shadow-sm" : "text-chat-foreground-secondary",
                       )}
                     >
@@ -704,7 +704,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                 {view.handling.length > 0 ? (
                   <section aria-label={SUPERVISOR_COPY.inProgress} className="flex flex-col gap-1.5">
                     <h2 className={GROUP_HEADING}>{SUPERVISOR_COPY.inProgress}</h2>
-                    <div className="overflow-hidden rounded-[14px] bg-chat-surface-raised">
+                    <div className="overflow-hidden rounded-xl bg-chat-surface-raised">
                       {view.handling.map((entry, idx) => {
                         const ref = entry.sessionRef;
                         const session = ref ? snapshot?.sessions.find((s) => s.sessionRef === ref) : undefined;
@@ -721,8 +721,8 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                               }}
                               className="min-h-11 min-w-0 flex-1 text-left"
                             >
-                              <span className="block truncate text-[16px] text-chat-foreground">{title}</span>
-                              <span className="block text-[13.5px] text-chat-foreground-secondary">{entry.summary}</span>
+                              <span className="block truncate text-phone-input text-chat-foreground">{title}</span>
+                              <span className="block text-phone-label text-chat-foreground-secondary">{entry.summary}</span>
                             </button>
                             {ref ? <StopControl title={title} onStop={() => actions.stop(ref)} feedback={feedback} touch /> : null}
                           </div>
@@ -734,16 +734,16 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                 <section aria-label="Earlier today" className="flex flex-col gap-1.5">
                   <h2 className={GROUP_HEADING}>Earlier today</h2>
                   {view.log.all.length === 0 ? (
-                    <p className="rounded-[14px] bg-chat-surface-raised px-4 py-4 text-sm text-chat-foreground-secondary">
+                    <p className="rounded-xl bg-chat-surface-raised px-4 py-4 text-sm text-chat-foreground-secondary">
                       {SUPERVISOR_COPY.doneTodayEmpty}
                     </p>
                   ) : (
-                    <ul className="overflow-hidden rounded-[14px] bg-chat-surface-raised">
+                    <ul className="overflow-hidden rounded-xl bg-chat-surface-raised">
                       {view.log.all.map((entry, idx) => (
                         <li key={entry.id} data-testid="action-log-line" className={cn("flex items-start gap-3 px-4 py-3", idx > 0 && PLAIN_DIVIDER)}>
                           <StatusGlyph state="done" className="mt-1" />
                           <div className="min-w-0 flex-1">
-                            <p className="text-[15.5px] leading-snug text-chat-foreground">
+                            <p className="text-phone-body leading-snug text-chat-foreground">
                               {entry.summary}
                               {entry.unverified ? (
                                 <span className="ml-1.5 rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">Unverified</span>

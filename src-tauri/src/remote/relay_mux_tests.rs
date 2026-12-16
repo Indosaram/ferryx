@@ -30,7 +30,7 @@ async fn encrypted_pair() -> (
                 .await
                 .expect("responder")
             {
-                SessionTransport::Attached(secure) => secure,
+                SessionTransport::Attached { secure, .. } => secure,
                 SessionTransport::Plain(_) => panic!("expected encrypted transport"),
             }
         }

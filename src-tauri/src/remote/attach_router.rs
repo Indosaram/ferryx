@@ -13,13 +13,18 @@ use axum::{
 use futures_util::{Sink as _, Stream as _};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::remote::session_transport::{establish_session, serve_secure_gateway, SessionTransport};
+use crate::remote::session_transport::{
+    connect_registered_gateway, establish_session, serve_secure_gateway, AttachPeerRegistry,
+    SessionTransport,
+};
 
 pub type AttachAuthorizer = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
 
 pub struct AttachRouterDeps {
     pub gateway_addr: String,
     pub authorize: AttachAuthorizer,
+    /// Where each attach session's gateway connections are registered with its device key.
+    pub attach_peers: Arc<AttachPeerRegistry>,
 }
 
 pub fn attach_router(deps: Arc<AttachRouterDeps>) -> Router {
@@ -59,15 +64,13 @@ async fn serve_direct_attach(socket: axum::extract::ws::WebSocket, deps: Arc<Att
         },
     )
     .await;
-    if let Ok(SessionTransport::Attached(secure)) = opened {
+    if let Ok(SessionTransport::Attached { secure, device_key }) = opened {
         let gateway_addr = deps.gateway_addr.clone();
+        let registry = Arc::clone(&deps.attach_peers);
         let _ = serve_secure_gateway(secure, move || {
             let gateway_addr = gateway_addr.clone();
-            async move {
-                let gateway = tokio::net::TcpStream::connect(&gateway_addr).await?;
-                gateway.set_nodelay(true)?;
-                Ok(gateway)
-            }
+            let registry = Arc::clone(&registry);
+            async move { connect_registered_gateway(gateway_addr, device_key, &registry).await }
         })
         .await;
     }
@@ -209,6 +212,7 @@ mod tests {
         let deps = Arc::new(AttachRouterDeps {
             gateway_addr: gateway_addr.clone(),
             authorize: Arc::new(move |key| key == client_public),
+            attach_peers: Arc::default(),
         });
         let app = attach_router(deps);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

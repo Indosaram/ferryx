@@ -40,7 +40,10 @@ import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { toIpcError } from "../lib/tauri";
 import { isMacHost } from "../lib/platform";
 import {
+  classifyWheelEvent,
+  domEventModifiersMask,
   formatRdDisplayMode,
+  isCrossOsRemapApplicable,
   mapClientPointToFrame,
   rdMetaRendersSame,
   onRdDisplayRefreshChanged,
@@ -48,6 +51,7 @@ import {
   rdModeForViewport,
   RD_MAX_CLIPBOARD_TEXT_BYTES,
   RD_MAX_UNICODE_TEXT_UNITS,
+  RD_MOD_META,
   RD_QUALITY_PRESETS,
   RD_UNICODE_CHUNK_UNITS,
   RdAudioPlayer,
@@ -58,6 +62,7 @@ import {
   rdButtonMask,
   rdInput,
   rdMouseButton,
+  rdReadLocalClipboard,
   rdRequestKeyframe,
   rdListAudioDevices,
   rdSendClipboard,
@@ -66,6 +71,7 @@ import {
   rdSetAudioDevice,
   rdSetAudioMuted,
   rdSetDisplayMode,
+  rdSetInputCapture,
   rdSetOptions,
   rdSetStreamOptions,
   rdSpecialKey,
@@ -73,15 +79,18 @@ import {
   rdSurfaceDetach,
   rdSurfaceUpdateBounds,
   rdUploadFile,
+  rdWriteLocalClipboard,
+  readRdInputPreferences,
   registerRemoteDesktopShortcutCapture,
   splitUnicodeTextChunks,
-  wheelDeltaPixels,
+  writeRdInputPreference,
   type RdConnectionState,
   type RdAudioDeviceInfo,
   type RdCursorFrame,
   type RdDisplayMode,
   type RdFitMode,
   type RdFrameMessage,
+  type RdImeMode,
   type RdInputEvent,
   type RdLogicalBounds,
   type RdPlayoutMode,
@@ -194,6 +203,8 @@ const VIEWPORT_OPTIONS_DEBOUNCE_MS = 150;
 
 /** Largest remote cursor image turned into a CSS cursor; browsers ignore bigger ones anyway. */
 const MAX_CURSOR_EDGE_PX = 256;
+/** Window after `compositionend` in which WKWebView may re-deliver the terminating keydown. */
+const COMPOSITION_TAIL_WINDOW_MS = 50;
 
 const STATUS_LABEL: Record<RdConnectionState, string> = {
   connecting: "Connecting…",
@@ -380,7 +391,12 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imeProxyRef = useRef<HTMLTextAreaElement | null>(null);
   const imeComposingRef = useRef(false);
-  const lastComposedTextRef = useRef<{ text: string } | null>(null);
+  const imeClearRafRef = useRef<number | null>(null);
+  const lastComposedTextRef = useRef<{ text: string; rawValue: string } | null>(null);
+  const compositionTailCharRef = useRef<string | null>(null);
+  const compositionTailArmedAtRef = useRef(0);
+  const suppressedTailCodeRef = useRef<string | null>(null);
+  const lastPointerClientRef = useRef<{ x: number; y: number } | null>(null);
   const windowFullscreenOwnedRef = useRef(false);
   const isFullscreenRef = useRef(false);
   const nativeFullscreenRef = useRef(false);
@@ -415,6 +431,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   const wireState = session?.wireState ?? (status === "connected" ? "connected" : null);
 
   const [initialPreferences] = useState(readRdPreferences);
+  const [initialInputPrefs] = useState(readRdInputPreferences);
   const [playoutMode, setPlayoutMode] = useState<RdPlayoutMode>(initialPreferences.playoutMode);
   const [scaleMode, setScaleMode] = useState<RdScaleMode>(initialPreferences.scaleMode);
   const [audioMuted, setAudioMuted] = useState<boolean>(initialPreferences.audioMuted);
@@ -451,6 +468,10 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   fitModeRef.current = fitMode;
   const [qualityPreset, setQualityPreset] = useState<RdQualityPresetId>(() => loadRdHostQuality(hostId) ?? "balanced");
   const [captureShortcuts, setCaptureShortcuts] = useState(true);
+  const [remapCmdToCtrl, setRemapCmdToCtrl] = useState<boolean>(initialInputPrefs.remapCmdToCtrl);
+  const [imeMode, setImeMode] = useState<RdImeMode>(initialInputPrefs.imeMode);
+  const [inputFocused, setInputFocused] = useState(false);
+  const [preeditText, setPreeditText] = useState("");
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [nativeFullscreen, setNativeFullscreen] = useState(false);
   const [remoteClipboard, setRemoteClipboard] = useState<string | null>(null);
@@ -850,6 +871,10 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       applyCursorFrame(message);
       return;
     }
+    if (message.kind === "notice") {
+      showNotice(message.level, message.message);
+      return;
+    }
     if (!visibleRef.current) return;
     // Only the newest frame is kept; the rAF pump draws it at most once per display frame.
     pendingFrameRef.current = message;
@@ -1185,6 +1210,35 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     });
   }, [capturingKeys, isInputTargetFocused, showNotice]);
 
+  // Sync the native input capture gate so OS-level monitors yield app shortcuts and apply
+  // cross-OS Cmd ↔ Ctrl remapping while the remote desktop surface holds focus.
+  useEffect(() => {
+    const activeCapture = capturingKeys && inputFocused && rdSessionId !== null;
+    void rdSetInputCapture(
+      activeCapture ? rdSessionId : null,
+      activeCapture,
+      remapCmdToCtrl,
+    ).catch((error: unknown) => {
+      console.warn("Remote desktop input capture sync failed", error);
+    });
+  }, [capturingKeys, inputFocused, rdSessionId, remapCmdToCtrl]);
+
+  useEffect(() => () => {
+    if (imeClearRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(imeClearRafRef.current);
+      imeClearRafRef.current = null;
+    }
+    void rdSetInputCapture(null, false, false).catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (imeMode !== "local") setPreeditText("");
+  }, [imeMode]);
+
+  useEffect(() => {
+    lastPointerClientRef.current = null;
+  }, [rdSessionId, fitMode]);
+
   const send = useCallback((event: RdInputEvent) => {
     remoteDesktopStore.sendInput(hostId, event);
   }, [hostId]);
@@ -1294,7 +1348,15 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     if (inputEnabled) return;
     pendingFrameRef.current = null;
     imeComposingRef.current = false;
+    setPreeditText("");
     lastComposedTextRef.current = null;
+    compositionTailCharRef.current = null;
+    suppressedTailCodeRef.current = null;
+    lastPointerClientRef.current = null;
+    if (imeClearRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(imeClearRafRef.current);
+      imeClearRafRef.current = null;
+    }
     if (imeProxyRef.current) imeProxyRef.current.value = "";
     exitPointerLock();
     releasePointerCapture();
@@ -1349,6 +1411,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     if (!canvas || !size) return false;
     const point = mapClientPointToFrame(clientX, clientY, canvas.getBoundingClientRect(), size.width, size.height, fitMode);
     if (!point) return false;
+    lastPointerClientRef.current = { x: clientX, y: clientY };
     send({ kind: "mouseMove", x: point.x, y: point.y });
     return true;
   }, [fitMode, send]);
@@ -1359,16 +1422,20 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     if (!canvas || !inputEnabled) return;
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
+      if (!pointerLocked) {
+        const last = lastPointerClientRef.current;
+        if (!last || last.x !== event.clientX || last.y !== event.clientY) {
+          sendPointerPosition(event.clientX, event.clientY);
+        }
+      }
       const page = canvas.clientHeight || 800;
-      send({
-        kind: "wheel",
-        dx: wheelDeltaPixels(event.deltaX, event.deltaMode, page) * scrollSensitivity,
-        dy: wheelDeltaPixels(event.deltaY, event.deltaMode, page) * scrollSensitivity,
-      });
+      const { dx, dy, discrete } = classifyWheelEvent(event, page, scrollSensitivity, isMac);
+      if (dx === 0 && dy === 0) return;
+      send({ kind: "wheel", dx, dy, discrete });
     };
     canvas.addEventListener("wheel", onWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", onWheel);
-  }, [inputEnabled, send, scrollSensitivity]);
+  }, [inputEnabled, isMac, pointerLocked, scrollSensitivity, send, sendPointerPosition]);
 
   const measureControls = useCallback(() => {
     const root = rootRef.current;
@@ -1597,25 +1664,75 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       }
       return;
     }
-    if (!inputEnabled || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.key === "Process") return;
-    if (down) lastComposedTextRef.current = null;
-    if (
-      !event.ctrlKey
-      && !event.metaKey
-      && !event.altKey
-      && event.key.length > 0
-      && hasNonAsciiPrintable(event.key)
-    ) {
+    if (!inputEnabled) return;
+
+    if (imeMode === "local") {
+      // Let active IME composition and dead keys pass through without preventDefault() so the
+      // local IME commits cleanly via compositionend.
+      if (
+        imeComposingRef.current
+        || event.nativeEvent.isComposing
+        || event.nativeEvent.keyCode === 229
+        || event.key === "Process"
+        || event.key === "Dead"
+      ) {
+        return;
+      }
       if (down) {
+        lastComposedTextRef.current = null;
+        if (compositionTailCharRef.current !== null) {
+          const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+          if (now - compositionTailArmedAtRef.current > COMPOSITION_TAIL_WINDOW_MS) {
+            compositionTailCharRef.current = null;
+          }
+        }
+        if (compositionTailCharRef.current !== null) {
+          if (
+            !event.nativeEvent.repeat
+            && !event.ctrlKey
+            && !event.altKey
+            && !event.metaKey
+            && event.key.length === 1
+            && event.key === compositionTailCharRef.current
+          ) {
+            // Suppress WKWebView's duplicate post-compositionend keydown so a spurious raw
+            // KeyDown or second UnicodeText is never sent after the committed syllable.
+            compositionTailCharRef.current = null;
+            suppressedTailCodeRef.current = event.nativeEvent.code || null;
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+          }
+          compositionTailCharRef.current = null;
+        }
+      } else if (suppressedTailCodeRef.current && event.nativeEvent.code === suppressedTailCodeRef.current) {
+        suppressedTailCodeRef.current = null;
         event.preventDefault();
         event.stopPropagation();
-        sendUnicodeChunks(event.key);
         return;
       }
-      if (!event.nativeEvent.code || !pressedKeysRef.current.has(event.nativeEvent.code)) {
-        return;
+      if (
+        !event.ctrlKey
+        && !event.metaKey
+        && !event.altKey
+        && event.key.length > 0
+        && hasNonAsciiPrintable(event.key)
+      ) {
+        if (down) {
+          event.preventDefault();
+          event.stopPropagation();
+          sendUnicodeChunks(event.key);
+          return;
+        }
+        if (!event.nativeEvent.code || !pressedKeysRef.current.has(event.nativeEvent.code)) {
+          return;
+        }
       }
+    } else if (down) {
+      lastComposedTextRef.current = null;
+      compositionTailCharRef.current = null;
     }
+
     if (!event.nativeEvent.code) return;
     event.preventDefault();
     event.stopPropagation();
@@ -1628,42 +1745,74 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       }
       return;
     }
+    const modifiers = domEventModifiersMask(event);
     if (down) {
       if (event.nativeEvent.repeat && pressedKeysRef.current.has(code)) {
-        send({ kind: "key", code, down: true });
+        send({ kind: "key", code, down: true, modifiers });
         return;
       }
       pressedKeysRef.current.add(code);
     } else {
       pressedKeysRef.current.delete(code);
     }
-    send({ kind: "key", code, down });
+    send({ kind: "key", code, down, modifiers });
     // macOS WebKit fires no keyup for keys released while Command is held, so
     // the host would keep them pressed after Cmd+C and friends. Lifting Command
     // releases whatever is still down.
     if (!down && (code === "MetaLeft" || code === "MetaRight") && isMacHost()) {
+      const releaseMods = modifiers & ~RD_MOD_META;
       for (const held of pressedKeysRef.current) {
         if (held === "MetaLeft" || held === "MetaRight") continue;
         pressedKeysRef.current.delete(held);
-        send({ kind: "key", code: held, down: false });
+        send({ kind: "key", code: held, down: false, modifiers: releaseMods });
       }
     }
   };
 
   const handleCompositionStart = () => {
+    if (imeClearRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(imeClearRafRef.current);
+      imeClearRafRef.current = null;
+    }
     imeComposingRef.current = true;
     lastComposedTextRef.current = null;
+    compositionTailCharRef.current = null;
+    suppressedTailCodeRef.current = null;
+  };
+
+  const handleCompositionUpdate = (event: CompositionEvent<HTMLElement>) => {
+    if (imeMode !== "local" || !inputEnabled) return;
+    setPreeditText(event.data ?? "");
   };
 
   const handleCompositionEnd = (event: CompositionEvent<HTMLElement>) => {
     imeComposingRef.current = false;
-    const rawValue = event.currentTarget instanceof HTMLTextAreaElement ? event.currentTarget.value : "";
+    setPreeditText("");
+    const target = event.currentTarget instanceof HTMLTextAreaElement ? event.currentTarget : null;
+    const rawValue = target ? target.value : "";
     const text = event.data || rawValue;
-    if (event.currentTarget instanceof HTMLTextAreaElement) event.currentTarget.value = "";
-    if (!inputEnabled || !text) return;
+    // Defer clearing the IME proxy textarea to the next animation frame (and skip if a new
+    // composition already started) so consecutive Korean 2-bulsik syllables survive on WKWebView/WebView2.
+    if (target) {
+      if (imeClearRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(imeClearRafRef.current);
+        imeClearRafRef.current = null;
+      }
+      if (typeof requestAnimationFrame === "function") {
+        imeClearRafRef.current = requestAnimationFrame(() => {
+          imeClearRafRef.current = null;
+          if (!imeComposingRef.current && imeProxyRef.current) {
+            imeProxyRef.current.value = "";
+          }
+        });
+      }
+    }
+    if (imeMode !== "local" || !inputEnabled || !text) return;
     // Keep the last committed payload until the trailing change/input event (even in a later
     // task on WKWebView), next keydown, compositionstart, paste, or blur consumes/clears it.
-    lastComposedTextRef.current = { text };
+    lastComposedTextRef.current = { text, rawValue };
+    compositionTailCharRef.current = text.length > 0 ? text.slice(-1) : null;
+    compositionTailArmedAtRef.current = typeof performance !== "undefined" ? performance.now() : Date.now();
     sendUnicodeChunks(text);
   };
 
@@ -1673,30 +1822,39 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     if (items && Array.from(items).some((item) => item.type.startsWith("image/"))) {
       return;
     }
-    const text = event.clipboardData?.getData("text/plain") ?? "";
-    if (!text) return;
     event.preventDefault();
     event.stopPropagation();
-    if (!inputEnabled) return;
-    if (text.length > RD_MAX_UNICODE_TEXT_UNITS) {
-      showNotice("error", `Text input exceeds the ${RD_MAX_UNICODE_TEXT_UNITS} UTF-16 code unit limit.`);
-      return;
-    }
-    sendUnicodeChunks(text);
+    if (!inputEnabled || !clipboardAllowed) return;
+    const sid = sessionIdRef.current;
+    const text = event.clipboardData?.getData("text/plain") ?? "";
+    if (!sid || !text) return;
+    // Sync clipboard text over the clipboard channel rather than typing it character-by-character.
+    void rdSendClipboard(sid, text).catch((error: unknown) => {
+      showNotice("error", rdErrorMessage(toIpcError(error)));
+    });
   };
 
   const handleImeProxyChange = (event: ChangeEvent<HTMLTextAreaElement>) => {
     if (imeComposingRef.current || ("isComposing" in event.nativeEvent && Boolean(event.nativeEvent.isComposing))) {
       return;
     }
+    if (imeClearRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(imeClearRafRef.current);
+      imeClearRafRef.current = null;
+    }
     const text = event.currentTarget.value;
     event.currentTarget.value = "";
-    if (!inputEnabled || !text) return;
-    if (lastComposedTextRef.current?.text === text) {
+    if (imeMode !== "local" || !inputEnabled || !text) return;
+    if (
+      lastComposedTextRef.current
+      && (text === lastComposedTextRef.current.text
+        || (lastComposedTextRef.current.rawValue.length > 0 && text === lastComposedTextRef.current.rawValue))
+    ) {
       lastComposedTextRef.current = null;
       return;
     }
     lastComposedTextRef.current = null;
+    compositionTailCharRef.current = null;
     sendUnicodeChunks(text);
   };
 
@@ -1704,8 +1862,16 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     if (event.relatedTarget === canvasRef.current || event.relatedTarget === imeProxyRef.current) {
       return;
     }
+    setInputFocused(false);
     imeComposingRef.current = false;
+    setPreeditText("");
     lastComposedTextRef.current = null;
+    compositionTailCharRef.current = null;
+    suppressedTailCodeRef.current = null;
+    if (imeClearRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(imeClearRafRef.current);
+      imeClearRafRef.current = null;
+    }
     if (imeProxyRef.current) imeProxyRef.current.value = "";
     releasePressedKeys();
   };
@@ -1845,11 +2011,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   };
 
   const handleSendLocalClipboard = () => {
-    if (!navigator.clipboard?.readText) {
-      showNotice("error", "Local clipboard read is unavailable; paste text below.");
-      return;
-    }
-    void navigator.clipboard.readText().then(
+    void rdReadLocalClipboard().then(
       (text) => {
         if (!text) {
           showNotice("info", "Local clipboard is empty");
@@ -1863,11 +2025,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
 
   const handleCopyRemoteClipboard = () => {
     if (!remoteClipboard) return;
-    if (!navigator.clipboard?.writeText) {
-      showNotice("error", "Local clipboard write is unavailable.");
-      return;
-    }
-    void navigator.clipboard.writeText(remoteClipboard).then(
+    void rdWriteLocalClipboard(remoteClipboard).then(
       () => {
         setHasUnreadClipboard(false);
         showNotice("info", "Copied remote clipboard");
@@ -2164,6 +2322,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       data-rd-interactive={paneInteractive ? "true" : "false"}
       data-rd-surface-visible={surfaceVisible ? "true" : "false"}
       data-native-terminal-input-owner={inputOwner ? "true" : "false"}
+      data-native-terminal-wheel-owner={isFullscreen && !nativeFullscreen && inputOwner ? "true" : "false"}
       data-rd-pointer-locked={pointerLocked ? "true" : "false"}
       data-rd-cursor={remoteCursor}
       onDragEnter={handlePaneDragEnter}
@@ -2477,6 +2636,48 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                     >
                       <span>Capture app shortcuts</span>
                       {captureShortcuts ? <Check className="size-3.5 text-status-success" aria-hidden /> : null}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="rd-remap-cmd-ctrl-toggle"
+                      aria-pressed={remapCmdToCtrl}
+                      className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      onClick={() => {
+                        setRemapCmdToCtrl((cur) => {
+                          const next = !cur;
+                          writeRdInputPreference("remapCmdToCtrl", next);
+                          return next;
+                        });
+                      }}
+                    >
+                      <span className="flex flex-col">
+                        <span>Remap Cmd ↔ Ctrl</span>
+                        {isCrossOsRemapApplicable(isMacHost(), meta?.hostOs) ? (
+                          <span data-testid="rd-remap-active-hint" className="text-[10.5px] text-muted-foreground">
+                            {remapCmdToCtrl ? "Active for cross-OS host" : "Off for cross-OS host"}
+                          </span>
+                        ) : null}
+                      </span>
+                      {remapCmdToCtrl ? <Check className="size-3.5 shrink-0 text-status-success" aria-hidden /> : null}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="rd-ime-mode-toggle"
+                      className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      onClick={() => {
+                        setImeMode((cur) => {
+                          const next: RdImeMode = cur === "local" ? "remote" : "local";
+                          writeRdInputPreference("imeMode", next);
+                          return next;
+                        });
+                      }}
+                    >
+                      <span className="flex flex-col">
+                        <span>IME mode</span>
+                        <span data-testid="rd-ime-mode-label" className="text-[10.5px] text-muted-foreground">
+                          {imeMode === "local" ? "Local IME (Unicode)" : "Remote IME (Raw keys)"}
+                        </span>
+                      </span>
                     </button>
                     <div className="my-1.5 h-px bg-border/60" />
                     <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/80">
@@ -2943,7 +3144,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                                     type="button"
                                     className="shrink-0 font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                                     onClick={() => {
-                                      void navigator.clipboard?.writeText(item.path).then(
+                                      void rdWriteLocalClipboard(item.path).then(
                                         () => showNotice("info", "Copied file path"),
                                         () => undefined,
                                       );
@@ -3176,9 +3377,11 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
           onKeyDown={(event) => handleKey(event, true)}
           onKeyUp={(event) => handleKey(event, false)}
           onCompositionStart={handleCompositionStart}
+          onCompositionUpdate={handleCompositionUpdate}
           onCompositionEnd={handleCompositionEnd}
           onChange={handleImeProxyChange}
           onPaste={handleImeProxyPaste}
+          onFocus={() => setInputFocused(true)}
           onBlur={handleInputBlur}
         />
         <canvas
@@ -3210,10 +3413,20 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
           onKeyDown={(event) => handleKey(event, true)}
           onKeyUp={(event) => handleKey(event, false)}
           onCompositionStart={handleCompositionStart}
+          onCompositionUpdate={handleCompositionUpdate}
           onCompositionEnd={handleCompositionEnd}
-          onFocus={() => { if (inputEnabled && !pointerLocked) focusRemoteInput(); }}
+          onFocus={() => { setInputFocused(true); if (inputEnabled && !pointerLocked) focusRemoteInput(); }}
           onBlur={handleInputBlur}
         />
+        {preeditText.length > 0 ? (
+          <div
+            data-testid="rd-ime-preedit"
+            aria-live="polite"
+            className="pointer-events-none absolute bottom-4 left-1/2 z-30 -translate-x-1/2 rounded-md border border-border bg-popover/95 px-2.5 py-1 text-[13px] font-medium text-popover-foreground shadow-elevation-3 backdrop-blur-sm"
+          >
+            {preeditText}
+          </div>
+        ) : null}
         {fileDragActive ? (
           <div
             data-testid="rd-file-drop-overlay"

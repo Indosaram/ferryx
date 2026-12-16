@@ -1459,6 +1459,11 @@ impl AuthManager {
             .is_some_and(|meta| token_in_rotation_window(meta.issued_at, now))
     }
 
+    /// Cheap in-memory check: is this a device token this manager issued and still holds?
+    pub fn token_is_known(&self, token: &str) -> bool {
+        self.tokens.read().contains_key(token)
+    }
+
     /// Cheap in-memory check: has this known token reached its absolute lifetime?
     pub fn token_is_expired(&self, token: &str) -> bool {
         let now = self.now();

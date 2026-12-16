@@ -3,6 +3,7 @@ import { Plus, Trash2 } from "lucide-react";
 
 import { Button } from "../../ui/button";
 import { Input } from "../../ui/input";
+import { AlertText, MicroButton } from "../primitives";
 import {
   addVaultSecret,
   deleteVaultSecret,
@@ -163,16 +164,15 @@ export function VaultSecretsSection() {
         </label>
       </div>
       <div className="flex justify-end">
-        <Button
+        <MicroButton
           type="button"
-          size="sm"
           onClick={submit}
           disabled={busy || !title.trim() || !draftSecret}
           data-testid="vault-secret-add"
-          className="h-7 px-3 text-[11px]"
+          className="px-3"
         >
           <Plus className="size-3" /> {busy ? "Saving..." : "Add secret"}
-        </Button>
+        </MicroButton>
       </div>
 
       <div className="divide-y divide-border/40 border-t border-border">
@@ -207,9 +207,9 @@ export function VaultSecretsSection() {
       </div>
 
       {error ? (
-        <p role="alert" className="text-[11px] text-destructive">
+        <AlertText>
           {error}
-        </p>
+        </AlertText>
       ) : null}
     </div>
   );

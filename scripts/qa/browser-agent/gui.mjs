@@ -30,6 +30,12 @@ import { connectMahord } from '../daemon-lifetime/lib/mahord.mjs';
 export const CARD_FILLS = Object.freeze([
   Object.freeze({ name: 'dark', r: 0x2e, g: 0x32, b: 0x3b, maxTolerance: 12 }),
   Object.freeze({ name: 'dark-settings', r: 0x33, g: 0x33, b: 0x33, maxTolerance: 10 }),
+  // Windows DWM dims the desktop behind a system dialog (~55% brightness), shifting `#2e323b` to
+  // `#1a1c1f` while leaving the card unobstructed and clickable; restrict to win32 so dark chrome
+  // on macOS/Linux (`#1a1c1f`) is never mistaken for a dimmed card.
+  ...(process.platform === 'win32'
+    ? [Object.freeze({ name: 'dark-dimmed', r: 0x1a, g: 0x1c, b: 0x1f, maxTolerance: 4 })]
+    : []),
   Object.freeze({ name: 'light', r: 0xff, g: 0xff, b: 0xff, maxTolerance: 4 }),
 ]);
 /** The shipping dark popover; kept as the default fill for callers that know their theme. */
@@ -327,8 +333,21 @@ export function looksLikeActionRow(buttons, box) {
   if (allowH <= 0 || denyH <= 0) return false;
   if (Math.min(allowH, denyH) / Math.max(allowH, denyH) < 0.5) return false;
   if (allowH < Math.max(10, Math.round((box.height ?? 0) * 0.12))) return false;
+  // Both buttons sit on the same `flex items-center justify-end` row, so their vertical centres align.
+  const allowY = allow.y ?? Math.round((allow.top + allow.bottom) / 2);
+  const denyY = deny.y ?? Math.round((deny.top + deny.bottom) / 2);
+  if (Math.abs(allowY - denyY) > Math.max(allowH, denyH) * 0.6) return false;
+  // Two buttons in `justify-end` are compact controls (measured 8-20% of card width across Linux,
+  // macOS and Windows), never a 40-70% wide dark-chrome pane behind the card.
+  const allowW = (allow.right ?? 0) - (allow.left ?? 0) + 1;
+  const denyW = (deny.right ?? 0) - (deny.left ?? 0) + 1;
+  const boxW = box.width ?? 0;
+  if (boxW > 0 && allow.right != null && deny.right != null) {
+    if (allowW <= 0 || denyW <= 0) return false;
+    if (allowW > boxW * 0.35 || denyW > boxW * 0.35) return false;
+  }
   const gap = allow.left - deny.right;
-  return gap >= 0 && gap <= Math.max(64, Math.round((box.width ?? 0) * 0.1));
+  return gap >= 0 && gap <= Math.max(64, Math.round(boxW * 0.1));
 }
 
 /**
@@ -344,12 +363,14 @@ function trimToPanel(image, box, color, tolerance) {
   const span = box.right - box.left + 1;
   // A row of a real panel is mostly fill: its text is thin relative to the panel, so counting filled
   // pixels (not the longest unbroken run) keeps every text and button row, while the gap between the
-  // card and a page element below it is empty and ends the panel there. The description row of the
-  // tall `browser.screenshot` card is the sparsest at ~42% fill and the seam between panels is ~0%,
-  // so a quarter of the span separates them with room on both sides.
-  const need = Math.max(40, Math.round(span * 0.25));
+  // card and a page element below it is empty and ends the panel there. ClearType + H.264 4:2:0
+  // chroma subsampling on Windows can dip a single 1 px text row to ~21% fill while the seam between
+  // separate panels is ~0% across multiple rows, so 15% and two consecutive sparse rows keeps text
+  // intact and still splits separate panels cleanly.
+  const need = Math.max(24, Math.round(span * 0.15));
   const rows = [];
   let ended = false;
+  let sparseRun = 0;
   for (let y = box.top; y <= box.bottom; y += 1) {
     let total = 0;
     for (let x = box.left; x <= box.right; x += 1) {
@@ -357,9 +378,11 @@ function trimToPanel(image, box, color, tolerance) {
     }
     if (total >= need) {
       if (ended) break;
+      sparseRun = 0;
       rows.push(y);
     } else if (rows.length > 0) {
-      ended = true;
+      sparseRun += 1;
+      if (sparseRun >= 2) ended = true;
     }
   }
   if (rows.length < 2) return null;
@@ -425,6 +448,10 @@ export function locateConsentCard(image, { tolerance = 6, within = null, fills =
       // A card's height scales with its content: the pairing card measured 298 px at that same
       // 236% scale, so the earlier 400 px cap also failed on the tall `originGrant` card.
       if (box.height < 60 || box.height > 1000) continue;
+      // A real consent card is a solid popover rectangle (measured 28-77% of rows carry a full
+      // card-width fill run); a sparse 13-16 row band inside a taller background chrome region is
+      // never a card.
+      if (box.rows < Math.max(20, Math.round(box.height * 0.25))) continue;
       // A card is a wide, short box; a tall narrow panel is a sidebar popover.
       if (box.width < box.height) continue;
       // A card always carries its action row. A white page or a blank panel is a solid box of the
@@ -874,17 +901,115 @@ export function readBrowserToken(runtimeRoot) {
  * window moves between runs, and a stale rectangle would point the card search at the wrong pixels.
  * Returns null when the compositor cannot report it (the search then covers the whole frame).
  */
-export async function liveWindowRect({ env = process.env, deadlineMs = 10_000, intervalMs = 250 } = {}) {
+async function liveWindowRectWindows(pid) {
+  const targetPid = Number.isFinite(Number(pid)) && Number(pid) > 0 ? Math.floor(Number(pid)) : 0;
+  const script = [
+    'Add-Type @"',
+    'using System; using System.Text; using System.Runtime.InteropServices;',
+    'public class WinRectProbe {',
+    '  public delegate bool P(IntPtr h, IntPtr l);',
+    '  [StructLayout(LayoutKind.Sequential)] public struct R { public int L,T,Ri,B; }',
+    '  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();',
+    '  [DllImport("user32.dll")] public static extern bool EnumWindows(P p, IntPtr l);',
+    '  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);',
+    '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);',
+    '  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);',
+    '  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);',
+    '  public static string Find(uint wantPid) {',
+    '    SetProcessDPIAware();',
+    '    string fallback = null;',
+    '    string exact = null;',
+    '    EnumWindows((h, l) => {',
+    '      if (!IsWindowVisible(h)) return true;',
+    '      uint p; GetWindowThreadProcessId(h, out p);',
+    '      R r; if (!GetWindowRect(h, out r)) return true;',
+    '      int w = r.Ri - r.L, hh = r.B - r.T;',
+    '      if (w < 200 || hh < 150) return true;',
+    '      var sb = new StringBuilder(128); GetWindowText(h, sb, 128);',
+    '      var title = sb.ToString();',
+    '      var json = "{\\"left\\":" + r.L + ",\\"top\\":" + r.T + ",\\"right\\":" + r.Ri + ",\\"bottom\\":" + r.B + ",\\"width\\":" + w + ",\\"height\\":" + hh + "}";',
+    '      if (wantPid > 0 && p == wantPid) { exact = json; return false; }',
+    '      if (fallback == null && title.IndexOf("Ferryx", StringComparison.OrdinalIgnoreCase) >= 0) fallback = json;',
+    '      return true;',
+    '    }, IntPtr.Zero);',
+    '    return exact ?? fallback ?? "";',
+    '  }',
+    '}',
+    '"@',
+    `[WinRectProbe]::Find(${targetPid})`,
+  ].join('\n');
+  const child = Bun.spawn(['powershell', '-NoProfile', '-NonInteractive', '-Command', script], { stdout: 'pipe', stderr: 'ignore' });
+  const [out] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+  const line = out.trim().split(/\r?\n/).find((l) => l.startsWith('{'));
+  if (!line) return null;
+  const r = JSON.parse(line);
+  return Number.isFinite(r.left) && r.width > 0 && r.height > 0 ? r : null;
+}
+
+async function liveWindowRectDarwin(pid) {
+  const targetPid = Number.isFinite(Number(pid)) && Number(pid) > 0 ? Math.floor(Number(pid)) : 0;
+  const script = [
+    "ObjC.import('AppKit');",
+    "ObjC.import('CoreGraphics');",
+    `const wantPid = ${targetPid};`,
+    'if (wantPid > 0) {',
+    '  const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(wantPid);',
+    '  if (app && !app.isNil()) {',
+    '    const url = app.bundleURL;',
+    '    if (url && !url.isNil()) {',
+    '      try { $.NSWorkspace.sharedWorkspace.openURL(url); } catch (e) {}',
+    '    }',
+    '    try { app.activateWithOptions(3); } catch (e) {}',
+    '  }',
+    '}',
+    'const arr = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1 | 16, 0))) || [];',
+    'let rect = null;',
+    'for (const w of arr) {',
+    '  if (w.kCGWindowLayer !== 0) continue;',
+    '  const b = w.kCGWindowBounds || {};',
+    '  const width = Math.round(Number(b.Width || 0));',
+    '  const height = Math.round(Number(b.Height || 0));',
+    '  if (width < 200 || height < 150) continue;',
+    '  const wPid = Number(w.kCGWindowOwnerPID || 0);',
+    '  const owner = String(w.kCGWindowOwnerName || "");',
+    '  const match = wantPid > 0 ? wPid === wantPid : /ferryx/i.test(owner);',
+    '  if (!match) continue;',
+    '  const left = Math.round(Number(b.X || 0));',
+    '  const top = Math.round(Number(b.Y || 0));',
+    '  rect = { left, top, right: left + width, bottom: top + height, width, height };',
+    '  break;',
+    '}',
+    'JSON.stringify(rect);',
+  ].join('\n');
+  const child = Bun.spawn(['osascript', '-l', 'JavaScript', '-e', script], { stdout: 'pipe', stderr: 'ignore' });
+  const [out] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+  const line = out.trim().split(/\r?\n/).find((l) => l.startsWith('{'));
+  if (!line) return null;
+  const r = JSON.parse(line);
+  return Number.isFinite(r.left) && r.width > 0 && r.height > 0 ? r : null;
+}
+
+export async function liveWindowRect({ env = process.env, deadlineMs = 10_000, intervalMs = 250, pid = null } = {}) {
   const started = Date.now();
   for (;;) {
     try {
-      const child = Bun.spawn(['hyprctl', 'clients', '-j'], { env, stdout: 'pipe', stderr: 'ignore' });
-      const [out] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-      const clients = JSON.parse(out);
-      const mine = (Array.isArray(clients) ? clients : []).find((c) => typeof c?.class === 'string' && /ferryx/i.test(c.class) && c?.mapped === true);
-      const rect = mine ? windowRect([mine], mine.pid) : null;
-      if (rect) return rect;
-    } catch { /* not a Hyprland host, or the compositor is not up yet */ }
+      if (process.platform === 'win32') {
+        const rect = await liveWindowRectWindows(pid);
+        if (rect) return rect;
+      } else if (process.platform === 'darwin') {
+        const rect = await liveWindowRectDarwin(pid);
+        if (rect) return rect;
+      } else {
+        const child = Bun.spawn(['hyprctl', 'clients', '-j'], { env, stdout: 'pipe', stderr: 'ignore' });
+        const [out] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+        const clients = JSON.parse(out);
+        const list = Array.isArray(clients) ? clients : [];
+        const mine = (pid ? list.find((c) => Number(c?.pid) === Number(pid) && c?.mapped === true) : null)
+          ?? list.find((c) => typeof c?.class === 'string' && /ferryx/i.test(c.class) && c?.mapped === true);
+        const rect = mine ? windowRect([mine], mine.pid) : null;
+        if (rect) return rect;
+      }
+    } catch { /* not a Hyprland/Windows/macOS host, or the compositor is not up yet */ }
     if (Date.now() - started >= deadlineMs) return null;
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }

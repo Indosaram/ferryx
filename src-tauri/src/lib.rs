@@ -472,6 +472,15 @@ fn install_app_menu_event_handler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) 
         }
         if event_id == "window.close" {
             if let Some(window) = window_registry::focused_window(app) {
+                // A remote desktop pane capturing shortcuts sends Cmd+W to the remote host, so the
+                // menu accelerator must not close the local window under it.
+                #[cfg(feature = "remote-desktop")]
+                if app
+                    .try_state::<crate::ipc::remote_desktop::RemoteDesktopState>()
+                    .is_some_and(|rd_state| rd_state.is_window_capturing(window.label()))
+                {
+                    return;
+                }
                 let _ = window.close();
             }
         }
@@ -1107,16 +1116,47 @@ fn macos_window_session_at<R: tauri::Runtime>(
     })
 }
 
+#[cfg(all(feature = "desktop", feature = "remote-desktop", target_os = "macos"))]
+fn macos_flags_to_rd_modifiers(flags: objc2_app_kit::NSEventModifierFlags) -> u16 {
+    use objc2_app_kit::NSEventModifierFlags as Flags;
+    let mut bits: u16 = 0;
+    if flags.contains(Flags::Shift) {
+        bits |= 1 << 0;
+    }
+    if flags.contains(Flags::Control) {
+        bits |= 1 << 1;
+    }
+    if flags.contains(Flags::Option) {
+        bits |= 1 << 2;
+    }
+    if flags.contains(Flags::Command) {
+        bits |= 1 << 3;
+    }
+    if flags.contains(Flags::CapsLock) {
+        bits |= 1 << 4;
+    }
+    bits
+}
+
 #[cfg(feature = "desktop")]
 #[cfg(target_os = "macos")]
 fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
     use block2::RcBlock;
-    use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
+    use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSEventType};
     use std::cell::Cell;
     use std::ptr::{self, NonNull};
 
     let app_handle = app.handle().clone();
     let browser_manager = app.state::<Arc<browser::BrowserManager>>().inner().clone();
+    #[cfg(feature = "remote-desktop")]
+    let rd_state = app
+        .state::<ipc::remote_desktop::RemoteDesktopState>()
+        .inner()
+        .clone();
+    #[cfg(feature = "remote-desktop")]
+    let captured_cmd_keys = std::cell::RefCell::new(std::collections::HashSet::<u16>::new());
+    #[cfg(feature = "remote-desktop")]
+    let rd_prev_cmd_ctrl = Cell::new((false, false));
     #[cfg(feature = "native-terminal")]
     let surface_host = app
         .state::<NativeTerminalSurfaceHostState>()
@@ -1134,6 +1174,76 @@ fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::R
         let event = unsafe { event_ptr.as_ref() };
         let event_type = event.r#type();
         let flags = event.modifierFlags();
+        let key_code = event.keyCode();
+
+        // Remote desktop shortcut capture intercepts Command/Control chords before AppKit
+        // menus, Ferryx monitor_action, and native terminal copy/paste handlers.
+        #[cfg(feature = "remote-desktop")]
+        {
+            let capturing_window = macos_app_window_by_number(&app_handle, event.windowNumber())
+                .filter(|window| rd_state.is_window_capturing(window.label()));
+            if let Some(window) = capturing_window {
+                // Preserve local Korean/CJK IME composition untouched.
+                if macos_first_responder_has_marked_text(event) {
+                    return event_ptr.as_ptr();
+                }
+                let label = window.label();
+                let mod_bits = macos_flags_to_rd_modifiers(flags);
+                let cmd_down = flags.contains(NSEventModifierFlags::Command);
+                let ctrl_down = flags.contains(NSEventModifierFlags::Control);
+                match event_type {
+                    NSEventType::FlagsChanged => {
+                        let (prev_cmd, prev_ctrl) = rd_prev_cmd_ctrl.get();
+                        rd_prev_cmd_ctrl.set((cmd_down, ctrl_down));
+                        // macOS omits KeyUp for keys pressed under Command; release any
+                        // captured keys when Command or Control transitions down -> up.
+                        if (prev_cmd && !cmd_down) || (prev_ctrl && !ctrl_down) {
+                            let stuck: Vec<u16> = captured_cmd_keys.borrow_mut().drain().collect();
+                            for stuck_code in stuck {
+                                let _ = rd_state
+                                    .handle_macos_captured_key(label, stuck_code, false, mod_bits);
+                            }
+                        }
+                        return event_ptr.as_ptr();
+                    }
+                    NSEventType::KeyUp => {
+                        if captured_cmd_keys.borrow_mut().remove(&key_code) {
+                            let _ = rd_state
+                                .handle_macos_captured_key(label, key_code, false, mod_bits);
+                            return ptr::null_mut();
+                        }
+                        return event_ptr.as_ptr();
+                    }
+                    NSEventType::KeyDown => {
+                        rd_prev_cmd_ctrl.set((cmd_down, ctrl_down));
+                        // Keep local stats overlay toggle (Cmd/Ctrl+Opt+Shift+I) local.
+                        const ANSI_KEY_CODE_I: u16 = 34;
+                        if key_code == ANSI_KEY_CODE_I
+                            && (cmd_down || ctrl_down)
+                            && flags.contains(NSEventModifierFlags::Option)
+                            && flags.contains(NSEventModifierFlags::Shift)
+                        {
+                            return event_ptr.as_ptr();
+                        }
+                        if cmd_down || ctrl_down {
+                            if rd_state.handle_macos_captured_key(label, key_code, true, mod_bits) {
+                                captured_cmd_keys.borrow_mut().insert(key_code);
+                                return ptr::null_mut();
+                            }
+                            return event_ptr.as_ptr();
+                        }
+                        // Plain typing, Option dead keys/accents, arrows, F-keys go straight
+                        // to WKWebView, bypassing Ferryx monitor_action and terminal steals.
+                        return event_ptr.as_ptr();
+                    }
+                    _ => return event_ptr.as_ptr(),
+                }
+            } else if !captured_cmd_keys.borrow().is_empty() {
+                captured_cmd_keys.borrow_mut().clear();
+                rd_prev_cmd_ctrl.set((false, false));
+            }
+        }
+
         let trace_chord = shortcut_debug
             && event_type == NSEventType::KeyDown
             && flags.intersects(
@@ -1162,7 +1272,6 @@ fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::R
             None
         };
         let chars_str = chars.as_deref().map(|s| s.to_string());
-        let key_code = event.keyCode();
         // Releasing Control while a guest owns focus commits the Maho tab switcher: the app
         // webview's DOM keyup never fires then. The event still goes on to WebKit.
         if event_type == NSEventType::FlagsChanged {
@@ -2006,6 +2115,12 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
             tauri::WindowEvent::Destroyed => {
                 crate::ipc::display_refresh::global_refresh_hub().remove_window(window.label());
                 crate::ipc::mail_window::note_mail_popout_destroyed(window);
+                #[cfg(feature = "remote-desktop")]
+                if let Some(rd_state) =
+                    window.try_state::<crate::ipc::remote_desktop::RemoteDesktopState>()
+                {
+                    rd_state.clear_window(window.label());
+                }
                 handle_window_destroyed(window)
             }
             tauri::WindowEvent::Focused(true)
@@ -2375,6 +2490,9 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
     #[cfg(feature = "native-terminal")]
     let builder = builder.manage(native_terminal_surface_host);
 
+    #[cfg(feature = "remote-desktop")]
+    let builder = builder.manage(crate::ipc::remote_desktop::RemoteDesktopState::default());
+
     #[tauri::command]
     fn cmd_native_qa_enabled() -> bool {
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
@@ -2430,6 +2548,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         crate::ipc::paired_host::paired_host_forget,
         crate::ipc::paired_host::paired_host_attach_session,
         crate::ipc::paired_host::cmd_retry_paired_session,
+        crate::ipc::paired_host::cmd_paired_terminal_reattach,
         crate::cloud_host::cli::cmd_cloud_host_list,
         crate::cloud_host::cli::cmd_cloud_host_providers,
         crate::cloud_host::cli::cmd_cloud_host_set_secret,
@@ -2858,6 +2977,9 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 | "cmd_rd_surface_attach"
                 | "cmd_rd_surface_update_bounds"
                 | "cmd_rd_surface_detach"
+                | "cmd_rd_set_input_capture"
+                | "cmd_rd_read_local_clipboard"
+                | "cmd_rd_write_local_clipboard"
         ) {
             let handler: Box<tauri::ipc::InvokeHandler<R>> = Box::new(tauri::generate_handler![
                 crate::ipc::remote_desktop::commands::cmd_rd_connect,
@@ -2884,6 +3006,9 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                 crate::ipc::remote_desktop::commands::cmd_rd_surface_attach,
                 crate::ipc::remote_desktop::commands::cmd_rd_surface_update_bounds,
                 crate::ipc::remote_desktop::commands::cmd_rd_surface_detach,
+                crate::ipc::remote_desktop::commands::cmd_rd_set_input_capture,
+                crate::ipc::remote_desktop::commands::cmd_rd_read_local_clipboard,
+                crate::ipc::remote_desktop::commands::cmd_rd_write_local_clipboard,
                 crate::ipc::remote_desktop_host::cmd_rd_host_state,
                 crate::ipc::remote_desktop_host::cmd_rd_host_set,
                 crate::ipc::remote_desktop_host::cmd_rd_host_respond,

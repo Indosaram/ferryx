@@ -40,7 +40,7 @@ export function MailUnreadBadge({ count, testId, className }: { readonly count: 
     <span
       data-testid={testId}
       className={cn(
-        "grid h-[18px] min-w-[18px] place-items-center rounded-full bg-chat-danger px-1 text-[11px] font-semibold leading-none tabular-nums text-white",
+        "grid h-5 min-w-5 place-items-center rounded-full bg-chat-danger px-1 text-phone-meta font-semibold leading-none tabular-nums text-chat-screen",
         className,
       )}
     >

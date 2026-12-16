@@ -1,6 +1,20 @@
 import { fireEvent, renderHook } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
+const { tauriRuntime, tauriListen } = vi.hoisted(() => ({
+  tauriRuntime: { active: false },
+  tauriListen: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/api/core", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@tauri-apps/api/core")>();
+  return { ...actual, isTauri: () => tauriRuntime.active };
+});
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: tauriListen,
+}));
+
 import {
   SHORTCUTS,
   buildNativeMenuTable,
@@ -11,6 +25,7 @@ import {
   resolvedShortcuts,
   isBrowserModeBlockedByModal,
   isMacShortcutPlatform,
+  isRemoteDesktopCapturingKeys,
   resolveBinding,
   routeNativeBrowserModeShortcut,
   NATIVE_BROWSER_MODE_SWALLOW,
@@ -225,6 +240,60 @@ describe("command registry projections", () => {
   });
 });
 
+describe("remote desktop shortcut capture", () => {
+  it("reports capture state from the focused [data-rd-capture-keys='true'] target and suppresses useShortcuts", () => {
+    const closeTab = vi.fn();
+    const rdContainer = document.createElement("div");
+    rdContainer.setAttribute("data-rd-capture-keys", "true");
+    const rdInput = document.createElement("textarea");
+    rdContainer.appendChild(rdInput);
+    const outsideInput = document.createElement("input");
+    document.body.append(rdContainer, outsideInput);
+
+    const { unmount } = renderHook(() => useShortcuts({ "tab.close": closeTab }, { isMac: true }));
+    try {
+      rdInput.focus();
+      expect(isRemoteDesktopCapturingKeys()).toBe(true);
+      const captured = new KeyboardEvent("keydown", { key: "w", metaKey: true, bubbles: true, cancelable: true });
+      rdInput.dispatchEvent(captured);
+      expect(closeTab).not.toHaveBeenCalled();
+
+      rdContainer.setAttribute("data-rd-capture-keys", "false");
+      expect(isRemoteDesktopCapturingKeys()).toBe(false);
+
+      rdContainer.setAttribute("data-rd-capture-keys", "true");
+      outsideInput.focus();
+      expect(isRemoteDesktopCapturingKeys()).toBe(false);
+    } finally {
+      unmount();
+      rdContainer.remove();
+      outsideInput.remove();
+    }
+  });
+
+  it("drops a native menu action while a remote desktop pane captures keys", () => {
+    const closeTab = vi.fn();
+    const rdContainer = document.createElement("div");
+    rdContainer.setAttribute("data-rd-capture-keys", "true");
+    const rdInput = document.createElement("textarea");
+    rdContainer.appendChild(rdInput);
+    document.body.append(rdContainer);
+    const { unmount } = renderHook(() => useShortcuts({ "tab.close": closeTab }, {
+      isMac: true, isTauriRuntime: true, context: { hasActiveTab: true }, now: () => 10,
+    }));
+    try {
+      rdInput.focus();
+      window.dispatchEvent(new CustomEvent("ferryx://menu-action", { detail: { id: "tab.close" } }));
+      expect(closeTab).not.toHaveBeenCalled();
+      rdInput.blur();
+      window.dispatchEvent(new CustomEvent("ferryx://menu-action", { detail: { id: "tab.close" } }));
+      expect(closeTab).toHaveBeenCalledOnce();
+    } finally {
+      unmount();
+      rdContainer.remove();
+    }
+  });
+});
 describe("shortcut registry", () => {
   it.each([1, 2, 3, 4, 5, 6, 7, 8, 9] as const)("routes digit %s exclusively by platform modifier", (digit) => {
     for (const isMac of [false, true]) {

@@ -1103,8 +1103,22 @@ impl Telegram {
         );
         let cause = crate::usage::CallCause::new("owner_message:telegram")
             .events([format!("telegram:{chat}/{message_id}")]);
+        // Only the owner's own words close record items he names; a forward closes nothing.
+        let turn_text = match owner_authored {
+            true => {
+                crate::supervisor::project_record::owner_turn_message(
+                    &self.pool,
+                    text,
+                    text,
+                    chrono::Utc::now(),
+                )
+                .await
+            }
+            false => text.to_owned(),
+        };
         let reply =
-            crate::usage::with_cause(cause, engine.converse(&scope, guard.token(), text)).await;
+            crate::usage::with_cause(cause, engine.converse(&scope, guard.token(), &turn_text))
+                .await;
         let outcomes = guard.outcomes();
         drop(guard);
         let (reply, silent) = match reply {
@@ -3275,6 +3289,69 @@ pub(crate) mod stub_tests {
             1
         );
         assert_eq!(calls_of(&calls, "sendMessage").len(), 3);
+    }
+
+    /// A forwarded "R<n> 무시해" and the continuation notice quoting it close nothing; the owner's
+    /// own words close the item and the turn is told so.
+    #[tokio::test]
+    async fn only_the_owners_own_telegram_words_close_a_record_item() {
+        use crate::supervisor::project_record::{self, NewEntry, Origin};
+        let pool = owner_pool().await;
+        let project: String =
+            sqlx::query_scalar("SELECT project_id FROM supervisor_projects WHERE name = 'ferryx'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let entry = NewEntry {
+            project_id: &project,
+            kind: "risk",
+            text: "Disk filling",
+            source: "observed",
+            evidence: &[],
+            follow_up_at: None,
+        };
+        let id = project_record::add(&pool, &entry, Origin::Hub, chrono::Utc::now())
+            .await
+            .unwrap();
+        let open = || project_record::open_entries(&pool, &project);
+        let (base, _) = serve_stub(Vec::new()).await;
+        let conversation = scripted(&pool, "");
+        let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
+        let dismiss = format!("R{id} 무시해");
+        let forward = json!({"update_id": 1, "message": {"message_id": 70, "text": dismiss,
+            "chat": {"id": OWNER_ID, "type": "private"}, "from": {"id": OWNER_ID, "is_bot": false},
+            "forward_origin": {"type": "user", "date": 1, "sender_user": {"id": 999, "first_name": "Mallory"}}}});
+        with_test_api(base.clone(), TOKEN.into(), async {
+            telegram
+                .handle_update(parse_update(&forward).unwrap())
+                .await
+                .unwrap();
+        })
+        .await;
+        // The forwarded turn said nothing, so the lead continued once with a notice quoting it.
+        let seen = conversation.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(
+            seen.iter()
+                .all(|(_, message, _)| message.contains(&dismiss)),
+            "{seen:?}"
+        );
+        assert_eq!(open().await.unwrap().len(), 1);
+
+        with_test_api(base, TOKEN.into(), async {
+            telegram
+                .handle_update(parse_update(&private(2, OWNER_ID, 71, &dismiss)).unwrap())
+                .await
+                .unwrap();
+        })
+        .await;
+        assert!(open().await.unwrap().is_empty());
+        let seen = conversation.seen.lock().unwrap().clone();
+        assert_eq!(
+            seen[2].1,
+            format!("Owner closed R{id} (declined).\n\n{dismiss}"),
+            "{seen:?}"
+        );
     }
 
     #[tokio::test]

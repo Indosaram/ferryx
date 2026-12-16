@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
 import {
   createPairedDaemonProjectAdapter,
   PairedOperationError,
   type PairedDaemonProjectAdapter,
 } from "../lib/pairedDaemonProject";
-import { layoutGet, layoutPut } from "../lib/tauri";
+import { layoutGet, layoutPut, pairedTerminalReattach } from "../lib/tauri";
 import type { AgentProviderSession, RegisteredProject, TerminalSession } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import {
@@ -30,8 +30,12 @@ import type { WorkspaceAction, WorkspaceState } from "./workspaceStore";
  * host backend identity, so the ordinary attach/retry admission adopts it - the pane is never
  * created by the sync path and no host PTY is ever spawned from it.
  */
+const LAYOUT_SYNC_SESSION_PREFIX = "layout-sync:";
+/** Backend id prefix of a local proxy for a paired host PTY. */
+const PAIRED_PROXY_SESSION_PREFIX = "daemon-session:";
+
 export function layoutSyncSessionId(backendSessionId: string): string {
-  return `layout-sync:${backendSessionId}`;
+  return `${LAYOUT_SYNC_SESSION_PREFIX}${backendSessionId}`;
 }
 
 /**
@@ -223,6 +227,22 @@ export function useLayoutSync({
   const localWorktreePath = state.activeWorktreePath ?? activeWorktree?.path ?? null;
   const wireKeyRef = useRef<string | undefined>(wireKey);
   wireKeyRef.current = wireKey;
+  // Host session ids of panes adopted through a local paired proxy, keyed by frontend id.
+  const adoptedHostIdsRef = useRef<Map<string, string>>(new Map());
+  // The document always names host sessions, never the local proxy ids adopted for them. A
+  // minted pane's frontend id carries its host id, so this also holds across a remount.
+  const pairedHostBackends = useCallback(
+    (sessions: WorkspaceState["sessions"]) =>
+      (frontendSessionId: string): string | null => {
+        const adopted = adoptedHostIdsRef.current.get(frontendSessionId);
+        if (adopted) return adopted;
+        const backend = sessions[frontendSessionId]?.backendSessionId;
+        return frontendSessionId.startsWith(LAYOUT_SYNC_SESSION_PREFIX) && backend?.startsWith(PAIRED_PROXY_SESSION_PREFIX)
+          ? frontendSessionId.slice(LAYOUT_SYNC_SESSION_PREFIX.length)
+          : null;
+      },
+    [],
+  );
 
   useEffect(() => {
     if (!enabled) return;
@@ -231,7 +251,7 @@ export function useLayoutSync({
       ? pairedTransport(adapter, remoteWorkspaceId, wireKey)
       : layoutSyncHostTransport(workspaceId, wireKey);
     const readShared = (layout: WorkspaceState["layout"], sessions: WorkspaceState["sessions"]): SharedTab[] =>
-      toSharedLayout(layout, sessions, undefined, project.repoRoot);
+      toSharedLayout(layout, sessions, isPaired ? pairedHostBackends(sessions) : undefined, project.repoRoot);
     // Every async continuation below runs after this effect may have been torn down by a
     // workspace switch, a worktree switch or unmount; none of them may dispatch then.
     let cancelled = false;
@@ -258,34 +278,61 @@ export function useLayoutSync({
      */
     const enrichDetached = (minted: Map<string, TerminalSession>, synced: WorkspaceState) => {
       if (!adapter || !remoteWorkspaceId || minted.size === 0) return;
-      void adapter.sessions(remoteWorkspaceId).then((listed) => {
-        if (cancelled) return;
-        const rows = new Map(listed.sessions.map((row) => [row.target.sessionId, row]));
+      // Builds on the dispatched state until React has committed it (see above).
+      const currentBase = (): WorkspaceState => {
         const live = stateRef.current;
         const committed = [...minted.keys()].every((id) => live.sessions[id] !== undefined);
-        const base: WorkspaceState = committed
+        return committed
           ? live
           : { ...live, layout: synced.layout, sessions: { ...synced.sessions, ...live.sessions }, worktreeLayouts: synced.worktreeLayouts };
-        const patched: Record<string, TerminalSession> = {};
+      };
+      void adapter.sessions(remoteWorkspaceId).then(async (listed) => {
+        if (cancelled) return;
+        const rows = new Map(listed.sessions.map((row) => [row.target.sessionId, row]));
+        const initial = currentBase();
         const boundBackends = new Set(
-          Object.values(base.sessions).flatMap((session) => (session.backendSessionId ? [session.backendSessionId] : [])),
+          Object.values(initial.sessions).flatMap((session) => (session.backendSessionId ? [session.backendSessionId] : [])),
         );
+        const picks: Array<{ id: string; mintedBackend: string | null | undefined; row: (typeof listed.sessions)[number]; rebound: boolean }> = [];
         for (const [id, mintedSession] of minted) {
-          const session = base.sessions[id] ?? mintedSession;
+          const session = initial.sessions[id] ?? mintedSession;
+          // Only the minted shape is enriched: a pane that already moved on keeps its state.
+          if (session.backendSessionId !== mintedSession.backendSessionId) continue;
           let row = session.backendSessionId ? rows.get(session.backendSessionId) : undefined;
           let rebound = false;
           if (!row) {
-            // Only the minted shape is rebound: a pane that already moved on keeps its state.
-            if (!session.providerSession || session.backendSessionId !== mintedSession.backendSessionId) continue;
+            if (!session.providerSession) continue;
             row = findLiveConversationRow(listed.sessions, session.providerSession, boundBackends);
             if (!row) continue;
             boundBackends.add(row.target.sessionId);
             rebound = true;
           }
+          picks.push({ id, mintedBackend: mintedSession.backendSessionId, row, rebound });
+        }
+        if (picks.length === 0) return;
+        // A paired window attaches through a local proxy of the host PTY: adopt one for each pane
+        // (never spawning) so the ordinary attach path can show it. A pane whose adoption fails
+        // keeps the host identity and its unattached state.
+        const adoptions = await Promise.allSettled(
+          picks.map((pick) => pairedTerminalReattach({ ...adapter.context, target: pick.row.target })),
+        );
+        if (!stillCurrent()) return;
+        const base = currentBase();
+        const patched: Record<string, TerminalSession> = {};
+        picks.forEach((pick, index) => {
+          const session = base.sessions[pick.id] ?? minted.get(pick.id);
+          if (!session || session.backendSessionId !== pick.mintedBackend) return;
+          const adoption = adoptions[index];
+          if (adoption.status === "rejected") errorRef.current?.(adoption.reason);
+          const hostSessionId = pick.row.target.sessionId;
+          const proxySessionId = adoption.status === "fulfilled" ? adoption.value : null;
+          if (proxySessionId) adoptedHostIdsRef.current.set(pick.id, hostSessionId);
+          const backendSessionId = proxySessionId ?? (pick.rebound ? hostSessionId : null);
+          const row = pick.row;
           const epoch = /^(0|[1-9][0-9]*)$/.test(row.target.daemonEpoch) ? row.target.daemonEpoch : null;
-          patched[id] = {
+          patched[pick.id] = {
             ...session,
-            ...(rebound ? { backendSessionId: row.target.sessionId } : {}),
+            ...(backendSessionId ? { backendSessionId } : {}),
             cwd: row.cwd || session.cwd,
             worktree: row.worktree ?? session.worktree,
             ...(epoch ? { daemonEpoch: epoch } : {}),
@@ -295,9 +342,8 @@ export function useLayoutSync({
             processState: row.running ? "running" : "standby",
             remoteConnectionState: "disconnected",
           };
-        }
+        });
         if (Object.keys(patched).length === 0) return;
-        if (!stillCurrent()) return;
         dispatchRef.current({
           type: "RESTORE_WORKSPACE",
           state: { ...base, sessions: { ...base.sessions, ...patched } },
@@ -363,7 +409,7 @@ export function useLayoutSync({
       prevBackendIdsRef.current.clear();
       loop.stop();
     };
-  }, [adapter, debounceMs, enabled, isPaired, project.repoRoot, remoteWorkspaceId, wireKey, workspaceId, localWorktreePath]);
+  }, [adapter, debounceMs, enabled, isPaired, pairedHostBackends, project.repoRoot, remoteWorkspaceId, wireKey, workspaceId, localWorktreePath]);
 
   useEffect(() => {
     const loop = loopRef.current;
@@ -376,10 +422,15 @@ export function useLayoutSync({
     }
     prevLayoutRef.current = state.layout;
     recordBackendIds(state.sessions, prevBackendIdsRef.current);
-    const shared: SharedTab[] = toSharedLayout(state.layout, state.sessions, undefined, project.repoRoot);
+    const shared: SharedTab[] = toSharedLayout(
+      state.layout,
+      state.sessions,
+      isPaired ? pairedHostBackends(state.sessions) : undefined,
+      project.repoRoot,
+    );
     const key = JSON.stringify(shared);
     if (key === snapshotRef.current) return;
     snapshotRef.current = key;
     loop.localChanged();
-  }, [state.layout, state.sessions, project.repoRoot]);
+  }, [state.layout, state.sessions, project.repoRoot, isPaired, pairedHostBackends]);
 }

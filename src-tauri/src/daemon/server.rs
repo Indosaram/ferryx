@@ -910,6 +910,21 @@ fn active_transport_qa_profile() -> bool {
 /// 1024..=65535 is refused instead of silently falling back to the production port.
 pub(crate) const QA_GATEWAY_PORT_ENV: &str = "FERRYX_QA_GATEWAY_PORT";
 
+/// How often, and for how long, a boot restore retries while another listener holds the gateway
+/// port.
+const GATEWAY_RESTORE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const GATEWAY_RESTORE_RETRY_BUDGET: Duration = Duration::from_secs(60);
+
+/// Whether another listener holds the loopback gateway `port`, decided by a probe bind so the
+/// gateway's bind error text is never parsed.
+async fn gateway_port_held(port: u16) -> bool {
+    port != 0
+        && matches!(
+            tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse
+        )
+}
+
 /// The port the gateway binds: the QA override when [`qa_gateway_port`] grants one, else
 /// [`REMOTE_GATEWAY_PORT`].
 pub(crate) fn effective_gateway_port() -> Result<u16, String> {
@@ -2042,8 +2057,8 @@ mod endpoint_artifact_tests {
             if path.exists() {
                 fs::rename(path, path.with_extension("replaced")).unwrap();
             }
-            // A bound socket, then its listener closed: the path stays, as after a retire.
-            drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+            // A bound socket nobody listens on: the path stays, as after a retire.
+            crate::test_support::stale_unix_socket(path);
         }
         #[cfg(not(unix))]
         fs::write(path, contents).unwrap();
@@ -6046,12 +6061,28 @@ impl DaemonServer {
             ))
         };
 
-        let remote_state = Arc::new(
-            Arc::try_unwrap(remote_state)
-                .unwrap_or_else(|_| unreachable!("gateway not published yet"))
-                .with_machine_services(Arc::clone(&session_service))
-                .with_vault(Arc::clone(&vault)),
-        );
+        let remote_state = Arc::try_unwrap(remote_state)
+            .unwrap_or_else(|_| unreachable!("gateway not published yet"))
+            .with_machine_services(Arc::clone(&session_service))
+            .with_vault(Arc::clone(&vault));
+        // Remote clients get the daemon's own off-screen browser while no desktop app serves one.
+        #[cfg(all(
+            not(test),
+            feature = "desktop",
+            any(target_os = "windows", target_os = "macos", target_os = "linux")
+        ))]
+        let remote_state = match crate::browser::data_paths::process_data_root() {
+            Some(data_root) => remote_state.with_headless_browser(
+                crate::remote::headless_browser_backend::HeadlessBrowserBackend::with_cef(
+                    data_root,
+                ),
+            ),
+            None => {
+                tracing::warn!("no app data directory: the daemon serves no headless browser");
+                remote_state
+            }
+        };
+        let remote_state = Arc::new(remote_state);
         remote_state.agent_observers.attach(
             session_service.agent_state_hub(),
             Arc::clone(&session_service.workspace_service.machine_events),
@@ -9381,9 +9412,9 @@ impl DaemonServer {
             .await;
         }
         // Keeper startup runs on a blocking worker because it touches the filesystem, and it is
-        // finished before readiness: a client released by the readiness signal can spawn a pane
-        // immediately, and whether that pane goes to the keeper is decided by the ownership table
-        // this pass reconciles.
+        // finished before readiness, so every session the keeper still holds from an earlier build
+        // has its pump here before a client released by the readiness signal can ask for it. New
+        // panes never go to the keeper: this daemon opens every master itself.
         #[cfg(target_os = "macos")]
         {
             let terminal_service = Arc::clone(&self.terminal_service);
@@ -9436,11 +9467,7 @@ impl DaemonServer {
         // set-based, so a session that a previous boot already charged is not charged twice, and a
         // session that is both keeper-owned and locally listed is counted once.
         //
-        // The keeper pass also flips its routing flag (`activate_new_sessions`) before this runs.
-        // That is safe only because no listener exists yet: activation changes where a *future*
-        // create goes, and a create can only arrive once the data listener, the legacy listener or
-        // the control endpoint below starts accepting, all of which happen after this block. The
-        // pass itself spawns nothing, so nothing is admitted between activation and this charge.
+        // The keeper pass spawns nothing, so nothing is admitted between it and this charge.
         //
         // The call is made even when the log is unusable: the budget accounting is independent of
         // the ledger, and skipping it would leave recovered panes outside the budget entirely. It
@@ -9722,10 +9749,22 @@ impl DaemonServer {
             }
         });
 
-        let persisted_remote_config = self.remote_state.config.read().clone();
-        if persisted_remote_config.mode != RemoteNetworkMode::Off {
-            if let Err(error) = self.handle_remote_configure(persisted_remote_config).await {
-                tracing::warn!("Failed to restore daemon remote gateway listener: {error}");
+        if self.remote_state.config.read().mode != RemoteNetworkMode::Off {
+            match effective_gateway_port() {
+                Ok(port) => {
+                    if let Some(error) = self.restore_remote_gateway_once(port).await {
+                        tracing::info!("Remote gateway port is still held, likely by a retiring predecessor; retrying the restore: {error}");
+                        tokio::spawn(Arc::clone(&self).retry_remote_gateway_restore(
+                            port,
+                            error,
+                            GATEWAY_RESTORE_RETRY_INTERVAL,
+                            GATEWAY_RESTORE_RETRY_BUDGET,
+                        ));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!("Failed to restore daemon remote gateway listener: {error}");
+                }
             }
         }
 
@@ -10252,8 +10291,8 @@ impl DaemonServer {
                 Ok(DaemonRequest::ReferenceChatIdentity) => DaemonResponse::ReferenceChatIdentityOk {
                     identity: crate::remote::server::desktop_reference_chat_identity(&self.remote_state),
                 },
-                Ok(DaemonRequest::AgentMemoryBlock { cwd }) => DaemonResponse::AgentMemoryBlockOk {
-                    block: crate::hub_runtime::agent_memory_block(&self.remote_state, cwd).await,
+                Ok(DaemonRequest::AgentMemoryBlock { cwd, session_id }) => DaemonResponse::AgentMemoryBlockOk {
+                    block: crate::hub_runtime::agent_memory_block(&self.remote_state, cwd, session_id).await,
                 },
                 Ok(DaemonRequest::ReferenceChat { request }) => {
                     let session_id = request.target.target.backend_session_id.as_str();
@@ -14144,14 +14183,66 @@ impl DaemonServer {
             .register(workspace_id, repo_root)
     }
 
-    pub async fn handle_remote_configure(
+    pub async fn handle_remote_configure(&self, config: RemoteGatewayConfig) -> Result<(), String> {
+        self.configure_gateway_on_port(config, effective_gateway_port()?)
+            .await
+    }
+
+    async fn configure_gateway_on_port(
         &self,
         mut config: RemoteGatewayConfig,
+        port: u16,
     ) -> Result<(), String> {
-        config.port = effective_gateway_port()?;
+        config.port = port;
         refresh_cors_saved_host_origins(self.paired_hosts.clone(), Arc::clone(&self.remote_state))
             .await;
         self.configure_gateway(config).await
+    }
+
+    /// Starts the persisted gateway on `port` unless it is off or already running. `Some`
+    /// carries the error when another listener holds the port, the one failure a later attempt
+    /// can outlive: a handover predecessor releases the port at commit, but one slow to exit
+    /// can still hold it when this daemon boots. Any other failure is logged and final.
+    async fn restore_remote_gateway_once(&self, port: u16) -> Option<String> {
+        let config = self.remote_state.config.read().clone();
+        if config.mode == RemoteNetworkMode::Off || self.remote_server_handle.lock().is_some() {
+            return None;
+        }
+        let error = self.configure_gateway_on_port(config, port).await.err()?;
+        if gateway_port_held(port).await {
+            return Some(error);
+        }
+        tracing::warn!("Failed to restore daemon remote gateway listener: {error}");
+        None
+    }
+
+    /// Retries [`Self::restore_remote_gateway_once`] every `interval` while the port stays held,
+    /// for at most `budget`. It stops early once the gateway runs, including when the user
+    /// configured it meanwhile, or when the mode was turned off.
+    async fn retry_remote_gateway_restore(
+        self: Arc<Self>,
+        port: u16,
+        mut error: String,
+        interval: Duration,
+        budget: Duration,
+    ) {
+        let deadline = tokio::time::Instant::now() + budget;
+        while tokio::time::Instant::now() + interval <= deadline {
+            tokio::time::sleep(interval).await;
+            match self.restore_remote_gateway_once(port).await {
+                Some(next) => error = next,
+                None => {
+                    if self.remote_server_handle.lock().is_some() {
+                        tracing::info!("Restored the daemon remote gateway listener once its port was released");
+                    }
+                    return;
+                }
+            }
+        }
+        tracing::warn!(
+            budget_secs = budget.as_secs(),
+            "Failed to restore daemon remote gateway listener: its port stayed held: {error}"
+        );
     }
 
     /// `RemoteIssueSshGrant` on the owner socket. The caller reaches the gateway through an SSH
@@ -16228,6 +16319,128 @@ mod live_relay_apply_tests {
             );
             assert_listener(address, &token).await;
         }
+    }
+
+    /// A committed predecessor exits right after its commit, so the gateway it restored at boot
+    /// must have released its port and relay client when the commit returns, not whenever the
+    /// serve task next runs. The commit runs on this single-threaded runtime without yielding,
+    /// so no task can close anything between the commit and the bind below.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn handover_commit_releases_the_gateway_port_and_relay_before_returning() {
+        let root = tempfile::tempdir().unwrap();
+        let (server, address, _token) = fixture(root.path()).await;
+        assert!(server.0.remote_state.relay_client.read().is_some());
+        let manager = &server.0.handover_manager;
+        manager.force_prepared_for_test(root.path().join("legacy.sock"));
+        manager.set_retirement_action(|| {});
+
+        manager
+            .commit_handover_v5(&server.0.terminal_service)
+            .expect("commit");
+
+        assert!(
+            std::net::TcpListener::bind(address).is_ok(),
+            "the successor must be able to bind {address} as soon as the commit returns"
+        );
+        assert!(server.0.remote_server_handle.lock().is_none());
+        assert!(server.0.remote_state.relay_client.read().is_none());
+        assert!(server.0.remote_state.relay_pairing.read().is_none());
+        assert!(!*server.0.remote_state.is_running.read());
+    }
+
+    struct StopOnDrop(Arc<DaemonServer>);
+
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.remote_server_handle.lock().take() {
+                handle.stop();
+            }
+        }
+    }
+
+    /// A booting daemon whose persisted config asks for a relay gateway, and a listener holding
+    /// the port that gateway binds, as a predecessor that has not exited yet does.
+    async fn boot_with_held_port(
+        root: &Path,
+    ) -> (
+        StopOnDrop,
+        tokio::net::TcpListener,
+        std::net::TcpListener,
+        u16,
+    ) {
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let holder = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = holder.local_addr().unwrap().port();
+        let server = Arc::new(DaemonServer::new_with_paths(
+            Some(root.join("config.json")),
+            Some(root.join("auth.json")),
+        ));
+        *server.remote_state.config.write() = RemoteGatewayConfig {
+            mode: RemoteNetworkMode::Relay,
+            port,
+            relay_url: Some(format!("http://{}", relay.local_addr().unwrap())),
+            ..Default::default()
+        };
+        (StopOnDrop(server), relay, holder, port)
+    }
+
+    #[tokio::test]
+    async fn boot_restore_binds_the_gateway_once_the_held_port_is_released() {
+        let root = tempfile::tempdir().unwrap();
+        let (server, _relay, holder, port) = boot_with_held_port(root.path()).await;
+        let error = server
+            .0
+            .restore_remote_gateway_once(port)
+            .await
+            .expect("a held port is reported for a retry");
+        assert!(server.0.remote_server_handle.lock().is_none());
+
+        drop(holder);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            Arc::clone(&server.0).retry_remote_gateway_restore(
+                port,
+                error,
+                Duration::from_millis(20),
+                Duration::from_secs(5),
+            ),
+        )
+        .await
+        .expect("the retry ends within its budget");
+
+        assert!(server.0.remote_server_handle.lock().is_some());
+        assert!(server.0.remote_state.relay_client.read().is_some());
+        assert_eq!(
+            server.0.remote_state.bound_address.read().as_deref(),
+            Some(format!("127.0.0.1:{port}").as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn boot_restore_stops_retrying_when_the_port_stays_held() {
+        let root = tempfile::tempdir().unwrap();
+        let (server, _relay, _holder, port) = boot_with_held_port(root.path()).await;
+        let error = server
+            .0
+            .restore_remote_gateway_once(port)
+            .await
+            .expect("a held port is reported for a retry");
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            Arc::clone(&server.0).retry_remote_gateway_restore(
+                port,
+                error,
+                Duration::from_millis(20),
+                Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect("the retry gives up after its budget");
+
+        assert!(server.0.remote_server_handle.lock().is_none());
+        assert!(!*server.0.remote_state.is_running.read());
     }
 }
 

@@ -190,7 +190,7 @@ impl Harness {
                 )
                 .await
                 .expect("machine attach handshake");
-                let SessionTransport::Attached(secure) = transport else {
+                let SessionTransport::Attached { secure, .. } = transport else {
                     panic!("the machine side must end up attached, never plaintext");
                 };
                 let gateway = tokio::net::TcpStream::connect(&gateway_addr)

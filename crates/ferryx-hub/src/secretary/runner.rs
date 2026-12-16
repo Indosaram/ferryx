@@ -6,12 +6,19 @@
 //! after its occurrence was claimed, so a restart between the two finds the claim and moves the
 //! row without saying anything twice. An occurrence handled [`super::LATE_SKIP`] or more after
 //! it was due is not run: the owner gets a note that it was skipped instead.
+//!
+//! With a [`super::ProjectBrief`] installed, the morning brief ends with the Projects section and
+//! each of the project assistant's extra brief times (`assistant.extraBriefTimes` of the
+//! supervisor settings) is a window, occurrence `brief-projects-HHMM`, that sends the section
+//! alone and nothing when there is none. A brief asks for its section once
+//! ([`project_section`]); its held items are marked delivered only after the send succeeded.
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, NaiveDateTime, TimeDelta, TimeZone, Utc};
+use chrono::{DateTime, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc};
 use chrono_tz::Tz;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::SqlitePool;
 
@@ -20,8 +27,8 @@ use super::deliver::{self, Delivery, Target};
 use super::store::{self, Advance, JobRow};
 use super::tools::{self, stamp, unstamp, JobAction, JobKind, WatchCondition};
 use super::watch::{self, Verdict};
-use super::{BriefTarget, Deps, Settings, LATE_SKIP};
-use crate::error::Result;
+use super::{BriefTarget, Deps, ProjectBriefKind, ProjectSection, Settings, LATE_SKIP};
+use crate::error::{HubError, Result};
 use crate::supervisor::admission::{self, ActorContext, OwnerChoices, SubmitOutcome};
 use crate::supervisor::ChannelProvider;
 
@@ -33,6 +40,11 @@ pub const OWNER_SEEN_KEY: &str = "owner_seen";
 /// Occurrence job ids of the brief and the away digest, per target.
 pub const MORNING_JOB: &str = "brief-morning";
 pub const AWAY_JOB: &str = "brief-away";
+/// Occurrence job id prefix of an extra project brief window: `brief-projects-HHMM`.
+pub const PROJECTS_JOB: &str = "brief-projects";
+/// `secretary_state` key prefix of the Projects section a brief occurrence was given
+/// ([`project_section`]), per brief job.
+pub const PROJECTS_ASKED_PREFIX: &str = "projects-asked:";
 
 /// Runs the timer with the wall clock until the task is aborted. `home_session` is the owner's
 /// home conversation (the brief's home target).
@@ -73,7 +85,8 @@ pub async fn serve(
     }
 }
 
-/// When the timer next has something to do: the earliest live job, or the next brief.
+/// When the timer next has something to do: the earliest live job, the next brief, or the next
+/// extra project brief window.
 pub async fn next_wake(
     pool: &SqlitePool,
     settings: &Settings,
@@ -91,27 +104,40 @@ pub async fn next_wake(
         Err(error) => tracing::warn!(%error, "secretary next due job was not read"),
     }
     if settings.brief_enabled {
-        let today = morning_due(now, settings, tz);
-        let next = if today > now {
-            today
-        } else {
-            morning_due(now + TimeDelta::days(1), settings, tz)
-        };
-        wake = wake.min(next);
+        wake = wake.min(next_local(now, settings.brief_time(), tz));
+    }
+    for time in extra_brief_times(pool).await {
+        wake = wake.min(next_local(now, time, tz));
     }
     wake
 }
 
+/// The first `time` (local in `tz`) after `now`: today's, or tomorrow's once today's passed.
+fn next_local(now: DateTime<Utc>, time: NaiveTime, tz: Tz) -> DateTime<Utc> {
+    let today = local_due(now, time, tz);
+    if today > now {
+        today
+    } else {
+        local_due(now + TimeDelta::days(1), time, tz)
+    }
+}
+
 /// Today's (in `tz`, at `now`) morning brief time.
 pub fn morning_due(now: DateTime<Utc>, settings: &Settings, tz: Tz) -> DateTime<Utc> {
+    local_due(now, settings.brief_time(), tz)
+}
+
+/// `time` on today's date in `tz`, at `now`.
+fn local_due(now: DateTime<Utc>, time: NaiveTime, tz: Tz) -> DateTime<Utc> {
     let date = now.with_timezone(&tz).date_naive();
-    tz.from_local_datetime(&date.and_time(settings.brief_time()))
+    tz.from_local_datetime(&date.and_time(time))
         .earliest()
         .map(|at| at.with_timezone(&Utc))
         .unwrap_or(now)
 }
 
-/// One pass: every due job, the morning brief, the away digest.
+/// One pass: every due job, the morning brief, the extra project brief windows, the away
+/// digest.
 pub async fn tick(
     pool: &SqlitePool,
     rt: &crate::supervisor::SupervisorRuntime,
@@ -128,6 +154,9 @@ pub async fn tick(
     }
     if settings.brief_enabled {
         morning(pool, home_session, settings, deps, now, tz).await?;
+    }
+    if let Err(error) = project_windows(pool, home_session, settings, deps, now, tz).await {
+        tracing::warn!(%error, "secretary project brief windows pass failed");
     }
     if settings.away_enabled {
         away(pool, home_session, settings, deps, now, tz).await?;
@@ -512,7 +541,7 @@ async fn run_watch(
 }
 
 /// The targets of a brief: (occurrence job id, target).
-fn brief_targets(
+pub(crate) fn brief_targets(
     job: &str,
     settings: &Settings,
     home_session: Option<&str>,
@@ -615,7 +644,180 @@ async fn morning(
         brief::render(BriefKind::Morning, &facts, now, tz),
     )
     .await;
-    send_brief(pool, &pending, &due_at, &text, now).await
+    let kind = ProjectBriefKind::Morning;
+    // A Projects section that cannot be read or kept is left out; the brief still goes.
+    let section = match project_section(pool, deps, kind, MORNING_JOB, &due_at, now).await {
+        Ok(section) => section,
+        Err(error) => {
+            tracing::warn!(%error, "the Projects section failed; the brief goes without it");
+            None
+        }
+    };
+    let text = match &section {
+        Some(section) => {
+            let heading = say("프로젝트", "Projects");
+            format!("{text}\n{heading}\n{}", section.text)
+        }
+        None => text,
+    };
+    send_brief(pool, &pending, &due_at, &text, now).await?;
+    if let Some(section) = section {
+        carried(deps, kind, &section, now).await;
+    }
+    Ok(())
+}
+
+/// The Projects section a brief occurrence was given, kept per brief job.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AskedSection {
+    due_at: String,
+    section: Option<ProjectSection>,
+}
+
+/// What the installed [`super::ProjectBrief`] answered for occurrence `due_at` of `job`:
+/// `None` when it was not asked yet, `Some(None)` when it had nothing to say.
+async fn asked_section(
+    pool: &SqlitePool,
+    job: &str,
+    due_at: &str,
+) -> Result<Option<Option<ProjectSection>>> {
+    let key = format!("{PROJECTS_ASKED_PREFIX}{job}");
+    let Some(stored) = store::state_get(pool, &key).await? else {
+        return Ok(None);
+    };
+    match serde_json::from_str::<AskedSection>(&stored) {
+        Ok(asked) if asked.due_at == due_at => Ok(Some(asked.section)),
+        Ok(_) => Ok(None),
+        Err(error) => {
+            tracing::warn!(%error, %key, "a kept Projects section is unreadable; asking again");
+            Ok(None)
+        }
+    }
+}
+
+/// The Projects section of occurrence `due_at` of brief `job`, or `None` without a
+/// [`super::ProjectBrief`]. It is asked for at most once per occurrence: the answer, `None`
+/// included, is kept, so a pass retrying a failed send reuses it instead of asking the model
+/// again.
+async fn project_section(
+    pool: &SqlitePool,
+    deps: &Deps,
+    kind: ProjectBriefKind,
+    job: &str,
+    due_at: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<ProjectSection>> {
+    let Some(projects) = deps.projects.as_ref() else {
+        return Ok(None);
+    };
+    if let Some(section) = asked_section(pool, job, due_at).await? {
+        return Ok(section);
+    }
+    let asked = AskedSection {
+        due_at: due_at.to_owned(),
+        section: projects.projects(kind, now).await,
+    };
+    let text =
+        serde_json::to_string(&asked).map_err(|error| HubError::message(error.to_string()))?;
+    store::state_set(pool, &format!("{PROJECTS_ASKED_PREFIX}{job}"), &text, now).await?;
+    Ok(asked.section)
+}
+
+/// Tells the writer that `section` went out in a brief of `kind`, once that brief was sent. A
+/// failure is logged: the items then come again in a later brief, never get lost.
+async fn carried(
+    deps: &Deps,
+    kind: ProjectBriefKind,
+    section: &ProjectSection,
+    now: DateTime<Utc>,
+) {
+    let Some(projects) = deps.projects.as_ref() else {
+        return;
+    };
+    if let Err(error) = projects.delivered(kind, section, now).await {
+        tracing::warn!(%error, "a sent brief's items were not marked; a later brief repeats them");
+    }
+}
+
+/// The owner-local times of the project assistant's extra brief windows.
+async fn extra_brief_times(pool: &SqlitePool) -> Vec<NaiveTime> {
+    match crate::supervisor::settings::load(pool).await {
+        Ok(settings) => settings
+            .assistant
+            .extra_brief_times
+            .iter()
+            .filter_map(|time| NaiveTime::parse_from_str(time, "%H:%M").ok())
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "the project brief times were not read; no extra window runs");
+            Vec::new()
+        }
+    }
+}
+
+/// Today's extra project brief windows that came due. Each is occurrence
+/// `brief-projects-HHMM` per brief target, claimed once, and sends only the Projects section:
+/// nothing when there is none. A window handled [`LATE_SKIP`] or more after its time is skipped
+/// with a note, unless its section was already asked for (a failed send then leaves the items
+/// for the next brief).
+async fn project_windows(
+    pool: &SqlitePool,
+    home_session: Option<&str>,
+    settings: &Settings,
+    deps: &Deps,
+    now: DateTime<Utc>,
+    tz: Tz,
+) -> Result<()> {
+    if deps.projects.is_none() {
+        return Ok(());
+    }
+    for time in extra_brief_times(pool).await {
+        let due = local_due(now, time, tz);
+        if now < due {
+            continue;
+        }
+        let due_at = stamp(due);
+        let job = format!("{PROJECTS_JOB}-{}", time.format("%H%M"));
+        let mut pending = Vec::new();
+        for (job_id, target) in brief_targets(&job, settings, home_session) {
+            if !store::occurrence_done(pool, &job_id, &due_at).await? {
+                pending.push((job_id, target));
+            }
+        }
+        if pending.is_empty() {
+            continue;
+        }
+        if now - due >= LATE_SKIP {
+            if asked_section(pool, &job, &due_at).await?.is_none() {
+                for (job_id, _) in &pending {
+                    deliver::record_only(
+                        pool,
+                        job_id,
+                        &due_at,
+                        "skipped_late",
+                        Some("the hub was not running at the project brief time"),
+                        now,
+                    )
+                    .await?;
+                }
+            }
+            continue;
+        }
+        let kind = ProjectBriefKind::Extra(time);
+        let Some(section) = project_section(pool, deps, kind, &job, &due_at, now).await? else {
+            continue;
+        };
+        let at = time.format("%H:%M");
+        let title = say(
+            &format!("프로젝트 브리핑 — {at}"),
+            &format!("Project brief — {at}"),
+        );
+        let text = format!("{title}\n{}", section.text);
+        send_brief(pool, &pending, &due_at, &text, now).await?;
+        carried(deps, kind, &section, now).await;
+    }
+    Ok(())
 }
 
 /// The owner's latest own message the hub stored: a chat message he wrote (hub events and
@@ -1366,5 +1568,29 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(app_texts(&pool).await, vec!["리마인더: tea".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn the_timer_wakes_for_a_project_brief_window() {
+        let pool = crate::storage::memory().await.unwrap();
+        let ceiling = TimeDelta::from_std(MAX_SLEEP).unwrap();
+        // 13:00 in Seoul, the first default extra brief time, is 04:00Z.
+        let window = at("2026-12-10T04:00:00Z");
+        let before = window - TimeDelta::seconds(30);
+        assert_eq!(next_wake(&pool, &quiet(), before, seoul()).await, window);
+        // Without extra brief times nothing wakes the timer before its ceiling.
+        crate::supervisor::settings::set_assistant(
+            &pool,
+            crate::supervisor::settings::AssistantSettings {
+                extra_brief_times: Vec::new(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next_wake(&pool, &quiet(), before, seoul()).await,
+            before + ceiling
+        );
     }
 }

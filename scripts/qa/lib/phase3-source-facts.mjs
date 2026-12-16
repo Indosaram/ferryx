@@ -299,14 +299,17 @@ export async function readSourceFacts(root) {
     ),
     // A rollback surface a user can actually invoke. `rollback_gate` is a pure function today.
     rollbackGateDefined: /pub fn rollback_gate\(/.test(keeperLaunchd),
-    // Enable and disable are different seams and must not be measured as one. Enable is the desktop
-    // start pass flipping the flag ON (`activate_new_sessions` -> `activate_ownership`); disable is
-    // `reconcile_and_activate` writing it OFF when `OwnershipPolicy` reads
-    // `FERRYX_KEEPER_OWNERSHIP=disabled`. `keeper_session.rs` is left out of the disable scan on
-    // purpose -- its only `set_keeper_enabled(false)` occurrences are inside its own `#[cfg(test)]`
-    // module, and counting those would report a production disable path that does not exist.
-    ownershipEnableSurface:
-      /pub fn activate_new_sessions\(/.test(keeperSession) && /\.activate_new_sessions\(\)/.test(keeperStartup),
+    // Enable and disable are different seams and must not be measured as one. New PTYs are opened in
+    // the daemon process: `start_production` calls `reconcile_and_route_new_sessions_to_daemon`, which
+    // attaches every keeper-held session and then writes the flag OFF on every start. So the disable
+    // surface is that `set_keeper_enabled(false)` write, and an enable surface would be a production
+    // `activate_ownership(` or `set_keeper_enabled(true)` call -- none exists, and it is measured
+    // rather than assumed so a tree that brings one back reports it. `keeper_session.rs` is left out
+    // of both scans on purpose: it holds the definitions and its own `#[cfg(test)]` module, and
+    // counting those would report a production path that does not exist.
+    ownershipEnableSurface: /(?<!fn )activate_ownership\(|set_keeper_enabled\(true\)/.test(
+      [daemonServer, cli, keeperStartup].join('\n'),
+    ),
     ownershipDisableSurface: /(?<!fn )set_keeper_enabled\(false\)/.test(
       [daemonServer, cli, keeperStartup].join('\n'),
     ),

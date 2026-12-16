@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle } from "lucide-react";
 
-import { Button } from "../../ui/button";
+import { AlertText, MicroButton } from "../primitives";
 import { applyVaultPolicy, extractVaultError, getVaultPolicy } from "../../../lib/vault";
 
 /** Edits the signed TOML policy. A tampered store is reported before the editor. */
@@ -76,21 +76,20 @@ export function VaultPolicySection() {
             Policy saved.
           </span>
         ) : null}
-        <Button
+        <MicroButton
           type="button"
-          size="sm"
           onClick={save}
           disabled={busy}
           data-testid="vault-policy-save"
-          className="h-7 px-3 text-[11px]"
+          className="px-3"
         >
           {busy ? "Saving..." : "Save policy"}
-        </Button>
+        </MicroButton>
       </div>
       {error ? (
-        <p role="alert" className="text-[11px] text-destructive">
+        <AlertText>
           {error}
-        </p>
+        </AlertText>
       ) : null}
     </div>
   );

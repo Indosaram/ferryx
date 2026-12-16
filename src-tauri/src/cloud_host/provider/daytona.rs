@@ -90,7 +90,13 @@ impl DaytonaProvider {
     /// Key from `DAYTONA_API_KEY`, snapshot from `DAYTONA_SNAPSHOT`: the CLI keeps its own
     /// credential store.
     pub fn from_env() -> Self {
-        let token = crate::cloud_host::secrets::load_var("DAYTONA_API_KEY");
+        Self::from_key_var("DAYTONA_API_KEY")
+    }
+
+    /// Key from the named variable. A Daytona key is scoped to one organization, so a second
+    /// organization (its own credit) is a second provider reading `DAYTONA_ALT_API_KEY`.
+    pub fn from_key_var(var: &str) -> Self {
+        let token = crate::cloud_host::secrets::load_var(var);
         Self {
             snapshot: crate::cloud_host::secrets::load_var("DAYTONA_SNAPSHOT"),
             ..Self::new(token)

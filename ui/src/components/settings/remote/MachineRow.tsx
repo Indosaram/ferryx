@@ -15,6 +15,7 @@ import type { HostEndpoint } from "../../../state/remoteHostStore";
 import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../../ui/dropdown-menu";
+import { MicroButton } from "../primitives";
 
 export interface PairedStatusInput {
   host: HostEndpoint;
@@ -204,17 +205,16 @@ export function CloudMachineRow({ name, provider, state, sandboxId, transport, o
         <p className="truncate text-[11px] text-muted-foreground">{sandboxId}</p>
       </div>
       {onDelete ? (
-        <Button
+        <MicroButton
           type="button"
-          size="sm"
           variant="ghost"
           aria-label={`Delete cloud box ${name}`}
           disabled={deleting}
-          className="h-7 shrink-0 px-2 text-[11px] text-destructive hover:bg-destructive/10 hover:text-destructive"
+          className="shrink-0 text-destructive hover:bg-destructive/10 hover:text-destructive"
           onClick={onDelete}
         >
           {deleting ? "Deleting..." : "Delete"}
-        </Button>
+        </MicroButton>
       ) : null}
     </div>
   );

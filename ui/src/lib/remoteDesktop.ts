@@ -34,6 +34,8 @@ export const RD_FRAME_KIND_CURSOR = 0x06;
 export const RD_FRAME_KIND_NATIVE_PRESENTED = 0x07;
 /** `0x08` then raw PNG bytes of a received remote clipboard image. */
 export const RD_FRAME_KIND_CLIPBOARD_IMAGE = 0x08;
+/** `0x09` then UTF-8 JSON `{ level: "error" | "info", message: string }`. */
+export const RD_FRAME_KIND_NOTICE = 0x09;
 /** kind(1) + width(4) + height(4) + frameId(8). */
 export const RD_VIDEO_HEADER_BYTES = 17;
 /** kind(1) + sampleRate(4) + channels(2). */
@@ -102,6 +104,7 @@ export type RdDisplayModes = {
 export type RdSessionMeta = {
   route: string;
   hostName: string;
+  hostOs?: "macos" | "windows" | "linux" | null;
   displays: RdDisplayInfo[];
   activeDisplay: number;
   supportsStreamOptions: boolean;
@@ -233,6 +236,12 @@ export type RdClipboardImageFrame = {
   png: Uint8Array;
 };
 
+export type RdNoticeFrame = {
+  kind: "notice";
+  level: "error" | "info";
+  message: string;
+};
+
 export type RdFrameMessage =
   | RdVideoFrame
   | RdStatusFrame
@@ -241,7 +250,8 @@ export type RdFrameMessage =
   | RdMetaFrame
   | RdAudioFrame
   | RdClipboardFrame
-  | RdClipboardImageFrame;
+  | RdClipboardImageFrame
+  | RdNoticeFrame;
 
 export type RdPlayoutMode = "immediate" | "latest_wins" | "adaptive";
 export type RdScaleMode = "fit" | "native100" | "scale75" | "scale50";
@@ -303,8 +313,8 @@ export type RdInputEvent =
   | { kind: "mouseMove"; x: number; y: number }
   | { kind: "relativeMove"; dx: number; dy: number }
   | { kind: "mouseButton"; button: 0 | 1 | 2; down: boolean }
-  | { kind: "wheel"; dx: number; dy: number }
-  | { kind: "key"; code: string; down: boolean }
+  | { kind: "wheel"; dx: number; dy: number; discrete?: boolean }
+  | { kind: "key"; code: string; down: boolean; modifiers?: number }
   | { kind: "unicodeText"; text: string };
 
 export type RdUploadedFile = {
@@ -501,11 +511,14 @@ export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]):
         height: typeof d.height === "number" ? d.height : 0,
         primary: d.primary === true,
       }));
+    const hostOs =
+      r.hostOs === "macos" || r.hostOs === "windows" || r.hostOs === "linux" ? r.hostOs : null;
     return {
       kind: "meta",
       meta: {
         route: typeof r.route === "string" ? r.route : "relay",
         hostName: typeof r.hostName === "string" ? r.hostName : "",
+        hostOs,
         displays,
         activeDisplay: typeof r.activeDisplay === "number" ? r.activeDisplay : 0,
         supportsStreamOptions: r.supportsStreamOptions === true,
@@ -552,6 +565,16 @@ export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]):
   if (kind === RD_FRAME_KIND_CLIPBOARD_IMAGE) {
     if (bytes.byteLength <= 1) throw new Error("remote desktop clipboard image frame is empty");
     return { kind: "clipboardImage", png: bytes.subarray(1) };
+  }
+  if (kind === RD_FRAME_KIND_NOTICE) {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(1)));
+    if (!parsed || typeof parsed !== "object") throw new Error("remote desktop notice frame is not an object");
+    const record = parsed as { level?: unknown; message?: unknown };
+    const level = record.level === "error" || record.level === "info" ? record.level : null;
+    if (!level || typeof record.message !== "string") {
+      throw new Error("remote desktop notice frame has invalid fields");
+    }
+    return { kind: "notice", level, message: record.message };
   }
   throw new Error(`unknown remote desktop frame kind: ${String(kind)}`);
 }
@@ -612,6 +635,126 @@ export function rdButtonMask(button: 0 | 1 | 2): number {
 }
 
 const WHEEL_LINE_PX = 16;
+const WHEEL_LINE_NOTCH_PX = 100 / 3;
+
+/** Modifiers bitmask matching `ferryx_rd_proto::Modifiers`. */
+export const RD_MOD_SHIFT = 1 << 0;
+export const RD_MOD_CTRL = 1 << 1;
+export const RD_MOD_ALT = 1 << 2;
+export const RD_MOD_META = 1 << 3;
+export const RD_MOD_CAPS_LOCK = 1 << 4;
+
+/** Converts DOM keyboard modifier flags into the `ferryx_rd_proto::Modifiers` bitmask. */
+export function domEventModifiersMask(event: {
+  shiftKey: boolean;
+  ctrlKey: boolean;
+  altKey: boolean;
+  metaKey: boolean;
+  getModifierState?: (key: "CapsLock") => boolean;
+}): number {
+  let mask = 0;
+  if (event.shiftKey) mask |= RD_MOD_SHIFT;
+  if (event.ctrlKey) mask |= RD_MOD_CTRL;
+  if (event.altKey) mask |= RD_MOD_ALT;
+  if (event.metaKey) mask |= RD_MOD_META;
+  if (event.getModifierState?.("CapsLock")) mask |= RD_MOD_CAPS_LOCK;
+  return mask;
+}
+
+/** True when cross-OS Cmd ↔ Ctrl remapping applies between viewer OS and remote host OS. */
+export function isCrossOsRemapApplicable(
+  viewerIsMac: boolean,
+  hostOs: string | null | undefined,
+): boolean {
+  return viewerIsMac ? hostOs === "windows" || hostOs === "linux" : hostOs === "macos";
+}
+
+function isDiscretePixelWheelDelta(delta: number): boolean {
+  const abs = Math.abs(delta);
+  if (abs === 0 || !Number.isInteger(abs)) return false;
+  return abs % 100 === 0 || abs % 120 === 0;
+}
+
+/**
+ * Classifies and normalizes a DOM `WheelEvent` for remote desktop scroll injection.
+ *
+ * - `DOM_DELTA_LINE` (1) and `DOM_DELTA_PAGE` (2) are discrete wheel steps normalized to
+ *   the host's 100 px-per-notch convention (at least 100 px for a 1-line tick).
+ * - `DOM_DELTA_PIXEL` (0) marks exact integer single-axis multiples of 100/120 as discrete
+ *   mouse-wheel notches, while smooth/trackpad deltas stay pixel-mode without dropping small values.
+ * - Shift+Wheel double-swap guard: when `shiftKey` is held and the browser already swapped vertical
+ *   wheel motion into `deltaX` (`deltaY === 0 && deltaX !== 0`), the horizontal delta is preserved
+ *   without swapping axes again; when a browser leaves vertical motion on `deltaY` under Shift, it
+ *   is likewise kept intact so the remote OS applies Shift+Wheel once.
+ */
+export function classifyWheelEvent(
+  event: { deltaX: number; deltaY: number; deltaMode: number; shiftKey: boolean },
+  pageHeight: number,
+  sensitivity: number,
+  _isMacViewer: boolean,
+): { dx: number; dy: number; discrete: boolean } {
+  const scale = Number.isFinite(sensitivity) && sensitivity > 0 ? sensitivity : 1;
+  const page = Number.isFinite(pageHeight) && pageHeight > 0 ? pageHeight : 800;
+  const rawX = Number.isFinite(event.deltaX) ? event.deltaX : 0;
+  const rawY = Number.isFinite(event.deltaY) ? event.deltaY : 0;
+
+  if (event.deltaMode === 1) {
+    const normalizeLine = (delta: number) =>
+      delta === 0 ? 0 : Math.sign(delta) * Math.max(100, Math.round(Math.abs(delta) * WHEEL_LINE_NOTCH_PX)) * scale;
+    return { dx: normalizeLine(rawX), dy: normalizeLine(rawY), discrete: true };
+  }
+  if (event.deltaMode === 2) {
+    const normalizePage = (delta: number) => (delta === 0 ? 0 : delta * page * scale);
+    return { dx: normalizePage(rawX), dy: normalizePage(rawY), discrete: true };
+  }
+
+  const singleAxis = (rawX === 0 && rawY !== 0) || (rawY === 0 && rawX !== 0);
+  const discrete = singleAxis && (isDiscretePixelWheelDelta(rawX) || isDiscretePixelWheelDelta(rawY));
+  return {
+    dx: rawX === 0 ? 0 : rawX * scale,
+    dy: rawY === 0 ? 0 : rawY * scale,
+    discrete,
+  };
+}
+
+export type RdImeMode = "local" | "remote";
+
+export const RD_REMAP_CMD_TO_CTRL_STORAGE_KEY = "ferryx.rd.remapCmdToCtrl";
+export const RD_IME_MODE_STORAGE_KEY = "ferryx.rd.imeMode";
+
+export type RdInputPreferences = {
+  remapCmdToCtrl: boolean;
+  imeMode: RdImeMode;
+};
+
+export function readRdInputPreferences(): RdInputPreferences {
+  try {
+    const storage = typeof window !== "undefined" ? window.localStorage : null;
+    const rawRemap = storage?.getItem(RD_REMAP_CMD_TO_CTRL_STORAGE_KEY) ?? null;
+    const rawIme = storage?.getItem(RD_IME_MODE_STORAGE_KEY) ?? null;
+    return {
+      remapCmdToCtrl: rawRemap === "false" || rawRemap === "0" ? false : true,
+      imeMode: rawIme === "remote" ? "remote" : "local",
+    };
+  } catch {
+    return { remapCmdToCtrl: true, imeMode: "local" };
+  }
+}
+
+export function writeRdInputPreference<K extends keyof RdInputPreferences>(
+  key: K,
+  value: RdInputPreferences[K],
+): void {
+  try {
+    const storage = typeof window !== "undefined" ? window.localStorage : null;
+    if (!storage) return;
+    const storageKey =
+      key === "remapCmdToCtrl" ? RD_REMAP_CMD_TO_CTRL_STORAGE_KEY : RD_IME_MODE_STORAGE_KEY;
+    storage.setItem(storageKey, String(value));
+  } catch {
+    // Quota or disabled storage: the preference still applies for this session.
+  }
+}
 
 /** Converts a WheelEvent delta to pixels regardless of its deltaMode. */
 export function wheelDeltaPixels(delta: number, deltaMode: number, pagePx: number): number {
@@ -719,6 +862,41 @@ export function rdSurfaceDetach(rdSessionId: string): Promise<void> {
 
 export function rdInput(rdSessionId: string, events: RdInputEvent[]): Promise<void> {
   return rdInvoke<void>("cmd_rd_input", { rdSessionId, events });
+}
+
+export async function rdSetInputCapture(
+  sessionId: string | null,
+  captureShortcuts: boolean,
+  remapCmdToCtrl: boolean,
+): Promise<void> {
+  if (!isTauri()) return;
+  await rdInvoke<void>("cmd_rd_set_input_capture", {
+    sessionId,
+    captureShortcuts,
+    remapCmdToCtrl,
+  });
+}
+
+export async function rdReadLocalClipboard(): Promise<string> {
+  if (isTauri()) {
+    return rdInvoke<string>("cmd_rd_read_local_clipboard");
+  }
+  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.readText === "function") {
+    return navigator.clipboard.readText();
+  }
+  throw new Error("Local clipboard read is unavailable.");
+}
+
+export async function rdWriteLocalClipboard(text: string): Promise<void> {
+  if (isTauri()) {
+    await rdInvoke<void>("cmd_rd_write_local_clipboard", { text });
+    return;
+  }
+  if (typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function") {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  throw new Error("Local clipboard write is unavailable.");
 }
 
 export function rdSpecialKey(rdSessionId: string, action: RdSpecialKeyAction): Promise<void> {
@@ -874,8 +1052,11 @@ export class RdInputSender {
       this.queue[this.queue.length - 1] = event;
     } else if (event.kind === "relativeMove" && last?.kind === "relativeMove") {
       this.queue[this.queue.length - 1] = { kind: "relativeMove", dx: last.dx + event.dx, dy: last.dy + event.dy };
-    } else if (event.kind === "wheel" && last?.kind === "wheel") {
-      this.queue[this.queue.length - 1] = { kind: "wheel", dx: last.dx + event.dx, dy: last.dy + event.dy };
+    } else if (event.kind === "wheel" && last?.kind === "wheel" && Boolean(event.discrete) === Boolean(last.discrete)) {
+      this.queue[this.queue.length - 1] =
+        event.discrete !== undefined || last.discrete !== undefined
+          ? { kind: "wheel", dx: last.dx + event.dx, dy: last.dy + event.dy, discrete: Boolean(event.discrete) }
+          : { kind: "wheel", dx: last.dx + event.dx, dy: last.dy + event.dy };
     } else {
       this.queue.push(event);
     }

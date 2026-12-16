@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { useAppearanceSettings } from "../../lib/appearanceSettings";
+import { usePaneChatPreferences } from "../../lib/usePaneChatPreferences";
 import type * as ChatMathModule from "./chatMath";
 import { chatMathRehypePlugins, remarkMath } from "./chatMath";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
@@ -894,13 +894,13 @@ const PlainCodeBlock: React.FC<CodeBlockProps & { codeText: string; language: st
         </span>
       ))
     : (
-      <HighlightedCodeLines code={codeText} fenceLanguage={language} className="w-full" />
+      <HighlightedCodeLines code={codeText} fenceLanguage={language} className="chat-markdown-codeblock w-full" />
     );
 
   return (
     <div
       dir="ltr"
-      className="my-2.5 rounded-xl border border-chat-border bg-chat-screen overflow-hidden"
+      className="chat-markdown-codeblock my-2.5 rounded-xl border border-chat-border bg-chat-screen overflow-hidden"
     >
       <div className="flex items-center justify-between gap-2 bg-chat-surface pl-3 text-xs text-chat-foreground-secondary">
         <span className="font-mono">{language || "code"}</span>
@@ -1075,8 +1075,8 @@ export function chatTextHasMath(text: string): boolean {
 
 /** The existing markdown pipeline, with math loaded only for opted-in assistant prose. */
 export function ChatProseMarkdown({ text, assistant = false }: { text: string; assistant?: boolean }) {
-  const { settings } = useAppearanceSettings();
-  const enabled = assistant && settings.renderMath && chatTextHasMath(text);
+  const { renderMath } = usePaneChatPreferences();
+  const enabled = assistant && renderMath && chatTextHasMath(text);
   const [math, setMath] = useState<typeof ChatMathModule | undefined>(chatMathModule);
   const [loadError, setLoadError] = useState(false);
   useEffect(() => {
@@ -1095,12 +1095,13 @@ export function ChatProseMarkdown({ text, assistant = false }: { text: string; a
   // With math off the prose is still markdown: remarkMath is only added when enabled, so
   // `$` stays literal on its own (see chatMath.test.tsx) without demoting the whole body
   // to plain text.
-  return <>
+  const markdown = <>
     {loadError && <span role="status">Math renderer unavailable; showing source.</span>}
     <ReactMarkdown remarkPlugins={enabled && math ? [remarkGfm, remarkMath] : [remarkGfm]} rehypePlugins={enabled && math ? chatMathRehypePlugins : []} components={components} urlTransform={chatMarkdownUrlTransform}>
       {text}
     </ReactMarkdown>
   </>;
+  return assistant ? <div className="chat-markdown">{markdown}</div> : markdown;
 }
 
 /** Markdown the page already carries, drawn the way the rest of the chat draws prose. */

@@ -430,6 +430,17 @@ describe("SettingsDialog", () => {
     });
   });
 
+  it("detects an intentionally injected duplicate appearance control in General", () => {
+    render(<SettingsDialog open onClose={vi.fn()} />);
+    const general = screen.getByRole("region", { name: "General" });
+    const duplicate = document.createElement("button");
+    duplicate.setAttribute("aria-label", "Theme mode");
+    general.appendChild(duplicate);
+    try {
+      expect(() => expect(screen.queryByLabelText("Theme mode")).not.toBeInTheDocument()).toThrow();
+    } finally { duplicate.remove(); }
+  });
+
   it("keeps General free of the duplicate appearance summary", () => {
     render(<SettingsDialog open onClose={vi.fn()} />);
 
@@ -444,32 +455,35 @@ describe("SettingsDialog", () => {
 
     expect(screen.getByRole("region", { name: "Appearance" })).toBeInTheDocument();
     expect(screen.getByRole("combobox", { name: "Theme mode" })).toHaveTextContent(/charcoal/i);
-    expect(screen.getByRole("combobox", { name: "Accent color" })).toHaveTextContent(/slate/i);
-    expect(screen.getByRole("combobox", { name: "Interface density" })).toHaveTextContent(/compact/i);
+    expect(screen.queryByRole("combobox", { name: "Accent color" })).not.toBeInTheDocument();
 
     await selectRadixOption("Theme mode", /dark/i);
-    await selectRadixOption("Accent color", /emerald/i);
-    await selectRadixOption("Interface density", /comfortable/i);
 
     const stored = JSON.parse(localStorage.getItem("ferryx.settings.appearance")!);
     expect(stored).toEqual(expect.objectContaining({
       theme: "dark",
-      accentColor: "emerald",
-      density: "comfortable",
     }));
 
     unmount();
     render(<SettingsDialog open onClose={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
     expect(screen.getByRole("combobox", { name: "Theme mode" })).toHaveTextContent(/dark/i);
-    expect(screen.getByRole("combobox", { name: "Accent color" })).toHaveTextContent(/emerald/i);
-    expect(screen.getByRole("combobox", { name: "Interface density" })).toHaveTextContent(/comfortable/i);
 
     fireEvent.click(screen.getByRole("button", { name: "Reset to defaults" }));
     expect(screen.getByRole("combobox", { name: "Theme mode" })).toHaveTextContent(/charcoal/i);
-    expect(screen.getByRole("combobox", { name: "Accent color" })).toHaveTextContent(/slate/i);
-    expect(screen.getByRole("combobox", { name: "Interface density" })).toHaveTextContent(/compact/i);
     expect(localStorage.getItem("ferryx.settings.appearance")).toBeNull();
+  });
+
+  it("keeps math in Chat rather than Appearance and persists the chat preference", () => {
+    render(<SettingsDialog open onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
+    expect(screen.queryByRole("checkbox", { name: "Render math in chat" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Chat" }));
+    const math = screen.getByRole("checkbox", { name: "Render math in chat" });
+    expect(math).toBeChecked();
+    fireEvent.click(math);
+    expect(math).not.toBeChecked();
+    expect(JSON.parse(localStorage.getItem("ferryx.settings.appearance") ?? "{}")).not.toHaveProperty("renderMath");
   });
 
   it("navigates to Browser section, changes search engine and zoom, and persists to localStorage", async () => {
@@ -603,26 +617,18 @@ describe("SettingsDialog", () => {
       fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
 
       await selectRadixOption("Theme mode", /light/i);
-      await selectRadixOption("Accent color", /ocean blue/i);
-      await selectRadixOption("Interface density", /comfortable/i);
 
       expect(loadAppearanceSettings()).toEqual(expect.objectContaining({
         theme: "light",
-        accentColor: "blue",
-        density: "comfortable",
       }));
       expect(events.at(-1)).toEqual(expect.objectContaining({
         theme: "light",
-        accentColor: "blue",
-        density: "comfortable",
       }));
 
       unmount();
       render(<SettingsDialog open onClose={vi.fn()} />);
       fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
       expect(screen.getByRole("combobox", { name: "Theme mode" })).toHaveTextContent(/light/i);
-      expect(screen.getByRole("combobox", { name: "Accent color" })).toHaveTextContent(/ocean blue/i);
-      expect(screen.getByRole("combobox", { name: "Interface density" })).toHaveTextContent(/comfortable/i);
     } finally {
       window.removeEventListener(APPEARANCE_SETTINGS_EVENT, listener);
     }
@@ -692,8 +698,6 @@ describe("SettingsDialog", () => {
     expect(screen.getByText("Software Update")).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "General" })).toBeInTheDocument();
     expect(screen.queryByLabelText("Theme mode")).not.toBeInTheDocument();
-    expect(screen.queryByLabelText("Accent color")).not.toBeInTheDocument();
-    expect(screen.queryByLabelText("Interface density")).not.toBeInTheDocument();
     expect(screen.queryByText("Color scheme")).not.toBeInTheDocument();
     expect(screen.queryByText("Density")).not.toBeInTheDocument();
   });

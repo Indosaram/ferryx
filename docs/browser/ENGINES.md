@@ -196,7 +196,7 @@ engine is their in-app path. Cancelling any handoff leaves the original tab as i
 | --- | --- |
 | Engine not installed | New tabs use the system webview |
 | Platform without an engine build (any OS/arch `platform_key()` doesn't name) | Tabs use the system webview, status is `Unsupported` |
-| Linux on a native Wayland session whose compositor lacks `wl_subcompositor`, `wl_shm` or `wp_viewporter`, or with engine `156.2.0-ferryx.1` | Tabs use WebKitGTK, status is `Installed` with `inactive: "wayland-session"` and the cause in `inactiveDetail` |
+| Linux on a native Wayland session whose compositor lacks `wl_subcompositor`, `wl_shm` or `wp_viewporter`, or with an engine older than `156.2.0-ferryx.3` (the published `156.2.0-ferryx.2` has no off-screen tabs on any OS) | Tabs use WebKitGTK, status is `Installed` with `inactive: "wayland-session"` and the cause in `inactiveDetail` |
 | Engine process exits or refuses a command | Ferryx closes that profile's Chromium tabs |
 | Engine window closed inside the engine | Ferryx reaps the engine and closes the Ferryx tab |
 

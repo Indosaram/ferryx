@@ -144,32 +144,6 @@ const NO_GAP_HISTORY_BYTES = 512 * 1024;
 const QA_KEEPER_LABEL = 'com.ferryx.qa.ptykeeper';
 /** The label this harness must never write, load, or unload. */
 const PRODUCTION_KEEPER_LABEL = 'com.ferryx.ptykeeper';
-/**
- * `keeper_startup.rs`: `KEEPER_OWNERSHIP_POLICY_ENV`, the daemon-start routing override. It is a
- * policy for *new* sessions only -- the same startup pass attaches every keeper-held session before it
- * applies the flag -- so starting a daemon with it can never strand a surviving shell.
- */
-const KEEPER_OWNERSHIP_ENV = 'FERRYX_KEEPER_OWNERSHIP';
-/**
- * `keeper_startup.rs::OwnershipPolicy::parse`, exactly: every spelling the daemon accepts, lowercased
- * the way it lowercases. Absent or empty means `unchanged`; any other value is a typo the daemon logs
- * and then ignores, which is why `startDaemon` refuses one rather than forwarding it -- a case that
- * asked for a disable would otherwise run with routing it never had.
- */
-const OWNERSHIP_POLICY_VALUES = Object.freeze([
-  'enabled',
-  'enable',
-  'on',
-  'true',
-  '1',
-  'disabled',
-  'disable',
-  'off',
-  'false',
-  '0',
-  'unchanged',
-  'auto',
-]);
 
 /** `protocol.rs`: Kind discriminants. Never renumbered. */
 const KIND = Object.freeze({
@@ -562,11 +536,9 @@ async function readOwnershipTable(dataDir) {
  *
  * `planPaths(root).dataDir` is one directory per RUN, not per case (`planPaths` -> `dataDir`), and
  * `pty-ownership.json` lives in it, so every durable thing a case writes outlives the case. That is
- * not a property of the product under test, it is a side effect of the fixture layout: a case that
- * ends with routing pinned off (`FERRYX_KEEPER_OWNERSHIP=disabled`, `ownership-disable-attaches-
- * keeper-sessions`) or whose last daemon never flipped the flag leaves `keeperOwnershipEnabled`
- * behind, and the next case's daemon starts under `Unchanged` -- reading a decision the previous
- * case made. A case that needs a keeper-owned session then fails on the ordering of the run, which is
+ * not a property of the product under test, it is a side effect of the fixture layout: a case whose
+ * last daemon wrote the flag leaves `keeperOwnershipEnabled` behind, and the next case's daemon would
+ * read a decision the previous case made before its own start pass writes it off. A case that needs a keeper-owned session then fails on the ordering of the run, which is
  * exactly what `mixed-generation-replacement-and-crash` reported ("not keeper-owned").
  *
  * Removing the file is the whole reset: `OwnershipStore::load()` treats a missing file as
@@ -2620,29 +2592,10 @@ class Context {
     // No `FERRYX_DAEMON_ROLE` exists in the tree; inventing one would look like configuration and be
     // silently ignored. The role only labels evidence.
     //
-    // Ownership mode is an environment policy read at daemon start, not a CLI verb: nothing in the
-    // tree accepts `--ownership`, and `FERRYX_KEEPER_OWNERSHIP` is the production surface (see
-    // `keeper_startup.rs::OwnershipPolicy::from_env`). It is forwarded to the child, never applied in
-    // this process, because the flag is a startup decision.
-    //
-    // A value the daemon does not accept is still refused here instead of being forwarded: the
-    // daemon's own answer to a typo is to log it and keep the persisted flag, so a case that asked for
-    // "disabled" would run with routing it never had and the evidence would look like a disable.
-    //
-    // Omitted, the variable is not set at all: an absent value *is* `unchanged` to the daemon, and
-    // forwarding that spelling explicitly would change the environment every other case runs under
-    // for no gain.
-    let ownership = null;
-    if (options?.ownership) {
-      ownership = String(options.ownership).trim().toLowerCase();
-      if (!OWNERSHIP_POLICY_VALUES.includes(ownership)) {
-        throw fail(
-          FAIL.USAGE,
-          `${KEEPER_OWNERSHIP_ENV}=${JSON.stringify(options.ownership)} is not one the daemon parses; it accepts ${OWNERSHIP_POLICY_VALUES.join('|')}`,
-        );
-      }
-    }
-    const env = this.env(ownership ? { [KEEPER_OWNERSHIP_ENV]: ownership } : {});
+    // There is no ownership setting to pass: every start writes the new-session routing flag off
+    // (`keeper_startup::reconcile_and_route_new_sessions_to_daemon`), so every new PTY is opened in
+    // the daemon process.
+    const env = this.env({});
     const child = spawn(argv[0], argv.slice(1), {
       cwd: this.paths.repo,
       env,
@@ -2727,7 +2680,6 @@ class Context {
       step: 'ready',
       generation: this.daemonStarts,
       pid: child.pid,
-      ownership: ownership ? `${KEEPER_OWNERSHIP_ENV}=${ownership}` : 'default',
       identity: client.identity,
       stdoutBanner: this.daemonProcess.stdout.includes('FERRYX_DAEMON_READY'),
     });
@@ -2886,8 +2838,9 @@ async function keeperStartPassUnavailable(ctx) {
       detail: `${GAP.KEEPER_INTEGRATION_ABSENT} (the source surfaces could not be read to name the missing seam: ${detail})`,
     };
   }
-  // A start pass that is not compiled cannot run, and nothing else flips the routing flag: the flag
-  // is persisted truth written by `activate_new_sessions`, which only `start_production` calls. The
+  // A start pass that is not compiled cannot run, and nothing else writes the routing flag: the flag
+  // is persisted truth written by `reconcile_and_route_new_sessions_to_daemon`, which only
+  // `start_production` calls, and since todo 6 it only ever writes it off. The
   // source says the whole module is macOS-only, so on any other host the daemon binary has no start
   // pass to refuse with -- it simply has no such code. On macOS this is false and the payload check
   // below is what decides.
@@ -5582,15 +5535,15 @@ defineCase(
  * migration: direct session first, enable, then a keeper session. `fdMigrationPresent` is therefore
  * not a prerequisite of this scenario, and treating it as one blocked a case that is drivable.
  *
- * Two production facts make the ordering work, and both are the reason this is a real test:
+ * Why this case can no longer reach a keeper-owned session:
  *
- *   - `OwnershipTable::new_session_owner()` consults only the persisted flag, and
- *     `terminal/pty.rs` asks `routes_new_sessions_to_keeper()` at *every* spawn, re-reading the
- *     table from disk. A session spawned before the flag was enabled is never rewritten; it simply
- *     drains under its original owner.
- *   - The flag is written by `start_production` -> `activate_new_sessions` -> `activate_ownership`
- *     at daemon start, so enabling it is a restart boundary, and `may_activate` is false on an
- *     isolated runtime, so no `launchctl` call is involved.
+ *   - `terminal/pty.rs` no longer consults the flag at spawn: every new PTY is opened in the daemon
+ *     process. A keeper session an earlier build spawned is never rewritten; it simply drains under
+ *     its original owner.
+ *   - The flag is written at daemon start by `start_production` ->
+ *     `reconcile_and_route_new_sessions_to_daemon`, which writes it OFF on every start: no
+ *     production path enables it any more, so `ownershipEnableSurface` is absent and this case
+ *     reports OWNERSHIP_FLAG_ABSENT before it spawns anything.
  *
  * What the *daemon* needs beyond that is the bundle layout `bundle_keeper_dir` derives from
  * `current_exe()`: a plain cargo binary yields `PayloadAbsent` and never installs the runtime. The
@@ -5643,11 +5596,10 @@ defineCase(
     // keeper-routed, and the daemon answers `Session '<id>' not found` because a keeper-routed spawn
     // never inserts a `PtySession` into `pty_manager` (`terminal/pty.rs:729-750` returns before the
     // insert at `:870-872`), which is what `handle_spawn_requested` describes back through
-    // `handle_describe_session` (`session_service.rs:3844`). `FERRYX_KEEPER_OWNERSHIP=disabled` is the
-    // production surface for pinning this (`keeper_startup.rs:766` names the variable,
-    // `OwnershipPolicy::parse` at `:772-784` accepts `disabled`, and `apply_policy` at `:955-963`
-    // turns it into the disable write), so the phase is made deterministic instead of inherited.
-    ctx.daemon = await ctx.startDaemon({ role: 'mixed-direct', binary: bundledDaemon, ownership: 'disabled' });
+    // `handle_describe_session` (`session_service.rs:3844`). Every daemon start writes the flag off
+    // (`keeper_startup::reconcile_and_route_new_sessions_to_daemon`), so the phase is deterministic
+    // instead of inherited.
+    ctx.daemon = await ctx.startDaemon({ role: 'mixed-direct', binary: bundledDaemon });
 
     // Phase 1 of the sequence: a direct-owned session, spawned while the flag is still off.
     const directId = randomUUID();
@@ -6213,9 +6165,9 @@ defineCase(
  * Plan Phase 3, ownership flag: after the flag is disabled, every session the keeper already owns is
  * still attached and readable, and only *new* sessions stop going to the keeper.
  *
- * The disable is `FERRYX_KEEPER_OWNERSHIP=disabled`, read at daemon start by
- * `keeper_startup::reconcile_and_activate`. That pass attaches every keeper-held session first and
- * applies the policy second, inside one function, so a disable cannot strand a shell by ordering.
+ * The disable is the daemon start itself: `keeper_startup::reconcile_and_route_new_sessions_to_daemon`
+ * attaches every keeper-held session first and writes the flag off second, inside one function, so a
+ * disable cannot strand a shell by ordering.
  * This case drives exactly that boundary: sessions are created under an enabled daemon, that daemon
  * is stopped with SIGTERM (`shutdown_gracefully`, not a handover), and the successor that has to
  * serve them starts with ownership disabled.
@@ -6275,11 +6227,7 @@ defineCase(
     // `shutdown_gracefully`, not a handover: this daemon gives up its socket without transferring
     // ownership, which is what leaves the keeper holding every session for its successor.
     await ctx.killDaemon('SIGTERM');
-    ctx.daemon = await ctx.startDaemon({
-      role: 'own-disabled',
-      binary: bundledDaemon,
-      ownership: 'disabled',
-    });
+    ctx.daemon = await ctx.startDaemon({ role: 'own-disabled', binary: bundledDaemon });
 
     // The policy really ran. Without this, everything below would be asserting continuity under a flag
     // that was never written -- the exact claim `startDaemon` used to refuse to make.
@@ -6287,7 +6235,7 @@ defineCase(
     if (disabledTable?.keeperOwnershipEnabled !== false) {
       throw fail(
         FAIL.PROTOCOL,
-        `${KEEPER_OWNERSHIP_ENV}=disabled did not clear the new-session routing flag (table: ${JSON.stringify(disabledTable)})`,
+        `the daemon start did not write the new-session routing flag off (table: ${JSON.stringify(disabledTable)})`,
       );
     }
 
@@ -6367,7 +6315,7 @@ defineCase(
     if (freshIsKeeperOwned) {
       throw fail(
         FAIL.PROTOCOL,
-        `${freshId} was spawned after ${KEEPER_OWNERSHIP_ENV}=disabled and is keeper-owned, so the disable did not change which owner new sessions get`,
+        `${freshId} was spawned after the disabling start and is keeper-owned, so the disable did not change which owner new sessions get`,
       );
     }
     const tableAfterFresh = await readOwnershipTable(ctx.paths.dataDir);
@@ -6394,7 +6342,6 @@ defineCase(
 
     await ctx.evidence.record({
       case: 'ownership-disable-attaches-keeper-sessions',
-      ownershipEnv: `${KEEPER_OWNERSHIP_ENV}=disabled`,
       preExisting: before,
       attachedPids: before.map((entry) => liveById.get(entry.sessionId)?.localChildPid ?? null),
       postDisableSession: freshId,
@@ -6818,9 +6765,9 @@ async function buildPrerequisites(ctx, options, binaries) {
     // `keeper_ownership_enabled`, but a module no wired file references is never consulted at
     // runtime, so the flag is not reachable from a session.
     //
-    // Enable and disable are judged separately because they are different seams: enable is the
-    // desktop start pass calling `activate_new_sessions`, disable is `OwnershipPolicy` reading
-    // `FERRYX_KEEPER_OWNERSHIP` at daemon start and `reconcile_and_activate` writing the flag off.
+    // Enable and disable are judged separately because they are different seams: enable would be a
+    // production `activate_ownership` / `set_keeper_enabled(true)` call (none exists since todo 6),
+    // disable is `reconcile_and_route_new_sessions_to_daemon` writing the flag off at every start.
     // A tree with only the enable half can still produce keeper-owned sessions, so collapsing the two
     // would either hide a working enable path or claim a disable path that does not exist.
     const flagReachable = surfaces.ownershipFlagPresent && surfaces.keeperSessionWired.length > 0;
@@ -7195,7 +7142,7 @@ export async function main(argv = process.argv.slice(2)) {
  *  2. roll back to a build without keeper support: refused, typed, naming the live keeper count.
  *  3. end the keeper session, restart so the vanished row is written off, then roll back again: it
  *     must now succeed.
- *  4. disable the flag with `FERRYX_KEEPER_OWNERSHIP=disabled` on a restart, then attach a keeper
+ *  4. disable the flag with a restart (every start writes it off), then attach a keeper
  *     session created while the flag was still on. It runs last so a gap here cannot preempt stages
  *     1-3, and it is guarded on the measured `ownershipDisableSurface` so a tree without the disable
  *     path still reports the gap instead of skipping the stage.
@@ -7238,16 +7185,16 @@ defineCase(
     // The flag lives in `planPaths(root).dataDir`, which is one directory per RUN, not per case, so a
     // flag left by an earlier case would route this spawn to the keeper and the case would fail with
     // "<id> is keeper-owned before the flag was ever enabled" (run12). `runCase` resets that table
-    // before every case, and `FERRYX_KEEPER_OWNERSHIP=disabled` pins the state this step needs on top
-    // of that (`keeper_startup.rs::OwnershipPolicy::from_env`), the same way `mixed-ownership-drain`
-    // does it above. Disabling is a routing rule for *new* sessions only: it still attaches keeper
-    // sessions that already exist, so the later stages are untouched.
-    ctx.daemon = await ctx.startDaemon({ role: 'seq-direct', binary: bundledDaemon, ownership: 'disabled' });
+    // before every case, and every daemon start writes the flag off on top of that
+    // (`keeper_startup::reconcile_and_route_new_sessions_to_daemon`), the same way
+    // `mixed-ownership-drain` relies on it above. Disabling is a routing rule for *new* sessions only:
+    // it still attaches keeper sessions that already exist, so the later stages are untouched.
+    ctx.daemon = await ctx.startDaemon({ role: 'seq-direct', binary: bundledDaemon });
     const tableBeforeEnable = await readOwnershipTable(ctx.paths.dataDir);
     if (tableBeforeEnable?.keeperOwnershipEnabled !== false) {
       throw fail(
         FAIL.PROTOCOL,
-        `${KEEPER_OWNERSHIP_ENV}=disabled did not leave the routing flag off (table: ${JSON.stringify(tableBeforeEnable)}), so a direct-owned session cannot be created`,
+        `the daemon start did not leave the routing flag off (table: ${JSON.stringify(tableBeforeEnable)}), so a direct-owned session cannot be created`,
       );
     }
     const directId = randomUUID();
@@ -7388,16 +7335,16 @@ defineCase(
     // The keeper session from step 1 was ended to let the rollback succeed, so the attach target has
     // to be a new keeper session created while the flag is still on.
     //
-    // `FERRYX_KEEPER_OWNERSHIP=disabled` is the production disable: `OwnershipPolicy::from_env` reads
-    // it at daemon start and `reconcile_and_activate` applies it after attaching. A tree without that
-    // seam keeps the gap instead of reporting a stage it never drove.
+    // The production disable is the daemon start: `reconcile_and_route_new_sessions_to_daemon` writes
+    // the flag off after attaching. A tree without that seam keeps the gap instead of reporting a
+    // stage it never drove.
     if (!surfaces.ownershipDisableSurface) {
       await ctx.evidence.record({
         case: 'enable-disable-rollback-sequence',
         step: 'disable',
         absent: 'ownershipDisableSurface',
         driven: ['both-owners-live', 'rollback-refused-with-count', 'rollback-succeeded-once-ended'],
-        note: `nothing in production clears the keeper flag (no startup pass reads ${KEEPER_OWNERSHIP_ENV}=disabled), so disable-then-attach is undriven`,
+        note: 'nothing in production clears the keeper flag (no startup pass writes it off), so disable-then-attach is undriven',
       });
       throw gap(
         GAP.OWNERSHIP_FLAG_ABSENT,
@@ -7425,16 +7372,12 @@ defineCase(
     // SIGTERM is `shutdown_gracefully`, not a handover: the daemon yields its socket without
     // transferring ownership, which is what leaves the keeper holding `strandId` for the successor.
     await ctx.killDaemon('SIGTERM');
-    ctx.daemon = await ctx.startDaemon({
-      role: 'seq-disabled',
-      binary: bundledDaemon,
-      ownership: 'disabled',
-    });
+    ctx.daemon = await ctx.startDaemon({ role: 'seq-disabled', binary: bundledDaemon });
     const afterDisable = await readOwnershipTable(ctx.paths.dataDir);
     if (afterDisable?.keeperOwnershipEnabled !== false) {
       throw fail(
         FAIL.PROTOCOL,
-        `${KEEPER_OWNERSHIP_ENV}=disabled did not clear the new-session routing flag (table: ${JSON.stringify(afterDisable)})`,
+        `the daemon start did not write the new-session routing flag off (table: ${JSON.stringify(afterDisable)})`,
       );
     }
     const stranded = await until(`the disabled daemon lists ${strandId}`, 30_000, async () => {
@@ -7478,7 +7421,6 @@ defineCase(
       counted,
       plists,
       report,
-      ownershipEnv: `${KEEPER_OWNERSHIP_ENV}=disabled`,
       disabledSession: strandId,
       disabledSessionPid: strandEntry.pid,
     });

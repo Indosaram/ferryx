@@ -3,8 +3,6 @@
 #   scripts/build-remote.sh <slug> -- <command...>   # the normal way: picks, runs, releases
 #   FERRYX_BUILD_OWNER_PID=<pid> scripts/pick-build-host.sh   # claim held while <pid> is alive
 #   FERRYX_BUILD_OWNER_PID=<pid> scripts/pick-build-host.sh --release <host>   # end it early
-#   scripts/build-remote.sh --os linux <slug> -- <command...>   # only hosts of that OS (linux|darwin|win32);
-#                                                 # the flag form of FERRYX_BUILD_OS below
 # A claim always names its owner pid and ends when that process exits, so a host is never
 # held by a claim nobody can account for. A host whose remote command outlived its driver
 # is seen through that command's heartbeat on the host (fx_remote_run_script), not
@@ -13,7 +11,8 @@
 # A roster line with `slots=<n>` takes up to n claims at once; stdout is still the host
 # name alone, stderr names the slot, and --release finds the caller's own slot.
 # Two optional filters narrow the roster before any claim or idle check:
-#   FERRYX_BUILD_OS=linux|darwin|windows   only lines running that OS: a line's `os=` field,
+#   FERRYX_BUILD_OS=linux|darwin|windows (or `--os <os>` as the first argument; win32 is
+#     accepted for windows)   only lines running that OS: a line's `os=` field,
 #     else its transport (ssh-darwin, ssh-win32, ssh-unix/instabox/cloud = linux), else for a
 #     relay line `uname -s` asked through `ferryx-cli exec`. A line whose OS stays unknown
 #     (unknown transport, failed probe) is skipped. Unset, every line is a candidate.
@@ -44,13 +43,17 @@ if [ "${1:-}" = "--release" ]; then
     *) echo "picker: cannot release '$2': the claim could not be removed" >&2; exit 1 ;;
   esac
 fi
-# `--os <linux|darwin|win32>` is the command-line form of FERRYX_BUILD_OS (win32 = windows),
-# which build-remote.sh forwards; the filter itself is applied below.
+WANT_OS=${FERRYX_BUILD_OS:-}
 if [ "${1:-}" = "--os" ]; then
   # An explicit empty value is a usage error, never a silently disabled filter.
-  [ $# -eq 2 ] && [ -n "$2" ] || { echo "usage: $0 --os <linux|darwin|win32>" >&2; exit 2; }
-  case "$2" in win32) FERRYX_BUILD_OS=windows ;; *) FERRYX_BUILD_OS=$2 ;; esac
+  [ $# -eq 2 ] && [ -n "$2" ] || { echo "usage: $0 --os <linux|darwin|windows>" >&2; exit 2; }
+  WANT_OS=$2
 fi
+[ "$WANT_OS" != win32 ] || WANT_OS=windows
+case "$WANT_OS" in
+  ''|linux|darwin|windows) ;;
+  *) echo "picker: FERRYX_BUILD_OS/--os must be linux, darwin or windows (got '$WANT_OS')" >&2; exit 2 ;;
+esac
 OWNER=${FERRYX_BUILD_OWNER_PID:-}
 case "$OWNER" in ''|*[!0-9]*) OWNER="" ;; esac
 [ "${OWNER:-0}" -gt 0 ] 2>/dev/null || OWNER=""
@@ -58,11 +61,6 @@ fx_pid_alive "$OWNER" || {
   echo "picker: a claim needs a live owner process; run the build with scripts/build-remote.sh <slug> -- <command...>, or set FERRYX_BUILD_OWNER_PID to the live pid that drives it and holds the host until it exits" >&2
   exit 2
 }
-WANT_OS=${FERRYX_BUILD_OS:-}
-case "$WANT_OS" in
-  ''|linux|darwin|windows) ;;
-  *) echo "picker: FERRYX_BUILD_OS must be linux, darwin or windows (got '$WANT_OS')" >&2; exit 2 ;;
-esac
 NO_CLOUD=${FERRYX_BUILD_NO_CLOUD:-}
 
 # relay_os <host>: the OS of a relay host, asked through the same `ferryx-cli exec` channel
@@ -89,7 +87,9 @@ probe() {
       # Windows has no /proc and no uptime load field, so the numbers come from
       # PowerShell. It is fed on stdin: the remote COMSPEC may be pwsh (so a
       # one-line -Command string is re-parsed and mangled) and -EncodedCommand
-      # would bury a base64 blob in this script. stdin needs neither.
+      # would bury a base64 blob in this script. stdin needs neither. `-Command -`
+      # only runs a line once the next one arrives, so the script ends with a blank
+      # line: without it the final Write-Output never runs and the host reads as unreachable.
       tmo 40 ssh -o ConnectTimeout=8 -o BatchMode=yes -T "$2" "powershell -NoProfile -NonInteractive -Command -" 2>/dev/null <<'PWSH' | tr -d '\r' | tail -1
 $ProgressPreference='SilentlyContinue'
 $c=[int](Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
@@ -116,6 +116,7 @@ if (Test-Path $rd) {
 # line ends it; without the blank line above, nothing after the block ever runs.
 if (-not $r) { $r='-' }
 Write-Output "$c $l $m $d $b $r"
+
 PWSH
       ;;
     instabox)   tmo 40 instabox exec "$2" -- 'echo "$(nproc) $(cut -d" " -f1 /proc/loadavg) $(awk "/MemAvailable/{printf \"%d\",\$2/1048576}" /proc/meminfo) $(df -k /data | awk "NR==2{printf \"%d\",\$4/1048576}") $(pgrep -x -c "cargo|rustc|zig")"' 2>/dev/null | tail -1 ;;
@@ -357,6 +358,7 @@ Paid fallbacks, in this order:
      Prepaid credits; the only paid path that can produce macOS app bundles.
 Ask the user before spending on either.
 MSG
+  [ -z "$WANT_OS" ] || echo "(only $WANT_OS hosts were considered)" >&2
   exit 3
 fi
 # Slots are tried lowest first, so slot 1 - the name an older picker reads - is filled

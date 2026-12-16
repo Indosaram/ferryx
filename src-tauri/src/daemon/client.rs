@@ -8865,7 +8865,7 @@ mod tests {
         assert_eq!(absent.message, EXISTING_ONLY_NO_DAEMON_MESSAGE);
 
         // A socket file nothing listens on: connection refused, still no daemon.
-        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        crate::test_support::stale_unix_socket(&socket);
         assert_eq!(
             client.existing_only_absence().await.message,
             EXISTING_ONLY_NO_DAEMON_MESSAGE

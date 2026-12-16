@@ -1301,6 +1301,144 @@ async fn ssh_input_probe(path: &str) {
     server.stop().await;
 }
 
+/// SSH-pane keystrokes keep the host awake like local-pane ones; a terminal report the client's
+/// terminal sends back (here a focus-in) is not the user typing and does not.
+#[tokio::test]
+async fn ssh_pane_input_extends_the_awake_lease_but_a_terminal_report_does_not() {
+    use crate::remote::backend::RemoteRecoveryStatus;
+    use crate::terminal::remote::RemoteConnectionState::Connected;
+    let mut backend = SocketBackend::new(None);
+    let (tx, _) = tokio::sync::watch::channel(RemoteRecoveryStatus {
+        state: Connected,
+        generation: 7,
+    });
+    Arc::get_mut(&mut backend).unwrap().recovery_tx = Some(tx);
+    let state = socket_state(backend.clone());
+    let (token, _) = pair(&state, DevicePermission::Control);
+    let server = SecurityServer::start(Arc::clone(&state)).await;
+    let mut socket = open_ws_stream(server.addr, "/api/v1/terminal/session", Some(&token)).await;
+    recovery_status(&mut socket, "connected", "7").await;
+    frame(&mut socket).await;
+    let attached = state
+        .activity_lease
+        .last_activity()
+        .expect("the attach is activity");
+
+    write_client_ws_frame(
+        &mut socket,
+        1,
+        br#"{"type":"remoteWrite","generation":"7","data":"\u001b[I"}"#,
+    )
+    .await;
+    // The backend echoes every accepted write, so its frame shows the report was handled.
+    frame(&mut socket).await;
+    assert_eq!(backend.completed_inputs.load(Ordering::SeqCst), 1);
+    assert_eq!(state.activity_lease.last_activity(), Some(attached));
+
+    write_client_ws_frame(
+        &mut socket,
+        1,
+        br#"{"type":"remoteWrite","generation":"7","data":"typed"}"#,
+    )
+    .await;
+    frame(&mut socket).await;
+    assert_eq!(backend.completed_inputs.load(Ordering::SeqCst), 2);
+    assert!(state
+        .activity_lease
+        .last_activity()
+        .is_some_and(|at| at > attached));
+    drop(socket);
+    server.stop().await;
+}
+
+/// A terminal socket the loopback browser session opened is local desktop use: its keystrokes
+/// never move the awake lease, while a paired device's do (the test above).
+#[tokio::test]
+async fn cookie_session_terminal_input_does_not_extend_the_awake_lease() {
+    use crate::remote::backend::RemoteRecoveryStatus;
+    use crate::remote::web_login::{session_cookie_name, CSRF_HEADER, WEB_EXCHANGE_PATH};
+    use crate::terminal::remote::RemoteConnectionState::Connected;
+    let dir = tempfile::tempdir().unwrap();
+    let service = crate::remote::server::install_test_web_login_service(dir.path());
+    let mut backend = SocketBackend::new(None);
+    let (tx, _) = tokio::sync::watch::channel(RemoteRecoveryStatus {
+        state: Connected,
+        generation: 7,
+    });
+    Arc::get_mut(&mut backend).unwrap().recovery_tx = Some(tx);
+    let state = socket_state(backend.clone());
+    let (_, device) = pair(&state, DevicePermission::Control);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // The browser session cookie is checked against the listener's port and loopback peer.
+    state.config.write().port = addr.port();
+    let router = create_remote_router(Arc::clone(&state));
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move {
+        let service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+        axum::serve(listener, service).await.unwrap();
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let minted = service.mint_ticket(&device.id, addr.port()).unwrap();
+    let exchanged = client
+        .post(format!("{base}{WEB_EXCHANGE_PATH}"))
+        .header(reqwest::header::ORIGIN, &base)
+        .json(&serde_json::json!({ "ticket": minted.ticket }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exchanged.status().as_u16(), 200);
+    let cookie_prefix = format!("{}=", session_cookie_name(addr.port()));
+    let cookie = exchanged
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|value| value.starts_with(&cookie_prefix))
+        .and_then(|value| value.split(';').next())
+        .expect("port-named session cookie")
+        .to_owned();
+    let session: serde_json::Value = exchanged.json().await.unwrap();
+    let csrf = session["csrfToken"].as_str().unwrap().to_owned();
+    // The browser session mints the socket ticket, as the web client does.
+    let minted: serde_json::Value = client
+        .post(format!("{base}/api/v1/socket-ticket"))
+        .header(reqwest::header::COOKIE, &cookie)
+        .header(reqwest::header::ORIGIN, &base)
+        .header(CSRF_HEADER, &csrf)
+        .json(&serde_json::json!({ "target": "/api/v1/terminal/session" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ticket = minted["ticket"].as_str().expect("a socket ticket");
+    let path = format!("/api/v1/terminal/session?ticket={ticket}");
+    let mut socket = open_ws_stream(addr, &path, None).await;
+    recovery_status(&mut socket, "connected", "7").await;
+    frame(&mut socket).await;
+    assert_eq!(state.activity_lease.sockets(), 0);
+
+    write_client_ws_frame(
+        &mut socket,
+        1,
+        br#"{"type":"remoteWrite","generation":"7","data":"typed"}"#,
+    )
+    .await;
+    // The backend echoes every accepted write, so its frame shows the keys were handled.
+    frame(&mut socket).await;
+    assert_eq!(backend.completed_inputs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        state.activity_lease.last_activity(),
+        None,
+        "the loopback browser session's keystrokes must not keep the host awake"
+    );
+    drop(socket);
+    tasks.shutdown().await;
+}
+
 #[tokio::test]
 async fn ssh_reconnect_safety_web_raw_status_input_probe() {
     ssh_input_probe("/api/v1/terminal/session").await;

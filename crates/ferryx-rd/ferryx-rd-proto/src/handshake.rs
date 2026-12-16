@@ -43,9 +43,52 @@ impl Capabilities {
     pub const DIRECT_PATH: Self = Self(1 << 25);
     /// Display mode list, change and restore (`DisplayMode*` control messages).
     pub const DISPLAY_MODE: Self = Self(1 << 22);
+    /// Chunked UTF-8 text clipboard sync above the legacy 4 KiB limit.
+    pub const CLIPBOARD_TEXT_CHUNK: Self = Self(1 << 26);
+    /// Bulk UTF-8 Unicode text injection control message (`ControlMessage::UnicodeText`).
+    pub const UNICODE_TEXT: Self = Self(1 << 27);
+    /// Distinguishes discrete wheel notches (`WHEEL_UNIT_DISCRETE`) from pixel scroll deltas.
+    pub const WHEEL_UNIT: Self = Self(1 << 28);
+    /// Host operating system identity flags advertised in `Handshake::capabilities`.
+    pub const HOST_OS_MACOS: Self = Self(1 << 29);
+    pub const HOST_OS_WINDOWS: Self = Self(1 << 30);
+    pub const HOST_OS_LINUX: Self = Self(1 << 31);
 
     pub const fn empty() -> Self {
         Self(0)
+    }
+
+    /// Returns the host OS capability bit for the platform this binary was built for.
+    pub const fn current_host_os() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::HOST_OS_MACOS
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::HOST_OS_WINDOWS
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Self::HOST_OS_LINUX
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            Self::empty()
+        }
+    }
+
+    /// Returns `"macos"`, `"windows"`, or `"linux"` when exactly one host OS bit is set.
+    pub const fn host_os_name(self) -> Option<&'static str> {
+        let mac = self.contains(Self::HOST_OS_MACOS);
+        let win = self.contains(Self::HOST_OS_WINDOWS);
+        let lin = self.contains(Self::HOST_OS_LINUX);
+        match (mac, win, lin) {
+            (true, false, false) => Some("macos"),
+            (false, true, false) => Some("windows"),
+            (false, false, true) => Some("linux"),
+            _ => None,
+        }
     }
 
     pub const fn all() -> Self {
@@ -75,7 +118,10 @@ impl Capabilities {
                 | Self::CURSOR_METADATA.0
                 | Self::DIRECT_PATH.0
                 | Self::DISPLAY_MODE.0
-                | Self::INPUT_ECHO.0,
+                | Self::INPUT_ECHO.0
+                | Self::CLIPBOARD_TEXT_CHUNK.0
+                | Self::UNICODE_TEXT.0
+                | Self::WHEEL_UNIT.0,
         )
     }
 

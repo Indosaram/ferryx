@@ -1347,7 +1347,7 @@ fn sanitize_relay_stage(raw: &str) -> Option<&'static str> {
 /// The typed code of a `browser/command` plain-text refusal (`CODE: detail`), when it is one
 /// the browser route answers with.
 fn browser_command_refusal_code(bytes: &[u8]) -> Option<&'static str> {
-    const CODES: [&str; 12] = [
+    const CODES: [&str; 14] = [
         "BROWSER_FORBIDDEN",
         "BROWSER_NOT_FOUND",
         "BROWSER_DRIVER_BUSY",
@@ -1359,6 +1359,8 @@ fn browser_command_refusal_code(bytes: &[u8]) -> Option<&'static str> {
         "BROWSER_URL_SCHEME_DENIED",
         "BROWSER_DIALOG_BLOCKING",
         "BROWSER_UNAVAILABLE",
+        "BROWSER_ENGINE_NOT_INSTALLED",
+        "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED",
         "RATE_LIMITED",
     ];
     let text = std::str::from_utf8(bytes).ok()?;

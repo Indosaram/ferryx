@@ -288,8 +288,9 @@ pub struct TerminalService {
     paired: Arc<super::paired_runtime::Runtime>,
     lifecycle: Arc<Mutex<SessionLifecycleRegistry>>,
     pastes: Arc<PasteRegistry>,
-    /// The keeper path, absent until the daemon installs one. Every keeper branch below is a
-    /// lookup on this, so a build with no keeper keeps exactly the direct-ownership behaviour.
+    /// The keeper that still holds sessions an earlier build spawned on it, absent until the
+    /// daemon's startup pass installs it. Every keeper branch below is a lookup on this; no new
+    /// session is ever spawned on the keeper.
     #[cfg(unix)]
     keeper: Arc<parking_lot::RwLock<Option<Arc<crate::daemon::keeper_session::KeeperRuntime>>>>,
     /// The predecessors this daemon routes sessions to, shared with its `SessionRouter`.
@@ -497,11 +498,10 @@ impl TerminalService {
         &self.legacy_routes
     }
 
-    /// Installs the keeper path. From here on, a new local session goes to the keeper when the
-    /// durable flag routes it there, and every keeper-owned session's I/O is dispatched to it.
+    /// Installs the keeper path, so every session the keeper still holds has its I/O dispatched to
+    /// it. New sessions are unaffected: every spawn opens its master in this process.
     #[cfg(unix)]
     pub fn install_keeper(&self, keeper: Arc<crate::daemon::keeper_session::KeeperRuntime>) {
-        self.pty_manager.set_keeper(Arc::clone(&keeper));
         *self.keeper.write() = Some(keeper);
     }
 
@@ -642,8 +642,8 @@ impl TerminalService {
     /// Distinct from [`Self::keeper_owns`], which is the I/O dispatch test, because the two answer
     /// different questions in a review: `keeper_owns` asks "where do these bytes go", this asks "is
     /// this session one of mine". The routing test cannot use `get_session`, which reads only the
-    /// direct `PtySession` map: a keeper-routed spawn returns before a `PtySession` is inserted
-    /// (`terminal/pty.rs:729-750`), so the lookup is false for a session this daemon is serving.
+    /// direct `PtySession` map: a session the keeper holds has no `PtySession` in this process, so
+    /// the lookup is false for a session this daemon is serving.
     pub(crate) fn keeper_serves(&self, session_id: &str) -> bool {
         #[cfg(unix)]
         {
@@ -677,20 +677,14 @@ impl TerminalService {
 
     /// Retires a keeper pane's vault capability when the pane ends.
     ///
-    /// The durable ownership record is the primary source, because a keeper pane outlives the
-    /// daemon generation that spawned it and the in-memory map does not: without this, a successor
-    /// could never revoke a capability a predecessor minted. The map stays as a fallback for a
-    /// principal whose durable write never landed.
+    /// The durable ownership record is the source, because a keeper pane outlives the daemon
+    /// generation that spawned it: without it, a successor could never revoke a capability a
+    /// predecessor minted.
     fn revoke_keeper_vault_capability(&self, session_id: &str) {
         #[cfg(unix)]
         if let Some(keeper) = self.keeper() {
-            if keeper.revoke_vault_capability(session_id) {
-                return;
-            }
+            keeper.revoke_vault_capability(session_id);
         }
-        #[cfg(unix)]
-        self.pty_manager()
-            .revoke_keeper_vault_capability(session_id);
         #[cfg(not(unix))]
         let _ = session_id;
     }
@@ -1239,39 +1233,20 @@ impl TerminalService {
         let lifecycle = Arc::clone(&self.lifecycle);
         let session_id_clone = session_id.clone();
         let publish_ack = self.pty_manager.take_publish_ack(&session_id);
-        // A keeper-owned pane's output arrives on its own channel, with log offsets and seams.
-        #[cfg(unix)]
-        let keeper_rx = self.pty_manager.take_keeper_output(&session_id);
         tokio::spawn(async move {
             let _lifecycle_tx = lifecycle_tx;
-            #[cfg(unix)]
-            let drained_keeper = match keeper_rx {
-                Some(mut rx) => {
-                    drain_keeper_output(&output_hub, &reply_service, &session_id_clone, &mut rx)
-                        .await;
-                    reply_service
-                        .settle_ended_keeper_pane(&session_id_clone)
-                        .await;
-                    true
+            while let Some(chunk) = pty_rx.recv().await {
+                let read_unix_micros = crate::terminal::metrics::take_pty_read_timestamp(
+                    &session_id_clone,
+                    chunk.len(),
+                );
+                if let Some((_chunk, replies)) =
+                    output_hub.publish_with_replies(&session_id_clone, chunk, read_unix_micros)
+                {
+                    spawn_program_status_replies(&reply_service, &session_id_clone, replies);
                 }
-                None => false,
-            };
-            #[cfg(not(unix))]
-            let drained_keeper = false;
-            if !drained_keeper {
-                while let Some(chunk) = pty_rx.recv().await {
-                    let read_unix_micros = crate::terminal::metrics::take_pty_read_timestamp(
-                        &session_id_clone,
-                        chunk.len(),
-                    );
-                    if let Some((_chunk, replies)) =
-                        output_hub.publish_with_replies(&session_id_clone, chunk, read_unix_micros)
-                    {
-                        spawn_program_status_replies(&reply_service, &session_id_clone, replies);
-                    }
-                    if let Some(ack) = &publish_ack {
-                        ack.published();
-                    }
+                if let Some(ack) = &publish_ack {
+                    ack.published();
                 }
             }
             crate::terminal::metrics::clear_pty_read_timestamps(&session_id_clone);
@@ -1699,8 +1674,9 @@ impl TerminalService {
         authorize: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     ) -> Result<(), PtyError> {
         self.pastes.forget_session(session_id);
-        // A keeper-routed spawn never inserts a `PtySession`, so the direct close below finds nothing
-        // and reports success while the keeper's child keeps running. Route it to the keeper first.
+        // A session the keeper holds has no `PtySession` here, so the direct close below finds
+        // nothing and reports success while the keeper's child keeps running. Route it to the
+        // keeper first.
         #[cfg(unix)]
         if let Some(keeper) = self.keeper().filter(|_| self.keeper_owns(session_id)) {
             authorize().map_err(PtyError::Other)?;
