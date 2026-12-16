@@ -161,6 +161,15 @@ jobs:
       - name: Test multi-window policy gate
         run: bun test scripts/multi-window-policy.test.mjs
 
+      - name: Verify lint suppression ratchet
+        run: node scripts/lint-ratchet.mjs
+
+      - name: Test lint suppression ratchet gate
+        run: node --test scripts/lint-ratchet.test.mjs
+
+      - name: Clippy strict check (ferryx-ptykeeper)
+        run: cargo clippy --manifest-path crates/ferryx-ptykeeper/Cargo.toml --all-targets -- -D warnings
+
       # ---- Unit and integration suites ----
       - name: Test CI process supervision
         run: python3 -m unittest discover -s scripts -p 'ci_*_test.py'
