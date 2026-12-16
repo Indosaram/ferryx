@@ -14,6 +14,7 @@ import {
 } from "../lib/directPathUpgrade";
 import { classifySchemaCompatibility } from "../lib/canonicalOutcome";
 import { SCHEMA_MAJOR, type SchemaCompatibility, type SchemaGate } from "../lib/scopedContracts";
+import { plainLaneWorkspaceId } from "../lib/sidebarPersistence";
 import {
   createDiagnosticsUploader,
   deviceDiagnosticsRing,
@@ -7238,11 +7239,12 @@ export const RemoteHostConnection: React.FC<{
   const [deleteWorktreeTarget, setDeleteWorktreeTarget] = useState<WorktreeDeleteTarget | null>(null);
   const openDeleteWorktree = useCallback(({ machineId, node }: RemoteSidebarTarget) => {
     if (!node.worktreeSlug) return;
-    // A managed row's lifecycle key is `w:<wsId>/<slug>`: the branch's own workspace id, which can
-    // differ from the project group that lists the row.
+    // A managed row's lifecycle key is `w:<wsId>/<slug>` (`w:<machineId>~<wsId>/<slug>` under key
+    // format 2): the branch's own workspace id, which can differ from the project group that lists
+    // the row. The computer deletes by its own workspace id, so the machine part is dropped.
     const suffix = `/${node.worktreeSlug}`;
     const wsId = node.lifecycleKey.startsWith("w:") && node.lifecycleKey.endsWith(suffix)
-      ? node.lifecycleKey.slice(2, -suffix.length)
+      ? plainLaneWorkspaceId(node.lifecycleKey.slice(2, -suffix.length))
       : node.workspaceId;
     setDeleteWorktreeTarget({
       machineId: isAccountMode ? machineId : null,

@@ -11,7 +11,7 @@ import { getPairedHostRoute, subscribePairedHostRoute } from "../../lib/pairedHo
 import { getPairedHostPlatforms, resolvePairedHostPlatform, subscribePairedHostPlatforms } from "../../lib/pairedHostPlatform";
 import type { RunTarget as ProjectTarget } from "../../lib/scopedContracts";
 import { useTailscaleTargetsByHost } from "../../lib/tailscaleDiscovery";
-import type { SidebarLaneLifecycle, WorktreeOrder } from "../../lib/sidebarPersistence";
+import type { LaneOwner, SidebarLaneLifecycle, WorktreeOrder } from "../../lib/sidebarPersistence";
 import { resolveSshHostPlatform, subscribeSshHosts, useSshHosts } from "../../lib/sshHosts";
 import type { RegisteredProject } from "../../lib/tauri";
 import type { ActiveAgent, AgentState, Worktree } from "../../lib/types";
@@ -42,6 +42,8 @@ export type DesktopSidebarPersisted = {
   readonly laneOrder?: Readonly<Record<string, readonly string[]>>;
   /** Per-row server state and folded pin set, keyed by lifecycle key. */
   readonly laneLifecycles?: Readonly<Record<string, SidebarLaneLifecycle>>;
+  /** Each project's lane owner once the holder answered with key format 2 (`SidebarModelInput.laneOwners`). */
+  readonly laneOwners?: Readonly<Record<string, LaneOwner>>;
 };
 
 /** Rows input (for drag-and-drop grouping) and the model, from the live desktop stores. */
@@ -75,7 +77,7 @@ export function useSidebarModel(source: DesktopSidebarSource, persisted: Desktop
     // eslint-disable-next-line react-hooks/exhaustive-deps -- reachabilityVersion invalidates the store reads inside
     [activeProjectId, hosts, inactiveProjectWorktrees, projects, worktrees, remoteState, reachabilityVersion, platforms, tailscaleTargets],
   );
-  const { worktreeOrder, collapsedGroupIds, laneOrder, laneLifecycles } = persisted;
+  const { worktreeOrder, collapsedGroupIds, laneOrder, laneLifecycles, laneOwners } = persisted;
   const model = useMemo(() => buildSidebarModel({
     ...rowsInput,
     source: "desktop",
@@ -83,10 +85,11 @@ export function useSidebarModel(source: DesktopSidebarSource, persisted: Desktop
     worktreeOrder,
     ...(laneOrder ? { laneOrder } : {}),
     ...(laneLifecycles ? { laneLifecycles } : {}),
+    ...(laneOwners ? { laneOwners } : {}),
     collapsedGroupIds,
     advancedFeatures,
     showWorktrees,
     listingFailures,
-  }), [advancedFeatures, collapsedGroupIds, laneLifecycles, laneOrder, listingFailures, rowsInput, showWorktrees, worktreeOrder]);
+  }), [advancedFeatures, collapsedGroupIds, laneLifecycles, laneOrder, laneOwners, listingFailures, rowsInput, showWorktrees, worktreeOrder]);
   return { model, rowsInput };
 }

@@ -1,10 +1,11 @@
 import { groupProjects } from "../lib/projectGrouping";
 import { projectRootWorktree } from "../lib/projectIdentity";
-import type { WorktreeOrder } from "../lib/sidebarPersistence";
+import { laneOwnerLookup } from "../lib/accountProjectIdentity";
+import type { LaneOwner, WorktreeOrder } from "../lib/sidebarPersistence";
 import { getCachedSshHosts } from "../lib/sshHosts";
 import type { RegisteredProject, Worktree } from "../lib/types";
 import { resolveWorktreeOwnerId } from "../lib/worktreeOwnership";
-import { orderSidebarRows } from "../components/sidebar/sidebarModel";
+import { laneOrderScope, orderSidebarRows } from "../components/sidebar/sidebarModel";
 
 export type ShortcutLadderInput = {
   projects: RegisteredProject[];
@@ -15,6 +16,8 @@ export type ShortcutLadderInput = {
   worktreeOrder?: WorktreeOrder;
   /** The server lane order, which wins over `worktreeOrder` for a workspace it covers. */
   laneOrder?: Readonly<Record<string, readonly string[]>>;
+  /** Each project's lane owner once the holder answered with key format 2, as the sidebar keys its rows. */
+  laneOwners?: Readonly<Record<string, LaneOwner>>;
 };
 
 const LADDER_SIZE = 9;
@@ -64,7 +67,9 @@ export function listShortcutWorktrees({
   inactiveProjectWorktrees = {},
   worktreeOrder,
   laneOrder,
+  laneOwners,
 }: ShortcutLadderInput): Worktree[] {
+  const ownerOf = laneOwnerLookup(laneOwners);
   const selected: Array<{ row: Worktree; pinned: boolean }> = [];
   const groups = groupProjects(projects);
   // Digits 1..9 are one fixed budget shared by every project. Without a per-project cap a single
@@ -133,7 +138,7 @@ export function listShortcutWorktrees({
     const unique = rows.filter((row, index) =>
       rows.findIndex((other) => other.path === row.path && other.workspaceId === row.workspaceId) === index);
     const sortedBy = new Map(unique.map((row) => [sortAs.get(row) ?? row, row] as const));
-    const ordered = orderSidebarRows([...sortedBy.keys()], project.workspaceId, { worktreeOrder, laneOrder })
+    const ordered = orderSidebarRows([...sortedBy.keys()], project.workspaceId, { worktreeOrder, laneOrder, scope: laneOrderScope(group, ownerOf) })
       .map((row) => sortedBy.get(row) ?? row);
 
     // The cap shares the nine digits between projects so no single project takes every slot,

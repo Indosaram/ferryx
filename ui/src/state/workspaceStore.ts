@@ -29,7 +29,7 @@ import { withTimeout } from "../lib/withTimeout";
 import { isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
 import { createStandbyBackendSessionId, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
 import { groupProjects } from "../lib/projectGrouping";
-import { hasValidProjectTarget } from "../lib/projectIdentity";
+import { hasValidProjectTarget, projectRootWorktree } from "../lib/projectIdentity";
 import { getCachedSshHosts } from "../lib/sshHosts";
 import { getMigratedItem, PROJECTS_STORAGE_KEY } from "../lib/storageKeys";
 import { startSshRecovery } from "../lib/sshRecovery";
@@ -59,7 +59,9 @@ import {
   isTerminalTab,
   worktreeIdentity,
 } from "../lib/types";
-import { declaredLaneLifecycleTransport, foldTabPin, importLocalWorktreeOrderOnce, isLaneLifecycleModel, worktreeLifecycleIdentity, type LaneLifecycleModel, type LaneLifecycleState, type LanePullRequestView } from "../lib/sidebarPersistence";
+import { declaredLaneLifecycleTransport, foldTabPin, importLocalWorktreeOrderOnce, isLaneLifecycleModel, listedLaneIdentity, QUALIFIED_LANE_KEY_FORMAT, worktreeLifecycleIdentity, type LaneLifecycleModel, type LaneLifecycleState, type LaneOwner, type LaneOwnerOf, type LanePullRequestView, type ListedLaneIdentity } from "../lib/sidebarPersistence";
+import { laneOwnerLookup, laneOwnersOf, selfMachineId as defaultSelfMachineId } from "../lib/accountProjectIdentity";
+import { remoteHostStore } from "./remoteHostStore";
 import { toast } from "../components/ui/sonner";
 import type {
   AgentProviderSession,
@@ -693,6 +695,46 @@ export function pendingLaneLifecycleState(pending: PendingLaneLifecycle): LaneLi
   }
 }
 
+/**
+ * The owners rows are rendered, looked up and written under: the known owners once the holder
+ * answered with key format 2, otherwise none, which keeps every key and section id legacy.
+ */
+export function renderedLaneOwners(state: Pick<WorkspaceState, "laneKeyFormat" | "laneOwners">): Record<string, LaneOwner> | undefined {
+  return state.laneKeyFormat === QUALIFIED_LANE_KEY_FORMAT ? state.laneOwners : undefined;
+}
+
+function renderedLaneOwnerOf(state: Pick<WorkspaceState, "laneKeyFormat" | "laneOwners">): LaneOwnerOf | undefined {
+  return laneOwnerLookup(renderedLaneOwners(state));
+}
+
+/**
+ * What `refreshLaneLifecycles` lists: every row the sidebar renders - the active project's
+ * worktrees, every other project's cached listing and each paired project's root row, which
+ * renders before its host lists anything - so the hub converges the legacy state of all of them.
+ * A row whose machine is known carries the canonical key plus its legacy key and section whatever
+ * the holder's key format: an older hub ignores the extra fields and finds nothing under the
+ * canonical key, and an upgraded one copies the legacy state on this very call.
+ */
+function renderedLaneIdentities(
+  state: Pick<WorkspaceState, "workspaceId" | "worktrees" | "laneOwners">,
+  projects: readonly RegisteredProject[],
+  inactiveProjectWorktrees: Readonly<Record<string, readonly Worktree[]>>,
+): ListedLaneIdentity[] {
+  const ownerOf = laneOwnerLookup(state.laneOwners);
+  const listed = new Map<string, ListedLaneIdentity>();
+  const add = (row: Worktree, workspaceId: string | undefined) => {
+    const identity = listedLaneIdentity(row, workspaceId, ownerOf);
+    if (!listed.has(identity.worktreeKey)) listed.set(identity.worktreeKey, identity);
+  };
+  for (const row of state.worktrees) add(row, state.workspaceId);
+  for (const project of projects) {
+    if (project.workspaceId === state.workspaceId) continue;
+    for (const row of inactiveProjectWorktrees[project.workspaceId] ?? []) add(row, project.workspaceId);
+    if (project.target?.kind === "pairedDaemon") add(projectRootWorktree(project), project.workspaceId);
+  }
+  return [...listed.values()];
+}
+
 /** One change inside its undo window: what it will write, and what the row read before. */
 export type PendingLaneLifecycle = {
   worktreeKey: string;
@@ -736,6 +778,15 @@ export type WorkspaceState = {
   lanePinnedTabs?: Record<string, string[]>;
   /** The server-owned section order (`workspaceId -> lifecycle keys`) the sidebar renders by. */
   laneOrder?: Record<string, string[]>;
+  /**
+   * The holder's lane key format: 2 once a lane answer or `panel.lanes` frame carried
+   * `keyFormat: 2`. Rows are rendered, looked up and written under machine-qualified keys and
+   * group section ids only then; absent (no answer yet, or an older holder) keeps the legacy keys.
+   * It never goes back within a session: a later answer without the field leaves it at 2.
+   */
+  laneKeyFormat?: number;
+  /** Each registered project's lane owner by its workspace id (`laneOwnersOf`); absent until one is known. */
+  laneOwners?: Record<string, LaneOwner>;
   /** Changes still inside their undo window. A cancelled entry is removed with no write. */
   lanePending?: Record<string, PendingLaneLifecycle>;
   /** Optional for backwards compatibility with persisted/test states created before activity tracking. */
@@ -791,6 +842,8 @@ export type WorkspaceServices = {
   splitAttach?: typeof tauriIpc.attachTerminal;
   /** Measures the initial PTY grid for a pane about to be spawned; null when geometry is unavailable. */
   measureInitialGeometry?: (target: InitialGeometryTarget) => Promise<InitialPtyGrid | null>;
+  /** This machine's account machine id, which keys local rows; defaults to `accountProjectIdentity.selfMachineId`. */
+  selfMachineId?: () => Promise<string | null>;
 };
 
 export type SplitPaneOptions = {
@@ -866,7 +919,8 @@ export type WorkspaceAction =
   | { type: "REORDER_TAB"; tabId: string; targetIndex: number }
   | { type: "RENAME_TAB"; tabId: string; label: string }
   | { type: "SET_TAB_PINNED"; tabId: string; pinned: boolean }
-  | { type: "SET_LANE_LIFECYCLE_MODEL"; rows: Record<string, LaneLifecycleState>; pinnedTabs: Record<string, string[]>; order: Record<string, string[]>; pullRequests?: Record<string, LanePullRequestView | null>; revisions?: Record<string, number>; frameRevisions?: Record<string, number> }
+  | { type: "SET_LANE_LIFECYCLE_MODEL"; rows: Record<string, LaneLifecycleState>; pinnedTabs: Record<string, string[]>; order: Record<string, string[]>; pullRequests?: Record<string, LanePullRequestView | null>; revisions?: Record<string, number>; frameRevisions?: Record<string, number>; keyFormat?: number }
+  | { type: "SET_LANE_OWNERS"; owners: Record<string, LaneOwner> | undefined }
   | { type: "BEGIN_LANE_LIFECYCLE"; pending: PendingLaneLifecycle }
   | { type: "CANCEL_LANE_LIFECYCLE"; worktreeKey: string }
   | { type: "COMMIT_LANE_LIFECYCLE"; worktreeKey: string; state: LaneLifecycleState; revision: number, pinnedTabs?: string[]; pullRequest?: LanePullRequestView | null }
@@ -3130,7 +3184,7 @@ function useWorkspaceStoreCore({
       const worktreePath = getTabWorktreePath(state, tabId);
       const row = worktreePath ? state.worktrees.find((worktree) => worktree.path === worktreePath) : undefined;
       if (!worktreePath || !row) return;
-      const { workspaceId, worktreeKey: key } = worktreeLifecycleIdentity(row, state.workspaceId);
+      const { workspaceId, worktreeKey: key } = worktreeLifecycleIdentity(row, state.workspaceId, renderedLaneOwnerOf(state));
       const transport = declaredLaneLifecycleTransport();
       if (!transport) return;
       void transport
@@ -3156,6 +3210,32 @@ function useWorkspaceStoreCore({
   const laneFrameRevisionRef = useRef(0);
   const laneFrameRowsRef = useRef<Record<string, number>>({});
   const laneReadErrorNotifiedRef = useRef(false);
+  // The rows a listing names come from the caller's project inputs, read when the listing is sent.
+  const laneListingRef = useRef({ registeredProjects, inactiveProjectWorktrees });
+  laneListingRef.current = { registeredProjects, inactiveProjectWorktrees };
+  // This machine's id keys local rows; paired rows are keyed by their host's machine id. It is read
+  // once per store, and only the first listing waits for it.
+  const resolveSelfMachineId = services.selfMachineId ?? defaultSelfMachineId;
+  const selfMachineRef = useRef<{ settled: boolean; machineId: string | null; ready: Promise<void> } | null>(null);
+  const selfMachine = useCallback(() => {
+    if (!selfMachineRef.current) {
+      const entry = { settled: false, machineId: null as string | null, ready: Promise.resolve() };
+      entry.ready = Promise.resolve().then(resolveSelfMachineId).then(
+        (machineId) => { entry.machineId = machineId ?? null; },
+        // No machine identity yet (or no IPC): local rows keep their legacy key.
+        () => undefined,
+      ).finally(() => { entry.settled = true; });
+      selfMachineRef.current = entry;
+    }
+    return selfMachineRef.current;
+  }, [resolveSelfMachineId]);
+  // The owners the last listing carried, so a refused listing is not resent on every host change.
+  const laneListedOwnersRef = useRef<string | null>(null);
+  /** The owners a listing sent now would carry; undefined when no row has a known machine. */
+  const currentLaneOwners = useCallback((): Record<string, LaneOwner> | undefined => {
+    const found = laneOwnersOf(laneListingRef.current.registeredProjects, selfMachine().machineId, remoteHostStore.getState());
+    return Object.keys(found).length > 0 ? found : undefined;
+  }, [selfMachine]);
 
   const applyLaneLifecycleModel = useCallback((model: LaneLifecycleModel, fromRead = false) => {
     const rows: Record<string, LaneLifecycleState> = {};
@@ -3173,6 +3253,7 @@ function useWorkspaceStoreCore({
       }
     }
     dispatch({ type: "SET_LANE_LIFECYCLE_MODEL", rows, pinnedTabs, order, pullRequests, revisions,
+      ...(model.keyFormat !== undefined ? { keyFormat: model.keyFormat } : {}),
       ...(fromRead ? { frameRevisions: { ...laneFrameRowsRef.current } } : {}),
     });
     laneRevisionsRef.current = stateRef.current.laneRevisions ?? {};
@@ -3208,15 +3289,22 @@ function useWorkspaceStoreCore({
     const transport = declaredLaneLifecycleTransport();
     if (!transport) return;
     try {
-      const current = stateRef.current;
-      const identities = current.worktrees.map((row) => ({
-        ...worktreeLifecycleIdentity(row, current.workspaceId), path: row.path,
-      }));
+      const self = selfMachine();
+      if (!self.settled) await self.ready;
+      const owners = currentLaneOwners();
+      laneListedOwnersRef.current = JSON.stringify(owners ?? null);
+      const listing = laneListingRef.current;
+      const identities = renderedLaneIdentities({ ...stateRef.current, laneOwners: owners }, listing.registeredProjects, listing.inactiveProjectWorktrees);
       const frameRevision = laneFrameRevisionRef.current;
       const model = transport.reconcileIdentities
         ? await transport.reconcileIdentities(identities)
         : await transport.read();
       laneReadErrorNotifiedRef.current = false;
+      // The owners take effect together with the answer to the listing that carried them, so a row
+      // never renders under a canonical key before the hub has copied its legacy state there.
+      if (JSON.stringify(stateRef.current.laneOwners ?? null) !== JSON.stringify(owners ?? null)) {
+        dispatch({ type: "SET_LANE_OWNERS", owners });
+      }
       if (frameRevision === laneFrameRevisionRef.current) applyLaneLifecycleModel(model, true);
     } catch (error) {
       const code =
@@ -3233,7 +3321,7 @@ function useWorkspaceStoreCore({
         toast.error("Could not load lane state. Local sidebar order is retained.");
       }
     }
-  }, [applyLaneLifecycleModel]);
+  }, [applyLaneLifecycleModel, currentLaneOwners, dispatch, selfMachine]);
 
   /**
    * Writes one pending change to the server. Called when the undo window expires and by the
@@ -3348,6 +3436,17 @@ function useWorkspaceStoreCore({
   useEffect(() => {
     if (state.worktrees.length > 0) void refreshLaneLifecycles();
   }, [state.worktrees, refreshLaneLifecycles]);
+  // A project added, or a paired host whose machine id becomes known, changes the identities a
+  // listing carries: list again so the hub copies those rows' legacy state before they render.
+  useEffect(() => {
+    const relist = () => {
+      if (!selfMachine().settled) return;
+      const owners = JSON.stringify(currentLaneOwners() ?? null);
+      if (laneListedOwnersRef.current !== null && laneListedOwnersRef.current !== owners) void refreshLaneLifecycles();
+    };
+    relist();
+    return remoteHostStore.subscribe(relist);
+  }, [currentLaneOwners, refreshLaneLifecycles, registeredProjects, selfMachine]);
   const focusPane = useCallback((tabId: string, leafId: string) => dispatch({ type: "FOCUS_PANE", tabId, leafId }), [dispatch]);
   const setPaneView = useCallback(
     (tabId: string, leafId: string, view: PaneView) => dispatch({ type: "SET_PANE_VIEW", tabId, leafId, view }),
@@ -4943,7 +5042,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       const worktreePath = getTabWorktreePath(state, action.tabId);
       const row = worktreePath ? state.worktrees.find((worktree) => worktree.path === worktreePath) : undefined;
       if (!worktreePath || !row) return { ...state, layout };
-      const { worktreeKey: key } = worktreeLifecycleIdentity(row, state.workspaceId);
+      const { worktreeKey: key } = worktreeLifecycleIdentity(row, state.workspaceId, renderedLaneOwnerOf(state));
       const current = state.lanePinnedTabs?.[key] ?? [];
       const next = foldTabPin(current, action.tabId, action.pinned);
       if (next.length === current.length && next.every((tabId, index) => tabId === current[index])) {
@@ -4972,7 +5071,17 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           }
         }
       }
-      return { ...state, laneLifecycle: rows, lanePinnedTabs: pinnedTabs, laneOrder: order, lanePullRequests: pullRequests, laneRevisions: revisions };
+      // The first answer that carries key format 2 switches this session to qualified keys, and an
+      // answer without the field (an older holder) never switches it back.
+      const laneKeyFormat = action.keyFormat === QUALIFIED_LANE_KEY_FORMAT ? QUALIFIED_LANE_KEY_FORMAT : state.laneKeyFormat;
+      return { ...state, laneLifecycle: rows, lanePinnedTabs: pinnedTabs, laneOrder: order, lanePullRequests: pullRequests, laneRevisions: revisions,
+        ...(laneKeyFormat !== undefined ? { laneKeyFormat } : {}) };
+    }
+    case "SET_LANE_OWNERS": {
+      if (JSON.stringify(state.laneOwners ?? null) === JSON.stringify(action.owners ?? null)) return state;
+      if (action.owners) return { ...state, laneOwners: action.owners };
+      const { laneOwners: _dropped, ...rest } = state;
+      return rest;
     }
     case "BEGIN_LANE_LIFECYCLE": {
       const pending = action.pending;

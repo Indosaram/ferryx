@@ -45,9 +45,11 @@ import {
   saveSidebarWidthForMode,
   localWorktreeOrderImported,
   type ActivityMode,
+  type LaneOwner,
   type SidebarLaneLifecycle,
   type WorktreeOrder,
 } from "../lib/sidebarPersistence";
+import { laneOwnerLookup } from "../lib/accountProjectIdentity";
 import {
   SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY,
   SIDEBAR_WIDTH_STORAGE_KEY,
@@ -62,7 +64,7 @@ import { pruneWorktreeOrder, readSidebarDragData, worktreeOrdersEqual, type Side
 import { projectSortableId, SortableProjectSection } from "./sidebar-dnd/SortableProjectSection";
 import { SupervisorPanelHost } from "./supervisorPanel/SupervisorPanelHost";
 import { isStandaloneRemoteGroup, projectDisplayLabel, projectHostLabel } from "./sidebar/sidebarLabels";
-import { worktreeLifecycleKey, sidebarLiveState, type SidebarProjectNode, type SidebarRowLive, type SidebarWorktreeNode } from "./sidebar/sidebarModel";
+import { applyLaneOrder, laneOrderScope, worktreeLifecycleKey, sidebarLiveState, type SidebarProjectNode, type SidebarRowLive, type SidebarWorktreeNode } from "./sidebar/sidebarModel";
 import { applyWorktreeOrder, emptyProjectGroupIds, groupWorktreesByProject, initialCollapsedProjects, seedCollapsedProjects } from "./sidebar/sidebarRows";
 import { SidebarProjectHeader } from "./sidebar/SidebarProjectHeader";
 import { agentStatesByPath, useSidebarModel } from "./sidebar/useSidebarModel";
@@ -138,6 +140,12 @@ type SidebarProps = {
   onRefreshLaneOrder?: () => Promise<void>;
   /** Each row's server state and folded pin set, keyed by lifecycle key. */
   laneLifecycles?: Readonly<Record<string, SidebarLaneLifecycle>>;
+  /**
+   * Each project's lane owner (`laneOwnersOf`), present once the holder answered with key format
+   * 2: rows are then keyed by their owning machine and each group is ordered under
+   * `groupSectionId`. Absent, every key and section id is the legacy one.
+   */
+  laneOwners?: Readonly<Record<string, LaneOwner>>;
   /**
    * Pin / settle / snooze / archive one row. The Sidebar names the action; the 5 s undo window
    * and the server write live in the store, so a cancelled action never reaches this call.
@@ -230,6 +238,7 @@ export function Sidebar({
   laneOrder,
   onRefreshLaneOrder,
   laneLifecycles,
+  laneOwners,
   onLaneAction,
   onSelectProject = noop,
   onReorderProjects = noop,
@@ -404,7 +413,15 @@ export function Sidebar({
       collapsedGroupIds: collapsedProjects,
       ...(renderedLaneOrder ? { laneOrder: renderedLaneOrder } : {}),
       ...(laneLifecycles ? { laneLifecycles } : {}),
+      ...(laneOwners ? { laneOwners } : {}),
     },
+  );
+  const laneOwnerOf = useMemo(() => laneOwnerLookup(laneOwners), [laneOwners]);
+  // Each group's lane-order section by its primary workspace id: every read and write of the
+  // server order for that group goes through it, so both viewers of a mixed-machine group use one.
+  const laneScopes = useMemo(
+    () => new Map(projectGroups.map((group) => [group.primaryProject.workspaceId, laneOrderScope(group, laneOwnerOf)] as const)),
+    [laneOwnerOf, projectGroups],
   );
   const naturalWorktreesByProject = useMemo(() => groupWorktreesByProject(rowsInput), [rowsInput]);
   // `model.worktrees` is the rendered order, so the drag list must match it or a drag lands a row
@@ -419,18 +436,10 @@ export function Sidebar({
     if (!renderedLaneOrder || Object.keys(renderedLaneOrder).length === 0) return local;
     const ordered = new Map<string, Worktree[]>();
     for (const [workspaceId, rows] of local) {
-      const keys = renderedLaneOrder[workspaceId];
-      if (!keys || keys.length === 0) {
-        ordered.set(workspaceId, rows);
-        continue;
-      }
-      const rank = new Map(keys.map((key, index) => [key, index] as const));
-      ordered.set(workspaceId, [...rows].sort((left, right) =>
-        (rank.get(worktreeLifecycleKey(left, workspaceId)) ?? Number.MAX_SAFE_INTEGER) -
-        (rank.get(worktreeLifecycleKey(right, workspaceId)) ?? Number.MAX_SAFE_INTEGER)));
+      ordered.set(workspaceId, applyLaneOrder(rows, workspaceId, renderedLaneOrder, laneScopes.get(workspaceId)));
     }
     return ordered;
-  }, [naturalWorktreesByProject, renderedLaneOrder, worktreeOrder]);
+  }, [laneScopes, naturalWorktreesByProject, renderedLaneOrder, worktreeOrder]);
 
   useEffect(() => {
     if (previousLaneOrder.current === laneOrder) return;
@@ -796,12 +805,17 @@ export function Sidebar({
     // lifecycle keys and `localStorage` is left alone. Before it, the local copy still stands and
     // the next start's import hands this order over.
     if (localWorktreeOrderImported()) {
-      const nextLaneOrder = (nextOrder[active.workspaceId] ?? []).map((id) => {
+      // The group's section, not the viewer's primary id: a mixed-machine group has a different
+      // primary on each viewer, and the section is the one id they share.
+      const workspaceId = laneScopes.get(active.workspaceId)?.section ?? active.workspaceId;
+      const nextLaneOrder = (nextOrder[active.workspaceId] ?? []).flatMap((id) => {
         const row = rows.find((worktree) =>
           worktreeSortableId(active.workspaceId, worktree.path, worktree.workspaceId) === id);
-        return row ? worktreeLifecycleKey(row, active.workspaceId) : id;
+        if (row) return [worktreeLifecycleKey(row, active.workspaceId, laneOwnerOf)];
+        // A qualified section only takes machine-qualified identifiers: a viewer-relative sortable
+        // id cannot name its machine, so it is dropped rather than guessed onto another machine.
+        return laneOwnerOf ? [] : [id];
       });
-      const workspaceId = active.workspaceId;
       const generation = (laneOrderGeneration.current.get(workspaceId) ?? 0) + 1;
       laneOrderGeneration.current.set(workspaceId, generation);
       setOptimisticLaneOrder((current) => ({ ...current, [workspaceId]: nextLaneOrder }));

@@ -1,7 +1,7 @@
 // What the phone panel renders, derived from one PanelSnapshot: each session appears in exactly
 // one section (decisions, handling, sessions), and `panel.*` owner frames fold into the snapshot.
 import { groupOf } from "../../lib/attentionGroup";
-import { isLaneLifecycleModel, laneLifecycleKey, type LaneLifecycleModel } from "../../lib/sidebarPersistence";
+import { isLaneLifecycleModel, laneLifecycleKey, QUALIFIED_LANE_KEY_FORMAT, type LaneLifecycleModel } from "../../lib/sidebarPersistence";
 import type { SidebarModel } from "../../components/sidebar/sidebarModel";
 import type {
   ActionEntry,
@@ -25,15 +25,30 @@ import { clockTime } from "../../lib/supervisorPanel/timeFormat";
 // The phone folds frames with the same reducer the desktop does.
 export { applyPanelEvent } from "../../lib/supervisorPanel/model";
 
-/** Applies complete lifecycle rows to the remote's existing sidebar, with no network read. */
+/** The machine a row names (`machine:<id>`), which qualifies its key under key format 2. */
+function nodeMachineId(machineKey: string | undefined): string | null {
+  return machineKey?.startsWith("machine:") ? machineKey.slice("machine:".length) : null;
+}
+
+/**
+ * Applies complete lifecycle rows to the remote's existing sidebar, with no network read.
+ *
+ * A row keeps the key its desktop published. One from an older snapshot without a key gets one
+ * here: machine-qualified when the frame says the holder stores key format 2 and the row names its
+ * machine, the legacy key otherwise.
+ */
 export function applyLaneLifecycleModel(sidebar: SidebarModel, model: LaneLifecycleModel): SidebarModel {
   const rows = new Map(model.sections.flatMap((section) => section.rows.map((row) => [row.worktreeKey, row] as const)));
+  const qualified = model.keyFormat === QUALIFIED_LANE_KEY_FORMAT;
   return {
     ...sidebar,
     projects: sidebar.projects.map((project) => ({
       ...project,
       worktrees: project.worktrees.map((node) => {
-        const key = node.lifecycleKey ?? laneLifecycleKey({ workspaceId: node.workspaceId, path: node.path, worktreeSlug: node.worktreeSlug });
+        const key = node.lifecycleKey ?? laneLifecycleKey({
+          workspaceId: node.workspaceId, path: node.path, worktreeSlug: node.worktreeSlug,
+          machineId: qualified ? nodeMachineId(node.machineKey) : null,
+        });
         const row = rows.get(key);
         if (!row || (row.revision ?? -Infinity) < (node.lifecycleRevision ?? -Infinity)) return node;
         return { ...node, lifecycleKey: key, lifecycleRevision: row.revision, lifecycle: row.effectiveState, pinnedTabs: row.pinnedTabs, pullRequest: row.pullRequest ?? null };

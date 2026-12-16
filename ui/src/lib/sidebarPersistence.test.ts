@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { importLocalWorktreeOrderOnce, ACTIVITY_MODES, DEFAULT_ACTIVITY_MODE, LANE_LIFECYCLE_IMPORT_STORAGE_KEY, laneLifecycleKey, localWorktreeOrderImported, loadActivityMode, loadSidebarWidthForMode, normalizeLanePath, persistWorktreeOrder, loadWorktreeOrder, saveActivityMode, saveSidebarWidthForMode, SIDEBAR_RANGE_BY_MODE, type LaneLifecycleTransport } from "./sidebarPersistence";
 import { ACTIVITY_MODE_STORAGE_KEY, SIDEBAR_WIDTH_STORAGE_KEY, sidebarWidthStorageKey, SIDEBAR_WORKTREE_ORDER_STORAGE_KEY } from "./storageKeys";
-import { worktreeLifecycleIdentity } from "./sidebarPersistence";
+import { listedLaneIdentity, plainLaneWorkspaceId, worktreeLifecycleIdentity } from "./sidebarPersistence";
 import type { Worktree } from "./types";
 
 describe("worktreeLifecycleIdentity workspace resolution", () => {
@@ -268,5 +268,40 @@ describe("per-mode sidebar width persistence", () => {
     expect(window.localStorage.getItem(sidebarWidthStorageKey("worktrees"))).toBeNull();
     expect(window.localStorage.getItem(sidebarWidthStorageKey("supervisor"))).toBeNull();
     window.localStorage.clear();
+  });
+});
+
+describe("machine-qualified lane keys", () => {
+  const root: Worktree = { path: "/code/ferryx/", head: "abc", branch: "main", bare: false, detached: false, locked: null, prunable: null };
+  const managed: Worktree = { ...root, path: "/code/ferryx/.ferryx-worktrees/ferryx/lane", branch: "ferryx/ferryx/lane" };
+  const owners = { "daemon:abc": { machineId: "mach-pro", workspaceId: "ferryx" }, ferryx: { machineId: "mach-air", workspaceId: "ferryx" } };
+  const ownerOf = (workspaceId: string) => owners[workspaceId as keyof typeof owners] ?? null;
+
+  it("qualifies the workspace segment and normalizes the path exactly as before", () => {
+    expect(laneLifecycleKey({ workspaceId: "ferryx", path: "C:\\code\\ferryx\\", machineId: "mach-win" })).toBe("p:mach-win~ferryx/C:/code/ferryx");
+    expect(laneLifecycleKey({ workspaceId: "ferryx", path: "/x", worktreeSlug: "lane", machineId: "mach-air" })).toBe("w:mach-air~ferryx/lane");
+    expect(laneLifecycleKey({ workspaceId: "ferryx", path: "/x", worktreeSlug: "lane", machineId: null })).toBe("w:ferryx/lane");
+  });
+
+  it("keys a paired row by its owner's workspace id, never the viewer's daemon id", () => {
+    expect(worktreeLifecycleIdentity({ ...root, workspaceId: "daemon:abc" }, "group", ownerOf))
+      .toEqual({ workspaceId: "mach-pro~ferryx", worktreeKey: "p:mach-pro~ferryx/code/ferryx" });
+    expect(worktreeLifecycleIdentity(managed, "ferryx", ownerOf))
+      .toEqual({ workspaceId: "mach-air~ferryx", worktreeKey: "w:mach-air~ferryx/lane" });
+    expect(worktreeLifecycleIdentity({ ...root, workspaceId: "ssh:box" }, "group", ownerOf))
+      .toEqual({ workspaceId: "ssh:box", worktreeKey: "p:ssh:box/code/ferryx" });
+  });
+
+  it("lists the canonical identity with its legacy key, and the legacy identity alone without an owner", () => {
+    expect(listedLaneIdentity({ ...root, workspaceId: "daemon:abc" }, "group", ownerOf)).toEqual({
+      worktreeKey: "p:mach-pro~ferryx/code/ferryx", workspaceId: "mach-pro~ferryx", path: "/code/ferryx/",
+      legacyKey: "p:daemon:abc/code/ferryx", legacyWorkspaceId: "daemon:abc",
+    });
+    expect(listedLaneIdentity(root, "ferryx")).toEqual({ worktreeKey: "p:ferryx/code/ferryx", workspaceId: "ferryx", path: "/code/ferryx/" });
+  });
+
+  it("drops the owning machine from a key segment", () => {
+    expect(plainLaneWorkspaceId("mach-air~ferryx")).toBe("ferryx");
+    expect(plainLaneWorkspaceId("ferryx")).toBe("ferryx");
   });
 });
