@@ -27,8 +27,7 @@ fn hex(bytes: &[u8]) -> String {
 
 const EMPTY_REPLY: &str = r#"{"ok":true,"data":[]}"#;
 /// One session whose fields hold a nested empty `"data":[]`: still occupied.
-const BUSY_REPLY: &str =
-    r#"{"data":[{"target":{"data":[]},"pid":4242,"exited":false}],"ok":true}"#;
+const BUSY_REPLY: &str = r#"{"data":[{"target":{"data":[]},"pid":4242,"exited":false}],"ok":true}"#;
 
 fn root(tag: &str, digest: &str, pid: Option<u32>, listing: Listing) -> RootFacts {
     RootFacts {
@@ -426,7 +425,7 @@ esac
     assert_eq!(drain.remove, vec![id(OLD, D_DEAD)]);
     assert!(drain.kept.contains(&(id(TAG, D_BUSY), OCCUPIED)));
     assert!(drain.kept.contains(&(id(TAG, D_FAIL), LIST_FAILED)));
-    assert!(drain.kept.contains(&(id(TAG, D_CLIENT), LIST_FAILED)));
+    assert!(drain.kept.contains(&(id(TAG, D_CLIENT), UNPUBLISHED)));
     assert_eq!(drain.versions, vec![OLD.to_string()]);
 
     // A stale plan that names the occupied and the failing helper: the host re-checks

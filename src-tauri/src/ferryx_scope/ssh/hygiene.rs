@@ -745,13 +745,21 @@ pub mod drain {
             Retire(u32),
             Keep(Option<u32>, &'static str),
         }
+        // Only a published pid that is a helper daemon is ever stopped; a `bridge` client of
+        // the same binary that names the root keeps it.
+        let published_daemon = |pid: u32| {
+            survey
+                .processes
+                .iter()
+                .any(|process| process.pid == pid && is_daemon(&process.args))
+        };
         let decisions: Vec<(&RootFacts, Decision)> = survey
             .roots
             .iter()
             .map(|root| {
                 let decision = match live_pid(survey, platform, root) {
                     None => Decision::Remove,
-                    Some(pid) if root.endpoint_pid != Some(pid) => {
+                    Some(pid) if root.endpoint_pid != Some(pid) || !published_daemon(pid) => {
                         Decision::Keep(Some(pid), UNPUBLISHED)
                     }
                     Some(pid) => match root.listing {
