@@ -466,7 +466,7 @@ fn give_back(handoff: &mut HandoffClient, session_id: &str, reason: String) -> S
 /// A keeper stopped by a signal leaves its socket behind. Left there, every later start would treat
 /// it as a live keeper and fail discovery, so it goes once the keeper is gone. Only a socket is
 /// removed: anything else at that path is not the keeper's.
-fn remove_stale_socket(socket: &Path) {
+pub(crate) fn remove_stale_socket(socket: &Path) {
     use std::os::unix::fs::FileTypeExt as _;
     if std::fs::symlink_metadata(socket).is_ok_and(|meta| meta.file_type().is_socket()) {
         if let Err(error) = std::fs::remove_file(socket) {

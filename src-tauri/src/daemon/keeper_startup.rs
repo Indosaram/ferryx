@@ -8,7 +8,12 @@
 //! stays with the keeper and is attached through the keeper runtime as before, so it keeps working,
 //! and the keeper is left running with its files in place.
 
-use super::keeper_session::{KeeperSessionHost, KeeperSessionView, StartupDiscovery};
+use std::path::Path;
+
+use super::keeper_client::KeeperClientError;
+use super::keeper_session::{
+    KeeperSessionError, KeeperSessionHost, KeeperSessionView, OwnershipStore, StartupDiscovery,
+};
 
 /// Why the startup pass could not discover or route the keeper's sessions.
 #[derive(Debug)]
@@ -76,30 +81,96 @@ pub struct KeeperStartupReport {
     pub vanished_principals: Vec<String>,
 }
 
-/// Discovers the keeper's sessions and reconciles them into the durable ownership table.
+/// What discovery found behind a keeper socket that exists.
+#[derive(Debug)]
+pub enum KeeperDiscovery {
+    /// A keeper answered; its sessions are reconciled into the durable table.
+    Live(StartupDiscovery),
+    /// Nothing listens on the socket and the keeper's job runs no process, so the socket was left
+    /// by a keeper that is gone. Every durable keeper record was written off as vanished (their
+    /// principals queued for revocation) and the stale socket was removed.
+    Gone(StartupDiscovery),
+}
+
+/// Discovers the keeper's sessions through `views` and reconciles them into the durable table.
 ///
 /// A discovery failure is returned rather than flattened into an empty answer: "no sessions" and
 /// "the keeper never told us" lead to opposite decisions, and a caller handed an empty
-/// [`StartupDiscovery`] would write off every session the durable table still expects.
-pub fn reconcile(
-    store: &crate::daemon::keeper_session::OwnershipStore,
-) -> Result<StartupDiscovery, KeeperStartupError> {
-    super::keeper_session::startup_discovery(store).map_err(|error| {
+/// [`StartupDiscovery`] would write off every session the durable table still expects. The one
+/// exception is proof that the keeper is gone: the connect found no listener (ECONNREFUSED or
+/// ENOENT) and `job_pid` reports the keeper's job running no process. Without a job to ask
+/// (`None`), or when it cannot say, the failure is returned as before.
+pub fn discover(
+    store: &OwnershipStore,
+    socket: &Path,
+    views: impl FnOnce() -> Result<Vec<KeeperSessionView>, KeeperSessionError>,
+    job_pid: impl FnOnce() -> Option<Result<Option<u32>, String>>,
+) -> Result<KeeperDiscovery, KeeperStartupError> {
+    let failed = |detail: String| {
         tracing::warn!(
-            %error,
+            %detail,
             "keeper discovery failed; no keeper session was adopted or written off"
         );
-        KeeperStartupError::Discovery {
-            detail: error.to_string(),
+        KeeperStartupError::Discovery { detail }
+    };
+    let result = views();
+    let keeper_gone = match &result {
+        Err(error) => no_listener(error) && job_pid() == Some(Ok(None)),
+        Ok(_) => false,
+    };
+    let views = match result {
+        Ok(views) => views,
+        Err(error) if keeper_gone => {
+            tracing::warn!(
+                socket = %socket.display(),
+                %error,
+                "no keeper listens on its socket and its job runs no process; writing off the \
+                 sessions it held"
+            );
+            let gone = super::keeper_session::reconcile_startup(store, Vec::new())
+                .map_err(|error| failed(error.to_string()))?;
+            super::keeper_adopt::remove_stale_socket(socket);
+            return Ok(KeeperDiscovery::Gone(gone));
         }
-    })
+        Err(error) => return Err(failed(error.to_string())),
+    };
+    super::keeper_session::reconcile_startup(store, views)
+        .map(KeeperDiscovery::Live)
+        .map_err(|error| failed(error.to_string()))
+}
+
+/// Whether discovery failed because nothing listens on the keeper socket.
+fn no_listener(error: &KeeperSessionError) -> bool {
+    matches!(
+        error,
+        KeeperSessionError::Keeper(KeeperClientError::Io(io))
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            )
+    )
+}
+
+/// Clears the routing flag so new sessions are owned by the daemon.
+fn clear_keeper_routing(
+    store: &OwnershipStore,
+) -> Result<crate::daemon::keeper_session::ActivationOutcome, KeeperStartupError> {
+    store
+        .set_keeper_enabled(false)
+        .map(|_| {
+            crate::daemon::keeper_session::ActivationOutcome::Suppressed { keeper_sessions: 0 }
+        })
+        .map_err(|error| KeeperStartupError::OwnershipWriteRefused {
+            detail: error.to_string(),
+        })
 }
 
 /// The whole production startup pass: reconcile what a live keeper holds, move every PTY it owns
 /// into this daemon, stop the keeper once it owns nothing, and pin new sessions to the daemon.
 ///
 /// A keeper whose socket is absent is not proof that its sessions are gone (launchd may still be
-/// starting it), so the durable table is left as it is and only the routing flag is written.
+/// starting it), so the durable table is left as it is and only the routing flag is written. A
+/// socket nothing listens on, with a keeper job that runs no process, is: see [`discover`].
 pub fn start_production(
     terminal_service: std::sync::Arc<crate::terminal::TerminalService>,
     vault: std::sync::Arc<crate::vault::VaultBrokerSlot>,
@@ -114,21 +185,32 @@ pub fn start_production(
     let socket = crate::daemon::keeper_client::KeeperClient::socket_path(&runtime_dir);
     let mut report = KeeperStartupReport::default();
     if !socket.exists() {
-        report.ownership = Some(
-            store
-                .set_keeper_enabled(false)
-                .map(
-                    |_| crate::daemon::keeper_session::ActivationOutcome::Suppressed {
-                        keeper_sessions: 0,
-                    },
-                )
-                .map_err(|error| KeeperStartupError::OwnershipWriteRefused {
-                    detail: error.to_string(),
-                })?,
-        );
+        report.ownership = Some(clear_keeper_routing(&store)?);
         return Ok(report);
     }
-    let discovery = reconcile(&store)?;
+    let job = super::keeper_launchd::LaunchdKeeperJob::for_runtime(
+        crate::daemon::server::is_dev_runtime(),
+        runtime_is_isolated(),
+        &|key| std::env::var_os(key),
+    );
+    let discovered = discover(
+        &store,
+        &socket,
+        || host.discover(),
+        || {
+            use super::keeper_adopt::KeeperRetirement as _;
+            job.as_ref().map(|job| job.job_pid())
+        },
+    )?;
+    let discovery = match discovered {
+        KeeperDiscovery::Live(discovery) => discovery,
+        KeeperDiscovery::Gone(gone) => {
+            report.vanished = gone.vanished;
+            report.vanished_principals = gone.vanished_principals;
+            report.ownership = Some(clear_keeper_routing(&store)?);
+            return Ok(report);
+        }
+    };
     report.keeper_live = true;
     report.sessions = discovery
         .sessions
@@ -189,11 +271,6 @@ pub fn start_production(
     let runtime = std::sync::Arc::new(runtime);
     terminal_service.install_keeper(std::sync::Arc::clone(&runtime));
 
-    let job = super::keeper_launchd::LaunchdKeeperJob::for_runtime(
-        crate::daemon::server::is_dev_runtime(),
-        runtime_is_isolated(),
-        &|key| std::env::var_os(key),
-    );
     let adoption = super::keeper_adopt::adopt_and_retire(
         &terminal_service,
         &runtime_dir,
@@ -418,7 +495,7 @@ fn paired_checkpoint_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::keeper_session::KeeperSessionError;
+    use crate::daemon::keeper_session::{OwnershipRecord, SessionOwner};
     use std::cell::RefCell;
 
     fn view(session_id: &str, generation: &str) -> KeeperSessionView {
@@ -432,6 +509,85 @@ mod tests {
             owner: "keeper".to_string(),
             generation: generation.to_string(),
         }
+    }
+
+    fn keeper_record(session_id: &str, principal: &str) -> OwnershipRecord {
+        OwnershipRecord {
+            session_id: session_id.to_string(),
+            owner: SessionOwner::Keeper,
+            epoch: 3,
+            cols: 80,
+            rows: 24,
+            pid: 4242,
+            process_start_time: None,
+            generation: Some("9.9.9".into()),
+            created_at: 1,
+            checkpoint_offset: 0,
+            vault_principal: Some(principal.to_string()),
+        }
+    }
+
+    fn refused() -> Result<Vec<KeeperSessionView>, KeeperSessionError> {
+        Err(KeeperSessionError::Keeper(KeeperClientError::Io(
+            std::io::ErrorKind::ConnectionRefused.into(),
+        )))
+    }
+
+    /// A socket nothing listens on, with a keeper job that runs no process: the keeper is gone, so
+    /// its records are written off (principals queued) and the stale socket is removed.
+    #[test]
+    fn a_stale_socket_with_no_keeper_process_writes_off_the_keeper_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OwnershipStore::in_runtime_dir(dir.path());
+        store.record(keeper_record("a", "ferryx::a")).unwrap();
+        store.set_keeper_enabled(true).unwrap();
+        let socket = dir.path().join("keeper.sock");
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+
+        let gone = match discover(&store, &socket, refused, || Some(Ok(None))).unwrap() {
+            KeeperDiscovery::Gone(gone) => gone,
+            KeeperDiscovery::Live(live) => panic!("a live keeper was reported: {live:?}"),
+        };
+        assert_eq!(gone.vanished, vec!["a".to_string()]);
+        assert_eq!(gone.vanished_principals, vec!["ferryx::a".to_string()]);
+        let table = store.load().unwrap();
+        assert!(table.keeper_owned().is_empty());
+        assert!(table.pending_vault_revocations.contains("ferryx::a"));
+        assert!(!socket.exists(), "the stale socket is removed");
+        let flag = clear_keeper_routing(&store).unwrap();
+        assert!(!flag.is_active());
+        assert!(!store.load().unwrap().keeper_ownership_enabled);
+    }
+
+    /// Without proof the keeper is gone (its job still runs a pid, cannot be asked, or there is no
+    /// job), a refused connect stays a discovery failure and the table is left as it was.
+    #[test]
+    fn a_refused_connect_without_proof_of_a_gone_keeper_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OwnershipStore::in_runtime_dir(dir.path());
+        store.record(keeper_record("a", "ferryx::a")).unwrap();
+        let socket = dir.path().join("keeper.sock");
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        let job_answers: [fn() -> Option<Result<Option<u32>, String>>; 3] = [
+            || Some(Ok(Some(77))),
+            || Some(Err("launchctl print failed".into())),
+            || None,
+        ];
+        for job_pid in job_answers {
+            assert!(matches!(
+                discover(&store, &socket, refused, job_pid),
+                Err(KeeperStartupError::Discovery { .. })
+            ));
+            assert_eq!(store.load().unwrap().keeper_owned().len(), 1);
+            assert!(socket.exists());
+        }
+        let protocol = || -> Result<Vec<KeeperSessionView>, KeeperSessionError> {
+            Err(KeeperSessionError::Keeper(KeeperClientError::Protocol(
+                "bad".into(),
+            )))
+        };
+        assert!(discover(&store, &socket, protocol, || Some(Ok(None))).is_err());
+        assert_eq!(store.load().unwrap().keeper_owned().len(), 1);
     }
 
     #[test]
