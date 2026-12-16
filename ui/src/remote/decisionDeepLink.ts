@@ -1,7 +1,8 @@
-// Decision and session deep links. A decision push opens `/?panel=decision&session=<sessionRef>`
-// and a finished/error push `/?panel=session&session=<sessionRef>` (see ferryx-hub
-// supervisor::push_policy::{decision_deep_link, session_deep_link} and the APNs payload, which
-// carries the same link). The service worker either opens a window on that URL or, when a window
+// Decision, session and supervisor chat deep links. A decision push opens
+// `/?panel=decision&session=<sessionRef>`, a finished/error push `/?panel=session&session=<sessionRef>`
+// and a supervisor chat reply `/?panel=chat&thread=<threadId>` (see ferryx-hub
+// supervisor::push_policy::{decision_deep_link, session_deep_link, supervisor_chat_deep_link} and the
+// APNs payload, which carries the same link). The service worker either opens a window on that URL or, when a window
 // is already open, posts `ferryx:open-url` to it; the native iOS/Android shell forwards a tapped
 // notification as a `ferryx:native-open-url` window event (and queues cold-launch links in
 // `window.__ferryxPendingOpenUrls`). All of them land here: the link becomes one `DecisionFocus`
@@ -10,7 +11,7 @@
 // Wrong-session routing is the failure this module exists to prevent:
 //  - a link that is not for this origin, not a decision/session panel, or malformed never routes;
 //  - a `session` that is not a `<hostId>:<backendSessionId>` ref opens the panel alone, it never
-//    guesses a card;
+//    guesses a card; a chat link without a thread is not a link;
 //  - the newest link wins, and a focus no card claims is dropped after a while, so a card that
 //    appears later does not steal focus from where the person has since gone;
 //  - the link is stripped from the address bar once read, so a reload does not replay it.
@@ -32,8 +33,8 @@ export type DecisionFocus = {
   readonly threadId?: string;
 };
 
-/** `/?panel=chat&thread=<threadId>` (push_policy::supervisor_chat_deep_link). Lane 12 parses it;
- * until then `parseDecisionLink` returns null for it. */
+/** `/?panel=chat&thread=<threadId>` (push_policy::supervisor_chat_deep_link): the chat panel on
+ * that thread. The thread id is opaque; it is only compared, never parsed. */
 export type ChatLinkTarget = { readonly sessionRef: null; readonly panel: "chat"; readonly threadId: string };
 
 export type DecisionLinkTarget = { readonly sessionRef: string | null; readonly panel?: DeepLinkPanel } | ChatLinkTarget;
@@ -65,8 +66,8 @@ export function backendSessionId(sessionRef: string): string | null {
   return isSessionRef(sessionRef) ? sessionRef.slice(sessionRef.indexOf(":") + 1) : null;
 }
 
-/** Reads a decision or session deep link (or the legacy `/#/supervisor?session=` form). Null for
- * anything that is not one for `origin`. */
+/** Reads a decision, session or chat deep link (or the legacy `/#/supervisor?session=` form). Null
+ * for anything that is not one for `origin`. */
 export function parseDecisionLink(raw: string, origin: string = window.location.origin): DecisionLinkTarget | null {
   let url: URL;
   try {
@@ -76,6 +77,10 @@ export function parseDecisionLink(raw: string, origin: string = window.location.
   }
   if (url.origin !== origin) return null;
   const panel = url.searchParams.get("panel");
+  if (panel === "chat") {
+    const threadId = url.searchParams.get("thread");
+    return threadId && isThreadId(threadId) ? { sessionRef: null, panel: "chat", threadId } : null;
+  }
   if (panel === "decision" || panel === "session") {
     const session = url.searchParams.get("session");
     return { sessionRef: session !== null && isSessionRef(session) ? session : null, panel };
@@ -93,9 +98,22 @@ function legacySupervisorSession(hash: string): string | null | undefined {
   return query < 0 ? null : new URLSearchParams(hash.slice(query + 1)).get("session");
 }
 
-/** `search` without the decision-link parameters, other parameters kept. */
+/** A thread id as the hub mints it: no surrounding whitespace, no control or bidi characters. */
+function isThreadId(value: string): boolean {
+  if (value.trim() !== value) return false;
+  for (const char of value) {
+    const code = char.codePointAt(0) ?? 0;
+    const control = code < 0x20 || (code >= 0x7f && code <= 0x9f);
+    const bidi = code === 0x200e || code === 0x200f || (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069);
+    if (control || bidi) return false;
+  }
+  return true;
+}
+
+/** `search` without the deep-link parameters, other parameters kept. */
 export function withoutDecisionParams(search: string): string {
   const params = new URLSearchParams(search);
+  if (params.get("panel") === "chat") params.delete("thread");
   params.delete("panel");
   params.delete("session");
   const rest = params.toString();
@@ -260,7 +278,8 @@ export function useFocusedDecision(
 ): { sessionRef: string; done: () => boolean } | null {
   const { focus, acknowledge } = useDecisionFocus();
   const target = decisionForFocus(focus, cardRefs);
-  const panelOnly = focus !== null && focus.sessionRef === null;
+  // A chat link names no card either, but it belongs to the chat panel: never spend it here.
+  const panelOnly = focus !== null && focus.panel !== "chat" && focus.sessionRef === null;
   const seq = focus?.seq;
   const latestRefs = useRef(cardRefs);
   latestRefs.current = cardRefs;

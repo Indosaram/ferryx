@@ -72,6 +72,101 @@ pub fn supervisor_chat_deep_link(thread_id: &str) -> String {
     format!("/?panel=chat&thread={encoded}")
 }
 
+/// The push for a supervisor chat reply: it says a reply is there and opens its thread. Like every
+/// other push it carries no transcript text, so nothing the harness wrote reaches a lock screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatReplyPush {
+    pub thread_id: String,
+    pub title: &'static str,
+    pub body: &'static str,
+    pub url: String,
+    /// From the user turn to the reply, as the daemon saw it; the gateway's finished-turn
+    /// setting ("long turns only") reads it.
+    pub turn: Duration,
+}
+
+/// Threads with an unanswered user turn remembered at once. Past the bound the memory restarts;
+/// a reply whose user turn was forgotten is not pushed.
+const TRACKED_CHAT_THREADS: usize = 1024;
+
+/// Unanswered user turns remembered per thread.
+const TRACKED_TURNS_PER_THREAD: usize = 16;
+
+/// Pairs the hub's chat events (`supervisor_chat::chat_bus`) into reply pushes: one per completed
+/// assistant turn whose user turn this generation saw. A reply nobody asked for in this
+/// generation (a turn that was already running when it opened) and a delegated child thread's
+/// reply (the supervisor asked, not a person) never push; a failed turn pushes nothing either.
+///
+/// Only the lease holder runs a generation, so a standby never pairs (or pushes) a reply twice.
+/// The hub does not record which local caller sent a turn: the holder's own desktop is kept
+/// quiet by the window-focus and panel-presence check ([`Self::observe`]'s `panel_shown`), the
+/// same one every other push obeys.
+#[derive(Debug, Default)]
+pub struct ChatReplyWatch {
+    pending: HashMap<String, VecDeque<Instant>>,
+}
+
+impl ChatReplyWatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds one chat event seen at `now`. Returns the push for a reply that should alert, `None`
+    /// for everything else (including a reply while a client already shows the panel).
+    pub fn observe(
+        &mut self,
+        event: &crate::supervisor_chat::ChatStreamEvent,
+        now: Instant,
+        panel_shown: bool,
+    ) -> Option<ChatReplyPush> {
+        if event.parent_thread_id.is_some() {
+            return None;
+        }
+        match event.event_type.as_str() {
+            "turn_user" => {
+                if !self.pending.contains_key(&event.thread_id)
+                    && self.pending.len() >= TRACKED_CHAT_THREADS
+                {
+                    self.pending.clear();
+                }
+                let turns = self.pending.entry(event.thread_id.clone()).or_default();
+                if turns.len() >= TRACKED_TURNS_PER_THREAD {
+                    turns.pop_front();
+                }
+                turns.push_back(now);
+                None
+            }
+            "turn_assistant" => {
+                let asked_at = self.take_oldest(&event.thread_id)?;
+                if panel_shown {
+                    return None;
+                }
+                Some(ChatReplyPush {
+                    thread_id: event.thread_id.clone(),
+                    title: "Supervisor replied",
+                    body: "Open Ferryx to read the reply.",
+                    url: supervisor_chat_deep_link(&event.thread_id),
+                    turn: now.saturating_duration_since(asked_at),
+                })
+            }
+            "turn_error" => {
+                self.take_oldest(&event.thread_id);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn take_oldest(&mut self, thread_id: &str) -> Option<Instant> {
+        let turns = self.pending.get_mut(thread_id)?;
+        let oldest = turns.pop_front();
+        if turns.is_empty() {
+            self.pending.remove(thread_id);
+        }
+        oldest
+    }
+}
+
 /// Which alert an arbitration is for. The gateway's `PushKind` maps onto it one to one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AlertKind {
@@ -755,6 +850,99 @@ mod tests {
             supervisor_chat_deep_link("thr a/b"),
             "/?panel=chat&thread=thr+a%2Fb"
         );
+    }
+
+    /// A hub chat event as the bus sends it (built from its wire form, so fields a later hub adds
+    /// with defaults do not break the test).
+    fn chat_event(kind: &str, thread_id: &str, parent: Option<&str>) -> crate::supervisor_chat::ChatStreamEvent {
+        serde_json::from_value(json!({
+            "eventType": kind,
+            "threadId": thread_id,
+            "parentThreadId": parent,
+            "turnId": null,
+            "role": null,
+            "content": null,
+            "stampId": null,
+            "createdAt": "2026-12-16T00:00:00Z",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_chat_reply_pushes_once_with_its_thread_link_and_turn_length() {
+        let mut watch = ChatReplyWatch::new();
+        let t0 = Instant::now();
+        assert_eq!(watch.observe(&chat_event("turn_user", "thr-123", None), t0, false), None);
+        let push = watch
+            .observe(
+                &chat_event("turn_assistant", "thr-123", None),
+                t0 + Duration::from_secs(75),
+                false,
+            )
+            .expect("a reply to a seen user turn pushes");
+        assert_eq!(push.url, "/?panel=chat&thread=thr-123");
+        assert_eq!(push.thread_id, "thr-123");
+        assert_eq!(push.turn, Duration::from_secs(75));
+        assert_eq!(
+            watch.observe(&chat_event("turn_assistant", "thr-123", None), t0, false),
+            None,
+            "the same user turn never pushes twice"
+        );
+    }
+
+    #[test]
+    fn a_chat_reply_without_a_seen_user_turn_does_not_push() {
+        let mut watch = ChatReplyWatch::new();
+        assert_eq!(
+            watch.observe(&chat_event("turn_assistant", "thr-1", None), Instant::now(), false),
+            None
+        );
+    }
+
+    #[test]
+    fn chat_replies_stay_quiet_while_the_panel_shows_for_children_and_after_errors() {
+        let mut watch = ChatReplyWatch::new();
+        let t0 = Instant::now();
+        watch.observe(&chat_event("turn_user", "thr-1", None), t0, false);
+        assert_eq!(
+            watch.observe(&chat_event("turn_assistant", "thr-1", None), t0, true),
+            None,
+            "a client shows the panel"
+        );
+        assert_eq!(
+            watch.observe(&chat_event("turn_assistant", "thr-1", None), t0, false),
+            None,
+            "the suppressed reply spent its user turn"
+        );
+
+        watch.observe(&chat_event("turn_user", "thr-c", Some("thr-1")), t0, false);
+        assert_eq!(
+            watch.observe(&chat_event("turn_assistant", "thr-c", Some("thr-1")), t0, false),
+            None,
+            "a delegated child thread never pushes"
+        );
+
+        watch.observe(&chat_event("turn_user", "thr-2", None), t0, false);
+        watch.observe(&chat_event("turn_error", "thr-2", None), t0, false);
+        assert_eq!(
+            watch.observe(&chat_event("turn_assistant", "thr-2", None), t0, false),
+            None,
+            "a failed turn is not answered by a later stray reply"
+        );
+    }
+
+    #[test]
+    fn chat_reply_memory_is_bounded() {
+        let mut watch = ChatReplyWatch::new();
+        let t0 = Instant::now();
+        for _ in 0..(TRACKED_TURNS_PER_THREAD + 4) {
+            watch.observe(&chat_event("turn_user", "thr-busy", None), t0, false);
+        }
+        assert_eq!(watch.pending["thr-busy"].len(), TRACKED_TURNS_PER_THREAD);
+        for index in 0..TRACKED_CHAT_THREADS {
+            watch.observe(&chat_event("turn_user", &format!("thr-{index}"), None), t0, false);
+        }
+        assert!(watch.pending.len() <= TRACKED_CHAT_THREADS);
     }
 
     fn frame(session_ref: &str, prompt_id: &str) -> Value {

@@ -34,4 +34,21 @@ mod tests {
         assert!(bridge.contains(&format!("\"{DEEP_LINK_EXTRA}\"")));
         assert!(bridge.contains("external fun nativeOnTap(url: String)"));
     }
+
+    #[test]
+    fn a_chat_reply_tap_takes_the_same_path_as_an_ios_tap() {
+        use crate::apns::{deliver_notification_tap, TapDelivery};
+        let link = "/?panel=chat&thread=thr-123";
+        assert!(matches!(
+            deliver_notification_tap(link),
+            TapDelivery::Queued(ref url) | TapDelivery::Dispatch(ref url) if url == link
+        ));
+        for hostile in [
+            "https://evil.test/?panel=chat&thread=thr-123",
+            "/?panel=chat&thread=thr-123&next=https://evil.test",
+            "/?panel=chat&thread=",
+        ] {
+            assert_eq!(deliver_notification_tap(hostile), TapDelivery::Dropped, "{hostile}");
+        }
+    }
 }
