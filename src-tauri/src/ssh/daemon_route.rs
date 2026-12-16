@@ -8,7 +8,7 @@
 //! Nothing here installs or starts the remote helper. Persisted descriptors that already name a
 //! helper location are restored through the helper bridge elsewhere and never reach this module.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -222,7 +222,7 @@ pub(crate) async fn route(
     service: &PairedHostService,
     host: &SshHost,
 ) -> Result<HostView, IpcError> {
-    route_with(
+    let view = route_with(
         &host.id,
         || crate::ssh::daemon_probe::probe(host),
         || install(host),
@@ -233,7 +233,45 @@ pub(crate) async fn route(
         },
         || start_daemon(host),
     )
-    .await
+    .await?;
+    drain_helpers_once(host);
+    Ok(view)
+}
+
+/// Hosts whose remote helpers this process already drained (or is draining).
+static DRAINED_HOSTS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+/// Once the host is reached through its daemon, retires its old remote helpers that own no
+/// session (todo 8), once per host per process and off the session's path. A failed drain is
+/// retried on the next route; helpers it kept stay until a later route finds them empty.
+fn drain_helpers_once(host: &SshHost) {
+    if !DRAINED_HOSTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(host.id.clone())
+    {
+        return;
+    }
+    let host = host.clone();
+    tokio::spawn(async move {
+        match crate::ssh::helper_setup::drain_idle_helpers(&host).await {
+            Ok(outcome) => tracing::info!(
+                host_id = %host.id,
+                stopped = ?outcome.stopped,
+                removed_roots = ?outcome.removed_roots,
+                removed_versions = ?outcome.removed_versions,
+                kept = ?outcome.kept,
+                "Drained idle remote helpers"
+            ),
+            Err(error) => {
+                DRAINED_HOSTS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&host.id);
+                tracing::warn!(host_id = %host.id, code = %error.code, "Draining idle remote helpers failed");
+            }
+        }
+    });
 }
 
 fn service_error(error: ServiceError) -> IpcError {

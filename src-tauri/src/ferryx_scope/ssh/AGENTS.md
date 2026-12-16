@@ -22,6 +22,11 @@ over `helper.sock` (Unix) or loopback TCP (Windows), published in `endpoint.json
   content-hash sweep every 5 minutes.
 
 ## RETIRE VS TRANSFER
+- **Drain** (`hygiene::drain`, driven by the desktop over SSH once a host is reached through its
+  daemon): a helper whose `pty.list` is empty is stopped (Unix: SIGTERM after a second empty
+  `pty.list`, since `bridge` does not forward `retire`; Windows: `retire` on its endpoint) and its
+  `r/<tag>/<digest>` roots and unused `versions/<tag>` trees are removed. Any session, or a
+  `pty.list` that errors or times out, keeps the helper and its root untouched.
 - `retire` transfers nothing: the old helper keeps its sessions until they end, and new sessions
   go to the new helper. It is the only path on Windows.
 - `upgrade` transfers everything to the new binary in the same PID (PTYs, listeners, client
@@ -80,6 +85,9 @@ over `helper.sock` (Unix) or loopback TCP (Windows), published in `endpoint.json
   to the new helper.
 
 ## TESTS
+- `hygiene_drain_tests.rs`: the desktop's drain of helpers that own no session
+  (`hygiene::drain`): empty vs occupied vs failed `pty.list`, shared processes, and the real
+  survey/action scripts run with `/bin/sh` against fake helpers (Linux).
 - `lifecycle_tests.rs`: idle exit, retire, exit codes, execve failure, busy timeout, a real
   in-place upgrade of a helper process started from the test binary itself (no bundled helper),
   a late resume failure handed back to the previous binary (`RESUME_FAILURE_TEST_ENV`), and an

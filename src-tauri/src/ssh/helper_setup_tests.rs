@@ -1465,3 +1465,47 @@ fn ssh_helper_setup_windows_start_asks_the_helper_to_replace_older_generations()
         "{script}"
     );
 }
+
+#[tokio::test]
+async fn hygiene_drain_runs_the_action_only_for_a_complete_survey_with_work() {
+    let digest = "0123456789abcdef0123456789abcdef";
+    let empty_reply = br#"{"ok":true,"data":[]}"#;
+    let mut frame = (empty_reply.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(empty_reply);
+    let hex: String = frame.iter().map(|b| format!("{b:02x}")).collect();
+    let survey = format!(
+        "FERRYX_DRAIN_PROC\t77\t/h/.ferryx/versions/2026.1.1/bin/ferryx-remote-helper daemon --root /h/.ferryx/r/2026.1.1/{digest}\n\
+         FERRYX_DRAIN_ROOT\t2026.1.1\t{digest}\t77\tok:{hex}\nFERRYX_DRAIN_END\n"
+    );
+    let env = sample_posix_env("/h");
+
+    let mut scripts = Vec::new();
+    let outcome = drain_idle_helpers_with(&env, |_, script, _| {
+        scripts.push(script);
+        let reply = if scripts.len() == 1 {
+            survey.clone().into_bytes()
+        } else {
+            b"FERRYX_DRAIN_STOPPED\t77\nFERRYX_DRAIN_END\n".to_vec()
+        };
+        async move { Ok(reply) }
+    })
+    .await
+    .expect("drain");
+    assert_eq!(scripts.len(), 2);
+    assert!(scripts[0].contains("fx='/h'/.ferryx"));
+    assert!(scripts[1].contains(&format!("fx_retire 77 \"$fx/r/2026.1.1/{digest}\"")));
+    assert_eq!(outcome.stopped, vec![77]);
+
+    let mut calls = 0;
+    let error = drain_idle_helpers_with(&env, |_, _, _| {
+        calls += 1;
+        async move { Ok(b"FERRYX_DRAIN_ROOT\t2026.1.1\tabc\t-\t-\n".to_vec()) }
+    })
+    .await
+    .expect_err("a cut-short survey must not act");
+    assert_eq!(calls, 1);
+    assert_eq!(
+        error.code,
+        IpcErrorCode::Custom(SSH_HELPER_DRAIN_FAILED.into())
+    );
+}

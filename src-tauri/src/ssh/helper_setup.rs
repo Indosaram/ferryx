@@ -2,6 +2,7 @@
 
 use crate::ipc::{IpcError, IpcErrorCode};
 use crate::ssh::direct;
+use crate::ssh::helper_runtime::hygiene::drain;
 use crate::ssh::runtime::{self, RemoteEnvironment, RemoteExecutor, RemotePlatform};
 use crate::ssh::SshHost;
 use serde::{Deserialize, Serialize};
@@ -867,6 +868,76 @@ pub async fn provision(
     install(host, env, &location, local_binary).await?;
     ensure_started(host, env, &location).await?;
     Ok(location)
+}
+
+/// Budget for each drain script: the survey asks every live helper for `pty.list` (bounded per
+/// helper on the host), the action waits for each stopped helper to exit.
+const DRAIN_SCRIPT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Stops this host's remote helpers that own no session and removes their `r/<tag>/<digest>`
+/// roots and unused `versions/<tag>` trees (`helper_runtime::hygiene::drain`). A helper that
+/// lists any PTY, or does not answer `pty.list`, is left alone with its root.
+pub(crate) async fn drain_idle_helpers_with<F, Fut>(
+    env: &RemoteEnvironment,
+    mut run: F,
+) -> Result<drain::DrainOutcome, IpcError>
+where
+    F: FnMut(RemoteExecutor, String, Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, IpcError>>,
+{
+    env.platform.validate_path(&env.home)?;
+    let (platform, home) = match env.platform {
+        RemotePlatform::Posix => (
+            drain::Platform::Posix,
+            direct::quote_posix(env.home.trim_end_matches('/')),
+        ),
+        RemotePlatform::Windows => (
+            drain::Platform::Windows,
+            runtime::powershell_data(env.home.trim_end_matches(&['\\', '/'][..])),
+        ),
+    };
+    let survey = run(
+        env.executor,
+        drain::survey_script(platform, &home),
+        DRAIN_SCRIPT_TIMEOUT,
+    )
+    .await?;
+    let survey = drain::parse_survey(&survey).map_err(|message| {
+        IpcError::new(
+            IpcErrorCode::Custom(SSH_HELPER_DRAIN_FAILED.into()),
+            message,
+        )
+    })?;
+    let plan = drain::plan(&survey, platform);
+    let mut outcome = if plan.has_work() {
+        drain::parse_outcome(
+            &run(
+                env.executor,
+                drain::action_script(&plan, platform, &home),
+                DRAIN_SCRIPT_TIMEOUT,
+            )
+            .await?,
+        )
+    } else {
+        drain::DrainOutcome::default()
+    };
+    outcome.kept.extend(
+        plan.kept
+            .into_iter()
+            .map(|(root, why)| (format!("r/{}/{}", root.tag, root.digest), why.to_string())),
+    );
+    Ok(outcome)
+}
+
+pub(crate) const SSH_HELPER_DRAIN_FAILED: &str = "SSH_HELPER_DRAIN_FAILED";
+
+pub(crate) async fn drain_idle_helpers(host: &SshHost) -> Result<drain::DrainOutcome, IpcError> {
+    let env = runtime::detect(host).await?;
+    drain_idle_helpers_with(&env, |executor, script, timeout| async move {
+        let plan = direct::ssh_plan(host, executor.command(&script), false)?;
+        direct::bounded_output(&plan, timeout).await
+    })
+    .await
 }
 
 #[cfg(all(test, feature = "desktop"))]
