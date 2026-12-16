@@ -1620,6 +1620,15 @@ impl AuthManager {
         touched
     }
 
+    /// Whether a live (unrevoked, not idle-expired) machine-scope device is bound to an attach
+    /// key, as an exchanged SSH login grant leaves it: its holder reattaches through an SSH
+    /// forward to this machine's loopback gateway.
+    pub(crate) fn holds_attach_bound_machine_device(&self) -> bool {
+        self.list_devices().iter().any(|device| {
+            device.access_scope == DeviceAccessScope::Machine && device.attach_public_key.is_some()
+        })
+    }
+
     pub fn list_devices(&self) -> Vec<DeviceInfo> {
         let now = unix_now();
         self.devices
