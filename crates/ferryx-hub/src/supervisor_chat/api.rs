@@ -1,5 +1,6 @@
 //! HTTP + WebSocket endpoints for the Unified Supervisor Chat Interface on the hub's loopback
-//! router. Lane 2 makes these handlers call [`super::ops::run_op`] as `ChatCaller::Owner`.
+//! router. Every handler runs its op through [`super::ops::run_op`] as `ChatCaller::Owner`, so
+//! the holder gate and `requestId` idempotency apply here exactly as on every other entry point.
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
@@ -7,11 +8,13 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::json;
 
+use super::ops::{run_op, ChatCaller, ChatOp};
 use crate::http::HttpState;
+use crate::supervisor::request::RequestFailure;
 use crate::supervisor_chat::{self, CreateThreadInput, SendTurnInput, ThreadListQuery};
-use crate::sync;
 
 pub fn router() -> Router<HttpState> {
     Router::new()
@@ -23,74 +26,86 @@ pub fn router() -> Router<HttpState> {
         .route("/threads/{id}/ws", get(ws_thread))
 }
 
-fn err_response(status: StatusCode, msg: impl Into<String>) -> Response {
-    (status, Json(json!({ "error": msg.into() }))).into_response()
+/// The refusal as `{code, status, message, error}` (plus the holder on SUPERVISOR_STANDBY).
+fn failure_response(failure: RequestFailure) -> Response {
+    let status = StatusCode::from_u16(failure.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut body = failure.to_json();
+    body["error"] = json!(failure.message);
+    (status, Json(body)).into_response()
+}
+
+async fn answer(state: &HttpState, op: ChatOp, success: StatusCode) -> Response {
+    match run_op(&state.pool, &state.memory, op, ChatCaller::Owner).await {
+        Ok(value) => (success, Json(value)).into_response(),
+        Err(failure) => failure_response(failure),
+    }
 }
 
 async fn list_threads(
     State(state): State<HttpState>,
     Query(query): Query<ThreadListQuery>,
 ) -> Response {
-    match supervisor_chat::list_threads(&state.pool, &query).await {
-        Ok(threads) => (StatusCode::OK, Json(json!({ "threads": threads }))).into_response(),
-        Err(e) => err_response(StatusCode::BAD_REQUEST, e.to_string()),
-    }
+    answer(&state, ChatOp::ListThreads { query }, StatusCode::OK).await
 }
 
 async fn create_thread(
     State(state): State<HttpState>,
     Json(input): Json<CreateThreadInput>,
 ) -> Response {
-    match supervisor_chat::create_thread(&state.pool, input).await {
-        Ok(thread) => (StatusCode::CREATED, Json(thread)).into_response(),
-        Err(e) => err_response(StatusCode::BAD_REQUEST, e.to_string()),
-    }
+    answer(&state, ChatOp::CreateThread { input }, StatusCode::CREATED).await
 }
 
 async fn create_child_thread(
     State(state): State<HttpState>,
-    Path(parent_id): Path<String>,
-    Json(mut input): Json<CreateThreadInput>,
+    Path(parent_thread_id): Path<String>,
+    Json(input): Json<CreateThreadInput>,
 ) -> Response {
-    input.parent_thread_id = Some(parent_id);
-    match supervisor_chat::create_thread(&state.pool, input).await {
-        Ok(thread) => (StatusCode::CREATED, Json(thread)).into_response(),
-        Err(e) => err_response(StatusCode::BAD_REQUEST, e.to_string()),
-    }
+    let op = ChatOp::CreateChildThread {
+        parent_thread_id,
+        input,
+    };
+    answer(&state, op, StatusCode::CREATED).await
 }
 
-async fn get_thread_detail(State(state): State<HttpState>, Path(id): Path<String>) -> Response {
-    match supervisor_chat::get_thread_detail(&state.pool, &id).await {
-        Ok(Some(detail)) => (StatusCode::OK, Json(detail)).into_response(),
-        Ok(None) => err_response(StatusCode::NOT_FOUND, format!("thread not found: {id}")),
-        Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
+async fn get_thread_detail(
+    State(state): State<HttpState>,
+    Path(thread_id): Path<String>,
+) -> Response {
+    answer(&state, ChatOp::ThreadDetail { thread_id }, StatusCode::OK).await
 }
 
-async fn list_thread_events(State(state): State<HttpState>, Path(id): Path<String>) -> Response {
-    match sync::list_session_events(&state.pool, Some(&id), 0, 200).await {
-        Ok(events) => (StatusCode::OK, Json(json!({ "events": events }))).into_response(),
-        Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EventsQuery {
+    #[serde(default)]
+    since_revision: i64,
+    limit: Option<usize>,
+}
+
+async fn list_thread_events(
+    State(state): State<HttpState>,
+    Path(thread_id): Path<String>,
+    Query(query): Query<EventsQuery>,
+) -> Response {
+    let op = ChatOp::ThreadEvents {
+        thread_id,
+        since_revision: query.since_revision,
+        limit: query.limit,
+    };
+    answer(&state, op, StatusCode::OK).await
 }
 
 async fn send_turn(
     State(state): State<HttpState>,
-    Path(id): Path<String>,
+    Path(thread_id): Path<String>,
     Json(input): Json<SendTurnInput>,
 ) -> Response {
-    match supervisor_chat::send_turn(&state.pool, &state.memory, &id, input).await {
-        Ok(result) => (StatusCode::OK, Json(result)).into_response(),
-        Err(e) => {
-            let msg = e.to_string();
-            let status = if msg.contains("not found") {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            err_response(status, msg)
-        }
-    }
+    answer(
+        &state,
+        ChatOp::SendTurn { thread_id, input },
+        StatusCode::OK,
+    )
+    .await
 }
 
 async fn ws_thread(Path(id): Path<String>, ws: WebSocketUpgrade) -> impl IntoResponse {
