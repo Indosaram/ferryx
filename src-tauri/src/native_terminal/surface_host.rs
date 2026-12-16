@@ -7841,7 +7841,13 @@ impl NativeTerminalSurfaceHostState {
         };
         // Snapshot capture runs after releasing the global `hosts` mutex so unrelated panes
         // do not block on this session's VT lock.
-        let render_input = session_render_snapshot(&handle.lock())?;
+        let render_input = {
+            let session = handle.lock();
+            // A pane learns that its geometry is on screen only through the receipt, and its
+            // listener may have missed earlier ones; every bounds request asks for one more.
+            session.snapshot_slot.request_presentation_receipt();
+            session_render_snapshot(&session)?
+        };
 
         let renderer_config = RendererConfig {
             cell_width_px: cell_metrics.width_px,
@@ -7871,11 +7877,10 @@ impl NativeTerminalSurfaceHostState {
 
             host.render_snapshot(window, layout, &render_input)?
         };
-        if receipt.render_deferred {
-            if let Some((coordinator, slot)) = self.attached_render_target(&session_id) {
-                // The pane learns of the deferred frame only through its receipt.
-                slot.request_presentation_receipt();
-                if !render_input.synchronized_output && coordinator.schedule_render() {
+        if receipt.render_deferred && !render_input.synchronized_output {
+            let schedule_info = self.attached_render_target(&session_id);
+            if let Some((coordinator, slot)) = schedule_info {
+                if coordinator.schedule_render() {
                     let window = window.clone();
                     let hosts = Arc::clone(&self.hosts);
                     let session_id = session_id.clone();
@@ -7949,6 +7954,7 @@ impl NativeTerminalSurfaceHostState {
             let logical_bounds = session.logical_bounds.ok_or(NativeTerminalError::NoValue)?;
             let cell_metrics = session.cell_metrics.ok_or(NativeTerminalError::NoValue)?;
             let render_input = session_render_snapshot(&session)?;
+            session.snapshot_slot.request_presentation_receipt();
             // The native host defers this frame to the GPU worker, which paints whatever the
             // slot holds. Publishing the snapshot that was just computed is what makes the
             // deferred pass paint THIS frame instead of the last one the pump happened to leave.
@@ -7983,11 +7989,10 @@ impl NativeTerminalSurfaceHostState {
             host.update_viewport(Some(logical_bounds));
             let receipt = host.render_snapshot(window, layout, &render_input)?;
             drop(hosts);
-            if receipt.render_deferred {
-                if let Some((coordinator, slot)) = self.attached_render_target(session_id) {
-                    // The pane learns of the deferred frame only through its receipt.
-                    slot.request_presentation_receipt();
-                    if !render_input.synchronized_output && coordinator.schedule_render() {
+            if receipt.render_deferred && !render_input.synchronized_output {
+                let schedule_info = self.attached_render_target(session_id);
+                if let Some((coordinator, slot)) = schedule_info {
+                    if coordinator.schedule_render() {
                         let window = window.clone();
                         let hosts = Arc::clone(&self.hosts);
                         let session_id = session_id.to_string();

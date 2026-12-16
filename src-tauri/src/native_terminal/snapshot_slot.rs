@@ -52,8 +52,8 @@ pub struct SnapshotSlot {
     /// ticked and arm no pump deadline while this holds.
     render_suspended: AtomicBool,
     /// Whether the webview still waits for a presentation receipt: set by every attachment change,
-    /// every direct render answered `render_deferred` and the surface turning visible again, and
-    /// taken by the presented frame that emits the receipt. Frames nobody waits for emit nothing.
+    /// every bounds or render request from the pane and the surface turning visible again, and
+    /// taken by the presented frame that emits the receipt. Output frames emit nothing.
     receipt_wanted: AtomicBool,
     /// Set when output advanced the grid and no frame was built for it yet: the pump only marks
     /// the slot and schedules a render, and the render builds the frame when it actually runs, so
