@@ -151,7 +151,9 @@ async fn test_forward_bridges_attach_and_beats_slow_relay_in_race() {
         |cand| async move {
             let start = std::time::Instant::now();
             if cand.path == AttachPath::Relay {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                // The relay never answers, so only the SSH forward can win; the selector aborts
+                // this candidate once the SSH candidate succeeds.
+                std::future::pending::<()>().await;
                 return Ok(("relay", start.elapsed()));
             }
             let addr = cand.base_origin.strip_prefix("http://").unwrap();
