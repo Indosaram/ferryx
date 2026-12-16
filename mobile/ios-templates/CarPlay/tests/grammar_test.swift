@@ -218,6 +218,16 @@ enum CarPlayGrammarTests {
         expectEqual(CarPlayChat.refusal(inProgress)?.code, "TURN_IN_PROGRESS", "a refusal without a holder")
         expectEqual(CarPlayChat.refusal(inProgress)?.holderMachineId, nil, "no holder named")
         expectEqual(CarPlayChat.refusal(completed), nil, "a success is no refusal")
+        expectEqual(CarPlayChat.turnRefusal(code: "TURN_IN_PROGRESS"), .running, "a send already running")
+        let unknown = json(#"{"error":{"code":"REFERENCE_OUTCOME_UNKNOWN","message":"answer lost","details":{}}}"#)
+        expectEqual(
+            CarPlayChat.turnRefusal(code: CarPlayChat.refusal(unknown)?.code),
+            .resend,
+            "a lost answer is resent with the same requestId, not spoken as a failure"
+        )
+        expectEqual(CarPlayChat.turnRefusal(code: "NOT_FOUND"), .threadGone, "a gone thread")
+        expectEqual(CarPlayChat.turnRefusal(code: "FORBIDDEN"), .error, "another refusal")
+        expectEqual(CarPlayChat.turnRefusal(code: nil), .error, "no refusal body")
 
         let list = json(#"{"threads":[{"threadId":"thr-child","title":"CarPlay","parentThreadId":"thr-x"},{"threadId":"thr-other","title":"Release"},{"threadId":"thr-car","title":"CarPlay","parentThreadId":null}]}"#)
         expectEqual(CarPlayChat.carPlayThreadId(inList: list), "thr-car", "the top-level CarPlay thread is reused")

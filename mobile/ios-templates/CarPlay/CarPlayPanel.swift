@@ -270,7 +270,9 @@ struct HTTPCarPlayPanelClient: CarPlayPanelClient {
         return threadId
     }
 
-    private func sendTurn(threadId: String, body: Data) async throws -> CarPlayChatOutcome {
+    /// Sends one turn. An answer the relay lost is resent once with the same body (same
+    /// `requestId`, so the holder still runs it at most once); lost again, the turn counts as running.
+    private func sendTurn(threadId: String, body: Data, resendIfUnknown: Bool = true) async throws -> CarPlayChatOutcome {
         let request = try makeRequest(
             percentEncodedRelativePath: CarPlayChat.turnsPath(threadId: threadId),
             method: "POST",
@@ -280,10 +282,13 @@ struct HTTPCarPlayPanelClient: CarPlayPanelClient {
         if let outcome = CarPlayChat.turnOutcome(status: status, body: payload) {
             return outcome
         }
-        switch CarPlayChat.refusal(payload)?.code {
-        case "TURN_IN_PROGRESS": return .running
-        case "NOT_FOUND": throw ChatThreadGone()
-        default: throw chatError(status: status, payload: payload)
+        switch CarPlayChat.turnRefusal(code: CarPlayChat.refusal(payload)?.code) {
+        case .running: return .running
+        case .resend:
+            guard resendIfUnknown else { return .running }
+            return try await sendTurn(threadId: threadId, body: body, resendIfUnknown: false)
+        case .threadGone: throw ChatThreadGone()
+        case .error: throw chatError(status: status, payload: payload)
         }
     }
 

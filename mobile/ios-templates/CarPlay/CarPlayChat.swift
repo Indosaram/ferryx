@@ -105,6 +105,28 @@ enum CarPlayChat {
         }
     }
 
+    /// What a refused `POST .../turns` means for the send.
+    enum TurnRefusal: Equatable {
+        /// The holder already runs this `requestId` (`TURN_IN_PROGRESS`).
+        case running
+        /// The relay lost the holder's answer (`REFERENCE_OUTCOME_UNKNOWN`): the turn may run or
+        /// may never have arrived. Resending the same `requestId` is safe; the holder runs it once.
+        case resend
+        /// The thread is gone (`NOT_FOUND`).
+        case threadGone
+        /// Any other refusal.
+        case error
+    }
+
+    static func turnRefusal(code: String?) -> TurnRefusal {
+        switch code {
+        case "TURN_IN_PROGRESS": return .running
+        case "REFERENCE_OUTCOME_UNKNOWN": return .resend
+        case "NOT_FOUND": return .threadGone
+        default: return .error
+        }
+    }
+
     private struct WireRefusal: Decodable {
         struct Details: Decodable {
             let holderMachineId: String?
