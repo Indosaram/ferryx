@@ -404,7 +404,8 @@ async fn load_attach_context(state: &RemoteGatewayState) -> Result<AttachContext
         })
     })
     .await
-    .map_err(|_| {
+    .map_err(|error| {
+        tracing::warn!("webrtc direct: attach context unavailable: {error}");
         Refusal::from(machine_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "MACHINE_SERVICE_UNAVAILABLE",
@@ -693,11 +694,14 @@ async fn run_session(plan: SessionPlan) {
             }
         };
         tracing::info!(session = %session_id, "webrtc direct: attached");
-        let _ = serve_secure_gateway(secure, move || {
+        if let Err(error) = serve_secure_gateway(secure, move || {
             let registry = Arc::clone(&registry);
             async move { connect_registered_gateway(gateway, device_key, &registry).await }
         })
-        .await;
+        .await
+        {
+            tracing::debug!(session = %session_id, "webrtc direct: session ended: {error}");
+        }
     };
     tokio::select! {
         () = served => {}
