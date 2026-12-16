@@ -5707,6 +5707,12 @@ impl NativeTerminalSurfaceHostState {
         let remote_status_pump = Arc::clone(&remote_status);
         let pump_task = tokio::spawn(async move {
             let schedule_render = || {
+                // A detached slot has no surface to present: the render would hop to the main
+                // thread only to find nothing to consume. The slot stays stale, and the reattach
+                // publishes and renders the current grid.
+                if !slot.is_attached() {
+                    return;
+                }
                 if render_coordinator.schedule_render() {
                     if let Some(window) = app_handle
                         .as_ref()
@@ -12751,6 +12757,29 @@ mod tests {
         );
 
         state.teardown();
+    }
+
+    #[tokio::test]
+    async fn output_for_a_detached_session_schedules_no_render_until_reattach() {
+        let mut harness = pump_driven_harness(vec![]);
+        let session_id = harness.request.session_id.clone();
+        let slot = harness.state.session_snapshot_slot(&session_id).unwrap();
+        harness.state.detach_session(&session_id);
+
+        send_applied_batch(&harness, 2, "while-detached").await;
+        assert!(
+            harness.dispatched.try_recv().is_err(),
+            "a detached session must not hop to the main thread for a render"
+        );
+        assert!(!harness.state.is_session_render_pending(&session_id));
+        assert!(slot.is_stale(), "the output stays marked for the reattach");
+
+        let reattached = harness
+            .state
+            .reattach_existing_session_with_bounds(&session_id, Some(harness.request.bounds))
+            .unwrap();
+        assert!(reattached);
+        assert!(frame_contains(&slot.consume().unwrap(), "while-detached"));
     }
 
     #[tokio::test]
