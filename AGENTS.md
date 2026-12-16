@@ -195,6 +195,8 @@ Linux build facts that cost a full experiment to learn — apply them when a rem
   for peers an older build left running: the SSH helper drain client
   (`ssh/helper_setup.rs` `drain_idle_helpers`, `ferryx_scope/ssh/hygiene.rs` `drain`), the
   legacy helper mux codec in `ssh/mux_client.rs`, and keeper adoption (`daemon/keeper_adopt.rs`
-  with the other `daemon/keeper_*` modules, `crates/ferryx-ptykeeper` and the keeper rollback
-  floor in `scripts/lib/release-keeper.mjs`). Remove all of them in the release after.
+  with the other `daemon/keeper_*` modules, the keeper rollback refusal in `daemon/rollback.rs`,
+  `crates/ferryx-ptykeeper` and the keeper rollback floor in `scripts/lib/release-keeper.mjs`).
+  Remove all of them in the release after, except `ferryx_ptykeeper::rawlog`: `terminal/output_hub.rs`
+  uses it as the ring record format, so move it into `src-tauri` before the crate goes.
 - PTY ring buffer overflow emits `ReplayGap` to signal terminal re-sync requirements.

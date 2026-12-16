@@ -6,9 +6,9 @@ pub mod browser_command;
 pub mod client;
 // Frozen, version-stable control channel ("control-v1"), separate from the data protocol.
 pub mod control;
-// Abnormal-exit supervision: the restart decision, its crash log, and the keeper gate that keeps
-// supervised restart off unless a live PTY keeper is registered (Phase 2; the keeper itself is
-// Phase 3 and is reachable only through `crash_supervisor::KeeperPresence`).
+// Abnormal-exit supervision: the restart decision, its crash log, and the gate that keeps
+// supervised restart off unless a PTY keeper an older release left running is still registered
+// (`crash_supervisor::KeeperPresence`).
 pub mod crash_supervisor;
 pub mod dag_service;
 pub(crate) mod gateway_restore;
@@ -26,8 +26,9 @@ pub mod handover_wire;
 // Moves every PTY a running keeper still owns into this daemon over the keeper's SCM_RIGHTS handoff,
 // then stops the keeper's job once it owns nothing. The keeper is no longer installed; this is how
 // its sessions survive it. Remove keeper_adopt, keeper_client, keeper_launchd, keeper_session,
-// keeper_startup and the crates/ferryx-ptykeeper dependency in the release after
-// `remove-ssh-remote-helper`.
+// keeper_startup and the keeper-only parts of crates/ferryx-ptykeeper in the release after
+// `remove-ssh-remote-helper`. Its `rawlog` module stays: `terminal::output_hub` uses it as the
+// ring record format, so move it into `src-tauri` before deleting the crate.
 #[cfg(unix)]
 pub mod keeper_adopt;
 pub mod keeper_client;
