@@ -807,8 +807,8 @@ async fn removing_an_ssh_project_stops_its_target_daemon_sessions() {
 
 /// A daemon restart loses each SSH pane's in-memory record while the target PTY and the paired
 /// descriptor live on. Remove Project must still find those panes from the durable record and
-/// stop their target PTYs. A pane whose target cannot be reached keeps its descriptor and record
-/// for a retry, and its failure does not stop the other panes from closing.
+/// stop their target PTYs. A pane whose host row this desktop has forgotten can never be reached
+/// again, so it counts as closed instead of failing every later close.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn removing_an_ssh_project_after_a_restart_still_stops_its_target_sessions() {
     let root = tempfile::tempdir().unwrap();
@@ -873,10 +873,10 @@ async fn removing_an_ssh_project_after_a_restart_still_stops_its_target_sessions
             id
         };
         let reachable = install(&host.host_id, session.target.clone());
-        let unreachable = install(
-            "https://unreachable.invalid/host/gone",
+        let forgotten = install(
+            "https://relay.invalid/host/forgotten",
             m::RemoteTerminalTarget {
-                machine_id: "gone".into(),
+                machine_id: "forgotten".into(),
                 daemon_epoch: session.target.daemon_epoch,
                 session_id: uuid::Uuid::new_v4().to_string(),
             },
@@ -886,7 +886,7 @@ async fn removing_an_ssh_project_after_a_restart_still_stops_its_target_sessions
 
         // The restart: the proxies stop and the in-memory records go; the stored descriptors
         // and the durable pane records stay.
-        for id in [&reachable, &unreachable] {
+        for id in [&reachable, &forgotten] {
             terminal
                 .paired()
                 .detach(id)
@@ -896,13 +896,10 @@ async fn removing_an_ssh_project_after_a_restart_still_stops_its_target_sessions
         }
         anyhow::ensure!(terminal.paired().descriptor(&reachable).is_some());
 
-        let removed = sessions.handle_unregister_workspace(ssh_project).await;
-        assert!(
-            removed
-                .as_ref()
-                .is_err_and(|error| error.contains("REMOTE_CLOSE_FAILED")),
-            "the unreachable target's failure must be reported: {removed:?}"
-        );
+        sessions
+            .handle_unregister_workspace(ssh_project)
+            .await
+            .map_err(anyhow::Error::msg)?;
         let remaining = host_sessions();
         assert!(
             !remaining.contains(&session.target.session_id),
@@ -910,15 +907,100 @@ async fn removing_an_ssh_project_after_a_restart_still_stops_its_target_sessions
         );
         assert!(terminal.paired().descriptor(&reachable).is_none());
         assert!(
-            terminal.paired().descriptor(&unreachable).is_some(),
-            "an unconfirmed close keeps the descriptor for a retry"
+            terminal.paired().descriptor(&forgotten).is_none(),
+            "a pane of a forgotten host counts as closed"
         );
-        let durable = sessions.durable_ssh_panes_for_test();
-        assert!(!durable.contains_key(&reachable));
+        assert!(
+            sessions.durable_ssh_panes_for_test().is_empty(),
+            "every durable record of the project is gone"
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// A close the target never confirmed must not forget the pane: with the host unreachable the
+/// stored descriptor and the durable record stay, so a later close or Remove Project retries it
+/// instead of orphaning a running PTY.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unconfirmed_ssh_close_keeps_the_pane_for_a_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = std::fs::canonicalize(root.path())
+        .unwrap()
+        .join("ssh-target-project");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let mut fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        let workspace_id = register_workspace(&fixture.host_state, &workspace).await?;
+        let created = MachineClient::new()
+            .execute(
+                &fixture.paired_service,
+                OperationRequest {
+                    host_id: host.host_id.clone(),
+                    generation: host.generation,
+                    operation: Operation::CreateSession {
+                        request: m::CreateSessionRequest {
+                            request_id: uuid::Uuid::new_v4().to_string(),
+                            workspace_id: workspace_id.clone(),
+                            worktree: None,
+                            worktree_path: None,
+                            cols: 80,
+                            rows: 24,
+                            inherit_from_session_id: None,
+                            cwd_relative: None,
+                            startup: m::Startup::Shell,
+                            shell: None,
+                        },
+                    },
+                },
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("create session: {error:?}"))?;
+        let OperationResult::CreateSession(session) = created.result else {
+            anyhow::bail!("expected a session, got {:?}", created.result);
+        };
+
+        let desktop_root = root.path().join("desktop-daemon");
+        let mut desktop = DaemonServer::new_with_paths(
+            Some(desktop_root.join("config")),
+            Some(desktop_root.join("auth")),
+        );
+        desktop.set_paired_hosts_for_test(fixture.paired_service.clone());
+        let terminal = desktop.terminal_service();
+        let sessions = desktop.session_service();
+        let proxy = Proxy::new(
+            Descriptor {
+                host_id: host.host_id.clone(),
+                generation: host.generation,
+                target: session.target.clone(),
+                after_sequence: None,
+            },
+            terminal.output_hub().clone(),
+        )
+        .unwrap();
+        let pane = terminal.paired().install(proxy).unwrap();
+        sessions.record_ssh_paired_pane_for_test(&pane, "ssh:unreachable-project");
+
+        // The relay is the only route to the host; without it the close cannot be confirmed.
+        fixture.tasks.shutdown().await;
+        let closed = sessions.close_for_test(&pane).await;
+        assert!(
+            closed
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("REMOTE_CLOSE_FAILED")),
+            "an unconfirmed close is reported: {closed:?}"
+        );
+        assert!(terminal.paired().descriptor(&pane).is_some());
         assert_eq!(
-            durable.get(&unreachable).map(String::as_str),
-            Some(ssh_project),
-            "an unconfirmed close keeps the durable pane record for a retry"
+            sessions
+                .durable_ssh_panes_for_test()
+                .get(&pane)
+                .map(String::as_str),
+            Some("ssh:unreachable-project")
         );
         Ok::<_, anyhow::Error>(())
     }
