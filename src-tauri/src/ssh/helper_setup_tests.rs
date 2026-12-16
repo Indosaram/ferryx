@@ -1466,6 +1466,22 @@ fn ssh_helper_setup_windows_start_asks_the_helper_to_replace_older_generations()
     );
 }
 
+#[test]
+fn hygiene_drain_sends_its_scripts_on_stdin_not_in_the_command_line() {
+    // Live maho-win 2026-12-16: the Windows survey as an `-EncodedCommand` argument was longer
+    // than cmd.exe accepts ("The command line is too long"), so no Windows host was ever drained.
+    let script = "x".repeat(64 * 1024);
+    for executor in [
+        RemoteExecutor::Sh,
+        RemoteExecutor::Powershell,
+        RemoteExecutor::Pwsh,
+    ] {
+        let (command, input) = drain_invocation(executor, script.clone());
+        assert!(command.len() < 2048, "{command}");
+        assert_eq!(input, script.as_bytes());
+    }
+}
+
 #[tokio::test]
 async fn hygiene_drain_runs_the_action_only_for_a_complete_survey_with_work() {
     let digest = "0123456789abcdef0123456789abcdef";

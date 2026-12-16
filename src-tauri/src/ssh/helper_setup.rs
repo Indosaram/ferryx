@@ -931,11 +931,28 @@ where
 
 pub(crate) const SSH_HELPER_DRAIN_FAILED: &str = "SSH_HELPER_DRAIN_FAILED";
 
+/// The SSH command and stdin for one drain script. The script travels on stdin, never in the
+/// command line: as an `-EncodedCommand` argument the Windows survey alone (UTF-16, then base64)
+/// is longer than the 8191 characters cmd.exe, the default OpenSSH shell on Windows, accepts
+/// ("The command line is too long"), and a POSIX action for many roots can pass the 128 KiB a
+/// single Linux argument may hold.
+fn drain_invocation(executor: RemoteExecutor, script: String) -> (String, Vec<u8>) {
+    let command = match executor {
+        RemoteExecutor::Sh => executor.command("sh -s"),
+        RemoteExecutor::Powershell | RemoteExecutor::Pwsh => executor.command(
+            "$fxIn = New-Object IO.MemoryStream; [Console]::OpenStandardInput().CopyTo($fxIn); \
+             & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($fxIn.ToArray())))",
+        ),
+    };
+    (command, script.into_bytes())
+}
+
 pub(crate) async fn drain_idle_helpers(host: &SshHost) -> Result<drain::DrainOutcome, IpcError> {
     let env = runtime::detect(host).await?;
     drain_idle_helpers_with(&env, |executor, script, timeout| async move {
-        let plan = direct::ssh_plan(host, executor.command(&script), false)?;
-        direct::bounded_output_with_limit(&plan, timeout, drain::OUTPUT_LIMIT).await
+        let (command, input) = drain_invocation(executor, script);
+        let plan = direct::ssh_plan(host, command, false)?;
+        direct::bounded_output_with_stdin_limit(&plan, timeout, input, drain::OUTPUT_LIMIT).await
     })
     .await
 }

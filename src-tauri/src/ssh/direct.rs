@@ -640,46 +640,50 @@ pub(crate) async fn bounded_output_with_stdin(
     deadline: Duration,
     input: Vec<u8>,
 ) -> Result<Vec<u8>, IpcError> {
-    #[cfg(windows)]
-    {
-        bounded_output_with_stdin_limit(plan, deadline, input, PROBE_OUTPUT_LIMIT).await
-    }
-    #[cfg(not(windows))]
-    {
-        let mut child = spawn_child(plan, Stdio::piped())?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| IpcError::internal("Missing SSH stdin"))?;
-        let write = async move {
-            use tokio::io::AsyncWriteExt;
-            stdin.write_all(&input).await?;
-            stdin.shutdown().await
+    bounded_output_with_stdin_limit(plan, deadline, input, PROBE_OUTPUT_LIMIT).await
+}
+
+/// [`bounded_output_with_stdin`] with the output ceiling of [`bounded_output_with_limit`].
+#[cfg(not(windows))]
+pub(crate) async fn bounded_output_with_stdin_limit(
+    plan: &ShellCommandPlan,
+    deadline: Duration,
+    input: Vec<u8>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, IpcError> {
+    let mut child = spawn_child(plan, Stdio::piped())?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| IpcError::internal("Missing SSH stdin"))?;
+    let write = async move {
+        use tokio::io::AsyncWriteExt;
+        stdin.write_all(&input).await?;
+        stdin.shutdown().await
+    };
+    let result = tokio::time::timeout(deadline, async {
+        let output = collect_pipe_output(child, deadline, max_bytes);
+        let write = async {
+            write
+                .await
+                .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))
         };
-        let result = tokio::time::timeout(deadline, async {
-            let output = collect_pipe_output(child, deadline, PROBE_OUTPUT_LIMIT);
-            let write = async {
-                write
-                    .await
-                    .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))
-            };
-            tokio::try_join!(write, output).map(|(_, bytes)| bytes)
-        })
-        .await;
-        match result {
-            Ok(Ok(bytes)) => Ok(bytes),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(super::runtime::error(
-                IpcErrorCode::IoError,
-                "transport",
-                "SSH operation timed out",
-            )),
-        }
+        tokio::try_join!(write, output).map(|(_, bytes)| bytes)
+    })
+    .await;
+    match result {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(super::runtime::error(
+            IpcErrorCode::IoError,
+            "transport",
+            "SSH operation timed out",
+        )),
     }
 }
 
 #[cfg(windows)]
-async fn bounded_output_with_stdin_limit(
+pub(crate) async fn bounded_output_with_stdin_limit(
     plan: &ShellCommandPlan,
     deadline: Duration,
     input: Vec<u8>,
