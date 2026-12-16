@@ -69,6 +69,20 @@ export interface AccountProjectIdentityDependencies {
 /** Tries of a missing entry against its host's inventory, as offsets from the first try. */
 export const INVENTORY_RETRY_OFFSETS_MS = [0, 1_000, 3_000, 10_000] as const;
 
+/** How long one try may take before it counts as a miss and the retry schedule moves on. */
+export const INVENTORY_ATTEMPT_TIMEOUT_MS = 10_000;
+
+/** Resolves once `promise` settles, or after `timeoutMs` so a hung call counts as a miss. */
+function withinTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, timeoutMs);
+    promise.then(
+      () => { clearTimeout(timer); resolve(); },
+      () => { clearTimeout(timer); resolve(); },
+    );
+  });
+}
+
 function storedProjects(): RegisteredProject[] {
   try {
     const stored: unknown = JSON.parse(getMigratedItem(PROJECTS_STORAGE_KEY) ?? "[]");
@@ -134,7 +148,8 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
       if (retries.get(key) !== state || !state.running) return;
       state.tries += 1;
       // A retry announces once it has decided, so a listener never sees a half-finished try.
-      await loadInventory(host, false);
+      // A hung inventory call is a miss, not a wait: otherwise the entry stays pending forever.
+      await withinTimeout(loadInventory(host, false), INVENTORY_ATTEMPT_TIMEOUT_MS);
       if (retries.get(key) !== state) return;
       const listed = cachedRows(host)?.some((row) => row.remoteWorkspaceId === remoteWorkspaceId) ?? false;
       if (listed || state.tries >= INVENTORY_RETRY_OFFSETS_MS.length) {
@@ -227,9 +242,13 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
         deps.addLocalProject(project);
         return project;
       }
-      const paired = Object.values(remoteState.hosts).find((host) => host.machineId === entry.machineId);
-      if (!paired) return placeholder("notPaired");
-      const host = readyPairedHost(remoteState, paired.hostId);
+      // One machine can be listed under two host ids (a re-pair leaves the old row behind), so
+      // prefer a host that can actually be asked and keep the first match as the fallback.
+      const candidates = Object.values(remoteState.hosts).filter((candidate) => candidate.machineId === entry.machineId);
+      if (candidates.length === 0) return placeholder("notPaired");
+      const preferred = candidates.find((candidate) => readyPairedHost(remoteState, candidate.hostId) !== null)
+        ?? candidates[0];
+      const host = readyPairedHost(remoteState, preferred.hostId);
       if (!host) return placeholder("machineOffline");
       const rows = cachedRows(host);
       if (!rows) {
