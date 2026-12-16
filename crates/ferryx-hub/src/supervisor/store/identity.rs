@@ -307,7 +307,8 @@ pub async fn rekey_local_owner(
     )
     .fetch_all(&mut *tx)
     .await?;
-    let [(supervisor_id, previous, memory_name, created_at)] = owners.as_slice() else {
+    let Ok([(supervisor_id, previous, memory_name, created_at)]) = <[_; 1]>::try_from(owners)
+    else {
         return Ok(None);
     };
     if !previous.starts_with(LOCAL_OWNER_PREFIX) {
@@ -340,29 +341,35 @@ pub async fn rekey_local_owner(
     .bind(serde_json::json!(tables).to_string())
     .fetch_all(&mut *tx)
     .await?;
+    // Every statement below is a plain `sqlx::query` on owned SQL text: a `raw_sql` future or a
+    // bind borrowed from a slice pattern is not `Send` for every lifetime, and this runs inside
+    // the daemon's spawned client handler. Trigger DDL is not kept in the statement cache.
     for (name, _) in &triggers {
-        sqlx::raw_sql(&format!("DROP TRIGGER {}", quoted_identifier(name)))
+        let drop = format!("DROP TRIGGER {}", quoted_identifier(name));
+        sqlx::query(&drop)
+            .persistent(false)
             .execute(&mut *tx)
             .await?;
     }
     for table in &tables {
-        sqlx::query(&format!(
+        let update = format!(
             "UPDATE {} SET owner_principal = ? WHERE owner_principal = ?",
             quoted_identifier(table)
-        ))
-        .bind(&principal)
-        .bind(previous)
-        .execute(&mut *tx)
-        .await?;
+        );
+        sqlx::query(&update)
+            .bind(principal.clone())
+            .bind(previous.clone())
+            .execute(&mut *tx)
+            .await?;
     }
     for (_, sql) in &triggers {
-        sqlx::raw_sql(sql).execute(&mut *tx).await?;
+        sqlx::query(sql).persistent(false).execute(&mut *tx).await?;
     }
     let identity = SupervisorIdentity {
-        supervisor_id: supervisor_id.clone(),
+        supervisor_id,
         owner_principal: principal,
-        memory_name: memory_name.clone(),
-        created_at: created_at.clone(),
+        memory_name,
+        created_at,
     };
     tx.commit().await?;
     Ok(Some(identity))
