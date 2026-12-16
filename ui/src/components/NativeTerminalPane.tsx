@@ -16,6 +16,7 @@ import {
   attachNativeTerminalLifecycle,
   detachNativeTerminalLifecycle,
   emitNativeTerminalPresentation,
+  nativeTerminalPresentationPending,
   settleNativeTerminalExit,
   presentNativeTerminalLifecycle,
   reattachNativeTerminalLifecycle,
@@ -901,6 +902,9 @@ export function NativeTerminalPane({
     return () => { presentationIdentityRef.current = null; };
   }, [bindingKey, paneIdentity, surfaceSessionId, session?.incarnation, session?.daemonEpoch]);
 
+  // The backend can repeat a receipt for the tuple this pane already consumed. That changes
+  // nothing until bounds are sent again, the surface detaches, or a waiter still needs it.
+  const consumedPresentationRef = useRef<PaneAttachTuple | null>(null);
   // set_bounds stops waiting for the GPU after its deadline and answers `renderDeferred`,
   // which arms nothing. The frame still completes later and the backend announces it with
   // this receipt; without consuming it the pane keeps its opaque cover over a live surface
@@ -909,6 +913,7 @@ export function NativeTerminalPane({
     if (!isTauri() || !targetSessionId) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
+    consumedPresentationRef.current = null;
     void listen<PanePresentationReceipt>("pane_presentation_receipt", (event) => {
       const tuple = event.payload?.attachTuple;
       if (disposed || event.payload?.presented !== true || !tuple || tuple.backendSessionId !== targetSessionId) return;
@@ -918,6 +923,9 @@ export function NativeTerminalPane({
           identity.paneIdentity !== tuple.paneIdentity ||
           identity.backendSessionId !== tuple.backendSessionId ||
           identity.bindingKey !== tuple.bindingKey) return;
+      const consumed = consumedPresentationRef.current;
+      if (consumed && matchesAttachTuple(consumed, tuple) && !nativeTerminalPresentationPending(tuple)) return;
+      consumedPresentationRef.current = tuple;
       setPresentation((current) =>
         current?.backendSessionId === tuple.backendSessionId && current.paneIdentity === tuple.paneIdentity &&
         current.bindingKey === tuple.bindingKey
@@ -3208,6 +3216,8 @@ export function NativeTerminalPane({
       }
       rearmForAttemptGeneration = null;
       inFlight = true;
+      // The frame for these bounds may be announced by a receipt again.
+      consumedPresentationRef.current = null;
       scaleFactorRef.current = nextGeometry.scaleFactor;
       switchDebug("terminal.surface.bounds.start", {
         localSessionId: sessionId,
@@ -3939,6 +3949,7 @@ export function NativeTerminalPane({
       )
         .then((detached) => {
           if (detached) {
+            consumedPresentationRef.current = null;
             setPresentation((current) =>
               current?.backendSessionId === targetSessionId ? null : current,
             );
