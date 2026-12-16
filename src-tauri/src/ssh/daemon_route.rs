@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::ipc::error::{IpcError, IpcErrorCode};
 use crate::paired_host::inventory::HostView;
@@ -221,7 +221,7 @@ pub(crate) async fn route(
     service: &PairedHostService,
     host: &SshHost,
 ) -> Result<HostView, IpcError> {
-    route_with(
+    let view = route_with(
         &host.id,
         || crate::ssh::daemon_probe::probe(host),
         || install(host),
@@ -232,7 +232,103 @@ pub(crate) async fn route(
         },
         || start_daemon(host),
     )
-    .await
+    .await?;
+    drain_helpers_once(host);
+    Ok(view)
+}
+
+/// How long after a pass that kept a helper (occupied, unanswered or still retiring) a later
+/// route to the same host may look again.
+const DRAIN_RECHECK_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// Where a host's helper drain stands in this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainState {
+    Running,
+    /// The last pass kept nothing, so nothing is left to drain.
+    Done,
+    /// The last pass kept a helper; a route from this instant on drains again.
+    RecheckAt(Instant),
+}
+
+static DRAINS: LazyLock<Mutex<HashMap<String, DrainState>>> = LazyLock::new(Default::default);
+
+/// Claims a drain pass for `host_id` unless one is running, the last one kept nothing, or the
+/// last one kept a helper less than [`DRAIN_RECHECK_AFTER`] ago.
+fn claim_drain(drains: &mut HashMap<String, DrainState>, host_id: &str, now: Instant) -> bool {
+    match drains.get(host_id) {
+        Some(DrainState::Running | DrainState::Done) => false,
+        Some(DrainState::RecheckAt(at)) if *at > now => false,
+        _ => {
+            drains.insert(host_id.to_string(), DrainState::Running);
+            true
+        }
+    }
+}
+
+/// Records how a pass ended (`None`: it failed; else whether it kept a helper). A failed pass is
+/// retried on the next route, one that kept a helper after [`DRAIN_RECHECK_AFTER`].
+fn settle_drain(
+    drains: &mut HashMap<String, DrainState>,
+    host_id: &str,
+    kept: Option<bool>,
+    now: Instant,
+) {
+    match kept {
+        None => {
+            drains.remove(host_id);
+        }
+        Some(false) => {
+            drains.insert(host_id.to_string(), DrainState::Done);
+        }
+        Some(true) => {
+            drains.insert(
+                host_id.to_string(),
+                DrainState::RecheckAt(now + DRAIN_RECHECK_AFTER),
+            );
+        }
+    }
+}
+
+/// Once the host is reached through its daemon, retires its old remote helpers that own no
+/// session (todo 8), off the session's path. Every route (a new SSH pane, a DAG watch) may start
+/// a pass, as [`claim_drain`] allows: helpers a pass kept are looked at again on a route at least
+/// [`DRAIN_RECHECK_AFTER`] later, and a failed pass on the next route. A host whose panes are only
+/// restored through the helper bridge never routes, so it is drained on its first new SSH pane
+/// or DAG watch, not before.
+fn drain_helpers_once(host: &SshHost) {
+    let mut drains = DRAINS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !claim_drain(&mut drains, &host.id, Instant::now()) {
+        return;
+    }
+    drop(drains);
+    let host = host.clone();
+    tokio::spawn(async move {
+        let result = crate::ssh::helper_setup::drain_idle_helpers(&host).await;
+        settle_drain(
+            &mut DRAINS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            &host.id,
+            result.as_ref().ok().map(|outcome| !outcome.kept.is_empty()),
+            Instant::now(),
+        );
+        match result {
+            Ok(outcome) => tracing::info!(
+                host_id = %host.id,
+                stopped = ?outcome.stopped,
+                removed_roots = ?outcome.removed_roots,
+                removed_versions = ?outcome.removed_versions,
+                kept = ?outcome.kept,
+                "Drained idle remote helpers"
+            ),
+            Err(error) => {
+                tracing::warn!(host_id = %host.id, code = %error.code, "Draining idle remote helpers failed")
+            }
+        }
+    });
 }
 
 fn service_error(error: ServiceError) -> IpcError {

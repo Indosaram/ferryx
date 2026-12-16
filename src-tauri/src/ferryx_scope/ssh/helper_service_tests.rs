@@ -222,6 +222,9 @@ fn ssh_process_survival_stale_endpoint_replaced_only_after_lock_release() {
     let dir = private_tempdir();
     let first = bind_runtime(dir.path(), "qa-stale".into()).unwrap();
     let original = endpoint(dir.path()).unwrap().token;
+    // A child another test spawns holds copies of the lock and listener until it execs; the
+    // guard keeps every guarded spawn out of the window between the release and the rebind.
+    let _fork = super::super::hygiene::FORK_GUARD.lock();
     drop(first);
 
     let second = bind_runtime(dir.path(), "qa-stale".into()).unwrap();

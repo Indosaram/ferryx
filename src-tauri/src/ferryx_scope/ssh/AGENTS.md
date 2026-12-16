@@ -22,6 +22,14 @@ over `helper.sock` (Unix) or loopback TCP (Windows), published in `endpoint.json
   content-hash sweep every 5 minutes.
 
 ## RETIRE VS TRANSFER
+- **Drain** (`hygiene::drain`, driven by the desktop over SSH once a host is reached through its
+  daemon): a helper whose `pty.list` is empty gets its own `retire` (Unix: a Perl client on its
+  socket, since `bridge` does not forward `retire`; Windows: its loopback endpoint), so a session
+  that slips in after the check survives; only a helper older than `retire` (or a host without
+  Perl) gets SIGTERM, after another empty `pty.list`. Its `r/<tag>/<digest>` roots and unused
+  `versions/<tag>` trees are then removed, never through a symlink or reparse point. Any session, or
+  a `pty.list` that errors or times out, keeps the helper and its root untouched. The standalone
+  helper build leaves the module out (`cfg(ferryx_remote_helper)`, set by `remote-helper/build.rs`).
 - `retire` transfers nothing: the old helper keeps its sessions until they end, and new sessions
   go to the new helper. It is the only path on Windows.
 - `upgrade` transfers everything to the new binary in the same PID (PTYs, listeners, client
@@ -80,6 +88,10 @@ over `helper.sock` (Unix) or loopback TCP (Windows), published in `endpoint.json
   to the new helper.
 
 ## TESTS
+- `hygiene_drain_tests.rs`: the desktop's drain of helpers that own no session
+  (`hygiene::drain`): empty vs occupied vs failed `pty.list`, shared processes, and the real
+  survey/action scripts run with `/bin/sh` against Perl fake helpers (Linux and macOS): `retire`,
+  the SIGTERM fallback, a session racing `retire`, the `pty.list` watchdog and symlinked dirs.
 - `lifecycle_tests.rs`: idle exit, retire, exit codes, execve failure, busy timeout, a real
   in-place upgrade of a helper process started from the test binary itself (no bundled helper),
   a late resume failure handed back to the previous binary (`RESUME_FAILURE_TEST_ENV`), and an
