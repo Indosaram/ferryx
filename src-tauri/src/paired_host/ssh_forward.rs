@@ -73,6 +73,8 @@ struct SshLinkState {
     machine_to_ssh: HashMap<String, String>,
     ssh_to_machine: HashMap<String, String>,
     origin_to_ssh: HashMap<String, String>,
+    /// Gateway port each linked machine's probe reported, by machine id.
+    linked_gateway_ports: HashMap<String, u16>,
     forwards: HashMap<ForwardKey, ForwardHandle>,
 }
 
@@ -93,6 +95,28 @@ pub fn record_verified_link(ssh_host_id: &str, machine_id: &str) {
     state
         .ssh_to_machine
         .insert(ssh_host_id.to_owned(), machine_id.to_owned());
+}
+
+/// Remembers the gateway port the probe read for a machine this SSH link proved, so later
+/// operations forward to that port. A loopback-only gateway publishes no origin to take it from.
+fn record_linked_gateway_port(machine_id: &str, port: u16) {
+    STATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .linked_gateway_ports
+        .insert(machine_id.to_owned(), port);
+}
+
+/// The remote port an SSH forward to `machine_id` targets: the port its probe reported when this
+/// process linked it, else the one its published origins carry, else the default.
+pub fn forward_gateway_port(machine_id: &str, published_origins: &[PublishedOrigin]) -> u16 {
+    let linked = STATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .linked_gateway_ports
+        .get(machine_id)
+        .copied();
+    linked.unwrap_or_else(|| remote_gateway_port(published_origins))
 }
 
 pub fn record_verified_origin(origin: &str, machine_id: &str) {
@@ -457,7 +481,7 @@ pub async fn candidates_for_paired(
     if matched.is_empty() {
         return Vec::new();
     }
-    let remote_port = remote_gateway_port(published_origins);
+    let remote_port = forward_gateway_port(machine_id, published_origins);
     let mut out = Vec::with_capacity(matched.len());
     for host in matched {
         if let Some(origin) = ensure_forward_origin(&host, remote_port).await {
@@ -761,6 +785,7 @@ where
         )
         .await?;
     record_verified_link(&host.id, &identity.machine_id);
+    record_linked_gateway_port(&identity.machine_id, identity.gateway_port);
     Ok(view)
 }
 
@@ -822,6 +847,7 @@ where
         .await
         .ok()?;
     record_verified_link(&host.id, &identity.machine_id);
+    record_linked_gateway_port(&identity.machine_id, identity.gateway_port);
     view.ssh_host_id = Some(host.id.clone());
     Some(view)
 }
