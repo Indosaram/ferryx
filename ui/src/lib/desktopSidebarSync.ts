@@ -109,6 +109,11 @@ export type DesktopSidebarInput = {
   readonly laneOwners?: Readonly<Record<string, LaneOwner>>;
   /** Why the sidebar is not synced; published as the snapshot's optional `syncStatus`. */
   readonly syncStatus?: SidebarSyncStatus;
+  /**
+   * The collapsed groups the Sidebar shows while the account document is the source
+   * (`useAccountCollapse`); absent, the set this desktop stored is published.
+   */
+  readonly collapsedGroupIds?: ReadonlySet<string>;
   /** The live-only signals the Sidebar receives; published so the remote shows the same rows. */
   readonly activityByWorktreePath: Readonly<Record<string, ActivitySummary | undefined>>;
   readonly activityByWorktreeKey?: Readonly<Record<string, ActivitySummary | undefined>>;
@@ -122,7 +127,7 @@ export function useDesktopSidebarPublisher(input: DesktopSidebarInput) {
   const publish = (model: SidebarModel, resend = false) => {
     void send(model, resend).catch((error) => console.error("Desktop sidebar publish failed:", error));
   };
-  const { enabled, projects, activeProjectId, worktrees, inactiveProjectWorktrees, laneOrder, laneLifecycles, laneOwners, syncStatus } = input;
+  const { enabled, projects, activeProjectId, worktrees, inactiveProjectWorktrees, laneOrder, laneLifecycles, laneOwners, syncStatus, collapsedGroupIds } = input;
   const [persistenceVersion, bumpPersistence] = useReducer((version: number) => version + 1, 0);
   useEffect(() => {
     const unsubscribe = subscribeSidebarPersistence(bumpPersistence);
@@ -136,18 +141,19 @@ export function useDesktopSidebarPublisher(input: DesktopSidebarInput) {
   const emptyKey = input.emptyWorkspaceIds.join("\n");
   // The Sidebar holds these in React state and persists every change; read them back from storage.
   // The server-owned order comes from the caller (`input.laneOrder`), because it is not in storage
-  // at all once the one-time import landed.
+  // at all once the one-time import landed, and so does the account's collapsed set.
   const persisted = useMemo(() => {
     const emptyGroupIds = emptyProjectGroupIds(groupProjects(projects), emptyKey === "" ? [] : emptyKey.split("\n"));
     return {
       worktreeOrder: loadWorktreeOrder(),
-      collapsedGroupIds: initialCollapsedProjects({ stored: loadCollapsedProjects(), projects, activeProjectId, emptyGroupIds }),
+      collapsedGroupIds: collapsedGroupIds ??
+        initialCollapsedProjects({ stored: loadCollapsedProjects(), projects, activeProjectId, emptyGroupIds }),
       ...(laneOrder ? { laneOrder } : {}),
       ...(laneLifecycles ? { laneLifecycles } : {}),
       ...(laneOwners ? { laneOwners } : {}),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- persistenceVersion invalidates the storage reads inside
-  }, [projects, activeProjectId, emptyKey, persistenceVersion, laneOrder, laneLifecycles, laneOwners]);
+  }, [projects, activeProjectId, emptyKey, persistenceVersion, laneOrder, laneLifecycles, laneOwners, collapsedGroupIds]);
   const built = useSidebarModel({ projects, activeProjectId, worktrees, inactiveProjectWorktrees, ...(syncStatus ? { syncStatus } : {}) }, persisted).model;
   const { activityByWorktreePath, activityByWorktreeKey, unreadWorktreePaths, agents } = input;
   const model = useMemo(() => enabled

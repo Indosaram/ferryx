@@ -1,5 +1,6 @@
 import { worktreeIdentity, type Worktree } from "./types";
 import {
+  accountSidebarCollapseOverridesStorageKey,
   ACTIVITY_MODE_STORAGE_KEY,
   getMigratedItem,
   SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY,
@@ -572,6 +573,57 @@ export function persistCollapsedProjects(collapsed: Set<string>) {
     // A storage failure should not break accordion toggling for this session.
   }
   notifySidebarPersistence();
+}
+
+/**
+ * A group's collapse this desktop changed by itself while the account document is the source,
+ * and the document's state for the group when it did. It holds only while the document still
+ * says `base`; a change from any machine replaces it.
+ */
+export type CollapseOverride = { readonly collapsed: boolean; readonly base: boolean };
+export type CollapseOverrides = Readonly<Record<string, CollapseOverride>>;
+
+export function readCollapseOverrides(accountId: string): string | null {
+  try {
+    return window.localStorage.getItem(accountSidebarCollapseOverridesStorageKey(accountId));
+  } catch {
+    return null;
+  }
+}
+
+export function parseCollapseOverrides(raw: string | null): CollapseOverrides {
+  try {
+    const parsed: unknown = JSON.parse(raw ?? "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    return Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, CollapseOverride] => {
+      const value = entry[1] as Partial<CollapseOverride> | null;
+      return typeof value?.collapsed === "boolean" && typeof value.base === "boolean";
+    }));
+  } catch {
+    return {};
+  }
+}
+
+export function loadCollapseOverrides(accountId: string): CollapseOverrides {
+  return parseCollapseOverrides(readCollapseOverrides(accountId));
+}
+
+export function persistCollapseOverrides(accountId: string, overrides: CollapseOverrides) {
+  try {
+    const key = accountSidebarCollapseOverridesStorageKey(accountId);
+    if (Object.keys(overrides).length === 0) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, JSON.stringify(overrides));
+  } catch {
+    // Local-only view state: a storage failure leaves the document's state on screen.
+  }
+  notifySidebarPersistence();
+}
+
+/** Shows the document's state for these groups again. */
+export function dropCollapseOverrides(accountId: string, groupIds: readonly string[]) {
+  const overrides = loadCollapseOverrides(accountId);
+  if (!groupIds.some((groupId) => overrides[groupId])) return;
+  persistCollapseOverrides(accountId, Object.fromEntries(Object.entries(overrides).filter(([groupId]) => !groupIds.includes(groupId))));
 }
 
 export function loadSidebarWidth(range: SidebarWidthRange = DEFAULT_SIDEBAR_RANGE) {

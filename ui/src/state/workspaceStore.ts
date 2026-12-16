@@ -25,7 +25,7 @@ import { isAbsoluteTerminalCwd } from "../lib/terminalCwd";
 import { switchDebug } from "../lib/switchDebug";
 import { recordDispatch } from "../lib/perfCounters";
 import { planWorktreeSessionAdoption } from "./orphanAdoption";
-import { withTimeout } from "../lib/withTimeout";
+import { TimeoutError, withTimeout } from "../lib/withTimeout";
 import { isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
 import { createStandbyBackendSessionId, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
 import { groupProjects } from "../lib/projectGrouping";
@@ -63,6 +63,7 @@ import {
 import { declaredLaneLifecycleTransport, foldTabPin, importLocalWorktreeOrderOnce, isLaneLifecycleModel, listedLaneIdentity, QUALIFIED_LANE_KEY_FORMAT, worktreeLifecycleIdentity, type LaneLifecycleModel, type LaneLifecycleState, type LaneOwner, type LaneOwnerOf, type LanePullRequestView, type ListedLaneIdentity } from "../lib/sidebarPersistence";
 import { laneOwnerLookup, laneOwnersOf, selfMachineId as defaultSelfMachineId } from "../lib/accountProjectIdentity";
 import { ACCOUNT_SESSION_CHANGED_EVENT, getStoredAccountSessionToken } from "../remote/accountSession";
+import { isPrimaryWindow } from "../lib/windowIdentity";
 import { remoteHostStore } from "./remoteHostStore";
 import { toast } from "../components/ui/sonner";
 import type {
@@ -718,6 +719,10 @@ export const SELF_MACHINE_ID_WAIT_MS = 5_000;
  * sidebar's not-synced line.
  */
 export const LANE_HOLDER_RETRY_MS = 30_000;
+/** The Web Lock whose holder window runs the lane holder retry. */
+export const LANE_HOLDER_RETRY_LOCK = "ferryx.lanes.holder-retry";
+/** How long a lane listing may go unanswered before it is given up and the next one can go out. */
+export const LANE_LISTING_TIMEOUT_MS = 10_000;
 
 function settledWithin(ready: Promise<void>, ms: number): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -868,6 +873,11 @@ export type WorkspaceServices = {
   measureInitialGeometry?: (target: InitialGeometryTarget) => Promise<InitialPtyGrid | null>;
   /** This machine's account machine id, which keys local rows; defaults to `accountProjectIdentity.selfMachineId`. */
   selfMachineId?: () => Promise<string | null>;
+  /**
+   * Web Locks for the lane holder retry; `navigator.locks` by default. Null runs the retry in the
+   * primary window only.
+   */
+  locks?: Pick<LockManager, "request"> | null;
 };
 
 export type SplitPaneOptions = {
@@ -3235,6 +3245,11 @@ function useWorkspaceStoreCore({
   const laneFrameRevisionRef = useRef(0);
   const laneFrameRowsRef = useRef<Record<string, number>>({});
   const laneReadErrorNotifiedRef = useRef(false);
+  // Listings still waiting for an answer, the sequence number of the last one sent, and of the
+  // newest one the holder answered: a refusal from a listing older than that is stale.
+  const laneListingsInFlightRef = useRef(0);
+  const laneListingSentRef = useRef(0);
+  const laneListingAnsweredRef = useRef(0);
   // The rows a listing names come from the caller's project inputs, read when the listing is sent.
   const laneListingRef = useRef({ registeredProjects, inactiveProjectWorktrees });
   laneListingRef.current = { registeredProjects, inactiveProjectWorktrees };
@@ -3326,6 +3341,8 @@ function useWorkspaceStoreCore({
       dispatch({ type: "SET_LANE_HOLDER_UNREACHABLE", unreachable: false });
       return;
     }
+    const sequence = ++laneListingSentRef.current;
+    laneListingsInFlightRef.current += 1;
     try {
       const self = selfMachine();
       // Bounded: a daemon that does not answer `cmd_remote_status` must not keep lane state from
@@ -3339,9 +3356,12 @@ function useWorkspaceStoreCore({
       const listing = laneListingRef.current;
       const identities = renderedLaneIdentities({ ...stateRef.current, laneOwners: owners }, listing.registeredProjects, listing.inactiveProjectWorktrees);
       const frameRevision = laneFrameRevisionRef.current;
-      const model = transport.reconcileIdentities
-        ? await transport.reconcileIdentities(identities)
-        : await transport.read();
+      const model = await withTimeout(
+        transport.reconcileIdentities ? transport.reconcileIdentities(identities) : transport.read(),
+        LANE_LISTING_TIMEOUT_MS,
+        "Lane listing",
+      );
+      laneListingAnsweredRef.current = Math.max(laneListingAnsweredRef.current, sequence);
       laneReadErrorNotifiedRef.current = false;
       // The owners take effect together with the answer to the listing that carried them, so a row
       // never renders under a canonical key before the hub has copied its legacy state there.
@@ -3350,11 +3370,19 @@ function useWorkspaceStoreCore({
       }
       if (frameRevision === laneFrameRevisionRef.current) applyLaneLifecycleModel(model, true);
     } catch (error) {
+      // A listing that never answers is given up, so the holder retry is not held by it; the state
+      // stays as it was and the next listing tries again.
+      if (error instanceof TimeoutError) {
+        console.warn("Lane listing did not answer; the next listing tries again.");
+        return;
+      }
       const code =
         error && typeof error === "object" && typeof (error as { code?: unknown }).code === "string"
           ? (error as { code: string }).code
           : undefined;
       if (code === "SUPERVISOR_STANDBY" || code === "SUPERVISOR_UNAVAILABLE") {
+        // A newer listing already got an answer: this refusal no longer describes the holder.
+        if (sequence < laneListingAnsweredRef.current) return;
         // Standby with no reachable holder, or the local hub stopped: keep the local order, and let
         // the sidebar footer say it is not synced (no toast: this repeats on every listing). A
         // signed-out desktop whose hub is not running has no holder to be out of step with.
@@ -3367,6 +3395,8 @@ function useWorkspaceStoreCore({
         laneReadErrorNotifiedRef.current = true;
         toast.error("Could not load lane state. Local sidebar order is retained.");
       }
+    } finally {
+      laneListingsInFlightRef.current -= 1;
     }
   }, [applyLaneLifecycleModel, currentLaneOwners, dispatch, selfMachine]);
 
@@ -3484,12 +3514,38 @@ function useWorkspaceStoreCore({
     if (state.worktrees.length > 0) void refreshLaneLifecycles();
   }, [state.worktrees, refreshLaneLifecycles]);
   // While no holder answers, list again on a timer: the first answer clears the not-synced line.
+  // One window retries, the holder of a Web Lock (when it closes the next window takes over); the
+  // others clear their line from the `panel.lanes` frame a successful listing makes the hub send.
   const laneHolderUnreachable = state.laneHolderUnreachable === true;
+  const laneRetryLocks = services.locks !== undefined
+    ? services.locks
+    : (typeof navigator !== "undefined" ? navigator.locks ?? null : null);
   useEffect(() => {
     if (!laneHolderUnreachable) return;
-    const timer = setInterval(() => void refreshLaneLifecycles(), LANE_HOLDER_RETRY_MS);
-    return () => clearInterval(timer);
-  }, [laneHolderUnreachable, refreshLaneLifecycles]);
+    const controller = new AbortController();
+    const retry = () => new Promise<void>((resolve) => {
+      const timer = setInterval(() => {
+        // A holder that never answers must not pile up one more pending listing every tick.
+        if (laneListingsInFlightRef.current === 0) void refreshLaneLifecycles();
+      }, LANE_HOLDER_RETRY_MS);
+      const stop = () => {
+        clearInterval(timer);
+        resolve();
+      };
+      if (controller.signal.aborted) stop();
+      else controller.signal.addEventListener("abort", stop, { once: true });
+    });
+    if (!laneRetryLocks) {
+      if (isPrimaryWindow()) void retry();
+    } else {
+      laneRetryLocks.request(LANE_HOLDER_RETRY_LOCK, { signal: controller.signal }, retry).catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        console.warn("Lane holder retry lock unavailable", error instanceof Error ? error.message : String(error));
+        if (isPrimaryWindow()) void retry();
+      });
+    }
+    return () => controller.abort();
+  }, [laneHolderUnreachable, laneRetryLocks, refreshLaneLifecycles]);
   // A project added, or a paired host whose machine id becomes known, changes the identities a
   // listing carries: list again so the hub copies those rows' legacy state before they render.
   useEffect(() => {

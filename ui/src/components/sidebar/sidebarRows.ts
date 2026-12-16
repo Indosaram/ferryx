@@ -2,7 +2,7 @@ import type { PairedHostReachabilityView } from "../../lib/pairedHostReachabilit
 import type { PairedHostRouteView } from "../../lib/pairedHostRoute";
 import { projectRootWorktree } from "../../lib/projectIdentity";
 import { groupProjects, isProjectGroupActive, type ProjectGroup } from "../../lib/projectGrouping";
-import type { WorktreeOrder } from "../../lib/sidebarPersistence";
+import type { CollapseOverride, CollapseOverrides, WorktreeOrder } from "../../lib/sidebarPersistence";
 import type { RegisteredProject } from "../../lib/tauri";
 import type { HostPlatform } from "../../lib/platform";
 import type { RunTarget as ProjectTarget } from "../../lib/scopedContracts";
@@ -67,6 +67,79 @@ export function initialCollapsedProjects(input: {
     ...(input.stored ?? seedCollapsedProjects(new Set<string>(), input.projects, input.activeProjectId)),
     ...input.emptyGroupIds,
   ]);
+}
+
+/** The account document's collapsed keys and each shown project's key (`AccountSidebarView`). */
+export type AccountCollapse = {
+  readonly collapsedKeys: readonly string[];
+  keyOf(project: RegisteredProject): string | null;
+};
+
+/** Every member's account key: a group's primary differs per viewer, its members do not. */
+export function groupAccountKeys(group: ProjectGroup, keyOf: AccountCollapse["keyOf"]): string[] {
+  return [...new Set(group.memberProjects.flatMap((member) => keyOf(member) ?? []))];
+}
+
+function documentCollapsed(group: ProjectGroup, account: AccountCollapse, collapsedKeys: ReadonlySet<string>): boolean {
+  return groupAccountKeys(group, account.keyOf).some((key) => collapsedKeys.has(key));
+}
+
+/**
+ * The groups shown collapsed while the account document is the source: a group is collapsed when
+ * any member key is, unless this desktop changed it by itself since (`CollapseOverride`).
+ */
+export function effectiveCollapsedGroupIds(
+  groups: readonly ProjectGroup[],
+  account: AccountCollapse,
+  overrides: CollapseOverrides,
+): Set<string> {
+  const collapsedKeys = new Set(account.collapsedKeys);
+  return new Set(groups.filter((group) => {
+    const base = documentCollapsed(group, account, collapsedKeys);
+    const override = overrides[group.groupId];
+    return override?.base === base ? override.collapsed : base;
+  }).map((group) => group.groupId));
+}
+
+/**
+ * The overrides once this desktop's own change made `next` the shown set: a listed group that
+ * differs from the document is recorded against the document's state, one that matches has none.
+ * A group not listed (its projects not resolved yet) keeps its override.
+ */
+export function recordCollapseOverrides(
+  groups: readonly ProjectGroup[],
+  account: AccountCollapse,
+  overrides: CollapseOverrides,
+  next: ReadonlySet<string>,
+): CollapseOverrides {
+  const collapsedKeys = new Set(account.collapsedKeys);
+  const listed = new Set(groups.map((group) => group.groupId));
+  const result: Record<string, CollapseOverride> = Object.fromEntries(
+    Object.entries(overrides).filter(([groupId]) => !listed.has(groupId)),
+  );
+  for (const group of groups) {
+    const base = documentCollapsed(group, account, collapsedKeys);
+    const collapsed = next.has(group.groupId);
+    if (collapsed !== base) result[group.groupId] = { collapsed, base };
+  }
+  return result;
+}
+
+/** Drops the overrides of listed groups whose document state changed since; `overrides` when none did. */
+export function pruneCollapseOverrides(
+  groups: readonly ProjectGroup[],
+  account: AccountCollapse,
+  overrides: CollapseOverrides,
+): CollapseOverrides {
+  const collapsedKeys = new Set(account.collapsedKeys);
+  const stale = groups.filter((group) => {
+    const override = overrides[group.groupId];
+    return override !== undefined && override.base !== documentCollapsed(group, account, collapsedKeys);
+  });
+  if (stale.length === 0) return overrides;
+  const result = { ...overrides };
+  for (const group of stale) delete result[group.groupId];
+  return result;
 }
 
 export function applyWorktreeOrder(grouped: Map<string, Worktree[]>, order: WorktreeOrder) {

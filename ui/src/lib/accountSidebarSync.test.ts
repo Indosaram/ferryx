@@ -23,6 +23,8 @@ import {
   accountSidebarPendingKeyPrefix,
   accountSidebarRejectedStorageKey,
 } from "./storageKeys";
+import { createLockManager } from "../test/fakeLockManager";
+import { memoryStorage } from "../test/memoryStorage";
 
 const ORIGIN = "https://account.test";
 const ACCOUNT_A: AccountSidebarAccount = { accountOrigin: ORIGIN, sessionToken: "token-a", accountId: "acct-a" };
@@ -49,18 +51,6 @@ function reply(status: number, body: unknown): Response {
   } as unknown as Response;
 }
 
-function memoryStorage() {
-  const items = new Map<string, string>();
-  return {
-    get length() { return items.size; },
-    key: (index: number) => [...items.keys()][index] ?? null,
-    getItem: (key: string) => items.get(key) ?? null,
-    setItem: (key: string, value: string) => { items.set(key, String(value)); },
-    removeItem: (key: string) => { items.delete(key); },
-    clear: () => { items.clear(); },
-  } as unknown as Storage;
-}
-
 /** One window's view of a machine's shared storage: its writes reach the other windows as `storage` events. */
 function windowStorage(shared: Storage, broadcast: (init: StorageEventInit) => void): Storage {
   return {
@@ -85,52 +75,6 @@ function windowStorage(shared: Storage, broadcast: (init: StorageEventInit) => v
   } as unknown as Storage;
 }
 
-/** Web Locks with waiting requests: the next request is granted when the holder's callback settles. */
-function createLockManager() {
-  type Waiter = { id: number; granted: boolean; run(): void };
-  const queues = new Map<string, Waiter[]>();
-  let nextId = 0;
-  const pump = (name: string) => {
-    const head = queues.get(name)?.[0];
-    if (head && !head.granted) {
-      head.granted = true;
-      head.run();
-    }
-  };
-  const request = (name: string, options: LockOptions, callback: LockGrantedCallback<unknown>) =>
-    new Promise((resolve, reject) => {
-      const queue = queues.get(name) ?? [];
-      queues.set(name, queue);
-      const waiter: Waiter = {
-        id: ++nextId,
-        granted: false,
-        run() {
-          void Promise.resolve()
-            .then(() => callback({ name, mode: "exclusive" } as Lock))
-            .then(resolve, reject)
-            .finally(() => {
-              queue.splice(queue.indexOf(waiter), 1);
-              pump(name);
-            });
-        },
-      };
-      options.signal?.addEventListener("abort", () => {
-        if (waiter.granted) return;
-        queue.splice(queue.indexOf(waiter), 1);
-        reject(new DOMException("The lock request was aborted.", "AbortError"));
-      }, { once: true });
-      queue.push(waiter);
-      pump(name);
-    });
-  return {
-    manager: { request } as unknown as Pick<LockManager, "request">,
-    heldBy(name: string): number | null {
-      const head = queues.get(name)?.[0];
-      return head?.granted ? head.id : null;
-    },
-  };
-}
-
 /** The account server's sidebar routes as `sidebar_doc.rs` answers them, behind a mocked `fetch`. */
 function createServer() {
   const parked = new Set<() => void>();
@@ -145,6 +89,8 @@ function createServer() {
     staleAnswer: false,
     /** A lagging replica: a parked GET is answered at once with this older state. */
     lagging: null as AccountSidebarState | null,
+    /** A lagging replica: a GET without `afterRevision` is answered with this older state. */
+    laggingUnconditional: null as AccountSidebarState | null,
     conflicts: 0,
     reject: (_document: AccountSidebarDocument): 400 | 413 | null => null,
     beforePut: () => {},
@@ -186,6 +132,7 @@ function createServer() {
       return reply(200, server.state());
     }
     if (afterRevision !== null && server.lagging) return reply(200, server.lagging);
+    if (afterRevision === null && server.laggingUnconditional) return reply(200, server.laggingUnconditional);
     if (afterRevision === null || Number(afterRevision) !== server.revision) return reply(200, server.state());
     if (server.eagerUnchanged) return reply(200, { unchanged: true, revision: server.revision });
     if (server.staleAnswer) return reply(200, { revision: Number(afterRevision), document: server.document });
@@ -692,6 +639,42 @@ describe("account sidebar sync", () => {
     await settle();
     expect(a.store.revision).toBe(3);
     expect(keys(a.store.document)).toEqual(["m-b/x", "m-b/y", "m-a/z"]);
+  });
+
+  it("a GET without afterRevision answered with an older revision by a lagging replica keeps the newer base", async () => {
+    const server = createServer();
+    server.write(doc(X));
+    server.write(doc(X, Y));
+    server.laggingUnconditional = { revision: 1, document: doc(X) };
+    const machineA = createMachine("m-a");
+    seedCache(machineA.storage, "acct-a", { revision: 2, document: doc(X, Y) });
+    const a = machineA.open();
+    await settle();
+
+    // The first GET after a start from a cache names no revision.
+    expect(server.requests[0]).toEqual({ method: "GET", afterRevision: null });
+    expect(a.store.revision).toBe(2);
+    expect(keys(a.store.document)).toEqual(["m-b/x", "m-b/y"]);
+    expect(a.store.status).toBe("synced");
+    expect(JSON.parse(machineA.storage.getItem(accountSidebarDocStorageKey("acct-a")) ?? "null").base.revision).toBe(2);
+
+    // So does the first GET after a backoff.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settle();
+    expect(server.requests.at(-1)).toEqual({ method: "GET", afterRevision: "2" });
+    server.offline = true;
+    await vi.advanceTimersByTimeAsync(25_000);
+    await settle();
+    expect(a.store.status).toBe("offline");
+    server.offline = false;
+    const sent = server.requests.length;
+    await vi.advanceTimersByTimeAsync(SIDEBAR_RECONNECT_MAX_MS);
+    await settle();
+    expect(server.requests[sent]).toEqual({ method: "GET", afterRevision: null });
+    expect(a.store.revision).toBe(2);
+    expect(keys(a.store.document)).toEqual(["m-b/x", "m-b/y"]);
+    expect(a.store.status).toBe("synced");
+    expect(JSON.parse(machineA.storage.getItem(accountSidebarDocStorageKey("acct-a")) ?? "null").base.revision).toBe(2);
   });
 
   it("a cached synced status shows connecting until the first GET answers", async () => {

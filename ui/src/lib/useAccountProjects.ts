@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore } from "react";
 
 import { ACCOUNT_SESSION_CHANGED_EVENT, getStoredAccount, type AccountSidebarDocument } from "../remote/accountSession";
 import { remoteHostStore } from "../state/remoteHostStore";
@@ -21,6 +21,7 @@ import {
   type AccountSidebarSyncReason,
   type AccountSidebarSyncStatus,
 } from "./accountSidebarSync";
+import { releaseAccountSidebarView, setAccountSidebarView, type AccountSidebarView } from "./accountSidebarView";
 import { ACCOUNT_PLACEHOLDER_PREFIX, isAccountPlaceholderWorkspaceId } from "./effectiveProjects";
 import {
   parseSessionsKeptOnRemove,
@@ -401,8 +402,19 @@ export function useAccountProjects(
     return true;
   }, [accountId, apply, localKeyOf, sync]);
 
+  // The sidebar's collapsed groups and "Show worktrees" follow the document while it is the list.
+  // Published before any passive effect of this commit runs, so the Sidebar's automatic collapse
+  // changes for the projects this commit shows already go to the account.
+  const active = source !== null;
+  useLayoutEffect(() => {
+    if (!active || !sync || !accountId) return;
+    const view: AccountSidebarView = { accountId, sync, keyOf, apply };
+    setAccountSidebarView(view);
+    return () => releaseAccountSidebarView(view);
+  }, [accountId, active, apply, keyOf, sync]);
+
   return {
-    active: source !== null,
+    active,
     projects: source?.projects ?? null,
     ownProjects: source?.ownProjects ?? null,
     status: snapshot.status,

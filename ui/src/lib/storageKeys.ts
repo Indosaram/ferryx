@@ -79,6 +79,11 @@ export const ACCOUNT_SIDEBAR_REJECTED_PREFIX = "ferryx.account.sidebarRejected."
  * host or SSH mapping still unknown), per account: `<prefix><accountId>`, a JSON list of workspace ids.
  */
 export const ACCOUNT_SIDEBAR_UNKEYED_PREFIX = "ferryx.account.sidebarUnkeyed.";
+/**
+ * Collapse changes this desktop made by itself (an empty group, a reveal, a new unsynced project)
+ * while the account sidebar document is the source, per account: `<prefix><accountId>`. Local only.
+ */
+export const ACCOUNT_SIDEBAR_COLLAPSE_OVERRIDES_PREFIX = "ferryx.account.sidebarCollapseOverrides.";
 
 /**
  * Workspace ids removed through the account whose sessions this desktop's daemon could not end
@@ -101,6 +106,10 @@ export function accountSidebarRejectedStorageKey(accountId: string): string {
 
 export function accountSidebarUnkeyedStorageKey(accountId: string): string {
   return `${ACCOUNT_SIDEBAR_UNKEYED_PREFIX}${accountId}`;
+}
+
+export function accountSidebarCollapseOverridesStorageKey(accountId: string): string {
+  return `${ACCOUNT_SIDEBAR_COLLAPSE_OVERRIDES_PREFIX}${accountId}`;
 }
 
 /**
