@@ -107,6 +107,7 @@ mod tests {
             content: content.map(str::to_owned),
             stamp_id: Some("stamp-1".to_owned()),
             created_at: "2026-12-16T00:00:00Z".to_owned(),
+            ..ChatStreamEvent::default()
         }
     }
 
