@@ -968,7 +968,10 @@ fn create_with_a_shell_requires_the_shell_preference_capability() {
         create(Some("pwsh.exe")).route().unwrap().capability,
         Some(m::SHELL_PREFERENCE_CAPABILITY)
     );
-    assert_eq!(create(None).route().unwrap().capability, Some("terminalCreateV1"));
+    assert_eq!(
+        create(None).route().unwrap().capability,
+        Some("terminalCreateV1")
+    );
 }
 
 #[test]

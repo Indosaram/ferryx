@@ -702,7 +702,9 @@ async fn gateway_stop_for_a_paired_session_ref_is_forwarded_and_audited_once_und
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn removing_an_ssh_project_stops_its_target_daemon_sessions() {
     let root = tempfile::tempdir().unwrap();
-    let workspace = std::fs::canonicalize(root.path()).unwrap().join("ssh-target-project");
+    let workspace = std::fs::canonicalize(root.path())
+        .unwrap()
+        .join("ssh-target-project");
     std::fs::create_dir_all(&workspace).unwrap();
     let fixture = Fixture::new(root.path()).await.unwrap();
     let outcome = async {
@@ -774,7 +776,11 @@ async fn removing_an_ssh_project_stops_its_target_daemon_sessions() {
         anyhow::ensure!(host_sessions().contains(&removed.target.session_id));
         anyhow::ensure!(host_sessions().contains(&detached.target.session_id));
 
-        terminal.paired().detach(&detached_id).await.map_err(anyhow::Error::msg)?;
+        terminal
+            .paired()
+            .detach(&detached_id)
+            .await
+            .map_err(anyhow::Error::msg)?;
         desktop
             .session_service()
             .handle_unregister_workspace(ssh_project)
