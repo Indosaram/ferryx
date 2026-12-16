@@ -376,46 +376,49 @@ describe("Sidebar navigation", () => {
     expect(screen.queryByRole("list", { name: "orca-lite worktrees" })).not.toBeInTheDocument();
   });
 
-  it("keeps the active expanded project open when its name is clicked", () => {
+  it("collapses and reopens a project when its name is clicked", () => {
     localStorage.setItem(SIDEBAR_COLLAPSED_PROJECTS_STORAGE_KEY, JSON.stringify([]));
-    const onSelectProject = vi.fn();
+    const onSelectWorktree = vi.fn();
     renderSidebar({
       projects: accordionProjects,
       activeProjectId: "default",
       worktrees: [defaultWorktree],
-      onSelectProject,
+      onSelectWorktree,
     });
 
     expect(projectToggle("default")).toHaveAttribute("aria-expanded", "true");
 
     fireEvent.click(projectRow("default"));
 
-    expect(projectToggle("default")).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByRole("list", { name: "default worktrees" })).toBeInTheDocument();
-    expect(onSelectProject).toHaveBeenCalledTimes(1);
+    expect(projectToggle("default")).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("list", { name: "default worktrees" })).not.toBeInTheDocument();
 
     fireEvent.click(projectRow("default"));
 
     expect(projectToggle("default")).toHaveAttribute("aria-expanded", "true");
-    expect(onSelectProject).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("list", { name: "default worktrees" })).toBeInTheDocument();
+    // Opening and closing a project never opens one of its worktrees.
+    expect(onSelectWorktree).not.toHaveBeenCalled();
   });
 
-  it("selects and expands a collapsed project when its name is clicked", () => {
-    const onSelectProject = vi.fn();
+  it("expands a collapsed project when its name is clicked without changing the active project", () => {
+    const onSelectWorktree = vi.fn();
     renderSidebar({
       projects: accordionProjects,
       activeProjectId: "default",
       worktrees: [defaultWorktree, qaWorktree],
-      onSelectProject,
+      onSelectWorktree,
     });
 
     expect(projectToggle("rorca-qa")).toHaveAttribute("aria-expanded", "false");
 
     fireEvent.click(projectRow("rorca-qa"));
 
-    expect(onSelectProject).toHaveBeenCalledWith(accordionProjects[1]);
     expect(projectToggle("rorca-qa")).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByRole("list", { name: "rorca-qa worktrees" })).toBeInTheDocument();
+    expect(onSelectWorktree).not.toHaveBeenCalled();
+    expect(projectRow("default")).toHaveAttribute("aria-current", "true");
+    expect(projectRow("rorca-qa")).not.toHaveAttribute("aria-current");
   });
 
   it("still collapses a project from its chevron", () => {
@@ -639,8 +642,7 @@ describe("Sidebar navigation", () => {
 
   it("gives every project row its own add-worktree action bound to that exact project", () => {
     const onCreateWorktree = vi.fn();
-    const onSelectProject = vi.fn();
-    renderSidebar({ projects, activeProjectId: "maho-workspace", onCreateWorktree, onSelectProject });
+    renderSidebar({ projects, activeProjectId: "maho-workspace", onCreateWorktree });
 
     for (const project of projects) {
       expect(screen.getByRole("button", { name: `Add worktree to ${project.workspaceId}` })).toBeInTheDocument();
@@ -654,8 +656,7 @@ describe("Sidebar navigation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add worktree to maho-workspace" }));
     expect(onCreateWorktree).toHaveBeenCalledExactlyOnceWith(projects[0]);
 
-    // Creating from a project row is not a selection or a collapse toggle.
-    expect(onSelectProject).not.toHaveBeenCalled();
+    // Creating from a project row is not a collapse toggle.
     expect(projectToggle("content-intel-dashboard")).toHaveAttribute("aria-expanded", "false");
   });
 
@@ -680,13 +681,13 @@ describe("Sidebar navigation", () => {
     expect(screen.queryByRole("list", { name: "content-intel-dashboard worktrees" })).not.toBeInTheDocument();
   });
 
-  it("selects a project from its tree row and a worktree from inside the nested group", () => {
-    const onSelectProject = vi.fn();
+  it("toggles a project from its tree row and selects a worktree from inside the nested group", () => {
     const onSelectWorktree = vi.fn();
-    renderSidebar({ projects, activeProjectId: "maho-workspace", onSelectProject, onSelectWorktree });
+    renderSidebar({ projects, activeProjectId: "maho-workspace", onSelectWorktree });
 
     fireEvent.click(projectRow("content-intel-dashboard"));
-    expect(onSelectProject).toHaveBeenCalledWith(projects[1]);
+    expect(projectToggle("content-intel-dashboard")).toHaveAttribute("aria-expanded", "true");
+    expect(onSelectWorktree).not.toHaveBeenCalled();
 
     const group = screen.getByRole("list", { name: "maho-workspace worktrees" });
     fireEvent.click(within(group).getByRole("button", { name: /main/ }));
@@ -725,16 +726,13 @@ describe("Sidebar navigation", () => {
   });
 
   it("toggling a project does not change which project is active", () => {
-    const onSelectProject = vi.fn();
     renderSidebar({
       projects: accordionProjects,
       activeProjectId: "default",
       worktrees: [defaultWorktree, qaWorktree],
-      onSelectProject,
     });
 
     fireEvent.click(projectToggle("rorca-qa"));
-    expect(onSelectProject).not.toHaveBeenCalled();
     expect(projectRow("default")).toHaveAttribute("aria-current", "true");
     expect(projectRow("rorca-qa")).not.toHaveAttribute("aria-current");
   });

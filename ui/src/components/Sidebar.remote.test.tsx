@@ -414,7 +414,7 @@ it("preserves stale/offline hostSummary for pairedDaemon project through groupin
   expect(screen.queryByText(/Online \(relay\)/)).not.toBeInTheDocument();
 });
 
-it("refuses the project header click when every listed row is stale, as the rows do", () => {
+it("lets the header of an all-stale project open and close while its rows still refuse selection", () => {
   const pairedProject: RegisteredProject = {
     workspaceId: "paired:offline-group",
     repoRoot: "/srv/offline-repo",
@@ -428,7 +428,6 @@ it("refuses the project header click when every listed row is stale, as the rows
     hostSummary: "Offline (stale)", stale: true, offline: true, disabled: true,
     freshness: { stale: true, offline: true },
   };
-  const onSelectProject = vi.fn();
   const onSelectWorktree = vi.fn();
   const { container } = render(
     <Sidebar
@@ -438,19 +437,21 @@ it("refuses the project header click when every listed row is stale, as the rows
       inactiveProjectWorktrees={{ [pairedProject.workspaceId]: [staleRow as any] }}
       agents={[]}
       activePath=""
-      onSelectProject={onSelectProject}
       onSelectWorktree={onSelectWorktree}
       onCreateWorktree={vi.fn()}
     />,
   );
 
-  const header = container.querySelector("button[aria-expanded]")!.nextElementSibling as HTMLButtonElement;
+  const toggle = container.querySelector("button[aria-expanded]")!;
+  const header = toggle.nextElementSibling as HTMLButtonElement;
+  const expandedBefore = toggle.getAttribute("aria-expanded");
   fireEvent.click(header);
-  expect(onSelectProject).not.toHaveBeenCalled();
-  expect(toastMocks.info).toHaveBeenCalledTimes(1);
-  expect(toastMocks.info.mock.calls[0][0]).toContain("reconnects");
+  expect(toggle.getAttribute("aria-expanded")).not.toBe(expandedBefore);
+  expect(toastMocks.info).not.toHaveBeenCalled();
+  if (toggle.getAttribute("aria-expanded") !== "true") fireEvent.click(header);
 
   fireEvent.click(container.querySelector("button[data-shortcut-worktree-path]")!);
   expect(onSelectWorktree).not.toHaveBeenCalled();
-  expect(toastMocks.info).toHaveBeenCalledTimes(2);
+  expect(toastMocks.info).toHaveBeenCalledTimes(1);
+  expect(toastMocks.info.mock.calls[0][0]).toContain("reconnects");
 });

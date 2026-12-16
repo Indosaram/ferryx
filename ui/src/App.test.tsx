@@ -375,7 +375,6 @@ vi.mock("./components/Sidebar", async () => {
     onCreateWorktree,
     onRemoveProject,
     onReorderProjects,
-    onSelectProject,
     onSelectWorktree,
     onDeleteWorktree,
     onToggle,
@@ -393,13 +392,12 @@ vi.mock("./components/Sidebar", async () => {
     onCreateWorktree: (project?: { workspaceId: string }) => void;
     onRemoveProject?: (project: { workspaceId: string }) => void;
     onReorderProjects?: (orderedWorkspaceIds: string[]) => void;
-    onSelectProject?: (project: { workspaceId: string }) => void;
     onSelectWorktree?: (worktree: { path: string }) => void;
     onDeleteWorktree?: (worktree: { path: string }) => void;
     onToggle?: () => void;
     onOpenSettings?: () => void;
     onOpenHistory?: (project: { workspaceId: string }) => void;
-    projects?: Array<{ workspaceId: string; gitRoot?: string | null }>;
+    projects?: Array<{ workspaceId: string; repoRoot?: string; gitRoot?: string | null }>;
     worktrees?: Array<{ path: string }>;
     inactiveProjectWorktrees?: Record<string, Array<{ path: string }>>;
     emptyWorkspaceIds?: readonly string[];
@@ -430,9 +428,15 @@ vi.mock("./components/Sidebar", async () => {
           {/* Mirrors the real nested tree: every project row, with the active project's worktrees under it. */}
           {projects.map((project) => (
             <div key={project.workspaceId}>
-              <button type="button" onClick={() => onSelectProject?.(project)}>
+              {/* The real project row only opens and closes its group; it never selects anything. */}
+              <button type="button">
                 Project {project.workspaceId}
               </button>
+              {project.repoRoot ? (
+                <button type="button" onClick={() => onSelectWorktree?.({ path: project.repoRoot! })}>
+                  Root worktree {project.workspaceId}
+                </button>
+              ) : null}
               {/* Mirrors the real Sidebar: non-git projects expose no worktree creation. */}
               {project.gitRoot !== null ? (
                 <button type="button" onClick={() => onCreateWorktree(project)}>
@@ -2642,7 +2646,7 @@ describe("App project workspace flow", () => {
     });
   });
 
-  it("switches the active project when selecting a project row in the nested tree", async () => {
+  it("switches the active project when selecting another project's worktree", async () => {
     const projects = [
       { workspaceId: "alpha", repoRoot: "/repos/alpha" },
       { workspaceId: "beta", repoRoot: "/repos/beta" },
@@ -2658,7 +2662,7 @@ describe("App project workspace flow", () => {
 
     expect(screen.getByText("Active project alpha")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Project beta" }));
+    fireEvent.click(screen.getByRole("button", { name: "Root worktree beta" }));
 
     await waitFor(() => expect(screen.getByText("Active project beta")).toBeInTheDocument());
     expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe("beta");
@@ -2695,10 +2699,10 @@ describe("App project workspace flow", () => {
       render(<App />);
       await waitFor(() => expect(screen.getByRole("button", { name: "Worktree /repos/alpha" })).toBeInTheDocument());
 
-      fireEvent.click(screen.getByRole("button", { name: "Project beta" }));
+      fireEvent.click(screen.getByRole("button", { name: "Root worktree beta" }));
       await waitFor(() => expect(screen.getByText("Active project beta")).toBeInTheDocument());
 
-      fireEvent.click(screen.getByRole("button", { name: "Project alpha" }));
+      fireEvent.click(screen.getByRole("button", { name: "Root worktree alpha" }));
       await waitFor(() => expect(screen.getByText("Active project alpha")).toBeInTheDocument());
 
       await waitFor(() =>
@@ -2764,7 +2768,7 @@ describe("App project workspace flow", () => {
       await waitFor(() => expect(screen.getByText("Active project alpha")).toBeInTheDocument());
       native.saveSession.mockClear();
 
-      fireEvent.click(screen.getByRole("button", { name: "Project beta" }));
+      fireEvent.click(screen.getByRole("button", { name: "Root worktree beta" }));
 
       await waitFor(() =>
         expect(native.saveSession).toHaveBeenCalledWith(
@@ -2798,7 +2802,7 @@ describe("App project workspace flow", () => {
       await waitFor(() => expect(screen.getByText("Active project beta")).toBeInTheDocument());
 
       workspace.ensureTabForWorktree.mockClear();
-      fireEvent.click(screen.getByRole("button", { name: "Project alpha" }));
+      fireEvent.click(screen.getByRole("button", { name: "Root worktree alpha" }));
       await waitFor(() => expect(screen.getByText("Active project alpha")).toBeInTheDocument());
 
       expect(workspace.ensureTabForWorktree).not.toHaveBeenCalledWith(

@@ -54,7 +54,6 @@ export const SidebarSupervisorVisibilityContext = createContext(true);
 export type SidebarViewActions = {
   readonly selectWorktree: (project: SidebarProjectNode, node: SidebarWorktreeNode) => void;
   readonly toggleGroup: (groupId: string) => void;
-  readonly selectProject?: (project: SidebarProjectNode) => void;
   readonly addProject?: () => void;
   readonly hideSidebar?: () => void;
   readonly openSettings?: () => void;
@@ -152,10 +151,7 @@ export function SidebarView({
         slot={live.projects[project.groupId] ?? { kind: "none" }}
         density={density}
         onToggle={() => actions.toggleGroup(project.groupId)}
-        onSelect={() => {
-          actions.selectProject?.(project);
-          if (!expanded) actions.toggleGroup(project.groupId);
-        }}
+        onSelect={() => actions.toggleGroup(project.groupId)}
         {...chrome}
       />
     );

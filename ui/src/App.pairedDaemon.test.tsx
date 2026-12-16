@@ -11,15 +11,13 @@ vi.mock("./lib/pairedWorktreeActions", async (importOriginal) => ({
   ...await importOriginal<typeof import("./lib/pairedWorktreeActions")>(),
   createPairedWorktreeActions: deletion.createPairedWorktreeActions,
 }));
-vi.mock("./components/Sidebar", () => ({ Sidebar: ({ onDeleteWorktree, onSelectWorktree, onSelectProject }: {
+vi.mock("./components/Sidebar", () => ({ Sidebar: ({ onDeleteWorktree, onSelectWorktree }: {
   onDeleteWorktree: (row: import("./lib/types").Worktree) => void;
   onSelectWorktree?: (row: import("./lib/types").Worktree) => void;
-  onSelectProject?: (project: RegisteredProject) => void;
 }) => <div>
   <button onClick={() => onDeleteWorktree(pairedWorktree)}>Delete paired fixture</button>
   {onSelectWorktree ? <button onClick={() => onSelectWorktree(pairedWorktree)}>Select paired worktree</button> : null}
   {onSelectWorktree ? <button onClick={() => onSelectWorktree(secondPairedWorktree)}>Select second paired worktree</button> : null}
-  {onSelectProject ? <button onClick={() => onSelectProject(paired)}>Select paired project</button> : null}
 </div> }));
 
 const inventory = vi.hoisted(() => ({ refresh: vi.fn().mockResolvedValue(undefined) }));
@@ -205,12 +203,12 @@ describe("App paired desktop shell", () => {
     expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
   });
 
-  it("refreshes unavailable paired inventory when selecting its project without refocusing the window", async () => {
+  it("refreshes unavailable paired inventory when selecting its worktree from another project without refocusing the window", async () => {
     seed([{ workspaceId: "local", repoRoot: "/local", gitRoot: null }, paired], "local");
     await mount();
     remoteHostStore.setState((state) => ({ ...state, nativeStatus: "unavailable", machineFeaturesEnabled: false }));
     expect(inventory.refresh).not.toHaveBeenCalled();
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Select paired project" })); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Select paired worktree" })); });
     expect(inventory.refresh).toHaveBeenCalledTimes(1);
     expect(native.spawnTerminal).not.toHaveBeenCalled();
     expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
