@@ -10,7 +10,7 @@ the relay:
 | Item | What changes | Where it runs | Wire change |
 |---|---|---|---|
 | 3 | Proxied host HTTP responses stream through the relay instead of being held whole | relay | none |
-| 2 | Browser bridge WebSockets are spliced frame by frame instead of being re-encoded twice | relay and daemon | capability `wsBridgeV1` |
+| 2 | Browser bridge WebSockets are spliced frame by frame instead of being re-encoded twice | relay and daemon | capabilities `wsBridgeV1`, `wsBridgeV2` |
 | 1 | Desktop QUIC offer v2 (LAN, NAT and IPv6 candidates); WebRTC direct path for web and mobile webview | daemon, desktop client, web bundle | capabilities `directOfferV2`, `directWebRtcV1` |
 
 Item 1 is described in [direct-peer.md](direct-peer.md). This page covers items 2 and 3 in
@@ -101,16 +101,20 @@ WebSocket itself and the relay forwards whole frames between the two sockets.
 
 ### Negotiation
 
-1. The daemon adds the request header `x-ferryx-daemon-capabilities: wsBridgeV1`
-   (`DAEMON_CAPABILITIES_HEADER`, `DAEMON_WS_BRIDGE_CAPABILITY`) to its control upgrade, unless
+1. The daemon adds the request header `x-ferryx-daemon-capabilities: wsBridgeV1, wsBridgeV2`
+   (`DAEMON_CAPABILITIES_HEADER`, `DAEMON_WS_BRIDGE_CAPABILITIES`) to its control upgrade, unless
    `FERRYX_RELAY_WS_BRIDGE=0` is set in the daemon's environment. It is read at every control
    connect, so a change applies from the next reconnect. Token and identity daemons both send it.
-   A relay that predates the header ignores it.
+   A relay that predates the header ignores it. `wsBridgeV2` (`DAEMON_WS_BRIDGE_BATCHED_CAPABILITY`)
+   says the daemon's frame bridge batches its writes (`bd74c2674`); the released daemon
+   v2026.1216.1 sends `wsBridgeV1` alone and flushes every message.
 2. The relay stores the capability with the control channel, so it lives and dies with that
    control generation.
 3. For a browser bridge, the relay splices only when `FERRYX_RELAY_WS_SPLICE` is not `0` on the
    relay (read per session, `ws_splice_enabled`) and the machine's live control channel
-   advertised `wsBridgeV1`. The session notice to the daemon then carries `"ws_bridge": true`.
+   advertised `wsBridgeV2`. A daemon with `wsBridgeV1` alone keeps the duplex bridge. A relay
+   that predates `wsBridgeV2` splices on `wsBridgeV1`, which a batched daemon still sends.
+   The session notice to the daemon then carries `"ws_bridge": true`.
    The field is omitted otherwise, so an old daemon never sees it.
 4. The relay logs which path each bridge took at debug level:
    `relay browser bridge opened ws_bridge=true|false`.
@@ -152,7 +156,7 @@ plaintext gate behave as before. Clients that need end-to-end encryption use the
 ### When it takes effect
 
 The relay side is deployed (see [Production state](#production-state)). The splice is used only
-for daemons that advertise `wsBridgeV1`, which needs a desktop release that contains the daemon
+for daemons that advertise `wsBridgeV2`, which needs a desktop release that contains the daemon
 ws-bridge commit (`fbc6c8020`) and the batched-write fix (`bd74c2674`), followed by each user's
 normal daemon rolling handover. Until then every released daemon keeps the duplex bridge. Never
 force a daemon restart to speed this up.
@@ -170,6 +174,8 @@ it.
 | 2 | old | old | any | Duplex bridge |
 | 2 | old | new | any | The daemon sends the header, the old relay ignores it: duplex bridge |
 | 2 | new | old | any | No capability: duplex bridge |
+| 2 | new | `wsBridgeV1` only (v2026.1216.1, unbatched) | any | No `wsBridgeV2`: duplex bridge |
+| 2 | `wsBridgeV1` relay (before `wsBridgeV2`) | new | any | The header still lists `wsBridgeV1`: frame splice |
 | 2 | new | new | any | Frame splice |
 | 2 | new, `FERRYX_RELAY_WS_SPLICE=0` | new | any | Duplex bridge |
 | 2 | new | new, `FERRYX_RELAY_WS_BRIDGE=0` | any | No capability: duplex bridge |
@@ -204,7 +210,7 @@ the feature on. What turns it off differs:
 |---|---|---|---|
 | `FERRYX_RELAY_STREAM_HTTP` | relay | `0` restores fully buffered proxied responses | per request |
 | `FERRYX_RELAY_WS_SPLICE` | relay | `0` keeps every browser bridge on the duplex path | per browser session |
-| `FERRYX_RELAY_WS_BRIDGE` | daemon | `0` stops advertising `wsBridgeV1` | at each control connect |
+| `FERRYX_RELAY_WS_BRIDGE` | daemon | `0` stops advertising `wsBridgeV1` and `wsBridgeV2` | at each control connect |
 | `FERRYX_DIRECT_OFFER_V2` | daemon (host) and desktop client | `0`: the host drops `directOfferV2`/`directNatClass` and refuses v2 offers; the client sends v1 | per offer / capabilities read |
 | `FERRYX_DIRECT_WEBRTC` | daemon (host) | `0` drops `directWebRtcV1`/`stunServers` and refuses `POST /api/v1/direct/webrtc/offer` with `404` | per request |
 | `ferryx.remote.directPath` (browser storage) | web client | `0` keeps the account connection on the relay; set from the route selector (Auto / Relay) next to the route chip | on change, applied to the live connection |
@@ -313,7 +319,7 @@ scripts/relay-perf/run.sh --label after \
 ```
 
 - `--label` and `--relay-bin` are required; results go to `<out>/<label>/<label>.json`.
-- `--advertise-ws-bridge` makes the harness daemon advertise `wsBridgeV1`; without it the daemon
+- `--advertise-ws-bridge` makes the harness daemon advertise `wsBridgeV1, wsBridgeV2`; without it the daemon
   runs with `FERRYX_RELAY_WS_BRIDGE=0`.
 - `--truncated` adds the aborted-body check, `--split-gateway` reports M6 as gateway and bridge
   shares.

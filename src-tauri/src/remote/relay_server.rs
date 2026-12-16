@@ -33,7 +33,7 @@ use crate::remote::protocol::{
     ControlChallenge, PairingState, RegisterPairingPin, RegisterPairingPinAck, SocketTicketRequest,
     SocketTicketResponse, SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseOutcome,
     SupervisorLeaseQuery, SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest,
-    WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_CAPABILITY,
+    WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_BATCHED_CAPABILITY,
     SUPERVISOR_LEASE_CAPABILITY, WS_BRIDGE_VERSION,
 };
 use crate::account::store::SupervisorLeaseRecord;
@@ -377,7 +377,7 @@ pub struct IncomingSessionNotice {
     pub session_id: String,
     #[serde(default)]
     pub opaque: bool,
-    /// Set only for a daemon that advertised `wsBridgeV1`: the data half carries a raw
+    /// Set only for a daemon that advertised `wsBridgeV2`: the data half carries a raw
     /// WebSocket frame bridge (`WsBridgeOpen`) instead of a byte stream.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ws_bridge: bool,
@@ -2438,7 +2438,7 @@ impl RelayState {
 
     /// Like [`Self::open_session_channel_at`]. With `ws_bridge` the session is offered as a
     /// ws-bridge session, but only when the very control generation the notice goes to
-    /// advertised [`DAEMON_WS_BRIDGE_CAPABILITY`]; the returned flag says which kind the
+    /// advertised [`DAEMON_WS_BRIDGE_BATCHED_CAPABILITY`]; the returned flag says which kind the
     /// daemon was told to serve.
     async fn open_session_channel_with(
         &self,
@@ -2470,7 +2470,8 @@ impl RelayState {
                 return Err(StatusCode::GONE);
             }
             control_generation = channel.generation;
-            ws_bridge = requested_ws_bridge && channel.supports(DAEMON_WS_BRIDGE_CAPABILITY);
+            ws_bridge =
+                requested_ws_bridge && channel.supports(DAEMON_WS_BRIDGE_BATCHED_CAPABILITY);
             let mut sessions = self.inner.pending_sessions.lock();
             if pending_budget_exhausted(&sessions, machine) {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -2857,8 +2858,10 @@ async fn browser_socket(
     } else {
         MAX_MESSAGE_SIZE
     };
-    let splice =
-        ws_splice_enabled() && state.machine_supports(&machine, DAEMON_WS_BRIDGE_CAPABILITY);
+    // `wsBridgeV1` alone is a daemon whose bridge flushes every message (v2026.1216.1); spliced,
+    // it costs more daemon CPU than the duplex bridge, so only the batched bridge is spliced.
+    let splice = ws_splice_enabled()
+        && state.machine_supports(&machine, DAEMON_WS_BRIDGE_BATCHED_CAPABILITY);
     let (data, guard, _, ws_bridge) = state
         .open_session_channel_with(&machine, None, splice)
         .await?;
@@ -8879,6 +8882,7 @@ mod tests {
         assert_eq!(body["error"]["code"], "E2E_REQUIRED");
         assert_eq!(state.inner.plaintext_deprecations.load(Ordering::Relaxed), 0);
     }
+    use crate::remote::protocol::{DAEMON_WS_BRIDGE_CAPABILITIES, DAEMON_WS_BRIDGE_CAPABILITY};
     use super::*;
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message as TMessage;
@@ -12641,8 +12645,8 @@ mod tests {
         let _env = WS_SPLICE_ENV_LOCK.read().await;
         let state = test_state(vec!["test-machine-token".into()]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some("futureCapV9, wsBridgeV1")).await;
-        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        let mut control = bridge_control(&base, Some("futureCapV9, wsBridgeV1, wsBridgeV2")).await;
+        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
         let path = "/api/v1/terminal/t1";
         let (mut browser, mut data, _) =
             open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
@@ -12680,7 +12684,7 @@ mod tests {
         let state = test_state(vec!["test-machine-token".into()]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
         let mut control = bridge_control(&base, None).await;
-        assert!(!state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        assert!(!state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
         let ticket = issue_test_ticket(&state, "/api/v1/events").await;
         let (_browser, ()) = tokio::join!(
             connect_browser(&base, "/api/v1/events", &ticket.ticket),
@@ -12693,13 +12697,58 @@ mod tests {
         server.abort();
     }
 
+    /// A released daemon (v2026.1216.1) advertises `wsBridgeV1` without the batched bridge.
+    #[tokio::test]
+    async fn unbatched_ws_bridge_v1_daemon_keeps_duplex_bridge() {
+        let _env = WS_SPLICE_ENV_LOCK.read().await;
+        let state = test_state(vec!["test-machine-token".into()]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
+        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        assert!(!state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
+        let ticket = issue_test_ticket(&state, "/api/v1/terminal/t1").await;
+        let (_browser, ()) = tokio::join!(
+            connect_browser(&base, "/api/v1/terminal/t1", &ticket.ticket),
+            async {
+                let notice = receive_json(&mut control).await;
+                expect_duplex_upgrade(&base, notice, "/api/v1/terminal/t1").await;
+            },
+        );
+        assert_eq!(state.inner.duplex_bridges.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    /// The batched daemon's header still carries `wsBridgeV1`, so a relay that predates
+    /// `wsBridgeV2` keeps splicing for it, while this relay keys the splice on `wsBridgeV2`.
+    #[tokio::test]
+    async fn batched_daemon_header_splices_here_and_on_a_v1_relay() {
+        let _env = WS_SPLICE_ENV_LOCK.read().await;
+        let state = test_state(vec!["test-machine-token".into()]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
+        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
+        let path = "/api/v1/terminal/t1";
+        let (mut browser, mut data, _) =
+            open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
+        data.send(TMessage::Binary(vec![1, 2, 3].into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_bridge_message(&mut browser).await,
+            TMessage::Binary(vec![1, 2, 3].into())
+        );
+        assert_eq!(state.inner.duplex_bridges.load(Ordering::Relaxed), 0);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn ws_splice_kill_switch_keeps_duplex_bridge() {
         let _env = WS_SPLICE_ENV_LOCK.write().await;
         let state = test_state(vec!["test-machine-token".into()]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
-        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
+        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
         let ticket = issue_test_ticket(&state, "/api/v1/events").await;
         unsafe {
             std::env::set_var("FERRYX_RELAY_WS_SPLICE", "0");
@@ -12723,7 +12772,7 @@ mod tests {
         let _env = WS_SPLICE_ENV_LOCK.read().await;
         let state = test_state(vec!["test-machine-token".into()]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
         let refused = bridge_ready(false, Some(403));
         let (mut browser, _data, _) =
             open_ws_bridge(&state, &base, &mut control, "/api/v1/events", refused).await;
@@ -12739,7 +12788,7 @@ mod tests {
         let _env = WS_SPLICE_ENV_LOCK.read().await;
         let state = test_state(vec!["test-machine-token".into()]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
         let path = "/api/v1/events";
         let (mut browser, mut data, session_id) =
             open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
@@ -12771,7 +12820,7 @@ mod tests {
         let _env = WS_SPLICE_ENV_LOCK.read().await;
         let state = test_state(vec!["test-machine-token".into()]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
         let path = "/api/v1/browser/b1";
         let (mut browser, mut data, session_id) =
             open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
@@ -12797,7 +12846,7 @@ mod tests {
         let _env = WS_SPLICE_ENV_LOCK.read().await;
         let state = test_state(vec!["test-machine-token".into()]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
+        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
         let path = "/api/v1/terminal/replay";
         let (mut browser, mut data, _) =
             open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
@@ -12864,14 +12913,14 @@ mod tests {
         let _env = WS_SPLICE_ENV_LOCK.read().await;
         let state = test_state(vec!["test-machine-token".into()]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let _advertising = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
+        let _advertising = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
         let first = state.inner.control_channels.lock()["browser-machine"].generation;
-        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
         // The machine reconnects under a new generation that advertises nothing.
         let (second, mut notices, _grants) =
             state.register_control_channel("browser-machine".into());
         assert_ne!(second, first);
-        assert!(!state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
+        assert!(!state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
         let ticket = issue_test_ticket(&state, "/api/v1/events").await;
         let (_browser, ()) = tokio::join!(
             connect_browser(&base, "/api/v1/events", &ticket.ticket),

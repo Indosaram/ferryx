@@ -119,6 +119,17 @@ pub const DAEMON_CAPABILITIES_HEADER: &str = "x-ferryx-daemon-capabilities";
 /// browser bridge session as a raw WebSocket frame bridge ([`WsBridgeOpen`]).
 pub const DAEMON_WS_BRIDGE_CAPABILITY: &str = "wsBridgeV1";
 
+/// Capability a daemon advertises next to [`DAEMON_WS_BRIDGE_CAPABILITY`] when its frame bridge
+/// batches writes (`relay_client::forward_ws_messages` feeds and flushes once per burst). The
+/// wire protocol is unchanged; the relay splices only for this token, because a daemon that
+/// advertises `wsBridgeV1` alone (v2026.1216.1) writes every message with its own flush and
+/// burns more CPU spliced than on the duplex bridge.
+pub const DAEMON_WS_BRIDGE_BATCHED_CAPABILITY: &str = "wsBridgeV2";
+
+/// The [`DAEMON_CAPABILITIES_HEADER`] value of a daemon with the batched frame bridge. It keeps
+/// `wsBridgeV1` so a relay that predates `wsBridgeV2` still splices for it.
+pub const DAEMON_WS_BRIDGE_CAPABILITIES: &str = "wsBridgeV1, wsBridgeV2";
+
 /// Version carried by every ws-bridge handshake frame.
 pub const WS_BRIDGE_VERSION: u8 = 1;
 
@@ -676,6 +687,19 @@ pub enum RemoteGridFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ws_bridge_capabilities_header_lists_v1_and_batched_v2() {
+        let listed: Vec<&str> = DAEMON_WS_BRIDGE_CAPABILITIES
+            .split(',')
+            .map(str::trim)
+            .collect();
+        let expected = [
+            DAEMON_WS_BRIDGE_CAPABILITY,
+            DAEMON_WS_BRIDGE_BATCHED_CAPABILITY,
+        ];
+        assert_eq!(listed, expected);
+    }
 
     #[test]
     fn account_grant_delivery_wire_shape_is_stable() {

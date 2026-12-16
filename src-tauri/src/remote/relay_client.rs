@@ -20,7 +20,7 @@ use crate::remote::protocol::{
     AccountGrantOfferDelivered, AccountGrantOfferDelivery, ControlAuth, ControlAuthResponse,
     ControlChallenge, PairingPinClaimed, PairingState, RegisterPairingPin, RegisterPairingPinAck,
     SupervisorLeaseAck, SupervisorLeaseRequest, WsBridgeOpen, WsBridgeReady,
-    DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_CAPABILITY, SUPERVISOR_LEASE_CAPABILITY,
+    DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_CAPABILITIES, SUPERVISOR_LEASE_CAPABILITY,
     WS_BRIDGE_VERSION,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -51,7 +51,7 @@ const ALLOCATE_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// bound covers the relay's 30s wait for the peer's half plus the handshake itself.
 const DATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const DATA_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(45);
-/// Set to `0` to stop advertising [`DAEMON_WS_BRIDGE_CAPABILITY`]; read at every control
+/// Set to `0` to stop advertising [`DAEMON_WS_BRIDGE_CAPABILITIES`]; read at every control
 /// connect, so the change applies from the next reconnect.
 const WS_BRIDGE_KILL_SWITCH_ENV: &str = "FERRYX_RELAY_WS_BRIDGE";
 
@@ -985,7 +985,7 @@ impl RelayClient {
             request.headers_mut().insert(
                 DAEMON_CAPABILITIES_HEADER,
                 tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
-                    DAEMON_WS_BRIDGE_CAPABILITY,
+                    DAEMON_WS_BRIDGE_CAPABILITIES,
                 ),
             );
         }
@@ -3257,7 +3257,7 @@ mod tests {
             .expect("the relay saw no upgrade")
             .unwrap();
         // The test process must not set FERRYX_RELAY_WS_BRIDGE=0.
-        assert_eq!(capabilities.as_deref(), Some(DAEMON_WS_BRIDGE_CAPABILITY));
+        assert_eq!(capabilities.as_deref(), Some(DAEMON_WS_BRIDGE_CAPABILITIES));
         assert_eq!(machine_id.as_deref(), Some("machine-1"));
         drop(relay.await.unwrap());
     }
@@ -3279,7 +3279,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             on.headers()[DAEMON_CAPABILITIES_HEADER],
-            DAEMON_WS_BRIDGE_CAPABILITY
+            DAEMON_WS_BRIDGE_CAPABILITIES
         );
     }
 
@@ -3385,7 +3385,7 @@ mod tests {
         // The old control flow: a relay that reads neither the header nor the field still gets
         // its byte-proxied session, and the daemon did send the header.
         let header = tcp_proxy_round_trip(r#"{"session_id":"sess-1"}"#).await;
-        assert_eq!(header.as_deref(), Some(DAEMON_WS_BRIDGE_CAPABILITY));
+        assert_eq!(header.as_deref(), Some(DAEMON_WS_BRIDGE_CAPABILITIES));
     }
 
     #[tokio::test]
