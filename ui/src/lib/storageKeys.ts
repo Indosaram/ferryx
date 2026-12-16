@@ -68,6 +68,25 @@ export const ADVANCED_FEATURES_STORAGE_KEY = "ferryx.ui.advancedFeatures";
 export const SIDEBAR_REVEAL_ON_WORKTREE_CREATE_STORAGE_KEY = "ferryx.sidebar.revealOnWorktreeCreate";
 /** General > "Show worktrees in the sidebar": "true" lists every worktree; absent or "false" hides them. */
 export const SIDEBAR_SHOW_WORKTREES_STORAGE_KEY = "ferryx.sidebar.showWorktrees";
+/** Last account sidebar document seen by this desktop, per account: `<prefix><accountId>`. Never `ferryx.projects`. */
+export const ACCOUNT_SIDEBAR_DOC_PREFIX = "ferryx.account.sidebarDoc.";
+/** One queued account sidebar intent per key: `<prefix><accountId>.<epochMs>-<uuid>`. */
+export const ACCOUNT_SIDEBAR_PENDING_PREFIX = "ferryx.account.sidebarPending.";
+/** The last account sidebar intents the server refused (400/413), per account: `<prefix><accountId>`. */
+export const ACCOUNT_SIDEBAR_REJECTED_PREFIX = "ferryx.account.sidebarRejected.";
+
+export function accountSidebarDocStorageKey(accountId: string): string {
+  return `${ACCOUNT_SIDEBAR_DOC_PREFIX}${accountId}`;
+}
+
+/** The key prefix shared by every queued intent of one account, ending in the `.` before `<epochMs>`. */
+export function accountSidebarPendingKeyPrefix(accountId: string): string {
+  return `${ACCOUNT_SIDEBAR_PENDING_PREFIX}${accountId}.`;
+}
+
+export function accountSidebarRejectedStorageKey(accountId: string): string {
+  return `${ACCOUNT_SIDEBAR_REJECTED_PREFIX}${accountId}`;
+}
 
 /**
  * The per-mode sidebar width key: `ferryx.sidebar.width.<mode>`.
