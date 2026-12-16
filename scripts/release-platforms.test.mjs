@@ -34,6 +34,7 @@ import {
   verifyMacosFfmpegBundle,
   packageMacosCliBundle,
   importMacosPrebuilt,
+  requireMacosSigningIdentity,
   assertMacosArm64,
   assertMacosArch,
 } from "./lib/release-platforms.mjs";
@@ -2837,4 +2838,21 @@ test("importMacosPrebuilt: takes a build-host compile for this plan and refuses 
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("requireMacosSigningIdentity: a macOS release without a signing identity fails instead of signing ad-hoc", () => {
+  for (const hostConfig of [{ platform: "darwin" }, { platform: "darwin", signingIdentity: null }, { platform: "darwin", signingIdentity: "" }]) {
+    assert.throws(() => requireMacosSigningIdentity("macbook", hostConfig), /Host 'macbook' has no signingIdentity/);
+  }
+  const developerId = "Developer ID Application: Indo Yoon (5DUM8WPB4C)";
+  assert.equal(requireMacosSigningIdentity("macbook", { platform: "darwin", signingIdentity: developerId }), developerId);
+  // An explicit ad-hoc QA build still works.
+  assert.equal(requireMacosSigningIdentity("macbook", { platform: "darwin", signingIdentity: "-" }), "-");
+});
+
+test("buildHost: the real macOS dispatch takes its identity from requireMacosSigningIdentity, with no ad-hoc fallback", () => {
+  const source = readFileSync(new URL("./lib/release-platforms.mjs", import.meta.url), "utf8");
+  const dispatch = source.slice(source.indexOf("// Real build dispatch"));
+  assert.match(dispatch, /if \(hostName === "macbook"\) \{\s*const macSigningIdentity = requireMacosSigningIdentity\(hostName, hostConfig\);/);
+  assert.doesNotMatch(source, /signingIdentity \?\? "-"/);
 });

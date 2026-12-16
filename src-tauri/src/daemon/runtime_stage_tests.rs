@@ -637,6 +637,90 @@ fn team_identifier_reads_codesign_display_output() {
     assert_eq!(team_identifier("TeamIdentifier=\n"), None);
 }
 
+/// A helper laid out exactly as the release ships it, found through [`macos_helper_source`].
+fn shipped_helper_source(root: &Path) -> (PathBuf, PathBuf) {
+    let app = root.join("Ferryx.app");
+    let gui = app.join("Contents/MacOS/ferryx");
+    write_exe(&gui, b"gui");
+    let helper = app.join("Contents/Helpers").join(HELPER_BUNDLE_NAME);
+    write_exe(
+        &helper.join("Contents/MacOS").join(HELPER_EXECUTABLE),
+        b"helper exe",
+    );
+    match macos_helper_source(&gui).unwrap() {
+        StageSource::Bundle { bundle, .. } => (app, bundle),
+        other => panic!("expected a bundle source, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_shipping_app_is_found_from_the_stagers_helper_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let (app, helper) = shipped_helper_source(temp.path());
+
+    assert_eq!(shipping_app_bundle(&helper), Some(app.as_path()));
+    // Any other layout names no app, so its team reads as none.
+    let not_an_app = temp.path().join("Ferryx/Contents/Helpers");
+    let other_layouts = [
+        temp.path().join(HELPER_BUNDLE_NAME),
+        app.join("Contents/Resources").join(HELPER_BUNDLE_NAME),
+        not_an_app.join(HELPER_BUNDLE_NAME),
+    ];
+    for path in other_layouts {
+        assert_eq!(shipping_app_bundle(&path), None, "{}", path.display());
+    }
+}
+
+fn team_display(team: Option<&str>) -> String {
+    let team = team.unwrap_or("not set");
+    format!("Identifier=x\nTeamIdentifier={team}\n")
+}
+
+/// `codesign -dvv` stand-in: the staged copy and the shipping app answer with their team; every
+/// other path is unsigned, so a lookup at the wrong depth reads as no team.
+fn describe_with(
+    staged: PathBuf,
+    staged_team: Option<&'static str>,
+    app: PathBuf,
+    app_team: Option<&'static str>,
+) -> impl Fn(&Path) -> Result<Option<String>, RuntimeStageError> {
+    move |path: &Path| {
+        let team = if path == staged {
+            staged_team
+        } else if path == app {
+            app_team
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(team_display(team)))
+    }
+}
+
+#[test]
+fn the_team_check_reads_the_shipping_app_and_refuses_a_mismatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let (app, helper) = shipped_helper_source(temp.path());
+    let staged = temp.path().join("runtime/key").join(HELPER_BUNDLE_NAME);
+    let team = Some("5DUM8WPB4C");
+    let check = |staged_team, app_team| {
+        let describe = describe_with(staged.clone(), staged_team, app.clone(), app_team);
+        verify_same_team(&staged, &helper, describe)
+    };
+
+    // Passes only if the app's team is read from the shipping app itself.
+    check(team, team).unwrap();
+    check(None, None).unwrap();
+    for (staged_team, app_team) in [(team, None), (None, team), (team, Some("AAAAAAAAAA"))] {
+        assert!(matches!(
+            check(staged_team, app_team),
+            Err(RuntimeStageError::SignatureInvalid { ref path, .. }) if *path == staged
+        ));
+    }
+    // A staged copy codesign cannot describe is refused outright.
+    let error = verify_same_team(&staged, &helper, |_: &Path| Ok(None)).unwrap_err();
+    assert!(matches!(error, RuntimeStageError::SignatureInvalid { .. }));
+}
+
 #[test]
 fn only_the_apps_own_team_may_be_staged() {
     assert_eq!(

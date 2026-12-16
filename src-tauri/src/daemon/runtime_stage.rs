@@ -833,26 +833,51 @@ fn verify_signature(bundle: &Path, source_bundle: &Path) -> Result<(), RuntimeSt
             detail: String::from_utf8_lossy(&output.stderr).trim().to_string(),
         });
     }
-    let Some(staged_display) = codesign_display(bundle)? else {
+    verify_same_team(bundle, source_bundle, codesign_display)
+}
+
+/// The team half of [`verify_signature`], with `describe` (`codesign -dvv` in production) injected
+/// so the wiring is testable everywhere.
+#[cfg(any(target_os = "macos", test))]
+fn verify_same_team(
+    bundle: &Path,
+    source_bundle: &Path,
+    describe: impl Fn(&Path) -> Result<Option<String>, RuntimeStageError>,
+) -> Result<(), RuntimeStageError> {
+    let Some(staged_display) = describe(bundle)? else {
         return Err(RuntimeStageError::SignatureInvalid {
             path: bundle.to_path_buf(),
             detail: "codesign -dvv failed on a verified bundle".into(),
         });
     };
-    // An app that cannot be described is treated as unsigned (a dev build): it admits only an
-    // ad-hoc runtime, so a failed read can never let a foreign-team daemon in.
-    let app_display = match source_bundle.ancestors().nth(3) {
-        Some(app) => codesign_display(app)?,
+    // An app that cannot be found or described is treated as unsigned (a dev build): it admits
+    // only an ad-hoc runtime, so a failed read can never let a foreign-team daemon in.
+    let app_display = match shipping_app_bundle(source_bundle) {
+        Some(app) => describe(app)?,
         None => None,
     };
-    check_same_team(
-        app_display.as_deref().and_then(team_identifier),
-        team_identifier(&staged_display),
-    )
-    .map_err(|detail| RuntimeStageError::SignatureInvalid {
+    let app_team = app_display.as_deref().and_then(team_identifier);
+    let staged_team = team_identifier(&staged_display);
+    check_same_team(app_team, staged_team).map_err(|detail| RuntimeStageError::SignatureInvalid {
         path: bundle.to_path_buf(),
         detail,
     })
+}
+
+/// The app that ships a helper bundle laid out as [`macos_helper_source`] finds it
+/// (`<App>.app/Contents/Helpers/<bundle>`), or `None` for any other layout.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn shipping_app_bundle(source_bundle: &Path) -> Option<&Path> {
+    let helpers = source_bundle.parent()?;
+    let contents = helpers.parent()?;
+    let app = contents.parent()?;
+    if helpers.file_name() != Some(OsStr::new("Helpers"))
+        || contents.file_name() != Some(OsStr::new("Contents"))
+        || app.extension() != Some(OsStr::new("app"))
+    {
+        return None;
+    }
+    Some(app)
 }
 
 /// `codesign -dvv` output (it writes to stderr), or `None` when `path` is not signed code.
