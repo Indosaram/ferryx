@@ -898,7 +898,9 @@ async fn removing_an_ssh_project_after_a_restart_still_stops_its_target_sessions
 
         let removed = sessions.handle_unregister_workspace(ssh_project).await;
         assert!(
-            removed.as_ref().is_err_and(|error| error.contains("REMOTE_CLOSE_FAILED")),
+            removed
+                .as_ref()
+                .is_err_and(|error| error.contains("REMOTE_CLOSE_FAILED")),
             "the unreachable target's failure must be reported: {removed:?}"
         );
         let remaining = host_sessions();
