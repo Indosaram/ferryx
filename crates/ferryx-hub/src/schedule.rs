@@ -2572,6 +2572,82 @@ pub async fn drive_due_outcome_with(
     }
 }
 
+/// Confirms due outages and claims every due job for immediate dispatch.
+pub async fn claim_due_now(pool: &SqlitePool) -> Result<Vec<ClaimedJob>> {
+    let now = Utc::now();
+    if let Err(error) = confirm_due_outages(pool, now).await {
+        tracing::warn!(%error, "due cron outages were not confirmed");
+    }
+    claim_due(pool, now, std::process::id()).await
+}
+
+/// Classifies long-running or agent-backed jobs so the scheduler can isolate them
+/// from fast `no_agent` polling/alert jobs in separate concurrency tiers.
+pub async fn is_long_running_job(pool: &SqlitePool, job_id: &str) -> bool {
+    let payload_json: Option<String> =
+        sqlx::query_scalar("SELECT payload_json FROM scheduled_jobs WHERE id = ?")
+            .bind(job_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    let Some(payload_json) = payload_json else {
+        return false;
+    };
+    let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
+    let timeout_secs = payload
+        .get("timeout_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if timeout_secs > 600 {
+        return true;
+    }
+    let no_agent = payload.get("no_agent").and_then(Value::as_bool) == Some(true);
+    if no_agent {
+        return false;
+    }
+    payload
+        .get("prompt")
+        .or_else(|| payload.get("message"))
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.trim().is_empty())
+        || payload
+            .get("brief_file")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+}
+
+/// Executes a single previously claimed job with its own in-flight tracker and lease
+/// renewal loop, then wakes the scheduler so the newly computed `next_run_at` is armed.
+pub async fn execute_claimed_now(
+    pool: &SqlitePool,
+    claimed: ClaimedJob,
+) -> Result<Option<DueDelivery>> {
+    let model = cron_model();
+    let skills = skills_root_from_env();
+    let run_ids = vec![claimed.run_id.clone()];
+    let _in_flight = InFlight::new(pool.clone(), &run_ids);
+    let work = run_one_claimed(pool, claimed, &model, skills.as_deref());
+    tokio::pin!(work);
+    let mut renew = tokio::time::interval_at(
+        tokio::time::Instant::now() + LEASE_RENEW_EVERY,
+        LEASE_RENEW_EVERY,
+    );
+    renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let result = loop {
+        tokio::select! {
+            res = &mut work => break res,
+            _ = renew.tick() => {
+                if let Err(error) = renew_leases(pool, &run_ids, Utc::now()).await {
+                    tracing::warn!(%error, "cron lease renewal failed");
+                }
+            }
+        }
+    };
+    scheduler_wake().notify_one();
+    result
+}
+
 async fn run_claimed(
     pool: &SqlitePool,
     claimed: Vec<ClaimedJob>,
@@ -2579,85 +2655,97 @@ async fn run_claimed(
     skills_root: Option<&std::path::Path>,
 ) -> Result<Vec<DueDelivery>> {
     let mut deliveries = Vec::new();
-    for ClaimedJob {
-        id: job_id,
-        occurrence,
-        run_id,
-    } in claimed
-    {
-        let payload_json: Option<String> =
-            sqlx::query_scalar("SELECT payload_json FROM scheduled_jobs WHERE id = ?")
-                .bind(&job_id)
-                .fetch_optional(pool)
-                .await?;
-        let Some(payload_json) = payload_json else {
-            continue;
-        };
-        let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
-        let executed = crate::cron_exec::with_run(
-            &run_id,
-            crate::cron_exec::run_payload(pool, &job_id, &payload, model, skills_root),
-        )
-        .await;
-        let (ok, output, error, deliver, monitor_hash) = match executed {
-            Ok(executed) => (
-                true,
-                executed.output,
-                None,
-                executed.deliver,
-                executed.monitor_hash,
-            ),
-            Err(error) => (false, String::new(), Some(error.to_string()), false, None),
-        };
-        if ok {
-            if let Some(hash) = monitor_hash.as_deref() {
-                crate::cron_exec::commit_monitor(pool, &job_id, hash).await?;
-            }
-        }
-        let owned = finish_run(
-            pool,
-            &job_id,
-            &run_id,
-            ok,
-            error.as_deref(),
-            &output,
-            occurrence.as_deref(),
-        )
-        .await?;
-        if !owned {
-            // Stale recovery already failed this run and rescheduled the job; its output
-            // is not delivered and its health is not recorded twice.
-            continue;
-        }
-        note_run_health(
-            pool,
-            &job_id,
-            &run_id,
-            if ok { "succeeded" } else { "failed" },
-            &output,
-            error.as_deref(),
-            &payload,
-        )
-        .await?;
-        if ok && deliver && should_deliver(&output) {
-            let targets = targets_for_job(pool, &job_id, &payload).await?;
-            if !targets.is_empty() {
-                deliveries.push(DueDelivery {
-                    job_id,
-                    text: output,
-                    targets,
-                    ack: ack_command(&payload),
-                });
-            } else if let Some(ack) = ack_command(&payload) {
-                let _ = run_ack(&ack).await;
-            }
-        } else if ok {
-            if let Some(ack) = ack_command(&payload) {
-                let _ = run_ack(&ack).await;
-            }
+    for job in claimed {
+        if let Some(delivery) = run_one_claimed(pool, job, model, skills_root).await? {
+            deliveries.push(delivery);
         }
     }
     Ok(deliveries)
+}
+
+async fn run_one_claimed(
+    pool: &SqlitePool,
+    claimed: ClaimedJob,
+    model: &dyn crate::lanes::kibitzer::ModelTurn,
+    skills_root: Option<&std::path::Path>,
+) -> Result<Option<DueDelivery>> {
+    let ClaimedJob {
+        id: job_id,
+        occurrence,
+        run_id,
+    } = claimed;
+    let payload_json: Option<String> =
+        sqlx::query_scalar("SELECT payload_json FROM scheduled_jobs WHERE id = ?")
+            .bind(&job_id)
+            .fetch_optional(pool)
+            .await?;
+    let Some(payload_json) = payload_json else {
+        return Ok(None);
+    };
+    let payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
+    let executed = crate::cron_exec::with_run(
+        &run_id,
+        crate::cron_exec::run_payload(pool, &job_id, &payload, model, skills_root),
+    )
+    .await;
+    let (ok, output, error, deliver, monitor_hash) = match executed {
+        Ok(executed) => (
+            true,
+            executed.output,
+            None,
+            executed.deliver,
+            executed.monitor_hash,
+        ),
+        Err(error) => (false, String::new(), Some(error.to_string()), false, None),
+    };
+    if ok {
+        if let Some(hash) = monitor_hash.as_deref() {
+            crate::cron_exec::commit_monitor(pool, &job_id, hash).await?;
+        }
+    }
+    let owned = finish_run(
+        pool,
+        &job_id,
+        &run_id,
+        ok,
+        error.as_deref(),
+        &output,
+        occurrence.as_deref(),
+    )
+    .await?;
+    if !owned {
+        // Stale recovery already failed this run and rescheduled the job; its output
+        // is not delivered and its health is not recorded twice.
+        return Ok(None);
+    }
+    note_run_health(
+        pool,
+        &job_id,
+        &run_id,
+        if ok { "succeeded" } else { "failed" },
+        &output,
+        error.as_deref(),
+        &payload,
+    )
+    .await?;
+    if ok && deliver && should_deliver(&output) {
+        let targets = targets_for_job(pool, &job_id, &payload).await?;
+        if !targets.is_empty() {
+            return Ok(Some(DueDelivery {
+                job_id,
+                text: output,
+                targets,
+                ack: ack_command(&payload),
+            }));
+        } else if let Some(ack) = ack_command(&payload) {
+            let _ = run_ack(&ack).await;
+        }
+    } else if ok {
+        if let Some(ack) = ack_command(&payload) {
+            let _ = run_ack(&ack).await;
+        }
+    }
+    Ok(None)
 }
 
 pub fn ack_command(payload: &Value) -> Option<String> {
@@ -5945,5 +6033,75 @@ mod tests {
         let (pending, listed, seen) = state().await;
         assert_eq!((pending, listed), (None, 1));
         assert!(seen.is_some());
+    }
+
+    #[tokio::test]
+    async fn concurrent_claimed_jobs_do_not_head_of_line_block() {
+        let pool = crate::storage::memory().await.unwrap();
+        let past = (Utc::now() - TimeDelta::minutes(5)).to_rfc3339();
+        let slow_payload = serde_json::json!({
+            "script": "sleep 1; echo slow",
+            "no_agent": true,
+            "timeout_secs": 7200
+        })
+        .to_string();
+        let fast_payload = serde_json::json!({
+            "script": "echo fast",
+            "no_agent": true,
+            "timeout_secs": 120
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, created_at, updated_at) VALUES('slow-job', '*/15 * * * *', ?, 1, ?, ?, ?)",
+        )
+        .bind(&slow_payload)
+        .bind(&past)
+        .bind(&past)
+        .bind(&past)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, created_at, updated_at) VALUES('fast-job', '*/15 * * * *', ?, 1, ?, ?, ?)",
+        )
+        .bind(&fast_payload)
+        .bind(&past)
+        .bind(&past)
+        .bind(&past)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(is_long_running_job(&pool, "slow-job").await);
+        assert!(!is_long_running_job(&pool, "fast-job").await);
+
+        let claimed = claim_due_now(&pool).await.unwrap();
+        assert_eq!(claimed.len(), 2);
+
+        let mut set = tokio::task::JoinSet::new();
+        for job in claimed {
+            let p = pool.clone();
+            set.spawn(async move { execute_claimed_now(&p, job).await });
+        }
+        while let Some(res) = set.join_next().await {
+            res.unwrap().unwrap();
+        }
+
+        let slow_finished: String = sqlx::query_scalar(
+            "SELECT finished_at FROM cron_runs WHERE job_id = 'slow-job' AND status = 'succeeded'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let fast_finished: String = sqlx::query_scalar(
+            "SELECT finished_at FROM cron_runs WHERE job_id = 'fast-job' AND status = 'succeeded'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            fast_finished < slow_finished,
+            "fast-job ({fast_finished}) must finish before slow-job ({slow_finished})"
+        );
     }
 }
