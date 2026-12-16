@@ -121,7 +121,11 @@ async fn full_host_pool_means_capacity_not_transport() {
         post_offer::<_, DirectAnswerEnvelope>(&reqwest::Client::new(), &attempt(base), &envelope())
             .await
             .unwrap_err();
-    assert_eq!(DirectFailureReason::from_connect_error(&err).as_str(), "capacity", "{err}");
+    assert_eq!(
+        DirectFailureReason::from_connect_error(&err).as_str(),
+        "capacity",
+        "{err}"
+    );
 }
 
 #[tokio::test]

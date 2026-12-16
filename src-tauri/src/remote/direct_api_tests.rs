@@ -226,7 +226,9 @@ async fn fake_stun(
                 continue;
             }
             on_request();
-            let _ = socket.send_to(&binding_response(&request, mapped), from).await;
+            let _ = socket
+                .send_to(&binding_response(&request, mapped), from)
+                .await;
         }
     });
     (addr, task)
@@ -544,7 +546,9 @@ impl LiveHost {
             while let Ok((len, from)) = stun_socket.recv_from(&mut request).await {
                 let SocketAddr::V4(from) = from else { continue };
                 if len >= 20 {
-                    let _ = stun_socket.send_to(&binding_response(&request, from), from).await;
+                    let _ = stun_socket
+                        .send_to(&binding_response(&request, from), from)
+                        .await;
                 }
             }
         });
@@ -661,15 +665,18 @@ async fn ninth_concurrent_live_session_is_refused_with_reason_capacity() {
     let slots = DirectHostConfig::default().max_sessions;
     let mut live = Vec::with_capacity(slots);
     for session in 1..=slots {
-        let guard = host
-            .connect()
-            .await
-            .unwrap_or_else(|(reason, message)| panic!("live session {session}: {} {message}", reason.as_str()));
+        let guard = host.connect().await.unwrap_or_else(|(reason, message)| {
+            panic!("live session {session}: {} {message}", reason.as_str())
+        });
         live.push(guard);
     }
     assert_eq!(host.manager.permits.available_permits(), 0);
 
-    let (reason, message) = host.connect().await.err().expect("a 9th session is refused");
+    let (reason, message) = host
+        .connect()
+        .await
+        .err()
+        .expect("a 9th session is refused");
     assert_eq!(reason.as_str(), "capacity", "{message}");
     let (line, code) = host.cli_probe().await;
     assert_eq!(code, crate::cli::direct::EXIT_ROUTE_UNAVAILABLE, "{line}");
