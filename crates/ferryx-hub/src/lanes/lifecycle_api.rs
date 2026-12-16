@@ -861,7 +861,11 @@ mod tests {
         let (status, model) = call(&app, "POST", "/order", &body.to_string()).await;
         assert_eq!(status, StatusCode::OK, "{model}");
         assert_eq!(rows_in(&model, group), [win]);
-        assert_eq!(row_count(&pool).await, 1, "no ghost row for the group's machine");
+        assert_eq!(
+            row_count(&pool).await,
+            1,
+            "no ghost row for the group's machine"
+        );
     }
 
     /// A row already in a group section, dragged there again by a 2-part sortable id or a bare

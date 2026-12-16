@@ -1786,8 +1786,11 @@ mod tests {
         // A one-letter group is a group, not a drive.
         assert_eq!(identifier_path("sidebar-worktree:a:/code/pro"), "/code/pro");
         assert_eq!(
-            key_for_identifier("mach-air~ferryx", "sidebar-worktree:mach-air~ferryx:/code/pro")
-                .as_deref(),
+            key_for_identifier(
+                "mach-air~ferryx",
+                "sidebar-worktree:mach-air~ferryx:/code/pro"
+            )
+            .as_deref(),
             Some("p:mach-air~ferryx/code/pro")
         );
     }
@@ -1811,17 +1814,15 @@ mod tests {
             LifecycleOp::Activate,
         )
         .await;
-        let listing = [listed(
-            canonical,
-            section,
-            "/plain",
-            Some("w:ferryx/plain"),
-        )];
+        let listing = [listed(canonical, section, "/plain", Some("w:ferryx/plain"))];
         reconcile_identities(&pool, &listing)
             .await
             .expect("reconcile");
         let after = stored(&pool, canonical).await;
-        assert_eq!(after.revision, before.revision, "a no-op fill bumps nothing");
+        assert_eq!(
+            after.revision, before.revision,
+            "a no-op fill bumps nothing"
+        );
         assert_eq!(state_of(&after), state_of(&before));
         let marker = format!("{LEGACY_FILL_MARKER}{canonical}");
         let marked: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
@@ -1829,7 +1830,11 @@ mod tests {
             .fetch_optional(&pool)
             .await
             .expect("marker read");
-        assert_eq!(marked.as_deref(), Some("w:ferryx/plain"), "still filled once");
+        assert_eq!(
+            marked.as_deref(),
+            Some("w:ferryx/plain"),
+            "still filled once"
+        );
         let guarded = apply(
             &pool,
             canonical,
