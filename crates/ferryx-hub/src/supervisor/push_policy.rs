@@ -182,16 +182,13 @@ impl ChatReplyWatch {
         }
     }
 
-    /// The pending user turn `request_id` answers, else the thread's oldest.
+    /// The pending user turn `request_id` answers. A reply naming a `requestId` no pending turn
+    /// carries pairs with nothing, so it never pushes on another turn's behalf.
     fn take(&mut self, thread_id: &str, request_id: Option<&str>) -> Option<PendingTurn> {
         let turns = self.pending.get_mut(thread_id)?;
-        let index = request_id
-            .and_then(|id| {
-                turns
-                    .iter()
-                    .position(|turn| turn.request_id.as_deref() == Some(id))
-            })
-            .unwrap_or(0);
+        let index = turns
+            .iter()
+            .position(|turn| turn.request_id.as_deref() == request_id)?;
         let taken = turns.remove(index);
         if turns.is_empty() {
             self.pending.remove(thread_id);
@@ -968,6 +965,33 @@ mod tests {
             watch.observe(&chat_event("turn_assistant", "thr-123", None), t0, false),
             None,
             "the same user turn never pushes twice"
+        );
+    }
+
+    #[test]
+    fn a_reply_with_an_unknown_request_id_pushes_nothing_and_spends_no_turn() {
+        let mut watch = ChatReplyWatch::for_machine("mach-holder");
+        let t0 = Instant::now();
+        let device = crate::supervisor_chat::ops::device_origin("dev-1");
+        watch.observe(&chat_turn("turn_user", "r-phone", &device), t0, false);
+        assert_eq!(
+            watch.observe(
+                &chat_turn("turn_assistant", "r-unknown", "mach-holder"),
+                t0,
+                false
+            ),
+            None,
+            "a reply is never paired with a turn it does not answer"
+        );
+        assert!(
+            watch
+                .observe(
+                    &chat_turn("turn_assistant", "r-phone", "mach-holder"),
+                    t0,
+                    false
+                )
+                .is_some(),
+            "the phone's turn is still pending for its own reply"
         );
     }
 
