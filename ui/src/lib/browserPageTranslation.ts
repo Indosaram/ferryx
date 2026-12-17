@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-import { createTranslatorCore, type TranslatorCore } from "../mail/common/translate/translator_core";
+import { createTranslatorCore, type PairTranslator, type TranslatorCore } from "../mail/common/translate/translator_core";
 
 export type PageTranslationRequest =
   | { readonly op: "detect" }
@@ -12,6 +12,7 @@ export type PageTranslationRequest =
 export type PageTranslationUnavailableReason =
   | "engine" // this tab's engine exposes no on-device Translator API
   | "pair" // the engine has no model for this language pair
+  | "model" // the engine offered a model download for the pair but could not create the translator
   | "unknown-source" // the page language could not be detected
   | "same-language";
 
@@ -27,7 +28,14 @@ export type PageTranslationSnapshot =
   | { readonly phase: "downloading"; readonly sourceLang: string; readonly targetLang: string; readonly progress: number | null }
   | { readonly phase: "translating"; readonly sourceLang: string; readonly targetLang: string; readonly done: number; readonly total: number }
   | { readonly phase: "translated"; readonly sourceLang: string; readonly targetLang: string; readonly total: number }
-  | { readonly phase: "failed"; readonly sourceLang: string | null; readonly message: string };
+  | {
+      readonly phase: "failed";
+      readonly sourceLang: string | null;
+      /** Part of the page is already translated, so "show original" has something to restore. */
+      readonly restorable: boolean;
+      /** The engine's own words, for diagnostics only; the bar never shows them as its text. */
+      readonly message: string;
+    };
 
 /**
  * Self-contained: serialized into the page together with `createTranslatorCore` and run in the
@@ -44,6 +52,8 @@ export function pageTranslationRuntime(freshCore: TranslatorCore, request: PageT
     sourceLang: string | null;
     entries: Map<Text, Entry>;
     generation: number;
+    /** Pairs whose translator the engine could not create in this document: never asked again. */
+    unobtainable: Set<string>;
   };
   const KEY = "__ferryxPageTranslation";
   const SKIP =
@@ -52,7 +62,14 @@ export function pageTranslationRuntime(freshCore: TranslatorCore, request: PageT
   const host = globalThis as unknown as Record<string, State | undefined>;
   let state = host[KEY];
   if (!state) {
-    state = { core: freshCore, snapshot: { phase: "idle", sourceLang: null }, sourceLang: null, entries: new Map(), generation: 0 };
+    state = {
+      core: freshCore,
+      snapshot: { phase: "idle", sourceLang: null },
+      sourceLang: null,
+      entries: new Map(),
+      generation: 0,
+      unobtainable: new Set(),
+    };
     Object.defineProperty(host, KEY, { value: state, enumerable: false, configurable: true });
   }
   const s = state;
@@ -90,6 +107,13 @@ export function pageTranslationRuntime(freshCore: TranslatorCore, request: PageT
   };
 
   const translatePage = async (generation: number, sourceLang: string, targetLang: string) => {
+    const pair = `${sourceLang}->${targetLang}`;
+    // A pair the engine already failed to create is answered without asking it again, so a
+    // retry starts no second model download.
+    if (s.unobtainable.has(pair)) {
+      s.snapshot = { phase: "unavailable", reason: "model", sourceLang, targetLang };
+      return;
+    }
     const availability = await s.core.availability(sourceLang, targetLang);
     if (generation !== s.generation) return;
     if (availability === "unavailable") {
@@ -97,11 +121,21 @@ export function pageTranslationRuntime(freshCore: TranslatorCore, request: PageT
       return;
     }
     if (availability !== "available") s.snapshot = { phase: "downloading", sourceLang, targetLang, progress: null };
-    const translator = await s.core.pairTranslator(sourceLang, targetLang, (fraction) => {
-      if (generation === s.generation && s.snapshot.phase === "downloading") {
-        s.snapshot = { phase: "downloading", sourceLang, targetLang, progress: fraction };
-      }
-    });
+    let translator: PairTranslator;
+    try {
+      translator = await s.core.pairTranslator(sourceLang, targetLang, (fraction) => {
+        if (generation === s.generation && s.snapshot.phase === "downloading") {
+          s.snapshot = { phase: "downloading", sourceLang, targetLang, progress: fraction };
+        }
+      });
+    } catch {
+      // The engine reported the pair as downloadable but could not create its translator (an
+      // engine build without the on-device translation component, a failed model download):
+      // the pair is unavailable here, a typed state rather than the engine's own message.
+      s.unobtainable.add(pair);
+      if (generation === s.generation) s.snapshot = { phase: "unavailable", reason: "model", sourceLang, targetLang };
+      return;
+    }
     const nodes = textNodes();
     let done = 0;
     for (const node of nodes) {
@@ -122,7 +156,12 @@ export function pageTranslationRuntime(freshCore: TranslatorCore, request: PageT
 
   const fail = (generation: number) => (error: unknown) => {
     if (generation !== s.generation) return;
-    s.snapshot = { phase: "failed", sourceLang: s.sourceLang, message: error instanceof Error ? error.message : String(error) };
+    s.snapshot = {
+      phase: "failed",
+      sourceLang: s.sourceLang,
+      restorable: s.entries.size > 0,
+      message: error instanceof Error ? error.message : String(error),
+    };
   };
 
   switch (request.op) {

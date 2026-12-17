@@ -20,6 +20,7 @@ export const PAGE_TRANSLATION_POLL_MS = 400;
 const UNAVAILABLE: Record<PageTranslationUnavailableReason, string> = {
   engine: "On-device translation isn't available in this tab's engine.",
   pair: "On-device translation doesn't support this language pair.",
+  model: "This engine couldn't get the on-device model for this language pair.",
   "unknown-source": "Couldn't detect this page's language.",
   "same-language": "This page is already in that language.",
 };
@@ -49,7 +50,9 @@ function statusText(snapshot: PageTranslationSnapshot | null): string {
     case "translated":
       return `Translated from ${languageName(snapshot.sourceLang)} to ${languageName(snapshot.targetLang)}.`;
     case "failed":
-      return `Translation failed: ${snapshot.message}`;
+      return snapshot.restorable
+        ? "Translation stopped before the whole page was translated."
+        : "Translation failed.";
   }
 }
 
@@ -108,7 +111,11 @@ export function BrowserTranslateBar({ browserId, url, onClose }: { browserId: st
     saveTranslationTargetLang(next);
   };
 
-  const showsTranslation = snapshot?.phase === "translated" || snapshot?.phase === "translating" || snapshot?.phase === "downloading";
+  const showsTranslation =
+    snapshot?.phase === "translated" ||
+    snapshot?.phase === "translating" ||
+    snapshot?.phase === "downloading" ||
+    (snapshot?.phase === "failed" && snapshot.restorable);
   const canTranslate = snapshot !== null && snapshot.phase !== "detecting" && !(snapshot.phase === "unavailable" && snapshot.reason === "engine");
   const progress = snapshot?.phase === "downloading" ? snapshot.progress : null;
 
@@ -122,7 +129,12 @@ export function BrowserTranslateBar({ browserId, url, onClose }: { browserId: st
       className="flex items-center gap-2 border-b border-border bg-popover px-3 py-1.5 text-xs"
     >
       <Languages className="size-3.5 shrink-0" aria-hidden="true" />
-      <span role="status" className="min-w-0 flex-1 truncate" data-testid="browser-translate-status">
+      <span
+        role="status"
+        className="min-w-0 flex-1 truncate"
+        data-testid="browser-translate-status"
+        title={snapshot?.phase === "failed" ? snapshot.message : undefined}
+      >
         {errorCode ? `Translation failed: ${errorCode}` : statusText(snapshot)}
       </span>
       {snapshot?.phase === "downloading" ? (

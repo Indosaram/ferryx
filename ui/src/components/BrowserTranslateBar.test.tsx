@@ -122,6 +122,38 @@ describe("BrowserTranslateBar", () => {
     expect(ops()).toEqual(["detect", "translate", "status", "status"]);
   });
 
+  it("shows the typed model state, not the engine's message, when the pair's translator cannot be created", async () => {
+    answer({
+      detect: [{ phase: "idle", sourceLang: "de" }],
+      translate: [{ phase: "unavailable", reason: "model", sourceLang: "de", targetLang: "en" }],
+    });
+    await renderBar();
+
+    fireEvent.click(screen.getByRole("button", { name: "Translate" }));
+    await act(async () => {});
+
+    expect(screen.getByTestId("browser-translate-bar")).toHaveAttribute("data-reason", "model");
+    expect(screen.getByTestId("browser-translate-status")).not.toHaveTextContent("Unable to create translator");
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("offers the original page again when a translation stops partway", async () => {
+    answer({
+      detect: [{ phase: "idle", sourceLang: "de" }],
+      translate: [{ phase: "failed", sourceLang: "de", restorable: true, message: "engine detail" }],
+      restore: [{ phase: "idle", sourceLang: "de" }],
+    });
+    await renderBar();
+
+    fireEvent.click(screen.getByRole("button", { name: "Translate" }));
+    await act(async () => {});
+    expect(screen.getByTestId("browser-translate-status")).not.toHaveTextContent("engine detail");
+    fireEvent.click(screen.getByRole("button", { name: "Show original" }));
+    await act(async () => {});
+
+    expect(ops()).toEqual(["detect", "translate", "restore"]);
+  });
+
   it("closes from its close button", async () => {
     answer({ detect: [{ phase: "idle", sourceLang: "de" }] });
     const { onClose } = await renderBar();

@@ -8,19 +8,22 @@ type FakeEngine = {
   availability: string;
   detected: string;
   monitors: EventTarget[];
+  creates: number;
   release: () => void;
 };
 
-function installEngine(availability: string, detected = "de"): FakeEngine {
+function installEngine(availability: string, detected = "de", createError?: string): FakeEngine {
   let release = () => {};
   const ready = new Promise<void>((resolve) => {
     release = resolve;
   });
-  const engine: FakeEngine = { availability, detected, monitors: [], release };
+  const engine: FakeEngine = { availability, detected, monitors: [], creates: 0, release };
   if (availability === "available") engine.release();
   vi.stubGlobal("Translator", {
     availability: async () => engine.availability,
     create: async (opts: { targetLanguage: string; monitor?: (m: EventTarget) => void }) => {
+      engine.creates += 1;
+      if (createError) throw new DOMException(createError, "NotSupportedError");
       const monitor = new EventTarget();
       engine.monitors.push(monitor);
       opts.monitor?.(monitor);
@@ -123,6 +126,22 @@ describe("page translation content script", () => {
     engine.release();
     await settle("translated");
     expect(document.getElementById("title")?.textContent).toBe("KO:Guten Tag");
+  });
+
+  it("answers a downloadable pair the engine cannot create with the typed model state, and never asks again", async () => {
+    const engine = installEngine("downloadable", "de", "Unable to create translator for the given source and target language.");
+    runInPage({ op: "detect" });
+    await settle("idle");
+
+    runInPage({ op: "translate", targetLang: "en" });
+    expect(await settle("unavailable")).toEqual({ phase: "unavailable", reason: "model", sourceLang: "de", targetLang: "en" });
+    expect(engine.creates).toBe(1);
+
+    runInPage({ op: "translate", targetLang: "en" });
+    expect(await settle("unavailable")).toEqual({ phase: "unavailable", reason: "model", sourceLang: "de", targetLang: "en" });
+    expect(engine.creates).toBe(1);
+    expect(document.getElementById("title")?.textContent).toBe("Guten Tag");
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it("says the engine cannot translate when the tab has no on-device Translator API", () => {

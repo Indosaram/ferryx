@@ -6,11 +6,15 @@
 //! engine, and that choice is kept per site so the next tab for it opens there directly.
 //!
 //! Detection: at open, an engine tab gets a page-world probe ([`MEDIA_PROBE_SCRIPT`]) and the
-//! [`MEDIA_FALLBACK_BINDING`] it reports through. It reports `decode` when a media element (or
-//! its last `<source>`) fails with a decode or unsupported-source error, and `drm` when
-//! `navigator.requestMediaKeySystemAccess` is refused. The engine forwards only that binding's
-//! calls. A page can call the binding itself; all it gets is the offer, which the user answers.
-//! An engine that predates forwarded events gets no probe and so never shows the offer.
+//! [`MEDIA_FALLBACK_BINDING`] it reports through. It reports `decode` when a media element fails
+//! with `MEDIA_ERR_DECODE` (3) or `MEDIA_ERR_SRC_NOT_SUPPORTED` (4, what an H.264/AAC source
+//! gives this build), or when its last `<source>` fails, and `drm` when
+//! `navigator.requestMediaKeySystemAccess` is refused. The probe is armed only after the engine
+//! reports the tab, by which time a tab's first page may already have failed its media, so on
+//! install it also checks the media elements already in the document. The engine forwards only
+//! that binding's calls. A page can call the binding itself; all it gets is the offer, which the
+//! user answers. An engine that predates forwarded events gets no probe and so never shows the
+//! offer.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -66,15 +70,24 @@ pub const MEDIA_PROBE_SCRIPT: &str = r#"(() => {
     const code = media.error && media.error.code;
     return code === 3 || code === 4 || media.networkState === 3;
   };
+  // Sources are tried in order and the first playable one ends the search, so an error on the
+  // last <source> means none of them could play.
+  const lastSource = (source, media) => {
+    const sources = media.querySelectorAll(':scope > source');
+    return sources[sources.length - 1] === source;
+  };
   document.addEventListener('error', (event) => {
     const target = event.target;
     if (target instanceof HTMLMediaElement) {
       if (failed(target)) report('decode');
     } else if (target instanceof HTMLSourceElement && target.parentElement instanceof HTMLMediaElement) {
-      const media = target.parentElement;
-      setTimeout(() => { if (failed(media)) report('decode'); }, 0);
+      if (lastSource(target, target.parentElement) || failed(target.parentElement)) report('decode');
     }
   }, true);
+  // Media that failed before the probe was installed (a tab's first page loads while it is armed).
+  for (const media of document.querySelectorAll('video, audio')) {
+    if (failed(media)) { report('decode'); break; }
+  }
   const request = navigator.requestMediaKeySystemAccess;
   if (typeof request === 'function') {
     navigator.requestMediaKeySystemAccess = function (...args) {
