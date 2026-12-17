@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::daemon::protocol::{DaemonResponse, StructuredChatRoute};
-use crate::ipc::structured_chat::StructuredChatRequest;
+use crate::structured_chat::StructuredChatRequest;
 use crate::paired_host::client::{ClientError, RequestOptions, VAULT_SYNC_REQUEST_TIMEOUT};
 use crate::paired_host::inventory::{GrantScope, HostView};
 use crate::paired_host::secure_http::HttpResponse;

@@ -16,7 +16,6 @@
 
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::daemon::protocol::{DaemonRequest, DaemonResponse, StructuredChatRoute};
@@ -25,21 +24,8 @@ use crate::structured_chat::store::StructuredChatStore;
 use crate::structured_chat::{
     ApprovalBody, CompactBody, CreateSessionBody, EditMessageBody, ExtensionUiResponseBody,
     ForkBody, ModelPreferencesBody, NavigateTreeBody, RenameSessionBody, RollbackBody,
-    SessionSettings, SteerBody, StructuredChatError, TurnBody,
+    SessionSettings, SteerBody, StructuredChatError, StructuredChatRequest, TurnBody,
 };
-
-/// One structured-chat operation, mirroring the HTTP route table.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StructuredChatRequest {
-    /// One of the ops [`cmd_structured_chat`] matches; a paired pane's open is `openForPane`.
-    pub op: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    /// The route's body, when the op takes one. `after`/`turns` ride in the body object too.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body: Option<Value>,
-}
 
 async fn store() -> Result<&'static Arc<StructuredChatStore>, StructuredChatError> {
     // Both surfaces share one store per process; the gateway opens it on its first route and

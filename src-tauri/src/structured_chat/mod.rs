@@ -57,8 +57,8 @@ pub use types::{
     EditMessageBody, ExtensionUiResponseBody, FileChangeEntry, ForkBody, ForkResult, MediaBlob,
     ModelInfo, ModelPreferencesBody, NavigateTreeBody, PartKind, PermissionMode, QueueDeliveryMode,
     RenameSessionBody, RollbackBody, SessionSettings, SessionState, SessionStats, SessionSummary,
-    SessionTree, SessionTreeNode, SlashCommandItem, SteerBody, StructuredChatError, StructuredPart,
-    ToolCallStatus, TurnBody,
+    SessionTree, SessionTreeNode, SlashCommandItem, SteerBody, StructuredChatError,
+    StructuredChatRequest, StructuredPart, ToolCallStatus, TurnBody,
 };
 
 /// A provider-emitted part before the store stamps the envelope fields.

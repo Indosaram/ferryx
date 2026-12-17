@@ -2339,7 +2339,7 @@ pub enum DaemonRequest {
     #[serde(rename_all = "camelCase")]
     StructuredChatForward {
         route: StructuredChatRoute,
-        request: crate::ipc::structured_chat::StructuredChatRequest,
+        request: crate::structured_chat::StructuredChatRequest,
     },
     /// The agent guard rules in effect. Gated by [`AGENT_GUARD_V1`].
     #[serde(rename_all = "camelCase")]
@@ -5312,13 +5312,13 @@ mod tests {
 
     #[test]
     fn a_structured_chat_forward_request_and_reply_round_trip_on_the_daemon_wire() {
-        let open: crate::ipc::structured_chat::StructuredChatRequest =
+        let open: crate::structured_chat::StructuredChatRequest =
             serde_json::from_value(serde_json::json!({
                 "op": "openForPane",
                 "body": { "provider": "codex" },
             }))
             .unwrap();
-        let turn: crate::ipc::structured_chat::StructuredChatRequest =
+        let turn: crate::structured_chat::StructuredChatRequest =
             serde_json::from_value(serde_json::json!({
                 "op": "turn",
                 "sessionId": "sc-1",
