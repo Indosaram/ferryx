@@ -1060,6 +1060,77 @@ mod tests {
         assert_eq!(backend.attaches(), 0);
     }
 
+    /// The DERP regression, end to end: many background sessions publishing at high frequency
+    /// must not starve the active pane's screen reads. Before the hub-mirror read, every one
+    /// of those polls was an attach + replay over the shared link; a busy resume answered with
+    /// a full attach each time, which is the storm that head-of-line blocked the active pane's
+    /// first frame on a narrow link. With 20 busy sessions plus the active one, hub-owned
+    /// reads must (a) never attach, (b) never build a replay mirror and (c) never count a
+    /// discontinuity, however much output the background sessions push.
+    #[tokio::test]
+    async fn busy_background_sessions_never_storm_the_active_panes_screen_reads() {
+        const BACKGROUND: usize = 20;
+        let hub = std::sync::Arc::new(TerminalOutputHub::default());
+        let mut backends = Vec::new();
+        for index in 0..BACKGROUND {
+            let id = format!("background-{index}");
+            hub.register_session(&id);
+            let backend = HubOwnedBackend::new(80, 24);
+            backend.hub.register_session(&id);
+            backends.push((id, backend));
+        }
+        let active = HubOwnedBackend::new(80, 24);
+        active.hub.register_session(SESSION);
+        let cache = ReferenceScreenCache::new();
+        let discontinuous_before =
+            crate::daemon::perf_counters::counter_value(Counter::ScreenDiscontinuous);
+        let full_before = crate::daemon::perf_counters::counter_value(Counter::ScreenFull);
+
+        // 50 rounds: every background session publishes, then the active pane is read.
+        for round in 0..50 {
+            for (id, _) in &backends {
+                hub.publish(id, format!("bg {id} round {round}\\r\\n").into_bytes())
+                    .expect("published");
+            }
+            active
+                .hub
+                .publish(
+                    SESSION,
+                    format!("active round {round}\\r\\n> ").into_bytes(),
+                )
+                .expect("published");
+            let snapshot = cache.read(&active, SESSION).await.expect("active read");
+            assert!(
+                snapshot.text.contains("active round"),
+                "the active pane's read was starved by background output: {:?}",
+                snapshot.text
+            );
+        }
+
+        let background_attaches: usize = backends.iter().map(|(_, b)| b.attaches()).sum();
+        assert_eq!(
+            background_attaches, 0,
+            "a background hub-owned session was attached"
+        );
+        assert_eq!(active.attaches(), 0, "the active session was attached");
+        assert_eq!(
+            cache.mirrors_built(),
+            0,
+            "a hub-owned read replayed history into a private mirror"
+        );
+        assert_eq!(
+            crate::daemon::perf_counters::counter_value(Counter::ScreenDiscontinuous)
+                - discontinuous_before,
+            0,
+            "screen_discontinuous stormed under background output"
+        );
+        assert_eq!(
+            crate::daemon::perf_counters::counter_value(Counter::ScreenFull) - full_before,
+            0,
+            "a full snapshot stormed under background output"
+        );
+    }
+
     /// A hub-owned describe whose mirror is unavailable falls back to the attach/replay path
     /// and counts it, so the regression is visible instead of silent.
     #[tokio::test]
