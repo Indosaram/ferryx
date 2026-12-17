@@ -1243,6 +1243,73 @@ fn loopback_udp_refused(port: u16, wait: Duration) -> bool {
     )
 }
 
+/// Requested loopback UDP socket buffer size ladder (4 MiB down to 1 MiB) so keyframe bursts
+/// do not overflow small OS defaults (~768 KiB on macOS) during brief Relay TCP stalls.
+const LOOPBACK_UDP_BUFFER_CANDIDATES: [usize; 3] = [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024];
+/// Bounded outbound TCP control queue between host loopback TCP and the WebSocket writer.
+const WS_TCP_OUTBOUND_QUEUE: usize = 64;
+/// Bounded outbound UDP media queue (~2048 datagrams ≈ 2.4 MiB at 1.2 KiB MTU) decoupling
+/// loopback `udp.recv()` from Relay TCP backpressure without unbounded latency growth.
+const WS_UDP_OUTBOUND_QUEUE: usize = 2048;
+/// Upper bound on already-queued WebSocket frames coalesced via `feed()` before `flush()`.
+const WS_FLUSH_BATCH_LIMIT: usize = 64;
+
+fn configure_loopback_udp_buffers(socket: &tokio::net::UdpSocket) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = socket.as_raw_fd();
+        for opt in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+            for size in LOOPBACK_UDP_BUFFER_CANDIDATES {
+                let value = size as libc::c_int;
+                // SAFETY: `fd` is borrowed for this call and `value` is a valid c_int.
+                let rc = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        opt,
+                        (&value as *const libc::c_int).cast(),
+                        std::mem::size_of_val(&value) as libc::socklen_t,
+                    )
+                };
+                if rc == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            setsockopt, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF,
+        };
+        let sock = socket.as_raw_socket();
+        for opt in [SO_RCVBUF, SO_SNDBUF] {
+            for size in LOOPBACK_UDP_BUFFER_CANDIDATES {
+                let value = size as i32;
+                // SAFETY: `sock` is borrowed for this call and `value` is a valid i32.
+                let rc = unsafe {
+                    setsockopt(
+                        sock as _,
+                        SOL_SOCKET,
+                        opt,
+                        (&value as *const i32).cast(),
+                        std::mem::size_of_val(&value) as _,
+                    )
+                };
+                if rc == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = socket;
+    }
+}
+
 async fn bridge(
     socket: WebSocket,
     tcp_addr: SocketAddr,
@@ -1252,6 +1319,7 @@ async fn bridge(
     let tcp = tokio::net::TcpStream::connect(tcp_addr).await?;
     tcp.set_nodelay(true)?;
     let udp = tokio::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
+    configure_loopback_udp_buffers(&udp);
     udp.connect(udp_addr).await?;
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
     let (mut ws_tx, mut ws_rx) = socket.split();
@@ -1263,57 +1331,141 @@ async fn bridge(
         }
         None => (None, None, None),
     };
-    let mut tcp_buf = vec![0_u8; MAX_TCP_CHUNK];
-    let mut udp_buf = vec![0_u8; 64 * 1024];
-    let mut dgram_open = dgram_rx.is_some();
-    loop {
-        tokio::select! {
-            incoming = next_datagram(&mut dgram_rx), if dgram_open => match incoming {
-                Some(payload) => {
-                    udp.send(&payload).await?;
-                }
-                // The mux was cleared (the QUIC reader ended); WebSocket frames still work.
-                None => dgram_open = false,
-            },
-            message = ws_rx.next() => match message {
-                Some(Ok(Message::Binary(data))) => match decode_stream_frame(&data) {
-                    Some((StreamChannel::Tcp, payload)) => tcp_write.write_all(payload).await?,
-                    Some((StreamChannel::Udp, payload)) => {
-                        udp.send(payload).await?;
+    let (tcp_out_tx, mut tcp_out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(WS_TCP_OUTBOUND_QUEUE);
+    let (udp_out_tx, mut udp_out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(WS_UDP_OUTBOUND_QUEUE);
+
+    let inbound = async {
+        let mut dgram_open = dgram_rx.is_some();
+        loop {
+            tokio::select! {
+                incoming = next_datagram(&mut dgram_rx), if dgram_open => match incoming {
+                    Some(payload) => {
+                        udp.send(&payload).await?;
                     }
-                    None => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "invalid remote desktop stream frame",
-                        ))
-                    }
+                    // The mux was cleared (the QUIC reader ended); WebSocket frames still work.
+                    None => dgram_open = false,
                 },
-                Some(Ok(Message::Close(_))) | None => return Ok(()),
-                Some(Ok(_)) => {}
-                Some(Err(error)) => return Err(std::io::Error::other(error)),
-            },
-            read = tcp_read.read(&mut tcp_buf) => {
-                let n = read?;
-                if n == 0 {
-                    let _ = ws_tx.send(Message::Close(None)).await;
-                    return Ok(());
-                }
-                let frame = encode_stream_frame(StreamChannel::Tcp, &tcp_buf[..n]);
-                ws_tx.send(Message::Binary(frame.into())).await.map_err(std::io::Error::other)?;
-            }
-            received = udp.recv(&mut udp_buf) => {
-                let n = received?;
-                if let Some((connection, channel_id)) = &dgram_send {
-                    if send_datagram_checked(connection, *channel_id, &udp_buf[..n])
-                        == DatagramSendOutcome::Sent
-                    {
-                        continue;
-                    }
-                }
-                let frame = encode_stream_frame(StreamChannel::Udp, &udp_buf[..n]);
-                ws_tx.send(Message::Binary(frame.into())).await.map_err(std::io::Error::other)?;
+                message = ws_rx.next() => match message {
+                    Some(Ok(Message::Binary(data))) => match decode_stream_frame(&data) {
+                        Some((StreamChannel::Tcp, payload)) => tcp_write.write_all(payload).await?,
+                        Some((StreamChannel::Udp, payload)) => {
+                            udp.send(payload).await?;
+                        }
+                        None => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "invalid remote desktop stream frame",
+                            ))
+                        }
+                    },
+                    Some(Ok(Message::Close(_))) | None => return Ok::<(), std::io::Error>(()),
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => return Err(std::io::Error::other(error)),
+                },
             }
         }
+    };
+
+    let host_tcp = async move {
+        let mut tcp_buf = vec![0_u8; MAX_TCP_CHUNK];
+        loop {
+            let n = tcp_read.read(&mut tcp_buf).await?;
+            if n == 0 {
+                drop(tcp_out_tx);
+                return Ok::<(), std::io::Error>(());
+            }
+            let frame = encode_stream_frame(StreamChannel::Tcp, &tcp_buf[..n]);
+            if tcp_out_tx.send(frame).await.is_err() {
+                return Ok(());
+            }
+        }
+    };
+
+    let host_udp = async {
+        let mut udp_buf = vec![0_u8; 64 * 1024];
+        let mut dropped_media_frames: u64 = 0;
+        loop {
+            let n = udp.recv(&mut udp_buf).await?;
+            if let Some((connection, channel_id)) = &dgram_send {
+                if send_datagram_checked(connection, *channel_id, &udp_buf[..n])
+                    == DatagramSendOutcome::Sent
+                {
+                    continue;
+                }
+            }
+            let frame = encode_stream_frame(StreamChannel::Udp, &udp_buf[..n]);
+            match udp_out_tx.try_send(frame) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    dropped_media_frames = dropped_media_frames.saturating_add(1);
+                    if dropped_media_frames == 1 || dropped_media_frames % 256 == 0 {
+                        tracing::debug!(
+                            dropped_media_frames,
+                            "remote desktop outbound UDP queue full; dropping datagram"
+                        );
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    return Ok::<(), std::io::Error>(());
+                }
+            }
+        }
+    };
+
+    let ws_writer = async {
+        loop {
+            let first = tokio::select! {
+                biased;
+                tcp_frame = tcp_out_rx.recv() => match tcp_frame {
+                    Some(frame) => frame,
+                    None => {
+                        let _ = ws_tx.send(Message::Close(None)).await;
+                        return Ok::<(), std::io::Error>(());
+                    }
+                },
+                udp_frame = udp_out_rx.recv() => match udp_frame {
+                    Some(frame) => frame,
+                    None => return Ok(()),
+                },
+            };
+            ws_tx
+                .feed(Message::Binary(first.into()))
+                .await
+                .map_err(std::io::Error::other)?;
+            let mut tcp_eof = false;
+            for _ in 1..WS_FLUSH_BATCH_LIMIT {
+                let next = match tcp_out_rx.try_recv() {
+                    Ok(frame) => Some(frame),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        tcp_eof = true;
+                        None
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                        udp_out_rx.try_recv().ok()
+                    }
+                };
+                let Some(frame) = next else {
+                    break;
+                };
+                ws_tx
+                    .feed(Message::Binary(frame.into()))
+                    .await
+                    .map_err(std::io::Error::other)?;
+            }
+            ws_tx.flush().await.map_err(std::io::Error::other)?;
+            if tcp_eof {
+                let _ = ws_tx.send(Message::Close(None)).await;
+                return Ok(());
+            }
+        }
+    };
+
+    let outbound = async { tokio::try_join!(host_tcp, ws_writer).map(|((), ())| ()) };
+
+    tokio::select! {
+        result = inbound => result,
+        result = outbound => result,
+        result = host_udp => result,
     }
 }
 
@@ -2309,6 +2461,107 @@ mod tests {
             })
             .await
             .expect("test bounded");
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn ws_bridge_decouples_udp_burst_and_flushes_tcp_before_close() {
+            tokio::time::timeout(BOUND, async {
+                let gw = gateway().await;
+                let tcp = TcpStream::connect(gw.addr).await.expect("dial gateway");
+                let (mut ws, _response) = upgrade(tcp, gw.addr, Some(gw.token.as_str()), false)
+                    .await
+                    .expect("upgrade");
+                let (mut host_tcp, _) = gw.host_tcp.accept().await.expect("bridge dials host");
+
+                // Learn the bridge's loopback UDP peer via a single client datagram.
+                ws.send(WsMessage::Binary(
+                    encode_stream_frame(StreamChannel::Udp, b"hello").into(),
+                ))
+                .await
+                .expect("ws send");
+                let mut buf = [0_u8; 64];
+                let (n, bridge_udp) = gw.host_udp.recv_from(&mut buf).await.expect("host udp");
+                assert_eq!(&buf[..n], b"hello");
+
+                // 1) A burst of 128 loopback UDP datagrams is forwarded cleanly with zero loss.
+                let burst_count = 128_u32;
+                for seq in 0..burst_count {
+                    gw.host_udp
+                        .send_to(&seq.to_be_bytes(), bridge_udp)
+                        .await
+                        .expect("host udp burst");
+                }
+                let mut udp_received = 0_u32;
+                while udp_received < burst_count {
+                    match ws.next().await.expect("open").expect("ws frame") {
+                        WsMessage::Binary(data) => match decode_stream_frame(&data) {
+                            Some((StreamChannel::Udp, payload)) => {
+                                assert_eq!(payload, udp_received.to_be_bytes());
+                                udp_received += 1;
+                            }
+                            other => panic!("unexpected frame during UDP burst: {other:?}"),
+                        },
+                        other => panic!("unexpected ws message: {other:?}"),
+                    }
+                }
+                assert_eq!(udp_received, burst_count);
+
+                // 2) Queue another UDP burst alongside TCP control data and host TCP EOF:
+                // TCP control data must flush cleanly and emit a WebSocket Close frame.
+                for seq in 0..64_u32 {
+                    gw.host_udp
+                        .send_to(&seq.to_be_bytes(), bridge_udp)
+                        .await
+                        .expect("host udp second burst");
+                }
+                host_tcp
+                    .write_all(b"ctrl-ok")
+                    .await
+                    .expect("host tcp write");
+                host_tcp.shutdown().await.expect("host tcp eof");
+                drop(host_tcp);
+
+                let mut tcp_received = Vec::new();
+                let mut saw_close = false;
+                while let Some(item) = ws.next().await {
+                    match item.expect("ws frame") {
+                        WsMessage::Binary(data) => match decode_stream_frame(&data) {
+                            Some((StreamChannel::Tcp, payload)) => {
+                                tcp_received.extend_from_slice(payload);
+                            }
+                            Some((StreamChannel::Udp, payload)) => {
+                                assert_eq!(payload.len(), 4);
+                            }
+                            None => panic!("invalid stream frame"),
+                        },
+                        WsMessage::Close(_) => {
+                            saw_close = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(tcp_received, b"ctrl-ok");
+                assert!(
+                    saw_close,
+                    "host TCP EOF should emit a WebSocket Close frame"
+                );
+            })
+            .await
+            .expect("test bounded");
+        }
+
+        #[tokio::test]
+        async fn loopback_udp_buffer_configuration_leaves_socket_usable() {
+            let udp = tokio::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .expect("bind");
+            configure_loopback_udp_buffers(&udp);
+            let addr = udp.local_addr().expect("local addr");
+            udp.send_to(b"ok", addr).await.expect("send");
+            let mut buf = [0_u8; 8];
+            let (n, _) = udp.recv_from(&mut buf).await.expect("recv");
+            assert_eq!(&buf[..n], b"ok");
         }
     }
 }

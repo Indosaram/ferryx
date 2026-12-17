@@ -6,6 +6,16 @@ const LOSS_THRESHOLD: f64 = 0.05;
 const DELAY_GRADIENT_OVERUSE_MS_PER_S: f64 = 10.0;
 /// Delay growing faster than this blocks increases without forcing a decrease.
 const DELAY_GRADIENT_HOLD_MS_PER_S: f64 = 2.0;
+/// Relay TCP/TLS tunnels see routine pacing jitter; require a stronger slope before
+/// treating delay growth as congestion or holding recovery.
+const RELAY_DELAY_GRADIENT_OVERUSE_MS_PER_S: f64 = 15.0;
+const RELAY_DELAY_GRADIENT_HOLD_MS_PER_S: f64 = 5.0;
+/// On a relayed TCP/TLS tunnel, delay-only overuse must persist this long before
+/// cutting bitrate, so brief TCP/VPN stalls do not slash quality on 0% loss.
+const RELAY_DELAY_OVERUSE_SUSTAIN: Duration = Duration::from_millis(600);
+/// Below this fraction of the target bitrate with no packet loss, the encoder is
+/// app-limited (quiet desktop) rather than saturating the path.
+const APP_LIMITED_RECEIVE_RATIO: f64 = 0.5;
 /// Multiplicative fast decrease applied to the current target.
 const REDUCTION_FACTOR: f64 = 0.75;
 /// Under overuse the target never exceeds this fraction of the measured receive rate.
@@ -16,8 +26,10 @@ const RECEIVE_RATE_DECREASE_FACTOR: f64 = 0.85;
 const MAX_SINGLE_DECREASE: f64 = 0.5;
 /// The last-known-good ceiling sits this far below the rate that congested.
 const LAST_KNOWN_GOOD_FACTOR: f64 = 0.9;
-/// Additive-ish recovery: ~5% per second of uncongested signals.
+/// Additive-ish recovery: ~5% per second of uncongested signals on direct paths.
 const RECOVERY_FACTOR: f64 = 1.05;
+/// Relayed recovery climbs slightly faster once transient tunnel jitter clears.
+const RELAY_RECOVERY_FACTOR: f64 = 1.10;
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(1);
 /// A previously congested rate is only a temporary ceiling. Probe beyond it
 /// after ten seconds of continuously clean signals, still receive-rate bounded.
@@ -28,25 +40,45 @@ const RECEIVE_RATE_INCREASE_HEADROOM: f64 = 1.5;
 /// through a multi-second loss window is not punished repeatedly.
 const DECREASE_HOLD: Duration = Duration::from_secs(1);
 
-fn overused(loss_ratio: f64, delay_gradient_ms_per_s: f64) -> bool {
-    loss_ratio > LOSS_THRESHOLD || delay_gradient_ms_per_s > DELAY_GRADIENT_OVERUSE_MS_PER_S
+/// Transport profile guiding ABR sensitivity to TCP relay jitter and app-limited idle traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AbrProfile {
+    #[default]
+    Direct,
+    Relay,
 }
 
 /// Adaptive bitrate controller: loss and delay-gradient fast decrease,
-/// ~5%/second recovery bounded by receive rate and a last-known-good ceiling.
+/// conservative recovery bounded by receive rate (on direct paths) and a last-known-good ceiling.
 #[derive(Debug, Clone)]
 pub struct AbrController {
     current_bitrate: i32,
     min_bitrate: i32,
     max_bitrate: i32,
     last_known_good: i32,
+    profile: AbrProfile,
     stable_since: Option<Instant>,
+    delay_overuse_since: Option<Instant>,
     last_change: Option<Instant>,
     last_decrease: Option<Instant>,
 }
 
 impl AbrController {
     pub fn new(initial_bitrate: i32, min_bitrate: i32, max_bitrate: i32) -> Self {
+        Self::with_profile(
+            initial_bitrate,
+            min_bitrate,
+            max_bitrate,
+            AbrProfile::Direct,
+        )
+    }
+
+    pub fn with_profile(
+        initial_bitrate: i32,
+        min_bitrate: i32,
+        max_bitrate: i32,
+        profile: AbrProfile,
+    ) -> Self {
         assert!(min_bitrate > 0);
         assert!(min_bitrate <= initial_bitrate && initial_bitrate <= max_bitrate);
         Self {
@@ -54,9 +86,22 @@ impl AbrController {
             min_bitrate,
             max_bitrate,
             last_known_good: initial_bitrate,
+            profile,
             stable_since: None,
+            delay_overuse_since: None,
             last_change: None,
             last_decrease: None,
+        }
+    }
+
+    pub fn profile(&self) -> AbrProfile {
+        self.profile
+    }
+
+    pub fn set_profile(&mut self, profile: AbrProfile) {
+        if self.profile != profile {
+            self.profile = profile;
+            self.delay_overuse_since = None;
         }
     }
 
@@ -88,11 +133,38 @@ impl AbrController {
         now: Instant,
     ) -> Option<i32> {
         let receive_rate_bps = receive_rate_bps.filter(|rate| rate.is_finite() && *rate >= 0.0);
-        if overused(loss_ratio, delay_gradient_ms_per_s) {
+        if loss_ratio > LOSS_THRESHOLD {
             self.stable_since = None;
-            return self.decrease(receive_rate_bps, now);
+            self.delay_overuse_since = None;
+            return self.decrease(receive_rate_bps, true, now);
         }
-        if delay_gradient_ms_per_s > DELAY_GRADIENT_HOLD_MS_PER_S {
+
+        let (overuse_threshold, hold_threshold, recovery_factor) = match self.profile {
+            AbrProfile::Direct => (
+                DELAY_GRADIENT_OVERUSE_MS_PER_S,
+                DELAY_GRADIENT_HOLD_MS_PER_S,
+                RECOVERY_FACTOR,
+            ),
+            AbrProfile::Relay => (
+                RELAY_DELAY_GRADIENT_OVERUSE_MS_PER_S,
+                RELAY_DELAY_GRADIENT_HOLD_MS_PER_S,
+                RELAY_RECOVERY_FACTOR,
+            ),
+        };
+
+        if delay_gradient_ms_per_s > overuse_threshold {
+            self.stable_since = None;
+            if self.profile == AbrProfile::Relay {
+                let since = *self.delay_overuse_since.get_or_insert(now);
+                if now.saturating_duration_since(since) < RELAY_DELAY_OVERUSE_SUSTAIN {
+                    return None;
+                }
+            }
+            return self.decrease(receive_rate_bps, false, now);
+        }
+        self.delay_overuse_since = None;
+
+        if delay_gradient_ms_per_s > hold_threshold {
             self.stable_since = None;
             return None;
         }
@@ -111,19 +183,29 @@ impl AbrController {
         } else {
             self.last_known_good.min(self.max_bitrate)
         };
-        if let Some(rate) = receive_rate_bps {
-            let headroom = (rate * RECEIVE_RATE_INCREASE_HEADROOM).min(i32::MAX as f64);
-            ceiling = ceiling.min((headroom as i32).max(self.current_bitrate));
+        if self.profile == AbrProfile::Direct {
+            if let Some(rate) = receive_rate_bps {
+                let headroom = (rate * RECEIVE_RATE_INCREASE_HEADROOM).min(i32::MAX as f64);
+                ceiling = ceiling.min((headroom as i32).max(self.current_bitrate));
+            }
         }
         if self.current_bitrate >= ceiling {
             return None;
         }
-        let step = ((self.current_bitrate as f64 * RECOVERY_FACTOR).ceil() as i32)
-            .max(self.current_bitrate.saturating_add(1));
+        let raw_step = match self.profile {
+            AbrProfile::Direct => (self.current_bitrate as f64 * recovery_factor).ceil() as i32,
+            AbrProfile::Relay => (self.current_bitrate as f64 * recovery_factor).round() as i32,
+        };
+        let step = raw_step.max(self.current_bitrate.saturating_add(1));
         self.update(step.min(ceiling), now)
     }
 
-    fn decrease(&mut self, receive_rate_bps: Option<f64>, now: Instant) -> Option<i32> {
+    fn decrease(
+        &mut self,
+        receive_rate_bps: Option<f64>,
+        has_loss: bool,
+        now: Instant,
+    ) -> Option<i32> {
         if self
             .last_decrease
             .is_some_and(|at| now.saturating_duration_since(at) < DECREASE_HOLD)
@@ -133,10 +215,15 @@ impl AbrController {
         let current = self.current_bitrate as f64;
         let mut target = current * REDUCTION_FACTOR;
         let mut delivered = current;
-        if let Some(rate) = receive_rate_bps {
-            delivered = delivered.min(rate);
-            target = target
-                .min((rate * RECEIVE_RATE_DECREASE_FACTOR).max(current * MAX_SINGLE_DECREASE));
+        let app_limited = self.profile == AbrProfile::Relay
+            && !has_loss
+            && receive_rate_bps.is_some_and(|rate| rate < current * APP_LIMITED_RECEIVE_RATIO);
+        if !app_limited {
+            if let Some(rate) = receive_rate_bps {
+                delivered = delivered.min(rate);
+                target = target
+                    .min((rate * RECEIVE_RATE_DECREASE_FACTOR).max(current * MAX_SINGLE_DECREASE));
+            }
         }
         let target = (target as i32).max(self.min_bitrate);
         self.last_known_good =
@@ -247,5 +334,77 @@ mod tests {
             abr.evaluate_signals(0.0, 0.0, rate, start + Duration::from_secs(3)),
             None
         );
+    }
+
+    #[test]
+    fn relay_debounces_transient_delay_spike_without_decreasing() {
+        let start = Instant::now();
+        let mut abr = AbrController::with_profile(20 * M, 1_500_000, 50 * M, AbrProfile::Relay);
+        let idle_rate = Some(1_080_000.0);
+        assert_eq!(abr.evaluate_signals(0.0, 25.0, idle_rate, start), None);
+        assert_eq!(
+            abr.evaluate_signals(0.0, 25.0, idle_rate, start + Duration::from_millis(200)),
+            None
+        );
+        assert_eq!(
+            abr.evaluate_signals(0.0, 25.0, idle_rate, start + Duration::from_millis(400)),
+            None
+        );
+        // Spike settles before the sustain window: bitrate stays intact and timer resets.
+        assert_eq!(
+            abr.evaluate_signals(0.0, 3.0, idle_rate, start + Duration::from_millis(600)),
+            None
+        );
+        assert_eq!(
+            abr.evaluate_signals(0.0, 25.0, idle_rate, start + Duration::from_millis(800)),
+            None
+        );
+        assert_eq!(abr.current_bitrate(), 20 * M);
+    }
+
+    #[test]
+    fn relay_sustained_app_limited_overuse_avoids_cliff_and_recovers() {
+        let start = Instant::now();
+        let mut abr = AbrController::with_profile(20 * M, 1_500_000, 20 * M, AbrProfile::Relay);
+        let idle_rate = Some(1_000_000.0);
+        assert_eq!(abr.evaluate_signals(0.0, 25.0, idle_rate, start), None);
+        assert_eq!(
+            abr.evaluate_signals(0.0, 25.0, idle_rate, start + Duration::from_millis(600)),
+            Some(15 * M)
+        );
+        // App-limited delay backoff trims by 0.75 (not 0.50) and keeps last_known_good near 18M.
+        assert_eq!(abr.last_known_good(), 18 * M);
+
+        // Mild relay jitter (3 ms/s <= 5 ms/s) and a quiet 1 Mbps desktop still allow recovery.
+        let clean_start = start + Duration::from_secs(1);
+        assert_eq!(abr.evaluate_signals(0.0, 3.0, idle_rate, clean_start), None);
+        assert_eq!(
+            abr.evaluate_signals(0.0, 3.0, idle_rate, clean_start + Duration::from_secs(1)),
+            Some(16_500_000)
+        );
+        assert_eq!(
+            abr.evaluate_signals(0.0, 3.0, idle_rate, clean_start + Duration::from_secs(2)),
+            Some(18 * M)
+        );
+        for second in 3..=13 {
+            abr.evaluate_signals(
+                0.0,
+                3.0,
+                idle_rate,
+                clean_start + Duration::from_secs(second),
+            );
+        }
+        assert_eq!(abr.current_bitrate(), 20 * M);
+    }
+
+    #[test]
+    fn relay_real_packet_loss_still_decreases_immediately() {
+        let start = Instant::now();
+        let mut abr = AbrController::with_profile(8 * M, M, 20 * M, AbrProfile::Relay);
+        assert_eq!(
+            abr.evaluate_signals(0.2, 0.0, Some(5_000_000.0), start),
+            Some(4_250_000)
+        );
+        assert_eq!(abr.last_known_good(), 4_500_000);
     }
 }

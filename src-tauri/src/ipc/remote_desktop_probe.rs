@@ -143,9 +143,17 @@ pub async fn run(options: ProbeOptions) -> Result<serde_json::Value, String> {
         .map_err(|error| error.to_string())?;
     let loopback_tcp = listener.local_addr().map_err(|e| e.to_string())?.port();
     let loopback_udp = udp.local_addr().map_err(|e| e.to_string())?.port();
+    let mut config = SessionConfig::direct("127.0.0.1", "ferryx-rd-probe");
+    config.tcp_port = loopback_tcp;
+    config.udp_port = loopback_udp;
+    config.pairing_store_path = Some(store_path);
+    let session = Arc::new(ClientSession::new(config).map_err(|error| error.to_string())?);
+    let _ = session.set_abr_profile(super::viewer::abr_profile_for_route(route));
+
     let (bridge_stop, bridge_stopped) = tokio::sync::watch::channel(false);
     let transport_mode = Arc::new(parking_lot::Mutex::new(String::from(route)));
     let mode_sink = Arc::clone(&transport_mode);
+    let route_session = Arc::clone(&session);
     tokio::spawn(transport::start_bridge(
         listener,
         udp,
@@ -156,6 +164,8 @@ pub async fn run(options: ProbeOptions) -> Result<serde_json::Value, String> {
             host_id: host.host_id.clone(),
             generation: host.generation,
             on_route: Some(Arc::new(move |route| {
+                let _ = route_session
+                    .set_abr_profile(super::viewer::abr_profile_for_route(route.as_str()));
                 *mode_sink.lock() = route.as_str().to_owned();
             })),
         },
@@ -163,11 +173,6 @@ pub async fn run(options: ProbeOptions) -> Result<serde_json::Value, String> {
         None,
     ));
 
-    let mut config = SessionConfig::direct("127.0.0.1", "ferryx-rd-probe");
-    config.tcp_port = loopback_tcp;
-    config.udp_port = loopback_udp;
-    config.pairing_store_path = Some(store_path);
-    let session = Arc::new(ClientSession::new(config).map_err(|error| error.to_string())?);
     let deadline = Duration::from_secs(options.seconds);
     let fps = options.fps;
     let bitrate = options.bitrate_mbps.saturating_mul(1_000_000);

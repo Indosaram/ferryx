@@ -357,6 +357,7 @@ struct SessionStateInner {
     frames: FrameAssembler,
     abr: Option<crate::AbrController>,
     abr_bounds: Option<(i32, i32)>,
+    abr_profile: crate::AbrProfile,
     abr_tick: Option<std::time::Instant>,
     recovery_feedback_at: Option<std::time::Instant>,
     receiver: crate::receiver_stats::ReceiverStats,
@@ -376,7 +377,12 @@ impl SessionStateInner {
             return;
         }
         let (min, max) = self.abr_bounds.unwrap_or((bitrate.min(1_000_000), bitrate));
-        self.abr = Some(crate::AbrController::new(bitrate.clamp(min, max), min, max));
+        self.abr = Some(crate::AbrController::with_profile(
+            bitrate.clamp(min, max),
+            min,
+            max,
+            self.abr_profile,
+        ));
         self.abr_tick = None;
     }
 }
@@ -393,6 +399,7 @@ impl Default for SessionStateInner {
             frames: FrameAssembler::default(),
             abr: None,
             abr_bounds: None,
+            abr_profile: crate::AbrProfile::Direct,
             abr_tick: None,
             recovery_feedback_at: None,
             receiver: crate::receiver_stats::ReceiverStats::default(),
@@ -1406,7 +1413,17 @@ impl ClientSession {
         Ok(())
     }
 
-    /// Also usable by an idle receive loop. No traffic means no upward probe.
+    /// Set the transport profile (`Direct` vs `Relay`) used by the session's ABR controller.
+    pub fn set_abr_profile(&self, profile: crate::AbrProfile) -> Result<(), SessionError> {
+        let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
+        state.abr_profile = profile;
+        if let Some(controller) = state.abr.as_mut() {
+            controller.set_profile(profile);
+        }
+        Ok(())
+    }
+
+    /// Also usable by an idle receive loop. No traffic means no upward probe on direct paths.
     pub fn tick_abr(&self, now: std::time::Instant) -> Result<Option<i32>, SessionError> {
         let target = {
             let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
@@ -1419,7 +1436,11 @@ impl ClientSession {
             let receive_bps = state.receiver.abr_receive_bps(now);
             let loss = state.frames.congestion_loss_ratio(now);
             let delay_gradient = state.frames.delay_gradient_ms_per_s(now);
-            if receive_bps.is_none() && loss <= 0.05 && delay_gradient <= 10.0 {
+            if receive_bps.is_none()
+                && loss <= 0.05
+                && delay_gradient <= 10.0
+                && state.abr_profile == crate::AbrProfile::Direct
+            {
                 return Ok(None);
             }
             let Some(controller) = state.abr.as_mut() else {
@@ -3768,6 +3789,64 @@ mod owned_abr_tests {
             Some((500_000, 8_000_000))
         );
         assert_eq!(session.tick_abr(std::time::Instant::now()).unwrap(), None);
+    }
+
+    #[test]
+    fn relay_profile_persists_across_confirm_and_recovers_on_sparse_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = SessionConfig::direct("127.0.0.1", "abr-relay");
+        config.pairing_store_path = Some(dir.path().join("pairing.json"));
+        let session = ClientSession::new(config).unwrap();
+        session.set_abr_profile(crate::AbrProfile::Relay).unwrap();
+        session.configure_abr(1_500_000, 20_000_000).unwrap();
+        let start = std::time::Instant::now();
+        {
+            let mut state = session.state.lock().unwrap();
+            state.confirm_abr(20_000_000);
+            let abr = state.abr.as_mut().unwrap();
+            assert_eq!(abr.profile(), crate::AbrProfile::Relay);
+            // Simulate a prior loss-induced cut to 15M (last_known_good = 18M).
+            assert_eq!(
+                abr.evaluate_signals(0.2, 0.0, Some(20_000_000.0), start),
+                Some(15_000_000)
+            );
+        }
+        // Re-confirming bounds preserves the Relay profile.
+        session.configure_abr(1_500_000, 20_000_000).unwrap();
+        {
+            let mut state = session.state.lock().unwrap();
+            let abr = state.abr.as_mut().unwrap();
+            assert_eq!(abr.profile(), crate::AbrProfile::Relay);
+            assert_eq!(abr.current_bitrate(), 15_000_000);
+            // Re-seed last_known_good above current so recovery climbs immediately after 1s.
+            assert_eq!(
+                abr.evaluate_signals(0.2, 0.0, Some(15_000_000.0), start),
+                Some(11_250_000)
+            );
+        }
+        // Without a live TCP connection `tick_abr` stops only when sending BitrateAdjust;
+        // verify the first clean sparse tick (`receive_bps == None`) seeds `stable_since`
+        // and the second clean sparse tick (1s later) triggers a recovery adjustment.
+        assert_eq!(
+            session.tick_abr(start + Duration::from_secs(1)).unwrap(),
+            None
+        );
+        let adjust_err = session.tick_abr(start + Duration::from_secs(2));
+        assert!(
+            matches!(adjust_err, Err(SessionError::NotReady)),
+            "relay sparse tick should attempt to send BitrateAdjust recovery, got {adjust_err:?}"
+        );
+        assert_eq!(
+            session
+                .state
+                .lock()
+                .unwrap()
+                .abr
+                .as_ref()
+                .unwrap()
+                .current_bitrate(),
+            12_375_000
+        );
     }
 }
 
