@@ -179,6 +179,8 @@ export function createRemoteHostStore(
       transport: host.transport, machineId: host.machineId, relayOrigin: host.relayOrigin,
       generation: host.generation, grantScope: host.grantScope,
       authStatus: host.generation ? host.authStatus : "unknown", online: host.online,
+      ...(host.sshHostId ? { sshHostId: host.sshHostId } : {}),
+      ...(host.publishedOrigins?.length ? { publishedOrigins: host.publishedOrigins } : {}),
     };
   }
   const listeners = new Set<(s: RemoteHostState) => void>();
@@ -234,7 +236,8 @@ export function createRemoteHostStore(
         name: input.displayName ?? legacy?.name ?? "", displayName: input.displayName,
         address: input.relayOrigin ?? legacy?.address ?? "", transport: legacy?.transport ?? "relay",
         machineId: input.machineId, relayOrigin: input.relayOrigin, online: legacy?.online ?? false,
-        authStatus: legacy?.authStatus ?? "unknown", generation: legacy?.generation, grantScope: legacy?.grantScope });
+        authStatus: legacy?.authStatus ?? "unknown", generation: legacy?.generation, grantScope: legacy?.grantScope,
+        sshHostId: legacy?.sshHostId, publishedOrigins: legacy?.publishedOrigins });
     }
     const host = normalizeHost(input, storage);
     const existing = prev.hosts[host.hostId];
