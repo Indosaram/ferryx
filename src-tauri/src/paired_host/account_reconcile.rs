@@ -93,6 +93,7 @@ fn machine_list_of(body: &serde_json::Value) -> MachineList {
     }
 }
 
+#[cfg(test)]
 fn machines_of(body: &serde_json::Value) -> Vec<AccountMachine> {
     machine_list_of(body).machines
 }
@@ -976,27 +977,20 @@ mod tests {
         }
     }
 
-    async fn attach(service: &PairedHostService, host_id: &str) {
-        let host = service
-            .list()
-            .await
-            .expect("list")
-            .into_iter()
-            .find(|host| host.host_id == host_id)
-            .expect("host");
-        service
-            .test_set_attach(host.host_id, host.generation)
-            .await
-            .expect("attach");
+    fn test_attach() -> crate::paired_host::inventory::HostAttach {
+        use base64::Engine as _;
+        crate::paired_host::inventory::HostAttach {
+            machine_attach_public_key: base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+            enrollment_epoch: "1".into(),
+        }
     }
 
     async fn pair_attached(service: &PairedHostService, origin: &str, machine_id: &str) -> String {
-        let host = service
-            .pair(pairing(origin, machine_id))
+        service
+            .test_pair_attached(pairing(origin, machine_id), test_attach())
             .await
-            .expect("pair");
-        attach(service, &host.host_id).await;
-        host.host_id
+            .expect("pair")
+            .host_id
     }
 
     fn machine(machine_id: &str, relay_origin: &str, record: &str, epoch: u64) -> AccountMachine {
@@ -1026,7 +1020,7 @@ mod tests {
         let host_a = pair_attached(&service, origin, "machine-a").await;
         let host_b = pair_attached(&service, origin, "machine-b").await;
         let host_c = service
-            .pair(pairing(origin, "machine-c"))
+            .test_pair(pairing(origin, "machine-c"))
             .await
             .expect("pair c")
             .host_id;
@@ -1038,14 +1032,14 @@ mod tests {
             .await;
 
         assert_eq!(forgotten, vec![host_b.clone()]);
-        let remaining: Vec<String> = service
+        let remaining: HashSet<String> = service
             .list()
             .await
             .expect("list")
             .into_iter()
             .map(|host| host.host_id)
             .collect();
-        assert_eq!(remaining, vec![host_a, host_c, host_d]);
+        assert_eq!(remaining, HashSet::from([host_a, host_c, host_d]));
         // A stale generation from before a concurrent re-pair is a benign skip, not an error:
         // the forget above used the snapshot's generation and only B lost it.
     }
@@ -1067,14 +1061,14 @@ mod tests {
             .await;
 
         assert!(forgotten.is_empty());
-        let remaining: Vec<String> = service
+        let remaining: HashSet<String> = service
             .list()
             .await
             .expect("list")
             .into_iter()
             .map(|host| host.host_id)
             .collect();
-        assert_eq!(remaining, vec![busy, local]);
+        assert_eq!(remaining, HashSet::from([busy, local]));
     }
 
     /// A forget that loses the generation race is skipped without an error; the row the
@@ -1094,7 +1088,7 @@ mod tests {
             .expect("row");
         // A concurrent re-pair bumps the generation after the snapshot.
         service
-            .pair(pairing(origin, "machine-a"))
+            .test_pair(pairing(origin, "machine-a"))
             .await
             .expect("re-pair");
 

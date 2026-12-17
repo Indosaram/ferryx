@@ -629,14 +629,6 @@ impl PairedHostService {
         service.loopback_http = true;
         service
     }
-    /// Test hook: the account reconcile prunes only rows the inventory itself marks as
-    /// account-attached, and pairing cannot attach without a real grant, so a test writes the
-    /// binding directly. No production path may call this.
-    #[cfg(test)]
-    pub(crate) async fn test_set_attach(&self, host_id: String, generation: Epoch) -> Result<()> {
-        self.run(move |store| store.test_set_attach(&host_id, generation))
-            .await
-    }
     #[cfg(all(test, unix))]
     pub(crate) async fn test_capture(
         &self,
@@ -1346,6 +1338,10 @@ impl PairedHostService {
         self.adopt_advertised_origins(host.host_id.clone(), host.generation, advertised_origins)
             .await;
         Ok(self.announce_paired(host).await)
+    }
+    #[cfg(test)]
+    pub(crate) async fn test_pair(&self, pairing: Pairing) -> Result<HostView> {
+        self.run(move |store| store.pair(&pairing)).await
     }
     #[cfg(test)]
     pub(crate) async fn test_pair_attached(
