@@ -6193,13 +6193,17 @@ async fn default_engine_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<std
 }
 
 /// Installs the bundled engine at most once per run, the first time a tab or Settings needs it, so
-/// new tabs open on Chromium with no user step. A failure is logged and leaves tabs on the system
-/// webview; Settings still offers the install.
+/// new tabs open on Chromium with no user step. A user's Remove holds across runs (see
+/// `engine_install::auto_install_bundled`) until Settings' Restore. A failure is logged and
+/// leaves tabs on the system webview; Settings still offers the install.
 async fn ensure_bundled_engine<R: tauri::Runtime>(app: &AppHandle<R>) {
     static ENSURED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
     ENSURED
         .get_or_init(|| async {
-            if let Err(error) = install_bundled_engine(app).await {
+            if let Err(error) =
+                install_bundled_engine(app, crate::browser::engine_install::auto_install_bundled)
+                    .await
+            {
                 tracing::warn!(
                     "could not install the bundled Chromium engine: {}",
                     error.message
@@ -6209,10 +6213,12 @@ async fn ensure_bundled_engine<R: tauri::Runtime>(app: &AppHandle<R>) {
         .await;
 }
 
-/// Installs the engine staged in the app's resources when no engine is active (see
-/// `engine_install::install_bundled`); `None` when nothing was installed.
+/// Installs the engine staged in the app's resources with `install` (the run's own
+/// `auto_install_bundled`, or the explicit `install_bundled`) when no engine is active; `None`
+/// when nothing was installed.
 async fn install_bundled_engine<R: tauri::Runtime>(
     app: &AppHandle<R>,
+    install: crate::browser::engine_install::BundledInstall,
 ) -> Result<Option<std::path::PathBuf>, IpcError> {
     let data_dir = engine_data_dir(app)?;
     let resource_dir = app
@@ -6220,8 +6226,7 @@ async fn install_bundled_engine<R: tauri::Runtime>(
         .resource_dir()
         .map_err(|error| IpcError::new(crate::ipc::error::IpcErrorCode::IoError, error.to_string()))?;
     let dir = crate::ipc::run_blocking(move || {
-        crate::browser::engine_install::install_bundled(&data_dir, &resource_dir, ENGINE_EXECUTABLE)
-            .map_err(engine_install_error)
+        install(&data_dir, &resource_dir, ENGINE_EXECUTABLE).map_err(engine_install_error)
     })
     .await??;
     #[cfg(target_os = "windows")]
@@ -6305,7 +6310,7 @@ pub async fn cmd_browser_engine_install_bundled<R: tauri::Runtime>(
 ) -> Result<crate::browser::engine_install::EngineStatus, IpcError> {
     use crate::browser::engine_install;
     let inactive = engine_inactive_reason(&app);
-    install_bundled_engine(&app).await?;
+    install_bundled_engine(&app, engine_install::install_bundled).await?;
     let data_dir = engine_data_dir(&app)?;
     crate::ipc::run_blocking(move || {
         Ok(engine_install::mark_inactive(
