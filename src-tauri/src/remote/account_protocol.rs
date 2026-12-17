@@ -32,6 +32,11 @@ pub struct AccountEnrollRequest {
     pub nonce: String,
     pub timestamp: u64,
     pub signature: String,
+    /// Stable per-device fingerprint (64 lowercase hex). Unsigned, like `display_name`; the
+    /// account service ignores any other shape. Absent from older clients and from installs
+    /// that must never be merged (containers, cloud slot boxes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +62,8 @@ pub struct AccountMachineView {
     pub online: bool,
     pub enrollment_epoch: String,
     pub last_seen_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

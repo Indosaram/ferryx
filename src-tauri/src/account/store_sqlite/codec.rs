@@ -44,6 +44,19 @@ pub fn table_exists(conn: &Connection, table: &str) -> Result<bool, String> {
     Ok(count > 0)
 }
 
+/// True when `table` has a column named `column`. A read-only replica never runs the v7
+/// migration, so `machines.device_key` may be absent there.
+pub fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info(?1) WHERE name = ?2",
+            params![table, column],
+            |row| row.get(0),
+        )
+        .map_err(|err| format!("Failed to check for column {table}.{column}: {err}"))?;
+    Ok(count > 0)
+}
+
 pub fn load_store_from_connection(conn: &Connection) -> Result<AccountStore, String> {
     let mut store = AccountStore::default();
 
@@ -149,12 +162,18 @@ pub fn load_store_from_connection(conn: &Connection) -> Result<AccountStore, Str
     }
 
     {
+        // A pre-v7 read-only replica has no device_key column; its machines read as keyless.
+        let device_key_column = if column_exists(conn, "machines", "device_key")? {
+            "device_key"
+        } else {
+            "NULL"
+        };
         let mut stmt = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT machine_record_id, user_id, machine_id, display_name, public_key, \
-                 attach_public_key, relay_origin, platform, enrollment_epoch, enrolled_at, last_seen_at \
-                 FROM machines",
-            )
+                 attach_public_key, relay_origin, platform, enrollment_epoch, enrolled_at, last_seen_at, \
+                 {device_key_column} FROM machines"
+            ))
             .map_err(|err| format!("Failed to prepare machines query: {err}"))?;
         let rows = stmt
             .query_map([], |row| {
@@ -170,6 +189,7 @@ pub fn load_store_from_connection(conn: &Connection) -> Result<AccountStore, Str
                     enrollment_epoch: row.get::<_, i64>(8)? as u64,
                     enrolled_at: row.get::<_, i64>(9)? as u64,
                     last_seen_at: row.get::<_, i64>(10)? as u64,
+                    device_key: row.get(11)?,
                 })
             })
             .map_err(|err| format!("Failed to query machines: {err}"))?;
@@ -549,22 +569,39 @@ pub fn save_store_to_transaction(tx: &Transaction, store: &AccountStore) -> Resu
             }
         }
 
+        // Only a v7 schema has the device_key column; a pre-v7 database is written without it.
+        let with_device_key = column_exists(tx, "machines", "device_key")?;
+        let upsert_sql = if with_device_key {
+            "INSERT INTO machines (machine_record_id, user_id, machine_id, display_name, \
+             public_key, attach_public_key, relay_origin, platform, enrollment_epoch, \
+             enrolled_at, last_seen_at, device_key) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+             ON CONFLICT(machine_record_id) DO UPDATE SET \
+             user_id=excluded.user_id, machine_id=excluded.machine_id, display_name=excluded.display_name, \
+             public_key=excluded.public_key, attach_public_key=excluded.attach_public_key, \
+             relay_origin=excluded.relay_origin, platform=excluded.platform, \
+             enrollment_epoch=excluded.enrollment_epoch, enrolled_at=excluded.enrolled_at, \
+             last_seen_at=excluded.last_seen_at, device_key=excluded.device_key"
+        } else {
+            "INSERT INTO machines (machine_record_id, user_id, machine_id, display_name, \
+             public_key, attach_public_key, relay_origin, platform, enrollment_epoch, \
+             enrolled_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+             ON CONFLICT(machine_record_id) DO UPDATE SET \
+             user_id=excluded.user_id, machine_id=excluded.machine_id, display_name=excluded.display_name, \
+             public_key=excluded.public_key, attach_public_key=excluded.attach_public_key, \
+             relay_origin=excluded.relay_origin, platform=excluded.platform, \
+             enrollment_epoch=excluded.enrollment_epoch, enrolled_at=excluded.enrolled_at, \
+             last_seen_at=excluded.last_seen_at"
+        };
         let mut upsert_stmt = tx
-            .prepare(
-                "INSERT INTO machines (machine_record_id, user_id, machine_id, display_name, \
-                 public_key, attach_public_key, relay_origin, platform, enrollment_epoch, \
-                 enrolled_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
-                 ON CONFLICT(machine_record_id) DO UPDATE SET \
-                 user_id=excluded.user_id, machine_id=excluded.machine_id, display_name=excluded.display_name, \
-                 public_key=excluded.public_key, attach_public_key=excluded.attach_public_key, \
-                 relay_origin=excluded.relay_origin, platform=excluded.platform, \
-                 enrollment_epoch=excluded.enrollment_epoch, enrolled_at=excluded.enrolled_at, \
-                 last_seen_at=excluded.last_seen_at",
-            )
+            .prepare(upsert_sql)
             .map_err(|e| format!("Failed to prepare machine upsert: {e}"))?;
         for machine in store.machines.values() {
-            upsert_stmt
-                .execute(params![
+            let epoch = machine.enrollment_epoch as i64;
+            let enrolled_at = machine.enrolled_at as i64;
+            let last_seen_at = machine.last_seen_at as i64;
+            let result = if with_device_key {
+                upsert_stmt.execute(params![
                     machine.machine_record_id,
                     machine.owner_user_id,
                     machine.machine_id,
@@ -573,16 +610,32 @@ pub fn save_store_to_transaction(tx: &Transaction, store: &AccountStore) -> Resu
                     machine.attach_public_key,
                     machine.relay_origin,
                     machine.platform,
-                    machine.enrollment_epoch as i64,
-                    machine.enrolled_at as i64,
-                    machine.last_seen_at as i64
+                    epoch,
+                    enrolled_at,
+                    last_seen_at,
+                    machine.device_key
                 ])
-                .map_err(|e| {
-                    format!(
-                        "Failed to upsert machine {}: {e}",
-                        machine.machine_record_id
-                    )
-                })?;
+            } else {
+                upsert_stmt.execute(params![
+                    machine.machine_record_id,
+                    machine.owner_user_id,
+                    machine.machine_id,
+                    machine.display_name,
+                    machine.public_key,
+                    machine.attach_public_key,
+                    machine.relay_origin,
+                    machine.platform,
+                    epoch,
+                    enrolled_at,
+                    last_seen_at
+                ])
+            };
+            result.map_err(|e| {
+                format!(
+                    "Failed to upsert machine {}: {e}",
+                    machine.machine_record_id
+                )
+            })?;
         }
     }
 

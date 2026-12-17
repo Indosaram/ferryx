@@ -289,6 +289,7 @@ fn seed_machine(store: &mut AccountStore, owner_user_id: &str, machine_id: &str,
             enrollment_epoch: 1,
             enrolled_at: 1,
             last_seen_at: 0,
+            device_key: None,
         },
     );
 }

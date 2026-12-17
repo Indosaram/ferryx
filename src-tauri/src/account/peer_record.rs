@@ -178,6 +178,7 @@ pub(crate) mod test_support {
                     enrollment_epoch: 1 + index as u64,
                     enrolled_at: 1,
                     last_seen_at: 0,
+                    device_key: None,
                 },
             );
         }
