@@ -96,6 +96,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
+                    vt_query_ownership: ferryx_lib::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task,
                 },

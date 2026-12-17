@@ -1751,6 +1751,11 @@ pub enum DaemonRequest {
         /// Omitted from the wire when false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         binary_output: bool,
+        /// Caller runs a native VT emulator that answers live terminal queries (DSR/CPR, DA, etc.).
+        /// While at least one such attach is active, the daemon's screen mirror suppresses general
+        /// VT query replies and hands live query ownership to the native surface. Omitted when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        handles_vt_queries: bool,
     },
     #[serde(rename_all = "camelCase")]
     SaveSession {
@@ -2543,6 +2548,28 @@ impl DaemonRequest {
     }
 }
 
+/// Who owns VT query replies (such as DSR/CPR, DA, DECRQM) for an attached session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VtQueryOwnership {
+    /// Legacy or unspecified: the attaching native surface answers live queries and, on fresh
+    /// startup, also answers queries in the initial history snapshot.
+    #[default]
+    Client,
+    /// The daemon already answered every VT query in the attached history snapshot, and hands live
+    /// query ownership to the attaching native surface from `end_sequence` onward.
+    ClientLiveOnly,
+    /// The PTY-owning host answers both history and live VT queries; the attaching client must keep
+    /// PTY writes suppressed so it never emits duplicate replies.
+    Host,
+}
+
+impl VtQueryOwnership {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Client)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum DaemonResponse {
@@ -3022,6 +3049,9 @@ pub enum DaemonResponse {
         /// attach that asked for it; omitted from the wire when false.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         binary_output: bool,
+        /// Who owns VT query replies for this attach. Omitted from the wire when `Client`.
+        #[serde(default, skip_serializing_if = "VtQueryOwnership::is_default")]
+        vt_query_ownership: VtQueryOwnership,
     },
     SaveSessionOk,
     #[serde(rename_all = "camelCase")]
@@ -5283,6 +5313,7 @@ mod tests {
             after_sequence: None,
             control_only: false,
             binary_output: false,
+            handles_vt_queries: false,
         };
         assert!(!serde_json::to_string(&plain)
             .unwrap()
@@ -5292,6 +5323,7 @@ mod tests {
             after_sequence: Some(3),
             control_only: false,
             binary_output: true,
+            handles_vt_queries: false,
         };
         let wire = serde_json::to_string(&binary).unwrap();
         assert!(wire.contains(r#""binaryOutput":true"#), "{wire}");
@@ -6129,6 +6161,7 @@ mod tests {
             history_segments: Vec::new(),
             remote_generation: None,
             binary_output: false,
+            vt_query_ownership: VtQueryOwnership::Client,
         };
         let resp_json = serde_json::to_string(&attach_resp).expect("serialize attach resp");
         assert!(!resp_json.contains('['));
@@ -6151,6 +6184,7 @@ mod tests {
                 history_segments,
                 remote_generation,
                 binary_output,
+                vt_query_ownership,
             } => {
                 assert_eq!(epoch, 12345);
                 assert_eq!(session_id, "term-1");
@@ -6163,6 +6197,7 @@ mod tests {
                 assert_eq!(history_segments, Vec::<HistorySegmentWire>::new());
                 assert_eq!(remote_generation, None);
                 assert!(!binary_output);
+                assert_eq!(vt_query_ownership, VtQueryOwnership::Client);
             }
             _ => panic!("Expected AttachOk variant"),
         }
@@ -6184,6 +6219,7 @@ mod tests {
                 history_segments,
                 remote_generation,
                 binary_output,
+                vt_query_ownership,
             } => {
                 assert_eq!(epoch, 12345);
                 assert_eq!(session_id, "term-1");
@@ -6199,6 +6235,7 @@ mod tests {
                     !binary_output,
                     "an answer without the field keeps JSON framing"
                 );
+                assert_eq!(vt_query_ownership, VtQueryOwnership::Client);
             }
             _ => panic!("Expected AttachOk variant"),
         }
@@ -6227,6 +6264,7 @@ mod tests {
             ],
             remote_generation: None,
             binary_output: false,
+            vt_query_ownership: VtQueryOwnership::Client,
         };
         let seg_resp_json =
             serde_json::to_string(&segmented_attach_resp).expect("serialize segmented attach resp");
@@ -6271,6 +6309,7 @@ mod tests {
             history_segments: Vec::new(),
             remote_generation: None,
             binary_output: false,
+            vt_query_ownership: VtQueryOwnership::Client,
         };
         let sized_resp_json =
             serde_json::to_string(&sized_attach_resp).expect("serialize sized attach resp");

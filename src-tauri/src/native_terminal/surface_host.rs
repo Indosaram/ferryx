@@ -833,6 +833,9 @@ pub struct NativeTerminalSession {
     /// When the grid was last resized for a PTY resize; the pump absorbs the redraw burst that
     /// the resulting SIGWINCH provokes instead of painting it frame by frame.
     pub pty_resized_at: Option<std::time::Instant>,
+    /// True when the PTY-owning host owns both history and live VT query replies for this session,
+    /// so this native surface must keep PTY writes suppressed.
+    pub host_answers_vt_queries: bool,
 }
 
 impl NativeTerminalSession {
@@ -3728,6 +3731,7 @@ mod pane_liveness_native_binding_tests {
                 pty_cols: Some(80),
                 pty_rows: Some(24),
                 remote_generation: None,
+                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                 messages,
                 stream_task: tokio::spawn(std::future::pending()),
             },
@@ -4323,6 +4327,7 @@ mod pane_liveness_native_binding_tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -4389,6 +4394,7 @@ mod pane_liveness_native_binding_tests {
             pty_cols: Some(140),
             pty_rows: Some(50),
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -4869,6 +4875,7 @@ impl NativeTerminalSurfaceHostState {
                     bracketed_paste_seen: false,
                     snapshot_slot: Arc::new(SnapshotSlot::new()),
                     pty_resized_at: None,
+                    host_answers_vt_queries: false,
                 }));
                 sessions.insert(request.session_id.clone(), Arc::clone(&handle));
                 drop(sessions);
@@ -5427,9 +5434,15 @@ impl NativeTerminalSurfaceHostState {
                     max_offset == 0
                         || sb.offset >= max_offset.saturating_sub(BOTTOM_LOCK_TOLERANCE_ROWS)
                 });
-                if !is_fresh_startup {
-                    // An existing resident session re-attaching is display reconstruction:
-                    // suppress and discard buffered writes so scrollback queries are not re-emitted.
+                let host_answers_vt_queries = attachment.vt_query_ownership
+                    == crate::daemon::protocol::VtQueryOwnership::Host;
+                let suppress_history_pty_writes = !is_fresh_startup
+                    || attachment.vt_query_ownership
+                        != crate::daemon::protocol::VtQueryOwnership::Client;
+                session.host_answers_vt_queries = host_answers_vt_queries;
+                if suppress_history_pty_writes {
+                    // Display reconstruction or daemon-answered history: suppress and discard
+                    // buffered writes so scrollback queries are not re-emitted.
                     session.terminal.discard_buffered_pty_writes();
                     session.terminal.set_pty_writes_suppressed(true);
                     if verdict == ReplayVerdict::Rebuild {
@@ -5455,11 +5468,14 @@ impl NativeTerminalSurfaceHostState {
                             &attachment.history_segments,
                         )?;
                     }
-                    session.terminal.set_pty_writes_suppressed(false);
+                    session
+                        .terminal
+                        .set_pty_writes_suppressed(host_answers_vt_queries);
                     session.terminal.discard_buffered_pty_writes();
                 } else {
-                    // Fresh startup (even if prepare_session_layout created the session placeholder):
-                    // do NOT suppress or discard PTY writes!
+                    // Fresh startup against a daemon that did not answer history queries:
+                    // keep startup PTY writes buffered until the writer attaches.
+                    session.terminal.set_pty_writes_suppressed(false);
                     feed_attachment_history(
                         &mut session.terminal,
                         &attachment.history,
@@ -5524,8 +5540,13 @@ impl NativeTerminalSurfaceHostState {
                 }
                 let _ = terminal.set_scrollback_limit_lines(Some(prefs.scrollback));
                 terminal.set_remote_generation(initial_generation);
-                if !is_fresh_startup {
-                    // Display reconstruction of an existing session: suppress PTY writes
+                let host_answers_vt_queries = attachment.vt_query_ownership
+                    == crate::daemon::protocol::VtQueryOwnership::Host;
+                let suppress_history_pty_writes = !is_fresh_startup
+                    || attachment.vt_query_ownership
+                        != crate::daemon::protocol::VtQueryOwnership::Client;
+                if suppress_history_pty_writes {
+                    // Display reconstruction or daemon-answered history: suppress PTY writes.
                     terminal.set_pty_writes_suppressed(true);
                     feed_attachment_history(
                         &mut terminal,
@@ -5533,7 +5554,7 @@ impl NativeTerminalSurfaceHostState {
                         &attachment.history_segments,
                     )?;
                     terminal.discard_buffered_pty_writes();
-                    terminal.set_pty_writes_suppressed(false);
+                    terminal.set_pty_writes_suppressed(host_answers_vt_queries);
                 } else {
                     feed_attachment_history(
                         &mut terminal,
@@ -5600,6 +5621,7 @@ impl NativeTerminalSurfaceHostState {
                     output_stream_ended: false,
                     snapshot_slot: Arc::new(SnapshotSlot::new()),
                     pty_resized_at: None,
+                    host_answers_vt_queries,
                 }));
                 let session = created_handle.lock();
                 match self.sessions.lock().entry(session_id.to_string()) {
@@ -6137,7 +6159,8 @@ impl NativeTerminalSurfaceHostState {
                                         );
                                     }
                                 }
-                                sess.terminal.set_pty_writes_suppressed(false);
+                                sess.terminal
+                                    .set_pty_writes_suppressed(sess.host_answers_vt_queries);
                                 sess.terminal.discard_buffered_pty_writes();
                                 if was_bracketed
                                     && !sess.terminal.bracketed_paste_enabled().unwrap_or(false)
@@ -6227,7 +6250,8 @@ impl NativeTerminalSurfaceHostState {
                                 let _ = sess.terminal.feed_str(
                                     "\r\n\x1b[33m[Ferryx: output stream gap — some terminal output was missed]\x1b[0m\r\n",
                                 );
-                                sess.terminal.set_pty_writes_suppressed(false);
+                                sess.terminal
+                                    .set_pty_writes_suppressed(sess.host_answers_vt_queries);
                                 sess.terminal.discard_buffered_pty_writes();
                                 if was_bracketed
                                     && !sess.terminal.bracketed_paste_enabled().unwrap_or(false)
@@ -7407,6 +7431,7 @@ impl NativeTerminalSurfaceHostState {
             output_stream_ended: false,
             snapshot_slot: Arc::new(SnapshotSlot::new()),
             pty_resized_at: None,
+            host_answers_vt_queries: false,
         };
         self.sessions
             .lock()
@@ -7652,6 +7677,7 @@ impl NativeTerminalSurfaceHostState {
                     output_stream_ended: false,
                     snapshot_slot: Arc::new(SnapshotSlot::new()),
                     pty_resized_at: None,
+                    host_answers_vt_queries: false,
                 }));
                 sessions.insert(session_id.to_string(), Arc::clone(&handle));
                 handle
@@ -8850,6 +8876,7 @@ mod tests {
                     pty_cols: None,
                     pty_rows: None,
                     remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -9257,6 +9284,7 @@ mod tests {
                     pty_cols: None,
                     pty_rows: None,
                     remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -9289,6 +9317,7 @@ mod tests {
                 pty_cols: None,
                 pty_rows: None,
                 remote_generation: None,
+                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                 messages: stale_messages,
                 stream_task: stale_stream,
             },
@@ -9335,6 +9364,7 @@ mod tests {
                 pty_cols: None,
                 pty_rows: None,
                 remote_generation: None,
+                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                 messages: orphan_messages,
                 stream_task: tokio::spawn(std::future::pending()),
             },
@@ -9637,6 +9667,7 @@ mod tests {
                         pty_cols: Some(80),
                         pty_rows: Some(24),
                         remote_generation: None,
+                        vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                         messages,
                         stream_task: tokio::spawn(std::future::pending()),
                     },
@@ -11790,6 +11821,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         }
@@ -11861,6 +11893,7 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12003,6 +12036,7 @@ mod tests {
                 pty_cols: None,
                 pty_rows: None,
                 remote_generation: None,
+                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                 messages,
                 stream_task: tokio::spawn(std::future::pending()),
             };
@@ -12356,6 +12390,7 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12407,6 +12442,7 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12502,6 +12538,7 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12584,6 +12621,7 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12671,6 +12709,7 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -12754,6 +12793,7 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -13048,6 +13088,7 @@ mod tests {
             pty_cols: None,
             pty_rows: None,
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         }
@@ -13230,6 +13271,7 @@ mod tests {
             pty_cols: None,
             pty_rows: None,
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -13308,6 +13350,7 @@ mod tests {
                     pty_cols: None,
                     pty_rows: None,
                     remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -13388,6 +13431,7 @@ mod tests {
                     pty_cols: None,
                     pty_rows: None,
                     remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                     messages,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -13508,6 +13552,7 @@ mod tests {
             pty_cols: None,
             pty_rows: None,
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -13612,6 +13657,7 @@ mod tests {
             pty_cols: None,
             pty_rows: None,
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages: rx,
             stream_task,
         };
@@ -13683,6 +13729,7 @@ mod tests {
             pty_cols: Some(120),
             pty_rows: Some(30),
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -13727,6 +13774,7 @@ mod tests {
             pty_cols: None,
             pty_rows: None,
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -13761,6 +13809,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -13836,6 +13885,7 @@ mod tests {
             pty_cols: None,
             pty_rows: None,
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -13928,6 +13978,7 @@ mod tests {
             pty_cols: None,
             pty_rows: None,
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -14147,6 +14198,7 @@ mod tests {
             pty_cols: None,
             pty_rows: None,
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -14228,6 +14280,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -14281,6 +14334,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -14333,6 +14387,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: Some(1),
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -14390,6 +14445,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: Some(1),
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -14408,6 +14464,136 @@ mod tests {
         assert!(
             buffered_writes.is_empty(),
             "display reconstruction must discard replayed query responses"
+        );
+
+        state.teardown();
+    }
+
+    #[tokio::test]
+    async fn client_live_only_ownership_suppresses_startup_history_cpr_and_answers_live_once() {
+        let state = NativeTerminalSurfaceHostState::default();
+        let session_id = "test-client-live-only-cpr";
+        state.mark_pending_startup(session_id);
+
+        let (tx, messages) = tokio::sync::mpsc::channel(4);
+        let attachment = DaemonAttachment {
+            session_id: session_id.to_string(),
+            epoch: 1,
+            start_sequence: Some(1),
+            end_sequence: Some(1),
+            gap: None,
+            history: bytes::Bytes::from(b"\x1b[6n".to_vec()),
+            history_segments: Vec::new(),
+            pty_cols: Some(80),
+            pty_rows: Some(24),
+            remote_generation: Some(1),
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::ClientLiveOnly,
+            messages,
+            stream_task: tokio::spawn(std::future::pending()),
+        };
+
+        state
+            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .expect("attach client-live-only session");
+
+        let mut update_rx = {
+            let handle = state.test_session(session_id);
+            let session = handle.lock();
+            assert!(
+                session.terminal.buffered_pty_writes().is_empty(),
+                "daemon already answered startup history ESC[6n]; native surface must not duplicate it"
+            );
+            session.update_sender.subscribe()
+        };
+
+        tx.send(DaemonStreamMessage::Output {
+            session_id: session_id.into(),
+            sequence: 2,
+            data: bytes::Bytes::from_static(b"\x1b[6n"),
+            metrics_read_unix_micros: None,
+        })
+        .await
+        .expect("send live DSR");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), update_rx.changed())
+            .await
+            .expect("live DSR applied")
+            .expect("update channel open");
+
+        let live_writes = {
+            let handle = state.test_session(session_id);
+            let session = handle.lock();
+            session.terminal.buffered_pty_writes()
+        };
+        assert_eq!(
+            live_writes.len(),
+            1,
+            "native surface must answer live DSR exactly once: {live_writes:?}"
+        );
+        assert!(live_writes[0].data.ends_with(b"R"));
+
+        state.teardown();
+    }
+
+    #[tokio::test]
+    async fn host_ownership_keeps_native_surface_vt_query_writes_suppressed_for_history_and_live() {
+        let state = NativeTerminalSurfaceHostState::default();
+        let session_id = "test-host-owned-cpr";
+        state.mark_pending_startup(session_id);
+
+        let (tx, messages) = tokio::sync::mpsc::channel(4);
+        let attachment = DaemonAttachment {
+            session_id: session_id.to_string(),
+            epoch: 1,
+            start_sequence: Some(1),
+            end_sequence: Some(1),
+            gap: None,
+            history: bytes::Bytes::from(b"\x1b[6n".to_vec()),
+            history_segments: Vec::new(),
+            pty_cols: Some(80),
+            pty_rows: Some(24),
+            remote_generation: Some(1),
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Host,
+            messages,
+            stream_task: tokio::spawn(std::future::pending()),
+        };
+
+        state
+            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .expect("attach host-owned session");
+
+        let mut update_rx = {
+            let handle = state.test_session(session_id);
+            let session = handle.lock();
+            assert!(
+                session.terminal.buffered_pty_writes().is_empty(),
+                "host-owned session must suppress startup history queries"
+            );
+            session.update_sender.subscribe()
+        };
+
+        tx.send(DaemonStreamMessage::Output {
+            session_id: session_id.into(),
+            sequence: 2,
+            data: bytes::Bytes::from_static(b"\x1b[6n"),
+            metrics_read_unix_micros: None,
+        })
+        .await
+        .expect("send live DSR");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), update_rx.changed())
+            .await
+            .expect("live DSR applied")
+            .expect("update channel open");
+
+        let live_writes = {
+            let handle = state.test_session(session_id);
+            let session = handle.lock();
+            session.terminal.buffered_pty_writes()
+        };
+        assert!(
+            live_writes.is_empty(),
+            "host-owned session must keep live VT queries suppressed on native surface: {live_writes:?}"
         );
 
         state.teardown();
@@ -14746,6 +14932,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -14837,6 +15024,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -14962,6 +15150,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -15073,6 +15262,7 @@ mod tests {
             pty_cols: Some(80),
             pty_rows: Some(24),
             remote_generation: None,
+            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
             messages,
             stream_task: tokio::spawn(std::future::pending()),
         };
@@ -15472,6 +15662,7 @@ mod liveness_tests {
                 pty_cols: Some(80),
                 pty_rows: Some(24),
                 remote_generation: None,
+                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                 messages,
                 stream_task: tokio::spawn(std::future::pending()),
             };

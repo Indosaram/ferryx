@@ -11246,6 +11246,7 @@ impl DaemonServer {
                     after_sequence,
                     control_only,
                     binary_output,
+                    handles_vt_queries,
                 }) => {
                     // Correct a retained identity the pane's process contradicts before the
                     // subscriber's snapshot is taken, so a reloaded `mhc` pane is labelled correctly
@@ -11267,9 +11268,13 @@ impl DaemonServer {
                         let exit_status = self.terminal_service.output_hub().exit_status(&session_id);
                         match self
                             .terminal_service
-                            .attach_remote_with_sequence_ranges(&session_id, if is_remote { None } else { after_sequence })
+                            .attach_remote_with_sequence_ranges_for_owner(
+                                &session_id,
+                                if is_remote { None } else { after_sequence },
+                                handles_vt_queries && !control_only,
+                            )
                         {
-                            Ok((mut attachment, history_ranges, remote_generation)) => {
+                            Ok((mut attachment, history_ranges, remote_generation, query_ownership)) => {
                                 // A remote session always replays its whole retained history, so a
                                 // caller that asked for a delta is told it got a full replay. A caller
                                 // that asked for the full history got exactly that: it is marked
@@ -11335,10 +11340,12 @@ impl DaemonServer {
                                     history_segments,
                                     remote_generation,
                                     binary_output,
+                                    vt_query_ownership: query_ownership.ownership,
                                 };
                                 // Counted before the answer is written, so a client that has its attach
                                 // answer already sees this stream in `DescribeSession`.
                                 let _attachment_guard = self.stream_attachments.track(&session_id, control_only);
+                                let _query_owner_guard = query_ownership._guard;
                                 let mut resp_json = serde_json::to_string(&resp).unwrap();
                                 resp_json.push('\n');
                                 let _ = write_half.write_all(resp_json.as_bytes()).await;
@@ -17018,6 +17025,7 @@ mod tests {
                     after_sequence: None,
                     control_only: false,
                     binary_output: false,
+                    handles_vt_queries: false,
                 },
             ] {
                 let attaching = matches!(request, DaemonRequest::Attach { .. });
@@ -19306,6 +19314,7 @@ mod tests {
                     after_sequence: None,
                     control_only: false,
                     binary_output: false,
+                    handles_vt_queries: false,
                 },
             ] {
                 let mut frame = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
@@ -20467,6 +20476,7 @@ mod tests {
             after_sequence: None,
             control_only: false,
             binary_output: false,
+            handles_vt_queries: false,
         };
         let mut attach_json = serde_json::to_string(&attach).unwrap();
         attach_json.push('\n');
@@ -20543,6 +20553,7 @@ mod tests {
                 after_sequence: None,
                 control_only: false,
                 binary_output: false,
+                handles_vt_queries: false,
             })
             .unwrap();
             attach_json.push('\n');
@@ -20643,6 +20654,7 @@ mod tests {
                     after_sequence: None,
                     control_only: false,
                     binary_output: binary,
+                    handles_vt_queries: false,
                 },
             ] {
                 let mut json = serde_json::to_string(&request).unwrap();
@@ -20782,6 +20794,7 @@ mod tests {
                 after_sequence: None,
                 control_only: false,
                 binary_output: false,
+                handles_vt_queries: false,
             },
         ] {
             let mut json = serde_json::to_string(&request).unwrap();

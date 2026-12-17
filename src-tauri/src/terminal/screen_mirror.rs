@@ -58,6 +58,9 @@ pub struct ScreenMirror {
     /// The revision of the newest program status update, 0 before any. Every record applied
     /// so far carries this revision or an older one.
     program_status_revision: u64,
+    /// Whether live `feed` calls capture general VT query replies (DSR/CPR, DA, DECRQM, etc.)
+    /// when no native terminal surface owns query replies for the session.
+    vt_query_replies_enabled: bool,
 }
 
 /// Owned rows shared by grid readers. Unchanged rows retain their allocation between generations.
@@ -280,7 +283,8 @@ impl ScreenMirror {
                 return None;
             }
         };
-        // Query answers belong to the real client; the mirror must never generate any.
+        // Direct PTY writes stay suppressed; captured replies are returned out-of-band by
+        // `take_program_status` only when explicitly enabled for live chunks.
         terminal.set_pty_writes_suppressed(true);
         if let Err(error) = terminal.set_scrollback_limit_lines(Some(MIRROR_SCROLLBACK_LINES)) {
             tracing::warn!(%error, "screen mirror scrollback limit rejected");
@@ -297,6 +301,7 @@ impl ScreenMirror {
             program_status: None,
             published_summary: None,
             program_status_revision: 0,
+            vt_query_replies_enabled: false,
         })
     }
 
@@ -329,6 +334,13 @@ impl ScreenMirror {
         true
     }
 
+    /// Enables or disables capturing general VT query replies (such as DSR/CPR, DA, DECRQM)
+    /// during live [`Self::feed`]. Replay calls ([`Self::feed_replay`]) always suppress capture.
+    pub fn set_vt_query_reply_capture(&mut self, enabled: bool) {
+        self.vt_query_replies_enabled = enabled;
+        self.terminal.set_vt_query_reply_capture(enabled);
+    }
+
     pub fn feed(&mut self, bytes: &[u8]) {
         self.generation = self.generation.wrapping_add(1);
         if let Err(error) = self.terminal.feed(bytes) {
@@ -350,10 +362,13 @@ impl ScreenMirror {
         self.epoch = super::program_status_ingest::next_revision();
         self.terminal.set_program_status_muted(true);
         self.terminal.set_program_status_reply_capture(false);
+        self.terminal.set_vt_query_reply_capture(false);
         self.feed(bytes);
         self.terminal.set_program_status_muted(false);
         self.terminal
             .set_program_status_reply_capture(self.program_status.is_some());
+        self.terminal
+            .set_vt_query_reply_capture(self.vt_query_replies_enabled);
     }
 
     /// Drains the query replies kept since the last call and reports the summary when it changed.
@@ -1091,5 +1106,43 @@ mod tests {
             assert_eq!(first, Some(CompressionStep::Unsupported));
             assert_eq!(mirror.compression_wakeup(Instant::now()), None);
         }
+    }
+
+    #[test]
+    fn screen_mirror_captures_dsr_cpr_only_when_enabled_and_never_on_replay() {
+        let mut mirror = ScreenMirror::new(80, 24).expect("screen mirror");
+        mirror.feed(b"\x1b[6n");
+        assert!(
+            mirror.take_program_status().replies.is_empty(),
+            "general VT query replies stay suppressed until enabled"
+        );
+
+        mirror.set_vt_query_reply_capture(true);
+        mirror.feed(b"\x1b[6n");
+        assert_eq!(
+            mirror.take_program_status().replies,
+            vec![b"\x1b[1;1R".to_vec()],
+            "enabled screen mirror answers live DSR/CPR exactly once"
+        );
+
+        mirror.feed_replay(b"\x1b[6n");
+        assert!(
+            mirror.take_program_status().replies.is_empty(),
+            "replay feed must suppress VT query replies"
+        );
+
+        mirror.feed(b"\x1b[6n");
+        assert_eq!(
+            mirror.take_program_status().replies,
+            vec![b"\x1b[1;1R".to_vec()],
+            "replay feed restores VT query reply capture afterwards"
+        );
+
+        mirror.set_vt_query_reply_capture(false);
+        mirror.feed(b"\x1b[6n");
+        assert!(
+            mirror.take_program_status().replies.is_empty(),
+            "disabling capture stops daemon VT query replies"
+        );
     }
 }

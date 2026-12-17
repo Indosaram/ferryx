@@ -40,6 +40,7 @@ fn attachment_at_epoch(
             pty_cols: None,
             pty_rows: None,
             remote_generation: None,
+            vt_query_ownership: ferryx_lib::daemon::protocol::VtQueryOwnership::Client,
             messages: rx,
             stream_task: tokio::spawn(std::future::pending()),
         },

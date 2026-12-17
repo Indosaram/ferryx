@@ -541,12 +541,12 @@ pub fn spawn_detached_windows(
             &mut pi,
         )
     };
-    drop(attr);
-    drop(log_inh);
-    drop(nul_inh);
     if created == 0 {
         return Err(std::io::Error::last_os_error());
     }
+    drop(attr);
+    drop(log_inh);
+    drop(nul_inh);
     // SAFETY: `CreateProcessW` succeeded, so both handles are valid and owned here.
     unsafe {
         if !pi.thread.is_null() {
@@ -686,6 +686,15 @@ mod tests {
         detach_launched_child(&mut command);
         let child = command.spawn().expect("spawn detached grandchild");
         println!("DETACHED_PID {}", child.id());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawn_detached_windows_preserves_file_not_found() {
+        let dir = tempfile::tempdir().expect("isolated executable directory");
+        let error = spawn_detached_windows(&dir.path().join("missing.exe"), &[], &[], None)
+            .expect_err("a missing executable cannot be spawned");
+        assert_eq!(error.raw_os_error(), Some(2));
     }
 
     #[cfg(windows)]

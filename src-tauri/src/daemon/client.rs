@@ -1067,8 +1067,17 @@ pub async fn endpoint_owner_pid() -> Option<u32> {
 /// sibling `daemon.token` file for loopback handshake authentication.
 #[cfg(not(unix))]
 pub async fn endpoint_owner_pid_at(port_path: &Path) -> Option<u32> {
-    let port: u16 = fs::read_to_string(port_path).ok()?.trim().parse().ok()?;
-    let token = read_transport_token_for(port_path)?;
+    let port_path = port_path.to_path_buf();
+    let (port, token) = crate::ipc::run_blocking(move || {
+        let endpoint = (|| {
+            let port: u16 = fs::read_to_string(&port_path).ok()?.trim().parse().ok()?;
+            let token = read_transport_token_for(&port_path)?;
+            Some((port, token))
+        })();
+        Ok(endpoint)
+    })
+    .await
+    .ok()??;
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let stream = tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
         .await
@@ -2499,6 +2508,7 @@ pub struct DaemonAttachment {
     pub pty_cols: Option<u16>,
     pub pty_rows: Option<u16>,
     pub remote_generation: Option<u64>,
+    pub vt_query_ownership: crate::daemon::protocol::VtQueryOwnership,
     pub messages: mpsc::Receiver<DaemonStreamMessage<'static>>,
     pub stream_task: tokio::task::JoinHandle<()>,
 }
@@ -3676,6 +3686,7 @@ impl DaemonClient {
                 after_sequence,
                 control_only,
                 binary_output: true,
+                handles_vt_queries: false,
             },
             None,
             deadline,
@@ -3712,6 +3723,7 @@ impl DaemonClient {
                 history_segments,
                 remote_generation,
                 binary_output,
+                vt_query_ownership,
             } => {
                 if resp_session_id != session_id {
                     return Err(IpcError::new(
@@ -3746,6 +3758,7 @@ impl DaemonClient {
                     pty_cols,
                     pty_rows,
                     remote_generation,
+                    vt_query_ownership,
                     messages: rx,
                     stream_task: task,
                 })
@@ -6794,7 +6807,19 @@ impl DaemonClient {
         session_id: &str,
         after_sequence: Option<u64>,
     ) -> Result<DaemonAttachment, IpcError> {
-        self.attach_stream(session_id, after_sequence, false).await
+        self.attach_stream_with_options(session_id, after_sequence, false, false)
+            .await
+    }
+
+    /// Attaches a native terminal emulator surface that takes over live VT query replies
+    /// (DSR/CPR, DA, DECRQM, etc.) from the daemon's screen mirror for this session.
+    pub async fn attach_native(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+    ) -> Result<DaemonAttachment, IpcError> {
+        self.attach_stream_with_options(session_id, after_sequence, false, true)
+            .await
     }
 
     /// Attaches like [`Self::attach`]; with `control_only` the stream carries every non-output
@@ -6805,6 +6830,17 @@ impl DaemonClient {
         session_id: &str,
         after_sequence: Option<u64>,
         control_only: bool,
+    ) -> Result<DaemonAttachment, IpcError> {
+        self.attach_stream_with_options(session_id, after_sequence, control_only, false)
+            .await
+    }
+
+    async fn attach_stream_with_options(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+        control_only: bool,
+        handles_vt_queries: bool,
     ) -> Result<DaemonAttachment, IpcError> {
         // The same bounded handshake every request connection uses: a silent owner is reported
         // within the handshake wait, a retiring one is retried, and a mismatched one enters the
@@ -6823,6 +6859,7 @@ impl DaemonClient {
             after_sequence,
             control_only,
             binary_output: true,
+            handles_vt_queries,
         };
         let mut attach_json = serde_json::to_string(&attach_req).map_err(|e| {
             IpcError::new(
@@ -6872,6 +6909,7 @@ impl DaemonClient {
                 history_segments,
                 remote_generation,
                 binary_output,
+                vt_query_ownership,
             } => {
                 let segments = history_segments
                     .into_iter()
@@ -6900,6 +6938,7 @@ impl DaemonClient {
                     pty_cols,
                     pty_rows,
                     remote_generation,
+                    vt_query_ownership,
                     messages: rx,
                     stream_task: task,
                 })
@@ -9782,6 +9821,7 @@ mod tests {
                     pty_cols: Some(80),
                     pty_rows: Some(24),
                     remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                     messages: rx,
                     stream_task: tokio::spawn(std::future::pending()),
                 },
@@ -11435,6 +11475,7 @@ mod tests {
                     history_segments: Vec::new(),
                     remote_generation: None,
                     binary_output: acknowledge,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                 })
                 .unwrap();
                 wire.push(b'\n');

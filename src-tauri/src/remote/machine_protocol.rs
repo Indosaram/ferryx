@@ -512,6 +512,10 @@ pub enum Attached {
         end_sequence: Epoch,
         #[serde(deserialize_with = "explicit_null")]
         replay_gap: Option<ReplayGap>,
+        /// True when the PTY-owning host answers VT queries for this session (via its local
+        /// native surface or daemon screen mirror), so remote viewers must not emit duplicates.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        host_answers_vt_queries: bool,
     },
 }
 

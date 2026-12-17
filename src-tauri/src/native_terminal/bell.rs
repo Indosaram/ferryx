@@ -41,8 +41,12 @@ pub struct TerminalContext {
     /// When set, the program status callbacks drop every event (seed or gap replay).
     pub program_status_muted: AtomicBool,
     /// While PTY writes are suppressed, still keep OSC 7501 support query replies, in
-    /// `program_status_replies`, for the owner to write itself. Every other write stays dropped.
+    /// `program_status_replies`, for the owner to write itself.
     pub program_status_reply_capture: AtomicBool,
+    /// While PTY writes are suppressed, capture all VT query replies (DSR/CPR, DA, DECRQM, etc.)
+    /// into `program_status_replies` for the PTY-owning daemon to write when no native surface
+    /// owns the session.
+    pub vt_query_reply_capture: AtomicBool,
     pub program_status_replies: Mutex<Vec<Vec<u8>>>,
     /// Clipboard writes (OSC 52, OSC 1337 Copy, OSC 5522) the terminal asked for and Ferryx
     /// denied. Terminal-originated clipboard access is never honoured, so this only counts.
@@ -171,9 +175,10 @@ pub unsafe extern "C" fn terminal_write_pty_callback(
 /// recovery) or the bounded fallback buffer is full or contended.
 pub(crate) fn queue_pty_write(ctx: &TerminalContext, bytes: Vec<u8>) -> bool {
     if ctx.pty_writes_suppressed.load(Ordering::Acquire) {
-        if ctx.program_status_reply_capture.load(Ordering::Acquire)
-            && bytes.starts_with(PROGRAM_STATUS_REPLY_PREFIX)
-        {
+        let capture_all = ctx.vt_query_reply_capture.load(Ordering::Acquire);
+        let capture_program_status = ctx.program_status_reply_capture.load(Ordering::Acquire)
+            && bytes.starts_with(PROGRAM_STATUS_REPLY_PREFIX);
+        if capture_all || capture_program_status {
             ctx.program_status_replies.lock().push(bytes);
             return true;
         }

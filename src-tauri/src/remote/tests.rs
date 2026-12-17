@@ -4483,6 +4483,7 @@ async fn test_remote_gateway_legacy_peer_attach_write_output_exit_and_listing() 
                                 history_segments: Vec::new(),
                                 remote_generation: None,
                                 binary_output: false,
+                                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                             })
                             .unwrap()
                                 + "\n";
@@ -4819,6 +4820,7 @@ async fn test_headless_handover_workspace_state_selects_live_session_without_des
                                 history_segments: Vec::new(),
                                 remote_generation: None,
                                 binary_output: false,
+                                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                             })
                             .unwrap()
                                 + "\n";

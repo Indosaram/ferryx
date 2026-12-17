@@ -328,6 +328,7 @@ impl Proxy {
             generation,
             cols,
             rows,
+            host_answers_vt_queries,
             ..
         } = serde_json::from_str(&text).map_err(|_| error("PAIRED_HOST_INVALID_RESPONSE"))?;
         if target != self.descriptor.target {
@@ -345,6 +346,8 @@ impl Proxy {
             transport.send(Message::Text(serde_json::json!({"type":"resize","generation":generation,"cols":cols,"rows":rows}).to_string().into())).await?;
         }
         self.hub.record_initial_size(&self.id, cols, rows);
+        self.hub
+            .set_remote_host_answers_vt_queries(&self.id, host_answers_vt_queries);
         self.controller = Some(generation);
         self.pending_acks.clear();
         self.blocked = None;

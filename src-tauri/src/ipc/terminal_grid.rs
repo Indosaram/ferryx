@@ -392,6 +392,7 @@ mod tests {
                             history_segments: Vec::new(),
                             remote_generation: None,
                             binary_output: false,
+                            vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
                         };
                         serde_json::to_writer(&mut wire, &attached).expect("attach reply");
                         wire.push(b'\n');

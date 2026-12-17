@@ -3459,6 +3459,10 @@ async fn handle_machine_terminal_socket(
         start_sequence: Epoch(snapshot.history_start_sequence.unwrap_or(0)),
         end_sequence: Epoch(snapshot.history_end_sequence.unwrap_or(0)),
         replay_gap: gap,
+        host_answers_vt_queries: state
+            .terminal_service
+            .output_hub()
+            .daemon_query_replies_enabled(&target.session_id),
     };
     let Ok(boundary) = serde_json::to_string(&boundary) else {
         return;
