@@ -96,6 +96,17 @@ describe("agent observe.js", () => {
     expect(observation.truncated).toBe(false);
   });
 
+  it("gives the element picker's pick the ref an observe names it by", () => {
+    const { window, document, run, observe } = page(`<button id="picked">Picked action</button>`);
+    expect(run({ op: "pickRef" })).toMatchObject({ ok: false, code: "stale" });
+    (window as unknown as { __ferryxWorld: unknown }).__ferryxWorld = {
+      picker: { target: document.getElementById("picked") },
+    };
+    const picked = run({ op: "pickRef" }) as { ok: true; ref: string; tag: string; role: string; name: string };
+    expect(picked).toMatchObject({ ok: true, tag: "button", role: "button", name: "Picked action" });
+    expect(find(observe(), "button", "Picked action").reference).toBe(picked.ref);
+  });
+
   it("keeps a node's ref across observes and fails a replaced node as stale", () => {
     const { document, window, observe, act } = page(`<section id="slot"><button id="target">Target action</button></section>`);
     const first = find(observe(), "button", "Target action");

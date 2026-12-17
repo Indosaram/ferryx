@@ -28,9 +28,10 @@ export function BrowserDesignFeedbackPopover({
     }
   }, [targets, targetSessionId]);
   const first = snapshot.dom_elements[0];
-  const summary = first
+  const element = first
     ? `${first.tag}#${first.id} ${first.bounds[2]}x${first.bounds[3]} at (${first.bounds[0]}, ${first.bounds[1]})`
     : "capture only";
+  const summary = snapshot.element_ref ? `${element} ref=${snapshot.element_ref}` : element;
   const canSend = memo.trim().length > 0 && targetSessionId !== "" && !sending;
 
   return (

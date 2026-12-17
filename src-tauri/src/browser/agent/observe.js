@@ -1058,6 +1058,22 @@
     if (op.op === 'check') return check();
     if (op.op === 'read') return read();
     if (op.op === 'observe') return op.mode === 'text' ? observeText(storeFor(true)) : observe(storeFor(true));
+    // The element the user picked with Ferryx's element picker (Chromium engine tabs, where the
+    // picker runs in this same isolated world): it gets a ref from the observe store, so an
+    // agent can act on the picked element as on one an observe listed.
+    if (op.op === 'pickRef') {
+      var world = globalThis.__ferryxWorld;
+      var picked = world && world.picker ? world.picker.target : null;
+      if (!picked || !picked.isConnected) return fail('stale', 'no picked element is on the page');
+      var pickedTag = tagOf(picked);
+      return {
+        ok: true,
+        ref: refFor(storeFor(true), picked),
+        tag: pickedTag,
+        role: roleOf(picked, pickedTag),
+        name: nameOf(picked, pickedTag),
+      };
+    }
     var store = storeFor(false);
     if (!store) {
       if (op.op === 'resolveFileInput') throw new P.Error('FERRYX_UPLOAD_ERR:stale:this document has not been observed; observe again');

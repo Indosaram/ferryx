@@ -20,6 +20,10 @@ pub struct DesignModeSnapshot {
     #[serde(default)]
     pub css: String,
     pub dom_elements: Vec<DomElementBox>,
+    /// The picked element's ref in the tab's observe store (Chromium engine tabs): the name a
+    /// browser `observe` gives the same element, which `act` accepts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_ref: Option<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -61,6 +65,7 @@ mod tests {
             screenshot_png_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=".to_string(),
             outer_html: String::new(),
             css: String::new(),
+            element_ref: None,
             dom_elements: vec![
                 DomElementBox {
                     id: "el-1".to_string(),

@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
+use ferryx_browser_engine_protocol::ELEMENT_PICK_BINDING;
 use serde_json::{json, Value};
 
 use super::service::recheck_act;
@@ -95,6 +96,68 @@ pub async fn eval_isolated(browser_id: &str, script: &str) -> Result<String, Bro
             Err(error) => return Err(error),
         }
     }
+}
+
+/// Gives the element picker's `pickReady` post a channel in the agent's isolated world: the
+/// [`ELEMENT_PICK_BINDING`] Ferryx added to that world only, so page script can neither call it
+/// nor forge a pick. Runs before [`crate::browser::bridge::picker_arm_script`], which posts
+/// through `__ferryxWorld`.
+fn pick_channel_script() -> String {
+    format!(
+        r#"(() => {{
+  const bind = globalThis.{ELEMENT_PICK_BINDING};
+  if (typeof bind !== 'function') throw new Error('the element pick binding is not installed in this world');
+  const api = globalThis.__ferryxWorld || (globalThis.__ferryxWorld = {{}});
+  api.post = (message) => {{
+    if (!message || message.kind !== 'pickReady') return false;
+    bind(String(message.token));
+    return true;
+  }};
+}})();"#
+    )
+}
+
+/// Arms Ferryx's element picker in the tab: the user's next click on the page picks an element,
+/// and the engine reports it as a call of [`ELEMENT_PICK_BINDING`] carrying `token`. The picker
+/// runs in the agent's isolated world, so the picked element gets a ref from the same store an
+/// observe uses ([`read_element_pick`]).
+pub async fn arm_element_pick(browser_id: &str, token: &str) -> Result<(), BrowserError> {
+    call(
+        browser_id,
+        "Runtime.addBinding",
+        json!({ "name": ELEMENT_PICK_BINDING, "executionContextName": WORLD_NAME }),
+    )
+    .await?;
+    let script = format!(
+        "{}\n{}",
+        pick_channel_script(),
+        crate::browser::bridge::picker_arm_script(token)
+    );
+    eval_isolated(browser_id, &script).await.map(|_| ())
+}
+
+/// Removes the picker's listeners and outline and drops its pick.
+pub async fn disarm_element_pick(browser_id: &str) -> Result<(), BrowserError> {
+    eval_isolated(browser_id, crate::browser::bridge::PICKER_DISARM_SCRIPT)
+        .await
+        .map(|_| ())
+}
+
+/// The armed picker's pick (the JSON `PICKER_READ_SCRIPT` reads) and the picked element's ref.
+pub async fn read_element_pick(browser_id: &str) -> Result<(String, String), BrowserError> {
+    let pick = eval_isolated(browser_id, crate::browser::bridge::PICKER_READ_SCRIPT).await?;
+    let reference = observe::parse_pick_ref(
+        &eval_isolated(browser_id, &observe::pick_ref_script()).await?,
+    )?;
+    Ok((pick, reference))
+}
+
+/// The token of a pick call: the payload of the engine's forwarded `Runtime.bindingCalled` for
+/// [`ELEMENT_PICK_BINDING`], or `None` for any other binding.
+pub fn picked_token(params: &Value) -> Option<&str> {
+    (params.get("name")?.as_str()? == ELEMENT_PICK_BINDING)
+        .then(|| params.get("payload")?.as_str())
+        .flatten()
 }
 
 /// A CDP event the tab's engine forwarded (child sessions, network log, drag data).

@@ -517,6 +517,33 @@ pub fn chord_to_action_in(
         .map(|(_, native)| *native)
 }
 
+/// Every chord that triggers the guest action `native` (a [`chord_to_action`] id) under the
+/// user's bindings: the override's chords, none for an unbound action, else the defaults.
+/// Native sources that must claim an action's keys before the page sees them (a Chromium
+/// engine tab) register these; [`chord_to_action`] still decides what a pressed chord means.
+pub fn guest_action_chords(native: &str, platform: KeyPlatform) -> Vec<Chord> {
+    with_native_overrides(|overrides| guest_action_chords_in(overrides, native, platform))
+}
+
+pub fn guest_action_chords_in(
+    overrides: Option<&NativeOverrides>,
+    native: &str,
+    platform: KeyPlatform,
+) -> Vec<Chord> {
+    let Some((ts, _)) = BROWSER_ACTION_IDS.iter().find(|(_, id)| *id == native) else {
+        return Vec::new();
+    };
+    match overrides.and_then(|overrides| overrides.get(*ts)) {
+        Some(Some(bindings)) => bindings
+            .all()
+            .iter()
+            .filter_map(|binding| binding_chord(binding, platform))
+            .collect(),
+        Some(None) => Vec::new(),
+        None => default_chords(NativeConsumer::BrowserGuest, ts, platform),
+    }
+}
+
 /// The shortcut_dispatch event (and digit) the macOS main-window monitor emits for any of
 /// `candidates` (one physical key may be reported by keyCode and by character), or None.
 pub fn monitor_action(candidates: &[Chord]) -> Option<(&'static str, Option<u8>)> {
@@ -754,6 +781,39 @@ mod tests {
     fn primary(platform: KeyPlatform, key: KeyId, shift: bool) -> Chord {
         let mac = platform == KeyPlatform::Mac;
         chord(key, !mac, mac, false, shift)
+    }
+
+    #[test]
+    fn guest_action_chords_follow_the_defaults_and_the_overrides() {
+        for platform in PLATFORMS {
+            assert_eq!(
+                guest_action_chords_in(None, "show-history", platform),
+                vec![primary(platform, KeyId::Letter('h'), true)]
+            );
+            for chord in guest_action_chords_in(None, "pick-element", platform) {
+                assert_eq!(chord_to_action_in(None, chord, platform), Some("pick-element"));
+            }
+        }
+        let mut overrides = NativeOverrides::new();
+        overrides.insert(
+            "browser.searchSuggestions".into(),
+            Some(NativeBindings::One(NativeBinding {
+                key: "k".into(),
+                primary: true,
+                control: false,
+                alt: true,
+                shift: false,
+            })),
+        );
+        overrides.insert("browser.showHistory".into(), None);
+        assert_eq!(
+            guest_action_chords_in(Some(&overrides), "search-suggestions", KeyPlatform::Linux),
+            vec![chord(KeyId::Letter('k'), true, false, true, false)]
+        );
+        let unbound = guest_action_chords_in(Some(&overrides), "show-history", KeyPlatform::Mac);
+        assert!(unbound.is_empty());
+        let unknown = guest_action_chords_in(None, "no-such-action", KeyPlatform::Mac);
+        assert!(unknown.is_empty());
     }
 
     #[test]

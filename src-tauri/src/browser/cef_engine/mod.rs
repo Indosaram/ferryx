@@ -11,9 +11,13 @@
 //! and [`headless_osr`] keeps their latest frames.
 //! Closing stdin ends the engine.
 
+use crate::browser::bridge::keys::{self, Chord, KeyId, KeyPlatform};
 use crate::browser::{BrowserAppearance, BrowserError, LogicalRect};
 pub use ferryx_browser_engine_protocol::{ClosedReason, Event};
-use ferryx_browser_engine_protocol::{Command as EngineCommand, ExtensionCall, Rect};
+use ferryx_browser_engine_protocol::{
+    Command as EngineCommand, ExtensionCall, KeyChord, Rect, MODIFIER_ALT, MODIFIER_COMMAND,
+    MODIFIER_CONTROL, MODIFIER_SHIFT,
+};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -915,6 +919,15 @@ pub fn ensure_running(
                 platform::configure(&mut command, launch.parent);
             }
             command.args(ENGINE_SWITCHES);
+            command.arg(format!(
+                "--{}={}",
+                ferryx_browser_engine_protocol::ACCELERATORS_SWITCH,
+                accelerator_chords()
+                    .iter()
+                    .map(KeyChord::token)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
             if cfg!(debug_assertions) {
                 command.args(debug_engine_args(
                     std::env::var(DEBUG_ENGINE_ARGS_ENV).ok().as_deref(),
@@ -1935,6 +1948,108 @@ pub fn fill(browser_id: &str, script: String) -> Result<(), BrowserError> {
     )
 }
 
+/// The pane shortcuts of a Chromium tab (served by the pane's engine tools, since the engine
+/// draws its own toolbar). Their chords are claimed in the engine before the page or Chrome's
+/// own shortcuts see them, so they work while the page has keyboard focus.
+const ACCELERATOR_ACTIONS: [&str; 3] = ["show-history", "pick-element", "search-suggestions"];
+
+/// The Windows virtual-key code CEF reports for `key` on every platform.
+fn engine_key_code(key: KeyId) -> Option<i32> {
+    Some(match key {
+        KeyId::Letter(letter) => i32::from(letter.to_ascii_uppercase() as u8),
+        KeyId::Digit(digit) => 0x30 + i32::from(digit),
+        KeyId::Comma => 0xBC,
+        KeyId::Equal => 0xBB,
+        KeyId::Minus => 0xBD,
+        KeyId::BracketLeft => 0xDB,
+        KeyId::BracketRight => 0xDD,
+        KeyId::Tab => 0x09,
+        KeyId::PageUp => 0x21,
+        KeyId::PageDown => 0x22,
+        KeyId::Other => return None,
+    })
+}
+
+fn engine_chord(chord: Chord) -> Option<KeyChord> {
+    let flag = |on: bool, bit: u32| if on { bit } else { 0 };
+    Some(KeyChord::new(
+        engine_key_code(chord.key)?,
+        flag(chord.ctrl, MODIFIER_CONTROL)
+            | flag(chord.meta, MODIFIER_COMMAND)
+            | flag(chord.alt, MODIFIER_ALT)
+            | flag(chord.shift, MODIFIER_SHIFT),
+    ))
+}
+
+/// The chords of [`ACCELERATOR_ACTIONS`] under the user's current bindings.
+fn accelerator_chords() -> Vec<KeyChord> {
+    let platform = KeyPlatform::current();
+    ACCELERATOR_ACTIONS
+        .iter()
+        .flat_map(|action| keys::guest_action_chords(action, platform))
+        .filter_map(engine_chord)
+        .collect()
+}
+
+/// Hands the running engines the accelerator chords again, after the user changed a binding.
+pub fn push_accelerators() {
+    let command = EngineCommand::Accelerators {
+        chords: accelerator_chords(),
+    };
+    let profiles: Vec<String> = ENGINES.lock().keys().cloned().collect();
+    for profile in profiles {
+        send(&profile, &command);
+    }
+}
+
+/// The pane action an engine's [`Event::Accelerator`] chord stands for: the same lookup the
+/// other native key sources use, limited to [`ACCELERATOR_ACTIONS`].
+pub fn accelerator_action(chord: KeyChord) -> Option<&'static str> {
+    let action = keys::chord_to_action(
+        Chord {
+            key: key_of_engine_code(chord.key_code)?,
+            ctrl: chord.modifiers & MODIFIER_CONTROL != 0,
+            meta: chord.modifiers & MODIFIER_COMMAND != 0,
+            alt: chord.modifiers & MODIFIER_ALT != 0,
+            shift: chord.modifiers & MODIFIER_SHIFT != 0,
+        },
+        KeyPlatform::current(),
+    )?;
+    ACCELERATOR_ACTIONS.contains(&action).then_some(action)
+}
+
+/// The inverse of [`engine_key_code`].
+fn key_of_engine_code(code: i32) -> Option<KeyId> {
+    let code = u8::try_from(code).ok()?;
+    Some(match code {
+        b'A'..=b'Z' => KeyId::Letter(code.to_ascii_lowercase() as char),
+        b'0'..=b'9' => KeyId::Digit(code - b'0'),
+        0xBC => KeyId::Comma,
+        0xBB => KeyId::Equal,
+        0xBD => KeyId::Minus,
+        0xDB => KeyId::BracketLeft,
+        0xDD => KeyId::BracketRight,
+        0x09 => KeyId::Tab,
+        0x21 => KeyId::PageUp,
+        0x22 => KeyId::PageDown,
+        _ => return None,
+    })
+}
+
+/// Puts every shown engine window back directly above its Ferryx window (macOS; a no-op in the
+/// engine elsewhere, where the windows are child windows that keep their stacking).
+pub fn raise_windows() {
+    let profiles: Vec<String> = ENGINES
+        .lock()
+        .iter()
+        .filter(|(_, engine)| engine.parent != HEADLESS_PARENT)
+        .map(|(profile, _)| profile.clone())
+        .collect();
+    for profile in profiles {
+        send(&profile, &EngineCommand::Raise);
+    }
+}
+
 /// Brings the tab's window back into view after the page changed: Windows repaints the app's
 /// own windows around it, macOS puts the engine's windows back above the Ferryx window.
 pub fn repaint(browser_id: &str) {
@@ -2310,6 +2425,43 @@ mod tests {
                 height: 300
             }
         );
+    }
+
+    #[test]
+    fn pane_shortcut_chords_round_trip_through_the_engine() {
+        for key in [
+            KeyId::Letter('a'),
+            KeyId::Letter('z'),
+            KeyId::Digit(0),
+            KeyId::Digit(9),
+            KeyId::Comma,
+            KeyId::Equal,
+            KeyId::Minus,
+            KeyId::BracketLeft,
+            KeyId::BracketRight,
+            KeyId::Tab,
+            KeyId::PageUp,
+            KeyId::PageDown,
+        ] {
+            let code = engine_key_code(key).expect("a key with a virtual-key code");
+            assert_eq!(key_of_engine_code(code), Some(key));
+        }
+        assert_eq!(engine_key_code(KeyId::Other), None);
+        let chords = accelerator_chords();
+        assert_eq!(chords.len(), ACCELERATOR_ACTIONS.len());
+        for (chord, action) in chords.into_iter().zip(ACCELERATOR_ACTIONS) {
+            assert_eq!(accelerator_action(chord), Some(action));
+        }
+        // Another app chord (Mod+L focuses the address bar) is never claimed from the page.
+        let focus_address = engine_chord(Chord {
+            key: KeyId::Letter('l'),
+            ctrl: !cfg!(target_os = "macos"),
+            meta: cfg!(target_os = "macos"),
+            alt: false,
+            shift: false,
+        })
+        .expect("Mod+L");
+        assert_eq!(accelerator_action(focus_address), None);
     }
 
     #[test]
