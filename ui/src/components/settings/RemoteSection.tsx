@@ -636,7 +636,14 @@ export function RemoteSection({
       return;
     }
     try {
-      if (store.getState().hosts[target.hostId]) await inventory.forget(target.hostId);
+      if (store.getState().hosts[target.hostId]) {
+        const forgotten = await inventory.forget(target.hostId);
+        if (!forgotten) {
+          // The account record is already revoked; the next daemon reconcile prune clears any
+          // surviving local paired row.
+          console.warn("Could not forget local paired host after account revoke:", target.hostId);
+        }
+      }
       await refreshAccountMachines(token, origin);
       if (isTauri()) await inventory.refresh();
     } finally {
