@@ -87,5 +87,6 @@ export async function openPairedStructuredChat(
       code: "OPERATION_OUTCOME_UNKNOWN",
     });
   }
-  return { hostId, hostLabel: text("hostLabel") ?? hostId, sessionId, cwdLabel: text("cwdLabel") ?? "." };
+  // An owner row with no label is named by its id, as the daemon names it in a refusal.
+  return { hostId, hostLabel: text("hostLabel")?.trim() || hostId, sessionId, cwdLabel: text("cwdLabel") ?? "." };
 }

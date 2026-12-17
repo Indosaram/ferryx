@@ -484,6 +484,16 @@ describe("App paired desktop shell", () => {
       expect(findView(split.props!.layout.layoutsByTabId![tab].root)).toBe("chat");
     });
 
+    it("names a paired host with no label by its host id, the label its refusals carry", async () => {
+      remoteHostStore.setState(s => ({ ...s, nativeStatus: "ready", machineFeaturesEnabled: true }));
+      seed([paired], paired.workspaceId);
+      await mount();
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Select paired worktree" })); });
+      expect(split.props).toMatchObject({ chatRemoteProject: true, remoteHostLabel: "host-a" });
+      await act(async () => { tips.run!("use-chat-ui"); });
+      expect(toastMocks.info).toHaveBeenLastCalledWith(expect.stringContaining("host-a"));
+    });
+
     it("has the chat tip say chat could not connect when the pane's spawn on the paired host failed", async () => {
       readyHostA();
       seed([paired], paired.workspaceId);

@@ -627,7 +627,11 @@ function hostIdForProject(project: RegisteredProject | undefined): string {
       : LOCAL_HOST_ID;
 }
 
-/** The name a remote project's machine goes by: its SSH host label or the paired host's display name. */
+/**
+ * The name a remote project's machine goes by: its SSH host label or the paired host's display name.
+ * A paired host with no label is named by its host id, the same fallback the daemon's forward lanes
+ * put in a refusal's `details.hostLabel`, so a pane's notice and its refusal banner name one host.
+ */
 function projectHostLabel(project: RegisteredProject): string | undefined {
   const target = project.target;
   if (target?.kind === "ssh") {
@@ -635,7 +639,9 @@ function projectHostLabel(project: RegisteredProject): string | undefined {
       ? getCachedSshHosts()?.find((h) => h.id === target.hostId)?.label ?? target.hostId
       : target.hostId;
   }
-  if (target?.kind === "pairedDaemon") return remoteHostStore.getState().hosts[target.hostId]?.displayName ?? "Remote";
+  if (target?.kind === "pairedDaemon") {
+    return remoteHostStore.getState().hosts[target.hostId]?.displayName?.trim() || target.hostId;
+  }
   return undefined;
 }
 

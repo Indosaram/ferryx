@@ -60,6 +60,13 @@ describe("paired structured chat adapter", () => {
     expect(PAIRED_STRUCTURED_CHAT_COMMAND).toBe("cmd_paired_structured_chat");
   });
 
+  it("names an owner that answered no label by its host id", async () => {
+    const call = vi.fn(async () => ({ hostId: "host-9", hostLabel: " ", sessionId: "sc-1", cwdLabel: "." }));
+    await expect(openPairedStructuredChat("daemon-session:abc", "codex", call)).resolves.toMatchObject({
+      hostLabel: "host-9",
+    });
+  });
+
   it("never reports an open without a session as opened", async () => {
     await expect(openPairedStructuredChat("daemon-session:abc", "codex", async () => ({ ok: true }))).rejects.toMatchObject({
       code: "OPERATION_OUTCOME_UNKNOWN",
