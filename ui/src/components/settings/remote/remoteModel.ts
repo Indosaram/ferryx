@@ -88,6 +88,7 @@ export function mergePairedHosts(accountMachines: AccountMachineView[], state: R
       grantScope: effectiveScope,
       lastSeenAt: m.lastSeenAt,
       sshHostId: local?.sshHostId,
+      publishedOrigins: local?.publishedOrigins,
     };
   });
   return [
@@ -101,21 +102,6 @@ export function mergePairedHosts(accountMachines: AccountMachineView[], state: R
 export type MixedItem =
   | { kind: "paired"; id: string; name: string; host: HostEndpoint }
   | { kind: "ssh"; id: string; name: string; host: SshHost };
-
-/**
- * Saved SSH hosts that a paired machine is reached through, keyed by that machine's hostId. The
- * daemon stores `sshHostId` only after an SSH forward's handshake proved it reaches the machine,
- * so such a host is one of that machine's routes, not a second machine.
- */
-export function linkedSshHosts(paired: readonly HostEndpoint[], sshHosts: readonly SshHost[]): Map<string, SshHost> {
-  const byId = new Map(sshHosts.map((host) => [host.id, host]));
-  const linked = new Map<string, SshHost>();
-  for (const host of paired) {
-    const ssh = host.sshHostId ? byId.get(host.sshHostId) : undefined;
-    if (ssh) linked.set(host.hostId, ssh);
-  }
-  return linked;
-}
 
 export function matchesQuery(item: MixedItem, query: string): boolean {
   if (!query.trim()) return true;

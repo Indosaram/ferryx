@@ -1384,6 +1384,16 @@ export async function revokeInstallKey(origin: string, sessionToken: string, key
   if (!res.ok) await throwAccountResponseError(res, "REVOKE_INSTALL_KEY_FAILED", "Failed to revoke install key");
 }
 
+/** Removes a machine from the account (`POST .../machines/{id}/revoke`, 204 on success). */
+export async function revokeMachine(origin: string, sessionToken: string, machineRecordId: string): Promise<void> {
+  const url = `${cleanOrigin(origin)}/api/account/v1/machines/${encodeURIComponent(machineRecordId)}/revoke`;
+  const res = await fetchWithTimeout(url, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${sessionToken}` },
+  });
+  if (!res.ok) await throwAccountResponseError(res, "REVOKE_MACHINE_FAILED", "Failed to remove the machine from the account");
+}
+
 export async function listPendingMachineRequests(
   origin: string,
   sessionToken: string,
