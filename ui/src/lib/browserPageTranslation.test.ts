@@ -54,10 +54,25 @@ async function settle(phase: PageTranslationSnapshot["phase"]): Promise<PageTran
 
 describe("page translation content script", () => {
   let fetchSpy: ReturnType<typeof vi.fn>;
+  let xhrOpenSpy: ReturnType<typeof vi.fn>;
+
+  /** The page made no HTTP request of its own: translation runs on the engine's local model. */
+  const expectNoNetwork = () => {
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(xhrOpenSpy).not.toHaveBeenCalled();
+  };
 
   beforeEach(() => {
     fetchSpy = vi.fn();
     vi.stubGlobal("fetch", fetchSpy);
+    xhrOpenSpy = vi.fn();
+    vi.stubGlobal(
+      "XMLHttpRequest",
+      class {
+        open = xhrOpenSpy;
+        send = vi.fn();
+      },
+    );
     document.body.innerHTML = `
       <article>
         <h1 id="title">Guten Tag</h1>
@@ -97,7 +112,7 @@ describe("page translation content script", () => {
     expect(runInPage({ op: "restore" })).toEqual({ phase: "idle", sourceLang: "de" });
     expect(document.getElementById("title")?.textContent).toBe("Guten Tag");
     expect(document.querySelector("p")?.textContent).toBe("Ein kurzer Satz.");
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expectNoNetwork();
   });
 
   it("answers an unsupported pair with the typed unavailable state and no network call", async () => {
@@ -109,7 +124,7 @@ describe("page translation content script", () => {
 
     expect(await settle("unavailable")).toEqual({ phase: "unavailable", reason: "pair", sourceLang: "de", targetLang: "hi" });
     expect(document.getElementById("title")?.textContent).toBe("Guten Tag");
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expectNoNetwork();
   });
 
   it("reports model download progress for a downloadable pair, then translates", async () => {
@@ -126,6 +141,8 @@ describe("page translation content script", () => {
     engine.release();
     await settle("translated");
     expect(document.getElementById("title")?.textContent).toBe("KO:Guten Tag");
+    // The engine fetches the model itself (component updater); the page never does.
+    expectNoNetwork();
   });
 
   it("answers a downloadable pair the engine cannot create with the typed model state, and never asks again", async () => {
@@ -141,12 +158,12 @@ describe("page translation content script", () => {
     expect(await settle("unavailable")).toEqual({ phase: "unavailable", reason: "model", sourceLang: "de", targetLang: "en" });
     expect(engine.creates).toBe(1);
     expect(document.getElementById("title")?.textContent).toBe("Guten Tag");
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expectNoNetwork();
   });
 
   it("says the engine cannot translate when the tab has no on-device Translator API", () => {
     expect(runInPage({ op: "detect" })).toEqual({ phase: "unavailable", reason: "engine", sourceLang: null, targetLang: null });
-    expect(fetchSpy).not.toHaveBeenCalled();
+    expectNoNetwork();
   });
 
   it("refuses a target that is already the page language", async () => {

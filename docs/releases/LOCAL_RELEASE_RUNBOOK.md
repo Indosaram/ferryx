@@ -1111,7 +1111,10 @@ bun scripts/browser-engine/release-engine.mjs build --out "$ENGINE_OUT" --signto
 ```
 
 `build` runs `bundle-engine --release`, signs inside out (framework libraries, the framework,
-each helper app with `entitlements/helper.plist`, the outer app with `entitlements/engine.plist`:
+each helper app with `entitlements/helper.plist` except the base `ferryx_engine Helper.app`,
+which gets `entitlements/utility-helper.plist` (adds `disable-library-validation` so the
+on-device translation service can load Google-signed TranslateKit), the outer app with
+`entitlements/engine.plist`:
 allow-jit and unsigned executable memory for V8, camera and microphone for pages), checks
 `codesign --verify --deep --strict` and records `spctl`, zips with `ditto` (symlinks and modes
 kept), and writes `engine-<platform>.zip` plus `engine-<platform>.json`. Copy the Windows pair

@@ -129,9 +129,10 @@ export function pageTranslationRuntime(freshCore: TranslatorCore, request: PageT
         }
       });
     } catch {
-      // The engine reported the pair as downloadable but could not create its translator (an
-      // engine build without the on-device translation component, a failed model download):
-      // the pair is unavailable here, a typed state rather than the engine's own message.
+      // The engine reported the pair as downloadable but could not create its translator (a
+      // failed model download, or an engine whose translation service cannot load TranslateKit,
+      // as the macOS engines up to 156.2.0-ferryx.2 under library validation): the pair is
+      // unavailable here, a typed state rather than the engine's own message.
       s.unobtainable.add(pair);
       if (generation === s.generation) s.snapshot = { phase: "unavailable", reason: "model", sourceLang, targetLang };
       return;
