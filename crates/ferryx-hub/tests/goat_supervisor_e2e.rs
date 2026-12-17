@@ -2,6 +2,9 @@
 //! G1 (BYOK + BYO harness + RuntimeStamp) + G2 (multi-machine FTS5 memory & session sync)
 //! + G3 (unified Supervisor Chat API; the standalone `GET /supervisor` page is removed)
 //! + holder-only execution with idempotent `requestId` turns.
+//!
+//! Unix only: the BYO harness under test is `/bin/sh` and the requests go through `curl`.
+#![cfg(unix)]
 
 use std::path::PathBuf;
 use std::process::Command;
