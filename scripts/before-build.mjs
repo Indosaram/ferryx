@@ -1,7 +1,14 @@
 #!/usr/bin/env bun
 /**
- * The shared tauri beforeBuildCommand: always fetches the pinned FFmpeg SDK the build links
- * against, and stages the pinned Chromium engine payload only for a release/assemble run.
+ * The shared tauri beforeBuildCommand: always makes sure the pinned FFmpeg SDK the build links
+ * against is present, and stages the pinned Chromium engine payload only for a release/assemble run.
+ *
+ * The FFmpeg SDK fetch targets the HOST triple on purpose, never TAURI_ENV_TARGET_TRIPLE:
+ * src-tauri/resources/ffmpeg/sdk is the local link-time SDK .cargo/config.toml points FFMPEG_DIR
+ * at, so it must match the machine that runs cargo. Keying it to the bundle target makes every
+ * cross-target `tauri build` wipe the working SDK and drop a foreign-platform one in its place
+ * (T18). Release builds never touch this path: they set FFMPEG_DIR (fetch-ffmpeg.mjs is then a
+ * no-op) or empty the beforeBuildCommand in their overlay config.
  *
  * Dev builds (`cargo tauri dev`, `cargo tauri build --debug`) run this hook too; staging the
  * ~150-400 MB engine zip there would slow every dev build and no dev bundle needs it, so the
@@ -30,7 +37,7 @@ function run(command, args) {
   if (result.status !== 0) process.exit(result.status ?? 1);
 }
 
-run("bun", ["scripts/fetch-ffmpeg.mjs", "--from-env"]);
+run("bun", ["scripts/fetch-ffmpeg.mjs"]);
 
 if (process.env.FERRYX_ENGINE_STAGED === "1") {
   // The release script already staged every platform it packages.

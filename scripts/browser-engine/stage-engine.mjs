@@ -104,7 +104,10 @@ export async function fetchManifest(version, { fetchImpl = fetchBytes, publicKey
   }
   const manifest = JSON.parse(bytes.toString("utf8"));
   // The staging target dir is gitignored; only the record the bootstrap verifies is written.
-  if (manifest.schemaVersion !== 1) {
+  // Manifests published before the schema field existed carry no schemaVersion; they are exactly
+  // the schema-1 shape ({ version, platforms }), so a missing field defaults to 1.
+  const schemaVersion = manifest.schemaVersion ?? 1;
+  if (schemaVersion !== 1) {
     throw new Error(`the engine manifest is schema ${manifest.schemaVersion}, this stager reads 1`);
   }
   return manifest;
