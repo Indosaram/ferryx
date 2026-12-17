@@ -122,9 +122,23 @@ impl PairedChatRoute {
     }
 }
 
-/// One value as one path segment: a `/` or `..` inside it can never address another route.
-fn path_segment(value: &str) -> String {
-    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+/// One value as one path segment. Every byte outside RFC 3986's unreserved set is
+/// percent-encoded (`%2F`, `%20`, `%25`, ...), so a `/` or `?` inside it can never address another
+/// route, and the owner's path extractor reads back exactly the value that was sent. Form encoding
+/// would not: it writes a space as `+`, which a path reads back as a literal `+`.
+pub(crate) fn path_segment(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut segment = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            segment.push(char::from(byte));
+        } else {
+            segment.push('%');
+            segment.push(char::from(HEX[usize::from(byte >> 4)]));
+            segment.push(char::from(HEX[usize::from(byte & 0x0F)]));
+        }
+    }
+    segment
 }
 
 /// Why a paired owner cannot serve chat, as a refusal's `details.cause` names it.
@@ -1166,7 +1180,8 @@ mod tests {
         for (id, segment) in [
             (attachment_id.as_str(), attachment_id.as_str()),
             ("../escape", "..%2Fescape"),
-            ("a/b c", "a%2Fb+c"),
+            ("a/b c", "a%2Fb%20c"),
+            ("a+b%", "a%2Bb%25"),
         ] {
             let op = ReferenceChatFileOp::Remove {
                 attachment_id: id.into(),

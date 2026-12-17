@@ -28,8 +28,8 @@ use crate::paired_host::inventory::{GrantScope, HostView};
 use crate::paired_host::secure_http::HttpResponse;
 use crate::paired_host::service::PairedHostService;
 use crate::remote::reference_chat::paired_forward::{
-    capability_status, inventory_unreadable, name_owner_refusal, transport_error, OwnerHost,
-    PairedChatRoute, RefusalCause,
+    capability_status, inventory_unreadable, name_owner_refusal, path_segment, transport_error,
+    OwnerHost, PairedChatRoute, RefusalCause,
 };
 use crate::scoped_contracts::{Epoch, ScopeError, ScopeErrorCode};
 use crate::structured_chat::StructuredChatRequest;
@@ -436,12 +436,13 @@ fn mutation_options() -> RequestOptions {
     }
 }
 
-/// One id as one path segment: never empty, never a dot segment, `/` encoded.
+/// One id as one path segment: never empty, never a dot segment, percent-encoded by the same
+/// rule the reference-chat lane uses.
 fn segment(value: &str, name: &str) -> Result<String, Refusal> {
     if value.is_empty() || value == "." || value == ".." {
         return Err(invalid(format!("`{name}` is missing or not an id")));
     }
-    Ok(url::form_urlencoded::byte_serialize(value.as_bytes()).collect())
+    Ok(path_segment(value))
 }
 
 fn optional_u64(

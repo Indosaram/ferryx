@@ -190,7 +190,7 @@ fn ids_cursors_and_bodies_land_where_the_owner_reads_them() {
     assert_eq!(approve.method, "POST");
     assert_eq!(
         approve.path,
-        "/api/v1/structured-chat/sessions/sc%2F1/approvals/req+1"
+        "/api/v1/structured-chat/sessions/sc%2F1/approvals/req%201"
     );
     let sent: Value = serde_json::from_slice(approve.body.as_deref().unwrap()).unwrap();
     assert_eq!(sent["decision"], "accept");
