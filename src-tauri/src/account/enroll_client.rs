@@ -1013,7 +1013,9 @@ mod tests {
             .await;
         assert_eq!(computed.as_deref(), Some(format!("{:064x}", 23).as_str()));
         // Omit never asks for a key, so a taken-over install cannot bounce the record.
-        let omitted = DeviceKeyPolicy::Omit.compute_with("https://account.example", key).await;
+        let omitted = DeviceKeyPolicy::Omit
+            .compute_with("https://account.example", key)
+            .await;
         assert_eq!(omitted, None);
     }
 

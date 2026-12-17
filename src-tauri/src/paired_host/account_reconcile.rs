@@ -282,7 +282,7 @@ impl PairedHostService {
             report.blocked = Some("NOT_SIGNED_IN".into());
             return report;
         };
-        let list = match self.account_machines(&credential).await {
+        let mut list = match self.account_machines(&credential).await {
             Ok(list) => list,
             Err(code) => {
                 report.blocked = Some(code);
@@ -314,9 +314,7 @@ impl PairedHostService {
             self.heal_own_enrollment(&credential, &listed, local.as_deref(), &mut report)
                 .await;
         } else {
-            tracing::debug!(
-                "account machine list was not an authoritative array; prune skipped"
-            );
+            tracing::debug!("account machine list was not an authoritative array; prune skipped");
         }
         report
     }
@@ -407,24 +405,22 @@ impl PairedHostService {
         report: &mut ReconcileReport,
     ) {
         let Some(local) = local else { return };
-        if listed
-            .iter()
-            .any(|machine| machine.machine_id == local)
-        {
+        if listed.iter().any(|machine| machine.machine_id == local) {
             return;
         }
         if self.reconcile_state.is_parked(local).await {
             return;
         }
-        let record = crate::ipc::run_blocking(|| {
-            Ok(crate::account::enroll_client::load_enrollment_record())
-        })
-        .await
-        .ok()
-        .flatten();
-        let Some(record) = record.filter(|record| {
-            record.account_origin.trim_end_matches('/') == credential.origin
-        }) else {
+        let record =
+            crate::ipc::run_blocking(
+                || Ok(crate::account::enroll_client::load_enrollment_record()),
+            )
+            .await
+            .ok()
+            .flatten();
+        let Some(record) = record
+            .filter(|record| record.account_origin.trim_end_matches('/') == credential.origin)
+        else {
             // No local enrollment: signing in owns enrollment, through `ensure_enrollment`.
             return;
         };
@@ -433,10 +429,9 @@ impl PairedHostService {
         let Some(_claim) = self.reconcile_state.claim(local).await else {
             return;
         };
-        let policy = match listed
-            .iter()
-            .find(|machine| machine.machine_record_id.as_deref() == Some(record.machine_record_id.as_str()))
-        {
+        let policy = match listed.iter().find(|machine| {
+            machine.machine_record_id.as_deref() == Some(record.machine_record_id.as_str())
+        }) {
             // Our own record id at our own epoch under another machine id: this install's
             // identity was regenerated, so the device key takes its offline record back.
             Some(machine)

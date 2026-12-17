@@ -7820,7 +7820,10 @@ impl DaemonServer {
                     )
                     .await;
                 drop(daemon);
-                if !report.paired.is_empty() || !report.skipped.is_empty() || !report.forgotten.is_empty() {
+                if !report.paired.is_empty()
+                    || !report.skipped.is_empty()
+                    || !report.forgotten.is_empty()
+                {
                     tracing::info!(
                         paired = ?report.paired,
                         skipped = ?report.skipped.iter().map(|skip| (&skip.machine_id, &skip.code)).collect::<Vec<_>>(),
