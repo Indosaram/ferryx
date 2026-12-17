@@ -15,7 +15,7 @@ use crate::remote::reference_chat::files as reference_files;
 
 pub use crate::daemon::protocol::DesktopChatFileReply;
 
-fn daemon_failure(response: DaemonResponse) -> IpcError {
+pub(crate) fn daemon_failure(response: DaemonResponse) -> IpcError {
     match response {
         DaemonResponse::Error {
             message,

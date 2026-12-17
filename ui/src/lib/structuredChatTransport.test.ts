@@ -513,4 +513,48 @@ describe("structured chat wire adapters", () => {
     const result = await transport({ op: "clear", sessionId: "s1", body: {} }, SIGNAL);
     expect(result).toEqual({ ok: true, data: 11 });
   });
+
+  it.each([
+    ["PascalCase", "SessionNotFound", 404, "NOT_FOUND"],
+    ["SCREAMING_SNAKE IpcErrorCode", "SESSION_NOT_FOUND", 404, "SESSION_NOT_FOUND"],
+    ["owner not-found", "NOT_FOUND", 404, "NOT_FOUND"],
+    ["conflict", "CONTROL_CONFLICT", 409, "CONTROL_CONFLICT"],
+    ["outcome unknown", "OPERATION_OUTCOME_UNKNOWN", 409, "OPERATION_OUTCOME_UNKNOWN"],
+    ["invalid", "INVALID_ARGUMENT", 400, "INVALID_ARGUMENT"],
+    ["forbidden", "PERMISSION_DENIED", 403, "PERMISSION_DENIED"],
+    ["expired", "TARGET_EXPIRED", 410, "TARGET_EXPIRED"],
+    ["unsupported", "UNSUPPORTED", 422, "UNSUPPORTED"],
+    ["timeout", "TIMEOUT", 504, "TIMEOUT"],
+    ["custom owner code", "HOST_REPAIR_REQUIRED", 500, "HOST_REPAIR_REQUIRED"],
+  ])("keeps a %s IPC refusal's code, status family and details", async (_family, code, status, expected) => {
+    let seen = 0;
+    const transport = structuredChatTransportFrom(async (request, signal) => {
+      const reply = await structuredChatIpcWire(async () => {
+        throw { code, message: "refused", details: { hostId: "host-9", cause: "expired" } };
+      })(request, signal);
+      seen = reply.status;
+      return reply;
+    });
+    const result = await transport({ op: "interrupt", sessionId: "s1", body: {} }, SIGNAL);
+    expect(seen).toBe(status);
+    expect(result).toEqual({
+      ok: false,
+      code: expected,
+      message: "refused",
+      details: { hostId: "host-9", cause: "expired" },
+    });
+  });
+
+  it("carries an HTTP refusal's details and omits them when there are none", () => {
+    expect(
+      decodeStructuredReply("turn", 410, {
+        error: { code: "TARGET_EXPIRED", message: "gone", details: { cause: "expired" } },
+      }),
+    ).toEqual({ ok: false, code: "TARGET_EXPIRED", message: "gone", details: { cause: "expired" } });
+    expect(decodeStructuredReply("turn", 404, { error: { code: "NOT_FOUND", message: "gone" } })).toEqual({
+      ok: false,
+      code: "NOT_FOUND",
+      message: "gone",
+    });
+  });
 });
