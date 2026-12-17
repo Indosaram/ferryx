@@ -1134,7 +1134,8 @@ async fn remote_terminal_spawn_forwards_worktree_and_cwd_to_daemon() {
                                 history_segments: vec![],
                                 remote_generation: None,
                                 binary_output: false,
-                                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
+                                vt_query_ownership:
+                                    crate::daemon::protocol::VtQueryOwnership::Client,
                             },
                             _ => DaemonResponse::Pong,
                         };
@@ -3496,7 +3497,8 @@ async fn test_p13_attach_routes_through_descriptor_and_reinstalls_proxy() {
                                     history_segments: vec![],
                                     remote_generation: None,
                                     binary_output: false,
-                                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
+                                    vt_query_ownership:
+                                        crate::daemon::protocol::VtQueryOwnership::Client,
                                 }
                             } else {
                                 DaemonResponse::Error {
@@ -4373,7 +4375,8 @@ async fn attach_against_mock_daemon(capabilities: Vec<String>) -> (bool, Option<
                                 history_segments: vec![],
                                 remote_generation: None,
                                 binary_output: false,
-                                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
+                                vt_query_ownership:
+                                    crate::daemon::protocol::VtQueryOwnership::Client,
                             }
                         }
                         _ => DaemonResponse::Error {

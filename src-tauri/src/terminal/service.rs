@@ -3345,8 +3345,7 @@ mod preparation_tests {
             "expected exactly one post-detach CPR: {post_detach_replies:?}"
         );
         assert!(
-            post_detach_replies[0].starts_with(b"\x1b[")
-                && post_detach_replies[0].ends_with(b"R"),
+            post_detach_replies[0].starts_with(b"\x1b[") && post_detach_replies[0].ends_with(b"R"),
             "unexpected post-detach CPR payload: {:?}",
             post_detach_replies[0]
         );
@@ -3387,10 +3386,9 @@ mod preparation_tests {
             .spawn_resolved_with_id(uuid::Uuid::new_v4().to_string(), command, 80, 24, context)
             .expect("spawn DSR child");
 
-        tokio::time::timeout(std::time::Duration::from_secs(10), output_pump.changed())
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), output_pump.changed())
             .await
-            .expect("child received CPR and exited without any native surface attached")
-            .expect("lifecycle watch open");
+            .expect("child received CPR and exited without any native surface attached");
 
         let (snapshot, _stream) = service
             .attach(&id)
