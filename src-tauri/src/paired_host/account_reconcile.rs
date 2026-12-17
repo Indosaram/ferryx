@@ -1143,10 +1143,20 @@ mod tests {
         // Revoked: the record is absent from the list.
         assert_eq!(policy(&[], &local), DeviceKeyPolicy::Omit);
         // Taken over at a higher epoch.
-        let taken = vec![machine("other-install", "https://account.example", "record-1", 4)];
+        let taken = vec![machine(
+            "other-install",
+            "https://account.example",
+            "record-1",
+            4,
+        )];
         assert_eq!(policy(&taken, &local), DeviceKeyPolicy::Omit);
         // Identity regenerated: our record id and epoch, another machine id.
-        let regenerated = vec![machine("other-machine", "https://account.example", "record-1", 3)];
+        let regenerated = vec![machine(
+            "other-machine",
+            "https://account.example",
+            "record-1",
+            3,
+        )];
         assert_eq!(policy(&regenerated, &local), DeviceKeyPolicy::Compute);
     }
 
@@ -1155,12 +1165,30 @@ mod tests {
     /// removed machine from ever rejoining.
     #[test]
     fn self_heal_errors_park_only_on_terminal_codes() {
-        assert!(matches!(enroll_code_class("ACCOUNT_MACHINE_CLAIMED", 409), Class::Terminal));
-        assert!(matches!(enroll_code_class("ACCOUNT_UNREACHABLE", 0), Class::Retryable));
-        assert!(matches!(enroll_code_class("ACCOUNT_HTTP_429", 429), Class::Retryable));
-        assert!(matches!(enroll_code_class("ACCOUNT_HTTP_503", 503), Class::Retryable));
-        assert!(matches!(enroll_code_class("ENROLLMENT_CODE_REFUSED", 0), Class::Retryable));
-        assert!(matches!(enroll_code_class("ACCOUNT_BAD_RESPONSE", 0), Class::Terminal));
+        assert!(matches!(
+            enroll_code_class("ACCOUNT_MACHINE_CLAIMED", 409),
+            Class::Terminal
+        ));
+        assert!(matches!(
+            enroll_code_class("ACCOUNT_UNREACHABLE", 0),
+            Class::Retryable
+        ));
+        assert!(matches!(
+            enroll_code_class("ACCOUNT_HTTP_429", 429),
+            Class::Retryable
+        ));
+        assert!(matches!(
+            enroll_code_class("ACCOUNT_HTTP_503", 503),
+            Class::Retryable
+        ));
+        assert!(matches!(
+            enroll_code_class("ENROLLMENT_CODE_REFUSED", 0),
+            Class::Retryable
+        ));
+        assert!(matches!(
+            enroll_code_class("ACCOUNT_BAD_RESPONSE", 0),
+            Class::Terminal
+        ));
     }
 
     /// The list is authoritative only as a JSON array; a 200 with any other body must not prune.

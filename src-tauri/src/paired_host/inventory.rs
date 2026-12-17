@@ -892,8 +892,7 @@ impl Inventory {
             .get_mut(id)
             .ok_or(InventoryError::StaleGeneration)?;
         row.attach = Some(HostAttach {
-            machine_attach_public_key: base64::engine::general_purpose::STANDARD
-                .encode([7u8; 32]),
+            machine_attach_public_key: base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
             enrollment_epoch: "1".into(),
         });
         self.commit(candidate, id)
