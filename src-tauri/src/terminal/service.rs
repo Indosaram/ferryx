@@ -3245,7 +3245,7 @@ mod preparation_tests {
         if cfg!(windows) {
             command.args(["/D", "/Q", "/K", "echo DSR_READY"]);
         } else {
-            command.args(["-c", "printf 'DSR_READY\\r\\n'; read _"]);
+            command.args(["-c", "printf 'DSR_READY\\r\\n'; exec tail -f /dev/null"]);
         }
         let context = super::super::pty::ResolvedSpawnContext {
             root: root.path().to_owned(),
