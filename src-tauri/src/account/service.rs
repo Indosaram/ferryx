@@ -1537,10 +1537,8 @@ fn release_supervisor_leases_of(store: &mut AccountStore, machine_id: &str, now:
 /// The device key the account stores: exactly 64 lowercase hex characters. Any other shape
 /// is treated as absent, as if an older client had sent none.
 fn accepted_device_key(raw: Option<&str>) -> Option<String> {
-    raw.filter(|key| {
-        key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    })
-    .map(str::to_owned)
+    raw.filter(|key| key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .map(str::to_owned)
 }
 
 /// Third enroll tier: a reinstall of the same device (same owner, same device key) takes back

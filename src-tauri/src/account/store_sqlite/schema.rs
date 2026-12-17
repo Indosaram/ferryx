@@ -653,8 +653,8 @@ mod tests {
     /// A v6 account database on disk (every migration up to the sidebar documents) holding one
     /// user and one machine row written without the device key column.
     fn seed_v6_database(dir: &Path) {
-        let mut conn = Connection::open(dir.join(super::super::STORE_SQLITE_FILENAME))
-            .expect("open raw db");
+        let mut conn =
+            Connection::open(dir.join(super::super::STORE_SQLITE_FILENAME)).expect("open raw db");
         init_schema(&mut conn, true).unwrap();
         migrate_to_v3(&mut conn).unwrap();
         migrate_to_v4(&mut conn).unwrap();
