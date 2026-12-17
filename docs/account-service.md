@@ -134,6 +134,98 @@ never clears `remote-auth.json`, and never signals a running terminal session.
 
 `--origin` overrides `FERRYX_ACCOUNT_ORIGIN` for that one command.
 
+## Machine identity and duplicates
+
+A machine's account identity is a random Ed25519 keypair in `identity.json`, so any reinstall that
+loses the remote data directory used to enroll as a brand-new machine and leave the old record
+behind forever. To recognise that reinstall, the enrolling client attaches a *device key* to the
+enrollment request.
+
+The device key is the lowercase hex SHA-256 of the UTF-8 bytes
+`"ferryx-device-key-v1\0" + <normalized account origin> + "\0" + <raw OS machine id, trimmed, lowercased> + "\0" + <OS user>`.
+The raw machine id never leaves the process: it is not logged, not sent, and not persisted; only
+the hash crosses the wire, unsigned like `displayName`. The raw id comes from `IOPlatformUUID`
+(`/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice`) on macOS, the first non-empty of
+`/etc/machine-id` and `/var/lib/dbus/machine-id` on Linux (an empty, `uninitialized` or all-zero
+value counts as unreadable), and the `MachineGuid` registry value under
+`HKLM\SOFTWARE\Microsoft\Cryptography` on Windows. The OS user is the numeric uid on unix (so
+the daemon and the CLI agree whatever their environment) and the lowercased `USERNAME` on
+Windows. The origin is normalized with the account origin normalizer before hashing.
+
+No key is produced, and enrollment then behaves exactly as before this change, when:
+
+- the machine id cannot be read or is a placeholder,
+- the process runs in a Linux container (`/.dockerenv`, `/run/.containerenv`, or a non-empty
+  `container` environment variable), because images share a baked machine id,
+- `FERRYX_ENROLL_DEVICE_KEY=0` is set. Cloud sandbox slots enroll with this variable in the
+  environment, since pooled boxes must never claim a device identity.
+
+Because the key includes the origin and the OS user, a hash from another account service or
+another user never collides. All reads and subprocess calls for the key run on blocking threads.
+
+### Offline-only takeover
+
+The enroll endpoint matches in three tiers: first the machine id, then owner plus public key,
+then the device key. The device-key tier considers every record with the same owner and the same
+non-empty key. If *any* of them is live, the request creates a new record: a live match means a
+second install (a cloned VM, a copied disk) is running beside the first, and the two must stay
+apart. Only when every same-device record is offline does the enrolling machine take over the
+most recently seen one (ties broken by enrollment time, then record id, so the choice is
+deterministic): the record keeps its `machineRecordId`, moves to the new machine id, and its
+enrollment epoch increments. "Live" is decided by the relay's control-channel registry alone —
+a `lastSeenAt` that still looks fresh is not trusted — so a standalone `ferryx-account`, which
+sees no control channels, treats every record as live and never takes one over; it still stores
+the key. The lookup runs before the plan machine-limit check, so a reinstall at the plan limit
+still enrolls (the takeover reuses the slot instead of consuming a new one).
+
+A takeover is a reinstall: the old install's supervisor leases are released (as on revoke) rather
+than handed to a process that never held them, pending machine requests are re-pointed to the new
+machine id, and the takeover is logged with the old and new machine ids. An older client that
+sends no key never wipes the stored one. A malformed key (anything but 64 lowercase hex) is
+treated as absent.
+
+`lastSeenAt` is real: the relay refreshes it when an account machine's control channel is
+admitted (including a reconnect) and every 120 s while that channel stays open, with a 60 s
+minimum gap between writes so a reconnect storm does not become a write storm. It is never
+touched on close — a fresh `lastSeenAt` reads as online for 300 s, so a close-touch would show a
+disconnected machine as online for five minutes. The write is a targeted single-row `UPDATE`
+(never a whole-store rewrite) on a blocking thread; a read-only standby logs the refusal at debug
+level. Settings shows this value as "Last seen".
+
+### Reconcile prune
+
+A daemon that removes a machine from the account does not clean up other machines' inventories.
+Each daemon's periodic reconcile therefore prunes its own: after a successful, authoritative
+machine list (an HTTP 200 whose body is a JSON array — anything else skips the prune), every
+paired-host inventory row that came from the account (carries an attach binding), belongs to the
+same relay origin, and whose machine id is not in the list and is not the local installation is
+forgotten, and the UI is notified. Rows paired manually by PIN and rows of another origin are
+never forgotten, a machine with a reconcile already in flight is skipped, and nothing is pruned
+when the list fails or is not authoritative. One accepted side effect: signing into a different
+account on the same relay forgets the previous account's rows; they return when you sign back in.
+
+A machine whose own record vanished (it was removed while it stayed signed in) re-enrolls by
+itself on the next reconcile. It sends its device key when its identity was regenerated — the
+takeover above then reuses its old record — and omits the key when the record was revoked or
+already taken over at a higher epoch, so two installs sharing a key never keep taking one record
+from each other. A terminal refusal such as `ACCOUNT_MACHINE_CLAIMED` parks the machine for the
+daemon's lifetime; transient failures are retried. Removing a machine for good therefore means
+signing out on it, which the removal confirmation in Settings says.
+
+### Rollout and cleanup
+
+Every new wire field (`deviceKey` on the enroll request and on machine views) is optional in both
+directions, so old clients against a new service and new clients against an old service keep
+working; the SQLite store gains the `device_key` column through a forward-only schema migration
+that a read-only standby skips. Deploying the updated production relay is an owner action — see
+the "Production relay build" section of `docs/releases/LOCAL_RELEASE_RUNBOOK.md`.
+
+Nothing here deletes or expires existing account records by itself. The duplicates your account
+already collected are cleaned up deliberately: from Settings > Remote machines (offline machines
+carry a Remove action) or with the CLI — `ferryx-cli account machines` lists them and
+`ferryx-cli account machines remove <id>` frees a slot; `remove --duplicates` flags records of
+the same device by an equal non-empty device key in addition to a matching machine id or key.
+
 ## What replaced the PIN
 
 `ferryx pair generate` and the Remote Access pairing-code button no longer issue credentials. They
