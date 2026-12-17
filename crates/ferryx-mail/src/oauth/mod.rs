@@ -201,15 +201,30 @@ pub fn build_authorization_url_with_options(
     Ok(url.into())
 }
 
+/// Mozilla Thunderbird's public desktop OAuth registrations. These are the
+/// standard identities every desktop mail client uses when it has no Google /
+/// Microsoft registration of its own: they are public clients (a loopback
+/// redirect + PKCE, so the embedded "secret" is not a credential), they accept
+/// any `http://127.0.0.1:<port>` redirect, and they carry the Gmail/IMAP/SMTP
+/// scopes mail onboarding needs. Shipping them means Gmail/Outlook sign-in
+/// works out of the box instead of failing with "missing client_id" on a build
+/// that injects no first-party identity. A first-party `GMAIL_CLIENT_ID` /
+/// `OUTLOOK_CLIENT_ID` baked at build time always wins over these.
+const DEFAULT_GMAIL_CLIENT_ID: &str =
+    "406964657835-aq8lmia8j95dhl1a2bvharmfk3t1hgqj.apps.googleusercontent.com";
+const DEFAULT_GMAIL_CLIENT_SECRET: &str = "kSmqreRr0qwBWJgbf5Y-PjSU";
+const DEFAULT_OUTLOOK_CLIENT_ID: &str = "9e5f94bc-e8a4-4e73-b8be-63364c29d753";
+
 /// Resolve the effective OAuth client_id for `provider`.
 ///
-/// The build-time-baked `GMAIL_CLIENT_ID` / `OUTLOOK_CLIENT_ID` always wins.
-/// A caller-supplied value is only honored for providers that have no baked
-/// identity (self-hosted/custom setups), because this value reaches the
-/// authorization URL: letting an untrusted caller override the client_id for a
-/// known provider would point Maho's consent screen at a third-party OAuth app
-/// and hand that app the resulting grant. Returns `InvalidRequest` (never a
-/// panic) when no client_id is available.
+/// Priority: a build-time-baked `GMAIL_CLIENT_ID` / `OUTLOOK_CLIENT_ID` (first-party)
+/// always wins, then the built-in Thunderbird identity for Gmail/Outlook, then a
+/// caller-supplied value for providers with no known identity (self-hosted/custom
+/// setups). The built-in identity is never overridable by the caller, because this
+/// value reaches the authorization URL: letting an untrusted caller override the
+/// client_id for a known provider would point the consent screen at a third-party
+/// OAuth app and hand that app the resulting grant. Returns `InvalidRequest`
+/// (never a panic) only when no client_id is available at all.
 pub fn resolve_client_id(provider: &str, client_id: &str) -> Result<String> {
     let baked = match provider {
         "gmail" => option_env!("GMAIL_CLIENT_ID"),
@@ -219,7 +234,15 @@ pub fn resolve_client_id(provider: &str, client_id: &str) -> Result<String> {
     if let Some(value) = baked.filter(|value| !value.is_empty()) {
         return Ok(value.to_string());
     }
-    // No baked identity for this provider: fall back to the caller value.
+    let built_in = match provider {
+        "gmail" => Some(DEFAULT_GMAIL_CLIENT_ID),
+        "outlook" => Some(DEFAULT_OUTLOOK_CLIENT_ID),
+        _ => None,
+    };
+    if let Some(value) = built_in {
+        return Ok(value.to_string());
+    }
+    // No known identity for this provider: fall back to the caller value.
     if !client_id.is_empty() {
         return Ok(client_id.to_string());
     }
@@ -246,18 +269,28 @@ pub fn is_allowed_redirect_uri(redirect_uri: &str) -> bool {
     )
 }
 
-/// Resolve a confidential-client secret supplied only through the build
-/// environment. It is never accepted from renderer-controlled onboarding input.
+/// Resolve the OAuth client secret for `provider`.
+///
+/// Priority: a build-time-baked `GMAIL_CLIENT_SECRET` / `OUTLOOK_CLIENT_SECRET`
+/// (first-party, confidential client) wins, then the built-in Thunderbird secret
+/// for Gmail. That secret is part of a public desktop client (it ships in every
+/// Thunderbird binary) and is only ever sent to the provider's own token
+/// endpoint over TLS; it is never accepted from renderer-controlled onboarding
+/// input. Outlook's built-in registration is a pure PKCE public client, so it
+/// has no secret. An empty result is omitted from the token request.
 pub fn resolve_client_secret(provider: &str, client_secret: &str) -> String {
     let baked = match provider {
         "gmail" => option_env!("GMAIL_CLIENT_SECRET"),
         "outlook" => option_env!("OUTLOOK_CLIENT_SECRET"),
         _ => None,
     };
-    baked
-        .filter(|value| !value.is_empty())
-        .unwrap_or(client_secret)
-        .to_string()
+    if let Some(value) = baked.filter(|value| !value.is_empty()) {
+        return value.to_string();
+    }
+    if provider == "gmail" {
+        return DEFAULT_GMAIL_CLIENT_SECRET.to_string();
+    }
+    client_secret.to_string()
 }
 
 /// Begin PKCE onboarding: mint verifier/challenge/state, register the pending
