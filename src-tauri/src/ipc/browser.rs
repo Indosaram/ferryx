@@ -6230,7 +6230,7 @@ async fn install_bundled_engine<R: tauri::Runtime>(
         .path()
         .resource_dir()
         .map_err(|error| IpcError::new(crate::ipc::error::IpcErrorCode::IoError, error.to_string()))?;
-    let dir = crate::ipc::run_blocking(move || {
+    let dir: Option<std::path::PathBuf> = crate::ipc::run_blocking(move || {
         install(&data_dir, &resource_dir, ENGINE_EXECUTABLE).map_err(engine_install_error)
     })
     .await??;
