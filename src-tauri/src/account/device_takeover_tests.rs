@@ -64,10 +64,9 @@ fn seed_keyed_machine(fx: &Fixture, owner: &str, machine_id: &str, key: &str, la
 
 /// Installs a relay-style liveness probe under which only `live` machine ids are connected.
 fn probe_live(fx: &Fixture, live: &'static [&'static str]) {
-    fx.state
-        .set_liveness_probe(Some(Arc::new(move |machine_id: &str| {
-            live.iter().any(|id| *id == machine_id)
-        })));
+    let live: std::collections::HashSet<&'static str> = live.iter().copied().collect();
+    let probe = move |machine_id: &str| live.contains(machine_id);
+    fx.state.set_liveness_probe(Some(Arc::new(probe)));
 }
 
 fn machines_of(fx: &Fixture, owner: &str) -> Vec<MachineRecord> {
