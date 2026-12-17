@@ -23,7 +23,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::daemon::protocol::{DaemonResponse, StructuredChatRoute};
-use crate::structured_chat::StructuredChatRequest;
 use crate::paired_host::client::{ClientError, RequestOptions, VAULT_SYNC_REQUEST_TIMEOUT};
 use crate::paired_host::inventory::{GrantScope, HostView};
 use crate::paired_host::secure_http::HttpResponse;
@@ -33,6 +32,7 @@ use crate::remote::reference_chat::paired_forward::{
     RefusalCause,
 };
 use crate::scoped_contracts::{Epoch, ScopeError, ScopeErrorCode};
+use crate::structured_chat::StructuredChatRequest;
 use crate::terminal::paired_daemon::Descriptor;
 
 /// What an owner advertises when its gateway serves `open-for-pane` to a paired machine peer.
