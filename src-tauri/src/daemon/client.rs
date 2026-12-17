@@ -1420,6 +1420,7 @@ fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::LoadSession
             | DaemonRequest::RemoteSetActiveSelection { .. }
             | DaemonRequest::RemoteSetWindowFocused { .. }
+            | DaemonRequest::SetSessionVisibility { .. }
             | DaemonRequest::SessionMute { .. }
             | DaemonRequest::PairedTerminalDescriptor { .. }
             | DaemonRequest::RetryPairedSession { .. }
@@ -1647,6 +1648,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::RemoteSetActiveSelection { .. } => "remoteSetActiveSelection",
         DaemonRequest::RemoteGetActiveSelection => "remoteGetActiveSelection",
         DaemonRequest::RemoteSetWindowFocused { .. } => "remoteSetWindowFocused",
+        DaemonRequest::SetSessionVisibility { .. } => "setSessionVisibility",
         DaemonRequest::SessionMute { .. } => "sessionMute",
         DaemonRequest::SubscribeRemoteEvents => "subscribeRemoteEvents",
         DaemonRequest::UpgradeBinary { .. } => "upgradeBinary",
@@ -7784,6 +7786,31 @@ impl DaemonClient {
             .await?;
         match resp {
             DaemonResponse::RemoteSetActiveSelectionOk => Ok(()),
+            DaemonResponse::Error { message, .. } => {
+                Err(IpcError::new(IpcErrorCode::InternalError, message))
+            }
+            _ => Err(IpcError::new(
+                IpcErrorCode::InternalError,
+                "Unexpected daemon response",
+            )),
+        }
+    }
+
+    /// Tells the daemon whether a desktop viewer is currently displaying `session_id` so
+    /// hidden remote SSH sessions can be throttled to background priority/coalescing.
+    pub async fn set_session_visibility(
+        &self,
+        session_id: &str,
+        visible: bool,
+    ) -> Result<(), IpcError> {
+        let resp = self
+            .send_request(DaemonRequest::SetSessionVisibility {
+                session_id: session_id.to_owned(),
+                visible,
+            })
+            .await?;
+        match resp {
+            DaemonResponse::SetSessionVisibilityOk => Ok(()),
             DaemonResponse::Error { message, .. } => {
                 Err(IpcError::new(IpcErrorCode::InternalError, message))
             }

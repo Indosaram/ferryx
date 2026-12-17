@@ -2125,6 +2125,14 @@ pub enum DaemonRequest {
     RemoteSetWindowFocused {
         focused: bool,
     },
+    /// Hints whether a session currently has a visible desktop viewport. When false and no
+    /// other active viewer is attached, remote SSH sessions downgrade to low-frequency
+    /// coalesced background polling so hidden tabs cannot saturate narrow links.
+    #[serde(rename_all = "camelCase")]
+    SetSessionVisibility {
+        session_id: String,
+        visible: bool,
+    },
     /// Mutes or unmutes phone push for one session; the panel still lists it.
     #[serde(rename_all = "camelCase")]
     SessionMute {
@@ -3088,6 +3096,7 @@ pub enum DaemonResponse {
     },
     RemoteSetActiveSelectionOk,
     RemoteSetWindowFocusedOk,
+    SetSessionVisibilityOk,
     SessionMuteOk,
     #[serde(rename_all = "camelCase")]
     RemoteGetActiveSelectionOk {

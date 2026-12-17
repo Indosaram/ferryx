@@ -36,7 +36,7 @@ use crate::worktree::WorktreeIdentity;
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 #[cfg(unix)]
@@ -5623,54 +5623,143 @@ impl ScreenReadings {
     }
 }
 
+#[derive(Default)]
+struct StreamAttachmentState {
+    counts: HashMap<String, crate::daemon::protocol::StreamAttachmentCounts>,
+    grid_viewers: HashMap<String, usize>,
+    /// Sessions whose desktop native surface is currently background-detached (hidden) while
+    /// keeping its daemon `Attach` stream alive for instant tab-switch reattach.
+    desktop_hidden: HashSet<String>,
+}
+
 /// Live local attach streams per session, split by whether they carry output. `DescribeSession`
 /// reports it so a client can prove how many output-carrying streams a session really has.
 #[derive(Default)]
-struct StreamAttachmentRegistry(
-    Mutex<HashMap<String, crate::daemon::protocol::StreamAttachmentCounts>>,
-);
+struct StreamAttachmentRegistry(Mutex<StreamAttachmentState>);
 
 impl StreamAttachmentRegistry {
-    fn track(&self, session_id: &str, control_only: bool) -> StreamAttachmentGuard<'_> {
-        let mut counts = self.0.lock();
-        let entry = counts.entry(session_id.to_owned()).or_default();
-        if control_only {
-            entry.control += 1;
-        } else {
-            entry.output += 1;
+    fn track<'a>(
+        &'a self,
+        server: &'a DaemonServer,
+        session_id: &str,
+        control_only: bool,
+    ) -> StreamAttachmentGuard<'a> {
+        {
+            let mut state = self.0.lock();
+            let entry = state.counts.entry(session_id.to_owned()).or_default();
+            if control_only {
+                entry.control += 1;
+            } else {
+                entry.output += 1;
+            }
+        }
+        if !control_only {
+            server.sync_remote_output_demand(session_id);
         }
         StreamAttachmentGuard {
-            registry: self,
+            server,
             session_id: session_id.to_owned(),
             control_only,
         }
     }
 
+    fn track_grid<'a>(&'a self, server: &'a DaemonServer, session_id: &str) -> GridViewerGuard<'a> {
+        {
+            let mut state = self.0.lock();
+            *state.grid_viewers.entry(session_id.to_owned()).or_insert(0) += 1;
+        }
+        server.sync_remote_output_demand(session_id);
+        GridViewerGuard {
+            server,
+            session_id: session_id.to_owned(),
+        }
+    }
+
+    fn set_desktop_visibility(&self, session_id: &str, visible: bool) {
+        let mut state = self.0.lock();
+        if visible {
+            state.desktop_hidden.remove(session_id);
+        } else {
+            state.desktop_hidden.insert(session_id.to_owned());
+        }
+    }
+
+    fn clear_session(&self, session_id: &str) {
+        self.0.lock().desktop_hidden.remove(session_id);
+    }
+
+    fn has_active_viewer(&self, session_id: &str, active_selection: Option<&str>) -> bool {
+        if active_selection == Some(session_id) {
+            return true;
+        }
+        let state = self.0.lock();
+        if state.grid_viewers.get(session_id).copied().unwrap_or(0) > 0 {
+            return true;
+        }
+        let output_streams = state.counts.get(session_id).map(|c| c.output).unwrap_or(0);
+        if state.desktop_hidden.contains(session_id) {
+            output_streams > 1
+        } else {
+            output_streams > 0
+        }
+    }
+
     fn counts(&self, session_id: &str) -> crate::daemon::protocol::StreamAttachmentCounts {
-        self.0.lock().get(session_id).copied().unwrap_or_default()
+        self.0
+            .lock()
+            .counts
+            .get(session_id)
+            .copied()
+            .unwrap_or_default()
     }
 }
 
 /// Counts one attach stream for as long as its pump runs.
 struct StreamAttachmentGuard<'a> {
-    registry: &'a StreamAttachmentRegistry,
+    server: &'a DaemonServer,
     session_id: String,
     control_only: bool,
 }
 
 impl Drop for StreamAttachmentGuard<'_> {
     fn drop(&mut self) {
-        let mut counts = self.registry.0.lock();
-        if let Some(entry) = counts.get_mut(&self.session_id) {
-            if self.control_only {
-                entry.control = entry.control.saturating_sub(1);
-            } else {
-                entry.output = entry.output.saturating_sub(1);
-            }
-            if entry.output == 0 && entry.control == 0 {
-                counts.remove(&self.session_id);
+        {
+            let mut state = self.server.stream_attachments.0.lock();
+            if let Some(entry) = state.counts.get_mut(&self.session_id) {
+                if self.control_only {
+                    entry.control = entry.control.saturating_sub(1);
+                } else {
+                    entry.output = entry.output.saturating_sub(1);
+                }
+                if entry.output == 0 && entry.control == 0 {
+                    state.counts.remove(&self.session_id);
+                }
             }
         }
+        if !self.control_only {
+            self.server.sync_remote_output_demand(&self.session_id);
+        }
+    }
+}
+
+/// Counts one `SubscribeGrid` stream for as long as it runs.
+struct GridViewerGuard<'a> {
+    server: &'a DaemonServer,
+    session_id: String,
+}
+
+impl Drop for GridViewerGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut state = self.server.stream_attachments.0.lock();
+            if let Some(count) = state.grid_viewers.get_mut(&self.session_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.grid_viewers.remove(&self.session_id);
+                }
+            }
+        }
+        self.server.sync_remote_output_demand(&self.session_id);
     }
 }
 
@@ -6578,6 +6667,26 @@ impl DaemonServer {
             code: Some("RD_UNSUPPORTED".into()),
             details: None,
         }
+    }
+
+    fn sync_remote_output_demand(&self, session_id: &str) {
+        let active_selection = self
+            .remote_state
+            .active_selection
+            .read()
+            .as_ref()
+            .and_then(|sel| sel.session_id.clone());
+        let demand = if self
+            .stream_attachments
+            .has_active_viewer(session_id, active_selection.as_deref())
+        {
+            crate::terminal::remote::OutputDemand::Active
+        } else {
+            crate::terminal::remote::OutputDemand::Background
+        };
+        self.terminal_service
+            .remote()
+            .set_output_demand(session_id, demand);
     }
 
     async fn capabilities(&self, is_local: bool) -> Vec<String> {
@@ -11168,6 +11277,7 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::Close { session_id }) => {
+                    self.stream_attachments.clear_session(&session_id);
                     #[cfg(feature = "local-split-qa")]
                     let tok = super::qa_producers::record_daemon_mutation_ingress(&session_id, "close", b"close");
                     if self.session_router.is_local_session(&session_id) {
@@ -11390,7 +11500,7 @@ impl DaemonServer {
                                 };
                                 // Counted before the answer is written, so a client that has its attach
                                 // answer already sees this stream in `DescribeSession`.
-                                let _attachment_guard = self.stream_attachments.track(&session_id, control_only);
+                                let _attachment_guard = self.stream_attachments.track(self, &session_id, control_only);
                                 let mut resp_json = serde_json::to_string(&resp).unwrap();
                                 resp_json.push('\n');
                                 let _ = write_half.write_all(resp_json.as_bytes()).await;
@@ -12391,7 +12501,22 @@ impl DaemonServer {
                     if let Some(path) = ssh_store_path {
                         *self.remote_state.ssh_store_path.write() = Some(path);
                     }
+                    let prev_session_id = self
+                        .remote_state
+                        .active_selection
+                        .read()
+                        .as_ref()
+                        .and_then(|sel| sel.session_id.clone());
+                    let next_session_id = selection.as_ref().and_then(|sel| sel.session_id.clone());
                     self.remote_state.set_active_selection_opt(selection);
+                    if let Some(prev) = prev_session_id.as_deref() {
+                        if Some(prev) != next_session_id.as_deref() {
+                            self.sync_remote_output_demand(prev);
+                        }
+                    }
+                    if let Some(next) = next_session_id.as_deref() {
+                        self.sync_remote_output_demand(next);
+                    }
                     DaemonResponse::RemoteSetActiveSelectionOk
                 }
                 Ok(DaemonRequest::RemoteGetActiveSelection) => {
@@ -12401,6 +12526,12 @@ impl DaemonServer {
                 Ok(DaemonRequest::RemoteSetWindowFocused { focused }) => {
                     self.remote_state.set_desktop_window_focused(focused);
                     DaemonResponse::RemoteSetWindowFocusedOk
+                }
+                Ok(DaemonRequest::SetSessionVisibility { session_id, visible }) => {
+                    self.stream_attachments
+                        .set_desktop_visibility(&session_id, visible);
+                    self.sync_remote_output_demand(&session_id);
+                    DaemonResponse::SetSessionVisibilityOk
                 }
                 Ok(DaemonRequest::SessionMute { session_ref, muted }) => {
                     match self.remote_state.set_session_push_muted(&session_ref, muted).await {
@@ -12839,6 +12970,7 @@ impl DaemonServer {
                             }
                             return;
                         };
+                        let _grid_guard = self.stream_attachments.track_grid(self, &session_id);
                         let mut subscriber = crate::remote::mirror::GridSubscriber::new(cols, rows);
                         let Ok(mut ok) = serde_json::to_vec(&DaemonResponse::SubscribeGridOk) else { return; };
                         ok.push(b'\n');

@@ -2237,6 +2237,7 @@ async fn ssh_bridge_pty_read_with_agent_state_capability_gating() {
     let client_without = SshBridgeClient {
         control: Arc::new(Mutex::new(ctrl1)),
         reader: Arc::new(Mutex::new(rdr1)),
+        reader_priority: None,
         host_id: "test-host".into(),
         owner_id: "test-owner".into(),
         epoch: Epoch(1),
@@ -2260,6 +2261,7 @@ async fn ssh_bridge_pty_read_with_agent_state_capability_gating() {
     let client_with = SshBridgeClient {
         control: Arc::new(Mutex::new(ctrl2)),
         reader: Arc::new(Mutex::new(rdr2)),
+        reader_priority: None,
         host_id: "test-host".into(),
         owner_id: "test-owner".into(),
         epoch: Epoch(1),

@@ -3627,7 +3627,11 @@ impl DaemonSessionService {
                 self.session_metadata.write().insert(id.clone(), meta);
             }
             let (restore_cols, restore_rows) = (record.descriptor.cols, record.descriptor.rows);
-            if let Err(error) = self.terminal_service.remote().restore(record.descriptor) {
+            if let Err(error) = self
+                .terminal_service
+                .remote()
+                .restore_background(record.descriptor)
+            {
                 tracing::warn!(%id, %error, "Skipping failed remote session restore");
                 self.session_router.remove_workspace(&id);
                 self.session_metadata.write().remove(&id);
