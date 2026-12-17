@@ -88,6 +88,21 @@ describe("paired structured chat adapter", () => {
     });
     expect(routes).toEqual([{ host: { hostId: "host-9" } }, { host: { hostId: "host-9" } }]);
   });
+
+  it("keeps a forwarded mutation whose reply was lost as an unknown outcome", async () => {
+    // cmd_paired_structured_chat rejects a lost forward with OPERATION_OUTCOME_UNKNOWN.
+    const transport = pairedStructuredChatTransport("host-9", async () => {
+      throw {
+        code: "OPERATION_OUTCOME_UNKNOWN",
+        message: "the owning host may already have applied this request",
+        details: { type: "ambiguousDelivery" },
+      };
+    });
+    await expect(transport({ op: "turn", sessionId: "sc-1", body: { text: "hi" } }, SIGNAL)).resolves.toMatchObject({
+      ok: false,
+      code: "OPERATION_OUTCOME_UNKNOWN",
+    });
+  });
 });
 
 describe("remote structured chat adapter", () => {

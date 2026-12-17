@@ -237,18 +237,40 @@ pub async fn cmd_structured_chat(
 ///
 /// `route` is `{pane: {backendSessionId}}` for `openForPane` and `{host: {hostId}}` for every
 /// later op. The daemon forwards each op once on a fresh connection: a mutation whose reply was
-/// lost is `OPERATION_OUTCOME_UNKNOWN`, never resent.
+/// lost is `OPERATION_OUTCOME_UNKNOWN`, never resent, whether the owner's reply or this
+/// computer's daemon reply was the one lost.
 #[tauri::command]
 pub async fn cmd_paired_structured_chat(
     daemon: tauri::State<'_, Arc<crate::daemon::DaemonClient>>,
     route: StructuredChatRoute,
     request: StructuredChatRequest,
 ) -> Result<Value, IpcError> {
-    paired_reply(
-        daemon
-            .send_request_one_shot(DaemonRequest::StructuredChatForward { route, request })
-            .await?,
-    )
+    let mutates = crate::remote::structured_chat_forward::op_mutates(&request.op);
+    let response = daemon
+        .send_request_one_shot(DaemonRequest::StructuredChatForward { route, request })
+        .await
+        .map_err(|error| forward_transport_failure(mutates, error))?;
+    paired_reply(response)
+}
+
+/// The daemon that forwards the op did not answer. A mutation it may already have forwarded is
+/// an unknown outcome, so the surface never offers it as a plain failed send; a read keeps the
+/// transport error and is simply asked again.
+fn forward_transport_failure(mutates: bool, error: IpcError) -> IpcError {
+    if !mutates || !crate::daemon::client::delivery_outcome_unknown(&error) {
+        return error;
+    }
+    let failure = IpcError::new(
+        IpcErrorCode::OperationOutcomeUnknown,
+        format!(
+            "the owning host may already have applied this request; it was not sent again ({})",
+            error.message
+        ),
+    );
+    match error.details {
+        Some(details) => failure.with_details(details),
+        None => failure,
+    }
 }
 
 /// The owner's 2xx body, or its refusal as an `IpcError` that keeps the owner's own code and
@@ -377,6 +399,41 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(older.code, IpcErrorCode::InternalError);
+    }
+
+    #[test]
+    fn a_lost_reply_to_a_forwarded_mutation_is_an_unknown_outcome() {
+        use crate::remote::structured_chat_forward::op_mutates;
+        let lost = || {
+            let details = serde_json::json!({ "type": "ambiguousDelivery" });
+            IpcError::new(IpcErrorCode::IoError, "connection reset").with_details(details)
+        };
+        for op in ["turn", "steer", "approve", "closeSession", "openForPane"] {
+            assert!(op_mutates(op), "{op} mutates");
+        }
+        let unknown = forward_transport_failure(true, lost());
+        assert_eq!(unknown.code, IpcErrorCode::OperationOutcomeUnknown);
+        assert_eq!(unknown.details.unwrap()["type"], "ambiguousDelivery");
+
+        // The daemon's own unknown-outcome answer stays one.
+        let answered = IpcError::new(IpcErrorCode::OperationOutcomeUnknown, "lost");
+        let answered = forward_transport_failure(true, answered);
+        assert_eq!(answered.code, IpcErrorCode::OperationOutcomeUnknown);
+
+        // A read keeps the transport error: asking again is safe.
+        for op in ["history", "events", "listSessions", "media"] {
+            assert!(!op_mutates(op), "{op} is a read");
+        }
+        let read = forward_transport_failure(false, lost());
+        assert_eq!(read.code, IpcErrorCode::IoError);
+
+        // A mutation that never reached the daemon is a plain failure.
+        let refused = IpcError::new(IpcErrorCode::HostUnavailable, "no daemon");
+        let refused = forward_transport_failure(true, refused);
+        assert_eq!(refused.code, IpcErrorCode::HostUnavailable);
+
+        // An op the table does not name is treated as a mutation.
+        assert!(op_mutates("somethingNew"));
     }
 
     #[test]

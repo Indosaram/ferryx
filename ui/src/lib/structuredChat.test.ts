@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import {
   STRUCTURED_CHAT_QUEUED_FAILED,
+  STRUCTURED_CHAT_OUTCOME_UNKNOWN_MESSAGE,
   STRUCTURED_CHAT_REVERT_FILES_UNSUPPORTED,
   STRUCTURED_CHAT_SEND_FAILED,
   STRUCTURED_CHAT_SESSION_ENDED,
@@ -208,6 +209,22 @@ describe("useStructuredChat sending", () => {
     await waitFor(() => expect(result.current.composerWarning).toBe(STRUCTURED_CHAT_SEND_FAILED));
     expect(result.current.draft).toBe("hello");
     expect(result.current.messages).toEqual([]);
+  });
+
+  it("never reports a send whose outcome is unknown as a plain failed send", async () => {
+    // A paired forward whose reply was lost arrives as OPERATION_OUTCOME_UNKNOWN; the warning must
+    // say it may have landed, so the user is not invited to send it a second time.
+    const fake = fakeTransport({ failTurn: { code: "OPERATION_OUTCOME_UNKNOWN", message: "reply lost" } });
+    const { result } = renderHook(() =>
+      useStructuredChat({ transport: fake.transport, sessionId: "s1", pollMs: 0 }),
+    );
+    await waitFor(() => expect(result.current.composerCapabilities).not.toBeNull());
+    await act(async () => {
+      expect(result.current.send("hello")).toBe(true);
+    });
+    await waitFor(() => expect(result.current.composerWarning).toBe(STRUCTURED_CHAT_OUTCOME_UNKNOWN_MESSAGE));
+    expect(result.current.composerWarning).not.toBe(STRUCTURED_CHAT_SEND_FAILED);
+    expect(fake.calls.filter((call) => call.op === "turn")).toHaveLength(1);
   });
 
   it("steers a running turn when the agent advertises it", async () => {

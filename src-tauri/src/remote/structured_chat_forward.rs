@@ -100,6 +100,14 @@ const OPS: [(&str, &str, &str); 28] = [
     ("closeSession", "DELETE", "/{sessionId}"),
 ];
 
+/// Whether `op` can change the owner's state: every op the owner mounts as anything but a GET,
+/// the open included. An op this table does not name counts as one, so a lost reply to it is
+/// never treated as a failure that is safe to send again.
+pub(crate) fn op_mutates(op: &str) -> bool {
+    let entry = OPS.iter().find(|(name, _, _)| *name == op);
+    entry.is_none_or(|(_, method, _)| *method != "GET")
+}
+
 /// The body of `POST /api/v1/structured-chat/sessions/open-for-pane`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

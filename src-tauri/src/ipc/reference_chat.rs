@@ -123,13 +123,7 @@ fn daemon_file_refusal(response: DaemonResponse) -> DesktopChatFileReply {
 /// again: the owner may hold the staged bytes. Anything else is an outage of this computer's
 /// daemon.
 fn daemon_transport_refusal(error: IpcError) -> DesktopChatFileReply {
-    let delivery = error
-        .details
-        .as_ref()
-        .and_then(|details| details.get("type"))
-        .and_then(serde_json::Value::as_str);
-    let ambiguous = error.code == IpcErrorCode::OperationOutcomeUnknown
-        || delivery == Some("ambiguousDelivery");
+    let ambiguous = crate::daemon::client::delivery_outcome_unknown(&error);
     let message = format!("the daemon that owns this pane did not answer: {error}");
     match ambiguous {
         true => file_failure(409, "OPERATION_OUTCOME_UNKNOWN", message, error.details),

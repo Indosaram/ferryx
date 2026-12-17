@@ -1960,6 +1960,19 @@ fn ambiguous_delivery_error(req: &DaemonRequest, cause: &IpcError) -> IpcError {
     }))
 }
 
+/// Whether a failed daemon request may still have been applied: the daemon itself answered
+/// `OPERATION_OUTCOME_UNKNOWN`, or the connection failed after the request was written
+/// ([`ambiguous_delivery_error`]). A caller that forwards a mutation reports such a failure as an
+/// unknown outcome and never resends it.
+pub(crate) fn delivery_outcome_unknown(error: &IpcError) -> bool {
+    let delivery = error
+        .details
+        .as_ref()
+        .and_then(|details| details.get("type"))
+        .and_then(serde_json::Value::as_str);
+    error.code == IpcErrorCode::OperationOutcomeUnknown || delivery == Some("ambiguousDelivery")
+}
+
 fn daemon_socket_trust_error(message: String) -> IpcError {
     IpcError::new(
         IpcErrorCode::IoError,
