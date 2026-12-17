@@ -201,18 +201,22 @@ pub fn build_authorization_url_with_options(
     Ok(url.into())
 }
 
-/// Mozilla Thunderbird's public desktop OAuth registrations. These are the
-/// standard identities every desktop mail client uses when it has no Google /
-/// Microsoft registration of its own: they are public clients (a loopback
-/// redirect + PKCE, so the embedded "secret" is not a credential), they accept
-/// any `http://127.0.0.1:<port>` redirect, and they carry the Gmail/IMAP/SMTP
-/// scopes mail onboarding needs. Shipping them means Gmail/Outlook sign-in
-/// works out of the box instead of failing with "missing client_id" on a build
-/// that injects no first-party identity. A first-party `GMAIL_CLIENT_ID` /
-/// `OUTLOOK_CLIENT_ID` baked at build time always wins over these.
+/// Ferryx's own Google OAuth desktop registration (project maho, brand
+/// "Ferryx", client "Ferryx Desktop"). This is the identity the consent screen
+/// shows as "Ferryx". It is a public desktop client (a loopback redirect +
+/// PKCE), so the embedded "secret" is not a credential; it accepts any
+/// `http://127.0.0.1:<port>` / `http://localhost:<port>` redirect and carries
+/// the Gmail scope mail onboarding needs. Shipping it means Gmail sign-in works
+/// out of the box and shows Ferryx on the consent screen instead of failing
+/// with "missing client_id" or borrowing another app's identity. A first-party
+/// `GMAIL_CLIENT_ID` baked at build time always wins over this default.
 const DEFAULT_GMAIL_CLIENT_ID: &str =
-    "406964657835-aq8lmia8j95dhl1a2bvharmfk3t1hgqj.apps.googleusercontent.com";
-const DEFAULT_GMAIL_CLIENT_SECRET: &str = "kSmqreRr0qwBWJgbf5Y-PjSU";
+    "789444705286-c0roj9f9vs7d37mmlgtfj0eletq1pqdf.apps.googleusercontent.com";
+const DEFAULT_GMAIL_CLIENT_SECRET: &str = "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";
+/// Ferryx has no Microsoft registration of its own yet, so Outlook falls back
+/// to Mozilla Thunderbird's public desktop identity (same public-client
+/// arrangement); the consent screen shows that name until a first-party
+/// `OUTLOOK_CLIENT_ID` is baked in.
 const DEFAULT_OUTLOOK_CLIENT_ID: &str = "9e5f94bc-e8a4-4e73-b8be-63364c29d753";
 
 /// Resolve the effective OAuth client_id for `provider`.
