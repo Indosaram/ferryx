@@ -154,7 +154,8 @@ impl ReferenceScreenCache {
         let max_chars = super::screen::REFERENCE_SCREEN_MAX_CHARS
             .max(usize::from(frame.cols) * usize::from(frame.rows) + usize::from(frame.rows));
         let max_lines = super::screen::REFERENCE_SCREEN_MAX_LINES.max(usize::from(frame.rows));
-        let (text, truncated) = super::screen::bound_reference_screen_text_within(&text, max_lines, max_chars);
+        let (text, truncated) =
+            super::screen::bound_reference_screen_text_within(&text, max_lines, max_chars);
         Some(ReferenceScreenSnapshot {
             title,
             revision: super::screen::reference_screen_revision(frame.cols, frame.rows, &text),
@@ -889,10 +890,7 @@ mod tests {
         fn list_sessions(&self) -> BoxFuture<'_, Vec<String>> {
             self.inner.list_sessions()
         }
-        fn grid_hub(
-            &self,
-            _session_id: &str,
-        ) -> Option<std::sync::Arc<TerminalOutputHub>> {
+        fn grid_hub(&self, _session_id: &str) -> Option<std::sync::Arc<TerminalOutputHub>> {
             Some(std::sync::Arc::clone(&self.hub))
         }
         fn describe_session<'a>(
@@ -950,7 +948,10 @@ mod tests {
         backend.hub.register_session(SESSION);
         backend
             .hub
-            .publish(SESSION, b"$ cargo build\r\n   Compiling ferryx\r\n> ".to_vec())
+            .publish(
+                SESSION,
+                b"$ cargo build\r\n   Compiling ferryx\r\n> ".to_vec(),
+            )
             .expect("published");
         let cache = ReferenceScreenCache::new();
         let discontinuous_before =
@@ -996,7 +997,10 @@ mod tests {
         backend.hub.register_session(SESSION);
         backend
             .hub
-            .publish(SESSION, b"\x1b]2;agent\x07$ make\r\nbuilding...\r\n".to_vec())
+            .publish(
+                SESSION,
+                b"\x1b]2;agent\x07$ make\r\nbuilding...\r\n".to_vec(),
+            )
             .expect("published");
         backend
             .hub
