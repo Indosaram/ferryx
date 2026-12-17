@@ -37,9 +37,9 @@
  */
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync, writeSync, chmodSync } from 'node:fs';
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
-import { dirname, isAbsolute, join, posix, relative, resolve, win32 } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, posix, relative, resolve, win32 } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import {
@@ -474,8 +474,15 @@ export function createFixtureInput() {
   };
 }
 
-/** The confirm card the claude prompt reader recognizes (prompt_claude.rs Menu fixture). */
-export const FIXTURE_CARD = 'Do you want to proceed?\r\n\u276f 1. Yes\r\n  2. No\r\n\r\nEnter to confirm \u00b7 Esc to cancel\r\n';
+/**
+ * Claude Code 2.1's command approval card, drawn the way the claude prompt reader reads it
+ * (prompt_claude.rs fixture approval-command.screen): the rule over the panel, the tool and its
+ * command, the question, the numbered rows and the approval tail.
+ */
+export const FIXTURE_CARD = `${'\u2500'.repeat(40)}\r\n Bash command\r\n   echo rpc-fixture\r\n Do you want to proceed?\r\n \u276f 1. Yes\r\n   2. No\r\n Esc to cancel \u00b7 Tab to amend\r\n`;
+
+/** The files, under HOME, that a structured provider reads its sign-in and settings from. */
+export const PROVIDER_HOME_FILES = Object.freeze({ codex: Object.freeze(['.codex/auth.json', '.codex/config.toml']) });
 
 /** summary.json; exit 0 only when every scenario passed (SSH ones may be PENDING) and teardown held. */
 export function summarize({ runId, owner, viewer, scenarios, pids, teardown, sshCheck, startedAt, endedAt }) {
@@ -613,6 +620,28 @@ function createAgent() {
       for (const dir of Object.values(layout.paths)) mkdirSync(dir, { recursive: true });
       state.profiles.set(role, layout);
       return layout;
+    },
+    // A profile's HOME is its own, so the owner's daemon would see neither the user's login PATH
+    // (where the provider is installed) nor the provider's sign-in. Both come from the real user:
+    // the PATH their login shell prints, and copies of the provider's files under the profile HOME.
+    'provider-env': ({ role, provider }) => {
+      if (!/^[a-z][a-z0-9-]*$/.test(String(provider))) throw fail('PROVIDER_NAME', `${provider} is not a provider name`);
+      const layout = profile(role);
+      const shell = process.env.SHELL || '/bin/sh';
+      const loginPath = execFileSync(shell, ['-lic', 'printf %s "$PATH"'], { encoding: 'utf8', timeout: 20_000, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, PROMPT_EOL_MARK: '' } });
+      const PATH = [loginPath, process.env.PATH].filter(Boolean).join(delimiter);
+      const binary = PATH.split(delimiter).map((dir) => join(dir, provider)).find((path) => { try { return statSync(path).isFile(); } catch { return false; } });
+      if (!binary) throw fail('PROVIDER_NOT_FOUND', `${provider} is not on ${shell}'s login PATH`);
+      const copied = [];
+      for (const rel of PROVIDER_HOME_FILES[provider] ?? []) {
+        const from = join(homedir(), rel);
+        if (!existsSync(from)) continue;
+        const to = join(layout.paths.home, rel);
+        mkdirSync(dirname(to), { recursive: true });
+        copyFileSync(from, to);
+        copied.push(rel);
+      }
+      return { binary, copied, env: { PATH } };
     },
     'spawn-daemon': async ({ role, binary, env = {}, deadlineMs = 120_000 }) => {
       const layout = profile(role);
@@ -894,8 +923,10 @@ async function runController(args) {
     });
     if (!relayUp) throw new StepFailed('SETUP', 'relay did not come up');
     const daemonsUp = await scenario('SETUP-DAEMONS', async () => {
+      const providerEnv = await hosts.o.agent.call('provider-env', { role: 'o', provider: config.structuredProvider });
+      write('daemon/provider-env.json', { binary: providerEnv.binary, copied: providerEnv.copied });
       const spawned = {};
-      for (const key of ['o', 'v']) spawned[key] = await hosts[key].agent.call('spawn-daemon', { role: key, binary: hosts[key].binary, env: daemonEnv(key) });
+      for (const key of ['o', 'v']) spawned[key] = await hosts[key].agent.call('spawn-daemon', { role: key, binary: hosts[key].binary, env: { ...daemonEnv(key), ...(key === 'o' ? providerEnv.env : {}) } });
       return spawned;
     });
     if (!daemonsUp) throw new StepFailed('SETUP', 'an isolated daemon did not start');

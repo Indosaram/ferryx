@@ -209,7 +209,7 @@ test('the fixture input reads lines, pastes, an interrupt and the card answer', 
   assert.deepEqual(input.feed('2'), [{ event: 'answer', choice: 'no' }]);
   assert.deepEqual(input.feed('\x1b'), [{ event: 'interrupt' }]);
   assert.equal(input.state, 'idle');
-  assert.ok(FIXTURE_CARD.includes('Do you want to proceed?') && FIXTURE_CARD.includes('Enter to confirm \u00b7 Esc to cancel'));
+  assert.ok(FIXTURE_CARD.includes('Do you want to proceed?') && FIXTURE_CARD.includes('Esc to cancel \u00b7 Tab to amend'));
 });
 
 test('summarize passes only with every scenario PASS, SSH PENDING allowed, pids gone and teardown held', () => {
