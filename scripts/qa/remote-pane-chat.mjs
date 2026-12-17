@@ -865,7 +865,11 @@ async function runController(args) {
     }
     write('hosts.json', { o: { name: hosts.o.name, ...hosts.o.identity }, v: { name: hosts.v.name, ...hosts.v.identity }, runRoots: session.roots });
     const machineToken = (key) => `rpc-${runId}-${key}`;
-    const daemonEnv = (key) => ({ FERRYX_ACCOUNT_ORIGIN: origin, FERRYX_MACHINE_TOKEN: machineToken(key), ...(key === 'o' ? { FERRYX_RELAY_URL: origin } : {}) });
+    // The owner's gateway gets a run-owned free port before its daemon starts: production on O may
+    // own 43821, and only a local-split-qa daemon given a QA run id honours FERRYX_QA_GATEWAY_PORT.
+    hosts.o.gatewayPort = gatewayPortFor('owner', await hosts.o.helper.call('free-port', {}));
+    const daemonEnv = (key) => ({ FERRYX_ACCOUNT_ORIGIN: origin, FERRYX_MACHINE_TOKEN: machineToken(key), FERRYX_QA_RUN_ID: runId,
+      ...(key === 'o' ? { FERRYX_RELAY_URL: origin, FERRYX_QA_GATEWAY_PORT: String(hosts.o.gatewayPort) } : {}) });
 
     // Step 2: run-owned relay on O behind its HTTPS front (session.mjs shared.start, 74-112).
     session.relayRoot = remotePath(hosts.o, session.roots.o, '.native-qa', 'relay');
@@ -924,9 +928,7 @@ async function runController(args) {
     const enrolled = await scenario('SETUP-ENROLL', async () => {
       const result = { o: await enroll('o'), v: await enroll('v') };
       await one('o', 'agent-control', WIRE.request.agentControlOn(), WIRE.reply.agentControl);
-      const gatewayPort = gatewayPortFor('owner', await hosts.o.helper.call('free-port', {}));
-      result.gateway = await configureGateway({ call: (label, frames) => daemon('o', label, frames), port: gatewayPort, relayOrigin: origin });
-      hosts.o.gatewayPort = gatewayPort;
+      result.gateway = await configureGateway({ call: (label, frames) => daemon('o', label, frames), port: hosts.o.gatewayPort, relayOrigin: origin });
       return result;
     });
     if (!enrolled) throw new StepFailed('SETUP', 'enrollment failed');
