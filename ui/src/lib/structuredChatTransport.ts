@@ -185,7 +185,13 @@ export interface StructuredPartPage {
 
 export type StructuredChatResult<T> =
   | { readonly ok: true; readonly data: T }
-  | { readonly ok: false; readonly code: string; readonly message: string };
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly message: string;
+      /** What the refusal carried beside its code (a paired owner's `hostId`, `cause`, ...). */
+      readonly details?: unknown;
+    };
 
 export interface StructuredChatRequest<K extends StructuredChatOp = StructuredChatOp> {
   readonly op: K;
@@ -338,7 +344,10 @@ function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
  * falls through to the message prefix (`STEER_UNSUPPORTED: …` survives the IPC mapping); with
  * neither, the HTTP status names the class of failure.
  */
-export function structuredChatFailure(body: unknown, status: number): { code: string; message: string } {
+export function structuredChatFailure(
+  body: unknown,
+  status: number,
+): { code: string; message: string; details?: unknown } {
   const envelope = isRecord(body) && isRecord(body.error) ? body.error : isRecord(body) ? body : null;
   const message =
     envelope !== null && typeof envelope.message === "string"
@@ -348,7 +357,8 @@ export function structuredChatFailure(body: unknown, status: number): { code: st
   const wire = envelope !== null && typeof envelope.code === "string" ? envelope.code : undefined;
   const snake = wire !== undefined && /^[A-Z][A-Z_]+$/.test(wire) ? wire : undefined;
   const code = snake ?? (named === null ? undefined : named[1]) ?? statusToCode(status);
-  return { code, message };
+  const details = envelope === null ? undefined : envelope.details;
+  return details === undefined || details === null ? { code, message } : { code, message, details };
 }
 
 function statusToCode(status: number): string {
@@ -449,12 +459,10 @@ export function decodeStructuredReply<K extends StructuredChatOp>(
   after = 0,
 ): StructuredChatResult<StructuredChatRequests[K]["data"]> {
   if (status < 200 || status >= 300) {
-    const failure = structuredChatFailure(body, status);
-    return { ok: false, code: failure.code, message: failure.message };
+    return { ok: false, ...structuredChatFailure(body, status) };
   }
   if (isRecord(body) && isRecord(body.error)) {
-    const failure = structuredChatFailure(body, status);
-    return { ok: false, code: failure.code, message: failure.message };
+    return { ok: false, ...structuredChatFailure(body, status) };
   }
   const decoded = decodeOp(op, body, after);
   if (!decoded.ok) {
@@ -598,16 +606,39 @@ export function structuredChatIpcWire(
   };
 }
 
+/**
+ * The HTTP status an IPC rejection stands for. The command serializes `IpcErrorCode` in
+ * SCREAMING_SNAKE_CASE, a paired owner's refusal keeps its own code (`TARGET_EXPIRED`, ...), and
+ * older builds sent the PascalCase names; all three name the same families.
+ */
 function statusForIpc(failure: Readonly<Record<string, unknown>>): number {
   switch (failure.code) {
     case "SessionNotFound":
+    case "SESSION_NOT_FOUND":
+    case "NOT_FOUND":
       return 404;
     case "ControlConflict":
+    case "CONTROL_CONFLICT":
+    case "CONFLICT":
+    case "REQUEST_CONFLICT":
+    case STRUCTURED_CHAT_OUTCOME_UNKNOWN:
       return 409;
     case "InvalidArgument":
+    case "INVALID_ARGUMENT":
+    case "INVALID_REQUEST":
       return 400;
     case "PermissionDenied":
+    case "PERMISSION_DENIED":
+    case "FORBIDDEN":
       return 403;
+    case "TARGET_EXPIRED":
+      return 410;
+    case "PAYLOAD_TOO_LARGE":
+      return 413;
+    case "UNSUPPORTED":
+      return 422;
+    case "TIMEOUT":
+      return 504;
     default:
       return 500;
   }

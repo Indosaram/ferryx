@@ -4,7 +4,7 @@ import type { RenderChatPaneArgs } from "./TerminalSplitView";
 import type { DesktopChatIdentity } from "../lib/desktopChat";
 import { desktopChatIdentity, desktopChatFileStagingTransport, desktopChatIpcTransport } from "../lib/desktopChatIpc";
 import { DESKTOP_CHAT_FILE_CAPABILITY, type DesktopChatFileStaging } from "../lib/desktopChatLane";
-import { desktopStructuredChat } from "../lib/structuredChatIpc";
+import { desktopStructuredChat, openPairedStructuredChat, pairedStructuredChatTransport } from "../lib/structuredChatIpc";
 import { StructuredChatPane } from "../remote/chat/structured/StructuredChatPane";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
 import { toIpcError } from "../lib/tauri";
@@ -29,9 +29,17 @@ export function LocalChatPane({ session, agentType, active, visible, onShowTermi
   const [structuredSessionId, setStructuredSessionId] = useState<string | null>(null);
   const [structuredError, setStructuredError] = useState<string | null>(null);
   const [structuredOpening, setStructuredOpening] = useState(false);
+  /** Set when the chat runs on the paired host that owns this pane, never on this computer. */
+  const [pairedHost, setPairedHost] = useState<{ hostId: string; hostLabel: string; cwdLabel: string } | null>(null);
 
   const normalizedProvider = (chatSession.agentType ?? "").trim().toLowerCase();
   const supportsStructured = STRUCTURED_CHAT_PROVIDERS.has(normalizedProvider);
+  const backendSessionId = chatSession.backendSessionId;
+  const pairedPane = backendSessionId?.startsWith("daemon-session:") === true;
+  const structuredTransport = useMemo(
+    () => (pairedHost === null ? desktopStructuredChat : pairedStructuredChatTransport(pairedHost.hostId)),
+    [pairedHost],
+  );
 
   useEffect(() => {
     let current = true;
@@ -49,6 +57,14 @@ export function LocalChatPane({ session, agentType, active, visible, onShowTermi
     setStructuredOpening(true);
     setStructuredError(null);
     try {
+      if (pairedPane && backendSessionId) {
+        // The owning host resolves the directory and reuses its running chat; no cwd leaves here.
+        const opened = await openPairedStructuredChat(backendSessionId, normalizedProvider);
+        setPairedHost({ hostId: opened.hostId, hostLabel: opened.hostLabel, cwdLabel: opened.cwdLabel });
+        setStructuredSessionId(opened.sessionId);
+        setStructuredMode(true);
+        return;
+      }
       const signal = new AbortController().signal;
       const existing = await desktopStructuredChat({ op: "listSessions", body: {} }, signal);
       if (existing.ok) {
@@ -81,9 +97,8 @@ export function LocalChatPane({ session, agentType, active, visible, onShowTermi
     } finally {
       setStructuredOpening(false);
     }
-  }, [chatSession.cwd, normalizedProvider, structuredOpening, supportsStructured]);
+  }, [backendSessionId, chatSession.cwd, normalizedProvider, pairedPane, structuredOpening, supportsStructured]);
 
-  const backendSessionId = chatSession.backendSessionId;
   const fileStaging = useMemo<DesktopChatFileStaging | undefined>(
     () => backendSessionId === null
       ? undefined
@@ -119,11 +134,11 @@ export function LocalChatPane({ session, agentType, active, visible, onShowTermi
         </div>
         <div className="min-h-0 flex-1">
           <StructuredChatPane
-            transport={desktopStructuredChat}
+            transport={structuredTransport}
             sessionId={structuredSessionId}
             workspaceLabel={chatSession.workspaceId}
             headerTitle={`${normalizedProvider} · structured`}
-            headerSubtitle={chatSession.cwd}
+            headerSubtitle={pairedHost === null ? chatSession.cwd : `${pairedHost.hostLabel}: ${pairedHost.cwdLabel}`}
             toolCallVisibility={toolCallVisibility}
             announceLevel={announceLevel}
             active={active}

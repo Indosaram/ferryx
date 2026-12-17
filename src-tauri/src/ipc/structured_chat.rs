@@ -9,12 +9,17 @@
 //! desktop surface and tests.
 //!
 //! Request shape: `{op, sessionId?, body?}` with `body` the same JSON the HTTP route takes.
+//!
+//! [`cmd_paired_structured_chat`] carries the same request for a session that runs on a paired
+//! host: this computer's daemon forwards it to that host's own route, so the provider process
+//! runs where the pane's agent and working directory are.
 
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::daemon::protocol::{DaemonRequest, DaemonResponse, StructuredChatRoute};
 use crate::ipc::error::{IpcError, IpcErrorCode};
 use crate::structured_chat::store::StructuredChatStore;
 use crate::structured_chat::{
@@ -24,16 +29,15 @@ use crate::structured_chat::{
 };
 
 /// One structured-chat operation, mirroring the HTTP route table.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StructuredChatRequest {
-    /// One of: createSession, listSessions, turn, history, events, steer, interrupt, rollback,
-    /// approve, settings, capabilities, clear, compact, resume, closeSession.
+    /// One of the ops [`cmd_structured_chat`] matches; a paired pane's open is `openForPane`.
     pub op: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     /// The route's body, when the op takes one. `after`/`turns` ride in the body object too.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<Value>,
 }
 
@@ -243,6 +247,56 @@ pub async fn cmd_structured_chat(
     }
 }
 
+/// Runs one Structured Chat op on the paired host that owns the session.
+///
+/// `route` is `{pane: {backendSessionId}}` for `openForPane` and `{host: {hostId}}` for every
+/// later op. The daemon forwards each op once on a fresh connection: a mutation whose reply was
+/// lost is `OPERATION_OUTCOME_UNKNOWN`, never resent.
+#[tauri::command]
+pub async fn cmd_paired_structured_chat(
+    daemon: tauri::State<'_, Arc<crate::daemon::DaemonClient>>,
+    route: StructuredChatRoute,
+    request: StructuredChatRequest,
+) -> Result<Value, IpcError> {
+    paired_reply(
+        daemon
+            .send_request_one_shot(DaemonRequest::StructuredChatForward { route, request })
+            .await?,
+    )
+}
+
+/// The owner's 2xx body, or its refusal as an `IpcError` that keeps the owner's own code and
+/// `details` (which the daemon extends with `hostId`, `hostLabel` and, when known, `cause`).
+fn paired_reply(response: DaemonResponse) -> Result<Value, IpcError> {
+    let (status, body) = match response {
+        DaemonResponse::StructuredChatForwardOk { status, body, .. } => (status, body),
+        other => return Err(crate::ipc::reference_chat::daemon_failure(other)),
+    };
+    if (200..300).contains(&status) {
+        return Ok(body);
+    }
+    let error = body.get("error");
+    let field = |name: &str| {
+        error
+            .and_then(|error| error.get(name))
+            .and_then(Value::as_str)
+    };
+    let code = field("code").unwrap_or(if status == 404 {
+        "NOT_FOUND"
+    } else {
+        "PAIRED_HOST_REMOTE_ERROR"
+    });
+    let message = field("message").map_or_else(
+        || format!("the owning host refused the request ({status})"),
+        str::to_owned,
+    );
+    let failure = IpcError::new(IpcErrorCode::from_code_str(code), message);
+    match error.and_then(|error| error.get("details")) {
+        Some(details) if !details.is_null() => Err(failure.with_details(details.clone())),
+        _ => Err(failure),
+    }
+}
+
 fn parse_body<B: serde::de::DeserializeOwned>(
     body: Option<Value>,
 ) -> Result<B, crate::ipc::IpcError> {
@@ -281,6 +335,63 @@ fn to_ok<T: serde::Serialize>(result: Result<T, StructuredChatError>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paired_owner_refusal_keeps_its_own_code_and_details() {
+        let refused = paired_reply(DaemonResponse::StructuredChatForwardOk {
+            host_id: "host-1".into(),
+            status: 410,
+            body: serde_json::json!({ "error": {
+                "code": "TARGET_EXPIRED",
+                "message": "the pane names daemon incarnation 3",
+                "details": { "hostId": "host-1", "hostLabel": "studio", "cause": "expired" },
+            } }),
+        })
+        .unwrap_err();
+        let wire = serde_json::to_value(&refused).unwrap();
+        assert_eq!(wire["code"], "TARGET_EXPIRED");
+        assert_eq!(wire["message"], "the pane names daemon incarnation 3");
+        assert_eq!(wire["details"]["cause"], "expired");
+        assert_eq!(wire["details"]["hostLabel"], "studio");
+
+        // A refusal named by one of this enum's own codes still serializes that code.
+        let unknown = paired_reply(DaemonResponse::StructuredChatForwardOk {
+            host_id: "host-1".into(),
+            status: 409,
+            body: serde_json::json!({ "error": { "code": "OPERATION_OUTCOME_UNKNOWN" } }),
+        })
+        .unwrap_err();
+        assert_eq!(unknown.code, IpcErrorCode::OperationOutcomeUnknown);
+        assert!(unknown.details.is_none());
+
+        // A body that names no code is still a failure, never an empty success.
+        let bare = paired_reply(DaemonResponse::StructuredChatForwardOk {
+            host_id: "host-1".into(),
+            status: 502,
+            body: serde_json::Value::String("bad gateway".into()),
+        })
+        .unwrap_err();
+        assert_eq!(bare.code, IpcErrorCode::PairedHostRemoteError);
+    }
+
+    #[test]
+    fn a_paired_success_is_the_owners_body_and_a_daemon_error_stays_an_error() {
+        let body = serde_json::json!({ "hostId": "host-1", "sessionId": "sc-1", "cwdLabel": "." });
+        let ok = paired_reply(DaemonResponse::StructuredChatForwardOk {
+            host_id: "host-1".into(),
+            status: 200,
+            body: body.clone(),
+        })
+        .unwrap();
+        assert_eq!(ok, body);
+        let older = paired_reply(DaemonResponse::Error {
+            message: "Malformed request: unknown variant `structuredChatForward`".into(),
+            code: None,
+            details: None,
+        })
+        .unwrap_err();
+        assert_eq!(older.code, IpcErrorCode::InternalError);
+    }
 
     #[test]
     fn ok_after_maps_success_and_failure() {

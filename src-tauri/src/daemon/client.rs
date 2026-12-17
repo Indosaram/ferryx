@@ -1695,6 +1695,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::AgentMemoryBlock { .. } => "agentMemoryBlock",
         DaemonRequest::ReferenceChat { .. } => "referenceChat",
         DaemonRequest::ReferenceChatFile { .. } => "referenceChatFile",
+        DaemonRequest::StructuredChatForward { .. } => "structuredChatForward",
         DaemonRequest::Browser { .. } => "browser",
         DaemonRequest::HostCapabilities { .. } => "hostCapabilities",
         DaemonRequest::AgentGuardRulesGet { .. } => "agentGuardRulesGet",
@@ -2155,6 +2156,16 @@ const REFERENCE_CHAT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration:
 const REFERENCE_CHAT_FILE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
     crate::paired_host::client::VAULT_SYNC_REQUEST_TIMEOUT.as_secs() * 2 + 15,
 );
+/// A forwarded Structured Chat op runs at most two paired exchanges (`openForPane` reads the
+/// owner's capability document, then opens), each bounded by `VAULT_SYNC_REQUEST_TIMEOUT`, so the
+/// daemon reports a slow open or turn that landed rather than this client calling it unknown.
+const STRUCTURED_CHAT_FORWARD_REQUEST_TIMEOUT: std::time::Duration =
+    REFERENCE_CHAT_FILE_REQUEST_TIMEOUT;
+/// A forwarded `events` long-poll is bounded by the daemon's own forward timeout; the client
+/// waits 5 s more so the daemon's answer, an empty page included, always arrives first.
+const STRUCTURED_CHAT_EVENTS_REQUEST_TIMEOUT: std::time::Duration =
+    crate::remote::structured_chat_forward::EVENTS_FORWARD_TIMEOUT
+        .saturating_add(std::time::Duration::from_secs(5));
 /// A layout long-poll parks for 25 s in the daemon; the reply must outlast that park.
 const LAYOUT_LONG_POLL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 
@@ -2206,6 +2217,10 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         | DaemonRequest::RemoteDesktopLocalPair { .. } => REMOTE_DESKTOP_SET_TIMEOUT,
         DaemonRequest::ReferenceChat { .. } => REFERENCE_CHAT_REQUEST_TIMEOUT,
         DaemonRequest::ReferenceChatFile { .. } => REFERENCE_CHAT_FILE_REQUEST_TIMEOUT,
+        DaemonRequest::StructuredChatForward { request, .. } if request.op == "events" => {
+            STRUCTURED_CHAT_EVENTS_REQUEST_TIMEOUT
+        }
+        DaemonRequest::StructuredChatForward { .. } => STRUCTURED_CHAT_FORWARD_REQUEST_TIMEOUT,
         // A mail method can be an SMTP send (lettre's own 10 s connect plus the DATA phase), an
         // IMAP round trip with an OAuth refresh, a full-folder sync or an AI call.
         DaemonRequest::Mail { .. } | DaemonRequest::MailImportLegacy { .. } => MAIL_REQUEST_TIMEOUT,
@@ -10827,6 +10842,38 @@ mod tests {
         assert_eq!(
             details.get("sessionId").and_then(|v| v.as_str()),
             Some("test-id")
+        );
+    }
+
+    #[test]
+    fn a_forwarded_structured_chat_op_is_never_blindly_resent_and_outlasts_the_daemon() {
+        let forward = |op: &str| DaemonRequest::StructuredChatForward {
+            route: crate::daemon::protocol::StructuredChatRoute::Host {
+                host_id: "host-1".into(),
+            },
+            request: serde_json::from_value(serde_json::json!({
+                "op": op,
+                "sessionId": "sc-1",
+                "body": { "after": 0 },
+            }))
+            .expect("a structured-chat request"),
+        };
+        let events = forward("events");
+        // A long-poll that lost its reply is asked again by the lane, never replayed here, and a
+        // mutation may already have run on the owner.
+        for request in [forward("events"), forward("turn"), forward("history")] {
+            assert!(!request_is_retry_safe(&request));
+            assert_eq!(request_type_name(&request), "structuredChatForward");
+        }
+        let daemon_side = crate::remote::structured_chat_forward::EVENTS_FORWARD_TIMEOUT;
+        assert!(daemon_side > crate::structured_chat::store::EVENTS_LONG_POLL_TIMEOUT);
+        assert_eq!(
+            request_timeout(&events),
+            daemon_side + std::time::Duration::from_secs(5)
+        );
+        assert!(
+            request_timeout(&forward("turn"))
+                > crate::paired_host::client::VAULT_SYNC_REQUEST_TIMEOUT * 2
         );
     }
 

@@ -1361,6 +1361,86 @@ impl StructuredChatStore {
         rows
     }
 
+    /// The running session for `provider` in `cwd` (canonical), if one exists: the session a
+    /// pane's Structured Chat reopens, so reopening never starts a second provider. An ended row
+    /// is not reused; `None` means a new session must be created.
+    pub async fn running_session_for(&self, provider: &str, cwd: &Path) -> Option<SessionSummary> {
+        let sessions = self.sessions.read().await;
+        let mut rows = Vec::new();
+        for handle in sessions.values() {
+            if handle.provider_id != provider || handle.cwd != cwd {
+                continue;
+            }
+            let inner = handle.inner.lock().await;
+            if inner.state == SessionState::Running {
+                rows.push(inner.summary(handle));
+            }
+        }
+        rows.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        rows.into_iter().next()
+    }
+
+    /// Inserts a session row with no provider process, journaled under `journal_dir`: the seam
+    /// tests use to stand a session in a store without spawning an agent.
+    #[cfg(test)]
+    pub(crate) async fn insert_test_session(
+        &self,
+        session_id: &str,
+        provider_id: &str,
+        cwd: PathBuf,
+        state: SessionState,
+        journal_dir: &Path,
+    ) -> Arc<SessionHandle> {
+        let journal_path = journal_dir.join(format!("{session_id}.jsonl"));
+        let handle = Arc::new(SessionHandle {
+            session_id: session_id.to_owned(),
+            provider_id: provider_id.to_owned(),
+            cwd,
+            terminal_session_id: None,
+            inner: tokio::sync::Mutex::new(SessionInner {
+                provider: None,
+                thread_id: Some("th-fake".into()),
+                settings: SessionSettings {
+                    model: None,
+                    effort: None,
+                    permission_mode: Some(PermissionMode::Supervised),
+                    ..SessionSettings::default()
+                },
+                state,
+                parts: Vec::new(),
+                published_seq: 0,
+                parts_loaded: true,
+                next_seq: 1,
+                turn_ids: Vec::new(),
+                turn_snapshots: HashMap::new(),
+                thread_first_turn: 0,
+                turn_starting: false,
+                active_turn: None,
+                last_completed_turn: None,
+                events_tx: watch::channel(0).0,
+                journal_path: journal_path.clone(),
+            }),
+            journal: tokio::sync::Mutex::new(SessionJournal::new(journal_path)),
+        });
+        self.sessions
+            .write()
+            .await
+            .insert(session_id.to_owned(), Arc::clone(&handle));
+        // A real session always has its meta line: the journal replay and rollback rewrites
+        // both assume it, so the fixture must not be lazy about it.
+        handle
+            .rewrite_journal_snapshot()
+            .await
+            .expect("meta record");
+        handle
+    }
+
+    /// Drops a row [`Self::insert_test_session`] stood in a shared store.
+    #[cfg(test)]
+    pub(crate) async fn remove_test_session(&self, session_id: &str) {
+        self.sessions.write().await.remove(session_id);
+    }
+
     /// Closes the session and kills its provider process.
     pub async fn close_session(&self, session_id: &str) -> Result<(), StructuredChatError> {
         let handle = self.handle(session_id).await?;
@@ -1415,6 +1495,14 @@ fn spawn_provider(
     events: mpsc::UnboundedSender<ProviderEvent>,
     settings: &SessionSettings,
 ) -> Result<Arc<dyn StructuredProvider>, StructuredChatError> {
+    #[cfg(test)]
+    if SCRIPTED_PROVIDER_DIRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&cwd)
+    {
+        return Ok(Arc::new(tests::FakeProvider::holding_turns(events)));
+    }
     match provider_id {
         "codex" => Ok(Arc::new(CodexProvider::spawn(cwd, events)?)),
         "claude" => Ok(Arc::new(ClaudeProvider::spawn(cwd, events, settings))),
@@ -1426,6 +1514,36 @@ fn spawn_provider(
         other => Err(StructuredChatError::InvalidRequest(format!(
             "unknown provider {other} (this gateway speaks: codex, claude, maho, omo, antigravity, opencode, cline)"
         ))),
+    }
+}
+
+/// Directories whose new sessions run on the scripted in-process provider instead of a child
+/// process, so a gateway test creates a real session row without any agent installed.
+#[cfg(test)]
+static SCRIPTED_PROVIDER_DIRS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Serves sessions created in `dir` (canonical) from the scripted provider while the guard lives.
+#[cfg(test)]
+pub(crate) fn serve_scripted_provider_in(dir: &Path) -> ScriptedProviderDir {
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    SCRIPTED_PROVIDER_DIRS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(dir.clone());
+    ScriptedProviderDir(dir)
+}
+
+/// Ends [`serve_scripted_provider_in`] for its directory when dropped.
+#[cfg(test)]
+pub(crate) struct ScriptedProviderDir(PathBuf);
+
+#[cfg(test)]
+impl Drop for ScriptedProviderDir {
+    fn drop(&mut self) {
+        SCRIPTED_PROVIDER_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|dir| *dir != self.0);
     }
 }
 
@@ -1804,12 +1922,23 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     /// A scripted in-process provider the store tests drive without any child process.
-    struct FakeProvider {
+    pub(super) struct FakeProvider {
         events: mpsc::UnboundedSender<ProviderEvent>,
         turns: AtomicU32,
+        /// Keeps each turn in flight until it is interrupted, as a long agent turn does.
+        hold_turns: bool,
     }
 
     impl FakeProvider {
+        /// The provider [`serve_scripted_provider_in`] hands a new session.
+        pub(super) fn holding_turns(events: mpsc::UnboundedSender<ProviderEvent>) -> Self {
+            Self {
+                events,
+                turns: AtomicU32::new(0),
+                hold_turns: true,
+            }
+        }
+
         fn emit(&self, event: ProviderEvent) {
             let _ = self.events.send(event);
         }
@@ -1850,6 +1979,9 @@ mod tests {
         ) -> Result<crate::structured_chat::TurnRef, StructuredChatError> {
             let n = self.turns.fetch_add(1, Ordering::SeqCst) + 1;
             let turn_id = format!("t{n}");
+            if self.hold_turns {
+                return Ok(crate::structured_chat::TurnRef { turn_id });
+            }
             self.emit(ProviderEvent::Part(PartDraft {
                 turn_id: Some(turn_id.clone()),
                 payload: PartKind::AssistantMessage {
@@ -1873,7 +2005,21 @@ mod tests {
             Ok(())
         }
 
-        async fn interrupt(&self, _turn_id: &str) -> Result<(), StructuredChatError> {
+        async fn interrupt(&self, turn_id: &str) -> Result<(), StructuredChatError> {
+            if self.hold_turns {
+                // Completion first, then a part: a client woken by the part already sees the
+                // turn over, because the pump applies events in the order they were sent.
+                self.emit(ProviderEvent::TurnCompleted {
+                    turn_id: turn_id.to_owned(),
+                    error: None,
+                });
+                self.emit(ProviderEvent::Part(PartDraft {
+                    turn_id: Some(turn_id.to_owned()),
+                    payload: PartKind::AssistantMessage {
+                        text: "interrupted".into(),
+                    },
+                }));
+            }
             Ok(())
         }
 
@@ -2005,50 +2151,15 @@ mod tests {
     }
 
     async fn insert_fake_session(store: &StructuredChatStore, temp: &Path) -> Arc<SessionHandle> {
-        let session_id = "s-test".to_owned();
-        let journal_path = temp.join(format!("{session_id}.jsonl"));
-        let handle = Arc::new(SessionHandle {
-            session_id: session_id.clone(),
-            provider_id: "fake".to_owned(),
-            cwd: temp.to_path_buf(),
-            terminal_session_id: None,
-            inner: tokio::sync::Mutex::new(SessionInner {
-                provider: None,
-                thread_id: Some("th-fake".into()),
-                settings: SessionSettings {
-                    model: None,
-                    effort: None,
-                    permission_mode: Some(PermissionMode::Supervised),
-                    ..SessionSettings::default()
-                },
-                state: SessionState::Running,
-                parts: Vec::new(),
-                published_seq: 0,
-                parts_loaded: true,
-                next_seq: 1,
-                turn_ids: Vec::new(),
-                turn_snapshots: HashMap::new(),
-                thread_first_turn: 0,
-                turn_starting: false,
-                active_turn: None,
-                last_completed_turn: None,
-                events_tx: watch::channel(0).0,
-                journal_path: journal_path.clone(),
-            }),
-            journal: tokio::sync::Mutex::new(SessionJournal::new(journal_path)),
-        });
         store
-            .sessions
-            .write()
+            .insert_test_session(
+                "s-test",
+                "fake",
+                temp.to_path_buf(),
+                SessionState::Running,
+                temp,
+            )
             .await
-            .insert(session_id, Arc::clone(&handle));
-        // A real session always has its meta line: the journal replay and rollback rewrites
-        // both assume it, so the fixture must not be lazy about it.
-        handle
-            .rewrite_journal_snapshot()
-            .await
-            .expect("meta record");
-        handle
     }
 
     async fn attach_fake_provider(handle: &Arc<SessionHandle>) {
@@ -2057,6 +2168,7 @@ mod tests {
         inner.provider = Some(Arc::new(FakeProvider {
             events: events_tx.clone(),
             turns: AtomicU32::new(0),
+            hold_turns: false,
         }));
         drop(inner);
         spawn_event_pump(Arc::clone(handle), events_rx);
@@ -2092,6 +2204,53 @@ mod tests {
             Ok(canonical.clone())
         );
         assert!(validate_cwd_in(dir.to_str().unwrap(), &[canonical.join("elsewhere")]).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_pane_reopens_only_the_running_session_of_its_provider_and_directory() {
+        let temp = std::env::temp_dir().join(format!("ferryx-sc-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(temp.join("other")).await.unwrap();
+        let store = store_in(&temp);
+        store
+            .insert_test_session("s-ended", "codex", temp.clone(), SessionState::Ended, &temp)
+            .await;
+        store
+            .insert_test_session(
+                "s-claude",
+                "claude",
+                temp.clone(),
+                SessionState::Running,
+                &temp,
+            )
+            .await;
+        store
+            .insert_test_session(
+                "s-elsewhere",
+                "codex",
+                temp.join("other"),
+                SessionState::Running,
+                &temp,
+            )
+            .await;
+        assert!(
+            store.running_session_for("codex", &temp).await.is_none(),
+            "an ended session, another provider and another directory are never reused"
+        );
+        store
+            .insert_test_session(
+                "s-running",
+                "codex",
+                temp.clone(),
+                SessionState::Running,
+                &temp,
+            )
+            .await;
+        let reused = store
+            .running_session_for("codex", &temp)
+            .await
+            .expect("reused");
+        assert_eq!(reused.session_id, "s-running");
+        let _ = tokio::fs::remove_dir_all(&temp).await;
     }
 
     #[tokio::test]
