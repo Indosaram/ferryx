@@ -2446,6 +2446,12 @@ pub(crate) struct EffectiveReport {
 /// name. The inverse direction clears a launcher this daemon cannot prove, so a replayed or
 /// hand-written `maho`+`mhc` report cannot claim omo's store semantics on the strength of the field
 /// alone; admission re-derives it from the pane's own process when the pane really is `mhc`-owned.
+///
+/// When no process walk is available (a machine pane, or a walk that found no agent), an `omo`
+/// report carrying the `mhc` launcher is still `maho`'s: that pairing is what the Ferryx extension
+/// built into `mhc` sends, and omo's own extension never sends a launcher. The name moves, the
+/// unproven launcher is dropped exactly as for an unproven `maho` claim, and a walk that proved a
+/// different owner (a genuine `omo` parent) keeps the report's `omo`.
 pub(crate) fn effective_report(
     reported_agent: &str,
     provider: Option<AgentProviderSession>,
@@ -2458,6 +2464,17 @@ pub(crate) fn effective_report(
             agent: "maho".into(),
             provider: provider.map(with_mhc_launcher),
         },
+        "omo"
+            if owner == OwnerProof::None
+                && provider.as_ref().is_some_and(|provider| {
+                    provider.launcher == Some(crate::daemon::protocol::AgentLauncher::Mhc)
+                }) =>
+        {
+            EffectiveReport {
+                agent: "maho".into(),
+                provider: provider.map(without_launcher),
+            }
+        }
         "maho" if owns => EffectiveReport {
             agent,
             provider: provider.map(with_mhc_launcher),
@@ -22676,6 +22693,32 @@ mod identity_admission_tests {
             assert_eq!(resolved.agent, "omo");
             assert_eq!(resolved.provider.unwrap().launcher, None);
         }
+        // A walk that proved a genuine omo owner keeps omo even when the report names mhc.
+        let omo_owned = effective_report(
+            "omo",
+            Some(report_provider(Some(AgentLauncher::Mhc))),
+            OwnerProof::Other("omo"),
+        );
+        assert_eq!(omo_owned.agent, "omo");
+    }
+
+    #[test]
+    fn an_unproven_omo_report_with_the_mhc_launcher_becomes_maho() {
+        // mhc's built-in Ferryx extension reports `omo` + launcher `mhc`; a machine pane has no
+        // local process walk, so the report itself is the only witness.
+        let resolved = effective_report(
+            "omo",
+            Some(report_provider(Some(AgentLauncher::Mhc))),
+            OwnerProof::None,
+        );
+        assert_eq!(resolved.agent, "maho");
+        assert_eq!(
+            resolved
+                .provider
+                .expect("the provider is preserved")
+                .launcher,
+            None
+        );
     }
 
     #[test]
