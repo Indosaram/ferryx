@@ -68,8 +68,10 @@ function fileChatError(reply: FileReply, fallback: string): ReferenceFileError {
  * the browser: the bytes go to the pane's own host and come back as a receipt whose mention is
  * the path the pane's agent can open.
  *
- * The bridge resolves the staging directory from the pane the daemon owns, so a session whose
- * working directory lives on a paired host is refused exactly as the route refuses it.
+ * The bridge resolves the staging directory from the pane the daemon owns. A pane this computer's
+ * daemon proxies for a paired host (a `daemon-session:` id) is staged by that host: the daemon
+ * forwards the bytes to the owner's own file route and its receipt comes back unchanged, so the
+ * mention resolves from the agent's working directory on the machine it runs on.
  */
 export function desktopChatFileStagingTransport(sessionId: string): ReferenceFileStagingTransport {
   return {

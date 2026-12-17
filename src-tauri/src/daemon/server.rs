@@ -10358,6 +10358,18 @@ impl DaemonServer {
                         },
                     }
                 }
+                Ok(DaemonRequest::ReferenceChatFile { session_id, op }) => {
+                    let descriptor = self.terminal_service.paired().descriptor(&session_id);
+                    DaemonResponse::ReferenceChatFileOk {
+                        reply: crate::remote::reference_chat::paired_forward::forward_file(
+                            self.paired_hosts(),
+                            descriptor,
+                            &session_id,
+                            &op,
+                        )
+                        .await,
+                    }
+                }
                 Ok(DaemonRequest::AgentGuardRulesGet { request }) => team_machine::agent_guard_rules_get(request).await,
                 Ok(DaemonRequest::AgentGuardRulesSet { request }) => team_machine::agent_guard_rules_set(request).await,
                 Ok(DaemonRequest::CommitOwnerResolve { request }) => {

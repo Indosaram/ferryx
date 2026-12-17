@@ -2327,6 +2327,13 @@ pub enum DaemonRequest {
     ReferenceChat {
         request: DesktopReferenceChatRequest,
     },
+    /// Stages or removes a chat attachment for a pane this daemon proxies for a paired host, on
+    /// the host that owns the pane's session. Answered with [`DaemonResponse::ReferenceChatFileOk`].
+    #[serde(rename_all = "camelCase")]
+    ReferenceChatFile {
+        session_id: String,
+        op: ReferenceChatFileOp,
+    },
     /// The agent guard rules in effect. Gated by [`AGENT_GUARD_V1`].
     #[serde(rename_all = "camelCase")]
     AgentGuardRulesGet {
@@ -2444,6 +2451,30 @@ fn deserialize_desktop_reference_target<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopReferenceChatReply {
+    pub status: u16,
+    pub body: serde_json::Value,
+}
+
+/// One chat-file operation the desktop lens asks the daemon to forward for a proxy pane.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ReferenceChatFileOp {
+    /// `params` is the frozen `ReferenceFileStagePayload`, validated where it is forwarded.
+    Stage { params: serde_json::Value },
+    #[serde(rename_all = "camelCase")]
+    Remove { attachment_id: String },
+}
+
+/// One file the desktop chat lens stages on the pane's own host.
+///
+/// The type mirrors the reply the HTTP `POST /api/v1/reference-chat/{sessionId}/files` route
+/// answers, so the GUI maps both transports through one path: a receipt, its display name and
+/// the editable `@path ` mention the submitted text carries. Bytes never reach the browser as
+/// a path the agent could not open — they are written into the pane's own working directory,
+/// on the host that owns the pane.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopChatFileReply {
     pub status: u16,
     pub body: serde_json::Value,
 }
@@ -3144,6 +3175,12 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     ReferenceChatOk {
         reply: DesktopReferenceChatReply,
+    },
+    /// `None` when the pane is not one this daemon forwards for: the GUI stages it locally.
+    #[serde(rename_all = "camelCase")]
+    ReferenceChatFileOk {
+        #[serde(default)]
+        reply: Option<DesktopChatFileReply>,
     },
     #[serde(rename_all = "camelCase")]
     AgentGuardRulesOk {
@@ -5171,6 +5208,76 @@ mod tests {
             text.contains(r#""type":"supervisorConverseV1Ok""#),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_reference_chat_file_request_and_reply_round_trip_on_the_daemon_wire() {
+        let params = serde_json::json!({
+            "name": "notes.txt",
+            "mediaType": "text/plain",
+            "sizeBytes": 4,
+            "contentBase64": "bm90ZQ==",
+        });
+        let requests = [
+            (
+                DaemonRequest::ReferenceChatFile {
+                    session_id: "daemon-session:abc".into(),
+                    op: ReferenceChatFileOp::Stage {
+                        params: params.clone(),
+                    },
+                },
+                serde_json::json!({
+                    "type": "referenceChatFile",
+                    "sessionId": "daemon-session:abc",
+                    "op": { "kind": "stage", "params": params },
+                }),
+            ),
+            (
+                DaemonRequest::ReferenceChatFile {
+                    session_id: "daemon-session:abc".into(),
+                    op: ReferenceChatFileOp::Remove {
+                        attachment_id: "5d3f9f5e-8f7a-4f55-9c51-1f6f3f6f2a10".into(),
+                    },
+                },
+                serde_json::json!({
+                    "type": "referenceChatFile",
+                    "sessionId": "daemon-session:abc",
+                    "op": {
+                        "kind": "remove",
+                        "attachmentId": "5d3f9f5e-8f7a-4f55-9c51-1f6f3f6f2a10",
+                    },
+                }),
+            ),
+        ];
+        for (request, wire) in requests {
+            assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+            let decoded: DaemonRequest = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
+
+        let staged = DesktopChatFileReply {
+            status: 200,
+            body: serde_json::json!({ "receipt": { "attachmentId": "a" }, "mentionText": "@a " }),
+        };
+        let removed = DesktopChatFileReply {
+            status: 204,
+            body: serde_json::Value::Null,
+        };
+        for reply in [Some(staged), Some(removed), None] {
+            let response = DaemonResponse::ReferenceChatFileOk {
+                reply: reply.clone(),
+            };
+            let wire = serde_json::to_value(&response).unwrap();
+            assert_eq!(wire["type"], "referenceChatFileOk");
+            assert_eq!(wire["reply"], serde_json::to_value(&reply).unwrap());
+            let decoded: DaemonResponse = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
+        // A daemon that has no proxy for the pane may omit the reply entirely.
+        let bare = serde_json::json!({ "type": "referenceChatFileOk" });
+        let bare: DaemonResponse = serde_json::from_value(bare).unwrap();
+        let wire = serde_json::to_value(bare).unwrap();
+        assert_eq!(wire["reply"], serde_json::Value::Null);
     }
 
     #[test]
