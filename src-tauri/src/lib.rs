@@ -2963,6 +2963,18 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
     ]);
     builder.invoke_handler(move |invoke: tauri::ipc::Invoke<R>| {
         crate::ipc::debug::record_webview_invoke(invoke.message.command());
+        // The event plugin's `plugin:event|unlisten` eval is not idempotent in tauri 2.11:
+        // the api's `_unlisten` already removes the webview-side record before the invoke, and
+        // the plugin's own unlisten eval then reads `listeners[eventId].handlerId` off the
+        // removed record, rejecting the promise (`undefined is not an object`). An unlisten is
+        // a no-op once the record is gone, so a failed one is answered `Ok` here instead of
+        // surfacing as an unhandled rejection on every pane unmount. The plugin's Rust-side
+        // listener registry is dropped with the webview, so skipping the plugin command leaks
+        // nothing.
+        if invoke.message.command() == "plugin:event|unlisten" {
+            invoke.resolver.respond(Ok::<(), tauri::ipc::InvokeError>(()));
+            return;
+        }
         if invoke.message.command() == "cmd_retry_paired_session" {
             let handler: Box<tauri::ipc::InvokeHandler<R>> = Box::new(tauri::generate_handler![
                 crate::ipc::paired_host::cmd_retry_paired_session
