@@ -148,7 +148,11 @@ impl ReferenceScreenCache {
         self.read_with(backend, session_id, true).await
     }
 
-    fn hub_screen_snapshot(&self, backend: &dyn RemoteSessionBackend, session_id: &str) -> Option<ReferenceScreenSnapshot> {
+    fn hub_screen_snapshot(
+        &self,
+        backend: &dyn RemoteSessionBackend,
+        session_id: &str,
+    ) -> Option<ReferenceScreenSnapshot> {
         let (frame, title, incomplete) = backend.grid_hub(session_id)?.screen_frame(session_id)?;
         let text = super::screen::render_mirror_frame_text(&frame);
         let max_chars = super::screen::REFERENCE_SCREEN_MAX_CHARS

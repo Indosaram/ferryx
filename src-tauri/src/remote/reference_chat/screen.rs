@@ -225,14 +225,13 @@ fn line_text(line: &RemoteGridLine) -> String {
     text.trim_end().to_string()
 }
 
-/// [`render_reference_screen_text`] for the hub's shared [`MirrorFrame`](crate::terminal::screen_mirror::MirrorFrame):
+/// [`render_reference_screen_text`] for the hub's shared
+/// [`MirrorFrame`](crate::terminal::screen_mirror::MirrorFrame):
 /// one line per row, spacer tails and wide-cell padding handled like [`line_text`].
 ///
 /// A screen read served from the shared mirror renders exactly what the hub parsed for
 /// everyone else, without replaying a single retained byte into a private parser.
-pub fn render_mirror_frame_text(
-    frame: &crate::terminal::screen_mirror::MirrorFrame,
-) -> String {
+pub fn render_mirror_frame_text(frame: &crate::terminal::screen_mirror::MirrorFrame) -> String {
     let mut rendered = Vec::with_capacity(usize::from(frame.rows));
     for row in frame.lines.iter().take(usize::from(frame.rows)) {
         let mut text = String::new();
