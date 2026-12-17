@@ -192,10 +192,7 @@ pub fn click_target(
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use dispatch_impl::dispatch;
-
-#[cfg(target_os = "macos")]
-mod dispatch_impl {
+pub(crate) mod dispatch_impl {
     use objc2::{msg_send, MainThreadMarker};
     use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSView};
     use objc2_foundation::{NSPoint, NSProcessInfo, NSRange, NSString};

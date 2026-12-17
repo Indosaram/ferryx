@@ -28,7 +28,7 @@ pub fn messages(step: &Step) -> Vec<(&'static str, String)> {
 
 /// Whether the user is holding a mouse button right now (`GetAsyncKeyState` high bit).
 #[cfg(target_os = "windows")]
-fn user_holds_a_mouse_button() -> bool {
+pub(super) fn user_holds_a_mouse_button() -> bool {
     use ::windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
     };
@@ -41,38 +41,42 @@ fn user_holds_a_mouse_button() -> bool {
 /// Sends one step to the tab's WebView2 through its DevTools protocol, in order, and waits for
 /// the last call. WebView2 runs the calls on its UI thread.
 #[cfg(target_os = "windows")]
-pub(crate) async fn dispatch<R: tauri::Runtime>(
-    webview: &tauri::Webview<R>,
-    step: Step,
-) -> Result<(), crate::browser::BrowserError> {
+pub(crate) mod dispatch_impl {
+    use super::{messages, user_holds_a_mouse_button, Step};
     use crate::browser::bridge::windows::cdp_chain;
     use crate::browser::BrowserError;
-    let messages = messages(&step);
-    let (sender, receiver) = tokio::sync::oneshot::channel::<Result<(), BrowserError>>();
-    webview
-        .with_webview(move |platform| {
-            if user_holds_a_mouse_button() {
-                let _ = sender.send(Err(super::user_busy_error()));
-                return;
-            }
-            match unsafe { platform.controller().CoreWebView2() } {
-                Ok(core) => cdp_chain(
-                    core,
-                    messages
-                        .into_iter()
-                        .map(|message| (message, None))
-                        .collect(),
-                    Box::new(move |result| {
-                        let _ = sender.send(result.map_err(BrowserError::AutomationFailed));
-                    }),
-                ),
-                Err(error) => {
-                    let _ = sender.send(Err(BrowserError::AutomationFailed(error.to_string())));
+
+    pub(crate) async fn dispatch<R: tauri::Runtime>(
+        webview: &tauri::Webview<R>,
+        step: Step,
+    ) -> Result<(), BrowserError> {
+        let messages = messages(&step);
+        let (sender, receiver) = tokio::sync::oneshot::channel::<Result<(), BrowserError>>();
+        webview
+            .with_webview(move |platform| {
+                if user_holds_a_mouse_button() {
+                    let _ = sender.send(Err(super::super::user_busy_error()));
+                    return;
                 }
-            }
-        })
-        .map_err(|error| BrowserError::AutomationFailed(error.to_string()))?;
-    super::await_ui(receiver, "input in WebView2").await
+                match unsafe { platform.controller().CoreWebView2() } {
+                    Ok(core) => cdp_chain(
+                        core,
+                        messages
+                            .into_iter()
+                            .map(|message| (message, None))
+                            .collect(),
+                        Box::new(move |result| {
+                            let _ = sender.send(result.map_err(BrowserError::AutomationFailed));
+                        }),
+                    ),
+                    Err(error) => {
+                        let _ = sender.send(Err(BrowserError::AutomationFailed(error.to_string())));
+                    }
+                }
+            })
+            .map_err(|error| BrowserError::AutomationFailed(error.to_string()))?;
+        super::super::await_ui(receiver, "input in WebView2").await
+    }
 }
 
 #[cfg(test)]
