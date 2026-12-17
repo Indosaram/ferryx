@@ -1141,7 +1141,12 @@ fn a_macos_cli_with_adjacent_daemon_bundle_stages_the_bundle_and_launchd_plist_p
     #[cfg(feature = "remote-desktop")]
     {
         let generation_dir = root.join(&staged.key);
-        stage_ffmpeg_for_os(&generation_dir, &[cli.clone()], &staged.key, "macos");
+        stage_ffmpeg_for_os(
+            &generation_dir,
+            std::slice::from_ref(&cli),
+            &staged.key,
+            "macos",
+        );
         assert_eq!(
             fs::read(generation_dir.join("ffmpeg/libavcodec.63.dylib")).unwrap(),
             b"dylib"

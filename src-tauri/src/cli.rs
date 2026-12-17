@@ -6192,7 +6192,7 @@ pub fn run_rd_bridge_cli() -> i32 {
                 }
             })
         );
-        return 1;
+        1
     }
     #[cfg(feature = "remote-desktop")]
     {
