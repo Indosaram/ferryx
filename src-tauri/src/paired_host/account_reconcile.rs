@@ -207,7 +207,16 @@ struct Credential {
 
 impl Credential {
     fn read() -> Option<Self> {
-        let session = crate::account::enroll_client::load_account_session()?;
+        Self::from_session(crate::account::enroll_client::load_account_session()?)
+    }
+
+    fn read_in(dir: &std::path::Path) -> Option<Self> {
+        use crate::account::enroll_client::{load_account_session_at, ACCOUNT_SESSION_FILE};
+        let path = dir.join(ACCOUNT_SESSION_FILE);
+        Self::from_session(load_account_session_at(&path)?)
+    }
+
+    fn from_session(session: crate::account::enroll_client::StoredAccountSession) -> Option<Self> {
         let origin = session.account_origin.trim_end_matches('/').to_owned();
         if origin.is_empty() || session.session_token.trim().is_empty() {
             return None;
@@ -223,11 +232,89 @@ fn attach_public_key() -> Option<String> {
     crate::paired_host::secure_http::client_attach_public_key().ok()
 }
 
-fn installation_id() -> Option<String> {
-    let dir = crate::remote::auth::canonical_identity_dir().ok()?;
-    crate::remote::auth::load_or_generate_machine_identity(&dir)
+fn installation_id_in(dir: &std::path::Path) -> Option<String> {
+    crate::remote::auth::load_or_generate_machine_identity(dir)
         .ok()
         .map(|identity| identity.machine_id)
+}
+
+fn installation_id() -> Option<String> {
+    let dir = crate::remote::auth::canonical_identity_dir().ok()?;
+    installation_id_in(&dir)
+}
+
+/// Local state directory and device-key reader used by a reconcile pass. Production reads the
+/// canonical remote directory and the platform device key; tests inject a tempdir and a
+/// deterministic key reader so concurrent tests never contend on process environment variables
+/// or host container detection.
+#[derive(Clone)]
+struct ReconcileEnv {
+    remote_dir: Option<std::path::PathBuf>,
+    device_key_reader: fn(&str) -> Option<String>,
+}
+
+impl ReconcileEnv {
+    fn production() -> Self {
+        Self {
+            remote_dir: None,
+            device_key_reader: crate::remote::device_key::device_key,
+        }
+    }
+
+    fn read_credential(&self) -> Option<Credential> {
+        match self.remote_dir.as_deref() {
+            Some(dir) => Credential::read_in(dir),
+            None => Credential::read(),
+        }
+    }
+
+    fn installation_id(&self) -> Option<String> {
+        match self.remote_dir.as_deref() {
+            Some(dir) => installation_id_in(dir),
+            None => installation_id(),
+        }
+    }
+
+    fn attach_public_key(&self) -> Option<String> {
+        match self.remote_dir.as_deref() {
+            Some(dir) => {
+                crate::remote::attach_client::load_or_generate_client_attach_identity(dir)
+                    .ok()
+                    .map(|identity| identity.public_key)
+            }
+            None => attach_public_key(),
+        }
+    }
+
+    fn load_enrollment_record(
+        &self,
+    ) -> Option<crate::account::enroll_client::AccountEnrollmentRecord> {
+        match self.remote_dir.as_deref() {
+            Some(dir) => crate::account::enroll_client::load_enrollment_record_in(dir),
+            None => crate::account::enroll_client::load_enrollment_record(),
+        }
+    }
+}
+
+/// Decides whether self-heal attaches a device key from the authoritative account listing and
+/// the local enrollment record.
+///
+/// The same record id at the same epoch under another machine id means this install's identity
+/// was regenerated, so `Compute` lets the device key take its own offline record back. Absent
+/// (revoked) or present at a higher epoch (taken over by another install) yields `Omit`, so two
+/// installs sharing a key never bounce one record between them.
+fn self_heal_policy(
+    listed: &[AccountMachine],
+    record: &crate::account::enroll_client::AccountEnrollmentRecord,
+) -> crate::account::enroll_client::DeviceKeyPolicy {
+    match listed.iter().find(|machine| {
+        machine.machine_record_id.as_deref() == Some(record.machine_record_id.as_str())
+    }) {
+        Some(machine) if machine.epoch().as_deref() == Some(record.enrollment_epoch.as_str()) => {
+            crate::account::enroll_client::DeviceKeyPolicy::Compute
+        }
+        _ => crate::account::enroll_client::DeviceKeyPolicy::Omit,
+    }
 }
 
 fn transport_code(error: &reqwest::Error) -> String {
@@ -274,8 +361,14 @@ impl PairedHostService {
 
     /// Idempotent: an already-usable host costs one inventory read and no network call.
     pub async fn reconcile_account_machines(&self) -> ReconcileReport {
+        self.reconcile_account_machines_with(ReconcileEnv::production())
+            .await
+    }
+
+    async fn reconcile_account_machines_with(&self, env: ReconcileEnv) -> ReconcileReport {
         let mut report = ReconcileReport::default();
-        let Some(credential) = crate::ipc::run_blocking(|| Ok(Credential::read()))
+        let cred_env = env.clone();
+        let Some(credential) = crate::ipc::run_blocking(move || Ok(cred_env.read_credential()))
             .await
             .ok()
             .flatten()
@@ -297,12 +390,13 @@ impl PairedHostService {
                 return report;
             }
         };
-        let local = crate::ipc::run_blocking(|| Ok(installation_id()))
+        let id_env = env.clone();
+        let local = crate::ipc::run_blocking(move || Ok(id_env.installation_id()))
             .await
             .ok()
             .flatten();
         let mut report = self
-            .reconcile_machine_batch(&credential, list.machines, &paired, local.as_deref())
+            .reconcile_machine_batch(&credential, list.machines, &paired, local.as_deref(), &env)
             .await;
         // From here the pass pairs or self-heals; the prune must not have run yet, because a
         // forget may still be needed for a host the pairing pass itself dropped from the list.
@@ -312,7 +406,7 @@ impl PairedHostService {
                 .forget_unlisted_account_hosts(&credential, &listed, local.as_deref())
                 .await;
             report.forgotten.extend(forgotten);
-            self.heal_own_enrollment(&credential, &listed, local.as_deref(), &mut report)
+            self.heal_own_enrollment(&credential, &listed, local.as_deref(), &env, &mut report)
                 .await;
         } else {
             tracing::debug!("account machine list was not an authoritative array; prune skipped");
@@ -329,14 +423,26 @@ impl PairedHostService {
         listed: &[AccountMachine],
         local: Option<&str>,
     ) -> Vec<String> {
-        let mut forgotten = Vec::new();
         let hosts = match self.account_sourced_hosts().await {
             Ok(hosts) => hosts,
             Err(error) => {
                 tracing::debug!(code = %error.code, "account prune inventory unavailable");
-                return forgotten;
+                return Vec::new();
             }
         };
+        self.forget_unlisted_snapshot(credential, listed, local, hosts)
+            .await
+    }
+
+    /// Prunes a previously captured `account_sourced_hosts` snapshot against `listed`.
+    async fn forget_unlisted_snapshot(
+        &self,
+        credential: &Credential,
+        listed: &[AccountMachine],
+        local: Option<&str>,
+        hosts: Vec<super::inventory::HostView>,
+    ) -> Vec<String> {
+        let mut forgotten = Vec::new();
         // A row is forgettable only for an origin this account can speak for: the credential's
         // own, and every origin the listed machines still enroll through. Another relay's rows
         // are never pruned here, and a previous account's rows return on signing back in.
@@ -403,6 +509,7 @@ impl PairedHostService {
         credential: &Credential,
         listed: &[AccountMachine],
         local: Option<&str>,
+        env: &ReconcileEnv,
         report: &mut ReconcileReport,
     ) {
         let Some(local) = local else { return };
@@ -412,10 +519,8 @@ impl PairedHostService {
         if self.reconcile_state.is_parked(local).await {
             return;
         }
-        let record =
-            crate::ipc::run_blocking(
-                || Ok(crate::account::enroll_client::load_enrollment_record()),
-            )
+        let record_env = env.clone();
+        let record = crate::ipc::run_blocking(move || Ok(record_env.load_enrollment_record()))
             .await
             .ok()
             .flatten();
@@ -430,20 +535,8 @@ impl PairedHostService {
         let Some(_claim) = self.reconcile_state.claim(local).await else {
             return;
         };
-        let policy = match listed.iter().find(|machine| {
-            machine.machine_record_id.as_deref() == Some(record.machine_record_id.as_str())
-        }) {
-            // Our own record id at our own epoch under another machine id: this install's
-            // identity was regenerated, so the device key takes its offline record back.
-            Some(machine)
-                if machine.epoch().as_deref() == Some(record.enrollment_epoch.as_str()) =>
-            {
-                crate::account::enroll_client::DeviceKeyPolicy::Compute
-            }
-            // Absent (revoked) or taken over at a higher epoch: rejoin without a key.
-            _ => crate::account::enroll_client::DeviceKeyPolicy::Omit,
-        };
-        match self.reenroll_after_loss(credential, policy).await {
+        let policy = self_heal_policy(listed, &record);
+        match self.reenroll_after_loss(credential, policy, env).await {
             Ok(()) => {}
             Err((code, status)) => {
                 if enroll_code_class(&code, status) == Class::Terminal {
@@ -464,18 +557,30 @@ impl PairedHostService {
         &self,
         credential: &Credential,
         policy: crate::account::enroll_client::DeviceKeyPolicy,
+        env: &ReconcileEnv,
     ) -> Result<(), (String, u16)> {
         let code = self
             .mint_enrollment_code(&credential.origin, &credential.token)
             .await
             .map_err(|code| (code, 0))?;
         let origin = credential.origin.clone();
+        let remote_dir = env.remote_dir.clone();
+        let device_key_reader = env.device_key_reader;
         let enrolled = crate::ipc::run_blocking(move || {
+            use crate::account::enroll_client::{enroll_machine_named, enroll_machine_named_in};
             let handle = tokio::runtime::Handle::current();
-            Ok(handle
-                .block_on(crate::account::enroll_client::enroll_machine_named(
-                    &origin, &code, None, policy,
-                ))
+            let result = match remote_dir.as_deref() {
+                Some(dir) => handle.block_on(enroll_machine_named_in(
+                    dir,
+                    &origin,
+                    &code,
+                    None,
+                    policy,
+                    device_key_reader,
+                )),
+                None => handle.block_on(enroll_machine_named(&origin, &code, None, policy)),
+            };
+            Ok(result
                 .map(|_| ())
                 .map_err(|error| (error.code, error.status)))
         })
@@ -493,6 +598,7 @@ impl PairedHostService {
         machines: Vec<AccountMachine>,
         paired: &std::collections::BTreeMap<String, String>,
         local: Option<&str>,
+        env: &ReconcileEnv,
     ) -> ReconcileReport {
         let mut report = ReconcileReport::default();
         let outcomes = stream::iter(machines).map(|machine| {
@@ -516,7 +622,7 @@ impl PairedHostService {
                     // Another pass is pairing this machine right now.
                     return report;
                 };
-                let result = self.redeem_machine(credential, &machine).await;
+                let result = self.redeem_machine(credential, &machine, env).await;
                 drop(claim);
                 match result {
                     Ok(host_id) => {
@@ -707,6 +813,7 @@ impl PairedHostService {
         &self,
         credential: &Credential,
         machine: &AccountMachine,
+        env: &ReconcileEnv,
     ) -> Result<String, String> {
         use crate::remote::account_protocol::AccountGrantScope;
         let Some(record_id) = machine
@@ -719,12 +826,14 @@ impl PairedHostService {
         let Some(epoch) = machine.epoch() else {
             return Err("ENROLLMENT_EPOCH_MISSING".into());
         };
-        let key = crate::ipc::run_blocking(|| Ok(attach_public_key()))
+        let key_env = env.clone();
+        let key = crate::ipc::run_blocking(move || Ok(key_env.attach_public_key()))
             .await
             .ok()
             .flatten()
             .ok_or("ATTACH_IDENTITY_UNAVAILABLE")?;
-        let installation = crate::ipc::run_blocking(|| Ok(installation_id()))
+        let id_env = env.clone();
+        let installation = crate::ipc::run_blocking(move || Ok(id_env.installation_id()))
             .await
             .ok()
             .flatten()
@@ -815,7 +924,13 @@ mod tests {
         let _busy = service.reconcile_state.claim("busy").await.unwrap();
 
         let report = service
-            .reconcile_machine_batch(&credential, machines, &paired, Some("local"))
+            .reconcile_machine_batch(
+                &credential,
+                machines,
+                &paired,
+                Some("local"),
+                &ReconcileEnv::production(),
+            )
             .await;
 
         assert_eq!(
@@ -1071,38 +1186,49 @@ mod tests {
         assert_eq!(remaining, HashSet::from([busy, local]));
     }
 
-    /// A forget that loses the generation race is skipped without an error; the row the
-    /// concurrent re-pair wrote stays.
+    /// A forget that loses the generation race inside the prune loop hits the
+    /// `PAIRED_HOST_STALE_GENERATION` skip arm without error; the row the concurrent re-pair
+    /// wrote stays and no forget event is emitted.
     #[tokio::test]
     async fn a_stale_generation_during_forget_is_a_benign_skip() {
         let directory = tempfile::tempdir().unwrap();
-        let service = PairedHostService::open_test_loopback(directory.path().to_owned());
+        let mut service = PairedHostService::open_test_loopback(directory.path().to_owned());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        service.set_event_sink(Arc::new(move |event| {
+            let _ = tx.send(event);
+        }));
         let origin = "http://127.0.0.1:9";
         let host = pair_attached(&service, origin, "machine-a").await;
         let snapshot = service
+            .account_sourced_hosts()
+            .await
+            .expect("account-sourced snapshot");
+        let old_generation = snapshot
+            .iter()
+            .find(|row| row.host_id == host)
+            .expect("snapshot row")
+            .generation;
+        // A concurrent re-pair bumps the generation between the snapshot and the prune loop.
+        let repaired = service
+            .test_pair_attached(pairing(origin, "machine-a"), test_attach())
+            .await
+            .expect("re-pair");
+        assert!(repaired.generation.0 > old_generation.0);
+
+        let forgotten = service
+            .forget_unlisted_snapshot(&credential(origin), &[], None, snapshot)
+            .await;
+
+        assert!(forgotten.is_empty());
+        assert!(rx.try_recv().is_err(), "stale forget must emit no event");
+        let current = service
             .list()
             .await
             .expect("list")
             .into_iter()
             .find(|row| row.host_id == host)
-            .expect("row");
-        // A concurrent re-pair bumps the generation after the snapshot.
-        service
-            .test_pair(pairing(origin, "machine-a"))
-            .await
-            .expect("re-pair");
-
-        let outcome = service.forget(host.clone(), snapshot.generation).await;
-        assert_eq!(
-            outcome.expect_err("the stale generation is refused").code,
-            "PAIRED_HOST_STALE_GENERATION"
-        );
-        assert!(service
-            .list()
-            .await
-            .expect("list")
-            .into_iter()
-            .any(|row| row.host_id == host));
+            .expect("re-paired row stays");
+        assert_eq!(current.generation, repaired.generation);
     }
 
     /// The policy for self-heal: the listed record decides. The same record id at the same
@@ -1112,20 +1238,6 @@ mod tests {
     #[test]
     fn the_self_heal_policy_follows_the_listed_record() {
         use crate::account::enroll_client::DeviceKeyPolicy;
-        let policy =
-            |listed: &[AccountMachine],
-             record: &crate::account::enroll_client::AccountEnrollmentRecord| {
-                match listed.iter().find(|machine| {
-                    machine.machine_record_id.as_deref() == Some(record.machine_record_id.as_str())
-                }) {
-                    Some(machine)
-                        if machine.epoch().as_deref() == Some(record.enrollment_epoch.as_str()) =>
-                    {
-                        DeviceKeyPolicy::Compute
-                    }
-                    _ => DeviceKeyPolicy::Omit,
-                }
-            };
         let local = crate::account::enroll_client::AccountEnrollmentRecord {
             account_id: "account".into(),
             machine_record_id: "record-1".into(),
@@ -1135,7 +1247,7 @@ mod tests {
             enrolled_at: 1,
         };
         // Revoked: the record is absent from the list.
-        assert_eq!(policy(&[], &local), DeviceKeyPolicy::Omit);
+        assert_eq!(self_heal_policy(&[], &local), DeviceKeyPolicy::Omit);
         // Taken over at a higher epoch.
         let taken = vec![machine(
             "other-install",
@@ -1143,7 +1255,7 @@ mod tests {
             "record-1",
             4,
         )];
-        assert_eq!(policy(&taken, &local), DeviceKeyPolicy::Omit);
+        assert_eq!(self_heal_policy(&taken, &local), DeviceKeyPolicy::Omit);
         // Identity regenerated: our record id and epoch, another machine id.
         let regenerated = vec![machine(
             "other-machine",
@@ -1151,7 +1263,10 @@ mod tests {
             "record-1",
             3,
         )];
-        assert_eq!(policy(&regenerated, &local), DeviceKeyPolicy::Compute);
+        assert_eq!(
+            self_heal_policy(&regenerated, &local),
+            DeviceKeyPolicy::Compute
+        );
     }
 
     /// A self-heal failure parks the machine only when the error is terminal: an outage or a
@@ -1210,5 +1325,554 @@ mod tests {
             Some("https://relay.example:8443".to_owned())
         );
         assert_eq!(normalize_relay_origin("not a url"), None);
+    }
+
+    // ---- end-to-end reconcile_account_machines tests (F1) ----------------------------------
+
+    fn fixed_device_key(_origin: &str) -> Option<String> {
+        Some("ab".repeat(32))
+    }
+
+    struct ReconcileAccountFixture {
+        origin: String,
+        account: Arc<crate::account::service::AccountState>,
+        remote_dir: std::path::PathBuf,
+        enroll_bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        code_mints: Arc<std::sync::atomic::AtomicUsize>,
+        server: tokio::task::JoinHandle<()>,
+        _tmp: tempfile::TempDir,
+    }
+
+    impl Drop for ReconcileAccountFixture {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    impl ReconcileAccountFixture {
+        async fn spawn() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+                tmp.path().join("mail"),
+            ));
+            let account = Arc::new(
+                crate::account::service::AccountState::new(
+                    tmp.path().join("account"),
+                    &origin,
+                    mailer,
+                )
+                .with_liveness_probe(Arc::new(|_| false)),
+            );
+            let now = crate::account::store::now_secs();
+            account
+                .mutate(|store| {
+                    store.users.insert(
+                        "user-a".into(),
+                        crate::account::store::UserRecord {
+                            user_id: "user-a".into(),
+                            email: "a@test.local".into(),
+                            created_at: now,
+                        },
+                    );
+                    store.sessions.insert(
+                        crate::account::store::token_hash("session-a"),
+                        crate::account::store::SessionRecord {
+                            user_id: "user-a".into(),
+                            expires_at: now + 3600,
+                        },
+                    );
+                    Ok(())
+                })
+                .unwrap();
+
+            let remote_dir = tmp.path().join("remote");
+            std::fs::create_dir_all(&remote_dir).unwrap();
+            crate::account::enroll_client::save_account_session_at(
+                &remote_dir.join(crate::account::enroll_client::ACCOUNT_SESSION_FILE),
+                &origin,
+                "session-a",
+            )
+            .unwrap();
+
+            use axum::body::Bytes;
+            use axum::extract::State;
+            use axum::http::HeaderMap;
+            use axum::routing::{get, post};
+            use crate::account::service::{
+                create_enrollment_code, enroll, enroll_challenge, get_public_key, list_machines,
+                AccountState,
+            };
+
+            let enroll_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let code_mints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mints = Arc::clone(&code_mints);
+            let bodies = Arc::clone(&enroll_bodies);
+            let router = axum::Router::new()
+                .route("/api/account/v1/public-key", get(get_public_key))
+                .route("/api/account/v1/machines", get(list_machines))
+                .route(
+                    "/api/account/v1/machines/enroll/challenge",
+                    post(enroll_challenge),
+                )
+                .route(
+                    "/api/account/v1/enrollment-codes",
+                    post(move |state: State<Arc<AccountState>>, headers: HeaderMap| {
+                        let mints = Arc::clone(&mints);
+                        async move {
+                            mints.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            create_enrollment_code(state, headers).await
+                        }
+                    }),
+                )
+                .route(
+                    "/api/account/v1/machines/enroll",
+                    post(move |state: State<Arc<AccountState>>, body: Bytes| {
+                        let bodies = Arc::clone(&bodies);
+                        async move {
+                            if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
+                                bodies.lock().unwrap().push(json);
+                            }
+                            enroll(state, body).await
+                        }
+                    }),
+                )
+                .with_state(Arc::clone(&account));
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+
+            Self {
+                origin,
+                account,
+                remote_dir,
+                enroll_bodies,
+                code_mints,
+                server,
+                _tmp: tmp,
+            }
+        }
+
+        fn env(&self) -> ReconcileEnv {
+            ReconcileEnv {
+                remote_dir: Some(self.remote_dir.clone()),
+                device_key_reader: fixed_device_key,
+            }
+        }
+
+        fn local_identity(&self) -> crate::remote::auth::MachineIdentity {
+            crate::remote::auth::load_or_generate_machine_identity(&self.remote_dir).unwrap()
+        }
+
+        fn write_enrollment(&self, record_id: &str, epoch: &str) {
+            use crate::account::enroll_client::{AccountEnrollmentRecord, ACCOUNT_ENROLLMENT_FILE};
+            let record = AccountEnrollmentRecord {
+                account_id: "user-a".into(),
+                machine_record_id: record_id.into(),
+                account_origin: self.origin.clone(),
+                relay_origin: self.origin.clone(),
+                enrollment_epoch: epoch.into(),
+                enrolled_at: 1,
+            };
+            let path = self.remote_dir.join(ACCOUNT_ENROLLMENT_FILE);
+            crate::remote::auth::write_private_json(&path, &record).unwrap();
+        }
+
+        fn enrollment_bytes(&self) -> Vec<u8> {
+            let path = self
+                .remote_dir
+                .join(crate::account::enroll_client::ACCOUNT_ENROLLMENT_FILE);
+            std::fs::read(path).unwrap()
+        }
+
+        fn seed_machine(
+            &self,
+            owner: &str,
+            record_id: &str,
+            machine_id: &str,
+            epoch: u64,
+            device_key: Option<String>,
+        ) {
+            let now = crate::account::store::now_secs();
+            let owner = owner.to_owned();
+            let record_id = record_id.to_owned();
+            let machine_id = machine_id.to_owned();
+            let relay_origin = self.origin.clone();
+            self.account
+                .mutate(|store| {
+                    store.users.entry(owner.clone()).or_insert_with(|| {
+                        crate::account::store::UserRecord {
+                            user_id: owner.clone(),
+                            email: format!("{owner}@test.local"),
+                            created_at: now,
+                        }
+                    });
+                    store.machines.insert(
+                        record_id.clone(),
+                        crate::account::store::MachineRecord {
+                            machine_record_id: record_id,
+                            owner_user_id: owner,
+                            machine_id: machine_id.clone(),
+                            display_name: machine_id.clone(),
+                            public_key: format!("pk-{machine_id}"),
+                            attach_public_key: format!("apk-{machine_id}"),
+                            relay_origin,
+                            platform: "linux".into(),
+                            enrollment_epoch: epoch,
+                            enrolled_at: 10,
+                            last_seen_at: 10,
+                            device_key,
+                        },
+                    );
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
+    /// F1 (a) + (c): when the local enrollment record is absent from the authoritative list,
+    /// reconcile re-enrolls without `deviceKey` and replaces the local enrollment file on success.
+    #[tokio::test]
+    async fn e2e_reconcile_absent_record_reenrolls_keyless_and_replaces_file() {
+        let fx = ReconcileAccountFixture::spawn().await;
+        let local = fx.local_identity();
+        fx.write_enrollment("rec-revoked", "2");
+        let service = PairedHostService::open_test_loopback(fx._tmp.path().join("inventory"));
+
+        let report = service.reconcile_account_machines_with(fx.env()).await;
+
+        assert_eq!(report.blocked, None);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        assert_eq!(fx.code_mints.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let bodies = fx.enroll_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].get("deviceKey").is_none(),
+            "revoked record must re-enroll without deviceKey: {}",
+            bodies[0]
+        );
+        let updated = crate::account::enroll_client::load_enrollment_record_in(&fx.remote_dir)
+            .expect("updated local enrollment");
+        assert_ne!(updated.machine_record_id, "rec-revoked");
+        assert_eq!(updated.enrollment_epoch, "1");
+        let machines: Vec<_> = fx.account.load().unwrap().machines.into_values().collect();
+        assert_eq!(machines.len(), 1);
+        assert_eq!(machines[0].machine_id, local.machine_id);
+        assert_eq!(machines[0].device_key, None);
+    }
+
+    /// F1 (b) + (c): when the local identity was regenerated (same record id and epoch listed
+    /// under another machine id), reconcile re-enrolls with `deviceKey`, the account takes over
+    /// that record (1 record, epoch+1), and the local enrollment file is updated.
+    #[tokio::test]
+    async fn e2e_reconcile_regenerated_identity_sends_device_key_and_keeps_one_record() {
+        let fx = ReconcileAccountFixture::spawn().await;
+        let local = fx.local_identity();
+        let key = fixed_device_key(&fx.origin).unwrap();
+        fx.seed_machine("user-a", "rec-1", "old-machine-id", 3, Some(key.clone()));
+        fx.write_enrollment("rec-1", "3");
+        let service = PairedHostService::open_test_loopback(fx._tmp.path().join("inventory"));
+
+        let report = service.reconcile_account_machines_with(fx.env()).await;
+
+        assert_eq!(report.blocked, None);
+        let bodies = fx.enroll_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(
+            bodies[0]["deviceKey"].as_str(),
+            Some(key.as_str()),
+            "regenerated identity must send deviceKey"
+        );
+        let machines: Vec<_> = fx.account.load().unwrap().machines.into_values().collect();
+        assert_eq!(
+            machines.len(),
+            1,
+            "takeover must reuse the single existing record"
+        );
+        assert_eq!(machines[0].machine_record_id, "rec-1");
+        assert_eq!(machines[0].machine_id, local.machine_id);
+        assert_eq!(machines[0].enrollment_epoch, 4);
+        assert_eq!(machines[0].device_key.as_deref(), Some(key.as_str()));
+        let updated = crate::account::enroll_client::load_enrollment_record_in(&fx.remote_dir)
+            .expect("updated local enrollment");
+        assert_eq!(updated.machine_record_id, "rec-1");
+        assert_eq!(updated.enrollment_epoch, "4");
+    }
+
+    /// F1 (c) + (d): a 409 `ACCOUNT_MACHINE_CLAIMED` leaves the local enrollment file untouched,
+    /// parks the local machine, and prevents a second reconcile pass from minting another code.
+    #[tokio::test]
+    async fn e2e_reconcile_claimed_machine_keeps_file_and_parks_without_reminting() {
+        let fx = ReconcileAccountFixture::spawn().await;
+        let local = fx.local_identity();
+        // Another account owns this installation's machine id -> enroll answers 409.
+        fx.seed_machine("user-b", "rec-foreign", &local.machine_id, 1, None);
+        fx.write_enrollment("rec-old", "1");
+        let before_bytes = fx.enrollment_bytes();
+        let service = PairedHostService::open_test_loopback(fx._tmp.path().join("inventory"));
+
+        let first = service.reconcile_account_machines_with(fx.env()).await;
+
+        assert_eq!(first.blocked, None);
+        assert_eq!(
+            first.skipped,
+            vec![ReconcileSkip {
+                machine_id: local.machine_id.clone(),
+                code: "ACCOUNT_MACHINE_CLAIMED".into(),
+            }]
+        );
+        assert_eq!(
+            fx.enrollment_bytes(),
+            before_bytes,
+            "failed self-heal must leave the enrollment file untouched"
+        );
+        assert!(service.reconcile_state.is_parked(&local.machine_id).await);
+        assert_eq!(fx.code_mints.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let second = service.reconcile_account_machines_with(fx.env()).await;
+
+        assert_eq!(second.blocked, None);
+        assert!(second.skipped.is_empty());
+        assert_eq!(
+            fx.code_mints.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a parked machine must not mint a second enrollment code"
+        );
+        assert_eq!(fx.enrollment_bytes(), before_bytes);
+    }
+
+    /// F1 (c): a transient 503 during self-heal leaves the enrollment file untouched and does
+    /// not park the machine.
+    #[tokio::test]
+    async fn e2e_reconcile_failed_enroll_leaves_enrollment_file_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new()
+            .route(
+                "/api/account/v1/machines",
+                axum::routing::get(|| async { axum::Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/api/account/v1/enrollment-codes",
+                axum::routing::post(|| async { axum::Json(serde_json::json!({ "code": "c1" })) }),
+            )
+            .route(
+                "/api/account/v1/machines/enroll/challenge",
+                axum::routing::post(|| async { axum::Json(serde_json::json!({ "nonce": "n1" })) }),
+            )
+            .route(
+                "/api/account/v1/machines/enroll",
+                axum::routing::post(|| async {
+                    (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(serde_json::json!({
+                            "code": "SERVICE_UNAVAILABLE",
+                            "message": "temporarily unavailable"
+                        })),
+                    )
+                }),
+            );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let remote_dir = tmp.path().join("remote");
+        std::fs::create_dir_all(&remote_dir).unwrap();
+        let local = crate::remote::auth::load_or_generate_machine_identity(&remote_dir).unwrap();
+        crate::account::enroll_client::save_account_session_at(
+            &remote_dir.join(crate::account::enroll_client::ACCOUNT_SESSION_FILE),
+            &origin,
+            "session-a",
+        )
+        .unwrap();
+        let original = crate::account::enroll_client::AccountEnrollmentRecord {
+            account_id: "user-a".into(),
+            machine_record_id: "rec-old".into(),
+            account_origin: origin.clone(),
+            relay_origin: origin,
+            enrollment_epoch: "1".into(),
+            enrolled_at: 1,
+        };
+        let enrollment_path =
+            remote_dir.join(crate::account::enroll_client::ACCOUNT_ENROLLMENT_FILE);
+        crate::remote::auth::write_private_json(&enrollment_path, &original).unwrap();
+        let before = std::fs::read(&enrollment_path).unwrap();
+
+        let service = PairedHostService::open_test_loopback(tmp.path().join("inventory"));
+        let env = ReconcileEnv {
+            remote_dir: Some(remote_dir),
+            device_key_reader: fixed_device_key,
+        };
+        let report = service.reconcile_account_machines_with(env).await;
+
+        assert_eq!(report.blocked, None);
+        assert_eq!(
+            report.skipped,
+            vec![ReconcileSkip {
+                machine_id: local.machine_id.clone(),
+                code: "SERVICE_UNAVAILABLE".into(),
+            }]
+        );
+        assert_eq!(std::fs::read(&enrollment_path).unwrap(), before);
+        assert!(!service.reconcile_state.is_parked(&local.machine_id).await);
+        server.abort();
+    }
+
+    /// F1 (e): when this installation's machine id is present in the account listing, reconcile
+    /// performs no re-enrollment and mints no code.
+    #[tokio::test]
+    async fn e2e_reconcile_listed_machine_performs_no_reenroll() {
+        let fx = ReconcileAccountFixture::spawn().await;
+        let local = fx.local_identity();
+        fx.seed_machine("user-a", "rec-self", &local.machine_id, 1, None);
+        fx.write_enrollment("rec-self", "1");
+        let service = PairedHostService::open_test_loopback(fx._tmp.path().join("inventory"));
+
+        let report = service.reconcile_account_machines_with(fx.env()).await;
+
+        assert_eq!(report.blocked, None);
+        assert!(report.skipped.is_empty());
+        assert_eq!(fx.code_mints.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(fx.enroll_bodies.lock().unwrap().is_empty());
+    }
+
+    /// F1 (f): pruning an unlisted account host through `reconcile_account_machines` forgets
+    /// only the unlisted row and emits the `paired_host_inventory_changed` forget event.
+    #[tokio::test]
+    async fn e2e_reconcile_prune_emits_inventory_changed_event() {
+        let fx = ReconcileAccountFixture::spawn().await;
+        let local = fx.local_identity();
+        fx.seed_machine("user-a", "rec-self", &local.machine_id, 1, None);
+        fx.seed_machine("user-a", "rec-a", "machine-a", 1, None);
+        fx.write_enrollment("rec-self", "1");
+
+        let mut service = PairedHostService::open_test_loopback(fx._tmp.path().join("inventory"));
+        let host_a = pair_attached(&service, &fx.origin, "machine-a").await;
+        let host_b = pair_attached(&service, &fx.origin, "machine-b").await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        service.set_event_sink(Arc::new(move |event| {
+            let _ = tx.send(event);
+        }));
+
+        let report = service.reconcile_account_machines_with(fx.env()).await;
+
+        assert_eq!(report.blocked, None);
+        assert_eq!(report.already_usable, vec!["machine-a".to_owned()]);
+        assert_eq!(report.forgotten, vec![host_b.clone()]);
+        let event = rx
+            .try_recv()
+            .expect("prune must emit paired_host_inventory_changed");
+        assert_eq!(event.r#type, "forget");
+        assert_eq!(event.host_id.as_deref(), Some(host_b.as_str()));
+        assert!(rx.try_recv().is_err());
+        let remaining: Vec<String> = service
+            .list()
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|host| host.host_id)
+            .collect();
+        assert_eq!(remaining, vec![host_a]);
+    }
+
+    /// F1 (g): an HTTP error or a non-array `{}` body on `/api/account/v1/machines` forgets
+    /// nothing and triggers no self-heal.
+    #[tokio::test]
+    async fn e2e_reconcile_list_failure_or_object_body_forgets_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let mints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let list_mode = Arc::clone(&mode);
+        let code_mints = Arc::clone(&mints);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new()
+            .route(
+                "/api/account/v1/machines",
+                axum::routing::get(move || {
+                    let list_mode = Arc::clone(&list_mode);
+                    async move {
+                        if list_mode.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                            (
+                                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                axum::Json(serde_json::json!({ "code": "BOOM" })),
+                            )
+                        } else {
+                            (axum::http::StatusCode::OK, axum::Json(serde_json::json!({})))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/account/v1/enrollment-codes",
+                axum::routing::post(move || {
+                    let code_mints = Arc::clone(&code_mints);
+                    async move {
+                        code_mints.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        axum::Json(serde_json::json!({ "code": "unexpected" }))
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let remote_dir = tmp.path().join("remote");
+        std::fs::create_dir_all(&remote_dir).unwrap();
+        let _ = crate::remote::auth::load_or_generate_machine_identity(&remote_dir).unwrap();
+        crate::account::enroll_client::save_account_session_at(
+            &remote_dir.join(crate::account::enroll_client::ACCOUNT_SESSION_FILE),
+            &origin,
+            "session-a",
+        )
+        .unwrap();
+        crate::remote::auth::write_private_json(
+            &remote_dir.join(crate::account::enroll_client::ACCOUNT_ENROLLMENT_FILE),
+            &crate::account::enroll_client::AccountEnrollmentRecord {
+                account_id: "user-a".into(),
+                machine_record_id: "rec-self".into(),
+                account_origin: origin.clone(),
+                relay_origin: origin.clone(),
+                enrollment_epoch: "1".into(),
+                enrolled_at: 1,
+            },
+        )
+        .unwrap();
+
+        let mut service = PairedHostService::open_test_loopback(tmp.path().join("inventory"));
+        let host = pair_attached(&service, &origin, "machine-a").await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        service.set_event_sink(Arc::new(move |event| {
+            let _ = tx.send(event);
+        }));
+        let env = ReconcileEnv {
+            remote_dir: Some(remote_dir),
+            device_key_reader: fixed_device_key,
+        };
+
+        // 1. HTTP 500 list failure -> blocked, nothing forgotten, no event.
+        let failed = service.reconcile_account_machines_with(env.clone()).await;
+        assert_eq!(failed.blocked.as_deref(), Some("SERVICE_UNAVAILABLE"));
+        assert!(failed.forgotten.is_empty());
+        assert!(rx.try_recv().is_err());
+
+        // 2. HTTP 200 with `{}` body -> non-authoritative, nothing forgotten, no self-heal.
+        mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        let non_array = service.reconcile_account_machines_with(env).await;
+        assert_eq!(non_array.blocked, None);
+        assert!(non_array.forgotten.is_empty());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(mints.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let remaining: Vec<String> = service
+            .list()
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|row| row.host_id)
+            .collect();
+        assert_eq!(remaining, vec![host]);
+        server.abort();
     }
 }

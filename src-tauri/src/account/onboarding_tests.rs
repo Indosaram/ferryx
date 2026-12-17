@@ -105,7 +105,7 @@ pub(super) fn seed_machine(fx: &Fixture, owner: &str, machine_id: &str, public_k
         .unwrap();
 }
 
-async fn send(
+pub(super) async fn send(
     fx: &Fixture,
     method: reqwest::Method,
     path: &str,

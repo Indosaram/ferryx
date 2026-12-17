@@ -724,6 +724,40 @@ pub fn touch_enrolled_machine(
     })
 }
 
+/// Backfills `device_key` on an already-enrolled machine record when that record has none
+/// (`device_key IS NULL`). Machines enrolled before device keys existed never re-enroll, so
+/// control-channel admission fills the column once and allows a later reinstall to take over
+/// that record instead of creating a duplicate.
+///
+/// Ignores malformed keys (via [`accepted_device_key`]), never overwrites a non-NULL key, and
+/// matches by `(machine_id, user_id, public_key)` so revoked records (removed from `machines`)
+/// and mismatched identities are never touched. Runs a targeted single-row `UPDATE` without
+/// reloading or rewriting the store. A read-only replica refuses with `ACCOUNT_STORE_READ_ONLY`.
+/// Blocking: callers run it off the async runtime.
+pub fn backfill_enrolled_machine_device_key(
+    state: &AccountState,
+    machine_id: &str,
+    owner_user_id: &str,
+    public_key: &str,
+    raw_device_key: &str,
+) -> Result<bool, String> {
+    let Some(device_key) = accepted_device_key(Some(raw_device_key)) else {
+        return Ok(false);
+    };
+    super::store::store_sqlite::lease_transaction(&state.data_dir, |tx| {
+        if !super::store::store_sqlite::codec::column_exists(tx, "machines", "device_key")? {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE machines SET device_key = ?1 \
+             WHERE machine_id = ?2 AND user_id = ?3 AND public_key = ?4 AND device_key IS NULL",
+            rusqlite::params![device_key, machine_id, owner_user_id, public_key],
+        )
+        .map(|changed| changed > 0)
+        .map_err(|error| format!("Failed to backfill machine device_key: {error}"))
+    })
+}
+
 pub(crate) async fn parse_json<T: for<'de> Deserialize<'de>>(body: Bytes) -> Result<T, ApiError> {
     serde_json::from_slice(&body)
         .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, "BAD_REQUEST", error.to_string()))

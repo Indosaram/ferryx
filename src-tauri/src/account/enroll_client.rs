@@ -225,8 +225,9 @@ pub enum DeviceKeyPolicy {
 }
 
 impl DeviceKeyPolicy {
-    /// The key to send, blocking: it may read files or spawn a platform tool, so async callers
-    /// wrap the [`DeviceKeyPolicy::compute`] call in `crate::ipc::run_blocking`.
+    /// Computes the key to send for `account_origin`, or returns `None` for [`Self::Omit`] or
+    /// when the environment opts out. Offloads the blocking machine-id read onto
+    /// `crate::ipc::run_blocking`, so async callers simply `.await` it.
     pub async fn compute(self, account_origin: &str) -> Option<String> {
         self.compute_with(account_origin, crate::remote::device_key::device_key)
             .await
@@ -272,20 +273,68 @@ pub async fn enroll_machine_named(
     display_name: Option<&str>,
     device_key_policy: DeviceKeyPolicy,
 ) -> Result<AccountEnrollmentRecord, Box<EnrollError>> {
-    let origin = account_origin.trim_end_matches('/');
     let dir = canonical_remote_dir().ok_or_else(|| {
         EnrollError::local(
             "ACCOUNT_IDENTITY_DIR_UNRESOLVED",
             "cannot resolve identity dir",
         )
     })?;
-    let identity = load_or_generate_machine_identity(&dir)
+    enroll_machine_named_impl(
+        &dir,
+        None,
+        account_origin,
+        enrollment_code,
+        display_name,
+        device_key_policy,
+        crate::remote::device_key::device_key,
+    )
+    .await
+}
+
+/// [`enroll_machine_named`] parameterized by the remote-state directory and device-key reader so
+/// tests drive the full HTTP enroll and record-write path without mutating process environment
+/// or depending on host container detection.
+pub(crate) async fn enroll_machine_named_in(
+    dir: &std::path::Path,
+    account_origin: &str,
+    enrollment_code: &str,
+    display_name: Option<&str>,
+    device_key_policy: DeviceKeyPolicy,
+    device_key_reader: fn(&str) -> Option<String>,
+) -> Result<AccountEnrollmentRecord, Box<EnrollError>> {
+    enroll_machine_named_impl(
+        dir,
+        Some(dir),
+        account_origin,
+        enrollment_code,
+        display_name,
+        device_key_policy,
+        device_key_reader,
+    )
+    .await
+}
+
+async fn enroll_machine_named_impl(
+    dir: &std::path::Path,
+    pin_dir: Option<&std::path::Path>,
+    account_origin: &str,
+    enrollment_code: &str,
+    display_name: Option<&str>,
+    device_key_policy: DeviceKeyPolicy,
+    device_key_reader: fn(&str) -> Option<String>,
+) -> Result<AccountEnrollmentRecord, Box<EnrollError>> {
+    let origin = account_origin.trim_end_matches('/');
+    let identity = load_or_generate_machine_identity(dir)
         .map_err(|error| EnrollError::local("ACCOUNT_IDENTITY_UNAVAILABLE", error))?;
-    let attach = load_or_generate_canonical_attach_identity()
+    let attach = crate::remote::attach_identity::load_or_generate_attach_identity(dir)
         .map_err(|error| EnrollError::local("ATTACH_IDENTITY_UNAVAILABLE", error))?;
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
+    let mut client_builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
+    #[cfg(test)]
+    {
+        client_builder = client_builder.no_proxy();
+    }
+    let client = client_builder
         .build()
         .map_err(|error| EnrollError::local("ACCOUNT_CLIENT_FAILED", error.to_string()))?;
 
@@ -319,7 +368,9 @@ pub async fn enroll_machine_named(
         timestamp,
     )
     .map_err(|error| EnrollError::local("ACCOUNT_SIGN_FAILED", error))?;
-    let device_key = device_key_policy.compute(origin).await;
+    let device_key = device_key_policy
+        .compute_with(origin, device_key_reader)
+        .await;
 
     let request = AccountEnrollRequest {
         api_version: 1,
@@ -363,17 +414,13 @@ pub async fn enroll_machine_named(
         enrollment_epoch: enrolled.enrollment_epoch,
         enrolled_at: enrolled.enrolled_at,
     };
-    let path = enrollment_record_path().ok_or_else(|| {
-        EnrollError::local(
-            "ACCOUNT_IDENTITY_DIR_UNRESOLVED",
-            "cannot resolve identity dir",
-        )
-    })?;
+    let path = dir.join(ACCOUNT_ENROLLMENT_FILE);
     write_private_json(&path, &record)
         .map_err(|error| EnrollError::local("ACCOUNT_ENROLLMENT_SAVE_FAILED", error.to_string()))?;
     // Pin the account public key now, over the channel enrollment just used, so the direct lease
     // and account auto-trust work without an operator env var. A failure here is retried lazily.
-    if let Err(error) = crate::remote::direct_lease::ensure_account_public_key(None, &client).await
+    if let Err(error) =
+        crate::remote::direct_lease::ensure_account_public_key(pin_dir, &client).await
     {
         tracing::warn!("account public key not pinned at enrollment: {error}");
     }

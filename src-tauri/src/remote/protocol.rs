@@ -57,6 +57,10 @@ pub struct ControlAuth {
     pub public_key: String,
     pub signature: String,
     pub timestamp: u64,
+    /// Optional per-install device key sent by enrolled machines so the relay can backfill
+    /// pre-upgrade account records whose `device_key` is still null. Omitted when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -853,8 +857,28 @@ mod tests {
                 public_key: "key".into(),
                 signature: "signature".into(),
                 timestamp: 42,
+                device_key: None,
             },
             json!({"machineId": "machine", "displayName": "Desktop", "publicKey": "key", "signature": "signature", "timestamp": 42}),
+        );
+        assert_wire(
+            ControlAuth {
+                enrollment_token: None,
+                machine_id: "machine".into(),
+                display_name: "Desktop".into(),
+                public_key: "key".into(),
+                signature: "signature".into(),
+                timestamp: 42,
+                device_key: Some("ab".repeat(32)),
+            },
+            json!({
+                "machineId": "machine",
+                "displayName": "Desktop",
+                "publicKey": "key",
+                "signature": "signature",
+                "timestamp": 42,
+                "deviceKey": "ab".repeat(32)
+            }),
         );
         assert_wire(
             ControlAuthResponse {

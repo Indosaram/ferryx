@@ -920,7 +920,35 @@ impl RelayClient {
         }
     }
 
+    /// Computes the per-install device key when this client is connecting to the relay for an
+    /// enrolled account, so the relay can backfill a pre-upgrade keyless record on admission.
+    async fn control_device_key(&self) -> Option<String> {
+        let record = crate::ipc::run_blocking(|| {
+            Ok(crate::account::enroll_client::load_enrollment_record())
+        })
+        .await
+        .ok()
+        .flatten()?;
+        let account_origin = record.account_origin.trim();
+        if account_origin.is_empty() {
+            return None;
+        }
+        let primary_ws = to_ws_base(&self.relay_url).ok()?;
+        let enrolled_ws = to_ws_base(&record.relay_origin).ok()?;
+        if !primary_ws.eq_ignore_ascii_case(&enrolled_ws) {
+            return None;
+        }
+        crate::account::enroll_client::DeviceKeyPolicy::Compute
+            .compute(account_origin)
+            .await
+    }
+
     async fn connect_control_unbounded(&self) -> anyhow::Result<(ControlSocket, Vec<String>)> {
+        let device_key = if self.identity.is_some() {
+            self.control_device_key().await
+        } else {
+            None
+        };
         let request = self.control_upgrade_request(ws_bridge_enabled(std::env::var_os(
             WS_BRIDGE_KILL_SWITCH_ENV,
         )))?;
@@ -951,6 +979,7 @@ impl RelayClient {
                     )
                     .map_err(anyhow::Error::msg)?,
                     timestamp: challenge.timestamp,
+                    device_key,
                 };
                 socket
                     .send(Message::Text(serde_json::to_string(&auth)?.into()))
