@@ -7437,10 +7437,18 @@ function WorkspaceApp({
         // Same split as the pane's own notice: a pane not bound yet (spawning or standby) is still
         // connecting; only one bound some other way (the old SSH helper) has to be reopened.
         const sessionId = layout?.sessionIdsByLeafId?.[leafId];
-        const backendSessionId = sessionId ? state.sessions[sessionId]?.backendSessionId ?? null : null;
-        toast.info(backendSessionId === null || isStandbyBackendSessionId(backendSessionId)
-          ? `Connecting chat to ${activeProjectHostLabel}...`
-          : `Chat needs Ferryx's daemon on ${activeProjectHostLabel}. Reopen this pane to use chat.`);
+        const session = sessionId ? state.sessions[sessionId] : undefined;
+        const backendSessionId = session?.backendSessionId ?? null;
+        const connecting = backendSessionId === null || isStandbyBackendSessionId(backendSessionId);
+        // The pane's own notice (TerminalSplitView chatSpawnFailed): an explicit spawn rejection
+        // leaves the pane exited with no backend, and a failed reconnect says so.
+        const spawnFailed = connecting && (session?.reconnectLifecycle === "failed" ||
+          session?.lifecycle === "failed" || (backendSessionId === null && session?.lifecycle === "exited"));
+        toast.info(spawnFailed
+          ? `Could not connect chat to ${activeProjectHostLabel}.`
+          : connecting
+            ? `Connecting chat to ${activeProjectHostLabel}...`
+            : `Chat needs Ferryx's daemon on ${activeProjectHostLabel}. Reopen this pane to use chat.`);
         return;
       }
       toast.info("Chat view is unavailable for this pane. Open a project first.");

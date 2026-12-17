@@ -9894,7 +9894,8 @@ pub(crate) fn reference_chat_refusal_reply(
             message: error.message.clone(),
             retryable: error.retryable,
             request_id: uuid::Uuid::new_v4().to_string(),
-            details: serde_json::Map::new(),
+            // A forwarded refusal names the owning host and its cause here.
+            details: error.details.as_object().cloned().unwrap_or_default(),
         },
     };
     crate::daemon::protocol::DesktopReferenceChatReply {

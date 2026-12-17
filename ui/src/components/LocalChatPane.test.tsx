@@ -150,17 +150,53 @@ it("opens a paired pane's structured chat on its owning host and drives it there
   expect(api.invoke).not.toHaveBeenCalledWith("cmd_structured_chat", expect.anything());
 });
 
-it("shows the owner's refusal and stays on PTY chat when a paired pane cannot open", async () => {
+it("names the owning host when a paired pane cannot open structured chat, and stays on PTY chat", async () => {
   api.invoke.mockRejectedValue({
     code: "UNSUPPORTED",
     message: "the pane's owning host runs a Ferryx that cannot open structured chat for a paired pane; update it",
-    details: { cause: "ownerTooOld", hostId: "host-9" },
+    details: { cause: "ownerTooOld", hostId: "host-9", hostLabel: "studio" },
   });
+  const onShowTerminal = vi.fn();
+  render(<LocalChatPane tabId="tab" leafId="leaf" active visible agentType="codex" onShowTerminal={onShowTerminal}
+    session={pairedPane} />);
+  await screen.findByText("codex");
+  fireEvent.click(screen.getByTestId("local-chat-structured-toggle"));
+  expect(await screen.findByTestId("chat-host-refusal")).toHaveTextContent("Update Ferryx on studio to use chat there.");
+  expect(screen.queryByText(/Structured unavailable/)).toBeNull();
+  // An older Ferryx answers the same way again, so no Retry is offered.
+  expect(screen.queryByTestId("chat-host-refusal-retry")).toBeNull();
+  fireEvent.click(screen.getByTestId("chat-host-refusal-terminal"));
+  expect(onShowTerminal).toHaveBeenCalledTimes(1);
+  expect(screen.queryByTestId("mock-structured-chat-pane")).toBeNull();
+  expect(api.structuredTransport).not.toHaveBeenCalled();
+});
+
+it("retries opening a paired pane's structured chat after its owner was unreachable", async () => {
+  api.invoke
+    .mockRejectedValueOnce({
+      code: "HOST_UNAVAILABLE",
+      message: "no route",
+      details: { cause: "unreachable", hostId: "host-9", hostLabel: "studio" },
+    })
+    .mockResolvedValueOnce({ hostId: "host-9", hostLabel: "studio", sessionId: "sc-remote-2", cwdLabel: "src" })
+    .mockResolvedValue({ parts: [] });
   render(<LocalChatPane tabId="tab" leafId="leaf" active visible agentType="codex" onShowTerminal={vi.fn()}
     session={pairedPane} />);
   await screen.findByText("codex");
   fireEvent.click(screen.getByTestId("local-chat-structured-toggle"));
-  expect(await screen.findByText(/Structured unavailable: .*update it/)).toBeInTheDocument();
-  expect(screen.queryByTestId("mock-structured-chat-pane")).toBeNull();
-  expect(api.structuredTransport).not.toHaveBeenCalled();
+  expect(await screen.findByTestId("chat-host-refusal")).toHaveTextContent("studio is not reachable right now.");
+  fireEvent.click(screen.getByTestId("chat-host-refusal-retry"));
+  expect(await screen.findByTestId("mock-structured-chat-pane")).toHaveTextContent("sc-remote-2");
+  const props = api.structuredPane.mock.lastCall?.[0] as { onShowTerminal?: unknown };
+  expect(props.onShowTerminal).toBeTypeOf("function");
+});
+
+it("keeps today's text for a paired refusal that names no cause", async () => {
+  api.invoke.mockRejectedValue({ code: "INTERNAL", message: "daemon said no", details: {} });
+  render(<LocalChatPane tabId="tab" leafId="leaf" active visible agentType="codex" onShowTerminal={vi.fn()}
+    session={pairedPane} />);
+  await screen.findByText("codex");
+  fireEvent.click(screen.getByTestId("local-chat-structured-toggle"));
+  expect(await screen.findByText("Structured unavailable: daemon said no")).toBeInTheDocument();
+  expect(screen.queryByTestId("chat-host-refusal")).toBeNull();
 });

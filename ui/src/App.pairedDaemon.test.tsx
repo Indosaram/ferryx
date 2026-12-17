@@ -483,6 +483,20 @@ describe("App paired desktop shell", () => {
       expect(findView(split.props!.layout.layoutsByTabId![tab].root)).toBe("chat");
     });
 
+    it("has the chat tip say chat could not connect when the pane's spawn on the paired host failed", async () => {
+      readyHostA();
+      seed([paired], paired.workspaceId);
+      await mount();
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Select paired worktree" })); });
+      const tab = split.props!.layout.activeTabId!;
+      native.spawnTerminalDetailed.mockRejectedValueOnce({ code: "HOST_UNAVAILABLE", message: "refused", details: {} });
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Split remote pane" })); });
+      const failed = leafOf(tab);
+      expect(failed.session.backendSessionId).toBeNull();
+      await act(async () => { tips.run!("use-chat-ui"); });
+      expect(toastMocks.info).toHaveBeenLastCalledWith("Could not connect chat to Host A.");
+    });
+
     it("keeps New chat and its shortcut unbound while another machine's view is active", async () => {
       readyHostA();
       seed([{ workspaceId: "local", repoRoot: "/local", gitRoot: null }]);

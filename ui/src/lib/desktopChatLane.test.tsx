@@ -157,4 +157,39 @@ describe("desktopChatLane staged file delivery", () => {
     expect(fileStaging.transport.remove).not.toHaveBeenCalled();
     expect(fileStaging.transport.cancel).not.toHaveBeenCalled();
   });
+
+  it("names the owning host when it refuses a staged file, and Retry clears that refusal", async () => {
+    const { result, file, stage } = setup();
+    stage.mockRejectedValueOnce(new ReferenceFileError("HOST_UNAVAILABLE", "no route", false, {
+      hostId: "host-9", hostLabel: "studio", cause: "unreachable",
+    }));
+    await act(async () => { await result.current.attachFiles([file], 0); });
+    expect(result.current.attachError?.details).toMatchObject({ cause: "unreachable" });
+    expect(result.current.hostRefusal).toEqual({ cause: "unreachable", hostId: "host-9", hostLabel: "studio" });
+    await act(async () => { await result.current.retryHost(); });
+    expect(result.current.attachError).toBeNull();
+    expect(result.current.hostRefusal).toBeNull();
+  });
+
+  it("names the owning host when it refuses a send and keeps the draft", async () => {
+    const { result, submit } = setup();
+    let finish!: () => void;
+    const completed = new Promise<void>((resolve) => { finish = resolve; });
+    submit.mockImplementation(async () => {
+      finish();
+      return {
+        ok: false,
+        code: "TARGET_EXPIRED",
+        message: "retired",
+        details: { hostId: "host-9", hostLabel: "studio", cause: "expired" },
+      };
+    });
+    act(() => result.current.setDraft("hello"));
+    await act(async () => {
+      expect(result.current.send("hello")).toBe(true);
+      await completed;
+    });
+    expect(result.current.hostRefusal).toMatchObject({ cause: "expired", hostLabel: "studio" });
+    expect(result.current.draft).toBe("hello");
+  });
 });

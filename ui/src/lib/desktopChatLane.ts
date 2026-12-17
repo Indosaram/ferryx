@@ -46,6 +46,7 @@ import {
   type DesktopChatTransport,
 } from "./desktopChat";
 import type { TerminalSession } from "./types";
+import { chatHostRefusalOf, sameChatHostRefusal, type ChatHostRefusal } from "./chatHostRefusal";
 import {
   ReferenceFileError,
   stageReferenceChatFile,
@@ -99,6 +100,13 @@ export interface DesktopChatLane {
   readonly warnings: readonly string[];
   readonly composerWarning: string | null;
   readonly composerWarningAction: { readonly label: string; readonly onAction: () => void } | null;
+  /**
+   * Why the paired host that owns this pane refused the latest read, send or file, named by the
+   * daemon's `details.cause`. Cleared by the next read that succeeds.
+   */
+  readonly hostRefusal: ChatHostRefusal | null;
+  /** Drops the named refusal (and a file error that carried one) and reads again at once. */
+  readonly retryHost: () => Promise<void>;
   readonly composerPlaceholder: string | undefined;
   readonly draft: string;
   readonly draftUnsaved: boolean;
@@ -146,6 +154,7 @@ interface LaneState {
   readonly promptError: string | null;
   readonly typedAnswer: ReferenceTypedAnswer | null;
   readonly warnings: readonly string[];
+  readonly hostRefusal: ChatHostRefusal | null;
 }
 
 function emptyLane(key: string | null): LaneState {
@@ -167,6 +176,7 @@ function emptyLane(key: string | null): LaneState {
     promptError: null,
     typedAnswer: null,
     warnings: [],
+    hostRefusal: null,
   };
 }
 
@@ -331,7 +341,8 @@ export function useDesktopChat({
             (warning) => warning !== DESKTOP_CHAT_REFRESH_FAILED && !(confirmed && warning === DESKTOP_CHAT_OUTCOME_UNKNOWN),
           );
           const warningsChanged = nextWarnings.length !== next.warnings.length;
-          if (!pageUnchanged || !sameGeneration || pendingChanged || confirmed || warningsChanged) {
+          const refusalCleared = prev.hostRefusal !== null;
+          if (!pageUnchanged || !sameGeneration || pendingChanged || confirmed || warningsChanged || refusalCleared) {
             next = {
               ...next,
               page: pageUnchanged ? prev.page : page,
@@ -339,12 +350,20 @@ export function useDesktopChat({
               pending: pendingChanged ? nextPending : prev.pending,
               unknown: confirmed ? null : prev.unknown,
               warnings: warningsChanged ? nextWarnings : next.warnings,
+              hostRefusal: null,
             };
           }
         } else {
-          const nextWarnings = withWarning(next.warnings, DESKTOP_CHAT_REFRESH_FAILED);
-          if (nextWarnings !== next.warnings) {
-            next = { ...next, warnings: nextWarnings };
+          // A refusal the owning host's daemon named is shown as that sentence, not as a refresh
+          // failure; the poll keeps asking and clears it once the host answers.
+          const refusal = chatHostRefusalOf(history);
+          if (refusal !== null) {
+            if (!sameChatHostRefusal(next.hostRefusal, refusal)) next = { ...next, hostRefusal: refusal };
+          } else {
+            const nextWarnings = withWarning(next.warnings, DESKTOP_CHAT_REFRESH_FAILED);
+            if (nextWarnings !== next.warnings) {
+              next = { ...next, warnings: nextWarnings };
+            }
           }
         }
         if (promptRead !== null && promptRead.ok) {
@@ -367,14 +386,20 @@ export function useDesktopChat({
             };
           }
         } else if (promptRead !== null) {
-          const nextWarnings = withWarning(next.warnings, DESKTOP_CHAT_REFRESH_FAILED);
-          if (next.prompt !== null || next.screenRevision !== null || next.typedAnswer !== null || nextWarnings !== next.warnings) {
+          const refusal = chatHostRefusalOf(promptRead.ok ? null : promptRead);
+          const nextWarnings = refusal === null ? withWarning(next.warnings, DESKTOP_CHAT_REFRESH_FAILED) : next.warnings;
+          const hostRefusal = refusal === null || sameChatHostRefusal(next.hostRefusal, refusal) ? next.hostRefusal : refusal;
+          if (
+            next.prompt !== null || next.screenRevision !== null || next.typedAnswer !== null ||
+            nextWarnings !== next.warnings || hostRefusal !== next.hostRefusal
+          ) {
             next = {
               ...next,
               prompt: null,
               screenRevision: null,
               typedAnswer: null,
               warnings: nextWarnings,
+              hostRefusal,
             };
           }
         }
@@ -600,6 +625,7 @@ export function useDesktopChat({
       pending: prev.pending.filter((entry) => entry.id !== echo.id),
       unknown: unknown ? { text, baseline: echo.baseline } : prev.unknown,
       warnings: withWarning(prev.warnings, refusal),
+      hostRefusal: chatHostRefusalOf(outcome) ?? prev.hostRefusal,
     }));
   }, [isCurrent, patch, read]);
 
@@ -623,7 +649,7 @@ export function useDesktopChat({
     if (!outcome.ok) {
       if (stillThisCard) {
         const message = userFacingError({ code: outcome.code }, { action: "send your answer" });
-        patch(key, (prev) => ({ ...prev, promptError: message }));
+        patch(key, (prev) => ({ ...prev, promptError: message, hostRefusal: chatHostRefusalOf(outcome) ?? prev.hostRefusal }));
       }
       throw new DesktopChatRefusal(outcome.code, outcome.message);
     }
@@ -712,7 +738,13 @@ export function useDesktopChat({
           MUTATION_SIGNAL,
         ),
       );
-      if (!outcome.ok) patch(key, (prev) => ({ ...prev, warnings: withWarning(prev.warnings, DESKTOP_CHAT_STOP_FAILED) }));
+      if (!outcome.ok) {
+        patch(key, (prev) => ({
+          ...prev,
+          warnings: withWarning(prev.warnings, DESKTOP_CHAT_STOP_FAILED),
+          hostRefusal: chatHostRefusalOf(outcome) ?? prev.hostRefusal,
+        }));
+      }
     } finally {
       stopInFlightRef.current.delete(key);
     }
@@ -733,6 +765,17 @@ export function useDesktopChat({
   const clearTypedAnswer = useCallback(() => {
     if (targetKey !== null) patch(targetKey, (prev) => ({ ...prev, typedAnswer: null }));
   }, [patch, targetKey]);
+
+  const retryHost = useCallback(async (): Promise<void> => {
+    const t = targetRef.current;
+    if (t === null) return;
+    patch(referenceTargetKey(t), (prev) => ({
+      ...prev,
+      hostRefusal: null,
+      attachError: chatHostRefusalOf(prev.attachError) === null ? prev.attachError : null,
+    }));
+    await read();
+  }, [patch, read]);
 
   const releaseUnknown = useCallback(() => {
     const t = targetRef.current;
@@ -785,6 +828,8 @@ export function useDesktopChat({
           ? DESKTOP_CHAT_OUTCOME_UNKNOWN
           : null,
     composerWarningAction: unknownHeld && !exited ? { label: "Allow sending again", onAction: releaseUnknown } : null,
+    hostRefusal: live.hostRefusal ?? chatHostRefusalOf(live.attachError),
+    retryHost,
     composerPlaceholder: prompt !== null ? referenceAnswerHint(prompt) : undefined,
     draft,
     draftUnsaved: target !== null && referenceDrafts.isUnsaved(target),

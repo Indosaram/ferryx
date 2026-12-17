@@ -380,7 +380,38 @@ async fn an_owner_without_the_capability_is_refused_as_too_old_and_never_opened(
     assert_eq!(body["error"]["code"], "UNSUPPORTED");
     assert_eq!(body["error"]["details"]["cause"], "ownerTooOld");
     assert_eq!(body["error"]["details"]["hostLabel"], "studio");
+    assert_eq!(
+        body["error"]["message"],
+        "Update Ferryx on studio to use chat there."
+    );
     assert_eq!(owner.sent().len(), 1, "only the capability read went out");
+}
+
+#[tokio::test]
+async fn an_owner_answering_its_capabilities_with_an_error_is_unreachable_not_too_old() {
+    let owner = FakeOwner::with_host(GrantScope::Machine).reply_bytes(502, b"Bad Gateway");
+    let (_, status, body) = answer(
+        forward(
+            &owner,
+            Some(descriptor()),
+            &pane(),
+            &request(
+                "openForPane",
+                None,
+                Some(serde_json::json!({ "provider": "codex" })),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["code"], "INVENTORY_INCOMPLETE");
+    assert_eq!(body["error"]["retryable"], true);
+    assert_eq!(body["error"]["details"]["cause"], "unreachable");
+    assert_eq!(
+        body["error"]["message"],
+        "studio is not reachable right now."
+    );
+    assert_eq!(owner.sent().len(), 1, "nothing was opened");
 }
 
 #[tokio::test]
@@ -461,7 +492,12 @@ async fn a_host_outside_the_machine_inventory_is_refused_without_a_network_call(
         .await,
     );
     assert_eq!(status, 404);
-    assert_eq!(body["error"]["details"]["cause"], "hostNotPaired");
+    assert_eq!(body["error"]["details"]["cause"], "repairRequired");
+    assert_eq!(body["error"]["details"]["hostId"], "host-gone");
+    assert_eq!(
+        body["error"]["details"]["hostLabel"], "host-gone",
+        "an unlisted host is named by its id"
+    );
 
     let mirror = FakeOwner::with_host(GrantScope::Mirror);
     let (_, status, body) = answer(
@@ -507,6 +543,86 @@ async fn a_lost_mutation_reply_is_outcome_unknown_and_never_resent() {
 }
 
 #[tokio::test]
+async fn a_mutation_abandoned_after_dispatch_is_unknown_not_a_timeout_or_an_expiry() {
+    for code in ["TIMEOUT", "PAIRED_HOST_STALE_GENERATION"] {
+        let owner = FakeOwner::with_host(GrantScope::Machine).fail(ClientError::local(code));
+        let (_, status, body) = answer(
+            forward(
+                &owner,
+                None,
+                &on_host(),
+                &request(
+                    "turn",
+                    Some("sc-1"),
+                    Some(serde_json::json!({ "text": "hi" })),
+                ),
+            )
+            .await,
+        );
+        assert_eq!(status, 409, "{code}");
+        assert_eq!(
+            body["error"]["code"],
+            "OPERATION_OUTCOME_UNKNOWN",
+            "{code}"
+        );
+        assert_eq!(body["error"]["retryable"], false, "{code}");
+        assert_eq!(body["error"]["details"]["hostLabel"], "studio", "{code}");
+        assert_eq!(owner.sent().len(), 1, "{code}: sent once");
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_link_to_a_paired_host_is_named_unreachable() {
+    let owner =
+        FakeOwner::with_host(GrantScope::Machine).fail(ClientError::local("HOST_UNAVAILABLE"));
+    let (_, status, body) = answer(
+        forward(
+            &owner,
+            None,
+            &on_host(),
+            &request("history", Some("sc-1"), None),
+        )
+        .await,
+    );
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["code"], "INVENTORY_INCOMPLETE");
+    assert_eq!(body["error"]["retryable"], true);
+    assert_eq!(
+        body["error"]["details"],
+        serde_json::json!({ "hostId": "host-1", "hostLabel": "studio", "cause": "unreachable" })
+    );
+}
+
+#[tokio::test]
+async fn an_owner_expiry_on_a_later_op_is_named_expired_with_its_code_kept() {
+    let expired = serde_json::json!({ "error": {
+        "code": "TARGET_EXPIRED",
+        "message": "gone",
+        "retryable": false,
+        "requestId": "r-4",
+    } });
+    let owner = FakeOwner::with_host(GrantScope::Machine).reply(410, expired);
+    let (_, status, body) = answer(
+        forward(
+            &owner,
+            None,
+            &on_host(),
+            &request(
+                "turn",
+                Some("sc-1"),
+                Some(serde_json::json!({ "text": "hi" })),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(status, 410);
+    assert_eq!(body["error"]["code"], "TARGET_EXPIRED");
+    assert_eq!(body["error"]["message"], "gone");
+    assert_eq!(body["error"]["details"]["cause"], "expired");
+    assert_eq!(body["error"]["details"]["hostLabel"], "studio");
+}
+
+#[tokio::test]
 async fn a_hung_long_poll_answers_timeout_once_instead_of_stacking_polls() {
     let owner = FakeOwner::with_host(GrantScope::Machine).fail(ClientError::local("TIMEOUT"));
     let (_, status, body) = answer(
@@ -528,6 +644,7 @@ async fn a_hung_long_poll_answers_timeout_once_instead_of_stacking_polls() {
         body["error"]["retryable"], true,
         "the lane may ask the same question again"
     );
+    assert_eq!(body["error"]["details"]["cause"], "unreachable");
     let sent = owner.sent();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].1.options.timeout, EVENTS_FORWARD_TIMEOUT);

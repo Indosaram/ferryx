@@ -28,8 +28,11 @@ use crate::paired_host::client::{ClientError, RequestOptions, VAULT_SYNC_REQUEST
 use crate::paired_host::inventory::{GrantScope, HostView};
 use crate::paired_host::secure_http::HttpResponse;
 use crate::paired_host::service::PairedHostService;
-use crate::remote::reference_chat::paired_forward::{transport_error, PairedChatRoute};
-use crate::scoped_contracts::{Epoch, ScopeErrorCode};
+use crate::remote::reference_chat::paired_forward::{
+    capability_status, name_owner_refusal, transport_error, OwnerHost, PairedChatRoute,
+    RefusalCause,
+};
+use crate::scoped_contracts::{Epoch, ScopeError, ScopeErrorCode};
 use crate::terminal::paired_daemon::Descriptor;
 
 /// What an owner advertises when its gateway serves `open-for-pane` to a paired machine peer.
@@ -253,7 +256,7 @@ async fn open_for_pane(
         return Err(invalid("openForPane needs a provider".into()));
     }
     let host = admitted_host(link, &pane.host_id).await?;
-    let details = host_details(&host, None);
+    let owner = OwnerHost::from_view(&host);
     let capabilities = OwnerRequest {
         method: "GET",
         path: CAPABILITIES_PATH.into(),
@@ -263,13 +266,11 @@ async fn open_for_pane(
     let response = link
         .send(&host.host_id, &capabilities, CAPABILITIES_MAX_BYTES)
         .await
-        .map_err(|error| transport_refusal(&error, true, &host))?;
-    if !owner_serves_structured_chat(response.status, &response.body) {
-        return Err(refusal(
-            ScopeErrorCode::Unsupported,
-            "the pane's owning host runs a Ferryx that cannot open structured chat for a paired pane; update it",
-            host_details(&host, Some("ownerTooOld")),
-        ));
+        .map_err(|error| scoped_refusal(transport_error(&error, true, &owner)))?;
+    capability_status(response.status, &owner).map_err(scoped_refusal)?;
+    if !owner_serves_structured_chat(&response.body) {
+        let refused = owner.refusal(ScopeErrorCode::Unsupported, RefusalCause::OwnerTooOld);
+        return Err(scoped_refusal(refused));
     }
     let body = OpenForPaneBody {
         provider: open.provider,
@@ -285,10 +286,10 @@ async fn open_for_pane(
     let response = link
         .send(&host.host_id, &open, REPLY_MAX_BYTES)
         .await
-        .map_err(|error| transport_refusal(&error, false, &host))?;
+        .map_err(|error| scoped_refusal(transport_error(&error, false, &owner)))?;
     // The owner's NOT_FOUND is an unknown or ended pane: it keeps its code and says so.
     let ended = response.status == 404;
-    let (status, body) = owner_answer(response, &host_details(&host, ended.then_some("expired")));
+    let (status, body) = owner_answer(response, &owner, ended.then_some(RefusalCause::Expired));
     if !(200..300).contains(&status) {
         return Ok((status, body));
     }
@@ -297,21 +298,21 @@ async fn open_for_pane(
         refusal(
             ScopeErrorCode::OperationOutcomeUnknown,
             "the owning host answered the open without a session; it was not sent again",
-            details.clone(),
+            owner.details(None),
         )
     })?;
     if opened.session_id.is_empty() {
         return Err(refusal(
             ScopeErrorCode::OperationOutcomeUnknown,
             "the owning host answered the open without a session; it was not sent again",
-            details,
+            owner.details(None),
         ));
     }
     Ok((
         status,
         serde_json::json!({
             "hostId": host.host_id,
-            "hostLabel": host.display_label,
+            "hostLabel": owner.host_label,
             "sessionId": opened.session_id,
             "cwdLabel": opened.cwd_label,
         }),
@@ -325,12 +326,14 @@ async fn forward_op(
 ) -> Result<(u16, Value), Refusal> {
     let owner_request = owner_request(request)?;
     let host = admitted_host(link, host_id).await?;
-    let details = host_details(&host, None);
+    let owner = OwnerHost::from_view(&host);
     let response = link
         .send(&host.host_id, &owner_request, REPLY_MAX_BYTES)
         .await
-        .map_err(|error| transport_refusal(&error, !owner_request.mutates(), &host))?;
-    Ok(owner_answer(response, &details))
+        .map_err(|error| {
+            scoped_refusal(transport_error(&error, !owner_request.mutates(), &owner))
+        })?;
+    Ok(owner_answer(response, &owner, None))
 }
 
 /// The owner request one op becomes: the route the owner's router mounts for it, ids in their
@@ -449,51 +452,52 @@ fn optional_u64(
 /// The paired host a forwarded op may reach: a machine-scoped row of this computer's inventory.
 async fn admitted_host(link: &dyn OwnerLink, host_id: &str) -> Result<HostView, Refusal> {
     let hosts = link.hosts().await.map_err(|error| {
-        refusal(
-            ScopeErrorCode::InventoryIncomplete,
-            &format!(
+        let owner = OwnerHost::unlisted(host_id);
+        scoped_refusal(ScopeError {
+            code: ScopeErrorCode::InventoryIncomplete,
+            message: format!(
                 "this computer's paired hosts could not be read ({})",
                 error.code
             ),
-            Default::default(),
-        )
+            retryable: true,
+            details: Value::Object(owner.details(Some(RefusalCause::Unreachable))),
+        })
     })?;
     let Some(host) = hosts.into_iter().find(|host| host.host_id == host_id) else {
-        let mut details = serde_json::Map::new();
-        details.insert("hostId".into(), Value::from(host_id));
-        details.insert("cause".into(), Value::from("hostNotPaired"));
-        return Err(refusal(
-            ScopeErrorCode::NotFound,
-            "that host is not paired with this computer",
-            details,
-        ));
+        // No row at all: the host has to be paired with this computer before chat can reach it.
+        let owner = OwnerHost::unlisted(host_id);
+        let refused = owner.refusal(ScopeErrorCode::NotFound, RefusalCause::RepairRequired);
+        return Err(scoped_refusal(refused));
     };
     if host.grant_scope != GrantScope::Machine {
-        return Err(refusal(
-            ScopeErrorCode::Unsupported,
-            "that host is paired for viewing only; pair it again with machine access to chat on it",
-            host_details(&host, Some("repairRequired")),
-        ));
+        // A view-only pairing cannot carry chat; pairing again with machine access can.
+        let owner = OwnerHost::from_view(&host);
+        let refused = owner.refusal(ScopeErrorCode::Unsupported, RefusalCause::RepairRequired);
+        return Err(scoped_refusal(refused));
     }
     Ok(host)
 }
 
 /// Does the owner's capability document name this lane's capability?
-fn owner_serves_structured_chat(status: u16, body: &[u8]) -> bool {
-    (200..300).contains(&status)
-        && serde_json::from_slice::<Value>(body)
-            .ok()
-            .and_then(|document| document.get("capabilities").cloned())
-            .and_then(|names| names.as_array().cloned())
-            .is_some_and(|names| {
-                names
-                    .iter()
-                    .any(|name| name.as_str() == Some(STRUCTURED_CHAT_CAPABILITY))
-            })
+fn owner_serves_structured_chat(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|document| document.get("capabilities").cloned())
+        .and_then(|names| names.as_array().cloned())
+        .is_some_and(|names| {
+            names
+                .iter()
+                .any(|name| name.as_str() == Some(STRUCTURED_CHAT_CAPABILITY))
+        })
 }
 
-/// The owner's reply as JSON, with the host named in a refusal's `details`.
-fn owner_answer(response: HttpResponse, details: &serde_json::Map<String, Value>) -> (u16, Value) {
+/// The owner's reply as JSON, with the host (and `cause`, when known) named in a refusal's
+/// `details`. An owner `TARGET_EXPIRED` is the `expired` cause.
+fn owner_answer(
+    response: HttpResponse,
+    owner: &OwnerHost,
+    cause: Option<RefusalCause>,
+) -> (u16, Value) {
     let status = response.status;
     let mut body = match response.body.is_empty() {
         true => Value::Null,
@@ -515,19 +519,7 @@ fn owner_answer(response: HttpResponse, details: &serde_json::Map<String, Value>
                 "retryable": false,
             } });
         }
-        if let Some(error) = body.get_mut("error").and_then(Value::as_object_mut) {
-            let merged = error
-                .entry("details")
-                .or_insert_with(|| Value::Object(Default::default()));
-            if !merged.is_object() {
-                *merged = Value::Object(Default::default());
-            }
-            if let Some(merged) = merged.as_object_mut() {
-                for (key, value) in details {
-                    merged.entry(key.clone()).or_insert_with(|| value.clone());
-                }
-            }
-        }
+        name_owner_refusal(&mut body, owner, cause);
     }
     (status, body)
 }
@@ -548,29 +540,17 @@ fn owner_status_code(status: u16) -> &'static str {
     }
 }
 
-fn transport_refusal(error: &ClientError, read: bool, host: &HostView) -> Refusal {
-    let scoped = transport_error(error, read);
-    let cause = match error.code.as_str() {
-        "HOST_UNAVAILABLE" | "REPAIR_REQUIRED" if scoped.code == ScopeErrorCode::Unsupported => {
-            Some("repairRequired")
-        }
-        _ => None,
+/// This daemon's own refusal from a scoped error, keeping its retry rule and its `details`.
+fn scoped_refusal(error: ScopeError) -> Refusal {
+    let details = match error.details {
+        Value::Object(details) => details,
+        _ => Default::default(),
     };
-    let mut refused = refusal(scoped.code, &scoped.message, host_details(host, cause));
-    if let Some(error) = refused.body.get_mut("error") {
-        error["retryable"] = Value::Bool(scoped.retryable);
+    let mut refused = refusal(error.code, &error.message, details);
+    if let Some(body) = refused.body.get_mut("error") {
+        body["retryable"] = Value::Bool(error.retryable);
     }
     refused
-}
-
-fn host_details(host: &HostView, cause: Option<&str>) -> serde_json::Map<String, Value> {
-    let mut details = serde_json::Map::new();
-    details.insert("hostId".into(), Value::from(host.host_id.as_str()));
-    details.insert("hostLabel".into(), Value::from(host.display_label.as_str()));
-    if let Some(cause) = cause {
-        details.insert("cause".into(), Value::from(cause));
-    }
-    details
 }
 
 fn invalid(message: String) -> Refusal {

@@ -2151,8 +2151,9 @@ const VAULT_OWNER_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// Outlasts the reference input queue's 45 s submit deadline so the daemon reports the outcome.
 const REFERENCE_CHAT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// A forwarded chat file runs two paired exchanges, the owner's capability document and then the
-/// file itself, each bounded by `VAULT_SYNC_REQUEST_TIMEOUT`. The client outlasts both, so a slow
-/// upload that landed is reported by the daemon rather than turned into an unknown outcome here.
+/// file itself, each bounded by `VAULT_SYNC_REQUEST_TIMEOUT`. The client outlasts both, so the
+/// daemon's answer always arrives first: the owner's own reply, or `OPERATION_OUTCOME_UNKNOWN`
+/// when a dispatched upload's exchange ran out of time or lost its pairing generation mid-flight.
 const REFERENCE_CHAT_FILE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
     crate::paired_host::client::VAULT_SYNC_REQUEST_TIMEOUT.as_secs() * 2 + 15,
 );
