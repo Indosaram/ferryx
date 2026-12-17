@@ -28,8 +28,8 @@ use crate::paired_host::inventory::{GrantScope, HostView};
 use crate::paired_host::secure_http::HttpResponse;
 use crate::paired_host::service::PairedHostService;
 use crate::remote::reference_chat::paired_forward::{
-    capability_status, name_owner_refusal, transport_error, OwnerHost, PairedChatRoute,
-    RefusalCause,
+    capability_status, inventory_unreadable, name_owner_refusal, transport_error, OwnerHost,
+    PairedChatRoute, RefusalCause,
 };
 use crate::scoped_contracts::{Epoch, ScopeError, ScopeErrorCode};
 use crate::structured_chat::StructuredChatRequest;
@@ -459,18 +459,10 @@ fn optional_u64(
 
 /// The paired host a forwarded op may reach: a machine-scoped row of this computer's inventory.
 async fn admitted_host(link: &dyn OwnerLink, host_id: &str) -> Result<HostView, Refusal> {
-    let hosts = link.hosts().await.map_err(|error| {
-        let owner = OwnerHost::unlisted(host_id);
-        scoped_refusal(ScopeError {
-            code: ScopeErrorCode::InventoryIncomplete,
-            message: format!(
-                "this computer's paired hosts could not be read ({})",
-                error.code
-            ),
-            retryable: true,
-            details: Value::Object(owner.details(Some(RefusalCause::Unreachable))),
-        })
-    })?;
+    let hosts = link
+        .hosts()
+        .await
+        .map_err(|error| scoped_refusal(inventory_unreadable(host_id, &error)))?;
     let Some(host) = hosts.into_iter().find(|host| host.host_id == host_id) else {
         // No row at all: the host has to be paired with this computer before chat can reach it.
         let owner = OwnerHost::unlisted(host_id);

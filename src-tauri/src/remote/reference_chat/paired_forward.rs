@@ -195,14 +195,19 @@ impl OwnerHost {
         }
     }
 
-    /// The host as this computer's paired inventory lists it.
-    pub(crate) async fn lookup(hosts: &PairedHostService, host_id: &str) -> Self {
-        let row = hosts
+    /// The host as this computer's paired inventory lists it, or the refusal an unreadable
+    /// inventory earns ([`inventory_unreadable`]).
+    pub(crate) async fn lookup(
+        hosts: &PairedHostService,
+        host_id: &str,
+    ) -> Result<Self, ScopeError> {
+        let rows = hosts
             .list()
             .await
-            .ok()
-            .and_then(|rows| rows.into_iter().find(|row| row.host_id == host_id));
-        row.map_or_else(|| Self::unlisted(host_id), |row| Self::from_view(&row))
+            .map_err(|error| inventory_unreadable(host_id, &ClientError::from(error)))?;
+        let row = rows.into_iter().find(|row| row.host_id == host_id);
+        let owner = row.map_or_else(|| Self::unlisted(host_id), |row| Self::from_view(&row));
+        Ok(owner)
     }
 
     /// `{ hostId, hostLabel }`, and `cause` when it is known.
@@ -227,6 +232,22 @@ impl OwnerHost {
             ),
             details: Value::Object(self.details(Some(cause))),
         }
+    }
+}
+
+/// This computer's paired inventory could not be read, so nothing here knows whether the host is
+/// paired at all. Both forward lanes answer it the same way: a local outage, retryable, with the
+/// host named by its id and the `unreachable` cause, never "pair it again".
+pub(crate) fn inventory_unreadable(host_id: &str, error: &ClientError) -> ScopeError {
+    let owner = OwnerHost::unlisted(host_id);
+    ScopeError {
+        code: ScopeErrorCode::InventoryIncomplete,
+        message: format!(
+            "this computer's paired hosts could not be read ({})",
+            error.code
+        ),
+        retryable: true,
+        details: Value::Object(owner.details(Some(RefusalCause::Unreachable))),
     }
 }
 
@@ -552,7 +573,7 @@ async fn forward_file_bound(
     route: &PairedChatRoute,
     op: &ReferenceChatFileOp,
 ) -> Result<DesktopChatFileReply, ScopeError> {
-    let owner = OwnerHost::lookup(hosts, &route.host_id).await;
+    let owner = OwnerHost::lookup(hosts, &route.host_id).await?;
     let identity = read_identity(hosts, &owner).await?;
     let request = file_request(route, &route.bind(&identity), op)?;
     let response = crate::paired_host::client::host_secure_request(
@@ -590,7 +611,7 @@ async fn forward_bound(
     route: &PairedChatRoute,
     request: &DesktopReferenceChatRequest,
 ) -> Result<DesktopReferenceChatReply, ScopeError> {
-    let owner = OwnerHost::lookup(hosts, &route.host_id).await;
+    let owner = OwnerHost::lookup(hosts, &route.host_id).await?;
     let identity = read_identity(hosts, &owner).await?;
     let target = route.bind(&identity);
     let (method, path, payload) = match request.kind.is_read() {
@@ -893,6 +914,17 @@ mod tests {
             assert!(scope.retryable, "{code}");
             assert_eq!(cause_of(&scope), Some("unreachable"), "{code}");
         }
+    }
+
+    #[test]
+    fn an_unreadable_inventory_is_a_local_outage_not_a_missing_pairing() {
+        let error = client_error("INVENTORY_INVALID", false);
+        let scope = inventory_unreadable("host-1", &error);
+        assert_eq!(scope.code, ScopeErrorCode::InventoryIncomplete);
+        assert!(scope.retryable);
+        assert_eq!(cause_of(&scope), Some("unreachable"));
+        assert_eq!(scope.details["hostId"], "host-1");
+        assert_eq!(scope.details["hostLabel"], "host-1");
     }
 
     #[test]
