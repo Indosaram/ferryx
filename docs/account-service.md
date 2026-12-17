@@ -184,6 +184,22 @@ machine id, and the takeover is logged with the old and new machine ids. An olde
 sends no key never wipes the stored one. A malformed key (anything but 64 lowercase hex) is
 treated as absent.
 
+### Backfill on control-channel admission
+
+Machines enrolled before device keys existed have `device_key = NULL` and never re-enroll on
+their own. Without a backfill, their first reinstall after upgrading would still create a
+duplicate because the takeover tier only matches keyed records.
+
+When an enrolled machine authenticates its relay control channel (`ControlAuth`), it includes an
+optional `deviceKey` computed for its enrolled account origin (honouring `FERRYX_ENROLL_DEVICE_KEY=0`
+and container opt-outs, and omitted when not enrolled for that relay). On admission, once the
+machine's Ed25519 signature and enrolled public key are verified, the relay runs a targeted
+single-row `UPDATE` that stores `device_key` only when the authenticated machine's active record
+still has `device_key IS NULL`. Backfill never overwrites a non-NULL key, never touches revoked
+records, ignores malformed keys, logs read-only standby refusals at debug level, and never fails
+control admission. Headless hosts therefore backfill automatically with no owner browser session,
+and their very first reinstall afterwards takes over the existing record.
+
 `lastSeenAt` is real: the relay refreshes it when an account machine's control channel is
 admitted (including a reconnect) and every 120 s while that channel stays open, with a 60 s
 minimum gap between writes so a reconnect storm does not become a write storm. It is never
@@ -214,17 +230,18 @@ signing out on it, which the removal confirmation in Settings says.
 
 ### Rollout and cleanup
 
-Every new wire field (`deviceKey` on the enroll request and on machine views) is optional in both
-directions, so old clients against a new service and new clients against an old service keep
-working; the SQLite store gains the `device_key` column through a forward-only schema migration
-that a read-only standby skips. Deploying the updated production relay is an owner action — see
-the "Production relay build" section of `docs/releases/LOCAL_RELEASE_RUNBOOK.md`.
+Every new wire field (`deviceKey` on the enroll request, on `ControlAuth`, and on machine views)
+is optional in both directions without bumping protocol versions, so old clients against a new
+service and new clients against an old service keep working; the SQLite store gains the
+`device_key` column through a forward-only schema migration that a read-only standby skips.
+Deploying the updated production relay is an owner action — see the "Production relay build"
+section of `docs/releases/LOCAL_RELEASE_RUNBOOK.md`.
 
-Nothing here deletes or expires existing account records by itself. The duplicates your account
-already collected are cleaned up deliberately: from Settings > Remote machines (offline machines
-carry a Remove action) or with the CLI — `ferryx-cli account machines` lists them and
-`ferryx-cli account machines remove <id>` frees a slot; `remove --duplicates` flags records of
-the same device by an equal non-empty device key in addition to a matching machine id or key.
+Nothing here deletes or expires existing account records by itself. Pre-existing keyless
+duplicates that your account already collected (and are no longer connecting to backfill) are
+cleaned up deliberately via Settings > Remote machines (offline machines carry a Remove action)
+or `ferryx-cli account machines remove <id>`; `ferryx-cli account machines remove --duplicates`
+catches duplicates that share a non-empty device key or a matching machine id or public key.
 
 ## What replaced the PIN
 

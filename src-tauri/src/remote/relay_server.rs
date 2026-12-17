@@ -1728,6 +1728,19 @@ impl RelayState {
         // `machine_public_keys` is released: it is a disk write.
         if account_enrolled {
             self.touch_account_machine(&auth.machine_id);
+            if let (Some(record), Some(device_key)) = (
+                account_record
+                    .as_ref()
+                    .filter(|record| record.device_key.is_none()),
+                auth.device_key.as_deref(),
+            ) {
+                self.backfill_account_machine_device_key(
+                    &auth.machine_id,
+                    &record.owner_user_id,
+                    &auth.public_key,
+                    device_key,
+                );
+            }
         }
         Ok(())
     }
@@ -1842,6 +1855,40 @@ impl RelayState {
                 tracing::debug!(%error, "relay left last_seen_at to the primary on a standby");
             }
             Err(error) => tracing::warn!(%error, "relay could not record machine last_seen_at"),
+        }
+    }
+
+    /// Backfills `device_key` for an account-enrolled machine whose record predates device keys
+    /// (`device_key IS NULL`). Blocking. Never fails control admission if the write fails.
+    fn backfill_account_machine_device_key(
+        &self,
+        machine_id: &str,
+        owner_user_id: &str,
+        public_key: &str,
+        device_key: &str,
+    ) {
+        let Some(account) = self.account_state() else {
+            return;
+        };
+        match crate::account::service::backfill_enrolled_machine_device_key(
+            &account,
+            machine_id,
+            owner_user_id,
+            public_key,
+            device_key,
+        ) {
+            Ok(_) => {}
+            Err(error)
+                if error.starts_with(crate::account::store::store_sqlite::READ_ONLY_ERROR_CODE) =>
+            {
+                tracing::debug!(
+                    %error,
+                    "relay left device_key backfill to the primary on a standby"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%error, "relay could not backfill machine device_key");
+            }
         }
     }
 
@@ -7255,6 +7302,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
         PROBE_ENROLLMENT.set(true);
         let _probe = ProbeGuard;
@@ -7303,6 +7351,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
         state
             .bind_machine_key(&enrolled)
@@ -7335,6 +7384,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
         assert!(
             state.bind_machine_key(&stranger).is_err(),
@@ -7348,6 +7398,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
         assert!(
             state.bind_machine_key(&impostor).is_err(),
@@ -7371,6 +7422,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
         assert!(
             state.bind_machine_key(&auth).is_err(),
@@ -10981,6 +11033,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
 
         first
@@ -12872,6 +12925,7 @@ mod tests {
                 challenge.timestamp,
             )
             .unwrap(),
+            device_key: None,
         };
         socket
             .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
@@ -12901,6 +12955,7 @@ mod tests {
                 challenge.timestamp,
             )
             .unwrap(),
+            device_key: None,
         };
         socket
             .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
@@ -12946,6 +13001,7 @@ mod tests {
                 timestamp,
             )
             .unwrap(),
+            device_key: None,
         };
         socket
             .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
@@ -13054,6 +13110,7 @@ mod tests {
             public_key: identity(1, "machine").public_key,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
         assert!(state.bind_machine_key(&auth).is_err());
         assert!(state.inner.machine_public_keys.lock().is_empty());
@@ -13116,6 +13173,7 @@ mod tests {
                 challenge.timestamp,
             )
             .unwrap(),
+            device_key: None,
         };
         socket
             .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
@@ -15763,6 +15821,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: Some("a".repeat(64)),
         };
         state
             .bind_machine_key(&enrolled)
@@ -18883,6 +18942,7 @@ mod tests {
                 challenge.timestamp,
             )
             .unwrap(),
+            device_key: None,
         };
         socket
             .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
@@ -18984,6 +19044,14 @@ mod tests {
         base: &str,
         ident: &crate::remote::auth::MachineIdentity,
     ) -> TestSocket {
+        connect_control_with_device_key(base, ident, None).await
+    }
+
+    async fn connect_control_with_device_key(
+        base: &str,
+        ident: &crate::remote::auth::MachineIdentity,
+        device_key: Option<&str>,
+    ) -> TestSocket {
         let (mut socket, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/control"))
             .await
             .unwrap();
@@ -19001,6 +19069,7 @@ mod tests {
                 challenge.timestamp,
             )
             .unwrap(),
+            device_key: device_key.map(str::to_owned),
         };
         socket
             .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
@@ -19263,6 +19332,72 @@ mod tests {
             owned_last_seen(&account) >= reconnected_at,
             "re-admitting an already-bound key records a sighting"
         );
+        relay.abort();
+    }
+
+    fn owned_device_key(account: &crate::account::service::AccountState) -> Option<String> {
+        let store = account.load().unwrap();
+        store.machines["rec-owned"].device_key.clone()
+    }
+
+    /// F4 backfill end-to-end: a pre-upgrade keyless enrolled machine backfills its device key on
+    /// control-channel admission (without overwriting on a later reconnect with another key), and
+    /// after it goes offline a reinstall with a new identity takes over that record (1 record,
+    /// epoch 2).
+    #[tokio::test]
+    async fn control_channel_backfills_keyless_record_then_reinstall_takes_it_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = identity(38, "owned-machine");
+        let account = test_account_state(
+            tmp.path(),
+            LEASE_USER,
+            "session-token",
+            "owned-machine",
+            "other-machine",
+        );
+        pin_owned_record(&account, &original, None);
+        assert_eq!(owned_device_key(&account), None);
+        seed_enrollment_code(&account, "code-reinstall");
+        let state = RelayState::new_with_key_store(vec![], tmp.path().join("keys.json")).unwrap();
+        let (base, relay) =
+            spawn_test_relay_with_account_state(state.clone(), Some(account.clone())).await;
+        let http = base.replacen("ws://", "http://", 1);
+
+        let key = "f".repeat(64);
+        let control = connect_control_with_device_key(&base, &original, Some(&key)).await;
+        let backfilled = owned_device_key(&account);
+        assert_eq!(backfilled.as_deref(), Some(key.as_str()));
+        close_control(&state, control).await;
+
+        // Reconnecting with a different key must never overwrite the backfilled key.
+        let other_key = "e".repeat(64);
+        let reconnect = connect_control_with_device_key(&base, &original, Some(&other_key)).await;
+        let after_reconnect = owned_device_key(&account);
+        assert_eq!(after_reconnect.as_deref(), Some(key.as_str()));
+        close_control(&state, reconnect).await;
+
+        // After the machine goes offline, a reinstall with a new identity and the same device key
+        // takes over the backfilled record instead of creating a duplicate.
+        let (status, body) = enroll_over_relay(
+            &http,
+            &identity(39, "reinstall-after-backfill"),
+            "code-reinstall",
+            &key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["machineRecordId"], "rec-owned");
+        assert_eq!(body["enrollmentEpoch"], "2");
+        let owned: Vec<_> = account
+            .load()
+            .unwrap()
+            .machines
+            .into_values()
+            .filter(|machine| machine.owner_user_id == LEASE_USER)
+            .collect();
+        assert_eq!(owned.len(), 1);
+        assert_eq!(owned[0].machine_id, "reinstall-after-backfill");
+        assert_eq!(owned[0].device_key.as_deref(), Some(key.as_str()));
         relay.abort();
     }
 }

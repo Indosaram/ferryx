@@ -6,10 +6,11 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::onboarding_tests::{
-    enroll_with_device_key, get, seed_machine, seed_user, spawn, Fixture, ORIGIN,
+    enroll_with_device_key, get, seed_machine, seed_user, send, spawn, Fixture, ORIGIN,
 };
 use super::origin::DeploymentMode;
 use super::peer_record::test_support::identity;
+use super::service::backfill_enrolled_machine_device_key;
 use super::store::{now_secs, EnrollmentCodeRecord, MachineRecord, SupervisorLeaseRecord};
 
 fn device_key(digit: char) -> String {
@@ -364,4 +365,108 @@ async fn without_a_liveness_probe_a_device_key_never_takes_over() {
         Some(key.as_str()),
         "the key is still stored for a later takeover where liveness is known"
     );
+}
+
+#[tokio::test]
+async fn backfill_sets_null_device_key() {
+    let fx = spawn(DeploymentMode::SelfHost).await;
+    seed_user(&fx, "user-a", "a@test.local");
+    seed_machine(&fx, "user-a", "legacy-install", "pk-legacy");
+    assert_eq!(record(&fx, "rec-legacy-install").device_key, None);
+
+    let key = device_key('7');
+    let changed = backfill_enrolled_machine_device_key(
+        &fx.state,
+        "legacy-install",
+        "user-a",
+        "pk-legacy",
+        &key,
+    )
+    .expect("backfill");
+
+    assert!(changed);
+    assert_eq!(
+        record(&fx, "rec-legacy-install").device_key.as_deref(),
+        Some(key.as_str())
+    );
+}
+
+#[tokio::test]
+async fn backfill_does_not_overwrite_existing_device_key() {
+    let fx = spawn(DeploymentMode::SelfHost).await;
+    seed_user(&fx, "user-a", "a@test.local");
+    let existing = device_key('8');
+    seed_keyed_machine(&fx, "user-a", "keyed-install", &existing, 100);
+
+    let changed = backfill_enrolled_machine_device_key(
+        &fx.state,
+        "keyed-install",
+        "user-a",
+        "pk-keyed-install",
+        &device_key('9'),
+    )
+    .expect("backfill");
+
+    assert!(!changed);
+    assert_eq!(
+        record(&fx, "rec-keyed-install").device_key.as_deref(),
+        Some(existing.as_str())
+    );
+}
+
+#[tokio::test]
+async fn backfill_ignores_malformed_device_key() {
+    let fx = spawn(DeploymentMode::SelfHost).await;
+    seed_user(&fx, "user-a", "a@test.local");
+    seed_machine(&fx, "user-a", "legacy-install", "pk-legacy");
+    let valid = device_key('a');
+    let malformed = [
+        valid.to_uppercase(),
+        valid[..63].to_string(),
+        format!("{valid}a"),
+        "g".repeat(64),
+        String::new(),
+    ];
+
+    for bad in &malformed {
+        let changed = backfill_enrolled_machine_device_key(
+            &fx.state,
+            "legacy-install",
+            "user-a",
+            "pk-legacy",
+            bad,
+        )
+        .expect("malformed key is ignored cleanly");
+        assert!(!changed, "{bad:?} must not modify the row");
+    }
+    assert_eq!(record(&fx, "rec-legacy-install").device_key, None);
+}
+
+#[tokio::test]
+async fn backfill_does_not_touch_revoked_record() {
+    let fx = spawn(DeploymentMode::SelfHost).await;
+    let token = seed_user(&fx, "user-a", "a@test.local");
+    seed_machine(&fx, "user-a", "revoked-install", "pk-revoked");
+
+    let (status, _) = send(
+        &fx,
+        reqwest::Method::POST,
+        "/api/account/v1/machines/rec-revoked-install/revoke",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 204);
+
+    let changed = backfill_enrolled_machine_device_key(
+        &fx.state,
+        "revoked-install",
+        "user-a",
+        "pk-revoked",
+        &device_key('b'),
+    )
+    .expect("backfill on revoked record is a no-op");
+
+    assert!(!changed);
+    assert!(machines_of(&fx, "user-a").is_empty());
 }
