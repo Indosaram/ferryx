@@ -1694,6 +1694,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::ReferenceChatIdentity => "referenceChatIdentity",
         DaemonRequest::AgentMemoryBlock { .. } => "agentMemoryBlock",
         DaemonRequest::ReferenceChat { .. } => "referenceChat",
+        DaemonRequest::ReferenceChatFile { .. } => "referenceChatFile",
         DaemonRequest::Browser { .. } => "browser",
         DaemonRequest::HostCapabilities { .. } => "hostCapabilities",
         DaemonRequest::AgentGuardRulesGet { .. } => "agentGuardRulesGet",
@@ -2148,6 +2149,12 @@ const REMOTE_DESKTOP_SET_TIMEOUT: std::time::Duration = std::time::Duration::fro
 const VAULT_OWNER_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(150);
 /// Outlasts the reference input queue's 45 s submit deadline so the daemon reports the outcome.
 const REFERENCE_CHAT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// A forwarded chat file runs two paired exchanges, the owner's capability document and then the
+/// file itself, each bounded by `VAULT_SYNC_REQUEST_TIMEOUT`. The client outlasts both, so a slow
+/// upload that landed is reported by the daemon rather than turned into an unknown outcome here.
+const REFERENCE_CHAT_FILE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
+    crate::paired_host::client::VAULT_SYNC_REQUEST_TIMEOUT.as_secs() * 2 + 15,
+);
 /// A layout long-poll parks for 25 s in the daemon; the reply must outlast that park.
 const LAYOUT_LONG_POLL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 
@@ -2198,6 +2205,7 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         DaemonRequest::RemoteDesktopHostSet { .. }
         | DaemonRequest::RemoteDesktopLocalPair { .. } => REMOTE_DESKTOP_SET_TIMEOUT,
         DaemonRequest::ReferenceChat { .. } => REFERENCE_CHAT_REQUEST_TIMEOUT,
+        DaemonRequest::ReferenceChatFile { .. } => REFERENCE_CHAT_FILE_REQUEST_TIMEOUT,
         // A mail method can be an SMTP send (lettre's own 10 s connect plus the DATA phase), an
         // IMAP round trip with an OAuth refresh, a full-folder sync or an AI call.
         DaemonRequest::Mail { .. } | DaemonRequest::MailImportLegacy { .. } => MAIL_REQUEST_TIMEOUT,
