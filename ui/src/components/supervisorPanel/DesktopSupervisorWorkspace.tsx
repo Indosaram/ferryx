@@ -596,7 +596,7 @@ export function DesktopSupervisorWorkspace({
           // machine's outbox and memory stays local, so it keeps working while the holder is away.
           <div data-testid="supervisor-panel-body" data-readonly={readOnly ? "true" : "false"} className="flex min-h-0 min-w-0 flex-1">
             <div className={cn("flex min-h-0 min-w-0 flex-1 flex-col", !foldRight && "border-r border-border")}>
-              <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 py-4 scrollbar-sleek">
+              <div className="flex min-h-0 flex-1 flex-col gap-4 px-5 py-4">
                 <fieldset disabled={readOnly} className={PANEL_FIELDSET}>
                   {lease}
                   <FeedbackLine feedback={feedback} />
@@ -837,14 +837,30 @@ export function DesktopSupervisorWorkspace({
                 </fieldset>
 
                 {chat ? (
-                  <section aria-label="Chat" data-testid="supervisor-chat-section" className="flex flex-col gap-2">
-                    <div className={SECTION_HEADING}>
-                      <span>Chat</span>
-                    </div>
+                  <section aria-label="Chat" data-testid="supervisor-chat-section" className="flex min-h-0 flex-1 flex-col gap-2">
                     <SupervisorChatSurface
                       client={chat.client}
                       variant="desktop"
                       holderUnavailableReason={chat.holderUnavailableReason ?? (readOnly ? CHAT_HOLDER_AWAY : null)}
+                      decisionCards={
+                        <>
+                          {view.decisions
+                            // The selected session's question is shown in its details above, not twice.
+                            .filter((decision) => decision.sessionRef !== selectedDecision?.sessionRef)
+                            .map((decision) => (
+                              <LiveDecision
+                                key={decision.sessionRef}
+                                decision={decision}
+                                actions={confirmingActions(decision)}
+                                showShortcuts
+                                renderSecretRequest={secretRequestFor(decision)}
+                              />
+                            ))}
+                          {confirmed.map((entry) => (
+                            <ConfirmedDecision key={entry.promptId} entry={entry} onDone={() => dismissAnswered(entry.promptId)} />
+                          ))}
+                        </>
+                      }
                     />
                   </section>
                 ) : null}

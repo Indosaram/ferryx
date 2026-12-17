@@ -88,6 +88,8 @@ describe("SupervisorChatSurface", () => {
     const onThreadChange = vi.fn();
     render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" projectBinding="ferryx" onThreadChange={onThreadChange} />);
 
+    // The desktop's thread list lives in the top bar's popover.
+    fireEvent.click(screen.getByTestId("chat-threads-toggle"));
     expect(await screen.findByTestId("chat-threads-empty")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("chat-new-thread"));
 
@@ -306,6 +308,7 @@ describe("SupervisorChatSurface", () => {
     const reason = "The supervisor's computer is unreachable.";
     render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" holderUnavailableReason={reason} />);
 
+    fireEvent.click(screen.getByTestId("chat-threads-toggle"));
     expect(await screen.findByTestId("chat-new-thread")).toBeDisabled();
     expect(screen.getByTestId("chat-new-thread-reason")).toHaveTextContent(reason);
     fireEvent.click(screen.getByTestId("chat-new-thread"));
