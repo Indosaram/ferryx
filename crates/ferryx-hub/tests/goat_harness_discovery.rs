@@ -78,10 +78,15 @@ async fn discovery_finds_path_clis_and_never_reveals_byok_values() {
     let claude_row = by_kind(HarnessKind::ClaudeCode);
     assert!(claude_row.available);
     assert_eq!(claude_row.command, "claude");
-    assert_eq!(
-        claude_row.resolved_path.as_deref(),
-        Some(claude.to_string_lossy().as_ref())
-    );
+    // Windows paths are case-insensitive: the PATHEXT suffix (`.CMD`) names the same file as
+    // the `.cmd` the fake CLI was written as.
+    let resolved = claude_row.resolved_path.as_deref().unwrap();
+    let expected = claude.to_string_lossy();
+    if cfg!(windows) {
+        assert!(resolved.eq_ignore_ascii_case(&expected), "{resolved} != {expected}");
+    } else {
+        assert_eq!(resolved, expected);
+    }
     let claude_byok = claude_row.byok.as_ref().unwrap();
     assert_eq!(claude_byok.env_var.as_deref(), Some("ANTHROPIC_API_KEY"));
     assert!(claude_byok.configured);
