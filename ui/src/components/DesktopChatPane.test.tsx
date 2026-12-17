@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
 import { StrictMode, createElement } from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { DesktopChatPane } from "./DesktopChatPane";
 import {
   desktopChatTransportFrom,
@@ -9,7 +9,7 @@ import {
   type DesktopChatResult,
 } from "../lib/desktopChat";
 import { DESKTOP_CHAT_FILE_CAPABILITY, type DesktopChatFileStaging } from "../lib/desktopChatLane";
-import { referenceSha256Hex } from "../remote/chat/referenceFiles";
+import { ReferenceFileError, referenceSha256Hex } from "../remote/chat/referenceFiles";
 import type { ReferenceHistoryPage, ReferencePrompt } from "../remote/chat/referenceTypes";
 import type { TerminalSession } from "../lib/types";
 
@@ -402,6 +402,95 @@ describe("DesktopChatPane", () => {
     expect(banner).not.toHaveTextContent("wire text");
     if (cause === "ownerTooOld") expect(screen.queryByTestId("chat-host-refusal-retry")).toBeNull();
     else expect(screen.getByTestId("chat-host-refusal-retry")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("chat-host-refusal-terminal"));
+    expect(onViewTerminal).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows only the banner when the owning host is unreachable on first open", async () => {
+    const history = vi.fn<DesktopChatHandlers["history"]>()
+      .mockResolvedValueOnce({
+        ok: false,
+        code: "HOST_UNAVAILABLE",
+        message: "no route",
+        details: { hostId: "host-9", hostLabel: "studio", cause: "unreachable" },
+      })
+      .mockResolvedValue(ok(page(["FIRST_TURN"])));
+    const { onViewTerminal } = mount(session(), handlers({ history }));
+    expect(await screen.findByTestId("chat-host-refusal")).toHaveTextContent("studio is not reachable right now.");
+    // No transcript has been read, so no empty chat or composer sits under the banner.
+    expect(screen.queryByTestId("chat-composer-textarea")).toBeNull();
+    expect(capturedWorkspaceProps.calls).toHaveLength(0);
+    fireEvent.click(screen.getByTestId("chat-host-refusal-terminal"));
+    expect(onViewTerminal).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId("chat-host-refusal-retry"));
+    expect(await screen.findByText("FIRST_TURN")).toBeInTheDocument();
+    expect(screen.getByTestId("chat-composer-textarea")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-host-refusal")).toBeNull();
+  });
+
+  it("keeps the loaded transcript under the banner when the host drops after a read", async () => {
+    let refuse = false;
+    const history = vi.fn<DesktopChatHandlers["history"]>(async () => refuse
+      ? {
+        ok: false,
+        code: "HOST_UNAVAILABLE",
+        message: "no route",
+        details: { hostId: "host-9", hostLabel: "studio", cause: "unreachable" },
+      }
+      : ok(page(["KEPT_TURN"])));
+    mount(session(), handlers({ history }));
+    expect(await screen.findByText("KEPT_TURN")).toBeInTheDocument();
+    refuse = true;
+    const reads = history.mock.calls.length;
+    // The pane reads again whenever the window becomes visible.
+    fireEvent(document, new Event("visibilitychange"));
+    await waitFor(() => expect(history.mock.calls.length).toBeGreaterThan(reads));
+    expect(await screen.findByTestId("chat-host-refusal")).toBeInTheDocument();
+    expect(screen.getByText("KEPT_TURN")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["ownerTooOld", "Update Ferryx on studio to use chat there."],
+    ["unreachable", "studio is not reachable right now."],
+    ["repairRequired", "Pair studio again to use chat."],
+    ["expired", "This pane's session on studio has ended."],
+    // This computer's own daemon predates the forward: it names no host.
+    ["localDaemonTooOld", "Update Ferryx on this computer to use chat here: its background service is older than this app."],
+  ])("names the refusal when a file is refused for %s", async (cause, sentence) => {
+    const details = cause === "localDaemonTooOld" ? { cause } : { hostId: "host-9", hostLabel: "studio", cause };
+    const stage = vi.fn<DesktopChatFileStaging["transport"]["stage"]>(async () => {
+      throw new ReferenceFileError("UNSUPPORTED", "wire text the pane never shows", false, details);
+    });
+    const fileStaging: DesktopChatFileStaging = {
+      capabilities: [DESKTOP_CHAT_FILE_CAPABILITY],
+      transport: { stage, cancel: vi.fn(async () => true), remove: vi.fn(async () => true) },
+    };
+    const onViewTerminal = vi.fn();
+    capturedWorkspaceProps.calls.length = 0;
+    render(
+      <DesktopChatPane session={session()} visible onViewTerminal={onViewTerminal}
+        transport={desktopChatTransportFrom(handlers())} identity={{ hostId: "local" }} pollMs={0} fileStaging={fileStaging} />,
+    );
+    await waitFor(() => expect(capturedWorkspaceProps.calls.at(-1)?.disabled).toBe(false));
+    const attachFiles = capturedWorkspaceProps.calls.at(-1)?.onAttachFiles as (files: readonly File[], caret: number) => void;
+    const bytes = new TextEncoder().encode("log");
+    const file = new File([bytes], "fail.log", { type: "text/plain" });
+    Object.defineProperty(file, "arrayBuffer", { value: async () => bytes.slice().buffer });
+    await act(async () => { attachFiles([file], 0); });
+
+    const banner = await screen.findByTestId("chat-host-refusal");
+    expect(stage).toHaveBeenCalledTimes(1);
+    expect(banner).toHaveTextContent(sentence);
+    expect(screen.queryByText("wire text the pane never shows")).toBeNull();
+    // The banner names the refusal once; the composer does not repeat it as an attach error.
+    expect(capturedWorkspaceProps.calls.at(-1)?.attachError).toBeNull();
+    // Retry cannot help an older Ferryx, on the owner or on this computer.
+    if (cause === "ownerTooOld" || cause === "localDaemonTooOld") {
+      expect(screen.queryByTestId("chat-host-refusal-retry")).toBeNull();
+    } else {
+      expect(screen.getByTestId("chat-host-refusal-retry")).toBeInTheDocument();
+    }
     fireEvent.click(screen.getByTestId("chat-host-refusal-terminal"));
     expect(onViewTerminal).toHaveBeenCalledTimes(1);
   });

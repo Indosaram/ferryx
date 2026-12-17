@@ -9,6 +9,7 @@ import { StructuredChatPane } from "../remote/chat/structured/StructuredChatPane
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
 import { toIpcError } from "../lib/tauri";
 import { chatHostRefusalOf, type ChatHostRefusal } from "../lib/chatHostRefusal";
+import { isPairedProxySessionId } from "../lib/remoteProject";
 import { ChatHostRefusalBanner } from "../remote/chat/ChatHostRefusalBanner";
 
 export const STRUCTURED_CHAT_PROVIDERS = new Set([
@@ -39,7 +40,7 @@ export function LocalChatPane({ session, agentType, active, visible, onShowTermi
   const normalizedProvider = (chatSession.agentType ?? "").trim().toLowerCase();
   const supportsStructured = STRUCTURED_CHAT_PROVIDERS.has(normalizedProvider);
   const backendSessionId = chatSession.backendSessionId;
-  const pairedPane = backendSessionId?.startsWith("daemon-session:") === true;
+  const pairedPane = isPairedProxySessionId(backendSessionId);
   const structuredTransport = useMemo(
     () => (pairedHost === null ? desktopStructuredChat : pairedStructuredChatTransport(pairedHost.hostId)),
     [pairedHost],

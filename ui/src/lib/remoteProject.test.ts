@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   isChatCapablePane,
+  isPairedProxySessionId,
   pasteClipboardImageLocally,
   pasteClipboardImageToRemote,
   quoteRemotePath,
@@ -277,5 +278,13 @@ describe("isChatCapablePane", () => {
     expect(isChatCapablePane({ workspaceId: "daemon:abc" }, "backend-1")).toBe(false);
     expect(isChatCapablePane({ workspaceId: "ssh:abc" }, "backend-1")).toBe(false);
     expect(isChatCapablePane({ workspaceId: "ssh:abc" }, "daemon-session:x")).toBe(true);
+  });
+
+  it("names a pane this daemon proxies by its daemon-session id alone", () => {
+    expect(isPairedProxySessionId("daemon-session:x")).toBe(true);
+    expect(isPairedProxySessionId("backend-1")).toBe(false);
+    expect(isPairedProxySessionId("standby:daemon-session:x")).toBe(false);
+    expect(isPairedProxySessionId(null)).toBe(false);
+    expect(isPairedProxySessionId(undefined)).toBe(false);
   });
 });

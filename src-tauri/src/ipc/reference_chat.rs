@@ -123,13 +123,12 @@ fn daemon_file_refusal(response: DaemonResponse) -> DesktopChatFileReply {
 /// again: the owner may hold the staged bytes. Anything else is an outage of this computer's
 /// daemon.
 fn daemon_transport_refusal(error: IpcError) -> DesktopChatFileReply {
-    let delivery = error
-        .details
-        .as_ref()
-        .and_then(|details| details.get("type"))
-        .and_then(serde_json::Value::as_str);
-    let ambiguous = error.code == IpcErrorCode::OperationOutcomeUnknown
-        || delivery == Some("ambiguousDelivery");
+    // This computer's daemon predates the forward and was never sent it: a named refusal the
+    // pane words from `details.cause`, not an outage.
+    if error.code == IpcErrorCode::DaemonUpgradeRequired {
+        return file_failure(409, "UNSUPPORTED", error.message, error.details);
+    }
+    let ambiguous = crate::daemon::client::delivery_outcome_unknown(&error);
     let message = format!("the daemon that owns this pane did not answer: {error}");
     match ambiguous {
         true => file_failure(409, "OPERATION_OUTCOME_UNKNOWN", message, error.details),
@@ -155,7 +154,7 @@ async fn forwarded_file(
         session_id: session_id.to_string(),
         op,
     };
-    forwarded_reply(daemon.send_request_one_shot(request).await)
+    forwarded_reply(daemon.send_pane_chat_forward(request).await)
 }
 
 fn forwarded_reply(response: Result<DaemonResponse, IpcError>) -> Option<DesktopChatFileReply> {
@@ -765,15 +764,25 @@ mod tests {
         }));
         assert_eq!(passed, Some(owner));
 
-        // An older daemon that does not know the request refuses it; the pane is not staged here.
-        let older = forwarded_reply(Ok(DaemonResponse::Error {
-            message: "Malformed request: unknown variant `referenceChatFile`".into(),
+        // A daemon that refuses the forward refuses it; the pane is not staged here.
+        let refused = forwarded_reply(Ok(DaemonResponse::Error {
+            message: "refused".into(),
             code: None,
             details: None,
         }))
         .expect("a refusal is final");
+        assert_eq!(refused.status, 409);
+        assert_eq!(wire_code(&refused), "UNSUPPORTED");
+
+        // A daemon older than the forward is never sent it: the refusal names that cause.
+        let older = forwarded_reply(Err(crate::daemon::client::local_daemon_too_old_for_chat()))
+            .expect("an older daemon is final");
         assert_eq!(older.status, 409);
         assert_eq!(wire_code(&older), "UNSUPPORTED");
+        assert_eq!(
+            older.body["error"]["details"]["cause"],
+            crate::daemon::client::LOCAL_DAEMON_TOO_OLD_CAUSE
+        );
 
         // A forward whose reply was lost may have staged the file on the owner: never resent.
         let lost = IpcError::new(IpcErrorCode::IoError, "connection reset")
