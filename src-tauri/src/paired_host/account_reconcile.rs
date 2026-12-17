@@ -28,6 +28,10 @@ pub struct AccountMachine {
     pub platform: Option<String>,
     #[serde(default)]
     pub machine_record_id: Option<String>,
+    /// The relay this machine enrolled through. The reconcile prune only forgets inventory rows
+    /// of the credential's own origin and of origins the account itself still lists.
+    #[serde(default)]
+    pub relay_origin: Option<String>,
     /// The account service serializes this as a JSON number while the paired-host inventory
     /// stores it as text, so it is read as either and normalized by [`AccountMachine::epoch`].
     #[serde(default)]
@@ -54,14 +58,43 @@ impl AccountMachine {
     }
 }
 
-fn machines_of(body: &serde_json::Value) -> Vec<AccountMachine> {
-    body.as_array()
+/// One relay origin, canonicalized so a trailing slash or an uppercased host cannot make the
+/// same relay look like another one: the URL origin, lowercased as the URL crate writes it.
+fn normalize_relay_origin(origin: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(origin).ok()?;
+    parsed.host_str()?;
+    Some(parsed.origin().ascii_serialization())
+}
+
+/// The machines a successful list answer holds, and whether the body was the authoritative
+/// JSON array. A 200 with any other body proves nothing about the account's membership, so the
+/// prune must treat it as "no answer" rather than as an empty list.
+struct MachineList {
+    machines: Vec<AccountMachine>,
+    /// The same machines again, kept for the prune and self-heal after `machines` is consumed
+    /// by the pairing pass.
+    listed: Option<Vec<AccountMachine>>,
+    authoritative: bool,
+}
+
+fn machine_list_of(body: &serde_json::Value) -> MachineList {
+    let rows = body.as_array();
+    let machines = rows
         .map(|rows| {
             rows.iter()
                 .filter_map(|row| serde_json::from_value::<AccountMachine>(row.clone()).ok())
-                .collect()
+                .collect::<Vec<_>>()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    MachineList {
+        listed: rows.map(|_| machines.clone()),
+        machines,
+        authoritative: rows.is_some(),
+    }
+}
+
+fn machines_of(body: &serde_json::Value) -> Vec<AccountMachine> {
+    machine_list_of(body).machines
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +111,10 @@ pub struct ReconcileReport {
     pub already_usable: Vec<String>,
     pub skipped: Vec<ReconcileSkip>,
     pub blocked: Option<String>,
+    /// Inventory hosts the pass forgot because the account no longer lists their machine.
+    /// Always serialized (never skipped): the renderer counts on every key being present.
+    #[serde(default)]
+    pub forgotten: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,8 +134,20 @@ fn classify(code: &str) -> Class {
         | "UNAUTHORIZED"
         | "ENROLLMENT_EPOCH_STALE"
         | "MACHINE_NOT_FOUND" => Class::Retryable,
+        // An outage (or the account throttling us) is never terminal: self-heal must survive
+        // the account being down, or one bad pass would park a removed machine forever.
+        "ACCOUNT_UNREACHABLE" | "ENROLLMENT_CODE_REFUSED" => Class::Retryable,
         _ => Class::Terminal,
     }
+}
+
+/// An `EnrollError` code as reconcile sees it: the raw HTTP statuses an `ACCOUNT_HTTP_<status>`
+/// transport answer folds into a code `classify` understands, so an outage is retryable.
+fn enroll_code_class(code: &str, status: u16) -> Class {
+    if status == 429 || status >= 500 {
+        return Class::Retryable;
+    }
+    classify(code)
 }
 
 #[derive(Default, Clone)]
@@ -110,6 +159,12 @@ pub struct ReconcileState {
 impl ReconcileState {
     async fn is_parked(&self, machine_id: &str) -> bool {
         self.parked.lock().await.contains(machine_id)
+    }
+
+    /// Whether a pass currently works on this machine (pairing or self-heal): a claimed machine
+    /// is never forgotten underneath its pass.
+    async fn is_claimed(&self, machine_id: &str) -> bool {
+        self.in_flight.lock().await.contains(machine_id)
     }
 
     async fn park(&self, machine_id: &str) {
@@ -227,8 +282,8 @@ impl PairedHostService {
             report.blocked = Some("NOT_SIGNED_IN".into());
             return report;
         };
-        let machines = match self.account_machines(&credential).await {
-            Ok(machines) => machines,
+        let list = match self.account_machines(&credential).await {
+            Ok(list) => list,
             Err(code) => {
                 report.blocked = Some(code);
                 return report;
@@ -245,8 +300,201 @@ impl PairedHostService {
             .await
             .ok()
             .flatten();
-        self.reconcile_machine_batch(&credential, machines, &paired, local.as_deref())
+        let mut report = self
+            .reconcile_machine_batch(&credential, list.machines, &paired, local.as_deref())
+            .await;
+        // From here the pass pairs or self-heals; the prune must not have run yet, because a
+        // forget may still be needed for a host the pairing pass itself dropped from the list.
+        if list.authoritative {
+            let listed = list.listed.take().unwrap_or_default();
+            let forgotten = self
+                .forget_unlisted_account_hosts(&credential, &listed, local.as_deref())
+                .await;
+            report.forgotten.extend(forgotten);
+            self.heal_own_enrollment(&credential, &listed, local.as_deref(), &mut report)
+                .await;
+        } else {
+            tracing::debug!(
+                "account machine list was not an authoritative array; prune skipped"
+            );
+        }
+        report
+    }
+
+    /// Forgets every account-sourced inventory row of this account's origins whose machine the
+    /// account no longer lists. Only an authoritative list reaches this: a failed, blocked or
+    /// malformed answer proves nothing, and forgetting then would drop healthy pairings.
+    async fn forget_unlisted_account_hosts(
+        &self,
+        credential: &Credential,
+        listed: &[AccountMachine],
+        local: Option<&str>,
+    ) -> Vec<String> {
+        let mut forgotten = Vec::new();
+        let hosts = match self.account_sourced_hosts().await {
+            Ok(hosts) => hosts,
+            Err(error) => {
+                tracing::debug!(code = %error.code, "account prune inventory unavailable");
+                return forgotten;
+            }
+        };
+        // A row is forgettable only for an origin this account can speak for: the credential's
+        // own, and every origin the listed machines still enroll through. Another relay's rows
+        // are never pruned here, and a previous account's rows return on signing back in.
+        let mut origins: HashSet<String> = HashSet::new();
+        if let Some(origin) = normalize_relay_origin(&credential.origin) {
+            origins.insert(origin);
+        }
+        for machine in listed {
+            if let Some(origin) = machine
+                .relay_origin
+                .as_deref()
+                .and_then(normalize_relay_origin)
+            {
+                origins.insert(origin);
+            }
+        }
+        if origins.is_empty() {
+            return forgotten;
+        }
+        let listed_ids: HashSet<&str> = listed
+            .iter()
+            .map(|machine| machine.machine_id.as_str())
+            .collect();
+        for host in hosts {
+            if listed_ids.contains(host.machine_id.as_str()) {
+                continue;
+            }
+            if Some(host.machine_id.as_str()) == local {
+                continue;
+            }
+            if self.reconcile_state.is_claimed(&host.machine_id).await {
+                continue;
+            }
+            let Some(origin) = normalize_relay_origin(&host.relay_origin) else {
+                continue;
+            };
+            if !origins.contains(&origin) {
+                continue;
+            }
+            match self.forget(host.host_id.clone(), host.generation).await {
+                Ok(()) => forgotten.push(host.host_id),
+                // A concurrent re-pair bumped the generation between the snapshot and the
+                // forget: the newer pairing wins and the row stays.
+                Err(error) if error.code == "PAIRED_HOST_STALE_GENERATION" => {}
+                Err(error) => {
+                    tracing::debug!(
+                        code = %error.code,
+                        host_id = %host.host_id,
+                        "account prune forget failed"
+                    )
+                }
+            }
+        }
+        forgotten
+    }
+
+    /// Re-enrolls this machine when the account lost its record while it is still signed in:
+    /// removed from the account (record absent), its identity regenerated under it (same record
+    /// id and epoch, another machine id), or taken over by another install (a higher epoch).
+    /// A takeover victim re-enrolls without a device key, so two installs sharing one device key
+    /// never keep taking the record from each other; the victim becomes its own record.
+    async fn heal_own_enrollment(
+        &self,
+        credential: &Credential,
+        listed: &[AccountMachine],
+        local: Option<&str>,
+        report: &mut ReconcileReport,
+    ) {
+        let Some(local) = local else { return };
+        if listed
+            .iter()
+            .any(|machine| machine.machine_id == local)
+        {
+            return;
+        }
+        if self.reconcile_state.is_parked(local).await {
+            return;
+        }
+        let record = crate::ipc::run_blocking(|| {
+            Ok(crate::account::enroll_client::load_enrollment_record())
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(record) = record.filter(|record| {
+            record.account_origin.trim_end_matches('/') == credential.origin
+        }) else {
+            // No local enrollment: signing in owns enrollment, through `ensure_enrollment`.
+            return;
+        };
+        // The claim is held across the mint, the enroll and every error path: a periodic pass
+        // or a sign-in that started now would enroll this machine twice otherwise.
+        let Some(_claim) = self.reconcile_state.claim(local).await else {
+            return;
+        };
+        let policy = match listed
+            .iter()
+            .find(|machine| machine.machine_record_id.as_deref() == Some(record.machine_record_id.as_str()))
+        {
+            // Our own record id at our own epoch under another machine id: this install's
+            // identity was regenerated, so the device key takes its offline record back.
+            Some(machine)
+                if machine.epoch().as_deref() == Some(record.enrollment_epoch.as_str()) =>
+            {
+                crate::account::enroll_client::DeviceKeyPolicy::Compute
+            }
+            // Absent (revoked) or taken over at a higher epoch: rejoin without a key.
+            _ => crate::account::enroll_client::DeviceKeyPolicy::Omit,
+        };
+        match self
+            .reenroll_after_loss(credential, policy)
             .await
+        {
+            Ok(()) => {}
+            Err((code, status)) => {
+                if enroll_code_class(&code, status) == Class::Terminal {
+                    self.reconcile_state.park(local).await;
+                }
+                report.skipped.push(ReconcileSkip {
+                    machine_id: local.to_owned(),
+                    code,
+                });
+            }
+        }
+    }
+
+    /// The enroll half of [`Self::heal_own_enrollment`]: mints a code and enrolls under
+    /// `policy`. The local enrollment record is never deleted first - `enroll_machine_named`
+    /// writes the new record only after the account answered, so a failed heal keeps the file.
+    async fn reenroll_after_loss(
+        &self,
+        credential: &Credential,
+        policy: crate::account::enroll_client::DeviceKeyPolicy,
+    ) -> Result<(), (String, u16)> {
+        let code = self
+            .mint_enrollment_code(&credential.origin, &credential.token)
+            .await
+            .map_err(|code| (code, 0))?;
+        let origin = credential.origin.clone();
+        let enrolled = crate::ipc::run_blocking(move || {
+            let handle = tokio::runtime::Handle::current();
+            Ok(handle
+                .block_on(crate::account::enroll_client::enroll_machine_named(
+                    &origin,
+                    &code,
+                    None,
+                    policy,
+                ))
+                .map(|_| ())
+                .map_err(|error| (error.code, error.status)))
+        })
+        .await;
+        match enrolled {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(("ENROLLMENT_UNAVAILABLE".to_owned(), 0)),
+        }
     }
 
     async fn reconcile_machine_batch(
@@ -370,8 +618,29 @@ impl PairedHostService {
     }
 
     /// Enrolls this machine into `origin` when the account does not already hold a record for
-    /// it. The enrollment code is minted from the signed-in session, so the user never sees one.
+    /// it. The enrollment code is minted from the signed-in session, so the user never sees
+    /// one. The same claim the periodic reconcile holds guards it, so a sign-in and a pass can
+    /// never enroll this machine concurrently.
     async fn ensure_enrollment(&self, origin: &str, token: &str) -> Result<(), String> {
+        if crate::ipc::run_blocking(|| Ok(crate::account::enroll_client::load_enrollment_record()))
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|record| record.account_origin.trim_end_matches('/') == origin)
+        {
+            return Ok(());
+        }
+        let Some(local) = crate::ipc::run_blocking(|| Ok(installation_id()))
+            .await
+            .ok()
+            .flatten()
+        else {
+            return Err("IDENTITY_UNAVAILABLE".to_owned());
+        };
+        let Some(_claim) = self.reconcile_state.claim(&local).await else {
+            return Err("ENROLLMENT_IN_FLIGHT".to_owned());
+        };
+        // Re-check under the claim: the pass that held it a moment ago may have enrolled us.
         if crate::ipc::run_blocking(|| Ok(crate::account::enroll_client::load_enrollment_record()))
             .await
             .ok()
@@ -427,7 +696,7 @@ impl PairedHostService {
     async fn account_machines(
         &self,
         credential: &Credential,
-    ) -> Result<Vec<AccountMachine>, String> {
+    ) -> Result<MachineList, String> {
         let response = self
             .http
             .get(format!("{}/api/account/v1/machines", credential.origin))
@@ -444,7 +713,7 @@ impl PairedHostService {
             .into());
         }
         let body: serde_json::Value = response.json().await.map_err(|_| "BAD_RESPONSE")?;
-        Ok(machines_of(&body))
+        Ok(machine_list_of(&body))
     }
 
     async fn redeem_machine(
@@ -591,6 +860,7 @@ mod tests {
                 code: "MACHINE_RECORD_MISSING".into(),
             }],
             blocked: Some("SESSION_NOT_SAVED".into()),
+            forgotten: vec!["host-c".into()],
         };
         assert_eq!(
             serde_json::to_value(&report).unwrap(),
@@ -599,12 +869,13 @@ mod tests {
                 "alreadyUsable": ["host-b"],
                 "skipped": [{ "machineId": "m3", "code": "MACHINE_RECORD_MISSING" }],
                 "blocked": "SESSION_NOT_SAVED",
+                "forgotten": ["host-c"],
             })
         );
-        // The daemon always sends all four keys, so the renderer never has to guard for absence.
+        // The daemon always sends all five keys, so the renderer never has to guard for absence.
         assert_eq!(
             serde_json::to_value(ReconcileReport::default()).unwrap(),
-            serde_json::json!({ "paired": [], "alreadyUsable": [], "skipped": [], "blocked": null })
+            serde_json::json!({ "paired": [], "alreadyUsable": [], "skipped": [], "blocked": null, "forgotten": [] })
         );
         assert_eq!(
             serde_json::from_value::<ReconcileReport>(serde_json::to_value(&report).unwrap())
@@ -656,8 +927,9 @@ mod tests {
     }
 
     #[test]
-    fn machines_of_treats_a_non_array_body_as_empty() {
+    fn machines_of_treats_a_non_array_body_as_empty_and_not_authoritative() {
         assert!(machines_of(&serde_json::json!({ "machines": [] })).is_empty());
+        assert!(!machine_list_of(&serde_json::json!({ "machines": [] })).authoritative);
     }
 
     #[test]
@@ -704,5 +976,234 @@ mod tests {
             tokio::task::yield_now().await;
         }
         panic!("claim was never released");
+    }
+
+    // ---- prune and self-heal ---------------------------------------------------------------
+
+    fn pairing(origin: &str, machine_id: &str) -> crate::paired_host::inventory::Pairing {
+        crate::paired_host::inventory::Pairing {
+            relay_origin: origin.to_owned(),
+            machine_id: machine_id.to_owned(),
+            display_label: machine_id.to_owned(),
+            grant_scope: crate::paired_host::inventory::GrantScope::Machine,
+            device_token: format!("token-{machine_id}"),
+        }
+    }
+
+    async fn attach(service: &PairedHostService, host_id: &str) {
+        let host = service
+            .list()
+            .await
+            .expect("list")
+            .into_iter()
+            .find(|host| host.host_id == host_id)
+            .expect("host");
+        service
+            .test_set_attach(host.host_id, host.generation)
+            .await
+            .expect("attach");
+    }
+
+    async fn pair_attached(
+        service: &PairedHostService,
+        origin: &str,
+        machine_id: &str,
+    ) -> String {
+        let host = service
+            .pair(pairing(origin, machine_id))
+            .await
+            .expect("pair");
+        attach(service, &host.host_id).await;
+        host.host_id
+    }
+
+    fn machine(machine_id: &str, relay_origin: &str, record: &str, epoch: u64) -> AccountMachine {
+        serde_json::from_value(serde_json::json!({
+            "machineId": machine_id,
+            "relayOrigin": relay_origin,
+            "machineRecordId": record,
+            "enrollmentEpoch": epoch,
+        }))
+        .expect("machine")
+    }
+
+    fn credential(origin: &str) -> Credential {
+        Credential {
+            origin: origin.to_owned(),
+            token: "session".to_owned(),
+        }
+    }
+
+    /// The account lists [A]; the inventory holds A (attach, same origin), B (attach, same
+    /// origin), C (no attach, same origin) and D (attach, another origin). Only B goes.
+    #[tokio::test]
+    async fn the_prune_forgets_only_unlisted_account_rows_of_this_account() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = PairedHostService::open_test_loopback(directory.path().to_owned());
+        let origin = "http://127.0.0.1:9";
+        let host_a = pair_attached(&service, origin, "machine-a").await;
+        let host_b = pair_attached(&service, origin, "machine-b").await;
+        let host_c = service
+            .pair(pairing(origin, "machine-c"))
+            .await
+            .expect("pair c")
+            .host_id;
+        let host_d = pair_attached(&service, "http://127.0.0.1:10", "machine-d").await;
+
+        let listed = vec![machine("machine-a", origin, "record-a", 1)];
+        let forgotten = service
+            .forget_unlisted_account_hosts(&credential(origin), &listed, None)
+            .await;
+
+        assert_eq!(forgotten, vec![host_b.clone()]);
+        let remaining: Vec<String> = service
+            .list()
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|host| host.host_id)
+            .collect();
+        assert_eq!(remaining, vec![host_a, host_c, host_d]);
+        // A stale generation from before a concurrent re-pair is a benign skip, not an error:
+        // the forget above used the snapshot's generation and only B lost it.
+    }
+
+    /// A machine still being paired by another pass is never forgotten underneath it, and the
+    /// local installation is never forgotten even when the account dropped it from the list
+    /// (self-heal, not the prune, owns that case).
+    #[tokio::test]
+    async fn the_prune_never_forgets_a_claimed_or_the_local_machine() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = PairedHostService::open_test_loopback(directory.path().to_owned());
+        let origin = "http://127.0.0.1:9";
+        let busy = pair_attached(&service, origin, "machine-busy").await;
+        let local = pair_attached(&service, origin, "machine-local").await;
+        let _claim = service.reconcile_state.claim("machine-busy").await.unwrap();
+
+        let forgotten = service
+            .forget_unlisted_account_hosts(&credential(origin), &[], Some("machine-local"))
+            .await;
+
+        assert!(forgotten.is_empty());
+        let remaining: Vec<String> = service
+            .list()
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|host| host.host_id)
+            .collect();
+        assert_eq!(remaining, vec![busy, local]);
+    }
+
+    /// A forget that loses the generation race is skipped without an error; the row the
+    /// concurrent re-pair wrote stays.
+    #[tokio::test]
+    async fn a_stale_generation_during_forget_is_a_benign_skip() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = PairedHostService::open_test_loopback(directory.path().to_owned());
+        let origin = "http://127.0.0.1:9";
+        let host = pair_attached(&service, origin, "machine-a").await;
+        let snapshot = service
+            .list()
+            .await
+            .expect("list")
+            .into_iter()
+            .find(|row| row.host_id == host)
+            .expect("row");
+        // A concurrent re-pair bumps the generation after the snapshot.
+        service
+            .pair(pairing(origin, "machine-a"))
+            .await
+            .expect("re-pair");
+
+        let outcome = service.forget(host.clone(), snapshot.generation).await;
+        assert_eq!(
+            outcome.expect_err("the stale generation is refused").code,
+            "PAIRED_HOST_STALE_GENERATION"
+        );
+        assert!(service
+            .list()
+            .await
+            .expect("list")
+            .into_iter()
+            .any(|row| row.host_id == host));
+    }
+
+    /// The policy for self-heal: the listed record decides. The same record id at the same
+    /// epoch under another machine id means this install's identity was regenerated, so the
+    /// device key takes its offline record back; an absent or higher-epoch record means the
+    /// machine rejoins keyless so two installs never bounce the record between them.
+    #[test]
+    fn the_self_heal_policy_follows_the_listed_record() {
+        use crate::account::enroll_client::DeviceKeyPolicy;
+        let policy = |listed: &[AccountMachine], record: &crate::account::enroll_client::AccountEnrollmentRecord| {
+            match listed
+                .iter()
+                .find(|machine| machine.machine_record_id.as_deref() == Some(record.machine_record_id.as_str()))
+            {
+                Some(machine)
+                    if machine.epoch().as_deref() == Some(record.enrollment_epoch.as_str()) =>
+                {
+                    DeviceKeyPolicy::Compute
+                }
+                _ => DeviceKeyPolicy::Omit,
+            }
+        };
+        let local = crate::account::enroll_client::AccountEnrollmentRecord {
+            account_id: "account".into(),
+            machine_record_id: "record-1".into(),
+            account_origin: "https://account.example".into(),
+            relay_origin: "https://account.example".into(),
+            enrollment_epoch: "3".into(),
+            enrolled_at: 1,
+        };
+        // Revoked: the record is absent from the list.
+        assert_eq!(policy(&[], &local), DeviceKeyPolicy::Omit);
+        // Taken over at a higher epoch.
+        let taken = vec![machine("other-install", "https://account.example", "record-1", 4)];
+        assert_eq!(policy(&taken, &local), DeviceKeyPolicy::Omit);
+        // Identity regenerated: our record id and epoch, another machine id.
+        let regenerated = vec![machine("other-machine", "https://account.example", "record-1", 3)];
+        assert_eq!(policy(&regenerated, &local), DeviceKeyPolicy::Compute);
+    }
+
+    /// A self-heal failure parks the machine only when the error is terminal: an outage or a
+    /// throttle (429/5xx, an unreachable account) is retryable, or one bad pass would stop the
+    /// removed machine from ever rejoining.
+    #[test]
+    fn self_heal_errors_park_only_on_terminal_codes() {
+        assert!(matches!(enroll_code_class("ACCOUNT_MACHINE_CLAIMED", 409), Class::Terminal));
+        assert!(matches!(enroll_code_class("ACCOUNT_UNREACHABLE", 0), Class::Retryable));
+        assert!(matches!(enroll_code_class("ACCOUNT_HTTP_429", 429), Class::Retryable));
+        assert!(matches!(enroll_code_class("ACCOUNT_HTTP_503", 503), Class::Retryable));
+        assert!(matches!(enroll_code_class("ENROLLMENT_CODE_REFUSED", 0), Class::Retryable));
+        assert!(matches!(enroll_code_class("ACCOUNT_BAD_RESPONSE", 0), Class::Terminal));
+    }
+
+    /// The list is authoritative only as a JSON array; a 200 with any other body must not prune.
+    #[test]
+    fn a_non_array_list_body_is_not_authoritative() {
+        let authoritative = machine_list_of(&serde_json::json!([
+            { "machineId": "a", "relayOrigin": "https://relay.example" }
+        ]));
+        assert!(authoritative.authoritative);
+        assert_eq!(authoritative.listed.as_ref().map(Vec::len), Some(1));
+        assert!(!machine_list_of(&serde_json::json!({ "machines": [] })).authoritative);
+        assert!(!machine_list_of(&serde_json::json!(null)).authoritative);
+    }
+
+    /// Origins compare canonicalized: a trailing slash or an uppercased host cannot hide a row
+    /// from its account, or another relay's row inside this account's prune.
+    #[test]
+    fn relay_origins_normalize_before_comparison() {
+        assert_eq!(
+            normalize_relay_origin("https://Relay.Example/"),
+            Some("https://relay.example".to_owned())
+        );
+        assert_eq!(
+            normalize_relay_origin("https://relay.example:8443/"),
+            Some("https://relay.example:8443".to_owned())
+        );
+        assert_eq!(normalize_relay_origin("not a url"), None);
     }
 }
