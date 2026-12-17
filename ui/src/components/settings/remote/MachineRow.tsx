@@ -44,6 +44,11 @@ export function pairedDisplayName(host: HostEndpoint): string {
   return host.name === DEFAULT_MACHINE_LABEL && host.machineId ? `${host.name} · ${host.machineId.slice(-8)}` : host.name;
 }
 
+/** An account `lastSeenAt` (Unix seconds) as a short local date. */
+export function formatLastSeen(lastSeenAtSecs: number): string {
+  return new Date(lastSeenAtSecs * 1000).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+}
+
 const DOT_CLASS: Record<MachineState, string> = {
   connected: "bg-status-success",
   offline: "bg-muted-foreground/50",
@@ -233,8 +238,12 @@ export interface PairedMachineRowProps extends PairedStatusInput {
   onForget: () => void;
   /** Present only when this build supports remote desktop; adds "Open remote desktop". */
   onOpenRemoteDesktop?: () => void;
-  /** The saved SSH host this machine is proven to be reached through; it is a route, not a row. */
-  linkedSsh?: { label: string; onOpen: () => void };
+  /** Rows of the saved SSH logins that reach this same machine, nested under it. */
+  aliases?: ReactNode;
+  /** Account `lastSeenAt` in Unix seconds; only account machines carry it. */
+  lastSeenAt?: number | null;
+  /** Present only for an offline account machine other than this one. */
+  onRemoveFromAccount?: () => void;
   rowRef: (node: HTMLDivElement | null) => void;
   detailsRef: (node: HTMLButtonElement | null) => void;
   menuTriggerRef?: (node: HTMLButtonElement | null) => void;
@@ -252,20 +261,30 @@ export function PairedMachineRow(props: PairedMachineRowProps) {
       rowKey={`paired:${host.hostId}`}
       name={name}
       actionName={host.name}
-      kindLabel={props.linkedSsh ? "Paired · SSH" : "Paired"}
+      kindLabel={props.aliases ? "Paired · SSH" : "Paired"}
       pathChip={pairedPathLabel(host.transport, route)}
       status={status}
       selected={props.selected}
       primary={{ label: "Add Project", disabled, onClick: props.onAddProject }}
       disabledReason={reason}
+      note={props.lastSeenAt || props.aliases ? (
+        <>
+          {props.lastSeenAt ? (
+            <p data-testid="machine-last-seen" className="text-[12px] text-muted-foreground">Last seen {formatLastSeen(props.lastSeenAt)}</p>
+          ) : null}
+          {props.aliases}
+        </>
+      ) : null}
       menuItems={[
         { label: "Details", onSelect: props.onMenuDetails ?? props.onDetails },
         ...(props.onOpenRemoteDesktop
           ? [{ label: "Open remote desktop", onSelect: props.onOpenRemoteDesktop, disabled: busy || host.authStatus !== "paired" }]
           : []),
         { label: "Check capabilities", onSelect: props.onCheck, disabled: busy || !host.generation || !nativeReady },
-        ...(props.linkedSsh ? [{ label: `SSH route (${props.linkedSsh.label})…`, onSelect: props.linkedSsh.onOpen }] : []),
         { label: "Forget credentials…", onSelect: props.onForget, disabled: busy || !host.generation, destructive: true },
+        ...(props.onRemoveFromAccount
+          ? [{ label: "Remove from account…", onSelect: props.onRemoveFromAccount, disabled: busy, destructive: true }]
+          : []),
       ]}
       onDetails={props.onDetails}
       rowRef={props.rowRef}
@@ -295,6 +314,8 @@ export interface SshMachineRowProps {
   onEdit: () => void;
   onToggleDisable: () => void;
   onDelete: () => void;
+  /** Further SSH logins to the same address, nested under this one. */
+  aliases?: ReactNode;
   rowRef: (node: HTMLDivElement | null) => void;
   detailsRef: (node: HTMLButtonElement | null) => void;
   menuTriggerRef?: (node: HTMLButtonElement | null) => void;
@@ -343,8 +364,13 @@ export function SshMachineRow(props: SshMachineRowProps) {
       selected={props.selected}
       primary={action}
       disabledReason={reason}
-      note={target?.diagnostic ? (
-        <p role="note" className="break-words text-[12px] text-muted-foreground">{target.diagnostic.details?.stage ?? target.diagnostic.code}: {target.diagnostic.message}</p>
+      note={target?.diagnostic || props.aliases ? (
+        <>
+          {target?.diagnostic ? (
+            <p role="note" className="break-words text-[12px] text-muted-foreground">{target.diagnostic.details?.stage ?? target.diagnostic.code}: {target.diagnostic.message}</p>
+          ) : null}
+          {props.aliases}
+        </>
       ) : null}
       menuItems={[
         { label: "Details", onSelect: props.onMenuDetails ?? props.onDetails },

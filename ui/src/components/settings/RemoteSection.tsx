@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import type { MachineFilter, MachineProjectTarget, RemoteContext } from "../../lib/machineNavigation";
 import { DEFAULT_MACHINE_LABEL, pairedHostInventory, type ReconcileReport } from "../../lib/pairedHostInventory";
@@ -24,11 +24,13 @@ import {
   listMachines,
   listPendingMachineRequests,
   lookupMachineRequest,
+  revokeMachine,
   type AccountMachineView,
   type PendingMachineRequest,
 } from "../../remote/accountSession";
 import { adoptAccountSession, adoptAccountSessionWithReport } from "../../lib/accountPairing";
-import { getAgentIntegration, toIpcError } from "../../lib/tauri";
+import { getAccountEnrollmentStatus, getAgentIntegration, toIpcError, type AccountEnrollmentStatus } from "../../lib/tauri";
+import { groupMachines, type MachineGroup } from "../../lib/machineGroups";
 import { useRemoteDesktopSupported } from "../../lib/remoteDesktop";
 import { AccountSignIn } from "./AccountSignIn";
 import { AddMachineModal, type AddMachineMethod } from "./AddMachineModal";
@@ -38,7 +40,7 @@ import { CloudProvidersSection } from "./remote/CloudProvidersSection";
 import { DiscoveredList } from "./remote/DiscoveredList";
 import { deleteCloudMachine } from "../../lib/cloudHost";
 import { MachineDrawer, RemoveSshIntegrationDialog, type MachineDrawerContent, type RepairFeedback } from "./remote/MachineDrawer";
-import { MachineList } from "./remote/MachineList";
+import { MachineList, StaleMachineGroup } from "./remote/MachineList";
 import { MachineApprovalCard } from "./remote/MachineApprovalCard";
 import { PairedMachineRow, pairedDisplayName, SshMachineRow, sshRowStatus } from "./remote/MachineRow";
 import { SshTunnelsPanel } from "./remote/SshTunnelsPanel";
@@ -49,7 +51,6 @@ import {
   defaultNegotiate,
   describeAccountError,
   matchesQuery,
-  linkedSshHosts,
   mergePairedHosts,
   type MixedItem,
 } from "./remote/remoteModel";
@@ -394,6 +395,11 @@ export function RemoteSection({
   // Paired host states
   const [checks, setChecks] = useState<Record<string, { generation: string; code: string }>>({});
   const [confirmForget, setConfirmForget] = useState<PairedHostContext | null>(null);
+  // The account record the user asked to remove, waiting for the drawer's confirmation.
+  const [confirmRemove, setConfirmRemove] = useState<{ hostId: string; machineRecordId: string } | null>(null);
+  // This installation's enrollment; null while it loads or when it could not be read, which hides
+  // "Remove from account" because this machine cannot be told apart from the others yet.
+  const [enrollment, setEnrollment] = useState<AccountEnrollmentStatus | null>(null);
   const [repairHostId, setRepairHostId] = useState<string | null>(null);
   const [repairBusyHostId, setRepairBusyHostId] = useState<string | null>(null);
   const [repairFeedback, setRepairFeedback] = useState<(RepairFeedback & { hostId: string }) | null>(null);
@@ -450,6 +456,7 @@ export function RemoteSection({
     drawerGenerationRef.current += 1;
     resetTransientState();
     setConfirmForget(null);
+    setConfirmRemove(null);
     setRepairHostId(null);
     setRepairBusyHostId(null);
     setRepairFeedback(null);
@@ -482,6 +489,22 @@ export function RemoteSection({
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    setEnrollment(null);
+    getAccountEnrollmentStatus()
+      .then((status) => {
+        if (active) setEnrollment(typeof status?.enrolled === "boolean" ? status : null);
+      })
+      .catch(() => {
+        if (active) setEnrollment(null);
+      });
+    return () => {
+      active = false;
+    };
+    // Signing in can enroll this machine, so the status is read again for each session.
+  }, [accountToken]);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -594,6 +617,35 @@ export function RemoteSection({
   };
 
   /**
+   * Removes an account machine: the account revokes the record, the matching paired row is
+   * forgotten so it disappears at once, then both lists are read again. A failed revoke keeps the
+   * row and shows the account's own error.
+   */
+  const handleConfirmRemoveFromAccount = async () => {
+    if (!confirmRemove || !accountToken) return;
+    const target = confirmRemove;
+    const token = accountToken;
+    const origin = accountOrigin;
+    setBusy(true);
+    setActionError(null);
+    try {
+      await revokeMachine(origin, token, target.machineRecordId);
+    } catch (err: unknown) {
+      setActionError(describeAccountError(err), err instanceof AccountSessionError ? err.code : null);
+      setBusy(false);
+      return;
+    }
+    try {
+      if (store.getState().hosts[target.hostId]) await inventory.forget(target.hostId);
+      await refreshAccountMachines(token, origin);
+      if (isTauri()) await inventory.refresh();
+    } finally {
+      setBusy(false);
+    }
+    closeDrawer();
+  };
+
+  /**
    * Re-pair hands the account session to the daemon again and reports what that pass actually did.
    * A report can be a success (`paired`), a no-op (`alreadyUsable`) or a specific refusal
    * (`blocked` / `skipped`), so the drawer never shows a generic "done" it cannot back up.
@@ -628,21 +680,41 @@ export function RemoteSection({
     return (host.source === "tailscale" || Boolean(target)) && !isTailscaleProvisioned(target);
   };
   const pairedHosts = mergePairedHosts(accountMachines, state, accountOrigin);
-  // A saved SSH host proven to reach a paired machine is one of its routes, so it is listed under
-  // that machine instead of as a second one. The SSH filter still lists every saved SSH host.
-  const linkedSsh = linkedSshHosts(pairedHosts, sshHosts);
-  const linkedSshIds = new Set([...linkedSsh.values()].map((h) => h.id));
+  const accountRecordFor = (host: HostEndpoint) =>
+    host.machineId ? accountMachines.find((m) => m.machineId === host.machineId) : undefined;
+  // Only an offline record that is not this installation can be removed. A loaded status that is
+  // not enrolled means no listed record is this machine; an enrolled one names its record.
+  const removableRecord = (host: HostEndpoint): AccountMachineView | null => {
+    const record = accountRecordFor(host);
+    if (!record || record.online || !accountToken || !enrollment) return null;
+    if (!enrollment.enrolled) return record;
+    return enrollment.machineRecordId && enrollment.machineRecordId !== record.machineRecordId ? record : null;
+  };
   const byName = (a: MixedItem, b: MixedItem) => a.name.localeCompare(b.name);
+  const pairedItem = (h: HostEndpoint): MixedItem => ({ kind: "paired", id: h.hostId, name: h.name || DEFAULT_MACHINE_LABEL, host: h });
   const sshItem = (h: SshHost): MixedItem => ({ kind: "ssh", id: h.id, name: h.label || h.hostname, host: h });
   const listedSshHosts = sshHosts.filter((h) => !isDiscovered(h));
-  const mixedItems: MixedItem[] = [
-    ...pairedHosts.map((h) => ({ kind: "paired" as const, id: h.hostId, name: h.name || DEFAULT_MACHINE_LABEL, host: h })),
-    ...listedSshHosts.filter((h) => !linkedSshIds.has(h.id)).map(sshItem),
-  ].sort(byName);
+  // One entry per physical machine: SSH logins that reach a paired machine, or share an address,
+  // are nested under it. Disabled hosts stay listed so their menu can enable them again.
+  const groups = groupMachines(pairedHosts, listedSshHosts, {
+    nowMs: Date.now(),
+    includeDisabledSsh: true,
+    lastSeenAtByMachineId: new Map(accountMachines.map((m) => [m.machineId, m.lastSeenAt])),
+  });
+  const groupItems = (group: MachineGroup): MixedItem[] => [
+    ...(group.paired ? [pairedItem(group.paired)] : []),
+    ...group.sshAliases.map(sshItem),
+  ];
+  const isStaleAccountGroup = (group: MachineGroup) => group.stale && Boolean(group.paired && accountRecordFor(group.paired));
+  const visibleGroups = groups.filter((group) => groupItems(group).some((item) => matchesQuery(item, searchQuery)));
+  const activeGroups = visibleGroups.filter((group) => !isStaleAccountGroup(group));
+  const staleGroups = visibleGroups.filter(isStaleAccountGroup);
   // The filter narrows what is shown, never what exists: `total` follows the scoped list so the
   // header count and the empty state describe the same thing the user is looking at.
-  const scopedItems = machineFilter === "ssh" ? listedSshHosts.map(sshItem).sort(byName) : mixedItems;
-  const filteredItems = scopedItems.filter((item) => matchesQuery(item, searchQuery));
+  const sshScopedItems = listedSshHosts.map(sshItem).sort(byName);
+  const total = machineFilter === "ssh" ? sshScopedItems.length : groups.length;
+  const filteredSshItems = sshScopedItems.filter((item) => matchesQuery(item, searchQuery));
+  const shown = machineFilter === "ssh" ? filteredSshItems.length : visibleGroups.length;
   const sshStatusInput = (host: SshHost) => ({
     host,
     target: tailscaleTargetFor(host),
@@ -686,9 +758,74 @@ export function RemoteSection({
     row.focus({ preventScroll: true });
   });
 
+  const rowCommon = (key: string) => ({
+    selected: selectedKey === key,
+    busy,
+    onDetails: () => openDrawer(key),
+    onMenuDetails: () => openDrawer(key, true),
+    rowRef: bindRow(key),
+    detailsRef: bindDetails(key),
+    menuTriggerRef: bindMenuTrigger(key),
+  });
+  const renderSshRow = (host: SshHost, aliases?: ReactNode) => {
+    const key = `ssh:${host.id}`;
+    return (
+      <SshMachineRow
+        key={key}
+        {...rowCommon(key)}
+        {...sshStatusInput(host)}
+        aliases={aliases}
+        onAddProject={() => handleOpenProject({ kind: "ssh", hostId: host.id })}
+        onRetry={() => void handleTestSsh(host)}
+        onSetUp={() => openDrawer(key)}
+        onEdit={() => { openDrawer(key, true); handleStartEditSsh(host); }}
+        onToggleDisable={() => void handleToggleDisableSsh(host)}
+        onDelete={() => { openDrawer(key, true); setConfirmDeleteSshId(host.id); }}
+      />
+    );
+  };
+  const renderAliases = (label: string, hosts: readonly SshHost[]) => hosts.length === 0 ? undefined : (
+    <div role="list" aria-label={`SSH logins for ${label}`} className="space-y-2 border-l border-border/70 pl-3">
+      {hosts.map((host) => renderSshRow(host))}
+    </div>
+  );
+  const renderGroup = (group: MachineGroup) => {
+    if (!group.paired) {
+      const [head, ...rest] = group.sshAliases;
+      return renderSshRow(head, renderAliases(head.label || head.hostname, rest));
+    }
+    const host = group.paired;
+    const key = `paired:${host.hostId}`;
+    const record = accountRecordFor(host);
+    const removable = removableRecord(host);
+    return (
+      <PairedMachineRow
+        key={key}
+        {...rowCommon(key)}
+        host={host}
+        nativeReady={nativeReady}
+        accountEnrolled={isEnrolled(host)}
+        check={checks[host.hostId]}
+        canOpenProject={Boolean(onOpenProject)}
+        signedIn={Boolean(accountToken)}
+        lastSeenAt={record && !record.online ? record.lastSeenAt : null}
+        aliases={renderAliases(pairedDisplayName(host), group.sshAliases)}
+        onAddProject={() => handleOpenProject({ kind: "pairedDaemon", hostId: host.hostId, generation: host.generation! })}
+        onCheck={() => void handleCheckPaired(host)}
+        onForget={() => { openDrawer(key, true); setConfirmForget({ hostId: host.hostId, generation: host.generation! }); }}
+        onRemoveFromAccount={removable
+          ? () => { openDrawer(key, true); setConfirmRemove({ hostId: host.hostId, machineRecordId: removable.machineRecordId }); }
+          : undefined}
+        onOpenRemoteDesktop={remoteDesktopSupported && onOpenRemoteDesktop
+          ? () => onOpenRemoteDesktop(host.hostId, pairedDisplayName(host))
+          : undefined}
+      />
+    );
+  };
+
   // Every saved SSH host keeps its drawer, including Discovered ones and those listed as a route.
   const drawerCandidates: MixedItem[] = [
-    ...mixedItems.filter((item) => item.kind === "paired"),
+    ...pairedHosts.map(pairedItem),
     ...sshHosts.map(sshItem),
   ];
   const drawerItem = drawerKey ? drawerCandidates.find((item) => `${item.kind}:${item.id}` === drawerKey) : undefined;
@@ -696,9 +833,17 @@ export function RemoteSection({
   if (drawerItem?.kind === "paired") {
     const host = drawerItem.host;
     const enrolled = isEnrolled(host);
+    const removable = removableRecord(host);
     drawerContent = {
       kind: "paired", host, nativeReady, accountEnrolled: enrolled, check: checks[host.hostId], canOpenProject: Boolean(onOpenProject), busy,
       signedIn: Boolean(accountToken),
+      lastSeenAt: accountRecordFor(host)?.lastSeenAt ?? null,
+      onRemoveFromAccount: removable
+        ? () => setConfirmRemove({ hostId: host.hostId, machineRecordId: removable.machineRecordId })
+        : undefined,
+      confirmingRemove: Boolean(removable) && confirmRemove?.hostId === host.hostId,
+      onConfirmRemove: () => void handleConfirmRemoveFromAccount(),
+      onCancelRemove: () => setConfirmRemove(null),
       repairRequested: repairHostId === host.hostId,
       repairBusy: repairBusyHostId === host.hostId,
       repairFeedback: repairFeedback?.hostId === host.hostId ? repairFeedback : null,
@@ -807,8 +952,8 @@ export function RemoteSection({
       ) : null}
 
       <MachineList
-        total={scopedItems.length}
-        shown={filteredItems.length}
+        total={total}
+        shown={shown}
         searchQuery={searchQuery}
         actionError={drawerContent ? null : actionError}
         signedIn={Boolean(accountToken)}
@@ -818,58 +963,18 @@ export function RemoteSection({
         cloudRefreshSignal={cloudRefreshSignal}
         onDeleteCloudMachine={handleDeleteCloudMachine}
         deletingCloudName={deletingCloudName}
+        staleMachines={machineFilter !== "ssh" && staleGroups.length > 0 ? (
+          <StaleMachineGroup
+            count={staleGroups.length}
+            defaultOpen={staleGroups.some((group) => groupItems(group).some((item) => selectedKey === `${item.kind}:${item.id}`))}
+          >
+            {staleGroups.map(renderGroup)}
+          </StaleMachineGroup>
+        ) : null}
       >
-        {filteredItems.map((item) => {
-          const key = `${item.kind}:${item.id}`;
-          const common = {
-            selected: selectedKey === key,
-            busy,
-            onDetails: () => openDrawer(key),
-            onMenuDetails: () => openDrawer(key, true),
-            rowRef: bindRow(key),
-            detailsRef: bindDetails(key),
-            menuTriggerRef: bindMenuTrigger(key),
-          };
-          if (item.kind === "paired") {
-            const host = item.host;
-            return (
-              <PairedMachineRow
-                key={key}
-                {...common}
-                host={host}
-                nativeReady={nativeReady}
-                accountEnrolled={isEnrolled(host)}
-                check={checks[host.hostId]}
-                canOpenProject={Boolean(onOpenProject)}
-                signedIn={Boolean(accountToken)}
-                onAddProject={() => handleOpenProject({ kind: "pairedDaemon", hostId: host.hostId, generation: host.generation! })}
-                onCheck={() => void handleCheckPaired(host)}
-                onForget={() => { openDrawer(key, true); setConfirmForget({ hostId: host.hostId, generation: host.generation! }); }}
-                onOpenRemoteDesktop={remoteDesktopSupported && onOpenRemoteDesktop
-                  ? () => onOpenRemoteDesktop(host.hostId, pairedDisplayName(host))
-                  : undefined}
-                linkedSsh={(() => {
-                  const ssh = linkedSsh.get(host.hostId);
-                  return ssh ? { label: ssh.label || ssh.hostname, onOpen: () => openDrawer(`ssh:${ssh.id}`, true) } : undefined;
-                })()}
-              />
-            );
-          }
-          const host = item.host;
-          return (
-            <SshMachineRow
-              key={key}
-              {...common}
-              {...sshStatusInput(host)}
-              onAddProject={() => handleOpenProject({ kind: "ssh", hostId: host.id })}
-              onRetry={() => void handleTestSsh(host)}
-              onSetUp={() => openDrawer(key)}
-              onEdit={() => { openDrawer(key, true); handleStartEditSsh(host); }}
-              onToggleDisable={() => void handleToggleDisableSsh(host)}
-              onDelete={() => { openDrawer(key, true); setConfirmDeleteSshId(host.id); }}
-            />
-          );
-        })}
+        {machineFilter === "ssh"
+          ? filteredSshItems.map((item) => item.kind === "ssh" ? renderSshRow(item.host) : null)
+          : activeGroups.map(renderGroup)}
       </MachineList>
 
       <CloudProvidersSection />

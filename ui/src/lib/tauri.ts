@@ -2388,6 +2388,8 @@ export type AccountEnrollmentStatus = {
   enrolled: boolean;
   accountOrigin: string | null;
   enrolledAt: number | null;
+  /** The account record this machine is enrolled as; absent from older daemons. */
+  machineRecordId?: string | null;
 };
 
 export async function getAccountEnrollmentStatus(): Promise<AccountEnrollmentStatus> {
