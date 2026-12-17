@@ -2975,7 +2975,7 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
             invoke
                 .resolver
                 .respond(Ok::<(), tauri::ipc::InvokeError>(()));
-            return;
+            return true;
         }
         if invoke.message.command() == "cmd_retry_paired_session" {
             let handler: Box<tauri::ipc::InvokeHandler<R>> = Box::new(tauri::generate_handler![
