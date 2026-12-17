@@ -930,6 +930,18 @@ impl RelayClient {
             .await
             .ok()
             .flatten()?;
+        self.control_device_key_for_record(&record, crate::remote::device_key::device_key)
+            .await
+    }
+
+    pub(crate) async fn control_device_key_for_record(
+        &self,
+        record: &crate::account::enroll_client::AccountEnrollmentRecord,
+        device_key_reader: fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        if record.device_key_omitted {
+            return None;
+        }
         let account_origin = record.account_origin.trim();
         if account_origin.is_empty() {
             return None;
@@ -940,7 +952,7 @@ impl RelayClient {
             return None;
         }
         crate::account::enroll_client::DeviceKeyPolicy::Compute
-            .compute(account_origin)
+            .compute_with(account_origin, device_key_reader)
             .await
     }
 
@@ -3790,5 +3802,43 @@ mod tests {
         let error = bridge_result(bridge).await.unwrap_err();
         assert!(error.to_string().contains("401"), "{error}");
         gateway_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn control_device_key_respects_persisted_device_key_omitted() {
+        fn fixed_key(_: &str) -> Option<String> {
+            Some("c".repeat(64))
+        }
+
+        let client = RelayClient::new("https://relay.example.com", "");
+        let normal = crate::account::enroll_client::AccountEnrollmentRecord {
+            account_id: "acct-1".into(),
+            machine_record_id: "rec-1".into(),
+            account_origin: "https://account.example.com".into(),
+            relay_origin: "https://relay.example.com".into(),
+            enrollment_epoch: "1".into(),
+            enrolled_at: 1,
+            device_key_omitted: false,
+        };
+        assert_eq!(
+            client
+                .control_device_key_for_record(&normal, fixed_key)
+                .await
+                .as_deref(),
+            Some("c".repeat(64).as_str()),
+            "a normal enrollment computes its device key for control-channel backfill"
+        );
+
+        let omitted = crate::account::enroll_client::AccountEnrollmentRecord {
+            device_key_omitted: true,
+            ..normal
+        };
+        assert_eq!(
+            client
+                .control_device_key_for_record(&omitted, fixed_key)
+                .await,
+            None,
+            "a persisted device_key_omitted opt-out must suppress control-channel backfill"
+        );
     }
 }

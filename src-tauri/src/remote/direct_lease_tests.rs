@@ -53,6 +53,7 @@ fn enrollment_record(account_origin: &str) -> AccountEnrollmentRecord {
         relay_origin: "https://relay.test".to_string(),
         enrollment_epoch: "1".to_string(),
         enrolled_at: 1,
+        device_key_omitted: false,
     }
 }
 

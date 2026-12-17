@@ -157,8 +157,11 @@ No key is produced, and enrollment then behaves exactly as before this change, w
 - the machine id cannot be read or is a placeholder,
 - the process runs in a Linux container (`/.dockerenv`, `/run/.containerenv`, or a non-empty
   `container` environment variable), because images share a baked machine id,
-- `FERRYX_ENROLL_DEVICE_KEY=0` is set. Cloud sandbox slots enroll with this variable in the
-  environment, since pooled boxes must never claim a device identity.
+- `FERRYX_ENROLL_DEVICE_KEY=0` is set. Cloud sandbox slots both enroll and start their detached
+  daemon with this variable in the environment, since pooled boxes must never claim or backfill a
+  device identity. Enrolling with `FERRYX_ENROLL_DEVICE_KEY=0` or `DeviceKeyPolicy::Omit` also
+  persists `deviceKeyOmitted: true` in the local `account-enrollment.json` record so future
+  control-channel connects never backfill a device key even without the environment variable.
 
 Because the key includes the origin and the OS user, a hash from another account service or
 another user never collides. All reads and subprocess calls for the key run on blocking threads.
@@ -191,8 +194,9 @@ their own. Without a backfill, their first reinstall after upgrading would still
 duplicate because the takeover tier only matches keyed records.
 
 When an enrolled machine authenticates its relay control channel (`ControlAuth`), it includes an
-optional `deviceKey` computed for its enrolled account origin (honouring `FERRYX_ENROLL_DEVICE_KEY=0`
-and container opt-outs, and omitted when not enrolled for that relay). On admission, once the
+optional `deviceKey` computed for its enrolled account origin (honouring `FERRYX_ENROLL_DEVICE_KEY=0`,
+container opt-outs, and a persisted `deviceKeyOmitted: true` flag in `account-enrollment.json`, and
+omitted when not enrolled for that relay). On admission, once the
 machine's Ed25519 signature and enrolled public key are verified, the relay runs a targeted
 single-row `UPDATE` that stores `device_key` only when the authenticated machine's active record
 still has `device_key IS NULL`. Backfill never overwrites a non-NULL key, never touches revoked
@@ -241,7 +245,9 @@ Nothing here deletes or expires existing account records by itself. Pre-existing
 duplicates that your account already collected (and are no longer connecting to backfill) are
 cleaned up deliberately via Settings > Remote machines (offline machines carry a Remove action)
 or `ferryx-cli account machines remove <id>`; `ferryx-cli account machines remove --duplicates`
-catches duplicates that share a non-empty device key or a matching machine id or public key.
+catches duplicates that share a non-empty device key or a matching machine id or public key, and
+never marks live (`online: true`) device-key records as duplicates (when a device-key group has live
+records, every live record is kept and only offline siblings are flagged).
 
 ## What replaced the PIN
 

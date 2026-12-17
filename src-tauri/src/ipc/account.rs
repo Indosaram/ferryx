@@ -84,6 +84,7 @@ mod tests {
             relay_origin: "https://relay.example.com".into(),
             enrollment_epoch: "1".into(),
             enrolled_at: 7,
+            device_key_omitted: false,
         })
         .into();
         let wire = serde_json::to_value(&status).unwrap();

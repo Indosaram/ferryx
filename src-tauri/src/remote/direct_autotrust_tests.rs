@@ -16,6 +16,7 @@ fn enroll_host(fx: &Fixture, account_origin: &str) {
         relay_origin: "https://relay.test".into(),
         enrollment_epoch: "1".into(),
         enrolled_at: 1,
+        device_key_omitted: false,
     };
     std::fs::write(
         fx._dir.path().join(ACCOUNT_ENROLLMENT_FILE),

@@ -870,6 +870,7 @@ async fn login_keeps_an_enrollment_of_the_same_owner_and_enrolls_otherwise() {
         relay_origin: ORIGIN.into(),
         enrollment_epoch: "1".into(),
         enrolled_at: 1,
+        device_key_omitted: false,
     };
     let fresh = AccountEnrollmentRecord {
         enrollment_epoch: "2".into(),

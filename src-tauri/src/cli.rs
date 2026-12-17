@@ -6861,6 +6861,7 @@ mod tests {
             relay_origin: "https://relay.example".into(),
             enrollment_epoch: "1".into(),
             enrolled_at: 1,
+            device_key_omitted: false,
         };
         assert!(enrolled_to_origin(&record, "https://relay.example/"));
         assert!(!enrolled_to_origin(&record, "https://other.example"));

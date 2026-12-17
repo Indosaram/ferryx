@@ -22,6 +22,15 @@ struct Sources<'a> {
     user: &'a dyn Fn() -> Option<String>,
 }
 
+/// Whether `FERRYX_ENROLL_DEVICE_KEY=0` opts this process out of sending a device key.
+pub fn device_key_disabled_by_env() -> bool {
+    env_opts_out(|name| std::env::var(name).ok())
+}
+
+fn env_opts_out(env: impl Fn(&str) -> Option<String>) -> bool {
+    env(OPT_OUT_ENV).is_some_and(|value| value.trim() == "0")
+}
+
 /// Lowercase hex device key for `account_origin`, or `None` when this install must not send one.
 ///
 /// Blocking: it may read files, spawn `ioreg` or query the registry, so async callers wrap it
@@ -40,7 +49,7 @@ pub fn device_key(account_origin: &str) -> Option<String> {
 }
 
 fn device_key_from(account_origin: &str, sources: &Sources<'_>) -> Option<String> {
-    let opted_out = (sources.env)(OPT_OUT_ENV).is_some_and(|value| value.trim() == "0");
+    let opted_out = env_opts_out(sources.env);
     if opted_out || (sources.in_container)() {
         return None;
     }

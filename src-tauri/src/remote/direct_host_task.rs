@@ -690,6 +690,7 @@ mod tests {
                 relay_origin: "https://relay.test".to_string(),
                 enrollment_epoch: "1".to_string(),
                 enrolled_at: base_time,
+                device_key_omitted: false,
             };
 
             let host_lease_state = Arc::new(HostLeaseState::new());

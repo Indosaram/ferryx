@@ -773,8 +773,10 @@ async fn finish_provision(
 
     // 6b. The relay client, detached. Its readiness is proved by the configure step below, which
     //     waits for the socket: a daemon that dies on start fails there, with its log line named.
+    //     The opt-out stays in the daemon's environment as defense in depth beside the persisted
+    //     enrollment flag, so microVM slots without `/.dockerenv` never backfill a device key.
     let start = format!(
-        "{resolve} mkdir -p {dir} || exit 1; nohup \"$FX_CLI\" --daemon >>{log} 2>&1 </dev/null & exit 0",
+        "{resolve} mkdir -p {dir} || exit 1; FERRYX_ENROLL_DEVICE_KEY=0 nohup \"$FX_CLI\" --daemon >>{log} 2>&1 </dev/null & exit 0",
         resolve = RESOLVE_CLI,
         dir = quote_posix(finish.remote_dir),
         log = quote_posix(finish.log_path),
@@ -1640,6 +1642,13 @@ mod tests {
         assert!(
             enroll.contains("FERRYX_ENROLL_DEVICE_KEY=0 \"$FX_CLI\" account enroll"),
             "the opt-out binds to the $FX_CLI invocation: {enroll}"
+        );
+        let start = fake
+            .command_for(BoxStep::StartDaemon)
+            .expect("a start daemon command");
+        assert!(
+            start.contains("FERRYX_ENROLL_DEVICE_KEY=0 nohup \"$FX_CLI\" --daemon"),
+            "the opt-out binds to the detached daemon invocation: {start}"
         );
         assert!(
             enroll.contains(&code_path()),

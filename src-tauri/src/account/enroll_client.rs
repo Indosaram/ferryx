@@ -121,6 +121,8 @@ pub struct AccountEnrollmentRecord {
     pub relay_origin: String,
     pub enrollment_epoch: String,
     pub enrolled_at: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device_key_omitted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -233,7 +235,7 @@ impl DeviceKeyPolicy {
             .await
     }
 
-    async fn compute_with(
+    pub(crate) async fn compute_with(
         self,
         account_origin: &str,
         device_key: fn(&str) -> Option<String>,
@@ -404,6 +406,8 @@ async fn enroll_machine_named_impl(
     let enrolled: AccountEnrollResponse = serde_json::from_str(&body)
         .map_err(|error| EnrollError::local("ACCOUNT_BAD_RESPONSE", error.to_string()))?;
 
+    let device_key_omitted = matches!(device_key_policy, DeviceKeyPolicy::Omit)
+        || crate::remote::device_key::device_key_disabled_by_env();
     let record = AccountEnrollmentRecord {
         account_id: enrolled.account_id,
         machine_record_id: enrolled.machine_record_id,
@@ -411,6 +415,7 @@ async fn enroll_machine_named_impl(
         relay_origin: enrolled.relay_origin,
         enrollment_epoch: enrolled.enrollment_epoch,
         enrolled_at: enrolled.enrolled_at,
+        device_key_omitted,
     };
     let path = dir.join(ACCOUNT_ENROLLMENT_FILE);
     write_private_json(&path, &record)
@@ -884,6 +889,7 @@ mod tests {
             relay_origin: "https://relay.ferryx.dev".into(),
             enrollment_epoch: "1".into(),
             enrolled_at: 1,
+            device_key_omitted: false,
         };
         write_private_json(&remote.join(ACCOUNT_ENROLLMENT_FILE), &record).expect("write record");
 
@@ -943,6 +949,7 @@ mod tests {
             relay_origin: "https://relay.ferryx.dev".into(),
             enrollment_epoch: "2".into(),
             enrolled_at: 1,
+            device_key_omitted: false,
         };
         write_private_json(&path, &record).expect("write");
         let round_tripped: AccountEnrollmentRecord =
@@ -1105,5 +1112,102 @@ mod tests {
         assert_eq!(decoded.interval, 3);
         assert_eq!(requested_display_name(Some("  ")), None);
         assert_eq!(requested_display_name(Some(" box ")), Some("box".into()));
+    }
+
+    #[test]
+    fn legacy_enrollment_record_without_device_key_omitted_defaults_to_false() {
+        let legacy_json = r#"{
+            "accountId": "acct-1",
+            "machineRecordId": "machine-record-1",
+            "accountOrigin": "https://account.example",
+            "relayOrigin": "https://relay.ferryx.dev",
+            "enrollmentEpoch": "1",
+            "enrolledAt": 42
+        }"#;
+        let decoded: AccountEnrollmentRecord =
+            serde_json::from_str(legacy_json).expect("decode legacy record");
+        assert!(
+            !decoded.device_key_omitted,
+            "pre-upgrade enrollment records must default device_key_omitted to false"
+        );
+        let wire = serde_json::to_value(&decoded).expect("serialize");
+        assert!(
+            wire.get("deviceKeyOmitted").is_none(),
+            "false deviceKeyOmitted is skipped on serialization: {wire}"
+        );
+
+        let omitted = AccountEnrollmentRecord {
+            device_key_omitted: true,
+            ..decoded
+        };
+        let omitted_wire = serde_json::to_value(&omitted).expect("serialize omitted");
+        assert_eq!(omitted_wire["deviceKeyOmitted"], serde_json::json!(true));
+        let round_tripped: AccountEnrollmentRecord =
+            serde_json::from_value(omitted_wire).expect("decode omitted");
+        assert!(round_tripped.device_key_omitted);
+    }
+
+    #[tokio::test]
+    async fn enroll_with_omit_policy_persists_device_key_omitted() {
+        use axum::{routing::post, Json, Router};
+
+        let app = Router::new()
+            .route(
+                "/api/account/v1/machines/enroll/challenge",
+                post(|| async { Json(serde_json::json!({ "nonce": "nonce-1" })) }),
+            )
+            .route(
+                "/api/account/v1/machines/enroll",
+                post(|Json(body): Json<serde_json::Value>| async move {
+                    assert!(
+                        body.get("deviceKey").is_none(),
+                        "DeviceKeyPolicy::Omit must not send deviceKey: {body}"
+                    );
+                    Json(serde_json::json!({
+                        "accountId": "acct-1",
+                        "machineRecordId": "rec-omitted",
+                        "relayOrigin": "https://relay.example",
+                        "enrollmentEpoch": "1",
+                        "enrolledAt": 77
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().expect("temp");
+        fn fixed_key(_: &str) -> Option<String> {
+            Some("a".repeat(64))
+        }
+        let origin = format!("http://{addr}");
+        let record = enroll_machine_named_in(
+            dir.path(),
+            &origin,
+            "code-omit",
+            Some("box"),
+            DeviceKeyPolicy::Omit,
+            fixed_key,
+        )
+        .await
+        .expect("enroll");
+        assert!(record.device_key_omitted);
+
+        let persisted = load_enrollment_record_in(dir.path()).expect("persisted record");
+        assert!(
+            persisted.device_key_omitted,
+            "enrolling with DeviceKeyPolicy::Omit must persist deviceKeyOmitted=true"
+        );
+        let raw: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(ACCOUNT_ENROLLMENT_FILE)).expect("read"),
+        )
+        .expect("parse json");
+        assert_eq!(raw["deviceKeyOmitted"], serde_json::json!(true), "{raw}");
+
+        server.abort();
     }
 }

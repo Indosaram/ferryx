@@ -19400,4 +19400,54 @@ mod tests {
         assert_eq!(owned[0].device_key.as_deref(), Some(key.as_str()));
         relay.abort();
     }
+
+    #[tokio::test]
+    async fn control_channel_with_omitted_device_key_leaves_record_keyless() {
+        fn fixed_key(_: &str) -> Option<String> {
+            Some("d".repeat(64))
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let original = identity(40, "owned-machine");
+        let account = test_account_state(
+            tmp.path(),
+            LEASE_USER,
+            "session-token",
+            "owned-machine",
+            "other-machine",
+        );
+        pin_owned_record(&account, &original, None);
+        assert_eq!(owned_device_key(&account), None);
+        let state = RelayState::new_with_key_store(vec![], tmp.path().join("keys.json")).unwrap();
+        let (base, relay) =
+            spawn_test_relay_with_account_state(state.clone(), Some(account.clone())).await;
+        let http = base.replacen("ws://", "http://", 1);
+
+        let client = crate::remote::relay_client::RelayClient::new(&http, "");
+        let record = crate::account::enroll_client::AccountEnrollmentRecord {
+            account_id: LEASE_USER.into(),
+            machine_record_id: "rec-owned".into(),
+            account_origin: http.clone(),
+            relay_origin: http,
+            enrollment_epoch: "1".into(),
+            enrolled_at: 1,
+            device_key_omitted: true,
+        };
+        let computed = client
+            .control_device_key_for_record(&record, fixed_key)
+            .await;
+        assert_eq!(
+            computed, None,
+            "persisted device_key_omitted must suppress ControlAuth.device_key"
+        );
+
+        let control = connect_control_with_device_key(&base, &original, computed.as_deref()).await;
+        assert_eq!(
+            owned_device_key(&account),
+            None,
+            "control connect without a device key must leave device_key NULL in the server DB"
+        );
+        close_control(&state, control).await;
+        relay.abort();
+    }
 }

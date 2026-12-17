@@ -1243,6 +1243,7 @@ mod tests {
             relay_origin: "https://account.example".into(),
             enrollment_epoch: "3".into(),
             enrolled_at: 1,
+            device_key_omitted: false,
         };
         // Revoked: the record is absent from the list.
         assert_eq!(self_heal_policy(&[], &local), DeviceKeyPolicy::Omit);
@@ -1472,6 +1473,7 @@ mod tests {
                 relay_origin: self.origin.clone(),
                 enrollment_epoch: epoch.into(),
                 enrolled_at: 1,
+                device_key_omitted: false,
             };
             let path = self.remote_dir.join(ACCOUNT_ENROLLMENT_FILE);
             crate::remote::auth::write_private_json(&path, &record).unwrap();
@@ -1692,6 +1694,7 @@ mod tests {
             relay_origin: origin,
             enrollment_epoch: "1".into(),
             enrolled_at: 1,
+            device_key_omitted: false,
         };
         let enrollment_path =
             remote_dir.join(crate::account::enroll_client::ACCOUNT_ENROLLMENT_FILE);
@@ -1838,6 +1841,7 @@ mod tests {
                 relay_origin: origin.clone(),
                 enrollment_epoch: "1".into(),
                 enrolled_at: 1,
+                device_key_omitted: false,
             },
         )
         .unwrap();
