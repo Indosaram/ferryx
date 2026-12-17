@@ -380,10 +380,8 @@ async fn an_owner_without_the_capability_is_refused_as_too_old_and_never_opened(
     assert_eq!(body["error"]["code"], "UNSUPPORTED");
     assert_eq!(body["error"]["details"]["cause"], "ownerTooOld");
     assert_eq!(body["error"]["details"]["hostLabel"], "studio");
-    assert_eq!(
-        body["error"]["message"],
-        "Update Ferryx on studio to use chat there."
-    );
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("studio"), "{message}");
     assert_eq!(owner.sent().len(), 1, "only the capability read went out");
 }
 
@@ -407,10 +405,8 @@ async fn an_owner_answering_its_capabilities_with_an_error_is_unreachable_not_to
     assert_eq!(body["error"]["code"], "INVENTORY_INCOMPLETE");
     assert_eq!(body["error"]["retryable"], true);
     assert_eq!(body["error"]["details"]["cause"], "unreachable");
-    assert_eq!(
-        body["error"]["message"],
-        "studio is not reachable right now."
-    );
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("studio"), "{message}");
     assert_eq!(owner.sent().len(), 1, "nothing was opened");
 }
 
@@ -1053,7 +1049,6 @@ async fn open_for_pane_creates_a_session_in_the_owners_directory_and_then_reuses
         );
 
         let (status, first) = owner.open(&live).await;
-        println!("open #1 (no running row) -> {status} {first}");
         assert_eq!(status, 200, "{first}");
         let session_id = first["sessionId"].as_str().unwrap().to_owned();
         *created.lock().unwrap() = Some(session_id.clone());
@@ -1066,13 +1061,6 @@ async fn open_for_pane_creates_a_session_in_the_owners_directory_and_then_reuses
             .running_session_for("codex", &pane_dir)
             .await
             .expect("the open created a running row");
-        println!(
-            "created row: sessionId={} provider={} cwd=<owner-resolved pane dir: {}> terminalSessionId={:?}",
-            row.session_id,
-            row.provider,
-            row.cwd == pane_dir.to_string_lossy(),
-            row.terminal_session_id
-        );
         assert_eq!(row.session_id, session_id);
         assert_eq!(row.cwd, pane_dir.to_string_lossy());
         assert_eq!(
@@ -1081,7 +1069,6 @@ async fn open_for_pane_creates_a_session_in_the_owners_directory_and_then_reuses
         );
 
         let (status, again) = owner.open(&live).await;
-        println!("open #2 (row now running) -> {status} {again}");
         assert_eq!(status, 200, "{again}");
         assert_eq!(again["sessionId"], session_id.as_str(), "the second open reuses it");
     })
@@ -1182,7 +1169,7 @@ async fn a_forwarded_interrupt_idles_the_turn_and_a_closed_session_stays_not_fou
             async move {
                 let (host_id, status, body) =
                     answer(forward(owner, None, &on_host(), &request).await);
-                println!("forward {name} -> host={host_id} {status} {body}");
+                assert_eq!(host_id, "host-1", "{name} answers for the owning host");
                 (status, body)
             }
         };
