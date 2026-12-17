@@ -825,7 +825,7 @@ fn macos_bare_cli_stages_adjacent_ffmpeg_and_tolerates_missing_ffmpeg() {
         &root,
         &StageSource::File {
             executable: cli.clone(),
-            file_name: UNIX_DAEMON_FILE_NAME.to_string(),
+            file_name: DAEMON_FILE_NAME.to_string(),
         },
         "2026.1217.0",
     )
@@ -843,7 +843,7 @@ fn macos_bare_cli_stages_adjacent_ffmpeg_and_tolerates_missing_ffmpeg() {
         &second_root,
         &StageSource::File {
             executable: staged.executable.clone(),
-            file_name: UNIX_DAEMON_FILE_NAME.to_string(),
+            file_name: DAEMON_FILE_NAME.to_string(),
         },
         "2026.1217.0",
     )
@@ -869,7 +869,7 @@ fn macos_bare_cli_stages_adjacent_ffmpeg_and_tolerates_missing_ffmpeg() {
         &third_root,
         &StageSource::File {
             executable: bare_cli.clone(),
-            file_name: UNIX_DAEMON_FILE_NAME.to_string(),
+            file_name: DAEMON_FILE_NAME.to_string(),
         },
         "2026.1217.0",
     )
