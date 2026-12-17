@@ -660,7 +660,7 @@ mod matrix {
         };
         // A ref-addressed click resolves its point and dispatches trusted mouse input to the
         // tab's own session - the commit T4 pins for CEF on click/fill/key alike.
-        super::super::cef_backend::act_element(&cdp.tab, &click, "button\nbutton\nSave")
+        crate::browser::agent::cef_backend::act_element(&cdp.tab, &click, "button\nbutton\nSave")
             .await
             .expect("act commits on a current engine");
         assert!(cdp
