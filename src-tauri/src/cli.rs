@@ -3791,6 +3791,8 @@ pub struct ServiceReport {
     pub linger: Option<bool>,
     pub pid: Option<u32>,
     pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcc_identity: Option<String>,
 }
 
 /// The single JSON line `ferryx-cli up --json` prints last on stdout.
@@ -4274,6 +4276,35 @@ fn wait_for_answering_daemon(
     })
 }
 
+#[cfg(target_os = "macos")]
+fn macos_service_tcc_report() -> (Option<String>, Option<String>) {
+    let Ok(exe) = std::env::current_exe() else {
+        return (None, None);
+    };
+    match crate::daemon::runtime_stage::platform_source(&exe) {
+        Ok(source) if source.is_bundle() => (
+            Some(format!(
+                "bundle:{}",
+                crate::daemon::runtime_stage::MACOS_DAEMON_BUNDLE_ID
+            )),
+            None,
+        ),
+        Ok(_) => (
+            Some("path-based".to_string()),
+            Some(format!(
+                "staged as a bare executable without {}; macOS TCC identity is path-based and will reset on upgrades",
+                crate::daemon::runtime_stage::HELPER_BUNDLE_NAME
+            )),
+        ),
+        Err(_) => (None, None),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_service_tcc_report() -> (Option<String>, Option<String>) {
+    (None, None)
+}
+
 fn detached_fallback(
     runtime: &tokio::runtime::Runtime,
     linger: Option<bool>,
@@ -4288,6 +4319,7 @@ fn detached_fallback(
             linger,
             pid: Some(pid),
             reason: Some(reason),
+            tcc_identity: None,
         };
     }
     match spawn_detached_daemon() {
@@ -4299,6 +4331,7 @@ fn detached_fallback(
             pid: wait_for_answering_daemon(runtime, std::time::Duration::from_secs(10))
                 .or(Some(child_pid)),
             reason: Some(reason),
+            tcc_identity: None,
         },
         Err(error) => ServiceReport {
             supervised: false,
@@ -4307,6 +4340,7 @@ fn detached_fallback(
             linger,
             pid: None,
             reason: Some(format!("{reason}; detached start failed: {error}")),
+            tcc_identity: None,
         },
     }
 }
@@ -4321,13 +4355,18 @@ pub fn install_service(runtime: &tokio::runtime::Runtime) -> ServiceReport {
         // only when no daemon owns the endpoint and registers it for login.
         match crate::daemon::supervisor::ensure_if_absent() {
             Ok(_) if crate::daemon::supervisor::installed() => {
+                let (tcc_identity, tcc_warning) = macos_service_tcc_report();
+                if let Some(warning) = &tcc_warning {
+                    eprintln!("warning: {warning}");
+                }
                 return ServiceReport {
                     supervised: true,
                     backend: native_service_backend(),
                     installed: true,
                     linger,
                     pid: answering_daemon_pid(runtime),
-                    reason: None,
+                    reason: tcc_warning,
+                    tcc_identity,
                 };
             }
             Ok(_) => "the supervisor job was not registered".to_string(),
@@ -4344,6 +4383,11 @@ pub fn service_status(runtime: &tokio::runtime::Runtime) -> ServiceReport {
     let supported = crate::daemon::supervisor::supported();
     let unit = supported && crate::daemon::supervisor::installed();
     let pid = answering_daemon_pid(runtime);
+    let (tcc_identity, tcc_warning) = if unit {
+        macos_service_tcc_report()
+    } else {
+        (None, None)
+    };
     ServiceReport {
         supervised: unit,
         backend: if unit {
@@ -4356,7 +4400,10 @@ pub fn service_status(runtime: &tokio::runtime::Runtime) -> ServiceReport {
         installed: unit || pid.is_some(),
         linger: linger_status(),
         pid,
-        reason: (!supported).then(supervisor_unavailable_reason),
+        reason: (!supported)
+            .then(supervisor_unavailable_reason)
+            .or(tcc_warning),
+        tcc_identity,
     }
 }
 
@@ -4397,6 +4444,9 @@ pub fn render_service_report(report: &ServiceReport) -> String {
     if let Some(pid) = report.pid {
         text.push_str(&format!(" pid={pid}"));
     }
+    if let Some(tcc_identity) = &report.tcc_identity {
+        text.push_str(&format!(" tccIdentity={tcc_identity}"));
+    }
     if let Some(reason) = &report.reason {
         text.push_str(&format!(" reason=\"{reason}\""));
     }
@@ -4430,6 +4480,7 @@ fn rollback_service(version: &str) -> Result<ServiceReport, UpCliError> {
                     "the login launch already named that generation"
                 }
             )),
+            tcc_identity: None,
         }),
         Err(refusal) => Err(UpCliError::other(
             refusal.code(),
@@ -6953,6 +7004,7 @@ mod tests {
             linger: None,
             pid: Some(42),
             reason: Some("systemd is not the init system".into()),
+            tcc_identity: None,
         };
         let summary = UpSummary {
             cli_path: "/home/u/.local/bin/ferryx-cli".into(),
@@ -7009,6 +7061,36 @@ mod tests {
         };
         assert_eq!(up_summary_exit_code(&not_running, false), UP_EXIT_OTHER);
         assert_eq!(up_summary_exit_code(&not_running, true), UP_EXIT_OK);
+    }
+
+    #[test]
+    fn render_service_report_includes_tcc_identity_when_present() {
+        let bundled = ServiceReport {
+            supervised: true,
+            backend: "launchd",
+            installed: true,
+            linger: None,
+            pid: Some(101),
+            reason: None,
+            tcc_identity: Some("bundle:com.ferryx.app.daemon".into()),
+        };
+        let rendered_bundled = render_service_report(&bundled);
+        assert!(rendered_bundled.contains("tccIdentity=bundle:com.ferryx.app.daemon"));
+
+        let fallback = ServiceReport {
+            supervised: true,
+            backend: "launchd",
+            installed: true,
+            linger: None,
+            pid: Some(102),
+            reason: Some(
+                "staged as a bare executable without Ferryx Daemon.app; macOS TCC identity is path-based and will reset on upgrades".into(),
+            ),
+            tcc_identity: Some("path-based".into()),
+        };
+        let rendered_fallback = render_service_report(&fallback);
+        assert!(rendered_fallback.contains("tccIdentity=path-based"));
+        assert!(rendered_fallback.contains("path-based"));
     }
 
     /// A daemon serving `config_path` on a private test socket, and an existing-only client of it.

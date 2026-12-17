@@ -310,6 +310,7 @@ function writeRun(tmp, key) {
     "darwin/Ferryx_2026.908.1_aarch64.dmg": "dmg",
     "darwin/ferryx-cli-darwin-arm64": "mac cli",
     "darwin/ferryx-cli-darwin-arm64.tar.gz": "mac cli bundle",
+    "darwin/ferryx-cli-darwin-amd64.tar.gz": "mac intel cli bundle",
     "linux/Ferryx_2026.908.1_amd64.AppImage": "appimage",
     "linux/Ferryx_2026.908.1_amd64.deb": "deb",
     "linux/ferryx-cli-linux-amd64": "linux cli",
@@ -336,6 +337,7 @@ function writeRun(tmp, key) {
     art("dmg", "darwin/Ferryx_2026.908.1_aarch64.dmg", false),
     art("cli-darwin-arm64", "darwin/ferryx-cli-darwin-arm64", false),
     art("cli-bundle-darwin-arm64", "darwin/ferryx-cli-darwin-arm64.tar.gz", false),
+    art("cli-bundle-darwin-amd64", "darwin/ferryx-cli-darwin-amd64.tar.gz", false),
     writeRdClientArtifact(join(artifacts, "darwin"), "darwin"),
     writeSshTargetCliArtifact(join(artifacts, "darwin"), "darwin"),
   ]);

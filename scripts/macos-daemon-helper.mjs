@@ -112,6 +112,43 @@ export function renderHelperInfoPlist({ version }) {
 }
 
 /**
+ * Builds and signs a standalone `Ferryx Daemon.app` bundle from an executable binary.
+ *
+ * Used both by `assembleDaemonHelper` (for `<App>.app/Contents/Helpers/Ferryx Daemon.app`)
+ * and by `packageMacosCliBundle` (for bare-CLI darwin `.tar.gz` bundles) so desktop and CLI
+ * installs share one bundle layout and one macOS TCC bundle identifier (`com.ferryx.app.daemon`).
+ */
+export function assembleDaemonBundleFromBinary({
+  executablePath,
+  bundlePath,
+  version,
+  identity,
+  entitlementsPath = null,
+  exec = helperExec,
+}) {
+  if (!identity) throw new Error("assembleDaemonBundleFromBinary requires a codesign identity (\"-\" for ad-hoc)");
+  if (!executablePath || !existsSync(executablePath)) {
+    throw new Error(`daemon helper source executable not found at ${executablePath}`);
+  }
+  if (!bundlePath) throw new Error("assembleDaemonBundleFromBinary requires a destination bundlePath");
+  if (!version || typeof version !== "string" || !version.trim()) {
+    throw new Error("assembleDaemonBundleFromBinary requires a non-empty version");
+  }
+
+  rmSync(bundlePath, { recursive: true, force: true });
+  const helperMacos = join(bundlePath, "Contents", "MacOS");
+  mkdirSync(helperMacos, { recursive: true });
+  const helperExecutable = join(helperMacos, HELPER_EXECUTABLE);
+  copyFileSync(executablePath, helperExecutable);
+  chmodSync(helperExecutable, 0o755);
+  writeFileSync(join(bundlePath, "Contents", "Info.plist"), renderHelperInfoPlist({ version }));
+
+  exec("codesign", [...codesignArgs(identity, entitlementsPath), bundlePath]);
+
+  return { helperPath: bundlePath, executablePath: helperExecutable, version, bundleId: HELPER_BUNDLE_ID };
+}
+
+/**
  * Builds and signs <App>.app/Contents/Helpers/Ferryx Daemon.app on a finished app.
  *
  * - entitlements: where the outer app's recorded entitlements are written
@@ -141,18 +178,15 @@ export function assembleDaemonHelper({ appPath, identity, entitlements, exec = h
     .stdout.trim();
   if (!version) throw new Error(`CFBundleShortVersionString missing from ${appInfoPlist}`);
 
-  // 2. Assemble the helper bundle from scratch (a rerun replaces a previous assembly).
-  const helperPath = helperBundlePath(appPath);
-  rmSync(helperPath, { recursive: true, force: true });
-  const helperMacos = join(helperPath, "Contents", "MacOS");
-  mkdirSync(helperMacos, { recursive: true });
-  const helperExecutable = join(helperMacos, HELPER_EXECUTABLE);
-  copyFileSync(appExecutable, helperExecutable);
-  chmodSync(helperExecutable, 0o755);
-  writeFileSync(join(helperPath, "Contents", "Info.plist"), renderHelperInfoPlist({ version }));
-
-  // 3. Sign it as a bundle, carrying the outer app's entitlements when it has any.
-  exec("codesign", [...codesignArgs(identity, entitlementsPath), helperPath]);
+  // 2. Assemble and sign the helper bundle from scratch (a rerun replaces a previous assembly).
+  const { helperPath } = assembleDaemonBundleFromBinary({
+    executablePath: appExecutable,
+    bundlePath: helperBundlePath(appPath),
+    version,
+    identity,
+    entitlementsPath,
+    exec,
+  });
 
   return { helperPath, version, entitlementsPath };
 }

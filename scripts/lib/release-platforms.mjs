@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   cpSync,
   createReadStream,
   existsSync,
@@ -37,6 +38,8 @@ import {
   uuidsOf,
 } from "./release-dsym.mjs";
 import {
+  HELPER_BUNDLE_NAME,
+  assembleDaemonBundleFromBinary,
   assembleDaemonHelper,
   codesignArgs,
   readEntitlementsXml,
@@ -1790,50 +1793,81 @@ export function verifyMacosFfmpegBundle({ appPath, payloadDir, exec = macExec })
 }
 
 /**
- * Packages the self-contained macOS `ferryx-cli-darwin-arm64.tar.gz` bundle containing
- * `ferryx-cli` and its adjacent `ffmpeg/*.dylib` runtime (resolved via `@executable_path/ffmpeg`).
- * When `signingIdentity` is provided, every bundled dylib and the CLI executable are signed with
- * Hardened Runtime + secure timestamp and verified before archiving so dyld Library Validation
- * succeeds on clean macOS hosts.
+ * Packages a self-contained macOS `ferryx-cli-darwin-<arch>.tar.gz` bundle containing:
+ * - `ferryx-cli` (signed with Hardened Runtime + secure timestamp)
+ * - `Ferryx Daemon.app` (signed with the same identity and `CFBundleIdentifier=com.ferryx.app.daemon`
+ *   via `assembleDaemonBundleFromBinary`, so launchd-managed bare-CLI daemons keep one bundle-id
+ *   TCC identity across upgrades)
+ * - optional `ffmpeg/*.dylib` runtime when `ffmpegRuntimeDir` is non-null (arm64 ships FFmpeg;
+ *   Intel amd64 builds with `--no-default-features` and passes `ffmpegRuntimeDir: null`)
+ *
+ * Every bundled dylib, the CLI binary, and `Ferryx Daemon.app` are signed and strictly verified
+ * before archiving so dyld Library Validation and macOS TCC attribution succeed on clean hosts.
  */
 export function packageMacosCliBundle({
   cliPath,
-  ffmpegRuntimeDir,
+  ffmpegRuntimeDir = null,
   outArchivePath,
   stageDir,
   signingIdentity = null,
+  version,
   exec = macExec,
 }) {
   if (!existsSync(cliPath)) {
     throw new Error(`macOS ferryx-cli binary not found: ${cliPath}`);
   }
-  if (!existsSync(ffmpegRuntimeDir)) {
-    throw new Error(`macOS FFmpeg runtime directory not found for CLI bundle: ${ffmpegRuntimeDir}`);
+  const hasFfmpeg = ffmpegRuntimeDir !== null && ffmpegRuntimeDir !== undefined;
+  if (hasFfmpeg) {
+    if (!existsSync(ffmpegRuntimeDir)) {
+      throw new Error(`macOS FFmpeg runtime directory not found for CLI bundle: ${ffmpegRuntimeDir}`);
+    }
+    const dylibEntries = readdirSync(ffmpegRuntimeDir).filter((name) => name.endsWith(".dylib"));
+    if (dylibEntries.length === 0) {
+      throw new Error(`macOS FFmpeg runtime directory has no dylibs for CLI bundle: ${ffmpegRuntimeDir}`);
+    }
   }
-  const dylibEntries = readdirSync(ffmpegRuntimeDir).filter((name) => name.endsWith(".dylib"));
-  if (dylibEntries.length === 0) {
-    throw new Error(`macOS FFmpeg runtime directory has no dylibs for CLI bundle: ${ffmpegRuntimeDir}`);
+  if (!signingIdentity) {
+    throw new Error("packageMacosCliBundle requires signingIdentity (\"-\" for ad-hoc)");
   }
-  const cliFfmpegDir = join(stageDir, "ffmpeg");
+  if (!version || typeof version !== "string" || !version.trim()) {
+    throw new Error("packageMacosCliBundle requires a non-empty version for Ferryx Daemon.app");
+  }
   rmSync(stageDir, { recursive: true, force: true });
-  mkdirSync(cliFfmpegDir, { recursive: true });
+  mkdirSync(stageDir, { recursive: true });
   try {
     const stagedCli = join(stageDir, "ferryx-cli");
     cpSync(cliPath, stagedCli);
-    cpSync(ffmpegRuntimeDir, cliFfmpegDir, { recursive: true, verbatimSymlinks: true });
-    if (signingIdentity) {
+    chmodSync(stagedCli, 0o755);
+    const archiveMembers = ["ferryx-cli"];
+    if (hasFfmpeg) {
+      const cliFfmpegDir = join(stageDir, "ffmpeg");
+      mkdirSync(cliFfmpegDir, { recursive: true });
+      cpSync(ffmpegRuntimeDir, cliFfmpegDir, { recursive: true, verbatimSymlinks: true });
       for (const name of readdirSync(cliFfmpegDir).sort()) {
         if (!name.endsWith(".dylib")) continue;
         const item = join(cliFfmpegDir, name);
         if (!lstatSync(item).isFile()) continue;
         exec("codesign", [...codesignArgs(signingIdentity), item]);
       }
-      exec("codesign", [...codesignArgs(signingIdentity), stagedCli]);
-      exec("codesign", ["--verify", "--strict", stagedCli]);
+      archiveMembers.push("ffmpeg");
     }
+    exec("codesign", [...codesignArgs(signingIdentity), stagedCli]);
+    exec("codesign", ["--verify", "--strict", stagedCli]);
+
+    const stagedDaemonBundle = join(stageDir, HELPER_BUNDLE_NAME);
+    assembleDaemonBundleFromBinary({
+      executablePath: cliPath,
+      bundlePath: stagedDaemonBundle,
+      version,
+      identity: signingIdentity,
+      exec,
+    });
+    exec("codesign", ["--verify", "--strict", stagedDaemonBundle]);
+    archiveMembers.push(HELPER_BUNDLE_NAME);
+
     exec(
       "tar",
-      ["--no-xattrs", "-czf", outArchivePath, "-C", stageDir, "ferryx-cli", "ffmpeg"],
+      ["--no-xattrs", "-czf", outArchivePath, "-C", stageDir, ...archiveMembers],
       { env: { ...process.env, COPYFILE_DISABLE: "1" } },
     );
   } finally {
@@ -2609,13 +2643,24 @@ export async function buildHost({
           ffmpegRuntimeDir: join(isolatedSource, FFMPEG_PAYLOAD_REL, "aarch64-apple-darwin", "runtime"),
           outArchivePath: join(artifactsOutDir, "ferryx-cli-darwin-arm64.tar.gz"),
           stageDir: join(isolatedSource, ".ferryx-cli-bundle-darwin-arm64"),
-          signingIdentity: hostConfig.signingIdentity || null,
+          signingIdentity: macSigningIdentity,
+          version: plan.appVersion,
         });
       }
       // Signed with the Developer ID above, after its strip, like every standalone executable.
+      // Its .tar.gz bundle ships the same x86_64 CLI alongside a signed Ferryx Daemon.app (no
+      // FFmpeg) so Intel macOS SSH targets also keep a stable bundle-id TCC identity across upgrades.
       const intelCli = join(x86_64Rel, "ferryx-cli");
       if (existsSync(intelCli)) {
         execFileSync("cp", [intelCli, join(artifactsOutDir, "ferryx-cli-darwin-amd64")]);
+        packageMacosCliBundle({
+          cliPath: intelCli,
+          ffmpegRuntimeDir: null,
+          outArchivePath: join(artifactsOutDir, "ferryx-cli-darwin-amd64.tar.gz"),
+          stageDir: join(isolatedSource, ".ferryx-cli-bundle-darwin-amd64"),
+          signingIdentity: macSigningIdentity,
+          version: plan.appVersion,
+        });
       }
       const arm64RdClient = join(aarch64Rel, "ferryx-rd-client");
       if (existsSync(arm64RdClient)) {

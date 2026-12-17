@@ -281,7 +281,7 @@ test("parsePlan validates sourceDateEpoch and createdAt", () => {
 
 // ------------------- requiredKinds tests -------------------
 
-test("requiredKinds returns the standard fifteen kinds without NSIS migration", () => {
+test("requiredKinds returns the standard sixteen kinds without NSIS migration", () => {
   const plan = makeValidPlan();
   const kinds = requiredKinds(plan);
   assert.deepEqual(kinds, [
@@ -296,6 +296,7 @@ test("requiredKinds returns the standard fifteen kinds without NSIS migration", 
     "cli-bundle-darwin-arm64",
     "cli-linux-arm64",
     "cli-darwin-amd64",
+    "cli-bundle-darwin-amd64",
     "cli-windows-amd64",
     "rd-client-linux-amd64",
     "rd-client-darwin-arm64",
@@ -303,7 +304,7 @@ test("requiredKinds returns the standard fifteen kinds without NSIS migration", 
   ]);
 });
 
-test("requiredKinds returns sixteen kinds when nsisMigration is true", () => {
+test("requiredKinds returns seventeen kinds when nsisMigration is true", () => {
   const plan = makeValidPlan({
     channels: { store: true, nsisMigration: true },
     requiredTargets: [
@@ -325,6 +326,7 @@ test("requiredKinds returns sixteen kinds when nsisMigration is true", () => {
     "cli-bundle-darwin-arm64",
     "cli-linux-arm64",
     "cli-darwin-amd64",
+    "cli-bundle-darwin-amd64",
     "cli-windows-amd64",
     "rd-client-linux-amd64",
     "rd-client-darwin-arm64",
@@ -857,11 +859,21 @@ test("parseReceipt accepts cli-bundle-linux-amd64 from omaki and cli-bundle-darw
           signatureRelPath: null,
           targets: [],
         },
+        {
+          kind: "cli-bundle-darwin-amd64",
+          name: "ferryx-cli-darwin-amd64.tar.gz",
+          relPath: "darwin/ferryx-cli-darwin-amd64.tar.gz",
+          bytes: 12345678,
+          sha256: "8823456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          signatureRelPath: null,
+          targets: [],
+        },
       ],
     }),
     plan,
   );
   assert.equal(macBundle.artifacts[0].kind, "cli-bundle-darwin-arm64");
+  assert.equal(macBundle.artifacts[1].kind, "cli-bundle-darwin-amd64");
 });
 
 test("parseReceipt enforces permitted hosts and targets for cli artifacts", () => {

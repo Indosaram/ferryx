@@ -14,7 +14,7 @@ esac
 mkdir -p "$destination"
 trap 'rm -rf "$destination"' EXIT INT TERM
 count=0
-for name in ferryx-cli ferryx-cli-linux-amd64 ferryx-cli-linux-amd64.tar.gz ferryx-cli-linux-arm64 ferryx-cli-darwin-arm64 ferryx-cli-darwin-arm64.tar.gz ferryx-cli-darwin-amd64 ferryx-cli-darwin-universal ferryx-cli-windows-amd64.exe; do
+for name in ferryx-cli ferryx-cli-linux-amd64 ferryx-cli-linux-amd64.tar.gz ferryx-cli-linux-arm64 ferryx-cli-darwin-arm64 ferryx-cli-darwin-arm64.tar.gz ferryx-cli-darwin-amd64 ferryx-cli-darwin-amd64.tar.gz ferryx-cli-darwin-universal ferryx-cli-windows-amd64.exe; do
   if [ -f "$source_dir/$name" ] && [ ! -L "$source_dir/$name" ]; then
     cp "$source_dir/$name" "$destination/$name"
     count=$((count + 1))

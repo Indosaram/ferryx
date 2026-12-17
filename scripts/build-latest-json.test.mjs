@@ -146,6 +146,8 @@ function createSyntheticReleaseFixture({
   writeFileSync(join(macDir, "ferryx-cli-darwin-arm64"), macCliBuf);
   const macCliBundleBuf = Buffer.from("mac-cli-bundle-tar-gz-content");
   writeFileSync(join(macDir, "ferryx-cli-darwin-arm64.tar.gz"), macCliBundleBuf);
+  const macIntelCliBundleBuf = Buffer.from("mac-intel-cli-bundle-tar-gz-content");
+  writeFileSync(join(macDir, "ferryx-cli-darwin-amd64.tar.gz"), macIntelCliBundleBuf);
 
   const macReceipt = {
     schemaVersion: 1,
@@ -187,6 +189,15 @@ function createSyntheticReleaseFixture({
         relPath: "darwin/ferryx-cli-darwin-arm64.tar.gz",
         bytes: macCliBundleBuf.length,
         sha256: sha256(macCliBundleBuf),
+        signatureRelPath: null,
+        targets: [],
+      },
+      {
+        kind: "cli-bundle-darwin-amd64",
+        name: "ferryx-cli-darwin-amd64.tar.gz",
+        relPath: "darwin/ferryx-cli-darwin-amd64.tar.gz",
+        bytes: macIntelCliBundleBuf.length,
+        sha256: sha256(macIntelCliBundleBuf),
         signatureRelPath: null,
         targets: [],
       },

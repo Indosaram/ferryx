@@ -557,6 +557,56 @@ mod macos_signature {
             .expect("signed copy");
         assert_eq!(team_identifier(&staged_display), None);
     }
+
+    /// An ad-hoc signed bare `ferryx-cli` with an adjacent ad-hoc signed `Ferryx Daemon.app`
+    /// stages the `.app` bundle (matching team None == None) and produces a launchd plist whose
+    /// `ProgramArguments[0]` points inside `Ferryx Daemon.app/Contents/MacOS/ferryx`.
+    #[test]
+    fn an_ad_hoc_bare_cli_stages_its_ad_hoc_adjacent_daemon_bundle() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin_dir = temp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let cli = bin_dir.join("ferryx-cli");
+        fs::copy("/usr/bin/true", &cli).unwrap();
+        let status = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&cli)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ad-hoc signing the test CLI failed");
+        signed_helper(&bin_dir);
+        let root = temp.path().join("runtime");
+
+        let staged = stage_runtime(&root, &cli).unwrap();
+        assert!(
+            staged.executable.ends_with(
+                Path::new(HELPER_BUNDLE_NAME)
+                    .join("Contents/MacOS")
+                    .join(HELPER_EXECUTABLE)
+            ),
+            "expected staged bundle executable, got {}",
+            staged.executable.display()
+        );
+        assert_eq!(
+            macos_tcc_identity_for_staged_executable(&staged.executable),
+            MacosTccIdentity::Bundle {
+                bundle_id: MACOS_DAEMON_BUNDLE_ID
+            }
+        );
+
+        let plist = crate::daemon::launchd::generate_launchd_plist(
+            &format!("com.ferryx.daemon.{}", staged.key),
+            &staged.executable.to_string_lossy(),
+            temp.path(),
+            true,
+        );
+        let args = crate::daemon::launchd::plist_program_arguments(&plist).unwrap();
+        assert_eq!(args[0], staged.executable.to_string_lossy());
+        assert!(
+            args[0].ends_with("/Ferryx Daemon.app/Contents/MacOS/ferryx"),
+            "launchd ProgramArguments[0] must point into Ferryx Daemon.app: {args:?}"
+        );
+    }
 }
 
 #[test]
@@ -1037,4 +1087,252 @@ fn gc_keeps_legacy_windows_ferryx_exe_generation_used_by_process_or_task() {
     assert_eq!(removed, vec!["1.0.0-00000003".to_string()]);
     assert!(running.is_dir() && registered.is_dir());
     assert!(!unused.exists());
+}
+
+#[test]
+fn a_macos_cli_with_adjacent_daemon_bundle_stages_the_bundle_and_launchd_plist_points_into_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let bin_dir = temp.path().join(".local/bin");
+    let cli = bin_dir.join("ferryx-cli");
+    write_exe(&cli, b"bare cli binary");
+    let bundle = bin_dir.join(HELPER_BUNDLE_NAME);
+    let bundle_exe = bundle.join("Contents/MacOS").join(HELPER_EXECUTABLE);
+    write_exe(&bundle_exe, b"daemon bundle exe");
+    fs::write(bundle.join("Contents/Info.plist"), b"plist").unwrap();
+
+    // macOS picks the adjacent Ferryx Daemon.app bundle; non-macOS stays single-file.
+    let source = source_for_target(&cli, true).unwrap();
+    assert_eq!(
+        source,
+        StageSource::Bundle {
+            bundle: bundle.clone(),
+            executable: bundle_exe.clone(),
+        }
+    );
+    assert!(source.is_bundle());
+    assert_eq!(source_for_target(&cli, false).unwrap(), file_source(&cli));
+
+    // Off macOS there is no codesign binary to check, so test full bundle staging + plist + ffmpeg
+    // sidecar placement here (on macOS, `macos_signature::an_ad_hoc_bare_cli_stages_its_ad_hoc_adjacent_daemon_bundle`
+    // covers the real codesign path).
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let ffmpeg_dir = bin_dir.join("ffmpeg");
+    fs::create_dir_all(&ffmpeg_dir).unwrap();
+    fs::write(ffmpeg_dir.join("libavcodec.63.dylib"), b"dylib").unwrap();
+
+    let root = temp.path().join("runtime");
+    let staged = stage_from_with_signer(&root, &source, "2026.1216.1", Some(&cli)).unwrap();
+    let expected_suffix = Path::new(HELPER_BUNDLE_NAME)
+        .join("Contents/MacOS")
+        .join(HELPER_EXECUTABLE);
+    assert!(staged.executable.ends_with(&expected_suffix));
+    assert_eq!(fs::read(&staged.executable).unwrap(), b"daemon bundle exe");
+    assert_eq!(
+        macos_tcc_identity_for_staged_executable(&staged.executable),
+        MacosTccIdentity::Bundle {
+            bundle_id: MACOS_DAEMON_BUNDLE_ID
+        }
+    );
+
+    // Stage the sibling ffmpeg/ beside the generation dir so `@executable_path/../../../ffmpeg`
+    // inside Ferryx Daemon.app/Contents/MacOS/ferryx resolves it.
+    #[cfg(feature = "remote-desktop")]
+    {
+        let generation_dir = root.join(&staged.key);
+        stage_ffmpeg_for_os(&generation_dir, &[cli.clone()], &staged.key, "macos");
+        assert_eq!(
+            fs::read(generation_dir.join("ffmpeg/libavcodec.63.dylib")).unwrap(),
+            b"dylib"
+        );
+    }
+
+    // Launchd plist ProgramArguments[0] must point into the staged Ferryx Daemon.app bundle.
+    let plist = crate::daemon::launchd::generate_launchd_plist(
+        &format!("com.ferryx.daemon.{}", staged.key),
+        &staged.executable.to_string_lossy(),
+        temp.path(),
+        true,
+    );
+    let args = crate::daemon::launchd::plist_program_arguments(&plist).unwrap();
+    assert_eq!(args[0], staged.executable.to_string_lossy());
+    assert!(
+        args[0].contains("Ferryx Daemon.app/Contents/MacOS/ferryx"),
+        "plist must point into Ferryx Daemon.app: {args:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_macos_symlinked_cli_resolves_its_adjacent_daemon_bundle() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_dir = temp.path().join(".local/bin");
+    let cli = install_dir.join("ferryx-cli");
+    write_exe(&cli, b"cli");
+    let bundle = install_dir.join(HELPER_BUNDLE_NAME);
+    let bundle_exe = bundle.join("Contents/MacOS").join(HELPER_EXECUTABLE);
+    write_exe(&bundle_exe, b"daemon");
+    fs::write(bundle.join("Contents/Info.plist"), b"plist").unwrap();
+
+    let alias_dir = temp.path().join("usr/local/bin");
+    fs::create_dir_all(&alias_dir).unwrap();
+    let alias = alias_dir.join("ferryx-cli");
+    std::os::unix::fs::symlink(&cli, &alias).unwrap();
+
+    let source = source_for_target(&alias, true).unwrap();
+    let canonical_bundle = fs::canonicalize(&bundle).unwrap();
+    let canonical_exe = canonical_bundle
+        .join("Contents/MacOS")
+        .join(HELPER_EXECUTABLE);
+    assert_eq!(
+        source,
+        StageSource::Bundle {
+            bundle: canonical_bundle,
+            executable: canonical_exe,
+        }
+    );
+}
+
+#[test]
+fn an_incomplete_adjacent_daemon_bundle_beside_a_macos_cli_fails_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let bin_dir = temp.path().join("bin");
+    let cli = bin_dir.join("ferryx-cli");
+    write_exe(&cli, b"cli");
+    let bundle = bin_dir.join(HELPER_BUNDLE_NAME);
+    // Missing Info.plist
+    write_exe(
+        &bundle.join("Contents/MacOS").join(HELPER_EXECUTABLE),
+        b"exe",
+    );
+    assert!(matches!(
+        source_for_target(&cli, true).unwrap_err(),
+        RuntimeStageError::HelperMissing { ref path } if *path == bundle
+    ));
+
+    // Missing executable, Info.plist present
+    fs::remove_file(bundle.join("Contents/MacOS").join(HELPER_EXECUTABLE)).unwrap();
+    fs::write(bundle.join("Contents/Info.plist"), b"plist").unwrap();
+    assert!(matches!(
+        source_for_target(&cli, true).unwrap_err(),
+        RuntimeStageError::HelperMissing { ref path } if *path == bundle
+    ));
+}
+
+#[test]
+fn bare_staged_executable_is_classified_as_path_based_tcc_identity() {
+    let bare = Path::new(
+        "/Users/u/Library/Application Support/Ferryx/daemon-runtime/2026.1216.1-deadbeef/ferryx",
+    );
+    assert_eq!(
+        macos_tcc_identity_for_staged_executable(bare),
+        MacosTccIdentity::PathBased {
+            executable: bare.to_path_buf(),
+        }
+    );
+    let bundled = Path::new(
+        "/Users/u/Library/Application Support/Ferryx/daemon-runtime/2026.1216.1-deadbeef/Ferryx Daemon.app/Contents/MacOS/ferryx",
+    );
+    assert_eq!(
+        macos_tcc_identity_for_staged_executable(bundled),
+        MacosTccIdentity::Bundle {
+            bundle_id: MACOS_DAEMON_BUNDLE_ID,
+        }
+    );
+}
+
+#[test]
+fn the_team_check_reads_the_shipping_cli_for_adjacent_daemon_bundle_and_refuses_a_mismatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let bin_dir = temp.path().join("bin");
+    let cli = bin_dir.join("ferryx-cli");
+    write_exe(&cli, b"cli");
+    let bundle = bin_dir.join(HELPER_BUNDLE_NAME);
+    write_exe(
+        &bundle.join("Contents/MacOS").join(HELPER_EXECUTABLE),
+        b"exe",
+    );
+    fs::write(bundle.join("Contents/Info.plist"), b"plist").unwrap();
+    let staged = temp
+        .path()
+        .join("runtime/2026.1216.1-deadbeef")
+        .join(HELPER_BUNDLE_NAME);
+
+    // shipping_signer resolves the sibling CLI both with and without an explicit invoking_exe.
+    assert_eq!(
+        shipping_signer(&bundle, Some(&cli)).as_deref(),
+        Some(cli.as_path())
+    );
+    assert_eq!(
+        shipping_signer(&bundle, None).as_deref(),
+        Some(cli.as_path())
+    );
+
+    let describe = |cli_out: Option<&str>, staged_out: Option<&str>| {
+        let cli = cli.clone();
+        let staged = staged.clone();
+        let cli_out = cli_out.map(str::to_string);
+        let staged_out = staged_out.map(str::to_string);
+        move |path: &Path| {
+            if path == cli {
+                Ok(cli_out.clone())
+            } else if path == staged {
+                Ok(staged_out.clone())
+            } else {
+                panic!("unexpected codesign -dvv path: {}", path.display());
+            }
+        }
+    };
+
+    // Matching Developer ID team between ferryx-cli and Ferryx Daemon.app passes.
+    verify_same_team_with_signer(
+        &staged,
+        &bundle,
+        Some(&cli),
+        describe(
+            Some("TeamIdentifier=5DUM8WPB4C\n"),
+            Some("TeamIdentifier=5DUM8WPB4C\n"),
+        ),
+    )
+    .unwrap();
+
+    // Matching ad-hoc (TeamIdentifier=not set) passes.
+    verify_same_team_with_signer(
+        &staged,
+        &bundle,
+        Some(&cli),
+        describe(
+            Some("TeamIdentifier=not set\n"),
+            Some("TeamIdentifier=not set\n"),
+        ),
+    )
+    .unwrap();
+
+    // Foreign team, Developer-ID CLI with ad-hoc bundle, and ad-hoc CLI with Developer-ID bundle
+    // are all refused.
+    for (cli_out, staged_out) in [
+        (
+            Some("TeamIdentifier=5DUM8WPB4C\n"),
+            Some("TeamIdentifier=OTHERTEAM1\n"),
+        ),
+        (
+            Some("TeamIdentifier=5DUM8WPB4C\n"),
+            Some("TeamIdentifier=not set\n"),
+        ),
+        (
+            Some("TeamIdentifier=not set\n"),
+            Some("TeamIdentifier=5DUM8WPB4C\n"),
+        ),
+    ] {
+        assert!(matches!(
+            verify_same_team_with_signer(
+                &staged,
+                &bundle,
+                Some(&cli),
+                describe(cli_out, staged_out)
+            ),
+            Err(RuntimeStageError::SignatureInvalid { .. })
+        ));
+    }
 }

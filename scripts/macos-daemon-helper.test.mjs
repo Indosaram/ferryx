@@ -6,6 +6,9 @@ import { join } from "node:path";
 
 import {
   HELPER_BUNDLE_ID,
+  HELPER_BUNDLE_NAME,
+  HELPER_EXECUTABLE,
+  assembleDaemonBundleFromBinary,
   assembleDaemonHelper,
   helperBundlePath,
   helperExec,
@@ -211,6 +214,57 @@ test("assembleDaemonHelper: an app without entitlements records an empty file an
     assert.ok(!helperSign.includes("--entitlements"), "no entitlements are invented");
     assert.ok(!helperSign.includes("--timestamp"), "ad-hoc identity signs without a secure timestamp");
     assert.equal(verifyStrict(helper.helperPath).status, 0);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("assembleDaemonBundleFromBinary: builds and signs a standalone Ferryx Daemon.app from a bare CLI binary", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-cli-daemon-helper-"));
+  try {
+    const cliBin = join(tmp, "ferryx-cli");
+    writeFileSync(cliBin, "mock-cli-binary");
+    const bundlePath = join(tmp, HELPER_BUNDLE_NAME);
+    const calls = [];
+    const mockExec = (cmd, args) => {
+      calls.push([cmd, ...args]);
+      return { stdout: "", stderr: "" };
+    };
+
+    const built = assembleDaemonBundleFromBinary({
+      executablePath: cliBin,
+      bundlePath,
+      version: "2026.1216.2",
+      identity: "Developer ID Application: Test (TEAM123456)",
+      exec: mockExec,
+    });
+
+    assert.equal(built.helperPath, bundlePath);
+    assert.equal(built.bundleId, HELPER_BUNDLE_ID);
+    assert.equal(built.version, "2026.1216.2");
+    assert.equal(readFileSync(join(bundlePath, "Contents", "MacOS", HELPER_EXECUTABLE), "utf8"), "mock-cli-binary");
+    const plist = readFileSync(join(bundlePath, "Contents", "Info.plist"), "utf8");
+    assert.match(plist, /<key>CFBundleIdentifier<\/key>\s*<string>com\.ferryx\.app\.daemon<\/string>/);
+    assert.match(plist, /<key>CFBundleShortVersionString<\/key>\s*<string>2026\.1216\.2<\/string>/);
+    assert.deepEqual(calls, [[
+      "codesign",
+      "--force",
+      "--options",
+      "runtime",
+      "--timestamp",
+      "--sign",
+      "Developer ID Application: Test (TEAM123456)",
+      bundlePath,
+    ]]);
+
+    assert.throws(
+      () => assembleDaemonBundleFromBinary({ executablePath: cliBin, bundlePath, version: "1.0.0", identity: "", exec: mockExec }),
+      /requires a codesign identity/,
+    );
+    assert.throws(
+      () => assembleDaemonBundleFromBinary({ executablePath: cliBin, bundlePath, version: "", identity: "-", exec: mockExec }),
+      /requires a non-empty version/,
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

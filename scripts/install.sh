@@ -218,6 +218,7 @@ TMP_BIN="${TMP_DIR}/ferryx-cli"
 TMP_BUNDLE="${TMP_DIR}/ferryx-cli-bundle.tar.gz"
 TMP_BUNDLE_DIR="${TMP_DIR}/bundle"
 TMP_FFMPEG_DIR=""
+TMP_DAEMON_APP_DIR=""
 TMP_SUMS="${TMP_DIR}/SHA256SUMS"
 cleanup() {
   rm -rf "$TMP_DIR"
@@ -373,6 +374,8 @@ if [ "$INSTALL_MODE" = "bundle" ]; then
       fi
       rm -rf "$TMP_BUNDLE_DIR"
       mkdir -p "$TMP_BUNDLE_DIR"
+      TMP_FFMPEG_DIR=""
+      TMP_DAEMON_APP_DIR=""
       if ! tar -xzf "$TMP_BUNDLE" -C "$TMP_BUNDLE_DIR" 2>/dev/null || [ ! -s "${TMP_BUNDLE_DIR}/ferryx-cli" ]; then
         echo "    Skipping: bundle archive is corrupt or missing ferryx-cli"
         continue
@@ -380,6 +383,13 @@ if [ "$INSTALL_MODE" = "bundle" ]; then
       if ! artifact_matches_platform "${TMP_BUNDLE_DIR}/ferryx-cli"; then
         echo "    Skipping: bundled binary is not a ${PLATFORM_OS}/${PLATFORM_ARCH} executable"
         continue
+      fi
+      if [ -d "${TMP_BUNDLE_DIR}/Ferryx Daemon.app" ]; then
+        if [ ! -f "${TMP_BUNDLE_DIR}/Ferryx Daemon.app/Contents/MacOS/ferryx" ] || [ ! -f "${TMP_BUNDLE_DIR}/Ferryx Daemon.app/Contents/Info.plist" ]; then
+          echo "    Skipping: bundle archive contains an incomplete Ferryx Daemon.app"
+          continue
+        fi
+        TMP_DAEMON_APP_DIR="${TMP_BUNDLE_DIR}/Ferryx Daemon.app"
       fi
       echo "    SHA256 verified: ${actual_sha256}"
       TMP_BIN="${TMP_BUNDLE_DIR}/ferryx-cli"
@@ -464,7 +474,7 @@ case "$verify_status" in
     ;;
 esac
 
-# 10. Install atomically: stage runtime libraries and binary beside the target, then rename.
+# 10. Install atomically: stage runtime libraries, daemon bundle, and binary beside the target, then rename.
 if [ -n "$TMP_FFMPEG_DIR" ] && [ -d "$TMP_FFMPEG_DIR" ]; then
   TARGET_FFMPEG="${TARGET_DIR}/ffmpeg"
   STAGED_FFMPEG="${TARGET_FFMPEG}.new"
@@ -473,6 +483,22 @@ if [ -n "$TMP_FFMPEG_DIR" ] && [ -d "$TMP_FFMPEG_DIR" ]; then
   cp -R "${TMP_FFMPEG_DIR}/." "$STAGED_FFMPEG/"
   rm -rf "$TARGET_FFMPEG"
   mv -f "$STAGED_FFMPEG" "$TARGET_FFMPEG"
+fi
+TARGET_DAEMON_APP="${TARGET_DIR}/Ferryx Daemon.app"
+if [ -n "$TMP_DAEMON_APP_DIR" ] && [ -d "$TMP_DAEMON_APP_DIR" ]; then
+  STAGED_DAEMON_APP="${TARGET_DAEMON_APP}.new"
+  rm -rf "$STAGED_DAEMON_APP"
+  if command -v ditto >/dev/null 2>&1; then
+    ditto "$TMP_DAEMON_APP_DIR" "$STAGED_DAEMON_APP"
+  else
+    cp -Rp "$TMP_DAEMON_APP_DIR" "$STAGED_DAEMON_APP"
+  fi
+  rm -rf "$TARGET_DAEMON_APP"
+  mv -f "$STAGED_DAEMON_APP" "$TARGET_DAEMON_APP"
+else
+  # Remove any stale daemon bundle left by an earlier archive install so a newer bare binary
+  # cannot accidentally stage an older Ferryx Daemon.app.
+  rm -rf "$TARGET_DAEMON_APP"
 fi
 rm -f "$STAGED_BIN"
 if ! install -m 0755 "$TMP_BIN" "$STAGED_BIN"; then
