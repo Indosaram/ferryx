@@ -626,7 +626,10 @@ mod tests {
             .iter()
             .find(|m| m.machine_record_id == "live-older")
             .unwrap();
-        assert!(!live.duplicate, "the live record must never be marked duplicate");
+        assert!(
+            !live.duplicate,
+            "the live record must never be marked duplicate"
+        );
         let offline = machines
             .iter()
             .find(|m| m.machine_record_id == "offline-newer")
