@@ -261,11 +261,7 @@ pub(crate) fn capability_status(status: u16, owner: &OwnerHost) -> Result<(), Sc
 ///
 /// The owner's own keys win. An owner `TARGET_EXPIRED` is the `expired` cause; any other cause is
 /// the caller's to state.
-pub(crate) fn name_owner_refusal(
-    body: &mut Value,
-    owner: &OwnerHost,
-    cause: Option<RefusalCause>,
-) {
+pub(crate) fn name_owner_refusal(body: &mut Value, owner: &OwnerHost, cause: Option<RefusalCause>) {
     let Some(error) = body.get_mut("error").and_then(Value::as_object_mut) else {
         return;
     };
@@ -824,7 +820,10 @@ mod tests {
     }
 
     fn cause_of(error: &ScopeError) -> Option<&str> {
-        error.details.get("cause").and_then(serde_json::Value::as_str)
+        error
+            .details
+            .get("cause")
+            .and_then(serde_json::Value::as_str)
     }
 
     #[test]

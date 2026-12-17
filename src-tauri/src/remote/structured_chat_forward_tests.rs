@@ -560,11 +560,7 @@ async fn a_mutation_abandoned_after_dispatch_is_unknown_not_a_timeout_or_an_expi
             .await,
         );
         assert_eq!(status, 409, "{code}");
-        assert_eq!(
-            body["error"]["code"],
-            "OPERATION_OUTCOME_UNKNOWN",
-            "{code}"
-        );
+        assert_eq!(body["error"]["code"], "OPERATION_OUTCOME_UNKNOWN", "{code}");
         assert_eq!(body["error"]["retryable"], false, "{code}");
         assert_eq!(body["error"]["details"]["hostLabel"], "studio", "{code}");
         assert_eq!(owner.sent().len(), 1, "{code}: sent once");
