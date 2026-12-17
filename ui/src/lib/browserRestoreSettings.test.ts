@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { WorkspaceState } from "../state/workspaceStore";
-import { saveBrowserSettings } from "./browserSettings";
+import { saveBrowserSettings, setChromiumEngineAvailable } from "./browserSettings";
 import { deserializeWorkspaceState, serializeWorkspaceState } from "./sessionPersistence";
 
 function stateWithBrowser(): WorkspaceState {
@@ -136,6 +136,40 @@ describe("browser restore setting persistence policy", () => {
       kind: "browser",
       profileId: "personal",
     });
+  });
+
+  it("keeps a named profile on macOS before the Chromium engine status is read", () => {
+    // Restore runs before the startup engine status read, so named profiles still look
+    // unsupported here (T18: a restored "qa" tab reopened on Default and lost its cookies).
+    const platform = Object.getOwnPropertyDescriptor(navigator, "platform");
+    const userAgent = Object.getOwnPropertyDescriptor(navigator, "userAgent");
+    Object.defineProperty(navigator, "platform", { configurable: true, value: "MacIntel" });
+    Object.defineProperty(navigator, "userAgent", {
+      configurable: true,
+      value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)",
+    });
+    try {
+      setChromiumEngineAvailable(false);
+      saveBrowserSettings({
+        restoreTabsOnLaunch: true,
+        profiles: [
+          { id: "default", name: "Default" },
+          { id: "work", name: "Work" },
+        ],
+        defaultProfileId: "work",
+      });
+      const persisted = serializeWorkspaceState("default", "/workspace/main", stateWithBrowser());
+      const restored = deserializeWorkspaceState("default", persisted, ["backend-terminal"]);
+      expect(restored?.layout.tabs.find((tab) => tab.id === "tab-browser")).toMatchObject({
+        kind: "browser",
+        profileId: "work",
+      });
+    } finally {
+      if (platform) Object.defineProperty(navigator, "platform", platform);
+      else delete (navigator as unknown as Record<string, unknown>).platform;
+      if (userAgent) Object.defineProperty(navigator, "userAgent", userAgent);
+      else delete (navigator as unknown as Record<string, unknown>).userAgent;
+    }
   });
 
   it("honors the current restore preference when reading an older session", () => {
