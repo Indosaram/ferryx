@@ -338,12 +338,7 @@ fn stage_ffmpeg(generation: &Path, source_exe: &Path, key: &str) {
 }
 
 #[cfg(feature = "remote-desktop")]
-pub(crate) fn stage_ffmpeg_for_os(
-    generation: &Path,
-    executables: &[PathBuf],
-    key: &str,
-    os: &str,
-) {
+pub(crate) fn stage_ffmpeg_for_os(generation: &Path, executables: &[PathBuf], key: &str, os: &str) {
     // Also check canonicalized paths so a symlinked CLI (e.g. Homebrew `bin/ferryx-cli` ->
     // `../libexec/ferryx-cli`) finds the `ffmpeg/` directory beside its real executable.
     let mut expanded = Vec::with_capacity(executables.len() * 2);

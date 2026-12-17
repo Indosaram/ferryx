@@ -786,7 +786,8 @@ fn ffmpeg_sources_follow_the_install_and_staged_layouts() {
         mac.last().map(PathBuf::as_path),
         Some(Path::new("/A.app/Contents/MacOS/ffmpeg"))
     );
-    let mac_cli = ffmpeg_source_candidates(Path::new("/Users/demo/.ferryx/bin/ferryx-cli"), "macos");
+    let mac_cli =
+        ffmpeg_source_candidates(Path::new("/Users/demo/.ferryx/bin/ferryx-cli"), "macos");
     assert!(
         mac_cli.contains(&PathBuf::from("/Users/demo/.ferryx/bin/ffmpeg")),
         "macOS bare CLI must search adjacent ffmpeg/ dir: {mac_cli:?}"
@@ -811,7 +812,11 @@ fn macos_bare_cli_stages_adjacent_ffmpeg_and_tolerates_missing_ffmpeg() {
     fs::create_dir_all(&install_ffmpeg).unwrap();
     let cli = install_bin.join("ferryx-cli");
     write_exe(&cli, b"macos bare cli release binary");
-    for name in ["libavcodec.63.dylib", "libavutil.61.dylib", "libother.dylib"] {
+    for name in [
+        "libavcodec.63.dylib",
+        "libavutil.61.dylib",
+        "libother.dylib",
+    ] {
         fs::write(install_ffmpeg.join(name), name).unwrap();
     }
 
@@ -844,7 +849,12 @@ fn macos_bare_cli_stages_adjacent_ffmpeg_and_tolerates_missing_ffmpeg() {
     )
     .unwrap();
     let second_generation = second_root.join(&restaged.key);
-    stage_ffmpeg_for_os(&second_generation, &[staged.executable], &restaged.key, "macos");
+    stage_ffmpeg_for_os(
+        &second_generation,
+        &[staged.executable],
+        &restaged.key,
+        "macos",
+    );
     assert_eq!(
         dir_names(&second_generation.join(FFMPEG_DIR)),
         vec!["libavcodec.63.dylib", "libavutil.61.dylib"]
