@@ -6228,14 +6228,14 @@ async fn install_bundled_engine<R: tauri::Runtime>(
     let dir: Option<std::path::PathBuf> = crate::ipc::run_blocking(move || {
         install(&data_dir, &resource_dir, ENGINE_EXECUTABLE).map_err(engine_install_error)
     })
-    .await??;
+    .await?;
     #[cfg(target_os = "windows")]
     if let Some(dir) = &dir {
         let dir = dir.clone();
         crate::ipc::run_blocking(move || {
             crate::browser::cef_engine::grant_sandbox_read(&dir).map_err(IpcError::from)
         })
-        .await??;
+        .await?;
     }
     Ok(dir)
 }
