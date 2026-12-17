@@ -338,7 +338,10 @@ describe("chatBindingOf", () => {
     expect(chatBindingOf(true, pane(createStandbyBackendSessionId("s1"), { reconnectLifecycle: "failed" }))).toBe("failed");
   });
 
-  it("calls a remote pane bound some other way legacy", () => {
-    expect(chatBindingOf(true, pane("ssh-legacy-1"))).toBe("legacy");
+  it("tells a paired pane bound some other way from an SSH helper pane", () => {
+    expect(chatBindingOf(true, pane("backend-1", { workspaceId: `daemon:${"a".repeat(64)}` }))).toBe("legacy");
+    expect(chatBindingOf(true, pane("ssh-legacy-1", { workspaceId: "ssh:remote" }))).toBe("sshHelper");
+    expect(chatBindingOf(true, pane(null, { workspaceId: "ssh:remote", lifecycle: "starting" }))).toBe("connecting");
+    expect(chatBindingOf(true, pane("daemon-session:x", { workspaceId: "ssh:remote" }))).toBe("capable");
   });
 });

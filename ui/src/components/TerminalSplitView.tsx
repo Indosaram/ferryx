@@ -1875,7 +1875,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
 
   // The terminal stays mounted under the chat view so its PTY binding and scrollback survive a toggle.
   // In a remote project only a daemon-proxied pane serves chat. A pane not bound yet (new or
-  // reconnecting) waits for its binding; one bound some other way (the old SSH helper) never will.
+  // reconnecting) waits for its binding; one bound some other way never will (`chatBindingOf`).
   const chatBinding: ChatBinding = content.kind !== "terminal" ? "capable" : chatBindingOf(chatRemoteProject, session);
   const chatWanted = view === "chat" && content.kind === "terminal" && Boolean(renderChatPane);
   const chatShown = chatWanted && chatBinding === "capable";
@@ -1898,7 +1898,9 @@ const PaneLeafView = React.memo(function PaneLeafView({
     chatBinding === "capable" && (chatShown || (chatViewAvailable && paneIsAgent));
   const toggleView = () => onSetPaneView?.(tab.id, leafId, chatShown ? "terminal" : "chat");
   const chatHost = remoteHostLabel || "the remote machine";
-  const noticeBinding = chatBinding === "legacy" ? "legacy" : chatBindingFailed ? "failed" : "connecting";
+  const noticeBinding = chatBinding === "legacy" || chatBinding === "sshHelper"
+    ? chatBinding
+    : chatBindingFailed ? "failed" : "connecting";
   const chatNotice = !chatWanted || chatShown ? null : chatBindingNotice(noticeBinding, chatHost);
 
   // A remote pane that still owns its target reattaches it; one whose backend is gone (standby)

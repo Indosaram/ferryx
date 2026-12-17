@@ -159,6 +159,7 @@ import { App } from "./App";
 import { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY } from "./lib/storageKeys";
 import { resetWorkspaceRestore } from "./state/workspaceRestore";
 import { isMacShortcutPlatform } from "./lib/shortcuts";
+import { chatBindingNotice, chatBindingOf } from "./lib/sessionLifecycle";
 
 const remote: RegisteredProject = { workspaceId: "ssh:remote", repoRoot: "/srv/repo", gitRoot: "/srv/repo", target: { kind: "ssh", hostId: "build" } };
 const registered: RegisteredRemoteProject = { workspaceId: remote.workspaceId, repoRoot: remote.repoRoot, gitRoot: remote.gitRoot!, hostId: "build", hostLabel: "Build machine" };
@@ -495,6 +496,28 @@ describe("App paired desktop shell", () => {
       expect(failed.session.backendSessionId).toBeNull();
       await act(async () => { tips.run!("use-chat-ui"); });
       expect(toastMocks.info).toHaveBeenLastCalledWith("Could not connect chat to Host A.");
+    });
+
+    it("starts a chat in an SSH project and says plainly that its SSH helper pane stays a terminal", async () => {
+      seed([remote], remote.workspaceId);
+      await mount();
+      expect(split.props).toMatchObject({ chatViewAvailable: true, chatRemoteProject: true });
+      const host = split.props!.remoteHostLabel!;
+      const spawned = native.spawnTerminalDetailed.mock.calls.length;
+
+      await act(async () => { await split.props!.onNewChat!(claude); });
+      expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(spawned + 1);
+      expect(native.spawnTerminalDetailed).toHaveBeenLastCalledWith(expect.objectContaining({ workspaceId: remote.workspaceId }));
+      expect(toastMocks.warning).not.toHaveBeenCalledWith(expect.stringContaining("Chat"));
+      // Until SSH panes open through this daemon, the SSH helper serves the new pane: it stays a
+      // terminal, and nothing tells the user to reopen it, which would only open another helper pane.
+      const chat = leafOf(split.props!.layout.activeTabId!);
+      expect(chat.view).toBe("chat");
+      expect(chat.session.backendSessionId).not.toMatch(/^daemon-session:/);
+      expect(chatBindingOf(true, chat.session)).toBe("sshHelper");
+      await act(async () => { tips.run!("use-chat-ui"); });
+      expect(toastMocks.info).toHaveBeenLastCalledWith(chatBindingNotice("sshHelper", host));
+      expect(toastMocks.info).not.toHaveBeenCalledWith(expect.stringContaining("Reopen"));
     });
 
     it("keeps New chat and its shortcut unbound while another machine's view is active", async () => {

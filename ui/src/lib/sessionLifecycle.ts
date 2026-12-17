@@ -50,17 +50,21 @@ export function isStandbyBackendSessionId(sessionId: string | null | undefined):
  * - `connecting`: a remote pane not bound yet (spawning, or standby while it reconnects).
  * - `failed`: a remote pane whose spawn was rejected (it exited with no backend) or whose
  *   reconnect failed.
- * - `legacy`: a remote pane bound some other way, which never serves chat.
+ * - `legacy`: a paired pane bound some other way; reopening it binds it through this daemon.
+ * - `sshHelper`: an SSH pane the SSH helper serves. It never serves chat, and reopening it cannot
+ *   help: SSH panes reach chat only once Ferryx's SSH daemon update opens them through this daemon.
  */
-export type ChatBinding = "capable" | "connecting" | "failed" | "legacy";
+export type ChatBinding = "capable" | "connecting" | "failed" | "legacy" | "sshHelper";
 
 export function chatBindingOf(
   remoteProject: boolean,
-  session: Pick<TerminalSession, "backendSessionId" | "lifecycle" | "reconnectLifecycle"> | undefined,
+  session: Pick<TerminalSession, "backendSessionId" | "lifecycle" | "reconnectLifecycle" | "workspaceId"> | undefined,
 ): ChatBinding {
   const backendSessionId = session?.backendSessionId ?? null;
   if (isChatCapableBinding(remoteProject, backendSessionId)) return "capable";
-  if (backendSessionId !== null && !isStandbyBackendSessionId(backendSessionId)) return "legacy";
+  if (backendSessionId !== null && !isStandbyBackendSessionId(backendSessionId)) {
+    return isRemoteWorkspaceId(session?.workspaceId) ? "sshHelper" : "legacy";
+  }
   const failed = session?.reconnectLifecycle === "failed" || session?.lifecycle === "failed" ||
     (backendSessionId === null && session?.lifecycle === "exited");
   return failed ? "failed" : "connecting";
@@ -71,6 +75,8 @@ export function chatBindingNotice(binding: Exclude<ChatBinding, "capable">, host
   switch (binding) {
     case "legacy":
       return `Chat needs Ferryx's daemon on ${hostLabel}. Reopen this pane to use chat.`;
+    case "sshHelper":
+      return `Chat on ${hostLabel} arrives with Ferryx's SSH daemon update; this pane stays a terminal.`;
     case "failed":
       return `Could not connect chat to ${hostLabel}.`;
     case "connecting":
