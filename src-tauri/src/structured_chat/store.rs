@@ -585,6 +585,7 @@ impl StructuredChatStore {
         let session_id = uuid::Uuid::new_v4().to_string();
         let journal_path = self.journal_dir.join(format!("{session_id}.jsonl"));
         let (events_tx, events_rx) = mpsc::unbounded_channel();
+        super::await_provider_path().await;
         let provider: Arc<dyn StructuredProvider> =
             spawn_provider(provider_id, cwd.clone(), events_tx, &settings)?;
         let thread_id = provider.start(None).await?;
@@ -1767,6 +1768,7 @@ async fn ensure_running(handle: &Arc<SessionHandle>) -> Result<(), StructuredCha
             ));
         };
         let (events_tx, events_rx) = mpsc::unbounded_channel();
+        super::await_provider_path().await;
         let provider: Arc<dyn StructuredProvider> = spawn_provider(
             &handle.provider_id,
             handle.cwd.clone(),

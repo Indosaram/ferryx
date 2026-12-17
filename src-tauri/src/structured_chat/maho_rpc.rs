@@ -1066,7 +1066,7 @@ impl MahoRpcProvider {
         }
         let (program, args) =
             build_maho_argv(self.provider_id, resume_thread, &self.initial_settings);
-        let mut cmd = tokio::process::Command::new(&program);
+        let mut cmd = super::provider_command(&program);
         cmd.args(&args)
             .current_dir(&self.cwd)
             .stdin(std::process::Stdio::piped())
@@ -1856,7 +1856,7 @@ pub async fn discover_models_with_commands(
     let program = if provider_id == "omo" { "omo" } else { "mhc" };
     let fallback_commands = maho_capabilities().slash_commands;
 
-    let mut cmd = tokio::process::Command::new(program);
+    let mut cmd = super::provider_command(program);
     cmd.args(["--list-models"])
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
