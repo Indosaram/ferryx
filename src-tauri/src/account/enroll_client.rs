@@ -329,11 +329,9 @@ async fn enroll_machine_named_impl(
     let attach = crate::remote::attach_identity::load_or_generate_attach_identity(dir)
         .map_err(|error| EnrollError::local("ATTACH_IDENTITY_UNAVAILABLE", error))?;
 
-    let mut client_builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
+    let client_builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
     #[cfg(test)]
-    {
-        client_builder = client_builder.no_proxy();
-    }
+    let client_builder = client_builder.no_proxy();
     let client = client_builder
         .build()
         .map_err(|error| EnrollError::local("ACCOUNT_CLIENT_FAILED", error.to_string()))?;

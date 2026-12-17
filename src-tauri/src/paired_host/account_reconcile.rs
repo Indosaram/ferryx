@@ -277,11 +277,9 @@ impl ReconcileEnv {
 
     fn attach_public_key(&self) -> Option<String> {
         match self.remote_dir.as_deref() {
-            Some(dir) => {
-                crate::remote::attach_client::load_or_generate_client_attach_identity(dir)
-                    .ok()
-                    .map(|identity| identity.public_key)
-            }
+            Some(dir) => crate::remote::attach_client::load_or_generate_client_attach_identity(dir)
+                .ok()
+                .map(|identity| identity.public_key),
             None => attach_public_key(),
         }
     }
@@ -1396,14 +1394,14 @@ mod tests {
             )
             .unwrap();
 
-            use axum::body::Bytes;
-            use axum::extract::State;
-            use axum::http::HeaderMap;
-            use axum::routing::{get, post};
             use crate::account::service::{
                 create_enrollment_code, enroll, enroll_challenge, get_public_key, list_machines,
                 AccountState,
             };
+            use axum::body::Bytes;
+            use axum::extract::State;
+            use axum::http::HeaderMap;
+            use axum::routing::{get, post};
 
             let enroll_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
             let code_mints = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1800,7 +1798,10 @@ mod tests {
                                 axum::Json(serde_json::json!({ "code": "BOOM" })),
                             )
                         } else {
-                            (axum::http::StatusCode::OK, axum::Json(serde_json::json!({})))
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(serde_json::json!({})),
+                            )
                         }
                     }
                 }),
