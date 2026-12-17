@@ -1097,6 +1097,68 @@ async fn open_for_pane_creates_a_session_in_the_owners_directory_and_then_reuses
     }
 }
 
+/// Two opens racing for one pane start one provider and answer the same session, and an open for
+/// another provider beside the same pane runs while the first pair's lock is held: opens wait
+/// only on opens for the same provider in the same directory, never on the whole host.
+#[tokio::test]
+async fn concurrent_opens_share_one_session_and_other_providers_do_not_wait() {
+    use crate::remote::server::machine_input_fixture::Fixture;
+    use futures_util::FutureExt;
+
+    let fixture = Fixture::new().await;
+    let _scripted = crate::structured_chat::store::serve_scripted_provider_in(fixture.root.path());
+    let created = std::sync::Mutex::new(Vec::<String>::new());
+    let record = |body: &Value| {
+        if let Some(session_id) = body["sessionId"].as_str() {
+            created.lock().unwrap().push(session_id.to_owned());
+        }
+    };
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let live = live_pane(&fixture).await;
+        let owner = GatewayOwner::new(&fixture);
+        let store = crate::remote::server::structured_chat_test_store().await;
+        let pane_dir = std::fs::canonicalize(fixture.root.path()).unwrap();
+
+        let ((first_status, first), (second_status, second)) =
+            tokio::join!(owner.open(&live), owner.open(&live));
+        record(&first);
+        record(&second);
+        assert_eq!(first_status, 200, "{first}");
+        assert_eq!(second_status, 200, "{second}");
+        assert_eq!(first["sessionId"], second["sessionId"], "both opens answer one session");
+        let rows = store
+            .list_sessions()
+            .await
+            .into_iter()
+            .filter(|row| row.provider == "codex" && row.cwd == pane_dir.to_string_lossy())
+            .count();
+        assert_eq!(rows, 1, "one provider started for the pane");
+
+        // Hold the codex lock for this directory: a claude open beside the same pane still runs.
+        let held = crate::remote::server::open_for_pane_gate("codex", &pane_dir);
+        let _held = held.lock().await;
+        let mut other = live.clone();
+        other["provider"] = Value::from("claude");
+        let answered = tokio::time::timeout(Duration::from_secs(10), owner.open(&other)).await;
+        let (status, opened) =
+            answered.expect("an open for another provider never waits on the held lock");
+        record(&opened);
+        assert_eq!(status, 200, "{opened}");
+        assert_ne!(opened["sessionId"], first["sessionId"]);
+    })
+    .catch_unwind()
+    .await;
+    let mut leftover = std::mem::take(&mut *created.lock().unwrap());
+    leftover.dedup();
+    for session_id in leftover {
+        close_created(&session_id).await;
+    }
+    fixture.cleanup().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// The todo 3 failure scenario, forwarded through this module to the real owner: an interrupt
 /// mid-turn answers ok and leaves the session idle, and a turn against a closed session keeps
 /// the owner's NOT_FOUND code with the host named beside it.

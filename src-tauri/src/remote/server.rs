@@ -12977,10 +12977,11 @@ async fn structured_chat_open_for_pane(
             ))
         })?
     };
-    // One open at a time: two opens racing for the same pane must not both find no session and
-    // start two providers.
-    static OPENING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _opening = OPENING.lock().await;
+    // Opens for the same provider in the same directory run one at a time, so two racing for one
+    // pane cannot both find no session and start two providers. Opens for any other pane or
+    // provider never wait on this one, however long its provider takes to start.
+    let gate = open_for_pane_gate(&body.provider, &canonical);
+    let _opening = gate.lock().await;
     let store = structured_chat_store().await?;
     let summary = match store.running_session_for(&body.provider, &canonical).await {
         Some(running) => running,
@@ -13010,6 +13011,25 @@ async fn structured_chat_open_for_pane(
         })
         .expect("an opened session serializes"),
     ))
+}
+
+/// The lock one open-for-pane holds for `provider` in the canonical directory `cwd`.
+///
+/// Every caller for the same pair gets the same lock while any of them still holds it; a pair
+/// nobody holds is dropped from the table, so the table only grows with opens in flight.
+pub(crate) fn open_for_pane_gate(provider: &str, cwd: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    use std::sync::{LazyLock, PoisonError, Weak};
+    type Gates = std::collections::HashMap<(String, PathBuf), Weak<tokio::sync::Mutex<()>>>;
+    static GATES: LazyLock<std::sync::Mutex<Gates>> = LazyLock::new(Default::default);
+    let mut gates = GATES.lock().unwrap_or_else(PoisonError::into_inner);
+    gates.retain(|_, gate| gate.strong_count() > 0);
+    let key = (provider.to_owned(), cwd.to_path_buf());
+    if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+        return gate;
+    }
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    gates.insert(key, Arc::downgrade(&gate));
+    gate
 }
 
 /// The label a pane's directory is shown by off this host: its path under the deepest registered
