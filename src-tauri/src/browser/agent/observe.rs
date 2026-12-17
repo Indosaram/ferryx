@@ -468,6 +468,22 @@ pub fn parse_read_result(raw: &str) -> Result<ReadResult, BrowserError> {
         .map_err(|error| BrowserError::AutomationFailed(format!("invalid read result: {error}")))
 }
 
+/// The script that gives the element picked with Ferryx's element picker a ref from the observe
+/// store of this world (Chromium engine tabs only, where the picker shares the agent's isolated
+/// world). Read its result with [`parse_pick_ref`].
+pub fn pick_ref_script() -> String {
+    script(json!({ "op": "pickRef", "isolated": true }))
+}
+
+/// Reads a pick ref result: the picked element's ref, as an observe would name it.
+pub fn parse_pick_ref(raw: &str) -> Result<String, BrowserError> {
+    checked(value_of(raw)?)?
+        .get("ref")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| BrowserError::AutomationFailed("the pick returned no element ref".into()))
+}
+
 /// Reads an act result: `Ok(())` once the page dispatched it.
 pub fn parse_act(raw: &str) -> Result<(), BrowserError> {
     checked(value_of(raw)?).map(|_| ())

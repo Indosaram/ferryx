@@ -546,6 +546,9 @@ fn cmd_menu_set_table<R: tauri::Runtime>(
 #[tauri::command]
 fn cmd_shortcuts_set_native_table(table: Option<browser::bridge::keys::NativeOverrides>) {
     browser::bridge::keys::set_native_overrides(table);
+    // Chromium engine tabs claim their pane shortcuts before the page sees them.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    browser::cef_engine::push_accelerators();
 }
 
 /// Why the main window is being shown. Startup reasons reveal at most once; an explicit user
@@ -1556,6 +1559,40 @@ fn release_macos_window_drag_destination<R: tauri::Runtime>(
     Ok(())
 }
 
+/// Chromium engine panes on macOS are borderless windows of another app ordered directly above
+/// the Ferryx window (`cef_engine`). Clicking a Ferryx window orders it in front of every other
+/// app's windows while AppKit dispatches the mouse-down, without the window necessarily changing
+/// key or main state (no `Focused` event), which left the engine windows behind it and their
+/// panes blank. A mouse-up in an app window comes after that reorder has happened, so it puts
+/// the shown engine windows back above it. Activation by other means (Cmd-Tab, the Dock) is
+/// covered by the `Focused(true)` handler.
+#[cfg(feature = "desktop")]
+#[cfg(target_os = "macos")]
+fn install_macos_engine_raise_monitor<R: tauri::Runtime>(app: &tauri::App<R>) {
+    use block2::RcBlock;
+    use objc2_app_kit::{NSEvent, NSEventMask};
+    use std::ptr::NonNull;
+
+    let app_handle = app.handle().clone();
+    let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
+        let event = unsafe { event_ptr.as_ref() };
+        if macos_app_window_by_number(&app_handle, event.windowNumber()).is_some() {
+            crate::browser::cef_engine::raise_windows();
+        }
+        event_ptr.as_ptr()
+    });
+    let monitor = unsafe {
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+            NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp | NSEventMask::OtherMouseUp,
+            &block,
+        )
+    };
+    match monitor {
+        Some(monitor) => std::mem::forget(monitor),
+        None => tracing::warn!("could not install the engine window raise monitor"),
+    }
+}
+
 #[cfg(all(target_os = "macos", feature = "native-terminal"))]
 fn install_macos_terminal_focus_monitor<R: tauri::Runtime>(
     app: &tauri::App<R>,
@@ -2373,6 +2410,8 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
                     }
                 });
             }
+            #[cfg(target_os = "macos")]
+            install_macos_engine_raise_monitor(app);
             #[cfg(all(target_os = "macos", feature = "native-terminal"))]
             install_macos_terminal_focus_monitor(app)?;
             #[cfg(all(target_os = "macos", feature = "native-terminal"))]

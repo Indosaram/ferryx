@@ -40,6 +40,7 @@ import {
 import { browserErrorText } from "../../../lib/browserErrorText";
 import { BROWSER_SPLIT_RATIO_STORAGE_KEY } from "../../../lib/storageKeys";
 import type { BrowserReloadOptions } from "../../../lib/browserTauri";
+import { NativeTerminalVisibilityProvider } from "../../../lib/nativeTerminalVisibility";
 import type { BrowserTab } from "../../../lib/types";
 import { BrowserPane } from "../../BrowserPane";
 import { MahoContentsHeader, MAHO_SEARCH_PLACEHOLDER } from "./MahoContentsHeader";
@@ -188,6 +189,10 @@ export function BrowserModeCanvas({
   const [ratio, setRatio] = useState<number>(() => readStoredSplitRatio());
   const splitRowRef = useRef<HTMLDivElement | null>(null);
   const draggingRef = useRef(false);
+  // A divider drag masks both pages, as a pane divider drag in the split view does: a native
+  // page surface (a Chromium engine window above all) would otherwise paint over the moving
+  // split and could take the pointer from the drag.
+  const [dividerDragging, setDividerDragging] = useState(false);
 
   const secondaryTab = secondaryBrowserId ? state.tabs[secondaryBrowserId] ?? null : null;
   const secondaryPane = secondaryTab && secondaryTab.spaceId === targetSpaceId && secondaryTab.browserId !== activeTab?.browserId
@@ -222,6 +227,7 @@ export function BrowserModeCanvas({
   const handleDividerPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     draggingRef.current = true;
+    setDividerDragging(true);
     event.currentTarget.setPointerCapture(event.pointerId);
   };
 
@@ -234,6 +240,7 @@ export function BrowserModeCanvas({
 
   const endDividerDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
     draggingRef.current = false;
+    setDividerDragging(false);
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
@@ -432,14 +439,16 @@ export function BrowserModeCanvas({
                     </div>
                   </div>
                 ) : (
-                  <BrowserPane
-                    tab={toBrowserPaneTab(pane.tab)}
-                    visible
-                    chromeMode="maho-minimal"
-                    surfacePriority={pane.role === "primary" ? 1 : 0}
-                    onNavigate={(url) => onNavigate?.(pane.tab.browserId, url)}
-                    onReload={(options) => onReload?.(pane.tab.browserId, options)}
-                  />
+                  <NativeTerminalVisibilityProvider visible occluded={dividerDragging}>
+                    <BrowserPane
+                      tab={toBrowserPaneTab(pane.tab)}
+                      visible
+                      chromeMode="maho-minimal"
+                      surfacePriority={pane.role === "primary" ? 1 : 0}
+                      onNavigate={(url) => onNavigate?.(pane.tab.browserId, url)}
+                      onReload={(options) => onReload?.(pane.tab.browserId, options)}
+                    />
+                  </NativeTerminalVisibilityProvider>
                 )}
               </div>
             </div>

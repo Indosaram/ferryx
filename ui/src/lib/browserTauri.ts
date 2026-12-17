@@ -207,6 +207,8 @@ export type BrowserDesignSnapshot = {
   outer_html?: string;
   css?: string;
   dom_elements: BrowserDesignDomElement[];
+  /** The picked element's ref in a Chromium tab's observe store (what `browser observe` calls it). */
+  element_ref?: string;
 };
 export type DesignFeedbackDelivery = { pngPath: string; prompt: string; bytesWritten: number };
 export type DesignFeedbackTarget = { sessionId: string; label: string; workspaceId: string };

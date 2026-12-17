@@ -701,13 +701,16 @@ pub const PICKER_ARM_SCRIPT: &str = r#"(() => {
   const onOut = (event) => {
     if (outlined.el === event.target) restore();
   };
-  const state = { armed: true, token: __FERRYX_PICK_TOKEN__, pick: null };
+  // `target` keeps the picked element for the Chromium engine's ref lookup (observe.js
+  // `pickRef`), which runs in this same world.
+  const state = { armed: true, token: __FERRYX_PICK_TOKEN__, pick: null, target: null };
   const onClick = (event) => {
     if (event.isTrusted !== true) return;
     event.preventDefault();
     event.stopPropagation();
     const target = event.target;
     const rect = target.getBoundingClientRect();
+    state.target = target;
     state.pick = JSON.stringify({
       outerHTML: target.outerHTML,
       css: getComputedStyle(target).cssText,
@@ -730,6 +733,7 @@ pub const PICKER_ARM_SCRIPT: &str = r#"(() => {
     detach();
     state.armed = false;
     state.pick = null;
+    state.target = null;
   };
   document.addEventListener('mouseover', onOver, true);
   document.addEventListener('mouseout', onOut, true);

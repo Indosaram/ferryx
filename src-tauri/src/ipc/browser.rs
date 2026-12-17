@@ -2248,15 +2248,49 @@ fn cef_event_sink<R: tauri::Runtime>(
                 crate::ipc::browser_vault::handle_form_submitted(&app, &manager, &tab, &payload);
                 return;
             }
+            // A pane shortcut pressed while the page had keyboard focus: the same event the
+            // other native key sources emit, so the pane's tools answer it as from Ferryx.
+            Event::Accelerator { tab, chord } => {
+                if let Some(action) = cef_engine::accelerator_action(chord) {
+                    let _ = app.emit(
+                        crate::browser::BROWSER_SHORTCUT_REQUESTED_EVENT,
+                        crate::browser::BrowserShortcutRequestedPayload {
+                            browser_id: tab,
+                            action: action.to_string(),
+                        },
+                    );
+                }
+                return;
+            }
             Event::DevtoolsEvent {
                 tab,
                 method,
                 params,
                 ..
             } if method == "Runtime.bindingCalled" => {
-                let kind = serde_json::from_str(&params)
-                    .ok()
-                    .and_then(|params| crate::browser::codec_fallback::parse_binding_call(&params));
+                let params: Option<serde_json::Value> = serde_json::from_str(&params).ok();
+                // The element picker's call from Ferryx's isolated world: one armed pick, one
+                // event, exactly as the system webview's trusted bridge reports it.
+                if let Some(token) = params
+                    .as_ref()
+                    .and_then(crate::browser::agent::cef_backend::picked_token)
+                {
+                    if manager.consume_pick_token(&tab, token) {
+                        let _ = app.emit(
+                            BROWSER_ELEMENT_PICKED_EVENT,
+                            BrowserElementPickedPayload { browser_id: tab },
+                        );
+                    } else {
+                        tracing::warn!(
+                            browser_id = %tab,
+                            "an element pick without an armed token was ignored"
+                        );
+                    }
+                    return;
+                }
+                let kind = params
+                    .as_ref()
+                    .and_then(crate::browser::codec_fallback::parse_binding_call);
                 if let Some(kind) = kind {
                     let _ = app.emit(
                         crate::browser::codec_fallback::BROWSER_MEDIA_UNSUPPORTED_EVENT,
@@ -2658,6 +2692,18 @@ pub async fn cmd_browser_inject_element_picker<R: tauri::Runtime>(
     manager: State<'_, Arc<BrowserManager>>,
     browser_id: String,
 ) -> Result<(), IpcError> {
+    // A Chromium tab arms the picker through the engine's DevTools (see `cef_backend`).
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if crate::browser::agent::page::is_engine_tab(&browser_id) {
+        let token = manager.arm_pick_token(&browser_id);
+        if let Err(error) =
+            crate::browser::agent::cef_backend::arm_element_pick(&browser_id, &token).await
+        {
+            manager.clear_pick_tokens(&browser_id);
+            return Err(error.into());
+        }
+        return Ok(());
+    }
     let webview = browser_webview(&app, manager.inner(), &browser_id)?;
     let token = manager.arm_pick_token(&browser_id);
     if let Err(error) = crate::browser::bridge::eval_in_world(
@@ -2679,6 +2725,11 @@ pub async fn cmd_browser_remove_element_picker<R: tauri::Runtime>(
     browser_id: String,
 ) -> Result<(), IpcError> {
     manager.clear_pick_tokens(&browser_id);
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if crate::browser::agent::page::is_engine_tab(&browser_id) {
+        crate::browser::agent::cef_backend::disarm_element_pick(&browser_id).await?;
+        return Ok(());
+    }
     let webview = browser_webview(&app, manager.inner(), &browser_id)?;
     crate::browser::bridge::eval_in_world(
         webview,
@@ -2686,6 +2737,33 @@ pub async fn cmd_browser_remove_element_picker<R: tauri::Runtime>(
     )
     .await?;
     Ok(())
+}
+
+/// [`cmd_browser_finish_element_pick`] for a Chromium tab: the pick and the picked element's
+/// ref come from the agent's isolated world, the capture from the engine.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn finish_engine_element_pick(
+    browser_id: &str,
+    png_base64: Option<&str>,
+) -> Result<crate::remote::design_mode::DesignModeSnapshot, IpcError> {
+    use crate::browser::agent::cef_backend;
+    let (raw, element_ref) = cef_backend::read_element_pick(browser_id).await?;
+    let json = Some(crate::browser::picker::unwrap_eval_json(raw.as_str()))
+        .filter(|value| !value.trim().is_empty() && value != "null" && value != "undefined")
+        .ok_or_else(|| IpcError::new(IpcErrorCode::ParseError, "element pick is empty"))?;
+    if let Err(error) = cef_backend::disarm_element_pick(browser_id).await {
+        tracing::warn!(%error, %browser_id, "could not disarm the element picker");
+    }
+    let png = match png_base64.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(encoded) => base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|e| IpcError::new(IpcErrorCode::ParseError, e.to_string()))?,
+        None => cef_backend::capture(browser_id).await?.bytes,
+    };
+    let mut snapshot = crate::browser::picker::element_pick_report(&json, &png)
+        .map_err(|e| IpcError::new(IpcErrorCode::ParseError, e))?;
+    snapshot.element_ref = Some(element_ref);
+    Ok(snapshot)
 }
 
 fn browser_webview<R: tauri::Runtime>(
@@ -2715,6 +2793,11 @@ pub async fn cmd_browser_finish_element_pick<R: tauri::Runtime>(
 ) -> Result<crate::remote::design_mode::DesignModeSnapshot, IpcError> {
     let state = manager.get_state(&browser_id)?;
     require_consumed_pick(manager.inner(), &browser_id)?;
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if crate::browser::agent::page::is_engine_tab(&browser_id) {
+        let snapshot = finish_engine_element_pick(&browser_id, png_base64.as_deref()).await?;
+        return Ok(stage_element_pick(snapshot, browser_id));
+    }
     let webview = browser_webview(&app, manager.inner(), &browser_id)?;
     let raw = crate::browser::bridge::eval_in_world(
         webview.clone(),
@@ -2750,15 +2833,23 @@ pub async fn cmd_browser_finish_element_pick<R: tauri::Runtime>(
             .bytes
         }
     };
-    let mut snapshot = crate::browser::picker::element_pick_report(&json, &png)
+    let snapshot = crate::browser::picker::element_pick_report(&json, &png)
         .map_err(|e| IpcError::new(IpcErrorCode::ParseError, e))?;
+    Ok(stage_element_pick(snapshot, browser_id))
+}
+
+/// Stamps a finished pick with its tab and time and stages it for design feedback.
+fn stage_element_pick(
+    mut snapshot: crate::remote::design_mode::DesignModeSnapshot,
+    browser_id: String,
+) -> crate::remote::design_mode::DesignModeSnapshot {
     snapshot.session_id = browser_id;
     snapshot.timestamp_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     crate::remote::design_mode::shared_staging_store().stage(snapshot.clone());
-    Ok(snapshot)
+    snapshot
 }
 
 #[cfg(test)]
@@ -4452,16 +4543,19 @@ pub fn focus_browser_session<R: tauri::Runtime>(
     browser_id: &str,
     address: bool,
 ) -> Result<(), IpcError> {
-    set_browser_session_visible(app, manager, browser_id, true)?;
     tracing::info!(%browser_id, address, "browser focus request");
-    present_browser_session_window(app, manager, browser_id)?;
     // A Chromium-engine tab has no Tauri webview: its engine focuses the page or Chrome's own
-    // address bar.
+    // address bar. Its window is not shown from here: its pane shows it only while no Ferryx
+    // modal, overlay or drag masks it, and a window forced visible would paint over those. The
+    // engine keeps a focus for a hidden window until the pane shows it.
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if crate::browser::cef_engine::is_cef_tab(browser_id) {
+        present_browser_session_window(app, manager, browser_id)?;
         crate::browser::cef_engine::focus(browser_id, address)?;
         return Ok(());
     }
+    set_browser_session_visible(app, manager, browser_id, true)?;
+    present_browser_session_window(app, manager, browser_id)?;
     let state = manager.get_state(browser_id)?;
     let webview = app
         .get_webview(&state.webview_label)

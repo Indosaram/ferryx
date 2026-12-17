@@ -187,6 +187,23 @@ pub fn cmd_browser_snapshot_capability(
 ) -> BrowserSnapshotCapability {
     let source = service.snapshot_source();
     let supported = service.is_snapshot_supported();
+    // A Chromium tab captures and picks through its engine's DevTools: the picker runs in
+    // Ferryx's isolated world and reports through a binding only that world has, which needs an
+    // engine that forwards binding calls.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if let Some(id) = browser_id
+        .as_deref()
+        .filter(|id| crate::browser::cef_engine::is_cef_tab(id))
+    {
+        return BrowserSnapshotCapability {
+            supported,
+            formats: source.supported_formats(),
+            pick: crate::browser::cef_engine::tab_engine_supports(
+                id,
+                ferryx_browser_engine_protocol::FEATURE_CDP_EVENTS,
+            ),
+        };
+    }
     let bridge = browser_id
         .as_deref()
         .and_then(|id| manager.get_state(id).ok())
