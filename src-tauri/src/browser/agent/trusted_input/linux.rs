@@ -153,10 +153,7 @@ pub fn window_point(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use dispatch_impl::dispatch;
-
-#[cfg(target_os = "linux")]
-mod dispatch_impl {
+pub(crate) mod dispatch_impl {
     use gtk::glib::{
         self,
         translate::{ToGlibPtr, ToGlibPtrMut},
