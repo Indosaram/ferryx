@@ -262,7 +262,7 @@ impl KeeperRetirement for HoldOne {
     fn stop(&self) -> Result<(), String> {
         self.job.stop()
     }
-    fn wait_gone(&self, pid: u32) -> bool {
+    fn wait_gone(&self, pid: u32) -> std::io::Result<bool> {
         self.job.wait_gone(pid)
     }
     fn remove_generations(&self) -> Result<Vec<String>, String> {
@@ -292,9 +292,9 @@ impl KeeperRetirement for LateWait {
     fn stop(&self) -> Result<(), String> {
         self.job.stop()
     }
-    fn wait_gone(&self, pid: u32) -> bool {
+    fn wait_gone(&self, pid: u32) -> std::io::Result<bool> {
         if self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-            return false;
+            return Ok(false);
         }
         self.job.wait_gone(pid)
     }

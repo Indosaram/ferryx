@@ -92,6 +92,10 @@ pub enum KeeperDiscovery {
     Gone(StartupDiscovery),
 }
 
+/// What the keeper's launchd job reports: `None` with no job to ask, `Some(Err)` when it cannot
+/// say, `Some(Ok(None))` when the job runs no process.
+pub type JobPidAnswer = Option<Result<Option<u32>, String>>;
+
 /// Discovers the keeper's sessions through `views` and reconciles them into the durable table.
 ///
 /// A discovery failure is returned rather than flattened into an empty answer: "no sessions" and
@@ -104,7 +108,7 @@ pub fn discover(
     store: &OwnershipStore,
     socket: &Path,
     views: impl FnOnce() -> Result<Vec<KeeperSessionView>, KeeperSessionError>,
-    job_pid: impl FnOnce() -> Option<Result<Option<u32>, String>>,
+    job_pid: impl FnOnce() -> JobPidAnswer,
 ) -> Result<KeeperDiscovery, KeeperStartupError> {
     let failed = |detail: String| {
         tracing::warn!(
@@ -568,7 +572,7 @@ mod tests {
         store.record(keeper_record("a", "ferryx::a")).unwrap();
         let socket = dir.path().join("keeper.sock");
         drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-        let job_answers: [fn() -> Option<Result<Option<u32>, String>>; 3] = [
+        let job_answers: [fn() -> JobPidAnswer; 3] = [
             || Some(Ok(Some(77))),
             || Some(Err("launchctl print failed".into())),
             || None,
