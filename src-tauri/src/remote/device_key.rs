@@ -67,10 +67,7 @@ fn normalize_raw_id(raw: &str) -> Option<String> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn linux_container(
-    env: &dyn Fn(&str) -> Option<String>,
-    exists: &dyn Fn(&str) -> bool,
-) -> bool {
+fn linux_container(env: &dyn Fn(&str) -> Option<String>, exists: &dyn Fn(&str) -> bool) -> bool {
     exists("/.dockerenv")
         || exists("/run/.containerenv")
         || env("container").is_some_and(|value| !value.is_empty())
@@ -81,7 +78,10 @@ fn parse_ioreg_platform_uuid(text: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let rest = line.trim().strip_prefix("\"IOPlatformUUID\"")?;
         let value = rest.trim_start().strip_prefix('=')?.trim();
-        value.strip_prefix('"')?.strip_suffix('"').map(str::to_string)
+        value
+            .strip_prefix('"')?
+            .strip_suffix('"')
+            .map(str::to_string)
     })
 }
 
@@ -94,7 +94,9 @@ fn os_user() -> Option<String> {
 
 #[cfg(windows)]
 fn os_user() -> Option<String> {
-    std::env::var("USERNAME").ok().map(|name| name.trim().to_lowercase())
+    std::env::var("USERNAME")
+        .ok()
+        .map(|name| name.trim().to_lowercase())
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -108,7 +110,10 @@ mod platform {
         ["/etc/machine-id", "/var/lib/dbus/machine-id"]
             .iter()
             .find_map(|path| {
-                std::fs::read_to_string(path).ok().as_deref().and_then(super::normalize_raw_id)
+                std::fs::read_to_string(path)
+                    .ok()
+                    .as_deref()
+                    .and_then(super::normalize_raw_id)
             })
     }
 
@@ -143,7 +148,11 @@ mod platform {
     };
 
     pub(super) fn raw_machine_id() -> Option<String> {
-        let wide = |text: &str| text.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let wide = |text: &str| {
+            text.encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>()
+        };
         let subkey = wide(r"SOFTWARE\Microsoft\Cryptography");
         let value = wide("MachineGuid");
         let mut buffer = [0u16; 128];
@@ -216,7 +225,10 @@ mod tests {
     }
 
     fn is_lower_hex_64(key: &str) -> bool {
-        key.len() == 64 && key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        key.len() == 64
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     }
 
     #[test]
@@ -242,8 +254,14 @@ mod tests {
     #[test]
     fn device_key_is_stable_and_normalizes_origin_and_id() {
         let first = key_with(&no_env, false, Some("abc123"), Some("501"));
-        assert_eq!(first.as_deref(), Some(derive(ORIGIN, "abc123", "501").as_str()));
-        assert_eq!(first, key_with(&no_env, false, Some(" ABC123\n"), Some("501")));
+        assert_eq!(
+            first.as_deref(),
+            Some(derive(ORIGIN, "abc123", "501").as_str())
+        );
+        assert_eq!(
+            first,
+            key_with(&no_env, false, Some(" ABC123\n"), Some("501"))
+        );
         let slash = device_key_from(
             "https://relay.example.com/",
             &Sources {
@@ -297,7 +315,11 @@ mod tests {
             "00000000000000000000000000000000",
             "00000000-0000-0000-0000-000000000000",
         ] {
-            assert_eq!(key_with(&no_env, false, Some(raw), Some("501")), None, "{raw:?}");
+            assert_eq!(
+                key_with(&no_env, false, Some(raw), Some("501")),
+                None,
+                "{raw:?}"
+            );
         }
         assert_eq!(key_with(&no_env, false, None, Some("501")), None);
     }
@@ -316,8 +338,10 @@ mod tests {
         assert!(!linux_container(&no_env, &none));
         assert!(linux_container(&env_set, &none));
         assert!(!linux_container(&env_empty, &none));
-        assert!(linux_container(&no_env, &|path| path == "/.dockerenv"));
-        assert!(linux_container(&no_env, &|path| path == "/run/.containerenv"));
+        let dockerenv = |path: &str| path == "/.dockerenv";
+        let containerenv = |path: &str| path == "/run/.containerenv";
+        assert!(linux_container(&no_env, &dockerenv));
+        assert!(linux_container(&no_env, &containerenv));
     }
 
     #[test]
@@ -327,6 +351,7 @@ mod tests {
             parse_ioreg_platform_uuid(text).as_deref(),
             Some("1A2B3C4D-0000-4000-8000-ABCDEF012345")
         );
-        assert_eq!(parse_ioreg_platform_uuid("\"IOPlatformSerialNumber\" = \"X\""), None);
+        let serial_only = "\"IOPlatformSerialNumber\" = \"X\"";
+        assert_eq!(parse_ioreg_platform_uuid(serial_only), None);
     }
 }
