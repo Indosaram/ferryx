@@ -1230,21 +1230,97 @@ fn bare_staged_executable_is_classified_as_path_based_tcc_identity() {
     let bare = Path::new(
         "/Users/u/Library/Application Support/Ferryx/daemon-runtime/2026.1216.1-deadbeef/ferryx",
     );
+    let bare_id = macos_tcc_identity_for_staged_executable(bare);
     assert_eq!(
-        macos_tcc_identity_for_staged_executable(bare),
+        bare_id,
         MacosTccIdentity::PathBased {
             executable: bare.to_path_buf(),
         }
     );
+    assert_eq!(bare_id.report_label(), "path-based");
+    assert!(bare_id.warning().is_some());
+
     let bundled = Path::new(
         "/Users/u/Library/Application Support/Ferryx/daemon-runtime/2026.1216.1-deadbeef/Ferryx Daemon.app/Contents/MacOS/ferryx",
     );
+    let bundled_id = macos_tcc_identity_for_staged_executable(bundled);
     assert_eq!(
-        macos_tcc_identity_for_staged_executable(bundled),
+        bundled_id,
         MacosTccIdentity::Bundle {
             bundle_id: MACOS_DAEMON_BUNDLE_ID,
         }
     );
+    assert_eq!(
+        bundled_id.report_label(),
+        format!("bundle:{MACOS_DAEMON_BUNDLE_ID}")
+    );
+    assert_eq!(bundled_id.warning(), None);
+}
+
+#[test]
+fn single_tcc_classifier_handles_source_prediction_and_generation_lookup() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // Adjacent Ferryx Daemon.app -> Bundle prediction through the single classifier.
+    let bundled_bin = temp.path().join("bundled-bin");
+    let bundled_cli = bundled_bin.join("ferryx-cli");
+    write_exe(&bundled_cli, b"cli");
+    let adjacent_bundle = bundled_bin.join(HELPER_BUNDLE_NAME);
+    write_exe(
+        &adjacent_bundle
+            .join("Contents/MacOS")
+            .join(HELPER_EXECUTABLE),
+        b"daemon",
+    );
+    fs::write(adjacent_bundle.join("Contents/Info.plist"), b"plist").unwrap();
+    assert_eq!(
+        macos_tcc_identity_for_source_executable(&bundled_cli).unwrap(),
+        MacosTccIdentity::Bundle {
+            bundle_id: MACOS_DAEMON_BUNDLE_ID,
+        }
+    );
+
+    // Bare CLI without adjacent bundle -> PathBased prediction through the same classifier.
+    let bare_bin = temp.path().join("bare-bin");
+    let bare_cli = bare_bin.join("ferryx-cli");
+    write_exe(&bare_cli, b"cli");
+    assert_eq!(
+        macos_tcc_identity_for_source_executable(&bare_cli).unwrap(),
+        MacosTccIdentity::PathBased {
+            executable: bare_cli.clone(),
+        }
+    );
+
+    // Generation lookup resolves bundled vs bare staged executables and rejects traversal keys.
+    let root = temp.path().join("daemon-runtime");
+    let bare_gen_exe = root.join("2026.1201.1-11111111").join(DAEMON_FILE_NAME);
+    write_exe(&bare_gen_exe, b"bare staged");
+    let bundle_gen_exe = root
+        .join("2026.1216.1-22222222")
+        .join(HELPER_BUNDLE_NAME)
+        .join("Contents/MacOS")
+        .join(HELPER_EXECUTABLE);
+    write_exe(&bundle_gen_exe, b"bundle staged");
+
+    let resolved_bare = staged_executable_for_generation(&root, "2026.1201.1-11111111").unwrap();
+    assert_eq!(resolved_bare, bare_gen_exe);
+    assert_eq!(
+        macos_tcc_identity_for_staged_executable(&resolved_bare),
+        MacosTccIdentity::PathBased {
+            executable: bare_gen_exe,
+        }
+    );
+    let resolved_bundle = staged_executable_for_generation(&root, "2026.1216.1-22222222").unwrap();
+    assert_eq!(resolved_bundle, bundle_gen_exe);
+    assert_eq!(
+        macos_tcc_identity_for_staged_executable(&resolved_bundle),
+        MacosTccIdentity::Bundle {
+            bundle_id: MACOS_DAEMON_BUNDLE_ID,
+        }
+    );
+    assert_eq!(staged_executable_for_generation(&root, "../escape"), None);
+    assert_eq!(staged_executable_for_generation(&root, "a/b"), None);
+    assert_eq!(staged_executable_for_generation(&root, ""), None);
 }
 
 #[test]

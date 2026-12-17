@@ -254,6 +254,27 @@ pub enum MacosTccIdentity {
     PathBased { executable: PathBuf },
 }
 
+impl MacosTccIdentity {
+    /// Label reported in `ServiceReport::tcc_identity` (`bundle:<id>` or `path-based`).
+    pub fn report_label(&self) -> String {
+        match self {
+            Self::Bundle { bundle_id } => format!("bundle:{bundle_id}"),
+            Self::PathBased { .. } => "path-based".to_string(),
+        }
+    }
+
+    /// Warning emitted when macOS TCC falls back to a path-based executable.
+    pub fn warning(&self) -> Option<String> {
+        match self {
+            Self::Bundle { .. } => None,
+            Self::PathBased { .. } => Some(format!(
+                "staged as a bare executable without {HELPER_BUNDLE_NAME}; \
+                 macOS TCC identity is path-based and will reset on upgrades"
+            )),
+        }
+    }
+}
+
 /// Classifies the macOS TCC identity of a staged daemon executable path.
 pub fn macos_tcc_identity_for_staged_executable(executable: &Path) -> MacosTccIdentity {
     if inside_app_bundle(executable) {
@@ -265,6 +286,50 @@ pub fn macos_tcc_identity_for_staged_executable(executable: &Path) -> MacosTccId
             executable: executable.to_path_buf(),
         }
     }
+}
+
+/// Predicts the macOS TCC identity that staging `source_exe` would produce, routing through
+/// [`macos_tcc_identity_for_staged_executable`] so live and predicted reports share one classifier.
+pub fn macos_tcc_identity_for_source_executable(
+    source_exe: &Path,
+) -> Result<MacosTccIdentity, RuntimeStageError> {
+    let source = source_for_target(source_exe, true)?;
+    Ok(macos_tcc_identity_for_staged_executable(
+        source.hashed_executable(),
+    ))
+}
+
+/// Resolves the staged daemon executable inside `<root>/<generation_key>`.
+///
+/// Rejects keys that are not a single normal path component so metadata read from `control.sock`
+/// or `owner.json` cannot escape `root`. Checks the macOS helper bundle before a bare executable.
+pub fn staged_executable_for_generation(root: &Path, generation_key: &str) -> Option<PathBuf> {
+    let mut components = Path::new(generation_key).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => return None,
+    }
+    let generation_dir = root.join(generation_key);
+    let bundle = generation_dir
+        .join(HELPER_BUNDLE_NAME)
+        .join("Contents")
+        .join("MacOS")
+        .join(HELPER_EXECUTABLE);
+    if bundle.is_file() {
+        return Some(bundle);
+    }
+    let bare = generation_dir.join(DAEMON_FILE_NAME);
+    if bare.is_file() {
+        return Some(bare);
+    }
+    #[cfg(windows)]
+    {
+        let legacy = generation_dir.join(LEGACY_WINDOWS_DAEMON_FILE_NAME);
+        if legacy.is_file() {
+            return Some(legacy);
+        }
+    }
+    None
 }
 
 /// Whether `executable` sits at `<X>.app/Contents/MacOS/<name>`.
@@ -289,10 +354,12 @@ pub fn stage_runtime(root: &Path, source_exe: &Path) -> Result<StagedRuntime, Ru
     let staged =
         stage_from_with_signer(root, &source, env!("CARGO_PKG_VERSION"), Some(source_exe))?;
     #[cfg(target_os = "macos")]
-    if !source.is_bundle() {
+    if let MacosTccIdentity::PathBased { executable } =
+        macos_tcc_identity_for_staged_executable(&staged.executable)
+    {
         tracing::warn!(
             source = %source_exe.display(),
-            staged = %staged.executable.display(),
+            staged = %executable.display(),
             "macOS daemon staged as a bare executable without {HELPER_BUNDLE_NAME}; \
              TCC identity is path-based and will reset on upgrades. \
              Reinstall ferryx-cli from a darwin .tar.gz bundle to use {MACOS_DAEMON_BUNDLE_ID}."
@@ -1140,6 +1207,21 @@ fn normalized(path: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn macos_process_executable(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    // PROC_PIDPATHINFO_MAXSIZE (4 * MAXPATHLEN).
+    let mut buffer = vec![0u8; 4 * 1024];
+    let capacity = u32::try_from(buffer.len()).ok()?;
+    // SAFETY: the buffer is writable for its full length, which is passed as the size.
+    let len = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), capacity) };
+    let len = usize::try_from(len).ok().filter(|len| *len > 0)?;
+    buffer.truncate(len);
+    Some(PathBuf::from(std::ffi::OsString::from_vec(buffer)))
+}
+
+#[cfg(target_os = "macos")]
 fn running_process_executables() -> io::Result<Vec<PathBuf>> {
     // SAFETY: a null buffer with size 0 asks libproc only for the current process count.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
@@ -1157,18 +1239,9 @@ fn running_process_executables() -> io::Result<Vec<PathBuf>> {
     pids.truncate(listed as usize);
     let mut executables = Vec::new();
     for pid in pids {
-        // PROC_PIDPATHINFO_MAXSIZE (4 * MAXPATHLEN).
-        let mut buffer = vec![0u8; 4 * 1024];
-        // SAFETY: the buffer is writable for its full length, which is passed as the size.
-        let len =
-            unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
         // Exited since listing, or another user's process (which cannot run from our data dir).
-        if len <= 0 {
-            continue;
-        }
-        buffer.truncate(len as usize);
-        if let Ok(path) = String::from_utf8(buffer) {
-            executables.push(PathBuf::from(path));
+        if let Some(path) = u32::try_from(pid).ok().and_then(macos_process_executable) {
+            executables.push(path);
         }
     }
     Ok(executables)

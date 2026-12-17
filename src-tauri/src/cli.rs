@@ -4276,32 +4276,142 @@ fn wait_for_answering_daemon(
     })
 }
 
-#[cfg(target_os = "macos")]
-fn macos_service_tcc_report() -> (Option<String>, Option<String>) {
-    let Ok(exe) = std::env::current_exe() else {
-        return (None, None);
+#[cfg(any(target_os = "macos", test))]
+async fn running_daemon_generation_key_from_control(
+    runtime_dir: &std::path::Path,
+    answering_pid: u32,
+) -> Option<String> {
+    use crate::daemon::control::{self, ControlConnection, ControlReply, ControlRequest};
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        match control::connect(runtime_dir).await {
+            Ok(ControlConnection::Connected(mut client)) => {
+                match client.call(&ControlRequest::Hello).await {
+                    Ok(ControlReply::Hello(hello)) if hello.pid == answering_pid => {
+                        hello.generation_key.filter(|key| !key.is_empty())
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn running_daemon_generation_key_from_owner(
+    runtime_dir: &std::path::Path,
+    answering_pid: u32,
+) -> Option<String> {
+    let owner_path = runtime_dir.join(crate::daemon::owner_admission::OWNER_FILE);
+    let record: crate::daemon::owner_admission::OwnerRecord =
+        crate::daemon::owner_admission::read_record(&owner_path)
+            .ok()
+            .flatten()?;
+    (record.pid == answering_pid && !record.generation_key.is_empty())
+        .then_some(record.generation_key)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_running_daemon_executable_at<F>(
+    runtime: &tokio::runtime::Runtime,
+    runtime_dir: &std::path::Path,
+    runtime_root: Option<&std::path::Path>,
+    answering_pid: u32,
+    fallback_process_exe: F,
+) -> Option<std::path::PathBuf>
+where
+    F: FnOnce(u32) -> Option<std::path::PathBuf>,
+{
+    let control_key = runtime.block_on(running_daemon_generation_key_from_control(
+        runtime_dir,
+        answering_pid,
+    ));
+    if let Some(exe) = runtime_root
+        .zip(control_key.as_deref())
+        .and_then(|(root, key)| {
+            crate::daemon::runtime_stage::staged_executable_for_generation(root, key)
+        })
+    {
+        return Some(exe);
+    }
+    let owner_key = running_daemon_generation_key_from_owner(runtime_dir, answering_pid);
+    if let Some(exe) = runtime_root
+        .zip(
+            owner_key
+                .as_deref()
+                .filter(|key| control_key.as_deref() != Some(*key)),
+        )
+        .and_then(|(root, key)| {
+            crate::daemon::runtime_stage::staged_executable_for_generation(root, key)
+        })
+    {
+        return Some(exe);
+    }
+    fallback_process_exe(answering_pid)
+}
+
+/// Classifies the macOS TCC identity for `service install` / `service status`.
+///
+/// When a daemon answered (`answering_pid` is `Some`), classifies the running daemon's own
+/// executable path from `resolve_running_executable` rather than the invoking CLI's `current_exe`,
+/// so an older path-based daemon is not misreported as bundle-based after installing a newer CLI
+/// tarball. When no daemon answered (`answering_pid` is `None`), predicts the identity that staging
+/// `current_exe` would produce. Both paths route through the single classifier in
+/// `crate::daemon::runtime_stage::macos_tcc_identity_for_staged_executable`.
+#[cfg(any(target_os = "macos", test))]
+fn macos_service_tcc_report_with<F>(
+    answering_pid: Option<u32>,
+    resolve_running_executable: F,
+    current_exe: Option<&std::path::Path>,
+) -> (Option<String>, Option<String>)
+where
+    F: FnOnce(u32) -> Option<std::path::PathBuf>,
+{
+    let identity = match answering_pid {
+        Some(pid) => resolve_running_executable(pid).map(|exe| {
+            crate::daemon::runtime_stage::macos_tcc_identity_for_staged_executable(&exe)
+        }),
+        None => current_exe.and_then(|exe| {
+            crate::daemon::runtime_stage::macos_tcc_identity_for_source_executable(exe).ok()
+        }),
     };
-    match crate::daemon::runtime_stage::platform_source(&exe) {
-        Ok(source) if source.is_bundle() => (
-            Some(format!(
-                "bundle:{}",
-                crate::daemon::runtime_stage::MACOS_DAEMON_BUNDLE_ID
-            )),
-            None,
-        ),
-        Ok(_) => (
-            Some("path-based".to_string()),
-            Some(format!(
-                "staged as a bare executable without {}; macOS TCC identity is path-based and will reset on upgrades",
-                crate::daemon::runtime_stage::HELPER_BUNDLE_NAME
-            )),
-        ),
-        Err(_) => (None, None),
+    match identity {
+        Some(identity) => (Some(identity.report_label()), identity.warning()),
+        None => (None, None),
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_service_tcc_report(
+    runtime: &tokio::runtime::Runtime,
+    answering_pid: Option<u32>,
+) -> (Option<String>, Option<String>) {
+    let runtime_dir = crate::daemon::server::get_runtime_dir();
+    let runtime_root = crate::daemon::server::daemon_runtime_root();
+    let current_exe = std::env::current_exe().ok();
+    macos_service_tcc_report_with(
+        answering_pid,
+        |pid| {
+            resolve_running_daemon_executable_at(
+                runtime,
+                &runtime_dir,
+                runtime_root.as_deref(),
+                pid,
+                crate::daemon::runtime_stage::macos_process_executable,
+            )
+        },
+        current_exe.as_deref(),
+    )
+}
+
 #[cfg(not(target_os = "macos"))]
-fn macos_service_tcc_report() -> (Option<String>, Option<String>) {
+fn macos_service_tcc_report(
+    _runtime: &tokio::runtime::Runtime,
+    _answering_pid: Option<u32>,
+) -> (Option<String>, Option<String>) {
     (None, None)
 }
 
@@ -4355,10 +4465,6 @@ pub fn install_service(runtime: &tokio::runtime::Runtime) -> ServiceReport {
         // only when no daemon owns the endpoint and registers it for login.
         match crate::daemon::supervisor::ensure_if_absent() {
             Ok(started) if crate::daemon::supervisor::installed() => {
-                let (tcc_identity, tcc_warning) = macos_service_tcc_report();
-                if let Some(warning) = &tcc_warning {
-                    eprintln!("warning: {warning}");
-                }
                 // `ensure_if_absent` returns as soon as `owner.json` + `daemon.lock` are
                 // published, which can precede `daemon.sock` bind by a few milliseconds.
                 let pid = if started {
@@ -4366,6 +4472,10 @@ pub fn install_service(runtime: &tokio::runtime::Runtime) -> ServiceReport {
                 } else {
                     answering_daemon_pid(runtime)
                 };
+                let (tcc_identity, tcc_warning) = macos_service_tcc_report(runtime, pid);
+                if let Some(warning) = &tcc_warning {
+                    eprintln!("warning: {warning}");
+                }
                 return ServiceReport {
                     supervised: true,
                     backend: native_service_backend(),
@@ -4390,8 +4500,8 @@ pub fn service_status(runtime: &tokio::runtime::Runtime) -> ServiceReport {
     let supported = crate::daemon::supervisor::supported();
     let unit = supported && crate::daemon::supervisor::installed();
     let pid = answering_daemon_pid(runtime);
-    let (tcc_identity, tcc_warning) = if unit {
-        macos_service_tcc_report()
+    let (tcc_identity, tcc_warning) = if unit || pid.is_some() {
+        macos_service_tcc_report(runtime, pid)
     } else {
         (None, None)
     };
@@ -7098,6 +7208,244 @@ mod tests {
         let rendered_fallback = render_service_report(&fallback);
         assert!(rendered_fallback.contains("tccIdentity=path-based"));
         assert!(rendered_fallback.contains("path-based"));
+    }
+
+    #[test]
+    fn macos_service_tcc_report_prefers_running_daemon_over_invoking_cli() {
+        use crate::daemon::runtime_stage::{
+            macos_tcc_identity_for_staged_executable, DAEMON_FILE_NAME, HELPER_BUNDLE_NAME,
+            HELPER_EXECUTABLE, MACOS_DAEMON_BUNDLE_ID,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+
+        // New CLI tarball layout: bare ferryx-cli sitting beside a valid Ferryx Daemon.app.
+        let new_cli_dir = temp.path().join("new-cli-bin");
+        std::fs::create_dir_all(
+            new_cli_dir
+                .join(HELPER_BUNDLE_NAME)
+                .join("Contents")
+                .join("MacOS"),
+        )
+        .expect("bundle dirs");
+        let new_cli = new_cli_dir.join("ferryx-cli");
+        std::fs::write(&new_cli, b"new cli").expect("write new cli");
+        std::fs::write(
+            new_cli_dir
+                .join(HELPER_BUNDLE_NAME)
+                .join("Contents")
+                .join("MacOS")
+                .join(HELPER_EXECUTABLE),
+            b"bundle daemon",
+        )
+        .expect("write bundle exe");
+        std::fs::write(
+            new_cli_dir
+                .join(HELPER_BUNDLE_NAME)
+                .join("Contents")
+                .join("Info.plist"),
+            b"plist",
+        )
+        .expect("write info plist");
+
+        // Older bare CLI layout without an adjacent Ferryx Daemon.app.
+        let bare_cli_dir = temp.path().join("bare-cli-bin");
+        std::fs::create_dir_all(&bare_cli_dir).expect("bare cli dir");
+        let bare_cli = bare_cli_dir.join("ferryx-cli");
+        std::fs::write(&bare_cli, b"bare cli").expect("write bare cli");
+
+        // Running daemon paths staged under daemon-runtime.
+        let old_bare_staged = temp
+            .path()
+            .join("daemon-runtime/2026.1201.1-deadbeef")
+            .join(DAEMON_FILE_NAME);
+        let new_bundled_staged = temp
+            .path()
+            .join("daemon-runtime/2026.1216.1-cafebabe")
+            .join(HELPER_BUNDLE_NAME)
+            .join("Contents/MacOS")
+            .join(HELPER_EXECUTABLE);
+
+        // P2 regression: running older bare daemon wins over the invoking CLI's adjacent bundle.
+        let (identity, warning) = macos_service_tcc_report_with(
+            Some(4242),
+            |pid| {
+                assert_eq!(pid, 4242);
+                Some(old_bare_staged.clone())
+            },
+            Some(&new_cli),
+        );
+        let expected_bare = macos_tcc_identity_for_staged_executable(&old_bare_staged);
+        assert_eq!(identity.as_deref(), Some("path-based"));
+        assert_eq!(identity, Some(expected_bare.report_label()));
+        assert_eq!(warning, expected_bare.warning());
+        assert!(warning.is_some());
+
+        // Reverse: running bundled daemon wins over a bare invoking CLI.
+        let (identity, warning) = macos_service_tcc_report_with(
+            Some(4343),
+            |pid| {
+                assert_eq!(pid, 4343);
+                Some(new_bundled_staged.clone())
+            },
+            Some(&bare_cli),
+        );
+        let expected_bundle = macos_tcc_identity_for_staged_executable(&new_bundled_staged);
+        let expected_bundle_label = format!("bundle:{MACOS_DAEMON_BUNDLE_ID}");
+        assert_eq!(identity.as_deref(), Some(expected_bundle_label.as_str()));
+        assert_eq!(identity, Some(expected_bundle.report_label()));
+        assert_eq!(warning, None);
+
+        // No answering daemon: predict from current_exe.
+        let (predicted_bundle, predicted_bundle_warning) = macos_service_tcc_report_with(
+            None,
+            |_| panic!("resolver must not run when no daemon answers"),
+            Some(&new_cli),
+        );
+        assert_eq!(
+            predicted_bundle.as_deref(),
+            Some(expected_bundle_label.as_str())
+        );
+        assert_eq!(predicted_bundle_warning, None);
+
+        let (predicted_bare, predicted_bare_warning) = macos_service_tcc_report_with(
+            None,
+            |_| panic!("resolver must not run when no daemon answers"),
+            Some(&bare_cli),
+        );
+        assert_eq!(predicted_bare.as_deref(), Some("path-based"));
+        assert!(predicted_bare_warning.is_some());
+
+        // Answering daemon whose executable path cannot be resolved must not falsely fall back to
+        // the invoking CLI's bundle prediction.
+        let (unknown_identity, unknown_warning) =
+            macos_service_tcc_report_with(Some(4444), |_| None, Some(&new_cli));
+        assert_eq!(unknown_identity, None);
+        assert_eq!(unknown_warning, None);
+    }
+
+    #[test]
+    fn resolve_running_daemon_executable_reads_control_and_owner_generation_metadata() {
+        use crate::daemon::owner_admission::{write_record_atomic, OwnerRecord, OWNER_FILE};
+        use crate::daemon::runtime_stage::{
+            DAEMON_FILE_NAME, HELPER_BUNDLE_NAME, HELPER_EXECUTABLE, MACOS_DAEMON_BUNDLE_ID,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtime_dir = temp.path().join("runtime");
+        let runtime_root = temp.path().join("daemon-runtime");
+        std::fs::create_dir_all(&runtime_dir).expect("runtime dir");
+
+        let bare_key = "2026.1201.1-aaaaaaaa";
+        let bare_gen_dir = runtime_root.join(bare_key);
+        std::fs::create_dir_all(&bare_gen_dir).expect("bare gen dir");
+        let bare_exe = bare_gen_dir.join(DAEMON_FILE_NAME);
+        std::fs::write(&bare_exe, b"bare staged").expect("write bare staged");
+
+        let bundle_key = "2026.1216.1-bbbbbbbb";
+        let bundle_exe = runtime_root
+            .join(bundle_key)
+            .join(HELPER_BUNDLE_NAME)
+            .join("Contents/MacOS")
+            .join(HELPER_EXECUTABLE);
+        std::fs::create_dir_all(bundle_exe.parent().expect("bundle macos dir"))
+            .expect("bundle gen dir");
+        std::fs::write(&bundle_exe, b"bundle staged").expect("write bundle staged");
+
+        write_record_atomic(
+            &runtime_dir.join(OWNER_FILE),
+            &OwnerRecord {
+                pid: 7777,
+                start_time: 100,
+                generation_key: bare_key.to_string(),
+                epoch: 1,
+                supervisor_pid: None,
+                supervisor_start_time: None,
+            },
+        )
+        .expect("write owner.json");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        // Without control.sock, owner.json matching the answering pid resolves the bare generation.
+        let from_owner = resolve_running_daemon_executable_at(
+            &runtime,
+            &runtime_dir,
+            Some(&runtime_root),
+            7777,
+            |_| None,
+        );
+        assert_eq!(from_owner, Some(bare_exe.clone()));
+
+        // A mismatched pid ignores owner.json and falls through to the process-path fallback.
+        let fallback_path = temp.path().join("fallback/ferryx");
+        let from_fallback = resolve_running_daemon_executable_at(
+            &runtime,
+            &runtime_dir,
+            Some(&runtime_root),
+            8888,
+            |pid| {
+                assert_eq!(pid, 8888);
+                Some(fallback_path.clone())
+            },
+        );
+        assert_eq!(from_fallback, Some(fallback_path));
+
+        // When control.sock answers Hello for the answering pid, its generation_key wins and feeds
+        // the shared TCC classifier.
+        #[cfg(unix)]
+        {
+            use crate::daemon::control::{
+                encode_reply, to_line, ControlReply, HelloReply, CONTROL_SOCKET_FILE,
+            };
+            use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+            let control_sock = runtime_dir.join(CONTROL_SOCKET_FILE);
+            let listener =
+                runtime.block_on(async { tokio::net::UnixListener::bind(&control_sock).unwrap() });
+            let reply_line = to_line(&encode_reply(&ControlReply::Hello(HelloReply {
+                daemon_version: "2026.1216.1".to_string(),
+                protocol_version: crate::daemon::protocol::DAEMON_PROTOCOL_VERSION,
+                pid: 7777,
+                start_time: 100,
+                generation_key: Some(bundle_key.to_string()),
+                epoch: 2,
+                ops: vec!["Hello".to_string()],
+            })));
+            let server_task = runtime.spawn(async move {
+                let (stream, _) = listener.accept().await.expect("accept control");
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = tokio::io::BufReader::new(read_half);
+                let mut req = String::new();
+                reader.read_line(&mut req).await.expect("read Hello");
+                write_half
+                    .write_all(reply_line.as_bytes())
+                    .await
+                    .expect("write Hello reply");
+                write_half.flush().await.expect("flush Hello reply");
+            });
+
+            let (identity, warning) = macos_service_tcc_report_with(
+                Some(7777),
+                |pid| {
+                    resolve_running_daemon_executable_at(
+                        &runtime,
+                        &runtime_dir,
+                        Some(&runtime_root),
+                        pid,
+                        |_| None,
+                    )
+                },
+                None,
+            );
+            runtime.block_on(server_task).expect("control server task");
+            let expected_bundle_label = format!("bundle:{MACOS_DAEMON_BUNDLE_ID}");
+            assert_eq!(identity.as_deref(), Some(expected_bundle_label.as_str()));
+            assert_eq!(warning, None);
+        }
     }
 
     /// A daemon serving `config_path` on a private test socket, and an existing-only client of it.
