@@ -128,7 +128,13 @@ describe("SupervisorChatSurface", () => {
       const chatOp: ChatOp = op;
       if (chatOp.op !== "sendTurn") return fake.run(op);
       fake.calls.push(chatOp);
-      return { ok: true, value: { status: "queued", requestId: chatOp.input.requestId ?? "", reason: "holder unreachable" } } as never;
+      const requestId = chatOp.input.requestId ?? "";
+      // A queued answer means the daemon already wrote the send to its outbox.
+      fake.state.outbox = [{ ...outboxEntry(requestId, "queued"), threadId: chatOp.threadId, prompt: chatOp.input.prompt }];
+      return {
+        ok: true,
+        value: { status: "queued", requestId, holderMachineId: "mach-holder", reason: "holder unreachable" },
+      } as never;
     };
     render(
       <SupervisorChatSurface client={createSupervisorChatClient({ ...fake, run })} variant="desktop" threadId="thr-a" queueMachineLabel="MacBook" />,
@@ -141,8 +147,15 @@ describe("SupervisorChatSurface", () => {
     expect(queued).toHaveTextContent("deploy tonight");
     expect(queued).toHaveTextContent("Queued, will be delivered automatically");
     expect(queued).toHaveTextContent("MacBook");
+    // The label names the machine holding the queue, never the unreachable holder.
+    expect(queued).not.toHaveTextContent("mach-holder");
     expect(queued.dataset.requestId).toBe(sends(fake)[0].input.requestId);
     expect(screen.queryByTestId("chat-send-error")).toBeNull();
+
+    // Delivered once the holder is back: the outbox drops it and no queued row is left behind.
+    fake.state.outbox = [];
+    await act(async () => fake.emit({ kind: "outboxChanged", machineId: "mach-fake", queued: 0, failed: 0 }));
+    await waitFor(() => expect(screen.queryByTestId("chat-queued-turn")).toBeNull());
   });
 
   it("retries a refused send with the same requestId", async () => {

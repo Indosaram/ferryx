@@ -55,7 +55,8 @@ type DeferredQueuedRow = {
   readonly requestId: string;
   readonly threadId: string;
   readonly prompt: string;
-  readonly machineId: string | null;
+  /** Outbox reads numbered above this started after the daemon queued the send. */
+  readonly outboxTicket: number;
 };
 
 const QUEUED_COPY = "Queued, will be delivered automatically";
@@ -180,6 +181,13 @@ export function SupervisorChatSurface({
     if (result.ok) {
       setOutbox(result.value);
       setOutboxError(null);
+      // A queued answer means the send was already in the outbox, so a later read without it
+      // means it was delivered or discarded: the stand-in row has nothing left to stand in for.
+      setDeferredQueued((row) =>
+        row && ticket > row.outboxTicket && !result.value.entries.some((entry) => entry.requestId === row.requestId)
+          ? null
+          : row,
+      );
     } else {
       setOutboxError(result.error.message);
     }
@@ -291,7 +299,7 @@ export function SupervisorChatSurface({
         requestId: answer.requestId,
         threadId: send.threadId,
         prompt: send.prompt,
-        machineId: answer.holderMachineId ?? null,
+        outboxTicket: outboxTicket.current,
       });
     }
     if (selectedRef.current === send.threadId) void reloadDetail(send.threadId);
@@ -623,7 +631,7 @@ export function SupervisorChatSurface({
                   <div className={cn("flex items-center gap-1.5 text-chat-foreground-secondary", mobile ? "text-xs" : "text-[11px]")}>
                     <StatusGlyph state="idle" className="size-3.5" />
                     <span role="status">{QUEUED_COPY}</span>
-                    {(localQueued.machineId ?? queueLabel) ? <span>· {localQueued.machineId ?? queueLabel}</span> : null}
+                    {queueLabel ? <span>· {queueLabel}</span> : null}
                   </div>
                 </div>
               ) : null}

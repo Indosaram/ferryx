@@ -47,6 +47,8 @@ function text(value: unknown): string | null {
   return typeof value === "string" && value ? value : null;
 }
 
+const CHAT_UNREACHABLE_COPY = "Could not reach the supervisor.";
+
 function chatError(code: string, message: string, status: number | null, details: Json | null): ChatError {
   return {
     code,
@@ -63,7 +65,13 @@ export function ipcChatError(error: unknown): ChatError {
   const details = objectOf(envelope?.details);
   // `details` carries the hub's own code; the IPC code may be a coarser mapping of it.
   const code = text(details?.code) ?? text(envelope?.code) ?? CHAT_OFFLINE;
-  const message = text(details?.message) ?? text(envelope?.message) ?? String(error);
+  // Only the daemon's structured error or a plain string reaches the user; a thrown JS error
+  // (a broken bridge, a bug) is logged and shown as unreachable instead of its raw text.
+  if (error instanceof Error) console.warn("[supervisorChat] invoke failed", error);
+  const message =
+    error instanceof Error
+      ? CHAT_UNREACHABLE_COPY
+      : (text(details?.message) ?? text(envelope?.message) ?? text(error) ?? CHAT_UNREACHABLE_COPY);
   return chatError(code, message, null, details);
 }
 

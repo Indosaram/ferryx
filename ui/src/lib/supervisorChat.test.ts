@@ -57,6 +57,14 @@ describe("desktop transport", () => {
     const transport = desktopChatTransport({ invoke: async () => Promise.reject(new Error("socket closed")), listen: fakeListen().listen });
     const result = await transport.run({ op: "listHarnesses" });
     expect(result.ok ? null : result.error.code).toBe(CHAT_OFFLINE);
+    // A thrown JS error is not the daemon's message: its raw text never reaches the user.
+    expect(result.ok ? "" : result.error.message).not.toContain("socket closed");
+  });
+
+  it("keeps a plain string rejection from the bridge as the message", async () => {
+    const transport = desktopChatTransport({ invoke: async () => Promise.reject("daemon socket closed"), listen: fakeListen().listen });
+    const result = await transport.run({ op: "listHarnesses" });
+    expect(result).toMatchObject({ ok: false, error: { code: CHAT_OFFLINE, message: "daemon socket closed" } });
   });
 
   it("listens once, filters events per thread, and unlistens with the last subscriber", async () => {
