@@ -2138,6 +2138,24 @@ impl TerminalOutputHub {
         Ok(subscriber.frame(frame))
     }
 
+    /// The screen the hub's shared mirror renders for this session, plus its title.
+    ///
+    /// This is the read the reference-chat screen cache serves for a hub-owned session: no
+    /// attach, no retained-history replay and no private parser, just the frame every other
+    /// reader of the session already sees.
+    pub fn screen_frame(
+        &self,
+        session_id: &str,
+    ) -> Option<(super::screen_mirror::MirrorFrame, String, bool)> {
+        let session_hub = self.sessions.read().get(session_id).cloned()?;
+        let hub = session_hub.read();
+        let mut screen = hub.screen.as_ref()?.lock();
+        let frame = screen.grid_frame(0).ok()?;
+        let title = screen.title().1;
+        let incomplete = hub.history_incomplete();
+        Some((frame, title, incomplete))
+    }
+
     /// The session's retained ring and a receiver for the output after it. A receiver that lags
     /// or sees a `ReplayGap` boundary chunk has missed output and resubscribes for the ring.
     pub fn subscribe(

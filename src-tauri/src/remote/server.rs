@@ -7867,6 +7867,7 @@ mod file_read_session_base_tests {
                     running: true,
                     cols: 80,
                     rows: 24,
+                    hub_owned: false,
                 })
             })
         }
@@ -19684,6 +19685,7 @@ mod tests {
                     running: true,
                     cols: 80,
                     rows: 24,
+                    hub_owned: false,
                 })
             })
         }
@@ -19851,6 +19853,7 @@ mod tests {
                     running: true,
                     cols: 80,
                     rows: 24,
+                    hub_owned: false,
                 })
             })
         }

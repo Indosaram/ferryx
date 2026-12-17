@@ -1366,6 +1366,7 @@ impl RemoteSessionBackend for SessionRouter {
                     running: ssh_projection_running(details.state),
                     cols: details.descriptor.cols,
                     rows: details.descriptor.rows,
+                    hub_owned: true,
                 });
             }
             if self.is_local_session(&session_id) {
@@ -1417,6 +1418,7 @@ impl RemoteSessionBackend for SessionRouter {
                     running,
                     cols,
                     rows,
+                    hub_owned: true,
                 })
             } else if let Some(peer) = self.find_legacy_peer_for_session(&session_id) {
                 let details = peer.describe_session(&session_id).await?;
@@ -1428,6 +1430,9 @@ impl RemoteSessionBackend for SessionRouter {
                     running: details.running,
                     cols: details.cols,
                     rows: details.rows,
+                    // A predecessor owns the session's hub, so its screen reads keep the
+                    // attach/replay path.
+                    hub_owned: false,
                 })
             } else {
                 Err(format!("Session '{session_id}' not found"))

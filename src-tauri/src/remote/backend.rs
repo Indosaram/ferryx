@@ -107,6 +107,14 @@ pub struct RemoteSessionDetails {
     pub running: bool,
     pub cols: u16,
     pub rows: u16,
+    /// True when the backend holds this session's output hub itself (a local PTY, a keeper
+    /// pane or an SSH controller's hub) rather than answering attaches from a predecessor
+    /// daemon. A reader of such a session is served from the hub's own screen mirror instead
+    /// of replaying retained history into a private parser. Defaults to `false`; the
+    /// hub-owning router sets it.
+    #[serde(default)]
+    #[doc(hidden)]
+    pub hub_owned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -456,6 +464,7 @@ impl RemoteSessionBackend for TerminalService {
                         running,
                         cols,
                         rows,
+                        hub_owned: false,
                     })
                 }
                 None => Err(format!("Session '{id_owned}' not found")),
