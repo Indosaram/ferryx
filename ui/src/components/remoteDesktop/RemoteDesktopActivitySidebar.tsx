@@ -10,6 +10,7 @@ import {
 import { ChevronRight, LayoutGrid, Maximize2, Monitor, Moon, PanelRight, ScreenShare, Server, Terminal, Wifi, WifiOff } from "lucide-react";
 
 import { cn } from "../../lib/cn";
+import { groupMachines } from "../../lib/machineGroups";
 import { onRdHostConsent, rdErrorMessage, rdHostState, useRemoteDesktopSupported, type RdHostState } from "../../lib/remoteDesktop";
 import { useSshHosts, type SshHost } from "../../lib/sshHosts";
 import {
@@ -132,34 +133,43 @@ export type RemoteDesktopActivitySidebarProps = {
  */
 export const SSH_RD_HOST_PREFIX = "ssh:";
 
+function sshPseudoHost(ssh: SshHost): HostEndpoint {
+  const hostId = `${SSH_RD_HOST_PREFIX}${ssh.id}`;
+  const address = ssh.username ? `${ssh.username}@${ssh.hostname}` : ssh.hostname;
+  const name = ssh.label.trim() || ssh.hostname;
+  return {
+    hostId,
+    machineId: hostId,
+    name,
+    displayName: name,
+    address,
+    transport: "sshTunnel",
+    authStatus: "paired",
+    online: true,
+    grantScope: "machine",
+    generation: "ssh",
+    sshHostId: ssh.id,
+  };
+}
+
+/** Pseudo-hosts for the other SSH logins of a machine that is paired anyway. */
+export function nestedSshAliasesForRemoteDesktop(host: HostEndpoint, sshHosts: readonly SshHost[]): HostEndpoint[] {
+  const groups = groupMachines([host], sshHosts, { nowMs: Date.now() });
+  const aliases = groups.find((group) => group.key === host.hostId)?.sshAliases ?? [];
+  return aliases.filter((alias) => alias.id !== host.sshHostId).map(sshPseudoHost);
+}
+
+/**
+ * One entry per physical machine: a paired machine owns its SSH logins, and the SSH logins that
+ * share a hostname and port collapse onto their first alias. A collapsed alias may still be a
+ * different login on that machine; the drawer keeps those under the machine row.
+ */
 export function mergeSshHostsForRemoteDesktop(
   pairedHosts: readonly HostEndpoint[],
   sshHosts: readonly SshHost[],
 ): HostEndpoint[] {
-  const coveredSshIds = new Set(
-    pairedHosts.map((item) => item.sshHostId).filter((id): id is string => Boolean(id)),
-  );
-  const extra: HostEndpoint[] = [];
-  for (const ssh of sshHosts) {
-    if (ssh.disabled || coveredSshIds.has(ssh.id)) continue;
-    const hostId = `${SSH_RD_HOST_PREFIX}${ssh.id}`;
-    const address = ssh.username ? `${ssh.username}@${ssh.hostname}` : ssh.hostname;
-    const name = ssh.label.trim() || ssh.hostname;
-    extra.push({
-      hostId,
-      machineId: hostId,
-      name,
-      displayName: name,
-      address,
-      transport: "sshTunnel",
-      authStatus: "paired",
-      online: true,
-      grantScope: "machine",
-      generation: "ssh",
-      sshHostId: ssh.id,
-    });
-  }
-  return [...pairedHosts, ...extra];
+  return groupMachines(pairedHosts, sshHosts, { nowMs: Date.now() })
+    .map((group) => (group.paired ? group.paired : sshPseudoHost(group.sshAliases[0]!)));
 }
 
 export function RemoteDesktopActivitySidebar({
@@ -171,8 +181,11 @@ export function RemoteDesktopActivitySidebar({
   const rdState = useSyncExternalStore(remoteDesktopStore.subscribe, remoteDesktopStore.getState, remoteDesktopStore.getState);
   const { hosts: sshHosts } = useSshHosts();
   const hosts = mergeSshHostsForRemoteDesktop(selectHostList(remoteState), sshHosts);
+  const onlineHosts = hosts.filter((host) => host.online);
+  const offlineHosts = hosts.filter((host) => !host.online);
   const [width, setWidth] = useState(() => loadSidebarWidthForMode("remoteDesktop"));
   const [sharingOpen, setSharingOpen] = useState(false);
+  const [offlineOpen, setOfflineOpen] = useState(false);
   const [localHostState, setLocalHostState] = useState<RdHostState | null>(null);
   const rdSupported = useRemoteDesktopSupported();
   const widthRef = useRef(width);
@@ -308,7 +321,7 @@ export function RemoteDesktopActivitySidebar({
               Machines
             </p>
             <ul aria-label="Paired machines" className="space-y-0.5">
-              {hosts.map((host) => (
+              {onlineHosts.map((host) => (
                 <PairedMachineRow
                   key={host.hostId}
                   host={host}
@@ -316,9 +329,41 @@ export function RemoteDesktopActivitySidebar({
                   onConnect={connect}
                   onSelect={onSelectHost}
                   onOpenBesideTerminal={onOpenBesideTerminal}
+                  nestedAliases={nestedSshAliasesForRemoteDesktop(host, sshHosts)}
                 />
               ))}
             </ul>
+            {offlineHosts.length > 0 ? (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  aria-expanded={offlineOpen}
+                  data-testid="rd-offline-toggle"
+                  onClick={() => setOfflineOpen((open) => !open)}
+                  className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <ChevronRight
+                    aria-hidden="true"
+                    className={cn("size-3.5 shrink-0 transition-transform duration-150 motion-reduce:transition-none", offlineOpen && "rotate-90")}
+                  />
+                  <span className="truncate">Offline ({offlineHosts.length})</span>
+                </button>
+                {offlineOpen ? (
+                  <ul aria-label="Offline machines" data-testid="rd-offline-section" className="mt-0.5 space-y-0.5">
+                    {offlineHosts.map((host) => (
+                      <PairedMachineRow
+                        key={host.hostId}
+                        host={host}
+                        active={activeHostId === host.hostId}
+                        onConnect={connect}
+                        onSelect={onSelectHost}
+                        onOpenBesideTerminal={onOpenBesideTerminal}
+                      />
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         )}
       </div>
@@ -379,7 +424,7 @@ export function RemoteDesktopActivitySidebar({
   );
 }
 
-export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, onOpenBesideTerminal, library = false }: {
+export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, onOpenBesideTerminal, library = false, nestedAliases = [] }: {
   host: HostEndpoint;
   active: boolean;
   onConnect: (host: HostEndpoint) => void;
@@ -387,6 +432,8 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
   onWake?: (host: HostEndpoint) => void;
   onOpenBesideTerminal?: (hostId: string) => void;
   library?: boolean;
+  /** Other SSH logins that reach this machine; each may log in as a different user. */
+  nestedAliases?: HostEndpoint[];
 }) {
   const session = useRemoteDesktopSession(host.hostId);
   const name = host.displayName ?? host.name;
@@ -552,6 +599,38 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
           >
             {block.reason}
           </p>
+        ) : null}
+
+        {nestedAliases.length > 0 ? (
+          <ul aria-label={`SSH logins for ${name}`} className="ml-4 space-y-0.5 border-l border-border/60 pl-2">
+            {nestedAliases.map((alias) => {
+              const aliasId = safeId(alias.hostId);
+              const aliasName = alias.displayName ?? alias.name;
+              return (
+                <li
+                  key={alias.hostId}
+                  data-testid={`rd-host-alias-${aliasId}`}
+                  className="flex min-w-0 items-center gap-2 rounded-md px-1.5 py-1 transition-colors hover:bg-surface-hover/60"
+                >
+                  <Terminal aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
+                  <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted-foreground" title={alias.address}>
+                    {aliasName}
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-5 px-2 text-[10.5px]"
+                    aria-label={`Connect ${aliasName}`}
+                    data-testid={`rd-connect-${aliasId}`}
+                    onClick={() => onConnect(alias)}
+                  >
+                    Connect
+                  </Button>
+                </li>
+              );
+            })}
+          </ul>
         ) : null}
       </li>
     );

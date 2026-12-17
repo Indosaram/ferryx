@@ -14,7 +14,7 @@ import { FieldSelectTrigger } from "../primitives";
 import { useModalDialog } from "../../useModalDialog";
 import { SshTunnelsEditor, type SshTunnelsEditorHandlers } from "./SshTunnelsEditor";
 import type { SshPasswordFeedback } from "./useSshActions";
-import { MachineStatusLabel, pairedDisplayName, sshRowStatus, usePairedRowStatus, type PairedStatusInput } from "./MachineRow";
+import { formatLastSeen, MachineStatusLabel, pairedDisplayName, sshRowStatus, usePairedRowStatus, type PairedStatusInput } from "./MachineRow";
 
 export interface SshTestState {
   testing: boolean;
@@ -62,6 +62,13 @@ export interface PairedDetailsProps extends PairedStatusInput {
   onForget: () => void;
   onConfirmForget: () => void;
   onCancelForget: () => void;
+  /** Account `lastSeenAt` in Unix seconds; only account machines carry it. */
+  lastSeenAt?: number | null;
+  /** Present only for an offline account machine other than this one. */
+  onRemoveFromAccount?: () => void;
+  confirmingRemove?: boolean;
+  onConfirmRemove?: () => void;
+  onCancelRemove?: () => void;
 }
 
 /** Outcome of a re-pair pass, keyed by a sanitized code so the UI never parses prose. */
@@ -90,6 +97,7 @@ function PairedDetails(props: PairedDetailsProps) {
         <Field label="Generation" value={host.generation ?? "unknown"} />
         <Field label="Grant" value={host.grantScope ?? "unknown"} />
         <Field label="Auth Status" value={host.authStatus} />
+        {props.lastSeenAt ? <Field label="Last seen" value={formatLastSeen(props.lastSeenAt)} /> : null}
       </dl>
       <div className="flex flex-wrap gap-2">
         <Button type="button" variant="outline" size="sm" aria-label={`Check capabilities for ${name}`} disabled={busy || !host.generation || !nativeReady} onClick={props.onCheck}>
@@ -109,6 +117,11 @@ function PairedDetails(props: PairedDetailsProps) {
         <Button type="button" variant="outline" size="sm" aria-label={`Forget ${name}`} disabled={busy || !host.generation} onClick={props.onForget}>
           Forget credentials
         </Button>
+        {props.onRemoveFromAccount ? (
+          <Button type="button" variant="outline" size="sm" aria-label={`Remove ${name} from account`} disabled={busy} onClick={props.onRemoveFromAccount}>
+            Remove from account
+          </Button>
+        ) : null}
       </div>
       {!props.signedIn ? (
         <p id="machine-drawer-repair-reason" data-testid="machine-drawer-repair-reason" className="text-[12px] text-muted-foreground">
@@ -145,6 +158,18 @@ function PairedDetails(props: PairedDetailsProps) {
           busy={busy}
           onConfirm={props.onConfirmForget}
           onCancel={props.onCancelForget}
+        />
+      ) : null}
+      {props.confirmingRemove && props.onConfirmRemove && props.onCancelRemove ? (
+        <ConfirmGroup
+          label="Confirm account removal"
+          message={`Remove ${displayName} from your account? It loses access to your account and its other machines. If it is still signed in, it will re-join on its next check; sign out on that machine to remove it for good.`}
+          confirmLabel="Remove from account"
+          confirmAria={`Confirm remove ${name} from account`}
+          cancelAria="Cancel account removal"
+          busy={busy}
+          onConfirm={props.onConfirmRemove}
+          onCancel={props.onCancelRemove}
         />
       ) : null}
     </div>

@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { HostResourceSnapshot } from "../lib/systemResources";
@@ -321,6 +321,38 @@ describe("SystemResourcesDialog", () => {
     expect(screen.getByText("2 machines")).toBeInTheDocument();
   });
 
+  it("shows one machine for several SSH aliases on one host and samples it once", async () => {
+    fetchSystemResources.mockResolvedValue(snapshot);
+    listSshHosts.mockResolvedValue([
+      { id: "win", label: "maho-win", hostname: "100.70.1.5", source: "manual", authMethod: "agent" },
+      { id: "scalper", label: "maho-scalper", hostname: "100.70.1.5", source: "manual", authMethod: "agent" },
+      { id: "steam", label: "maho-steam", hostname: "100.70.1.5", source: "manual", authMethod: "agent" },
+    ]);
+    fetchSshResources.mockImplementation(async (host: { id: string }) => {
+      if (host.id === "win") {
+        return {
+          status: "sampled",
+          snapshot: { ...snapshot, platform: "windows", cpuCount: 24, sessions: [
+            { sessionId: "win-session", pid: 7, worktreePath: "C:/work", cpuPercent: 4, residentBytes: 1024, processCount: 2 },
+          ] },
+        };
+      }
+      return { status: "unreachable" };
+    });
+    render(<SystemResourcesDialog onClose={() => undefined} />);
+
+    await waitFor(() => expect(screen.getAllByTestId("resource-machine")).toHaveLength(2));
+    const machines = screen.getAllByTestId("resource-machine");
+    expect(machines.map((machine) => machine.getAttribute("aria-label"))).toEqual(["This machine", "maho-win"]);
+    expect(machines[1]).toHaveTextContent("windows · 24 cores");
+    const aliases = within(machines[1]!).getByTestId("resource-machine-aliases");
+    expect(aliases).toHaveTextContent("maho-scalper");
+    expect(aliases).toHaveTextContent("maho-steam");
+    // Only the first alias is dialed; the other logins ride on its connection.
+    expect(fetchSshResources.mock.calls.map(([host]) => host.id)).toEqual(["win"]);
+    expect(screen.getByText("2 machines")).toBeInTheDocument();
+  });
+
   it("shows a machine once when it is both paired and an SSH host", async () => {
     fetchSystemResources.mockResolvedValue(snapshot);
     withHosts([pairedHost("h-maho-mac", "maho-mac")]);
@@ -333,6 +365,8 @@ describe("SystemResourcesDialog", () => {
     await waitFor(() => expect(screen.getAllByTestId("resource-machine")).toHaveLength(2));
     const machines = screen.getAllByTestId("resource-machine");
     expect(machines.map((machine) => machine.getAttribute("aria-label"))).toEqual(["This machine", "maho-mac"]);
+    // The paired path owns the row; the SSH alias is listed as secondary text, not sampled.
+    expect(within(machines[1]!).getByTestId("resource-machine-aliases")).toHaveTextContent("Maho-Mac");
     expect(fetchSshResources).not.toHaveBeenCalled();
     expect(screen.getByText("2 machines")).toBeInTheDocument();
   });
@@ -356,6 +390,77 @@ describe("SystemResourcesDialog", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Collapse maho-mac/ }));
     expect(fetchSshResources).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a stale paired machine in the collapsed Offline section and never samples it", async () => {
+    fetchSystemResources.mockResolvedValue(snapshot);
+    withHosts([
+      pairedHost("h-live", "live-box"),
+      pairedHost("h-stale", "dead-box", { online: false }),
+    ]);
+    fetchPairedResources.mockResolvedValue({ status: "unreachable" });
+    render(<SystemResourcesDialog onClose={() => undefined} />);
+
+    // The live machines render; the stale one does not join the fleet and is not sampled.
+    await waitFor(() => expect(screen.getAllByTestId("resource-machine")).toHaveLength(2));
+    expect(fetchPairedResources.mock.calls.map(([host]) => host.hostId)).toEqual(["h-live"]);
+    expect(screen.getByText("3 machines")).toBeInTheDocument();
+
+    // It sits behind the collapsed Offline section instead.
+    const offlineToggle = screen.getByRole("button", { name: /Offline \(1\)/ });
+    expect(offlineToggle).toHaveTextContent("dead-box");
+    expect(screen.queryByTestId("resource-machine-aliases")).toBeNull();
+
+    fireEvent.click(offlineToggle);
+    await waitFor(() => expect(screen.getAllByTestId("resource-machine")).toHaveLength(3));
+    const staleRow = screen.getAllByTestId("resource-machine").find((el) => el.getAttribute("aria-label") === "dead-box");
+    expect(staleRow).toBeTruthy();
+    expect(staleRow!).toHaveTextContent("Offline");
+    // Still never sampled.
+    expect(fetchPairedResources.mock.calls.map(([host]) => host.hostId)).toEqual(["h-live"]);
+  });
+
+  it("moves a paired machine that comes back online out of the Offline section and samples it", async () => {
+    fetchSystemResources.mockResolvedValue(snapshot);
+    withHosts([
+      pairedHost("h-live", "live-box"),
+      pairedHost("h-back", "back-box", { online: false }),
+    ]);
+    fetchPairedResources.mockResolvedValue({ status: "unreachable" });
+    render(<SystemResourcesDialog onClose={() => undefined} />);
+
+    await waitFor(() => expect(screen.getAllByTestId("resource-machine")).toHaveLength(2));
+    expect(screen.getByRole("button", { name: /Offline \(1\)/ })).toBeInTheDocument();
+    expect(fetchPairedResources.mock.calls.map(([host]) => host.hostId)).toEqual(["h-live"]);
+
+    // Same hostId and generation; only `online` flips.
+    act(() => {
+      withHosts([pairedHost("h-live", "live-box"), pairedHost("h-back", "back-box")]);
+    });
+
+    await waitFor(() =>
+      expect(fetchPairedResources.mock.calls.map(([host]) => host.hostId)).toContain("h-back"),
+    );
+    expect(screen.queryByRole("button", { name: /Offline \(/ })).toBeNull();
+    await waitFor(() => expect(screen.getAllByTestId("resource-machine")).toHaveLength(3));
+    expect(
+      screen.getAllByTestId("resource-machine").some((el) => el.getAttribute("aria-label") === "back-box"),
+    ).toBe(true);
+
+    // Flipping `online` back to false returns the machine to Offline and stops dialing it.
+    fetchPairedResources.mockClear();
+    act(() => {
+      withHosts([
+        pairedHost("h-live", "live-box"),
+        pairedHost("h-back", "back-box", { online: false }),
+      ]);
+    });
+
+    await waitFor(() => expect(screen.getAllByTestId("resource-machine")).toHaveLength(2));
+    expect(screen.getByRole("button", { name: /Offline \(1\)/ })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(fetchPairedResources.mock.calls.map(([host]) => host.hostId)).toEqual(["h-live"]),
+    );
   });
 
   it("says an SSH host it could not sample is unknown rather than idle", async () => {

@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useState } from "react";
-import { AlertCircle, Plus, Server } from "lucide-react";
+import { AlertCircle, ChevronDown, ChevronRight, Plus, Server } from "lucide-react";
 import {
   CLOUD_HOST_LIST_COMMAND,
   listCloudMachines,
@@ -36,6 +36,8 @@ export interface MachineListProps {
   cloudRefreshSignal?: number;
   onDeleteCloudMachine?: (name: string) => void | Promise<void>;
   deletingCloudName?: string | null;
+  /** Collapsed group of long-offline machines, shown after the list. */
+  staleMachines?: ReactNode;
   children: ReactNode;
 }
 
@@ -52,6 +54,7 @@ export function MachineList({
   cloudRefreshSignal = 0,
   onDeleteCloudMachine,
   deletingCloudName = null,
+  staleMachines,
   children,
 }: MachineListProps) {
   const read = useCloudMachines(cloudRefreshSignal);
@@ -109,22 +112,52 @@ export function MachineList({
           </p>
         </div>
       ) : (
-        <div role="list" aria-label="Remote machines" className="space-y-2">
-          {clouds.map(machine => (
-            <CloudMachineRow
-              key={`cloud:${machine.name}`}
-              name={machine.name}
-              provider={machine.provider}
-              state={machine.state}
-              sandboxId={machine.sandboxId}
-              transport={machine.transport}
-              onDelete={onDeleteCloudMachine ? () => void onDeleteCloudMachine(machine.name) : undefined}
-              deleting={deletingCloudName === machine.name}
-            />
-          ))}
+        <>
+          <div role="list" aria-label="Remote machines" className="space-y-2">
+            {clouds.map(machine => (
+              <CloudMachineRow
+                key={`cloud:${machine.name}`}
+                name={machine.name}
+                provider={machine.provider}
+                state={machine.state}
+                sandboxId={machine.sandboxId}
+                transport={machine.transport}
+                onDelete={onDeleteCloudMachine ? () => void onDeleteCloudMachine(machine.name) : undefined}
+                deleting={deletingCloudName === machine.name}
+              />
+            ))}
+            {children}
+          </div>
+          {staleMachines}
+        </>
+      )}
+    </section>
+  );
+}
+
+/** Account machines offline for 14+ days, collapsed so they do not crowd the machines in use. */
+export function StaleMachineGroup({ count, defaultOpen = false, children }: { count: number; defaultOpen?: boolean; children: ReactNode }) {
+  const [open, setOpen] = useState(defaultOpen);
+  useEffect(() => {
+    if (defaultOpen) setOpen(true);
+  }, [defaultOpen]);
+  return (
+    <section aria-label="Offline 14+ days" className="space-y-2">
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls="remote-stale-machines"
+        className="flex items-center gap-1 text-[12px] font-medium text-muted-foreground hover:text-foreground"
+        onClick={() => setOpen(value => !value)}
+      >
+        {open ? <ChevronDown className="size-3.5" aria-hidden="true" /> : <ChevronRight className="size-3.5" aria-hidden="true" />}
+        Offline 14+ days ({count})
+      </button>
+      {open ? (
+        <div id="remote-stale-machines" role="list" aria-label="Machines offline 14+ days" className="space-y-2">
           {children}
         </div>
-      )}
+      ) : null}
     </section>
   );
 }

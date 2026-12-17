@@ -1415,6 +1415,7 @@ mod tests {
                             enrollment_epoch: 1,
                             enrolled_at: t0,
                             last_seen_at: t0,
+                            device_key: None,
                         },
                     );
                 }

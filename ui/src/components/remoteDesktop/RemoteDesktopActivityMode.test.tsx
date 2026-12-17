@@ -30,7 +30,13 @@ import { remoteDesktopStore } from "../../state/remoteDesktopStore";
 import { remoteHostStore, type HostEndpoint } from "../../state/remoteHostStore";
 import { resetSshHostsCache } from "../../lib/sshHosts";
 import { GlobalRemoteDesktopCanvas, liveRemoteDesktopSessionCount } from "./GlobalRemoteDesktopCanvas";
-import { RemoteDesktopActivitySidebar, remoteDesktopConnectBlock } from "./RemoteDesktopActivitySidebar";
+import {
+  RemoteDesktopActivitySidebar,
+  mergeSshHostsForRemoteDesktop,
+  nestedSshAliasesForRemoteDesktop,
+  remoteDesktopConnectBlock,
+} from "./RemoteDesktopActivitySidebar";
+import type { SshHost } from "../../lib/sshHosts";
 
 function statusFrame(state: string, reason: string | null = null): Uint8Array {
   const body = new TextEncoder().encode(JSON.stringify({ state, reason }));
@@ -207,6 +213,11 @@ describe("Remote Desktop Activity mode", () => {
       host({ hostId: "host-3", name: "Old box", authStatus: "revoked" }),
     ]);
     render(<Harness />);
+
+    // The online machine is up front; the offline one waits behind the collapsed Offline section.
+    expect(screen.getByTestId("rd-connect-host-1")).toBeEnabled();
+    expect(screen.queryByTestId("rd-connect-host-2")).toBeNull();
+    fireEvent.click(screen.getByTestId("rd-offline-toggle"));
 
     const offline = await screen.findByTestId("rd-connect-host-2");
     expect(offline).toBeDisabled();
@@ -428,5 +439,45 @@ describe("Remote Desktop Activity mode", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Computers" }));
     expect(canvas).toHaveClass("bg-background");
     expect(canvas).not.toHaveClass("bg-transparent");
+  });
+});
+
+describe("mergeSshHostsForRemoteDesktop", () => {
+  const ssh = (id: string, label: string, hostname: string, extra: Partial<SshHost> = {}): SshHost => ({
+    id,
+    label,
+    hostname,
+    source: "manual",
+    authMethod: "agent",
+    ...extra,
+  });
+
+  it("collapses several SSH aliases on one hostname into one machine entry", () => {
+    const merged = mergeSshHostsForRemoteDesktop(
+      [],
+      [ssh("win", "maho-win", "100.70.1.5"), ssh("scalper", "maho-scalper", "100.70.1.5"), ssh("steam", "maho-steam", "100.70.1.5")],
+    );
+    expect(merged.map((entry) => entry.hostId)).toEqual(["ssh:win"]);
+    expect(merged[0]!.displayName).toBe("maho-win");
+  });
+
+  it("lets a paired machine own its SSH aliases instead of duplicating the row", () => {
+    const paired = host({ hostId: "h-win", name: "maho-win", sshHostId: "win" });
+    const merged = mergeSshHostsForRemoteDesktop(
+      [paired],
+      [ssh("win", "maho-win", "100.70.1.5"), ssh("scalper", "maho-scalper", "100.70.1.5")],
+    );
+    expect(merged.map((entry) => entry.hostId)).toEqual(["h-win"]);
+    // The other login stays individually connectable as a nested row.
+    expect(nestedSshAliasesForRemoteDesktop(paired, [ssh("win", "maho-win", "100.70.1.5"), ssh("scalper", "maho-scalper", "100.70.1.5")])
+      .map((entry) => entry.hostId)).toEqual(["ssh:scalper"]);
+  });
+
+  it("keeps an offline paired machine in the merged list for the drawer to collapse", () => {
+    const merged = mergeSshHostsForRemoteDesktop(
+      [host({ hostId: "h-live", name: "live" }), host({ hostId: "h-dead", name: "dead", online: false })],
+      [],
+    );
+    expect(merged.map((entry) => entry.hostId)).toEqual(["h-dead", "h-live"]);
   });
 });

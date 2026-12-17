@@ -752,6 +752,15 @@ struct RelayInner {
     plaintext_deprecations: AtomicU64,
     #[cfg(test)]
     last_plaintext_build: Mutex<Option<String>>,
+    /// Overrides the periodic `last_seen_at` interval of control channels opened afterwards.
+    #[cfg(test)]
+    machine_touch_interval: Mutex<Option<Duration>>,
+    /// Counts finished periodic `last_seen_at` touches, so tests await one instead of sleeping.
+    #[cfg(test)]
+    machine_touches: watch::Sender<u64>,
+    /// Counts finished control channel unregistrations.
+    #[cfg(test)]
+    control_unregistrations: watch::Sender<u64>,
 }
 
 /// Audience used before challenges carried one.
@@ -871,6 +880,12 @@ impl RelayState {
                 plaintext_deprecations: AtomicU64::new(0),
                 #[cfg(test)]
                 last_plaintext_build: Mutex::new(None),
+                #[cfg(test)]
+                machine_touch_interval: Mutex::new(None),
+                #[cfg(test)]
+                machine_touches: watch::channel(0).0,
+                #[cfg(test)]
+                control_unregistrations: watch::channel(0).0,
             }),
         })
     }
@@ -932,6 +947,12 @@ impl RelayState {
                 plaintext_deprecations: AtomicU64::new(0),
                 #[cfg(test)]
                 last_plaintext_build: Mutex::new(None),
+                #[cfg(test)]
+                machine_touch_interval: Mutex::new(None),
+                #[cfg(test)]
+                machine_touches: watch::channel(0).0,
+                #[cfg(test)]
+                control_unregistrations: watch::channel(0).0,
             }),
         })
     }
@@ -1719,6 +1740,30 @@ impl RelayState {
             }
         }
 
+        self.record_machine_key(auth, account_enrolled)?;
+        // Admission is a sighting, including a reconnect of an already-bound key. It runs after
+        // `machine_public_keys` is released: it is a disk write.
+        if account_enrolled {
+            self.touch_account_machine(&auth.machine_id);
+            if let (Some(record), Some(device_key)) = (
+                account_record
+                    .as_ref()
+                    .filter(|record| record.device_key.is_none()),
+                auth.device_key.as_deref(),
+            ) {
+                self.backfill_account_machine_device_key(
+                    &auth.machine_id,
+                    &record.owner_user_id,
+                    &auth.public_key,
+                    device_key,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Pins `auth.machine_id` to its public key, in memory and in the relay's key store.
+    fn record_machine_key(&self, auth: &ControlAuth, account_enrolled: bool) -> Result<(), String> {
         // Serialize ownership checks and durable enrollment under the same lock.
         let mut keys = self.inner.machine_public_keys.lock();
         if let Some(key) = keys.get(&auth.machine_id) {
@@ -1808,6 +1853,70 @@ impl RelayState {
         }
         *keys = enrolled;
         Ok(())
+    }
+
+    /// Records that an account-enrolled machine is connected now (`last_seen_at`). Blocking.
+    /// Never called on close: a fresh `last_seen_at` reads as online for
+    /// `MACHINE_ONLINE_FRESHNESS_WINDOW_SECS`, so a close-time touch would show a gone machine
+    /// as online.
+    fn touch_account_machine(&self, machine_id: &str) {
+        let Some(account) = self.account_state() else {
+            return;
+        };
+        let now = crate::account::store::now_secs();
+        match crate::account::service::touch_enrolled_machine(&account, machine_id, now) {
+            Ok(_) => {}
+            Err(error)
+                if error.starts_with(crate::account::store::store_sqlite::READ_ONLY_ERROR_CODE) =>
+            {
+                tracing::debug!(%error, "relay left last_seen_at to the primary on a standby");
+            }
+            Err(error) => tracing::warn!(%error, "relay could not record machine last_seen_at"),
+        }
+    }
+
+    /// Backfills `device_key` for an account-enrolled machine whose record predates device keys
+    /// (`device_key IS NULL`). Blocking. Never fails control admission if the write fails.
+    fn backfill_account_machine_device_key(
+        &self,
+        machine_id: &str,
+        owner_user_id: &str,
+        public_key: &str,
+        device_key: &str,
+    ) {
+        let Some(account) = self.account_state() else {
+            return;
+        };
+        match crate::account::service::backfill_enrolled_machine_device_key(
+            &account,
+            machine_id,
+            owner_user_id,
+            public_key,
+            device_key,
+        ) {
+            Ok(_) => {}
+            Err(error)
+                if error.starts_with(crate::account::store::store_sqlite::READ_ONLY_ERROR_CODE) =>
+            {
+                tracing::debug!(
+                    %error,
+                    "relay left device_key backfill to the primary on a standby"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%error, "relay could not backfill machine device_key");
+            }
+        }
+    }
+
+    fn machine_touch_interval(&self) -> Duration {
+        #[cfg(test)]
+        {
+            if let Some(interval) = *self.inner.machine_touch_interval.lock() {
+                return interval;
+            }
+        }
+        crate::account::service::MACHINE_TOUCH_INTERVAL
     }
 
     fn admit(&self, ip: IpAddr, now: Instant) -> bool {
@@ -1965,6 +2074,10 @@ impl RelayState {
         drop(grants);
         drop(channels);
         self.inner.control_suspensions.lock().remove(&generation);
+        #[cfg(test)]
+        self.inner
+            .control_unregistrations
+            .send_modify(|count| *count += 1);
     }
 
     /// Takes an idle data channel still backed by the machine's live control
@@ -6557,8 +6670,27 @@ async fn handle_control_socket(
     // The daemon pings every 15 s. A socket that sends nothing at all for this long is
     // half-open, and must stop being offered sessions it will never answer.
     let mut read_deadline = tokio::time::Instant::now() + CONTROL_READ_IDLE;
+    // An account machine's `last_seen_at` is refreshed while its channel stays open.
+    let touch_period = state.machine_touch_interval();
+    let mut touch_ticks =
+        tokio::time::interval_at(tokio::time::Instant::now() + touch_period, touch_period);
+    touch_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            _ = touch_ticks.tick(), if key_authenticated => {
+                let touch_state = state.clone();
+                let machine_id = machine_token.clone();
+                if let Err(error) = crate::ipc::run_blocking(move || {
+                    touch_state.touch_account_machine(&machine_id);
+                    Ok(())
+                })
+                .await
+                {
+                    tracing::warn!(%error, "relay machine touch task failed");
+                }
+                #[cfg(test)]
+                state.inner.machine_touches.send_modify(|count| *count += 1);
+            }
             _ = tokio::time::sleep_until(read_deadline) => {
                 tracing::warn!("relay control socket idle; closing");
                 let close_frame = axum::extract::ws::CloseFrame {
@@ -7204,6 +7336,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
         PROBE_ENROLLMENT.set(true);
         let _probe = ProbeGuard;
@@ -7252,6 +7385,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
         state
             .bind_machine_key(&enrolled)
@@ -7284,6 +7418,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
         assert!(
             state.bind_machine_key(&stranger).is_err(),
@@ -7297,6 +7432,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
         assert!(
             state.bind_machine_key(&impostor).is_err(),
@@ -7320,6 +7456,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
         assert!(
             state.bind_machine_key(&auth).is_err(),
@@ -10994,6 +11131,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
 
         first
@@ -12885,6 +13023,7 @@ mod tests {
                 challenge.timestamp,
             )
             .unwrap(),
+            device_key: None,
         };
         socket
             .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
@@ -12914,6 +13053,7 @@ mod tests {
                 challenge.timestamp,
             )
             .unwrap(),
+            device_key: None,
         };
         socket
             .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
@@ -12959,6 +13099,7 @@ mod tests {
                 timestamp,
             )
             .unwrap(),
+            device_key: None,
         };
         socket
             .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
@@ -13067,6 +13208,7 @@ mod tests {
             public_key: identity(1, "machine").public_key,
             signature: String::new(),
             timestamp: 0,
+            device_key: None,
         };
         assert!(state.bind_machine_key(&auth).is_err());
         assert!(state.inner.machine_public_keys.lock().is_empty());
@@ -13129,6 +13271,7 @@ mod tests {
                 challenge.timestamp,
             )
             .unwrap(),
+            device_key: None,
         };
         socket
             .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
@@ -15776,6 +15919,7 @@ mod tests {
             enrollment_token: None,
             signature: String::new(),
             timestamp: 0,
+            device_key: Some("a".repeat(64)),
         };
         state
             .bind_machine_key(&enrolled)
@@ -15859,6 +16003,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 store.machines.insert(
@@ -15875,6 +16020,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 Ok(())
@@ -16843,6 +16989,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 // More machines owned by the user create an active over_limit violation on Free
@@ -16861,6 +17008,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 seed_free_over_limit_fillers(store, user_id, now);
@@ -16972,6 +17120,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 // More machines owned by the user create an active over_limit violation on Free
@@ -16990,6 +17139,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 seed_free_over_limit_fillers(store, user_id, now);
@@ -17120,6 +17270,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 // Mark stopped state in store; SelfHost must ignore it
@@ -17193,6 +17344,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 Ok(())
@@ -17297,6 +17449,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 // More machines create an active over_limit violation on Free (FREE_HOSTS + 1 > FREE_HOSTS).
@@ -17314,6 +17467,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 seed_free_over_limit_fillers(store, user_id, now);
@@ -17478,6 +17632,7 @@ mod tests {
                     enrollment_epoch: 1,
                     enrolled_at: now,
                     last_seen_at: now,
+                    device_key: None,
                 },
             );
         }
@@ -17540,6 +17695,7 @@ mod tests {
                             enrollment_epoch: 1,
                             enrolled_at: now,
                             last_seen_at: now,
+                            device_key: None,
                         },
                     );
                 }
@@ -18085,6 +18241,7 @@ mod tests {
                         enrollment_epoch: 1,
                         enrolled_at: now,
                         last_seen_at: now,
+                        device_key: None,
                     },
                 );
                 Ok(())
@@ -18883,6 +19040,7 @@ mod tests {
                 challenge.timestamp,
             )
             .unwrap(),
+            device_key: None,
         };
         socket
             .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
@@ -18939,36 +19097,7 @@ mod tests {
         let state = RelayState::new_with_key_store(vec![], tmp.path().join("keys.json")).unwrap();
         let (base, relay) = spawn_test_relay_with_account_state(state, Some(account.clone())).await;
 
-        async fn connect(base: &str, ident: &crate::remote::auth::MachineIdentity) -> TestSocket {
-            let (mut socket, _) =
-                tokio_tungstenite::connect_async(format!("{base}/tunnel/control"))
-                    .await
-                    .unwrap();
-            let challenge: ControlChallenge = receive_json(&mut socket).await;
-            let auth = ControlAuth {
-                enrollment_token: None,
-                machine_id: ident.machine_id.clone(),
-                display_name: ident.display_name.clone(),
-                public_key: ident.public_key.clone(),
-                timestamp: challenge.timestamp,
-                signature: crate::remote::auth::sign_control_challenge(
-                    ident,
-                    challenge.audience.as_deref().unwrap(),
-                    &challenge.nonce,
-                    challenge.timestamp,
-                )
-                .unwrap(),
-            };
-            socket
-                .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
-                .await
-                .unwrap();
-            let response: ControlAuthResponse = receive_json(&mut socket).await;
-            assert!(response.success, "{:?}", response.error);
-            socket
-        }
-
-        let mut predecessor = connect(&base, &ident).await;
+        let mut predecessor = connect_control(&base, &ident).await;
         predecessor
             .send(TMessage::Text(
                 r#"{"type":"SupervisorLeaseAcquire","requestId":"a1","force":false}"#.into(),
@@ -18989,7 +19118,7 @@ mod tests {
             .unwrap();
         let by_predecessor: SupervisorLeaseAck = receive_json(&mut predecessor).await;
         // ... then the successor opens its own control session and renews the handed fence.
-        let mut successor = connect(&base, &ident).await;
+        let mut successor = connect_control(&base, &ident).await;
         successor
             .send(TMessage::Text(renew("s1").into()))
             .await
@@ -19005,6 +19134,418 @@ mod tests {
             lease_row(&account, LEASE_USER).map(|row| row.fence),
             Some(fence)
         );
+        relay.abort();
+    }
+
+    /// Opens an Ed25519-authenticated control socket for `ident` and asserts it was admitted.
+    async fn connect_control(
+        base: &str,
+        ident: &crate::remote::auth::MachineIdentity,
+    ) -> TestSocket {
+        connect_control_with_device_key(base, ident, None).await
+    }
+
+    async fn connect_control_with_device_key(
+        base: &str,
+        ident: &crate::remote::auth::MachineIdentity,
+        device_key: Option<&str>,
+    ) -> TestSocket {
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/control"))
+            .await
+            .unwrap();
+        let challenge: ControlChallenge = receive_json(&mut socket).await;
+        let auth = ControlAuth {
+            enrollment_token: None,
+            machine_id: ident.machine_id.clone(),
+            display_name: ident.display_name.clone(),
+            public_key: ident.public_key.clone(),
+            timestamp: challenge.timestamp,
+            signature: crate::remote::auth::sign_control_challenge(
+                ident,
+                challenge.audience.as_deref().unwrap(),
+                &challenge.nonce,
+                challenge.timestamp,
+            )
+            .unwrap(),
+            device_key: device_key.map(str::to_owned),
+        };
+        socket
+            .send(TMessage::Text(serde_json::to_string(&auth).unwrap().into()))
+            .await
+            .unwrap();
+        let response: ControlAuthResponse = receive_json(&mut socket).await;
+        assert!(response.success, "{:?}", response.error);
+        socket
+    }
+
+    const TOUCH_WAIT: Duration = Duration::from_secs(10);
+
+    fn set_owned_last_seen(account: &crate::account::service::AccountState, last_seen_at: u64) {
+        account
+            .mutate(|store| {
+                store
+                    .machines
+                    .get_mut("rec-owned")
+                    .expect("rec-owned fixture")
+                    .last_seen_at = last_seen_at;
+                Ok(())
+            })
+            .expect("set last_seen_at");
+    }
+
+    fn owned_last_seen(account: &crate::account::service::AccountState) -> u64 {
+        account.load().unwrap().machines["rec-owned"].last_seen_at
+    }
+
+    /// Pins the fixture's `rec-owned` to `ident` with a stale `last_seen_at`.
+    fn pin_owned_record(
+        account: &crate::account::service::AccountState,
+        ident: &crate::remote::auth::MachineIdentity,
+        device_key: Option<String>,
+    ) {
+        account
+            .mutate(|store| {
+                let record = store
+                    .machines
+                    .get_mut("rec-owned")
+                    .expect("rec-owned fixture");
+                record.public_key = ident.public_key.clone();
+                record.device_key = device_key;
+                Ok(())
+            })
+            .expect("pin enrolled public key");
+        set_owned_last_seen(account, 5);
+    }
+
+    fn seed_enrollment_code(account: &crate::account::service::AccountState, code: &str) {
+        account
+            .mutate(|store| {
+                store.enrollment_codes.insert(
+                    crate::remote::auth::enrollment_code_hash(code),
+                    crate::account::store::EnrollmentCodeRecord {
+                        user_id: LEASE_USER.into(),
+                        account_origin: "https://relay.test".into(),
+                        expires_at: crate::account::store::now_secs() + 3600,
+                        ..Default::default()
+                    },
+                );
+                Ok(())
+            })
+            .expect("seed enrollment code");
+    }
+
+    /// Enrolls `ident` through the relay's embedded account routes with `device_key`.
+    async fn enroll_over_relay(
+        http: &str,
+        ident: &crate::remote::auth::MachineIdentity,
+        code: &str,
+        device_key: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let challenge: serde_json::Value = client
+            .post(format!("{http}/api/account/v1/machines/enroll/challenge"))
+            .json(&serde_json::json!({ "machineId": ident.machine_id }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let nonce = challenge["nonce"].as_str().expect("challenge nonce");
+        let now = crate::account::store::now_secs();
+        let code_hash = crate::remote::auth::enrollment_code_hash(code);
+        let request = crate::remote::account_protocol::AccountEnrollRequest {
+            api_version: 1,
+            enrollment_code: code.into(),
+            machine_id: ident.machine_id.clone(),
+            display_name: ident.display_name.clone(),
+            public_key: ident.public_key.clone(),
+            attach_public_key: ident.public_key.clone(),
+            platform: crate::remote::machine_protocol::Platform::Linux,
+            app_version: "2026.1217.1".into(),
+            nonce: nonce.into(),
+            timestamp: now,
+            signature: crate::remote::auth::sign_account_enrollment(
+                ident,
+                "https://relay.test",
+                &code_hash,
+                nonce,
+                now,
+            )
+            .unwrap(),
+            device_key: Some(device_key.into()),
+        };
+        let response = client
+            .post(format!("{http}/api/account/v1/machines/enroll"))
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        (status, response.json().await.unwrap())
+    }
+
+    /// Closes `control` and waits until the relay has unregistered its channel.
+    async fn close_control(state: &RelayState, mut control: TestSocket) {
+        let mut unregistrations = state.inner.control_unregistrations.subscribe();
+        let before = *unregistrations.borrow_and_update();
+        control.send(TMessage::Close(None)).await.unwrap();
+        timeout(
+            TOUCH_WAIT,
+            unregistrations.wait_for(|count| *count > before),
+        )
+        .await
+        .expect("the relay unregisters a closed control channel")
+        .expect("relay state alive");
+    }
+
+    /// Plan todo 2 (13): a device-key enroll never takes over a record whose control channel is
+    /// live on this relay, and takes it over once that channel has closed.
+    #[tokio::test]
+    async fn device_key_takeover_waits_until_the_live_control_channel_closes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = identity(33, "owned-machine");
+        let account = test_account_state(
+            tmp.path(),
+            LEASE_USER,
+            "session-token",
+            "owned-machine",
+            "other-machine",
+        );
+        let key = "d".repeat(64);
+        pin_owned_record(&account, &original, Some(key.clone()));
+        seed_enrollment_code(&account, "code-while-live");
+        seed_enrollment_code(&account, "code-after-close");
+        let state = RelayState::new_with_key_store(vec![], tmp.path().join("keys.json")).unwrap();
+        let (base, relay) =
+            spawn_test_relay_with_account_state(state.clone(), Some(account.clone())).await;
+        let http = base.replacen("ws://", "http://", 1);
+
+        let control = connect_control(&base, &original).await;
+        let (status, while_live) = enroll_over_relay(
+            &http,
+            &identity(34, "reinstall-while-live"),
+            "code-while-live",
+            &key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{while_live}");
+        let extra = while_live["machineRecordId"].as_str().unwrap().to_string();
+        assert_ne!(extra, "rec-owned", "a live record is never taken over");
+
+        // The owner removes the extra record, so rec-owned is the device's only record again.
+        let revoked = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("{http}/api/account/v1/machines/{extra}/revoke"))
+            .bearer_auth("session-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+        close_control(&state, control).await;
+
+        let (status, after_close) = enroll_over_relay(
+            &http,
+            &identity(35, "reinstall-after-close"),
+            "code-after-close",
+            &key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{after_close}");
+        assert_eq!(after_close["machineRecordId"], "rec-owned");
+        assert_eq!(after_close["enrollmentEpoch"], "2");
+        relay.abort();
+    }
+
+    /// Plan todo 2 (14): admission and an open channel refresh `last_seen_at`.
+    #[tokio::test]
+    async fn control_channel_refreshes_last_seen_on_admission_and_while_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ident = identity(36, "owned-machine");
+        let account = test_account_state(
+            tmp.path(),
+            LEASE_USER,
+            "session-token",
+            "owned-machine",
+            "other-machine",
+        );
+        pin_owned_record(&account, &ident, None);
+        let state = RelayState::new_with_key_store(vec![], tmp.path().join("keys.json")).unwrap();
+        *state.inner.machine_touch_interval.lock() = Some(Duration::from_millis(50));
+        let mut touches = state.inner.machine_touches.subscribe();
+        let (base, relay) =
+            spawn_test_relay_with_account_state(state.clone(), Some(account.clone())).await;
+        let connected_at = crate::account::store::now_secs();
+
+        let _control = connect_control(&base, &ident).await;
+        assert!(
+            owned_last_seen(&account) >= connected_at,
+            "admission records a sighting"
+        );
+
+        set_owned_last_seen(&account, 5);
+        // Touches run one after another, so the second one counted after the reset started
+        // after the reset committed.
+        let after_reset = *touches.borrow_and_update();
+        timeout(
+            TOUCH_WAIT,
+            touches.wait_for(|count| *count >= after_reset + 2),
+        )
+        .await
+        .expect("an open channel is touched periodically")
+        .expect("relay state alive");
+        assert!(owned_last_seen(&account) >= connected_at);
+        relay.abort();
+    }
+
+    /// Plan todo 2 (14): closing a channel is not a sighting, so a gone machine never reads as
+    /// online for the freshness window; a reconnect of the bound key is one.
+    #[tokio::test]
+    async fn closing_a_control_channel_does_not_refresh_last_seen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ident = identity(37, "owned-machine");
+        let account = test_account_state(
+            tmp.path(),
+            LEASE_USER,
+            "session-token",
+            "owned-machine",
+            "other-machine",
+        );
+        pin_owned_record(&account, &ident, None);
+        // The default 120 s interval: no periodic touch fires during this test.
+        let state = RelayState::new_with_key_store(vec![], tmp.path().join("keys.json")).unwrap();
+        let (base, relay) =
+            spawn_test_relay_with_account_state(state.clone(), Some(account.clone())).await;
+        let control = connect_control(&base, &ident).await;
+        set_owned_last_seen(&account, 5);
+
+        close_control(&state, control).await;
+        assert_eq!(owned_last_seen(&account), 5, "a close is not a sighting");
+
+        let reconnected_at = crate::account::store::now_secs();
+        let _again = connect_control(&base, &ident).await;
+        assert!(
+            owned_last_seen(&account) >= reconnected_at,
+            "re-admitting an already-bound key records a sighting"
+        );
+        relay.abort();
+    }
+
+    fn owned_device_key(account: &crate::account::service::AccountState) -> Option<String> {
+        let store = account.load().unwrap();
+        store.machines["rec-owned"].device_key.clone()
+    }
+
+    /// F4 backfill end-to-end: a pre-upgrade keyless enrolled machine backfills its device key on
+    /// control-channel admission (without overwriting on a later reconnect with another key), and
+    /// after it goes offline a reinstall with a new identity takes over that record (1 record,
+    /// epoch 2).
+    #[tokio::test]
+    async fn control_channel_backfills_keyless_record_then_reinstall_takes_it_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let original = identity(38, "owned-machine");
+        let account = test_account_state(
+            tmp.path(),
+            LEASE_USER,
+            "session-token",
+            "owned-machine",
+            "other-machine",
+        );
+        pin_owned_record(&account, &original, None);
+        assert_eq!(owned_device_key(&account), None);
+        seed_enrollment_code(&account, "code-reinstall");
+        let state = RelayState::new_with_key_store(vec![], tmp.path().join("keys.json")).unwrap();
+        let (base, relay) =
+            spawn_test_relay_with_account_state(state.clone(), Some(account.clone())).await;
+        let http = base.replacen("ws://", "http://", 1);
+
+        let key = "f".repeat(64);
+        let control = connect_control_with_device_key(&base, &original, Some(&key)).await;
+        let backfilled = owned_device_key(&account);
+        assert_eq!(backfilled.as_deref(), Some(key.as_str()));
+        close_control(&state, control).await;
+
+        // Reconnecting with a different key must never overwrite the backfilled key.
+        let other_key = "e".repeat(64);
+        let reconnect = connect_control_with_device_key(&base, &original, Some(&other_key)).await;
+        let after_reconnect = owned_device_key(&account);
+        assert_eq!(after_reconnect.as_deref(), Some(key.as_str()));
+        close_control(&state, reconnect).await;
+
+        // After the machine goes offline, a reinstall with a new identity and the same device key
+        // takes over the backfilled record instead of creating a duplicate.
+        let (status, body) = enroll_over_relay(
+            &http,
+            &identity(39, "reinstall-after-backfill"),
+            "code-reinstall",
+            &key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["machineRecordId"], "rec-owned");
+        assert_eq!(body["enrollmentEpoch"], "2");
+        let owned: Vec<_> = account
+            .load()
+            .unwrap()
+            .machines
+            .into_values()
+            .filter(|machine| machine.owner_user_id == LEASE_USER)
+            .collect();
+        assert_eq!(owned.len(), 1);
+        assert_eq!(owned[0].machine_id, "reinstall-after-backfill");
+        assert_eq!(owned[0].device_key.as_deref(), Some(key.as_str()));
+        relay.abort();
+    }
+
+    #[tokio::test]
+    async fn control_channel_with_omitted_device_key_leaves_record_keyless() {
+        fn fixed_key(_: &str) -> Option<String> {
+            Some("d".repeat(64))
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let original = identity(40, "owned-machine");
+        let account = test_account_state(
+            tmp.path(),
+            LEASE_USER,
+            "session-token",
+            "owned-machine",
+            "other-machine",
+        );
+        pin_owned_record(&account, &original, None);
+        assert_eq!(owned_device_key(&account), None);
+        let state = RelayState::new_with_key_store(vec![], tmp.path().join("keys.json")).unwrap();
+        let (base, relay) =
+            spawn_test_relay_with_account_state(state.clone(), Some(account.clone())).await;
+        let http = base.replacen("ws://", "http://", 1);
+
+        let client = crate::remote::relay_client::RelayClient::new(&http, "");
+        let record = crate::account::enroll_client::AccountEnrollmentRecord {
+            account_id: LEASE_USER.into(),
+            machine_record_id: "rec-owned".into(),
+            account_origin: http.clone(),
+            relay_origin: http,
+            enrollment_epoch: "1".into(),
+            enrolled_at: 1,
+            device_key_omitted: true,
+        };
+        let computed = client
+            .control_device_key_for_record(&record, fixed_key)
+            .await;
+        assert_eq!(
+            computed, None,
+            "persisted device_key_omitted must suppress ControlAuth.device_key"
+        );
+
+        let control = connect_control_with_device_key(&base, &original, computed.as_deref()).await;
+        assert_eq!(
+            owned_device_key(&account),
+            None,
+            "control connect without a device key must leave device_key NULL in the server DB"
+        );
+        close_control(&state, control).await;
         relay.abort();
     }
 }

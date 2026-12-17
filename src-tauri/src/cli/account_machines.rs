@@ -230,18 +230,27 @@ struct Machine {
     enrolled_at: u64,
     last_seen_at: u64,
     #[serde(default)]
+    online: bool,
+    #[serde(default)]
     this_machine: bool,
     #[serde(default)]
     duplicate: bool,
     /// Shares its display name with another record; shown only, never auto-selected.
     #[serde(default)]
     same_name: bool,
+    /// Stable per-device fingerprint from the account service; absent on records enrolled by
+    /// older clients or from installs that send none (containers, cloud slot boxes).
+    #[serde(default)]
+    device_key: Option<String>,
 }
 
 fn mark_duplicates(machines: &mut [Machine], current: Option<&str>) {
-    // Keep this machine; otherwise keep the most recently seen/enrolled record. Only the same
-    // machine id or the same signing key proves two records are one machine: hostnames repeat
-    // across real machines ("MacBook-Pro"), so a shared name is shown but never selected.
+    // Keep this machine; otherwise keep the most recently seen/enrolled record. The same
+    // machine id, the same signing key, or the same non-empty device key proves two records
+    // are one machine: hostnames repeat across real machines ("MacBook-Pro"), so a shared
+    // name is shown but never selected. Within a device-key group, live (`online == true`)
+    // records are never marked duplicate: two live installs sharing a device key are distinct
+    // running machines (such as cloned VMs), while any offline sibling is marked duplicate.
     machines.sort_by(|a, b| {
         let rank = |m: &Machine| {
             (
@@ -256,10 +265,23 @@ fn mark_duplicates(machines: &mut [Machine], current: Option<&str>) {
     });
     for index in 0..machines.len() {
         machines[index].this_machine = Some(machines[index].machine_record_id.as_str()) == current;
-        machines[index].duplicate = machines[..index].iter().any(|prior| {
+        let same_id_or_key = machines[..index].iter().any(|prior| {
             prior.machine_id == machines[index].machine_id
                 || prior.public_key == machines[index].public_key
         });
+        let same_device_key = !machines[index].online
+            && machines[index]
+                .device_key
+                .as_deref()
+                .filter(|key| !key.is_empty())
+                .is_some_and(|key| {
+                    machines.iter().enumerate().any(|(other, peer)| {
+                        other != index && peer.online && peer.device_key.as_deref() == Some(key)
+                    }) || machines[..index]
+                        .iter()
+                        .any(|prior| prior.device_key.as_deref() == Some(key))
+                });
+        machines[index].duplicate = same_id_or_key || same_device_key;
         machines[index].same_name = !machines[index].duplicate
             && machines.iter().enumerate().any(|(other, peer)| {
                 other != index
@@ -530,6 +552,91 @@ mod tests {
             duplicates,
             vec!["stale-id", "stale-key"],
             "the newest record of a machine is kept"
+        );
+    }
+
+    #[test]
+    fn duplicates_are_records_of_the_same_device_key() {
+        // A reinstall enrolls with a new machine id and a new signing key; only the shared
+        // device key proves the older record is the same physical machine.
+        let mut machines: Vec<Machine> = serde_json::from_value(serde_json::json!([
+            {"machineRecordId":"reinstalled","machineId":"a","displayName":"one","publicKey":"key-new","enrollmentEpoch":1,"lastSeenAt":50,"deviceKey":"f".repeat(64)},
+            {"machineRecordId":"prior-install","machineId":"b","displayName":"one","publicKey":"key-old","enrollmentEpoch":1,"lastSeenAt":10,"deviceKey":"f".repeat(64)}
+        ]))
+        .unwrap();
+        mark_duplicates(&mut machines, None);
+        let kept = machines
+            .iter()
+            .find(|m| m.machine_record_id == "reinstalled")
+            .unwrap();
+        assert!(!kept.duplicate, "the most recently seen record is kept");
+        let stale = machines
+            .iter()
+            .find(|m| m.machine_record_id == "prior-install")
+            .unwrap();
+        assert!(
+            stale.duplicate,
+            "an equal non-empty device key flags the older record"
+        );
+        assert!(
+            !stale.same_name,
+            "a device-key duplicate is not additionally reported as same-name"
+        );
+    }
+
+    #[test]
+    fn device_key_does_not_merge_records_without_or_with_distinct_keys() {
+        let mut machines: Vec<Machine> = serde_json::from_value(serde_json::json!([
+            {"machineRecordId":"newer","machineId":"a","displayName":"one","publicKey":"key-new","enrollmentEpoch":1,"lastSeenAt":50},
+            {"machineRecordId":"older-no-key","machineId":"b","displayName":"one","publicKey":"key-old","enrollmentEpoch":1,"lastSeenAt":10},
+            {"machineRecordId":"other-device","machineId":"c","displayName":"one","publicKey":"key-c","enrollmentEpoch":1,"lastSeenAt":5,"deviceKey":"e".repeat(64)},
+            {"machineRecordId":"empty-key","machineId":"d","displayName":"one","publicKey":"key-d","enrollmentEpoch":1,"lastSeenAt":2,"deviceKey":""}
+        ]))
+        .unwrap();
+        mark_duplicates(&mut machines, None);
+        assert!(
+            machines.iter().all(|m| !m.duplicate),
+            "absent, empty or distinct device keys never merge records"
+        );
+    }
+
+    #[test]
+    fn two_live_records_with_same_device_key_are_never_marked_duplicate() {
+        let mut machines: Vec<Machine> = serde_json::from_value(serde_json::json!([
+            {"machineRecordId":"live-a","machineId":"a","displayName":"vm","publicKey":"key-a","enrollmentEpoch":1,"lastSeenAt":50,"online":true,"deviceKey":"f".repeat(64)},
+            {"machineRecordId":"live-b","machineId":"b","displayName":"vm","publicKey":"key-b","enrollmentEpoch":1,"lastSeenAt":10,"online":true,"deviceKey":"f".repeat(64)}
+        ]))
+        .unwrap();
+        mark_duplicates(&mut machines, Some("live-a"));
+        assert!(
+            machines.iter().all(|m| !m.duplicate),
+            "two live records sharing a device key must never be marked duplicate"
+        );
+    }
+
+    #[test]
+    fn live_device_key_record_is_kept_and_offline_sibling_is_marked_duplicate() {
+        let mut machines: Vec<Machine> = serde_json::from_value(serde_json::json!([
+            {"machineRecordId":"offline-newer","machineId":"a","displayName":"box","publicKey":"key-a","enrollmentEpoch":1,"lastSeenAt":50,"online":false,"deviceKey":"f".repeat(64)},
+            {"machineRecordId":"live-older","machineId":"b","displayName":"box","publicKey":"key-b","enrollmentEpoch":1,"lastSeenAt":10,"online":true,"deviceKey":"f".repeat(64)}
+        ]))
+        .unwrap();
+        mark_duplicates(&mut machines, None);
+        let live = machines
+            .iter()
+            .find(|m| m.machine_record_id == "live-older")
+            .unwrap();
+        assert!(
+            !live.duplicate,
+            "the live record must never be marked duplicate"
+        );
+        let offline = machines
+            .iter()
+            .find(|m| m.machine_record_id == "offline-newer")
+            .unwrap();
+        assert!(
+            offline.duplicate,
+            "the offline sibling in a live device-key group must be marked duplicate"
         );
     }
 }

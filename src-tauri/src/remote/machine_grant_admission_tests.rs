@@ -77,6 +77,7 @@ fn seed_account(
         enrollment_epoch: 1,
         enrolled_at: now,
         last_seen_at: now,
+        device_key: None,
     };
     let seeded = machine.clone();
     state

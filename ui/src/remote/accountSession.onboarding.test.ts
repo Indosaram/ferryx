@@ -9,6 +9,7 @@ import {
   lookupMachineRequest,
   normalizeUserCode,
   revokeInstallKey,
+  revokeMachine,
 } from "./accountSession";
 
 const origin = "https://relay.example.com";
@@ -125,6 +126,24 @@ describe("accountSession onboarding client", () => {
     const { url, init } = lastCall();
     expect(url).toBe(`${origin}/api/account/v1/install-keys/key%2F1/revoke`);
     expect(init.method).toBe("POST");
+  });
+
+  it("revokeMachine posts the bearer token to the encoded machine revoke path and accepts 204", async () => {
+    fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
+    await expect(revokeMachine(origin, token, "rec/1")).resolves.toBeUndefined();
+    const { url, init } = lastCall();
+    expect(url).toBe(`${origin}/api/account/v1/machines/rec%2F1/revoke`);
+    expect(init.method).toBe("POST");
+    expect(new Headers(init.headers).get("Authorization")).toBe(`Bearer ${token}`);
+  });
+
+  it("revokeMachine surfaces the account's structured error", async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ code: "MACHINE_NOT_FOUND", message: "no such machine on this account" }, 404));
+    await expect(revokeMachine(origin, token, "rec-1")).rejects.toMatchObject({
+      code: "MACHINE_NOT_FOUND",
+      message: "no such machine on this account",
+      status: 404,
+    });
   });
 
   it("listPendingMachineRequests returns requests with their user code", async () => {

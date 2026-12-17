@@ -10,6 +10,9 @@ pub struct AccountEnrollmentStatus {
     pub enrolled: bool,
     pub account_origin: Option<String>,
     pub enrolled_at: Option<u64>,
+    /// The account record this installation is enrolled as, so Settings can tell this machine
+    /// apart from the others on the account.
+    pub machine_record_id: Option<String>,
 }
 
 impl From<Option<AccountEnrollmentRecord>> for AccountEnrollmentStatus {
@@ -19,11 +22,13 @@ impl From<Option<AccountEnrollmentRecord>> for AccountEnrollmentStatus {
                 enrolled: true,
                 account_origin: Some(record.account_origin),
                 enrolled_at: Some(record.enrolled_at),
+                machine_record_id: Some(record.machine_record_id),
             },
             None => Self {
                 enrolled: false,
                 account_origin: None,
                 enrolled_at: None,
+                machine_record_id: None,
             },
         }
     }
@@ -64,4 +69,30 @@ pub async fn cmd_account_enroll_this_machine(
             .map_err(|error| IpcError::new(IpcErrorCode::from_code_str(&error.code), error.message))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enrollment_status_carries_the_machine_record_id() {
+        let status: AccountEnrollmentStatus = Some(AccountEnrollmentRecord {
+            account_id: "account-1".into(),
+            machine_record_id: "record-1".into(),
+            account_origin: "https://relay.example.com".into(),
+            relay_origin: "https://relay.example.com".into(),
+            enrollment_epoch: "1".into(),
+            enrolled_at: 7,
+            device_key_omitted: false,
+        })
+        .into();
+        let wire = serde_json::to_value(&status).unwrap();
+        assert_eq!(wire["machineRecordId"], "record-1");
+        assert_eq!(wire["enrolled"], true);
+
+        let wire = serde_json::to_value(AccountEnrollmentStatus::from(None)).unwrap();
+        assert!(wire["machineRecordId"].is_null());
+        assert_eq!(wire["enrolled"], false);
+    }
 }

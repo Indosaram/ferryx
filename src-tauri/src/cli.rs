@@ -3884,6 +3884,7 @@ fn enroll_and_start_service(
                 &origin,
                 &enrollment_code,
                 name.as_deref(),
+                crate::account::enroll_client::DeviceKeyPolicy::Compute,
             )
             .await
             .map_err(|error| up_error_from_enroll(&origin, &error))?;
@@ -6860,6 +6861,7 @@ mod tests {
             relay_origin: "https://relay.example".into(),
             enrollment_epoch: "1".into(),
             enrolled_at: 1,
+            device_key_omitted: false,
         };
         assert!(enrolled_to_origin(&record, "https://relay.example/"));
         assert!(!enrolled_to_origin(&record, "https://other.example"));
