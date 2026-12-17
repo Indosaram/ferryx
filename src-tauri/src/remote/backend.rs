@@ -112,9 +112,23 @@ pub struct RemoteSessionDetails {
     /// daemon. A reader of such a session is served from the hub's own screen mirror instead
     /// of replaying retained history into a private parser. Defaults to `false`; the
     /// hub-owning router sets it.
-    #[serde(default)]
     #[doc(hidden)]
     pub hub_owned: bool,
+}
+
+impl Default for RemoteSessionDetails {
+    fn default() -> Self {
+        Self {
+            session_id: String::new(),
+            workspace_id: None,
+            worktree_label: None,
+            worktree_path: None,
+            running: false,
+            cols: 80,
+            rows: 24,
+            hub_owned: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1010,7 +1010,7 @@ mod tests {
         let cache = ReferenceScreenCache::new();
         // The replay the cache would have built, over the same bytes.
         let mut expected_mirror = RemoteTerminalMirror::for_screen_reads(60, 12).expect("mirror");
-        let expected = super::screen::snapshot_reference_screen_segments(
+        let expected = super::super::screen::snapshot_reference_screen_segments(
             &mut expected_mirror,
             Some(
                 &backend
