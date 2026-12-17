@@ -42,8 +42,8 @@ import { isTerminalTab } from "../lib/types";
 import { defaultContentForTab, focusedPaneSessionId, getTabPaneLayout, normalizeLayout, toPaneContent } from "../state/layout";
 import { paneBroadcastStore, usePaneBroadcastSelection } from "../state/paneBroadcast";
 import { computeTerminalTabDisplay, type TerminalTabDisplay } from "../state/tabDisplay";
-import { isChatCapableBinding, isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
-import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
+import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
+import { chatBindingNotice, chatBindingOf, isStandbyBackendSessionId, type ChatBinding } from "../lib/sessionLifecycle";
 import { formatPaneDebugInfo } from "../lib/paneDebugInfo";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { createFileTabMenuHandlers } from "../lib/fileTabPaths";
@@ -1876,16 +1876,10 @@ const PaneLeafView = React.memo(function PaneLeafView({
   // The terminal stays mounted under the chat view so its PTY binding and scrollback survive a toggle.
   // In a remote project only a daemon-proxied pane serves chat. A pane not bound yet (new or
   // reconnecting) waits for its binding; one bound some other way (the old SSH helper) never will.
-  const backendSessionId = session?.backendSessionId ?? null;
-  const chatBinding: "capable" | "connecting" | "legacy" =
-    content.kind !== "terminal" || isChatCapableBinding(chatRemoteProject, backendSessionId)
-      ? "capable"
-      : backendSessionId === null || isStandbyBackendSessionId(backendSessionId)
-        ? "connecting"
-        : "legacy";
+  const chatBinding: ChatBinding = content.kind !== "terminal" ? "capable" : chatBindingOf(chatRemoteProject, session);
   const chatWanted = view === "chat" && content.kind === "terminal" && Boolean(renderChatPane);
   const chatShown = chatWanted && chatBinding === "capable";
-  const awaitingChatBinding = chatWanted && chatBinding === "connecting";
+  const awaitingChatBinding = chatWanted && (chatBinding === "connecting" || chatBinding === "failed");
   const [chatBindingTimedOut, setChatBindingTimedOut] = React.useState(false);
   const [chatBindingAttempt, setChatBindingAttempt] = React.useState(0);
   React.useEffect(() => {
@@ -1896,9 +1890,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
       setChatBindingTimedOut(false);
     };
   }, [awaitingChatBinding, chatBindingAttempt]);
-  // An explicit spawn rejection leaves the pane exited with no backend; a failed reconnect says so.
-  const chatSpawnFailed = awaitingChatBinding && (session?.reconnectLifecycle === "failed" ||
-    session?.lifecycle === "failed" || (backendSessionId === null && session?.lifecycle === "exited"));
+  const chatSpawnFailed = awaitingChatBinding && chatBinding === "failed";
   const chatBindingFailed = chatSpawnFailed || (awaitingChatBinding && chatBindingTimedOut);
   const paneIsAgent = content.kind === "terminal" &&
     isChatSupportedAgent(session?.agentType ?? activity?.agentType);
@@ -1906,13 +1898,8 @@ const PaneLeafView = React.memo(function PaneLeafView({
     chatBinding === "capable" && (chatShown || (chatViewAvailable && paneIsAgent));
   const toggleView = () => onSetPaneView?.(tab.id, leafId, chatShown ? "terminal" : "chat");
   const chatHost = remoteHostLabel || "the remote machine";
-  const chatNotice = !chatWanted || chatShown
-    ? null
-    : chatBinding === "legacy"
-      ? `Chat needs Ferryx's daemon on ${chatHost}. Reopen this pane to use chat.`
-      : chatBindingFailed
-        ? `Could not connect chat to ${chatHost}.`
-        : `Connecting chat to ${chatHost}...`;
+  const noticeBinding = chatBinding === "legacy" ? "legacy" : chatBindingFailed ? "failed" : "connecting";
+  const chatNotice = !chatWanted || chatShown ? null : chatBindingNotice(noticeBinding, chatHost);
 
   // A remote pane that still owns its target reattaches it; one whose backend is gone (standby)
   // recovers like a local pane: resume the agent or open a new shell.
@@ -2363,7 +2350,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
                   {chatNotice ? (
                     <div
                       data-testid="pane-chat-notice"
-                      data-chat-binding={chatBindingFailed ? "failed" : chatBinding}
+                      data-chat-binding={noticeBinding}
                       role="status"
                       className="absolute inset-x-0 top-5 z-20 flex items-center gap-2 border-b border-border/60 bg-muted/90 px-2 py-1 text-[11px] text-muted-foreground"
                     >
