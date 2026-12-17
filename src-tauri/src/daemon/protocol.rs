@@ -79,6 +79,12 @@ pub const AGENT_PROMPT_CAPABILITY: &str = "agentPromptV1";
 /// all. The caller therefore negotiates this name on the very connection that would carry the
 /// request, instead of inferring support from the older name.
 pub const AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY: &str = "agentPromptResolveAmbiguousV1";
+/// Advertised in `GetCapabilities` by a daemon that serves `ReferenceChatFile` and
+/// `StructuredChatForward`, the requests that forward a pane's chat to the paired host owning it.
+///
+/// A daemon older than the GUI cannot decode either request and answers it with a code-less
+/// `Malformed request`, so the GUI negotiates this name first and never sends one to it.
+pub const PANE_CHAT_FORWARD_CAPABILITY: &str = "paneChatForwardV1";
 /// Advertised in `GetCapabilities` by a daemon that spawns `TerminalStartup::AgentLaunch`.
 pub const AGENT_LAUNCH_CAPABILITY: &str = "agentLaunchV1";
 /// Advertised in `GetCapabilities` by a daemon that spawns `TerminalStartup::SetupCommand`.

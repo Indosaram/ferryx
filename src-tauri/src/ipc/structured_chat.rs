@@ -247,7 +247,7 @@ pub async fn cmd_paired_structured_chat(
 ) -> Result<Value, IpcError> {
     let mutates = crate::remote::structured_chat_forward::op_mutates(&request.op);
     let response = daemon
-        .send_request_one_shot(DaemonRequest::StructuredChatForward { route, request })
+        .send_pane_chat_forward(DaemonRequest::StructuredChatForward { route, request })
         .await
         .map_err(|error| forward_transport_failure(mutates, error))?;
     paired_reply(response)
@@ -392,13 +392,23 @@ mod tests {
         })
         .unwrap();
         assert_eq!(ok, body);
-        let older = paired_reply(DaemonResponse::Error {
-            message: "Malformed request: unknown variant `structuredChatForward`".into(),
+        let refused = paired_reply(DaemonResponse::Error {
+            message: "refused".into(),
             code: None,
             details: None,
         })
         .unwrap_err();
-        assert_eq!(older.code, IpcErrorCode::InternalError);
+        assert_eq!(refused.code, IpcErrorCode::InternalError);
+
+        // A daemon older than the forward is never sent it (`send_pane_chat_forward`); its
+        // refusal keeps the named cause through the transport mapping, even for a mutation.
+        let older =
+            forward_transport_failure(true, crate::daemon::client::local_daemon_too_old_for_chat());
+        assert_eq!(older.code, IpcErrorCode::DaemonUpgradeRequired);
+        assert_eq!(
+            older.details.unwrap()["cause"],
+            crate::daemon::client::LOCAL_DAEMON_TOO_OLD_CAUSE
+        );
     }
 
     #[test]

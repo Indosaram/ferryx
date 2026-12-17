@@ -455,11 +455,12 @@ describe("DesktopChatPane", () => {
     ["unreachable", "studio is not reachable right now."],
     ["repairRequired", "Pair studio again to use chat."],
     ["expired", "This pane's session on studio has ended."],
-  ])("names the owning host when it refuses a file for %s", async (cause, sentence) => {
+    // This computer's own daemon predates the forward: it names no host.
+    ["localDaemonTooOld", "Update Ferryx on this computer to use chat here: its background service is older than this app."],
+  ])("names the refusal when a file is refused for %s", async (cause, sentence) => {
+    const details = cause === "localDaemonTooOld" ? { cause } : { hostId: "host-9", hostLabel: "studio", cause };
     const stage = vi.fn<DesktopChatFileStaging["transport"]["stage"]>(async () => {
-      throw new ReferenceFileError("UNSUPPORTED", "wire text the pane never shows", false, {
-        hostId: "host-9", hostLabel: "studio", cause,
-      });
+      throw new ReferenceFileError("UNSUPPORTED", "wire text the pane never shows", false, details);
     });
     const fileStaging: DesktopChatFileStaging = {
       capabilities: [DESKTOP_CHAT_FILE_CAPABILITY],
@@ -484,8 +485,12 @@ describe("DesktopChatPane", () => {
     expect(screen.queryByText("wire text the pane never shows")).toBeNull();
     // The banner names the refusal once; the composer does not repeat it as an attach error.
     expect(capturedWorkspaceProps.calls.at(-1)?.attachError).toBeNull();
-    if (cause === "ownerTooOld") expect(screen.queryByTestId("chat-host-refusal-retry")).toBeNull();
-    else expect(screen.getByTestId("chat-host-refusal-retry")).toBeInTheDocument();
+    // Retry cannot help an older Ferryx, on the owner or on this computer.
+    if (cause === "ownerTooOld" || cause === "localDaemonTooOld") {
+      expect(screen.queryByTestId("chat-host-refusal-retry")).toBeNull();
+    } else {
+      expect(screen.getByTestId("chat-host-refusal-retry")).toBeInTheDocument();
+    }
     fireEvent.click(screen.getByTestId("chat-host-refusal-terminal"));
     expect(onViewTerminal).toHaveBeenCalledTimes(1);
   });

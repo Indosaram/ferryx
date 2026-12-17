@@ -234,6 +234,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY);
     capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1);
     capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1);
+    capabilities.push(crate::daemon::protocol::PANE_CHAT_FORWARD_CAPABILITY);
     capabilities.extend([
         crate::daemon::protocol::AGENT_GUARD_V1,
         crate::daemon::protocol::INBOX_ASK_V1,

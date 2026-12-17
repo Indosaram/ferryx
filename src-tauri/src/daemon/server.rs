@@ -6629,6 +6629,7 @@ impl DaemonServer {
         capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY.into());
         capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1.into());
         capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1.into());
+        capabilities.push(crate::daemon::protocol::PANE_CHAT_FORWARD_CAPABILITY.into());
         // Team-machine requests this daemon serves (the arms in `team_machine`, and the
         // inbox/triage/scheduled-send/host-resources agent-control ops).
         for capability in [

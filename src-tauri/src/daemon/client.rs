@@ -751,6 +751,72 @@ mod paired_host_compatibility_tests {
         }
     }
 
+    /// A daemon older than the pane-chat forwards cannot decode them: it receives no frame, and
+    /// the caller gets a refusal named by its cause instead of `Malformed request`.
+    #[tokio::test]
+    async fn a_pane_chat_forward_is_never_sent_to_a_daemon_that_predates_it() {
+        let root = tempfile::tempdir().expect("socket directory");
+        let socket = root.path().join("pane-chat.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind peer");
+        let peer = async {
+            let (stream, _) = listener.accept().await.expect("connect");
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("handshake");
+            assert!(matches!(
+                serde_json::from_str::<DaemonRequest>(&line).expect("handshake request"),
+                DaemonRequest::Handshake { .. }
+            ));
+            writer.write_all(format!("{{\"type\":\"handshakeOk\",\"version\":{DAEMON_PROTOCOL_VERSION},\"pid\":1,\"epoch\":1}}\n").as_bytes()).await.expect("handshake reply");
+            line.clear();
+            reader.read_line(&mut line).await.expect("capability query");
+            assert!(matches!(
+                serde_json::from_str::<DaemonRequest>(&line).expect("query"),
+                DaemonRequest::GetCapabilities
+            ));
+            let response = DaemonResponse::CapabilitiesOk {
+                capabilities: vec!["agentPromptV1".to_string()],
+            };
+            let mut bytes = serde_json::to_vec(&response).expect("serialize capabilities");
+            bytes.push(b'\n');
+            writer.write_all(&bytes).await.expect("capability reply");
+            line.clear();
+            let count = reader
+                .read_line(&mut line)
+                .await
+                .expect("next request or EOF");
+            assert_eq!(count, 0, "an older daemon must never receive the forward");
+        };
+        let client = DaemonClient::new_with_socket(socket);
+        let action = client.send_pane_chat_forward(DaemonRequest::StructuredChatForward {
+            route: crate::daemon::protocol::StructuredChatRoute::Host {
+                host_id: "host-1".into(),
+            },
+            request: serde_json::from_value(serde_json::json!({
+                "op": "turn",
+                "sessionId": "sc-1",
+                "body": { "text": "hi" },
+            }))
+            .expect("a structured-chat request"),
+        });
+        let (_, result) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) })
+                .await
+                .expect("bounded event-driven exchange");
+        let error = result.expect_err("an older daemon is refused before the forward");
+        assert_eq!(error.code, IpcErrorCode::DaemonUpgradeRequired);
+        assert_eq!(
+            error
+                .details
+                .as_ref()
+                .and_then(|details| details.get("cause"))
+                .and_then(serde_json::Value::as_str),
+            Some(LOCAL_DAEMON_TOO_OLD_CAUSE)
+        );
+        assert!(!client.upgrade_requested.load(Ordering::SeqCst));
+    }
+
     #[tokio::test]
     async fn old_daemon_unknown_capability_never_receives_upgrade_or_secret() {
         let root = tempfile::tempdir().unwrap();
@@ -1971,6 +2037,20 @@ pub(crate) fn delivery_outcome_unknown(error: &IpcError) -> bool {
         .and_then(|details| details.get("type"))
         .and_then(serde_json::Value::as_str);
     error.code == IpcErrorCode::OperationOutcomeUnknown || delivery == Some("ambiguousDelivery")
+}
+
+/// The `details.cause` of a pane-chat refusal from this computer's own daemon when it predates
+/// the pane-chat forwards (`paneChatForwardV1`).
+pub(crate) const LOCAL_DAEMON_TOO_OLD_CAUSE: &str = "localDaemonTooOld";
+
+/// This computer's daemon predates the pane-chat forwards. Named by `details.cause`, so the chat
+/// pane words it once and offers no Retry: the same daemon answers the same way until it updates.
+pub(crate) fn local_daemon_too_old_for_chat() -> IpcError {
+    IpcError::new(
+        IpcErrorCode::DaemonUpgradeRequired,
+        "The running Ferryx daemon predates chat on paired panes; it works after the daemon restarts",
+    )
+    .with_details(json!({ "cause": LOCAL_DAEMON_TOO_OLD_CAUSE }))
 }
 
 fn daemon_socket_trust_error(message: String) -> IpcError {
@@ -7634,6 +7714,25 @@ impl DaemonClient {
             DaemonResponse::AgentPromptResolveAmbiguousOk => Ok(()),
             other => Err(agent_prompt_failure(other)),
         }
+    }
+
+    /// Sends a pane-chat forward (`ReferenceChatFile` or `StructuredChatForward`) exactly as
+    /// [`Self::send_request_one_shot`] does, but only to a daemon that advertises
+    /// `paneChatForwardV1`.
+    ///
+    /// A daemon older than this GUI cannot decode either request and would answer with a raw
+    /// `Malformed request: unknown variant`. It receives no frame; the caller gets
+    /// [`local_daemon_too_old_for_chat`] instead. The daemon is never restarted for this: it
+    /// owns every PTY, and it serves the forward once it is updated in its own time.
+    pub async fn send_pane_chat_forward(
+        &self,
+        request: DaemonRequest,
+    ) -> Result<DaemonResponse, IpcError> {
+        let capability = crate::daemon::protocol::PANE_CHAT_FORWARD_CAPABILITY;
+        if !self.supports_capability(capability).await? {
+            return Err(local_daemon_too_old_for_chat());
+        }
+        self.send_request_one_shot(request).await
     }
 
     pub async fn ping(&self) -> Result<(), IpcError> {
