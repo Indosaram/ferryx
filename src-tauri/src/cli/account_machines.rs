@@ -236,12 +236,17 @@ struct Machine {
     /// Shares its display name with another record; shown only, never auto-selected.
     #[serde(default)]
     same_name: bool,
+    /// Stable per-device fingerprint from the account service; absent on records enrolled by
+    /// older clients or from installs that send none (containers, cloud slot boxes).
+    #[serde(default)]
+    device_key: Option<String>,
 }
 
 fn mark_duplicates(machines: &mut [Machine], current: Option<&str>) {
-    // Keep this machine; otherwise keep the most recently seen/enrolled record. Only the same
-    // machine id or the same signing key proves two records are one machine: hostnames repeat
-    // across real machines ("MacBook-Pro"), so a shared name is shown but never selected.
+    // Keep this machine; otherwise keep the most recently seen/enrolled record. The same
+    // machine id, the same signing key, or the same non-empty device key proves two records
+    // are one machine: hostnames repeat across real machines ("MacBook-Pro"), so a shared
+    // name is shown but never selected.
     machines.sort_by(|a, b| {
         let rank = |m: &Machine| {
             (
@@ -259,6 +264,10 @@ fn mark_duplicates(machines: &mut [Machine], current: Option<&str>) {
         machines[index].duplicate = machines[..index].iter().any(|prior| {
             prior.machine_id == machines[index].machine_id
                 || prior.public_key == machines[index].public_key
+                || match (&prior.device_key, &machines[index].device_key) {
+                    (Some(prior_key), Some(key)) => !prior_key.is_empty() && prior_key == key,
+                    _ => false,
+                }
         });
         machines[index].same_name = !machines[index].duplicate
             && machines.iter().enumerate().any(|(other, peer)| {
@@ -530,6 +539,51 @@ mod tests {
             duplicates,
             vec!["stale-id", "stale-key"],
             "the newest record of a machine is kept"
+        );
+    }
+
+    #[test]
+    fn duplicates_are_records_of_the_same_device_key() {
+        // A reinstall enrolls with a new machine id and a new signing key; only the shared
+        // device key proves the older record is the same physical machine.
+        let mut machines: Vec<Machine> = serde_json::from_value(serde_json::json!([
+            {"machineRecordId":"reinstalled","machineId":"a","displayName":"one","publicKey":"key-new","enrollmentEpoch":1,"lastSeenAt":50,"deviceKey":"f".repeat(64)},
+            {"machineRecordId":"prior-install","machineId":"b","displayName":"one","publicKey":"key-old","enrollmentEpoch":1,"lastSeenAt":10,"deviceKey":"f".repeat(64)}
+        ]))
+        .unwrap();
+        mark_duplicates(&mut machines, None);
+        let kept = machines
+            .iter()
+            .find(|m| m.machine_record_id == "reinstalled")
+            .unwrap();
+        assert!(!kept.duplicate, "the most recently seen record is kept");
+        let stale = machines
+            .iter()
+            .find(|m| m.machine_record_id == "prior-install")
+            .unwrap();
+        assert!(
+            stale.duplicate,
+            "an equal non-empty device key flags the older record"
+        );
+        assert!(
+            !stale.same_name,
+            "a device-key duplicate is not additionally reported as same-name"
+        );
+    }
+
+    #[test]
+    fn device_key_does_not_merge_records_without_or_with_distinct_keys() {
+        let mut machines: Vec<Machine> = serde_json::from_value(serde_json::json!([
+            {"machineRecordId":"newer","machineId":"a","displayName":"one","publicKey":"key-new","enrollmentEpoch":1,"lastSeenAt":50},
+            {"machineRecordId":"older-no-key","machineId":"b","displayName":"one","publicKey":"key-old","enrollmentEpoch":1,"lastSeenAt":10},
+            {"machineRecordId":"other-device","machineId":"c","displayName":"one","publicKey":"key-c","enrollmentEpoch":1,"lastSeenAt":5,"deviceKey":"e".repeat(64)},
+            {"machineRecordId":"empty-key","machineId":"d","displayName":"one","publicKey":"key-d","enrollmentEpoch":1,"lastSeenAt":2,"deviceKey":""}
+        ]))
+        .unwrap();
+        mark_duplicates(&mut machines, None);
+        assert!(
+            machines.iter().all(|m| !m.duplicate),
+            "absent, empty or distinct device keys never merge records"
         );
     }
 }
