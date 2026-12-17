@@ -126,7 +126,9 @@ export function buildManifest({ version, records }) {
     }
     platforms[record.platform] = { url: assetUrl(version, record.file), sha256: record.sha256, size: record.size };
   }
-  return { version, platforms };
+  // schemaVersion 1 is what the stager (stage-engine.mjs fetchManifest) reads; a manifest
+  // without the field is refused at staging time, and the app ignores unknown fields.
+  return { schemaVersion: 1, version, platforms };
 }
 
 /** Detached signature over the exact manifest bytes, base64 (what engine_install.rs reads). */
