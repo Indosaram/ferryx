@@ -1162,8 +1162,10 @@ fn a_macos_cli_with_adjacent_daemon_bundle_stages_the_bundle_and_launchd_plist_p
     );
     let args = crate::daemon::launchd::plist_program_arguments(&plist).unwrap();
     assert_eq!(args[0], staged.executable.to_string_lossy());
+    // Compare path components, not a literal with forward slashes: this runs off macOS too, where
+    // the staged path uses the platform separator.
     assert!(
-        args[0].contains("Ferryx Daemon.app/Contents/MacOS/ferryx"),
+        Path::new(&args[0]).ends_with(&expected_suffix),
         "plist must point into Ferryx Daemon.app: {args:?}"
     );
 }
