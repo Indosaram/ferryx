@@ -1060,7 +1060,104 @@ pub async fn endpoint_owner_pid_at(socket_path: &Path) -> Option<u32> {
 
 #[cfg(not(unix))]
 pub async fn endpoint_owner_pid() -> Option<u32> {
-    None
+    endpoint_owner_pid_at(&crate::daemon::server::get_socket_path()).await
+}
+
+/// [`endpoint_owner_pid`] against an explicit `daemon.port` path on Windows/non-Unix, using the
+/// sibling `daemon.token` file for loopback handshake authentication.
+#[cfg(not(unix))]
+pub async fn endpoint_owner_pid_at(port_path: &Path) -> Option<u32> {
+    let port: u16 = fs::read_to_string(port_path).ok()?.trim().parse().ok()?;
+    let token = read_transport_token_for(port_path)?;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let stream = tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(addr))
+        .await
+        .ok()?
+        .ok()?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut json = serde_json::to_string(&DaemonRequest::Handshake {
+        version: DAEMON_PROTOCOL_VERSION,
+        token: Some(token),
+    })
+    .ok()?;
+    json.push('\n');
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        write_half.write_all(json.as_bytes()),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let _ = tokio::time::timeout(Duration::from_secs(2), write_half.flush()).await;
+
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    let read = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+        .await
+        .ok()?
+        .ok()?;
+    if read == 0 {
+        return None;
+    }
+    match serde_json::from_str::<DaemonResponse>(&line) {
+        Ok(DaemonResponse::HandshakeOk { pid, .. }) => Some(pid),
+        _ => None,
+    }
+}
+
+#[cfg(all(test, not(unix)))]
+mod endpoint_owner_probe_windows_tests {
+    use super::*;
+    use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn a_live_windows_daemon_reports_its_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let port_path = dir.path().join("daemon.port");
+        fs::write(&port_path, port.to_string()).unwrap();
+        fs::write(dir.path().join("daemon.token"), "probe-tok").unwrap();
+
+        let peer = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            match serde_json::from_str::<DaemonRequest>(&line).unwrap() {
+                DaemonRequest::Handshake { token, .. } => {
+                    assert_eq!(token.as_deref(), Some("probe-tok"));
+                }
+                other => panic!("expected Handshake, got {other:?}"),
+            }
+            let mut reply = serde_json::to_string(&DaemonResponse::HandshakeOk {
+                version: DAEMON_PROTOCOL_VERSION,
+                pid: 4242,
+                epoch: 7,
+                binary_path: None,
+                binary_mtime_ms: None,
+                daemon_version: None,
+                capabilities: Vec::new(),
+                admission_time_unix_ms: None,
+            })
+            .unwrap();
+            reply.push('\n');
+            write.write_all(reply.as_bytes()).await.unwrap();
+        });
+
+        assert_eq!(endpoint_owner_pid_at(&port_path).await, Some(4242));
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_absent_windows_endpoint_owns_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            endpoint_owner_pid_at(&dir.path().join("daemon.port")).await,
+            None
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

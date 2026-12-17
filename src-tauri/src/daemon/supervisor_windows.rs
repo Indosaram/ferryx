@@ -1032,7 +1032,9 @@ mod platform {
         // SAFETY: `token` was opened above and is closed exactly once.
         unsafe { CloseHandle(token) };
         if read == 0 {
-            return Err(format!("GetTokenInformation(TokenUser) failed: {read_error}"));
+            return Err(format!(
+                "GetTokenInformation(TokenUser) failed: {read_error}"
+            ));
         }
         // SAFETY: on success the buffer starts with a TOKEN_USER whose SID points into the buffer,
         // which outlives the lookup below.
@@ -1705,7 +1707,9 @@ mod tests {
     #[test]
     fn process_account_matches_whoami() {
         let output = std::process::Command::new("whoami").output().unwrap();
-        let whoami = String::from_utf8_lossy(&output.stdout).trim().to_lowercase();
+        let whoami = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .to_lowercase();
         assert_eq!(
             super::platform::process_account().unwrap().to_lowercase(),
             whoami
@@ -1802,7 +1806,9 @@ mod tests {
             ("FERRYX_QA_RUN_ID", "run-1"),
         ];
         let user: Vec<(&str, &str)> = base.into_iter().chain(barrier).collect();
-        assert!(!generation_definition(&env_of(&user), FAKE_ACCOUNT, &staged).contains("FERRYX_QA_"));
+        assert!(
+            !generation_definition(&env_of(&user), FAKE_ACCOUNT, &staged).contains("FERRYX_QA_")
+        );
 
         let qa: Vec<(&str, &str)> = base
             .into_iter()

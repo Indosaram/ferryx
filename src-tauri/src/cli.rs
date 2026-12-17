@@ -4202,7 +4202,8 @@ fn detached_daemon_log_path() -> Option<std::path::PathBuf> {
 }
 
 /// Starts `<current exe> --daemon` in its own session (unix `setsid`, SIGHUP ignored; Windows
-/// detached, no console), stdio to `<data dir>/daemon.log`. Returns the child pid.
+/// detached, no console, explicit stdio-only handle list), stdio to `<data dir>/daemon.log`.
+/// Returns the child pid.
 fn spawn_detached_daemon() -> Result<u32, String> {
     let executable = std::env::current_exe()
         .map_err(|error| format!("cannot resolve the current executable: {error}"))?;
@@ -4221,24 +4222,37 @@ fn spawn_detached_daemon() -> Result<u32, String> {
     let log = options
         .open(&log_path)
         .map_err(|error| format!("cannot open {}: {error}", log_path.display()))?;
-    let log_err = log
-        .try_clone()
-        .map_err(|error| format!("cannot open {}: {error}", log_path.display()))?;
-    let mut command = std::process::Command::new(executable);
-    command
-        .arg("--daemon")
-        .env_remove(INSTALL_KEY_ENV)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::from(log))
-        .stderr(std::process::Stdio::from(log_err));
-    crate::util::detach_launched_child(&mut command);
-    let child = command
-        .spawn()
-        .map_err(|error| format!("cannot start the daemon: {error}"))?;
-    let pid = child.id();
-    // The daemon outlives this short-lived CLI on purpose; init reaps it after this process exits.
-    drop(child);
-    Ok(pid)
+    #[cfg(windows)]
+    {
+        crate::util::spawn_detached_windows(
+            &executable,
+            &["--daemon"],
+            &[INSTALL_KEY_ENV],
+            Some(&log),
+        )
+        .map_err(|error| format!("cannot start the daemon: {error}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let log_err = log
+            .try_clone()
+            .map_err(|error| format!("cannot open {}: {error}", log_path.display()))?;
+        let mut command = std::process::Command::new(executable);
+        command
+            .arg("--daemon")
+            .env_remove(INSTALL_KEY_ENV)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(log))
+            .stderr(std::process::Stdio::from(log_err));
+        crate::util::detach_launched_child(&mut command);
+        let child = command
+            .spawn()
+            .map_err(|error| format!("cannot start the daemon: {error}"))?;
+        let pid = child.id();
+        // The daemon outlives this short-lived CLI on purpose; init reaps it after this process exits.
+        drop(child);
+        Ok(pid)
+    }
 }
 
 /// Waits (bounded) for a daemon to answer on the endpoint after a detached start.
@@ -4246,9 +4260,6 @@ fn wait_for_answering_daemon(
     runtime: &tokio::runtime::Runtime,
     timeout: std::time::Duration,
 ) -> Option<u32> {
-    if !cfg!(unix) {
-        return None;
-    }
     runtime.block_on(async {
         let until = std::time::Instant::now() + timeout;
         loop {
