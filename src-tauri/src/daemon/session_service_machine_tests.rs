@@ -1514,7 +1514,9 @@ async fn a_session_has_exactly_one_daemon_engine_after_attach() {
         .await
         .expect("the metadata owner ran")
         .unwrap();
-    let (attachment, _) = hub.subscribe_with_screen_mirror(&session_id, None).unwrap();
+    let (attachment, _, _) = hub
+        .subscribe_with_screen_mirror_for_owner(&session_id, None, false)
+        .unwrap();
     drop(attachment);
     let mut subscriber = crate::remote::mirror::GridSubscriber::new(120, 40);
     hub.grid_frame(&session_id, &mut subscriber).unwrap();

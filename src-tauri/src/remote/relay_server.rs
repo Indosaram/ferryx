@@ -12226,15 +12226,11 @@ mod tests {
 
                             #[cfg(windows)]
                             {
-                                // Counted cumulatively and never erased: answering is per query,
-                                // so the window must only grow or a later query reads as answered.
+                                // Counted cumulatively and never erased: the daemon already answers
+                                // ConPTY's ESC[6n], so once the query appears we only send the test
+                                // command (without writing a duplicate CPR into the shell).
                                 let queries = seen.matches("\x1b[6n").count();
                                 while answered_queries < queries {
-                                    // Answer both replayed startup and live queries here.
-                                    terminal_socket
-                                        .send(TMessage::Binary(b"\x1b[1;1R".to_vec().into()))
-                                        .await
-                                        .unwrap();
                                     terminal_socket
                                         .send(TMessage::Binary(
                                             b"set Q4_WORD=executed\recho ferryx_%Q4_WORD%_marker\r"

@@ -159,8 +159,6 @@ async fn journal_writer_preserves_real_machine_socket_attachment() {
         let input_observation = crate::remote::server::machine_input_probe::Observation::register(id);
         let mut ready_output = Vec::new();
         #[cfg(windows)]
-        let mut sent_dsr_count = 0;
-        #[cfg(windows)]
         let mut ready_command_sent = false;
         let ready_result = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -184,27 +182,6 @@ async fn journal_writer_preserves_real_machine_socket_attachment() {
                     ready_output.extend_from_slice(terminal_bytes);
                     #[cfg(windows)]
                     {
-                        // Answer ConPTY through the same bytes a real socket client sees.
-                        let dsr_count = ready_output
-                            .windows(4)
-                            .filter(|window| *window == b"\x1b[6n")
-                            .count();
-                        if dsr_count > sent_dsr_count {
-                            for _ in sent_dsr_count..dsr_count {
-                                let response = b"\x1b[1;1R".to_vec();
-                                socket
-                                    .send(tokio_tungstenite::tungstenite::Message::Binary(
-                                        response.clone().into(),
-                                    ))
-                                    .await
-                                    .unwrap();
-                                eprintln!(
-                                    "JOURNAL_INPUT sent=dsr_reply len={}",
-                                    response.len()
-                                );
-                            }
-                            sent_dsr_count = dsr_count;
-                        }
                         if !ready_command_sent
                             && ready_output
                                 .windows(prompt_sentinel.len())

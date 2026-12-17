@@ -2252,7 +2252,7 @@ impl TerminalOutputHub {
     /// sequence resumes remain byte-exact ([`super::remote::clean_replay`]).
     ///
     /// This is the replay the remote gateway's live terminal socket and its VT-mirror readers are
-    /// served, so it is the same boundary as [`Self::subscribe_with_screen_mirror`] and uses the
+    /// served, so it is the same boundary as [`Self::subscribe_with_screen_mirror_for_owner`] and uses the
     /// same helper. Cleaning happens on the bytes handed out, not in the buffer: retention keeps
     /// the byte-exact record that callers addressing history by sequence account for.
     pub fn subscribe_with_sequence(
@@ -2372,16 +2372,6 @@ impl TerminalOutputHub {
     /// Cleaning happens here, on the bytes handed out, and
     /// not in the buffer: retention keeps the byte-exact record that callers addressing
     /// history by sequence account for, and eviction is untouched.
-    pub(crate) fn subscribe_with_screen_mirror(
-        &self,
-        session_id: &str,
-        after_sequence: Option<u64>,
-    ) -> Option<(SessionAttachment, Vec<HistoryRange>)> {
-        let (attachment, ranges, _ownership) =
-            self.subscribe_with_screen_mirror_for_owner(session_id, after_sequence, false)?;
-        Some((attachment, ranges))
-    }
-
     pub(crate) fn subscribe_with_screen_mirror_for_owner(
         &self,
         session_id: &str,
@@ -2709,7 +2699,7 @@ mod tests {
         }
         let status = hub.exit_status("late").expect("retained status");
         let _attachment = hub
-            .subscribe_with_screen_mirror("late", None)
+            .subscribe_with_screen_mirror_for_owner("late", None, false)
             .expect("late attach");
         assert!(!hub.has_session("late"));
         assert_eq!(*status.read(), Some(37));
@@ -2730,8 +2720,8 @@ mod tests {
             .expect("publish the printed response");
 
         // When: the GUI attaches. For a local session this is the replay the daemon delivers.
-        let (attachment, ranges) = hub
-            .subscribe_with_screen_mirror("local-query", None)
+        let (attachment, ranges, _ownership) = hub
+            .subscribe_with_screen_mirror_for_owner("local-query", None, false)
             .expect("local attach");
 
         // Cursor queries must reach the emulator; replay-only colour interrogation must not.
@@ -2848,8 +2838,8 @@ mod tests {
             .collect();
         assert_eq!(segments, vec![0x82, 0xac]);
 
-        let (attachment, ranges) = hub
-            .subscribe_with_screen_mirror("split-utf8", Some(first))
+        let (attachment, ranges, _ownership) = hub
+            .subscribe_with_screen_mirror_for_owner("split-utf8", Some(first), false)
             .expect("resume screen replay");
         assert_eq!(attachment.snapshot.history, vec![0x82, 0xac]);
         let joined: Vec<u8> = ranges

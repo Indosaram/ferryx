@@ -147,26 +147,12 @@ impl Fixture {
             if pty.is_some() {
                 #[cfg(windows)]
                 {
-                    if let Some((history, mut rx)) = backend.output_hub().subscribe(&id) {
-                        let mut has_dsr = history.windows(4).any(|w| w == b"\x1b[6n");
-                        if !has_dsr {
-                            while let Ok(chunk) = rx.try_recv() {
-                                if chunk.bytes.windows(4).any(|w| w == b"\x1b[6n") {
-                                    has_dsr = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if has_dsr {
-                            eprintln!("A10 cleanup phase 1: answering DSR CPR for id={id}");
-                            backend
-                                .write_input(&id, b"\x1b[1;1R")
-                                .expect("write CPR response must succeed");
-                        }
-                    }
+                    // The daemon screen mirror already answers ConPTY's startup ESC[6n] while no
+                    // native surface is attached; injecting a second CPR here corrupts the live
+                    // shell prompt before `exit` runs.
                     eprintln!("A10 cleanup phase 2: sending graceful exit for id={id}");
                     backend
-                        .write_input(&id, b"exit\r\n")
+                        .write_input(&id, b"\r\nexit\r\n")
                         .expect("write exit command must succeed");
                 }
                 #[cfg(not(windows))]

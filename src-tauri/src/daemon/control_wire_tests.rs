@@ -1575,36 +1575,11 @@ async fn windows_loopback_peers_are_told_apart_by_their_owning_process() {
     let mut guard = PaneGuard {
         pids: vec![pane_pid],
     };
-    let (snapshot, mut output) = server
-        .terminal_service
-        .output_hub()
-        .observe_for_test(&pane_id)
-        .expect("observe the pane");
-    // ConPTY asks for the cursor position before it lets the pane run; answer it while waiting
-    // for the pane's connection.
-    if snapshot.windows(4).any(|w| w == b"\x1b[6n") {
-        server
-            .terminal_service
-            .write_input(&pane_id, b"\x1b[1;1R")
-            .unwrap();
-    }
-    let pane_stream = tokio::time::timeout(std::time::Duration::from_secs(90), async {
-        let mut open = true;
-        loop {
-            tokio::select! {
-                accepted = listener.accept() => break accepted.unwrap().0,
-                chunk = output.recv(), if open => match chunk {
-                    Ok(chunk) if chunk.bytes.windows(4).any(|w| w == b"\x1b[6n") => {
-                        server.terminal_service.write_input(&pane_id, b"\x1b[1;1R").unwrap();
-                    }
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => open = false,
-                },
-            }
-        }
-    })
-    .await
-    .expect("the pane process connected");
+    let pane_stream = tokio::time::timeout(std::time::Duration::from_secs(90), listener.accept())
+        .await
+        .expect("the pane process connected")
+        .unwrap()
+        .0;
     let pane_origin = identify_accepted(&pane_stream);
     let PeerOrigin::Process(pane_peer) = pane_origin else {
         panic!("the pane connection's owner was not resolved: {pane_origin:?}");
