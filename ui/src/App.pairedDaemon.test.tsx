@@ -511,6 +511,9 @@ describe("App paired desktop shell", () => {
     it("starts a chat in an SSH project and says plainly that its SSH helper pane stays a terminal", async () => {
       seed([remote], remote.workspaceId);
       await mount();
+      // An SSH project with no saved tabs opens on the empty state; its first terminal brings up
+      // the split view that hosts New chat.
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "New Terminal" })); });
       expect(split.props).toMatchObject({ chatViewAvailable: true, chatRemoteProject: true });
       const host = split.props!.remoteHostLabel!;
       const spawned = native.spawnTerminalDetailed.mock.calls.length;

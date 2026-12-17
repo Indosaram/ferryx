@@ -417,11 +417,13 @@ describe("DesktopChatPane", () => {
       .mockResolvedValue(ok(page(["FIRST_TURN"])));
     const { onViewTerminal } = mount(session(), handlers({ history }));
     expect(await screen.findByTestId("chat-host-refusal")).toHaveTextContent("studio is not reachable right now.");
-    // No transcript has been read, so no empty chat or composer sits under the banner.
+    // No transcript has been read, so no empty chat or composer sits under the banner, and the
+    // workspace stays unmounted while the banner shows.
     expect(screen.queryByTestId("chat-composer-textarea")).toBeNull();
-    expect(capturedWorkspaceProps.calls).toHaveLength(0);
+    const rendersAtBanner = capturedWorkspaceProps.calls.length;
     fireEvent.click(screen.getByTestId("chat-host-refusal-terminal"));
     expect(onViewTerminal).toHaveBeenCalledTimes(1);
+    expect(capturedWorkspaceProps.calls).toHaveLength(rendersAtBanner);
 
     fireEvent.click(screen.getByTestId("chat-host-refusal-retry"));
     expect(await screen.findByText("FIRST_TURN")).toBeInTheDocument();
