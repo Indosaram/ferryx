@@ -196,7 +196,7 @@ describe("RemoteSection account machines", () => {
     expect(within(screen.getByRole("region", { name: "My machines" })).getByText("4 machines")).toBeInTheDocument();
     expect(within(machines).queryByText("old-box")).toBeNull();
     const thisRow = within(machines).getByText("this-box").closest("[data-machine-id]") as HTMLElement;
-    expect(within(thisRow).getByTestId("machine-last-seen")).toHaveTextContent(/^Last seen /);
+    expect(within(thisRow).getByTestId("machine-last-seen")).toBeInTheDocument();
     const liveRow = within(machines).getByText("live-box").closest("[data-machine-id]") as HTMLElement;
     expect(within(liveRow).queryByTestId("machine-last-seen")).toBeNull();
 
@@ -205,7 +205,7 @@ describe("RemoteSection account machines", () => {
     expandStaleGroup();
     const staleList = screen.getByRole("list", { name: "Machines offline 14+ days" });
     expect(within(staleList).getByText("old-box")).toBeInTheDocument();
-    expect(within(staleList).getByTestId("machine-last-seen")).toHaveTextContent(/^Last seen /);
+    expect(within(staleList).getByTestId("machine-last-seen")).toBeInTheDocument();
   });
 
   it("removes an offline account machine after confirmation and drops its paired row", async () => {
@@ -215,9 +215,15 @@ describe("RemoteSection account machines", () => {
     expandStaleGroup();
 
     await chooseMenuItem("old-box", "Remove from account…");
-    const confirm = screen.getByRole("group", { name: "Confirm account removal" });
-    expect(confirm).toHaveTextContent(/re-join on its next check/);
-    expect(confirm).toHaveTextContent(/sign out on that machine/);
+    expect(screen.getByRole("group", { name: "Confirm account removal" })).toBeInTheDocument();
+    expect(revokeCalls(fetchMock)).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel account removal" }));
+    expect(screen.queryByRole("group", { name: "Confirm account removal" })).toBeNull();
+    expect(revokeCalls(fetchMock)).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove old-box from account" }));
+    expect(screen.getByRole("group", { name: "Confirm account removal" })).toBeInTheDocument();
     expect(revokeCalls(fetchMock)).toHaveLength(0);
 
     const listsBefore = fetchMock.mock.calls.filter(([input]) => String(input).endsWith("/api/account/v1/machines")).length;

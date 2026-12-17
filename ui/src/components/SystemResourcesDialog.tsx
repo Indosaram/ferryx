@@ -982,7 +982,11 @@ export function SystemResourcesDialog({
   // `resourceHosts` returns a fresh array every render, so group keys are derived by value: a memo
   // on the array identity would rebuild every render and re-arm the sampling effects forever.
   // Generation is part of the paired key: a re-paired host must not keep its predecessor's samples.
-  const hostKey = hosts.map((host) => `${host.hostId}\u0000${host.generation}`).join("\n");
+  // Online is too: it decides staleness, so a machine coming back must leave the Offline section and
+  // be sampled, and one going away must stop being dialed.
+  const hostKey = hosts
+    .map((host) => `${host.hostId}\u0000${host.generation}\u0000${host.online ? 1 : 0}`)
+    .join("\n");
   // eslint-disable-next-line react-hooks/exhaustive-deps -- the group inputs are keyed by value above.
   const groups = useMemo(() => groupMachines(hosts, sshHosts, { nowMs: now() }), [hostKey, sshHosts, now]);
   // A stale group is offline without a usable last-seen reading; sampling it would only redial a
