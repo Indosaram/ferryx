@@ -611,6 +611,68 @@ pub fn unpack(bytes: &[u8], data_dir: &Path, executable: &str) -> Result<PathBuf
     result
 }
 
+/// The bundled engine payload inside the app's resources (staged by
+/// `scripts/browser-engine/stage-engine.mjs`): the platform's verified zip plus the
+/// `payload.json` record (version, sha256, size) the staging script wrote from the signed
+/// manifest. `resource_dir` is the app's resource root; a build without the payload (a dev
+/// build, or any bundle assembled without `FERRYX_BUNDLE_ENGINE=1`) has no such directory and
+/// this returns `None`, leaving the on-demand download as the install path.
+pub fn bundled_payload(resource_dir: &Path) -> Option<(PathBuf, Artifact)> {
+    let dir = resource_dir
+        .join("browser-engine")
+        .join(platform_key()?);
+    let zip = dir.join("engine.zip");
+    let record = dir.join("payload.json");
+    if !zip.is_file() || !record.is_file() {
+        return None;
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PayloadRecord {
+        version: String,
+        sha256: String,
+        size: u64,
+    }
+    let record: PayloadRecord = serde_json::from_slice(&std::fs::read(record).ok()?).ok()?;
+    if record.version != ENGINE_VERSION {
+        return None;
+    }
+    Some((
+        zip,
+        Artifact {
+            url: String::new(),
+            sha256: record.sha256,
+            size: record.size,
+        },
+    ))
+}
+
+/// Installs the engine bundled inside the app's resources, so a clean-machine first run needs
+/// no download. The staged zip is re-verified against the size and SHA-256 the ed25519-signed
+/// manifest pinned (the staging script wrote them from the verified manifest), exactly as a
+/// downloaded archive is verified, and unpacked with the same `install_archive` path, which
+/// writes the `active` pointer. A tampered or stale bundle resource fails verification and the
+/// caller falls back to the on-demand path; nothing is installed from it. Returns `None` when
+/// this build carries no payload or the platform has no engine.
+pub fn install_bundled(
+    data_dir: &Path,
+    resource_dir: &Path,
+    executable: &str,
+) -> Result<Option<PathBuf>, InstallError> {
+    if active_dir(data_dir).is_some() {
+        return Ok(None);
+    }
+    let Some((zip, artifact)) = bundled_payload(resource_dir) else {
+        return Ok(None);
+    };
+    let _guard = InstallGuard::acquire()?;
+    clean_leftovers(data_dir);
+    verify_file(&zip, &artifact)?;
+    let dir = install_archive(&zip, data_dir, ENGINE_VERSION, &artifact.sha256, executable)?;
+    tracing::info!(dir = %dir.display(), "installed the bundled Chromium engine");
+    Ok(Some(dir))
+}
+
 /// Points `active` at `name`, keeps the engine it replaces as `previous`, removes the rest.
 fn activate(data_dir: &Path, name: &str) -> Result<(), InstallError> {
     let root = engine_root(data_dir);
@@ -855,24 +917,13 @@ impl Drop for InstallGuard {
     }
 }
 
-/// A verified archive on disk, ready for [`install_archive`]. The caller removes `path`.
-pub struct Downloaded {
-    pub path: PathBuf,
-    pub version: String,
-    pub sha256: String,
-}
-
-/// Downloads and verifies the signed manifest, then streams this platform's archive into a part
-/// file under the engine root, verifying it on the way. A failed download leaves no part file.
-/// `on_progress` gets (received, total) archive bytes as they are written.
-pub async fn download(
+/// Downloads the published manifest and its detached signature and verifies it against the
+/// trusted keys. Nothing is installed: the update check reads only this, and the install reads it
+/// before the archive.
+pub async fn fetch_manifest(
     client: &reqwest::Client,
-    data_dir: &Path,
-    on_progress: &mut (dyn FnMut(u64, u64) + Send),
-) -> Result<Downloaded, InstallError> {
-    let platform = platform_key().ok_or_else(|| InstallError::Unsupported {
-        platform: std::env::consts::OS.to_string(),
-    })?;
+    platform: &str,
+) -> Result<Manifest, InstallError> {
     let network = |error: reqwest::Error| InstallError::Network {
         detail: error.to_string(),
     };
@@ -905,7 +956,70 @@ pub async fn download(
         .text()
         .await
         .map_err(network)?;
-    let manifest = verify_manifest(&manifest, &signature, &trusted_keys())?;
+    verify_manifest(&manifest, &signature, &trusted_keys())
+}
+
+/// What the on-demand manifest (the upgrade channel next to the bundled engine) offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheck {
+    /// The engine version the manifest publishes for this platform.
+    pub latest: String,
+    /// Installing it would change the active engine (none is active, or another version is).
+    pub available: bool,
+}
+
+/// Compares a verified manifest with the active engine. The manifest must be for the pinned
+/// [`ENGINE_VERSION`] and carry this platform, exactly as an install requires, so an update the
+/// check offers is one the install accepts.
+pub fn update_check(
+    manifest: &Manifest,
+    platform: &str,
+    installed: Option<&str>,
+) -> Result<UpdateCheck, InstallError> {
+    select_artifact(manifest, platform)?;
+    Ok(UpdateCheck {
+        latest: manifest.version.clone(),
+        available: installed != Some(manifest.version.as_str()),
+    })
+}
+
+/// Fetches the signed manifest and reports whether it offers an engine other than `installed`.
+/// Makes network calls only; the caller reads the installed version off the async workers.
+pub async fn check_update(installed: Option<&str>) -> Result<UpdateCheck, InstallError> {
+    let platform = platform_key().ok_or_else(|| InstallError::Unsupported {
+        platform: std::env::consts::OS.to_string(),
+    })?;
+    let client =
+        http_client(CONNECT_TIMEOUT, READ_TIMEOUT).map_err(|error| InstallError::Network {
+            detail: error.to_string(),
+        })?;
+    let manifest = fetch_manifest(&client, platform).await?;
+    update_check(&manifest, platform, installed)
+}
+
+/// A verified archive on disk, ready for [`install_archive`]. The caller removes `path`.
+pub struct Downloaded {
+    pub path: PathBuf,
+    pub version: String,
+    pub sha256: String,
+}
+
+/// Downloads and verifies the signed manifest, then streams this platform's archive into a part
+/// file under the engine root, verifying it on the way. A failed download leaves no part file.
+/// `on_progress` gets (received, total) archive bytes as they are written.
+pub async fn download(
+    client: &reqwest::Client,
+    data_dir: &Path,
+    on_progress: &mut (dyn FnMut(u64, u64) + Send),
+) -> Result<Downloaded, InstallError> {
+    let platform = platform_key().ok_or_else(|| InstallError::Unsupported {
+        platform: std::env::consts::OS.to_string(),
+    })?;
+    let network = |error: reqwest::Error| InstallError::Network {
+        detail: error.to_string(),
+    };
+    let manifest = fetch_manifest(client, platform).await?;
     let artifact = select_artifact(&manifest, platform)?;
     let response = client
         .get(&artifact.url)
@@ -1715,6 +1829,79 @@ mod tests {
     }
 
     #[test]
+    fn the_update_check_offers_the_pinned_engine_only_when_another_is_active() {
+        let manifest = Manifest {
+            version: ENGINE_VERSION.into(),
+            platforms: [("linux-x86_64".to_string(), artifact_for(b"z"))].into(),
+        };
+        let current = update_check(&manifest, "linux-x86_64", Some(ENGINE_VERSION)).expect("check");
+        assert_eq!(
+            current,
+            UpdateCheck {
+                latest: ENGINE_VERSION.into(),
+                available: false
+            }
+        );
+        // After a rollback to an older supported engine the pinned one is offered again.
+        let older = SUPPORTED_ENGINE_VERSIONS[1];
+        assert!(update_check(&manifest, "linux-x86_64", Some(older)).expect("check").available);
+        assert!(update_check(&manifest, "linux-x86_64", None).expect("check").available);
+        assert_eq!(
+            serde_json::to_value(&current).expect("json"),
+            serde_json::json!({ "latest": ENGINE_VERSION, "available": false })
+        );
+    }
+
+    #[test]
+    fn the_update_check_refuses_a_manifest_the_install_would_refuse() {
+        let other = Manifest {
+            version: "999.0.0-ferryx.1".into(),
+            platforms: [("linux-x86_64".to_string(), artifact_for(b"z"))].into(),
+        };
+        assert!(matches!(
+            update_check(&other, "linux-x86_64", Some(ENGINE_VERSION)),
+            Err(InstallError::VersionMismatch { .. })
+        ));
+        let current = Manifest {
+            version: ENGINE_VERSION.into(),
+            ..other
+        };
+        assert_eq!(
+            update_check(&current, "windows-x86_64", None),
+            Err(InstallError::Unsupported {
+                platform: "windows-x86_64".into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_rollback_restores_the_earlier_supported_engine_after_an_update() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let root = engine_root(data.path());
+        let older = format!("{}_aaaaaaaaaaaa", SUPPORTED_ENGINE_VERSIONS[1]);
+        std::fs::create_dir_all(root.join(&older)).expect("older dir");
+        std::fs::write(root.join(&older).join("engine.exe"), b"old").expect("older exe");
+        std::fs::write(root.join(ACTIVE_POINTER), &older).expect("active pointer");
+        unpack(&zip_of(&[("engine.exe", b"new")]), data.path(), "engine.exe").expect("update");
+        let versions = |status: EngineStatus| match status {
+            EngineStatus::Installed { version, previous, .. } => (version, previous),
+            other => panic!("expected an installed engine, got {other:?}"),
+        };
+        let (pinned, older) = (
+            ENGINE_VERSION.to_string(),
+            SUPPORTED_ENGINE_VERSIONS[1].to_string(),
+        );
+        assert_eq!(
+            versions(status(data.path(), "engine.exe")),
+            (pinned.clone(), Some(older.clone()))
+        );
+        assert_eq!(
+            versions(rollback(data.path(), "engine.exe").expect("rollback")),
+            (older, Some(pinned))
+        );
+    }
+
+    #[test]
     fn rollback_needs_a_complete_supported_earlier_engine() {
         let data = tempfile::tempdir().expect("tempdir");
         assert_eq!(
@@ -1845,6 +2032,120 @@ mod tests {
             Some("engine failed".into())
         );
         assert_eq!(take_fallback("tab-fallback-test"), None);
+    }
+
+    /// A bundle resource dir holding `zip` as this platform's payload.
+    fn bundle_root(zip: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root
+            .path()
+            .join("browser-engine")
+            .join(platform_key().expect("test platform"));
+        std::fs::create_dir_all(&dir).expect("payload dir");
+        std::fs::write(dir.join("engine.zip"), zip).expect("zip");
+        let record = serde_json::json!({
+            "platform": platform_key().expect("test platform"),
+            "version": ENGINE_VERSION,
+            "url": "",
+            "sha256": sha_of(zip),
+            "size": zip.len(),
+        });
+        std::fs::write(dir.join("payload.json"), serde_json::to_vec(&record).expect("json"))
+            .expect("record");
+        let resource_root = root.path().to_path_buf();
+        (root, resource_root)
+    }
+
+    #[test]
+    fn a_bundled_payload_installs_without_a_network_call() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let zip = zip_of(&[("engine.exe", b"bin"), ("locales/en-US.pak", b"pak")]);
+        let (_root, resources) = bundle_root(&zip);
+        let dir = install_bundled(data.path(), &resources, "engine.exe")
+            .expect("install")
+            .expect("payload");
+        assert_eq!(active_dir(data.path()), Some(dir.clone()));
+        assert_eq!(dir, install_dir(data.path()));
+        assert_eq!(dir_version(&dir), ENGINE_VERSION);
+        assert!(dir.join(COMPLETE_MARKER).is_file());
+        assert_eq!(
+            std::fs::read(dir.join("locales/en-US.pak")).expect("pak"),
+            b"pak"
+        );
+        assert!(
+            leftovers(data.path()).is_empty(),
+            "{:?}",
+            leftovers(data.path())
+        );
+    }
+
+    #[test]
+    fn a_corrupt_or_stale_bundled_payload_is_refused_and_installs_nothing() {
+        let zip = zip_of(&[("engine.exe", b"bin")]);
+        // A payload whose bytes no longer match the signed manifest's sha256: the bundle was
+        // tampered with after staging.
+        let data = tempfile::tempdir().expect("tempdir");
+        let (_root, resources) = bundle_root(&zip);
+        let mut flipped = zip.clone();
+        flipped[0] ^= 1;
+        let dir = resources
+            .join("browser-engine")
+            .join(platform_key().expect("test platform"));
+        std::fs::write(dir.join("engine.zip"), &flipped).expect("tampered zip");
+        assert!(matches!(
+            install_bundled(data.path(), &resources, "engine.exe"),
+            Err(InstallError::ChecksumMismatch)
+        ));
+        assert_eq!(active_dir(data.path()), None);
+
+        // A record for another version (a stale payload from an older bundle): not installed.
+        let data = tempfile::tempdir().expect("tempdir");
+        let (_root, resources) = bundle_root(&zip);
+        let record = serde_json::json!({
+            "platform": platform_key().expect("test platform"),
+            "version": "156.2.0-ferryx.1",
+            "url": "",
+            "sha256": sha_of(&zip),
+            "size": zip.len(),
+        });
+        std::fs::write(
+            resources
+                .join("browser-engine")
+                .join(platform_key().expect("test platform"))
+                .join("payload.json"),
+            serde_json::to_vec(&record).expect("json"),
+        )
+        .expect("stale record");
+        assert_eq!(
+            install_bundled(data.path(), &resources, "engine.exe"),
+            Ok(None)
+        );
+        assert_eq!(active_dir(data.path()), None);
+
+        // A build without the payload (a dev bundle): nothing to install.
+        let data = tempfile::tempdir().expect("tempdir");
+        let resources = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            install_bundled(data.path(), resources.path(), "engine.exe"),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn a_bundled_payload_never_replaces_an_active_engine() {
+        let data = tempfile::tempdir().expect("tempdir");
+        let installed = unpack(
+            &zip_of(&[("engine.exe", b"v1")]),
+            data.path(),
+            "engine.exe",
+        )
+        .expect("installed");
+        let (_root, resources) = bundle_root(&zip_of(&[("engine.exe", b"v2")]));
+        assert_eq!(
+            install_bundled(data.path(), &resources, "engine.exe"),
+            Ok(None)
+        );
+        assert_eq!(active_dir(data.path()), Some(installed));
     }
 
     #[cfg(unix)]

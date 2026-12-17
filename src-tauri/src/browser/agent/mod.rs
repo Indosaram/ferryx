@@ -6,7 +6,7 @@
 //! against a host-constructed [`Principal`]. `policy` holds the pure decision
 //! functions; `authority` is the controller registry, origin grants and tab
 //! leases that enforce the returned [`Obligation`]s; `service` admits each CLI
-//! request on that path. `pipe` and `mcp` are CLI-side clients of the same
+//! request on that path. `pipe`, `repl` and `mcp` are CLI-side clients of the same
 //! socket: they translate their frames into CLI requests and hold no policy.
 
 #[cfg(feature = "desktop")]
@@ -45,6 +45,7 @@ pub mod observe;
 pub mod page;
 pub mod pipe;
 pub(crate) mod platform;
+pub mod repl;
 mod policy;
 mod protocol;
 pub mod redact;

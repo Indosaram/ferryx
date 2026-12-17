@@ -785,6 +785,37 @@ mod tests {
     use crate::ipc::browser::{browser_automation_act, browser_automation_snapshot};
     use crate::ipc::error::IpcErrorCode;
 
+    /// A system webview tab (WKWebView, WebView2, WebKitGTK) is driven by JS eval only: it has no
+    /// DevTools pipe, so each CDP-only tool is refused with the typed `system_webview` limit on
+    /// the first poll (no engine call, no timeout to wait out) and never shimmed.
+    #[test]
+    fn system_webview_tabs_refuse_cdp_only_tools_without_waiting() {
+        use futures_util::FutureExt;
+        let tab = "system-webview-tab";
+        assert!(!is_engine_tab(tab));
+        let refusal = Some(Err(system_webview_refusal()));
+        let point = |x| DragEnd::Point { x, y: 1.0 };
+        assert_eq!(drag(tab, &point(1.0), &point(2.0)).now_or_never(), refusal);
+        let viewport = ViewportOverride {
+            width: 390,
+            height: 844,
+            device_scale_factor: None,
+            mobile: true,
+            touch: true,
+            user_agent: None,
+        };
+        assert_eq!(viewport_set(tab, &viewport).now_or_never(), refusal);
+        assert_eq!(viewport_reset(tab).now_or_never(), refusal);
+        let listed = network_list(tab, None, false).now_or_never();
+        assert_eq!(listed.map(|r| r.map(|_| ())), refusal);
+        let body = network_body(tab, "r1", None).now_or_never();
+        assert_eq!(body.map(|r| r.map(|_| ())), refusal);
+
+        let ipc = crate::ipc::error::IpcError::from(system_webview_refusal());
+        assert_eq!(ipc.code, IpcErrorCode::Unsupported);
+        assert_eq!(ipc.details, Some(json!({ "reason": "system_webview" })));
+    }
+
     const SAVE: &str = "button\nbutton\nSave";
 
     fn mock_app() -> tauri::App<tauri::test::MockRuntime> {

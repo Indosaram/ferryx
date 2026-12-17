@@ -52,6 +52,17 @@ describe("BrowserCodecFallbackBar", () => {
     await vi.waitFor(() => expect(screen.queryByTestId("browser-codec-fallback")).toBeNull());
   });
 
+  it("pins and reloads on a single click, with no confirmation step", async () => {
+    const { onOpenInSystemEngine } = await renderBar();
+    act(() => media.listener?.({ browserId: "b1", kind: "decode" }));
+    const button = screen.getByRole("button", { name: "Open this page in the system engine" });
+    // One click pins the site and reloads it on the system engine: the handler runs once and the
+    // bar goes away as the tab switches engines; there is no second confirm click.
+    fireEvent.click(button);
+    await vi.waitFor(() => expect(screen.queryByTestId("browser-codec-fallback")).toBeNull());
+    expect(onOpenInSystemEngine).toHaveBeenCalledTimes(1);
+  });
+
   it("says so when the switch fails and keeps the offer", async () => {
     await renderBar({ onOpenInSystemEngine: vi.fn(async () => Promise.reject(new Error("closed"))) });
     act(() => media.listener?.({ browserId: "b1", kind: "decode" }));

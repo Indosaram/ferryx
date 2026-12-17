@@ -14,6 +14,7 @@ use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufRead, AsyncWrite};
 
 use super::catalog::{Platform, ToolId};
+use super::limits::AutomationLimit;
 use super::pipe::{self, CallError, FrameError, Transport, MAX_FRAME_BYTES};
 
 /// Protocol revisions this server speaks; the first is offered when the client asks for another.
@@ -163,6 +164,19 @@ fn catalog_tools() -> Vec<CatalogTool> {
             object_schema(json!({ "tab_id": { "type": "string" }, "script": { "type": "string" } }), &["tab_id", "script"]),
         ),
         (
+            ToolId::Read,
+            "read",
+            "Extract a tab's content (needs a read grant; works on a background tab): format \"text\" (the main article distilled to plain text, the default), \"markdown\" (the main article distilled to markdown with title, byline, headings and links; navigation, sidebars and footers removed) or \"dom\" (the serialized DOM), bounded by max_chars. A page with no article returns best-effort text with a note",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "format": { "type": "string", "enum": ["text", "markdown", "dom"] },
+                    "max_chars": { "type": "integer", "minimum": 1, "maximum": 200000 },
+                }),
+                &["tab_id"],
+            ),
+        ),
+        (
             ToolId::Upload,
             "upload",
             "Attach a local file to an observed file input (needs one-shot file capability)",
@@ -210,6 +224,12 @@ fn catalog_tools() -> Vec<CatalogTool> {
                 }),
                 &["tab_id"],
             ),
+        ),
+        (
+            ToolId::TabLease,
+            "lease",
+            "Claim the tab's agent lease for this controller: answers the lease epoch and TTL. BROWSER_DRIVER_BUSY means another controller holds it; interact tools need the lease",
+            tab_schema(),
         ),
         (ToolId::GetState, "get_state", "Read a tab's URL, title, engine and visibility", tab_schema()),
         (
@@ -441,19 +461,33 @@ fn catalog_tools() -> Vec<CatalogTool> {
 
 /// MCP tools named apart from their catalog id (the catalog tool already has the derived name).
 fn alias_tools() -> Vec<McpTool> {
-    vec![McpTool {
-        name: "browser_tab_new".into(),
-        op: "tab_new",
-        description: "Open a new tab, at a URL or blank (the destination needs an interact grant)",
-        schema: object_schema(
-            json!({
-                "url": { "type": "string" },
-                "workspace_id": { "type": "string" },
-                "worktree_path": { "type": "string" },
-            }),
-            &[],
-        ),
-    }]
+    vec![
+        McpTool {
+            name: "browser_tab_new".into(),
+            op: "tab_new",
+            description: "Open a new tab, at a URL or blank (the destination needs an interact grant)",
+            schema: object_schema(
+                json!({
+                    "url": { "type": "string" },
+                    "workspace_id": { "type": "string" },
+                    "worktree_path": { "type": "string" },
+                }),
+                &[],
+            ),
+        },
+        McpTool {
+            name: "browser_lease_release".into(),
+            op: "lease_release",
+            description: "Release the tab's agent lease this controller holds; lease_epoch fences the release against a stale handle (BROWSER_STALE_LEASE)",
+            schema: object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "lease_epoch": { "type": "integer", "minimum": 1 },
+                }),
+                &["tab_id"],
+            ),
+        },
+    ]
 }
 
 /// Every tool this server advertises on the running platform.
@@ -528,11 +562,15 @@ fn tool_result(outcome: Result<Value, CallError>) -> Value {
             "structuredContent": value,
             "isError": false,
         }),
-        Err(error) => json!({
-            "content": [{ "type": "text", "text": format!("{}: {}", error.code, error.message) }],
-            "structuredContent": error,
-            "isError": true,
-        }),
+        Err(error) => {
+            // A typed automation limit names its token in the text too, not only in the details.
+            let message = AutomationLimit::annotate(error.message.clone(), error.details.as_ref());
+            json!({
+                "content": [{ "type": "text", "text": format!("{}: {message}", error.code) }],
+                "structuredContent": error,
+                "isError": true,
+            })
+        }
     }
 }
 
@@ -758,12 +796,30 @@ pub async fn run_stdio(controller: Option<String>) -> Result<(), String> {
         .map_err(|error| format!("browser MCP server I/O failed: {error}"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "desktop"))]
 mod tests {
     use super::*;
     use crate::browser::agent::pipe::tests::FakeTransport;
     use crate::browser::agent::wire::AgentRequest;
 
+    #[test]
+    fn an_engine_gap_refusal_names_its_code_and_typed_reason() {
+        let refused = tool_result(Err(CallError {
+            code: "UNSUPPORTED".into(),
+            message: "Unsupported: this tool needs a Chromium engine tab".into(),
+            details: Some(json!({ "reason": "system_webview" })),
+        }));
+        // A refusal is never reported as a success.
+        assert_eq!(refused["isError"], true);
+        assert_eq!(
+            refused["content"][0]["text"],
+            "UNSUPPORTED: Unsupported: this tool needs a Chromium engine tab (reason: system_webview)"
+        );
+        assert_eq!(
+            refused["structuredContent"]["details"]["reason"],
+            "system_webview"
+        );
+    }
     async fn exchange(transport: &impl Transport, message: Value) -> Value {
         handle(transport, Ok(message))
             .await
@@ -857,6 +913,10 @@ mod tests {
             "browser_state_import",
             "browser_extensions_read",
             "browser_tab_new",
+            "browser_eval",
+            "browser_read",
+            "browser_lease",
+            "browser_lease_release",
             "browser_open",
             "browser_close",
         ] {
@@ -918,6 +978,7 @@ mod tests {
             "browser_await_approval" => json!({ "approval_id": "a1" }),
             "browser_network_body" => json!({ "tab_id": "t1", "request_id": "9.4" }),
             "browser_viewport_set" => json!({ "tab_id": "t1", "width": 390, "height": 844 }),
+            "browser_lease_release" => json!({ "tab_id": "t1", "lease_epoch": 1 }),
             _ => json!({ "tab_id": "t1" }),
         }
     }
@@ -942,6 +1003,7 @@ mod tests {
                         .tool;
                     let expected = match tool.name.as_str() {
                         "browser_tab_new" => ToolId::Open,
+                        "browser_lease_release" => ToolId::TabLease,
                         _ => *expected
                             .unwrap_or_else(|| panic!("{} names a catalog tool", tool.name)),
                     };
@@ -1161,6 +1223,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_and_lease_calls_reach_the_cli_and_a_busy_lease_is_a_typed_error() {
+        use crate::ipc::browser_cli::{BrowserCliRequest as R, BrowserReadFormat};
+        let fake = FakeTransport::default();
+        let arguments = json!({ "tab_id": "t1", "format": "markdown", "max_chars": 500 });
+        let read = exchange(&fake, call(1, "browser_read", arguments)).await;
+        let content = &read["result"]["structuredContent"];
+        assert_eq!(read["result"]["isError"], false, "{read}");
+        assert_eq!(content["type"], "readContent");
+        assert_eq!(content["format"], "markdown");
+
+        // A lease another controller holds is an error carrying the app's code, never a success.
+        let lease = call(2, "browser_lease", json!({ "tab_id": "t1" }));
+        let busy = exchange(&fake, lease).await["result"].clone();
+        assert_eq!(busy["isError"], true, "{busy}");
+        assert_eq!(busy["structuredContent"]["code"], "BROWSER_DRIVER_BUSY");
+        let text = busy["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.starts_with("BROWSER_DRIVER_BUSY: "), "{text}");
+        let arguments = json!({ "tab_id": "t1", "lease_epoch": 4 });
+        let release = call(3, "browser_lease_release", arguments);
+        let released = exchange(&fake, release).await;
+        assert_eq!(released["result"]["isError"], true, "{released}");
+
+        // Malformed read and lease arguments are refused before anything is sent.
+        for (id, name, arguments) in [
+            (4, "browser_read", json!({ "format": "pdf", "tab_id": "t" })),
+            (5, "browser_read", json!({ "max_chars": -1, "tab_id": "t" })),
+            (6, "browser_lease", json!({})),
+            (
+                7,
+                "browser_lease_release",
+                json!({ "lease_epoch": "old", "tab_id": "t" }),
+            ),
+        ] {
+            let refused = exchange(&fake, call(id, name, arguments)).await;
+            assert_eq!(
+                refused["result"]["structuredContent"]["code"],
+                "BROWSER_CLI_REQUEST_INVALID",
+                "{name}: {refused}"
+            );
+        }
+        assert_eq!(
+            *fake.seen.borrow(),
+            vec![
+                R::Read {
+                    browser_id: "t1".into(),
+                    format: Some(BrowserReadFormat::Markdown),
+                    max_chars: Some(500),
+                },
+                R::TabLease {
+                    browser_id: "t1".into(),
+                    action: "acquire".into(),
+                    lease_epoch: None,
+                },
+                R::TabLease {
+                    browser_id: "t1".into(),
+                    action: "release".into(),
+                    lease_epoch: Some(4),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn screenshot_returns_a_capped_png_image_block() {
         use base64::Engine as _;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1337,18 +1462,97 @@ mod tests {
             id
         }
 
-        fn grant_interact(state: &mut AuthorityState, id: ControllerId) {
+        fn grant(state: &mut AuthorityState, id: ControllerId, scopes: &[GrantScope]) {
             let now = Instant::now();
-            let grant = state
-                .request_origin_grant(id, ORIGIN, &[GrantScope::Interact], now)
+            let pending = state
+                .request_origin_grant(id, ORIGIN, scopes, now)
                 .expect("grant request");
             state
-                .resolve(grant, ApprovalResolution::ApproveOnce, now)
+                .resolve(pending, ApprovalResolution::ApproveOnce, now)
                 .expect("grant approved");
         }
 
         fn tool_code(response: &Value) -> Option<&str> {
             response["result"]["structuredContent"]["code"].as_str()
+        }
+
+        /// Eval and read are refused with the typed code until the origin grants them, a read
+        /// grant does not cover eval, and an explicit lease is claimed, fenced and released
+        /// through the same CLI authority.
+        #[tokio::test]
+        async fn mcp_eval_and_read_need_their_origin_grant_and_a_lease_round_trips() {
+            let app = tauri::test::mock_builder()
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .expect("mock app");
+            let manager = Arc::new(BrowserManager::new());
+            let session = manager
+                .register_session(CreateBrowserRequest {
+                    browser_id: None,
+                    workspace_id: Some("mcp-read-lease".into()),
+                    worktree_path: None,
+                    url: format!("{ORIGIN}/article"),
+                    profile: Some(BrowserProfileId::Default),
+                    zoom_factor: None,
+                    bounds: None,
+                    visible: Some(true),
+                })
+                .expect("register session");
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let endpoint = temp_dir.path().join("browser.sock");
+            crate::ipc::browser_cli::start_browser_cli_server_for_test(
+                app.handle().clone(),
+                Arc::clone(&manager),
+                &endpoint,
+            )
+            .expect("start browser CLI server");
+            let id = with_state_for_test(pair);
+            let controller = ServerTransport {
+                endpoint,
+                auth: Some(ControllerAuth {
+                    id: id.to_string(),
+                    secret: SECRET.into(),
+                }),
+            };
+            let tab = session.browser_id;
+            let eval = || call(1, "browser_eval", json!({ "tab_id": tab, "script": "1" }));
+            let read = || call(2, "browser_read", json!({ "tab_id": tab }));
+            let forbidden = Some("BROWSER_FORBIDDEN");
+
+            // Ungranted: eval and read are refused by the authority, not reported as success.
+            for request in [eval(), read()] {
+                let refused = exchange(&controller, request).await;
+                assert_eq!(refused["result"]["isError"], true, "{refused}");
+                assert_eq!(tool_code(&refused), forbidden, "{refused}");
+            }
+
+            // A read grant admits read (it then runs at the page) but never eval.
+            with_state_for_test(|state| grant(state, id, &[GrantScope::Read]));
+            let admitted = exchange(&controller, read()).await;
+            for refusal in ["BROWSER_FORBIDDEN", "BROWSER_CONTROLLER_REVOKED"] {
+                assert_ne!(tool_code(&admitted), Some(refusal), "{admitted}");
+            }
+            let still_refused = exchange(&controller, eval()).await;
+            assert_eq!(tool_code(&still_refused), forbidden, "{still_refused}");
+
+            // The explicit lease: claim answers the epoch, release with it ends the lease, and
+            // a second release is the typed stale-lease refusal rather than a fabricated success.
+            let lease = call(3, "browser_lease", json!({ "tab_id": tab }));
+            let leased = exchange(&controller, lease).await;
+            assert_eq!(leased["result"]["isError"], false, "{leased}");
+            let content = &leased["result"]["structuredContent"];
+            assert_eq!(content["type"], "tabLeaseAcquired", "{leased}");
+            assert_eq!(content["browserId"], json!(tab), "{leased}");
+            let epoch = content["leaseEpoch"].as_u64().expect("lease epoch");
+            let arguments = json!({ "tab_id": tab, "lease_epoch": epoch });
+            let release = || call(4, "browser_lease_release", arguments.clone());
+            let released = exchange(&controller, release()).await;
+            let content = &released["result"]["structuredContent"];
+            assert_eq!(released["result"]["isError"], false, "{released}");
+            assert_eq!(content["type"], "tabLeaseReleased", "{released}");
+            let again = exchange(&controller, release()).await;
+            assert_eq!(again["result"]["isError"], true, "{again}");
+            let stale = Some("BROWSER_STALE_LEASE");
+            assert_eq!(tool_code(&again), stale, "{again}");
         }
 
         #[tokio::test]
@@ -1414,7 +1618,7 @@ mod tests {
 
             // With an interact grant the act is admitted; it then fails at the page (the ref
             // was never observed), not at the authority.
-            with_state_for_test(|state| grant_interact(state, id));
+            with_state_for_test(|state| grant(state, id, &[GrantScope::Interact]));
             let generation = manager.get_state(&tab).expect("session state").generation;
             let act = json!({ "tab_id": tab, "generation": generation, "action": { "kind": "click", "ref": "d1.1" } });
             let admitted = exchange(&controller, call(3, "browser_act", act.clone())).await;

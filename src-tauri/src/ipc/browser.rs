@@ -1034,23 +1034,27 @@ pub async fn create_browser_session_in_window<R: tauri::Runtime>(
         .filter(|window| crate::window_registry::is_app_window_label(window.label()))
         .or_else(|| crate::window_registry::focused_window(app));
 
-    // A site the user moved to the system engine (it needs codecs Chromium lacks) stays there; a
-    // named profile on macOS exists only in Chromium, so it keeps the engine.
+    // A tab or site the user moved to the system engine (the codec bar, the pane's engine menu,
+    // Settings) stays there; a named profile on macOS exists only in Chromium, so it keeps the
+    // engine. A Chromium choice is the default path, and a popup ignores it (`requested_engine`).
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    let chosen_engine = crate::browser::codec_fallback::chosen_engine(
+        app,
+        request.browser_id.as_deref(),
+        &request.url,
+    )
+    .await;
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     let site_on_system = !(cfg!(target_os = "macos")
         && request
             .profile
             .as_ref()
             .is_some_and(BrowserProfileId::is_named))
-        && crate::browser::codec_fallback::site_engine(app, &request.url).await
-            == Some(crate::browser::BrowserEngine::System);
+        && chosen_engine == Some(crate::browser::BrowserEngine::System);
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    let cef_engine_dir = if !is_popup && !site_on_system {
-        engine_data_dir(app)
-            .ok()
-            .and_then(|data| crate::browser::cef_engine::engine_dir(&data))
-    } else {
-        None
+    let cef_engine_dir = match requested_engine(is_popup, site_on_system) {
+        crate::browser::BrowserEngine::Chromium => default_engine_dir(app).await,
+        crate::browser::BrowserEngine::System => None,
     };
     // An X11 window hosts the engine's windows; a native Wayland window shows its tabs painted
     // off screen. A Wayland compositor without what that needs keeps tabs on the system
@@ -5132,6 +5136,26 @@ pub async fn cmd_browser_get_dialogs<R: tauri::Runtime>(
     browser_get_dialogs(&app, manager.inner(), &browser_id).await
 }
 
+/// Runs one step of the app's on-device page translation (`ui/src/lib/browserPageTranslation.ts`)
+/// in the tab's main frame, on either engine, without focusing the tab. The script answers
+/// synchronously with the page's translation state as JSON text.
+#[tauri::command]
+pub async fn cmd_browser_page_translate<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+    script: String,
+) -> Result<serde_json::Value, IpcError> {
+    let raw = crate::browser::agent::page::eval(&app, manager.inner(), &browser_id, script).await?;
+    let text: String = serde_json::from_str(&raw).unwrap_or(raw);
+    serde_json::from_str(&text).map_err(|e| {
+        IpcError::new(
+            IpcErrorCode::InternalError,
+            format!("invalid page translation state from webview: {e}"),
+        )
+    })
+}
+
 pub async fn browser_set_dialog_policy<R: tauri::Runtime>(
     app: &AppHandle<R>,
     manager: &BrowserManager,
@@ -6147,13 +6171,84 @@ pub(crate) fn engine_data_dir<R: tauri::Runtime>(
         .map_err(|error| IpcError::new(crate::ipc::error::IpcErrorCode::IoError, error))
 }
 
+/// The engine a new tab asks for. Chromium is the default for every new tab, in a workspace pane
+/// and in Browser mode alike. Only a popup (its page's `window.opener` link) and a site the user
+/// pinned to the system engine (codecs Chromium lacks) ask for the system webview; a window that
+/// cannot host the engine (see `wayland_engine_notice`) is the one other exception, decided once
+/// the engine is found.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn requested_engine(is_popup: bool, site_on_system: bool) -> crate::browser::BrowserEngine {
+    if is_popup || site_on_system {
+        crate::browser::BrowserEngine::System
+    } else {
+        crate::browser::BrowserEngine::Chromium
+    }
+}
+
+/// The engine a Chromium tab opens with. A release build carries the engine in its resources, so
+/// the first tab that asks for it installs that copy instead of opening on the system webview.
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn default_engine_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<std::path::PathBuf> {
+    let data_dir = engine_data_dir(app).ok()?;
+    if let Some(dir) = crate::browser::cef_engine::engine_dir(&data_dir) {
+        return Some(dir);
+    }
+    ensure_bundled_engine(app).await;
+    crate::browser::cef_engine::engine_dir(&data_dir)
+}
+
+/// Installs the bundled engine at most once per run, the first time a tab or Settings needs it, so
+/// new tabs open on Chromium with no user step. A failure is logged and leaves tabs on the system
+/// webview; Settings still offers the install.
+async fn ensure_bundled_engine<R: tauri::Runtime>(app: &AppHandle<R>) {
+    static ENSURED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    ENSURED
+        .get_or_init(|| async {
+            if let Err(error) = install_bundled_engine(app).await {
+                tracing::warn!(
+                    "could not install the bundled Chromium engine: {}",
+                    error.message
+                );
+            }
+        })
+        .await;
+}
+
+/// Installs the engine staged in the app's resources when no engine is active (see
+/// `engine_install::install_bundled`); `None` when nothing was installed.
+async fn install_bundled_engine<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> Result<Option<std::path::PathBuf>, IpcError> {
+    let data_dir = engine_data_dir(app)?;
+    let resource_dir = app
+        .path()
+        .resource_dir()
+        .map_err(|error| IpcError::new(crate::ipc::error::IpcErrorCode::IoError, error.to_string()))?;
+    let dir = crate::ipc::run_blocking(move || {
+        crate::browser::engine_install::install_bundled(&data_dir, &resource_dir, ENGINE_EXECUTABLE)
+            .map_err(engine_install_error)
+    })
+    .await??;
+    #[cfg(target_os = "windows")]
+    if let Some(dir) = &dir {
+        let dir = dir.clone();
+        crate::ipc::run_blocking(move || {
+            crate::browser::cef_engine::grant_sandbox_read(&dir).map_err(IpcError::from)
+        })
+        .await??;
+    }
+    Ok(dir)
+}
+
 use crate::ipc::browser_engine::install_error as engine_install_error;
 
-/// Whether the Chromium engine is installed. New tabs use it once it is.
+/// Whether the Chromium engine is installed (a release build installs its bundled copy first). New
+/// tabs use it once it is.
 #[tauri::command]
 pub async fn cmd_browser_engine_status<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> Result<crate::browser::engine_install::EngineStatus, IpcError> {
+    ensure_bundled_engine(&app).await;
     let data_dir = engine_data_dir(&app)?;
     let inactive = engine_inactive_reason(&app);
     crate::ipc::run_blocking(move || {
@@ -6204,6 +6299,27 @@ pub async fn cmd_browser_engine_install<R: tauri::Runtime>(
 /// Emitted with an [`EngineInstallProgress`] while the engine archive downloads.
 pub const BROWSER_ENGINE_INSTALL_PROGRESS_EVENT: &str = "browser_engine_install_progress";
 
+/// Installs the Chromium engine staged inside the app's resources (a release bundle), without a
+/// network call: the payload is re-verified against the signed manifest's size and SHA-256 and
+/// unpacked with the same active-pointer write as the on-demand install. A bundle without the
+/// payload, or one whose payload fails verification, reports `NotInstalled` (the UI then offers
+/// the on-demand install, which stays the upgrade channel).
+#[tauri::command]
+pub async fn cmd_browser_engine_install_bundled<R: tauri::Runtime>(
+    app: AppHandle<R>,
+) -> Result<crate::browser::engine_install::EngineStatus, IpcError> {
+    use crate::browser::engine_install;
+    let inactive = engine_inactive_reason(&app);
+    install_bundled_engine(&app).await?;
+    let data_dir = engine_data_dir(&app)?;
+    crate::ipc::run_blocking(move || {
+        Ok(engine_install::mark_inactive(
+            engine_install::status(&data_dir, ENGINE_EXECUTABLE),
+            inactive,
+        ))
+    })
+    .await
+}
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineInstallProgress {
@@ -11304,6 +11420,17 @@ mod engine_reload_tests {
         manager
             .set_engine(browser_id, crate::browser::BrowserEngine::Chromium)
             .expect("engine");
+    }
+
+    /// T2: every new tab, in a pane or in Browser mode, asks for Chromium; a popup and a site
+    /// pinned to the system engine are the only tabs that ask for the system webview.
+    #[test]
+    fn only_popups_and_system_pinned_sites_ask_for_the_system_webview() {
+        use crate::browser::BrowserEngine::{Chromium, System};
+        assert_eq!(requested_engine(false, false), Chromium);
+        assert_eq!(requested_engine(true, false), System, "a popup moved to Chromium");
+        assert_eq!(requested_engine(false, true), System, "a pinned site moved to Chromium");
+        assert_eq!(requested_engine(true, true), System);
     }
 
     /// A Chromium close names the session its window was opened for, so the UI can tell a late

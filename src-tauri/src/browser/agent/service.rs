@@ -1030,6 +1030,49 @@ fn reclaim_for_help(
     Ok(())
 }
 
+/// Runs an admitted explicit `browser lease` claim or release on the tab's agent lease.
+/// Admission only authenticates the caller (the tool carries no lease obligation), so the
+/// claim here is the one state transition and its typed busy/reclaimed refusals reach the
+/// caller. Release checks the admitted controller is the holder and never fabricates success
+/// for a lease it did not hold.
+pub fn execute_tab_lease(
+    browser_id: &str,
+    action: &str,
+    lease_epoch: Option<u64>,
+) -> Result<BrowserCliResponse, IpcError> {
+    let caller = ADMITTED_CONTROLLER.try_with(|id| *id).ok();
+    let now = Instant::now();
+    let mut service = SERVICE.lock();
+    match action {
+        "acquire" => {
+            let Some(controller) = caller else {
+                // The desktop user and token-only callers drive tabs without a lease.
+                return Err(IpcError::from(AuthorityError::Forbidden {
+                    tool: Some(ToolId::TabLease),
+                    reason: "only a paired controller claims a tab lease",
+                }));
+            };
+            let (epoch, ttl) = service.state.claim_tab_lease(controller, browser_id, now)?;
+            Ok(BrowserCliResponse::TabLeaseAcquired {
+                browser_id: browser_id.to_string(),
+                lease_epoch: epoch,
+                expires_in_ms: ttl.as_millis() as u64,
+            })
+        }
+        "release" => {
+            service
+                .state
+                .release_tab_lease(caller, browser_id, lease_epoch, now)?;
+            Ok(BrowserCliResponse::TabLeaseReleased {
+                browser_id: browser_id.to_string(),
+            })
+        }
+        other => Err(IpcError::from(AuthorityError::UnknownCapability {
+            name: format!("lease:{other}"),
+        })),
+    }
+}
+
 /// Forgets a closed tab's lease and reclaim mark.
 pub fn tab_closed(browser_id: &str) {
     SERVICE.lock().state.release_tab(browser_id);
@@ -1245,6 +1288,35 @@ pub(crate) fn admitted_act_fence_for_test(browser_id: &str) -> (ControllerId, Ac
     })
 }
 
+/// Executes an admitted `browser read`: re-checks the admitted controller's read grant against
+/// the tab's *live* URL (a navigation after admission must not carry the granted origin's grant
+/// onto another page's content), then extracts the page content in the requested format.
+/// Read holds no tab lease, so the controller comes from [`ADMITTED_CONTROLLER`], which every
+/// admitted controller request runs inside; a desktop or token-only caller has none and was
+/// admitted with full authority, as [`frame_origin_granted`] treats it.
+#[cfg(feature = "desktop")]
+pub async fn execute_read<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
+    format: Option<crate::ipc::browser_cli::BrowserReadFormat>,
+    max_chars: Option<u32>,
+) -> Result<crate::ipc::browser_cli::BrowserCliResponse, IpcError> {
+    recheck_act(browser_id)?;
+    if let Ok(controller) = ADMITTED_CONTROLLER.try_with(|id| *id) {
+        let state = manager.get_state(browser_id)?;
+        let service = SERVICE.lock();
+        if !service.state.has_grant(&controller, &state.url, GrantScope::Read) {
+            return Err(IpcError::from(AuthorityError::Forbidden {
+                tool: Some(ToolId::Read),
+                reason: "no grant for this tab's origin and scope; request one and have the desktop user approve it",
+            }));
+        }
+    }
+    crate::ipc::browser_cli::browser_read_content(app, manager, browser_id, format, max_chars)
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1271,6 +1343,86 @@ mod tests {
             &request
         )
         .is_none());
+    }
+
+    #[test]
+    fn explicit_tab_lease_admission_needs_no_grant_and_takes_no_lease() {
+        let now = Instant::now();
+        let (mut state, id) = granted_state(now);
+        let principal = state.authenticate(&id.to_string(), SECRET).unwrap();
+        for action in ["acquire", "release"] {
+            let request = BrowserCliRequest::TabLease {
+                browser_id: "granted".into(),
+                action: action.into(),
+                lease_epoch: None,
+            };
+            let classification = classify_cli(&request).expect("classified");
+            assert_eq!(classification.tool, ToolId::TabLease);
+            assert!(matches!(
+                classification.target,
+                Target::Browser(ref id) if id == "granted"
+            ));
+            let ctx = PolicyContext {
+                controllers: &state,
+                platform: Platform::current(),
+            };
+            // The lease op needs no origin grant and no admission-time lease: admission only
+            // authenticates; `execute_tab_lease` makes the one claim or release.
+            let authorization =
+                authorize(&Caller::Principal(principal.clone()), &classification, &ctx)
+                    .expect("authorized");
+            assert!(authorization.obligations.is_empty(), "{action}");
+            state
+                .enforce(
+                    &principal,
+                    &authorization,
+                    Some(TabFacts {
+                        browser_id: "granted",
+                        url: GRANTED,
+                    }),
+                    now,
+                )
+                .expect("admitted");
+            assert_eq!(
+                state.lease_epoch("granted"),
+                None,
+                "admission takes no lease"
+            );
+        }
+    }
+
+    /// The explicit release of a lease nobody holds is the typed stale-lease refusal, and a
+    /// foreign holder answers the typed busy refusal: neither is turned into a success.
+    #[test]
+    fn explicit_lease_release_and_busy_claim_are_typed_refusals() {
+        use crate::browser::agent::protocol::{BROWSER_DRIVER_BUSY, BROWSER_STALE_LEASE};
+        // The lease registry is keyed by tab id only, so a tab id no other test uses keeps
+        // this test independent of the shared authority state.
+        const TAB: &str = "explicit-lease-typed-refusals";
+        let (holder, other) = (ControllerId::generate(), ControllerId::generate());
+        let lease = |controller: ControllerId, action: &str, epoch: Option<u64>| {
+            ADMITTED_CONTROLLER.sync_scope(controller, || execute_tab_lease(TAB, action, epoch))
+        };
+        let refused = |result: Result<BrowserCliResponse, IpcError>, code: &str| {
+            assert_eq!(
+                result.expect_err("refused").code,
+                IpcErrorCode::from_code_str(code)
+            );
+        };
+        refused(lease(holder, "release", None), BROWSER_STALE_LEASE);
+        let Ok(BrowserCliResponse::TabLeaseAcquired { lease_epoch, .. }) =
+            lease(holder, "acquire", None)
+        else {
+            panic!("the first claim is granted");
+        };
+        refused(lease(other, "acquire", None), BROWSER_DRIVER_BUSY);
+        refused(lease(other, "release", None), BROWSER_STALE_LEASE);
+        assert!(matches!(
+            lease(holder, "release", Some(lease_epoch)),
+            Ok(BrowserCliResponse::TabLeaseReleased { .. })
+        ));
+        let stale = lease(holder, "release", Some(lease_epoch));
+        refused(stale, BROWSER_STALE_LEASE);
     }
 
     #[test]
@@ -1696,5 +1848,174 @@ mod tests {
         assert!(error
             .to_string()
             .contains("ferryx browser controllers pair"));
+    }
+
+    // T6 grant-surface contract for eval and read. A local CLI caller never reaches
+    // eval/read unconditionally: `admit_cli` classifies, `authorize` attaches an
+    // OriginGrant obligation scoped by the tool's catalog spec, and `enforce` refuses with
+    // the typed BROWSER_FORBIDDEN error when the controller holds no grant for the tab's
+    // origin. A granted caller is admitted. A read request additionally rechecks the grant
+    // against the tab's *live* URL before the content is extracted, so a navigation after
+    // admission cannot smuggle a granted origin's grant onto another page's content.
+    mod eval_read_grant_surface {
+        use crate::browser::agent::authority::TabFacts;
+        use crate::browser::agent::BROWSER_FORBIDDEN;
+        use super::*;
+
+        const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        const ORIGIN: &str = "https://example.test";
+        const PAGE: &str = "https://example.test/article";
+        const OTHER_PAGE: &str = "https://other.test/article";
+
+        fn paired(state: &mut AuthorityState, now: Instant) -> Principal {
+            let id = ControllerId::generate();
+            let approval = state.request_pairing(id, "qa-t6", SECRET, now).unwrap();
+            state
+                .resolve(approval, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+            state.authenticate(&id.to_string(), SECRET).unwrap()
+        }
+
+        fn grant(
+            state: &mut AuthorityState,
+            principal: &Principal,
+            scopes: &[GrantScope],
+            now: Instant,
+        ) {
+            let Principal::LocalController { id, .. } = principal else {
+                panic!("test pairs a local controller");
+            };
+            let approval = state.request_origin_grant(*id, ORIGIN, scopes, now).unwrap();
+            state
+                .resolve(approval, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+        }
+
+        fn admit_request(
+            state: &mut AuthorityState,
+            principal: &Principal,
+            request: &BrowserCliRequest,
+            url: &str,
+            now: Instant,
+        ) -> Result<(), AuthorityError> {
+            let classification = classify_cli(request)?;
+            let authorization = {
+                let ctx = PolicyContext {
+                    controllers: &*state,
+                    platform: Platform::current(),
+                };
+                authorize(&Caller::Principal(principal.clone()), &classification, &ctx)?
+            };
+            state.enforce(
+                principal,
+                &authorization,
+                Some(TabFacts {
+                    browser_id: "b1",
+                    url,
+                }),
+                now,
+            )
+        }
+
+        fn eval_request() -> BrowserCliRequest {
+            BrowserCliRequest::Eval {
+                browser_id: "b1".into(),
+                script: "document.title".into(),
+            }
+        }
+
+        fn read_request() -> BrowserCliRequest {
+            BrowserCliRequest::Read {
+                browser_id: "b1".into(),
+                format: Some(crate::ipc::browser_cli::BrowserReadFormat::Markdown),
+                max_chars: Some(1_000),
+            }
+        }
+
+        fn admit_request_tokenless(request: &BrowserCliRequest) -> Result<(), AuthorityError> {
+            let classification = classify_cli(request)?;
+            let state = AuthorityState::default();
+            let ctx = PolicyContext {
+                controllers: &state,
+                platform: Platform::current(),
+            };
+            authorize(&Caller::TransportOnly, &classification, &ctx).map(|_| ())
+        }
+
+        #[test]
+        fn eval_is_admitted_with_an_eval_grant_and_refused_without_one() {
+            let now = Instant::now();
+            let mut state = AuthorityState::default();
+            let principal = paired(&mut state, now);
+            // No grant: refused with the typed grant error, never a hang.
+            let error = admit_request(&mut state, &principal, &eval_request(), PAGE, now)
+                .expect_err("eval without a grant is refused");
+            assert_eq!(error.code(), BROWSER_FORBIDDEN);
+            assert!(error.to_string().contains("no grant for this tab's origin"));
+            // A read or interact grant is not an eval grant: still refused.
+            grant(
+                &mut state,
+                &principal,
+                &[GrantScope::Read, GrantScope::Interact],
+                now,
+            );
+            let error = admit_request(&mut state, &principal, &eval_request(), PAGE, now)
+                .expect_err("eval needs the eval scope");
+            assert_eq!(error.code(), BROWSER_FORBIDDEN);
+            // Eval grant on the origin: admitted.
+            grant(&mut state, &principal, &[GrantScope::Eval], now);
+            admit_request(&mut state, &principal, &eval_request(), PAGE, now)
+                .expect("eval with an eval grant is admitted");
+        }
+
+        #[test]
+        fn read_is_admitted_with_a_read_grant_and_refused_without_one() {
+            let now = Instant::now();
+            let mut state = AuthorityState::default();
+            let principal = paired(&mut state, now);
+            // No grant: the same typed refusal eval gets.
+            let error = admit_request(&mut state, &principal, &read_request(), PAGE, now)
+                .expect_err("read without a grant is refused");
+            assert_eq!(error.code(), BROWSER_FORBIDDEN);
+            // A read grant on a different origin does not cover this tab.
+            let error = admit_request(&mut state, &principal, &read_request(), OTHER_PAGE, now)
+                .expect_err("read on an ungranted origin is refused");
+            assert_eq!(error.code(), BROWSER_FORBIDDEN);
+            grant(&mut state, &principal, &[GrantScope::Read], now);
+            admit_request(&mut state, &principal, &read_request(), PAGE, now)
+                .expect("read with a read grant is admitted");
+            // An eval grant alone does not open read (the scopes are distinct).
+            let mut state = AuthorityState::default();
+            let principal = paired(&mut state, now);
+            grant(&mut state, &principal, &[GrantScope::Eval], now);
+            let error = admit_request(&mut state, &principal, &read_request(), PAGE, now)
+                .expect_err("an eval grant does not cover read");
+            assert_eq!(error.code(), BROWSER_FORBIDDEN);
+            // And a caller without the transport token's pairing (token-only admission off)
+            // never reaches eval or read at all.
+            for request in [eval_request(), read_request()] {
+                let error = admit_request_tokenless(&request).expect_err("pairing required");
+                assert_eq!(
+                    error.code(),
+                    super::super::super::protocol::BROWSER_CONTROLLER_PAIRING_REQUIRED
+                );
+            }
+        }
+
+        #[test]
+        fn read_rechecks_the_grant_against_the_tab_live_url() {
+            let now = Instant::now();
+            let mut state = AuthorityState::default();
+            let principal = paired(&mut state, now);
+            grant(&mut state, &principal, &[GrantScope::Read], now);
+            // Admitted on the granted origin, then the tab navigated elsewhere before the
+            // extraction ran: the fence-time recheck must refuse rather than return the new
+            // page's content.
+            admit_request(&mut state, &principal, &read_request(), PAGE, now)
+                .expect("admitted on the granted origin");
+            let error = admit_request(&mut state, &principal, &read_request(), OTHER_PAGE, now)
+                .expect_err("a post-admission navigation to another origin is refused");
+            assert_eq!(error.code(), BROWSER_FORBIDDEN);
+        }
     }
 }

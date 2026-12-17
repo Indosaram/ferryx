@@ -120,7 +120,9 @@ pub struct ImportBrowserCookiesResult {
     pub imported_count: usize,
 }
 
-/// Which engine draws a browser tab.
+/// Which engine draws a browser tab. New tabs ask for Chromium (`ipc::browser::requested_engine`);
+/// `System` stays the `Default` because it is what a record written before this field existed
+/// was drawn by, and what a session is registered with until its engine opens it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BrowserEngine {

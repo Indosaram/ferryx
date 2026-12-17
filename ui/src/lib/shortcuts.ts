@@ -43,7 +43,11 @@ export type ShortcutActionId =
   | "browser.forward"
   | "browser.find"
   | "browser.bookmarkPage"
+  | "browser.showHistory"
+  | "browser.pickElement"
+  | "browser.searchSuggestions"
   | "browser.print"
+  | "browser.readerMode"
   | "browser.zoomIn"
   | "browser.zoomOut"
   | "browser.zoomReset"
@@ -196,11 +200,42 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     source: "ferryx",
   },
   {
+    // The history, element-pick and search-suggestion chords also reach a Chromium tab, whose
+    // engine draws its own toolbar in place of Ferryx's (BrowserEngineChromeTools).
+    id: "browser.showHistory",
+    title: "Show browsing history",
+    group: "Tabs",
+    binding: { key: "h", mod: true, shift: true },
+    source: "ferryx",
+  },
+  {
+    id: "browser.pickElement",
+    title: "Select element on the page",
+    group: "Tabs",
+    binding: { key: "e", mod: true, shift: true },
+    source: "ferryx",
+  },
+  {
+    id: "browser.searchSuggestions",
+    title: "Search with suggestions",
+    group: "Tabs",
+    binding: { key: "l", mod: true, shift: true },
+    source: "ferryx",
+  },
+  {
     // Listed before commandPalette.open, whose Mod+P alias it takes over in a browser tab.
     id: "browser.print",
     title: "Print browser page",
     group: "Tabs",
     binding: { key: "p", mod: true },
+    source: "ferryx",
+  },
+  {
+    // Mod+Alt+R: Mod+Shift+R is the hard reload. Reaches a Chromium tab too (keys.rs).
+    id: "browser.readerMode",
+    title: "Toggle reader view",
+    group: "Tabs",
+    binding: { key: "r", mod: true, alt: true },
     source: "ferryx",
   },
   {

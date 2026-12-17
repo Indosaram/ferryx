@@ -10,6 +10,7 @@
 //! The pure parts below are GDK constants and arithmetic, so they are tested on every host;
 //! the dispatch touches GTK only inside `with_webview`, on the GTK main thread.
 
+use crate::browser::BrowserError;
 use crate::ipc::browser::ParsedKeypress;
 
 /// `GdkModifierType` bits (gdk/gdktypes.h).
@@ -84,6 +85,29 @@ pub struct PointerEvent {
 pub const MOTION_NOTIFY: i32 = 3;
 pub const BUTTON_PRESS: i32 = 4;
 pub const BUTTON_RELEASE: i32 = 7;
+
+/// The click-target check of `click`, pure so the commit-or-typed-refusal guarantee is tested on
+/// every host: a trusted click is hit-tested where it lands, so a hidden tab (unmapped or
+/// invisible) is the typed `tab_hidden` refusal (never a silent no-op, never a generic failure)
+/// and an in-view point on a visible tab commits. `width`/`height` are the widget allocation in
+/// logical pixels; returns the point in widget coordinates.
+pub fn click_target(
+    hidden: bool,
+    x: f64,
+    y: f64,
+    zoom: f64,
+    width: f64,
+    height: f64,
+) -> Result<(f64, f64), BrowserError> {
+    if hidden {
+        return Err(BrowserError::AutomationUnsupported(
+            crate::browser::agent::limits::AutomationLimit::TabHidden,
+        ));
+    }
+    super::css_to_view(x, y, zoom, width, height, true).ok_or_else(|| {
+        BrowserError::AutomationFailed("the click point is outside the tab's visible page".into())
+    })
+}
 
 /// The pointer events of a left click with `count` clicks: a motion to the point, then a
 /// press/release pair per click a few ms apart. WebKitGTK counts clicks itself from the pairs'
@@ -194,23 +218,18 @@ mod dispatch_impl {
     fn click(view: &webkit2gtk::WebView, x: f64, y: f64, count: u32) -> Result<(), BrowserError> {
         use webkit2gtk::WebViewExt;
         let target = target(view)?;
-        // A click is hit-tested where it lands: a hidden tab has nowhere for it to go.
-        if !target.widget.is_visible() || !target.widget.is_mapped() {
-            return Err(failed(
-                "the tab's webview is hidden; show the tab before a trusted click",
-            ));
-        }
         let allocation = target.widget.allocation();
         let zoom = view.zoom_level();
-        let point = css_to_view(
+        // A click is hit-tested where it lands: a hidden tab has nowhere for it to go, so the
+        // refusal (typed `tab_hidden`) is decided before any event is built.
+        let point = super::click_target(
+            !target.widget.is_visible() || !target.widget.is_mapped(),
             x,
             y,
             zoom,
             f64::from(allocation.width()),
             f64::from(allocation.height()),
-            true,
-        )
-        .ok_or_else(|| failed("the click point is outside the tab's visible page"))?;
+        )?;
         let (wx, wy) = window_point(
             point,
             target.widget.has_window(),
@@ -437,5 +456,36 @@ mod tests {
     fn a_windowless_widget_is_offset_by_its_allocation() {
         assert_eq!(window_point((10.0, 20.0), true, (100, 50)), (10.0, 20.0));
         assert_eq!(window_point((10.0, 20.0), false, (100, 50)), (110.0, 70.0));
+    }
+
+    #[test]
+    fn a_background_tab_click_is_the_typed_tab_hidden_refusal_and_builds_no_event() {
+        // The commit-or-typed-refusal guarantee (act-semantics.md): a trusted click on a hidden
+        // tab cannot commit (it is hit-tested where it lands), so it must refuse with the typed
+        // `tab_hidden` code before any event is built - never a silent no-op, never a generic
+        // AutomationFailed. Under X11 and Wayland alike the visibility gate is the same widget
+        // check, so the verdict is identical on both.
+        let error = click_target(true, 40.0, 12.0, 1.0, 800.0, 600.0)
+            .expect_err("a hidden tab cannot be hit-tested");
+        assert_eq!(
+            error,
+            BrowserError::AutomationUnsupported(
+                crate::browser::agent::limits::AutomationLimit::TabHidden
+            )
+        );
+        let ipc = crate::ipc::error::IpcError::from(error);
+        assert_eq!(ipc.code, crate::ipc::error::IpcErrorCode::Unsupported);
+        assert_eq!(ipc.details, Some(serde_json::json!({ "reason": "tab_hidden" })));
+    }
+
+    #[test]
+    fn a_visible_tab_click_commits_at_the_widget_point() {
+        assert_eq!(
+            click_target(false, 100.0, 50.0, 2.0, 800.0, 600.0).unwrap(),
+            (200.0, 100.0)
+        );
+        let outside = click_target(false, 900.0, 50.0, 1.0, 800.0, 600.0)
+            .expect_err("outside the view");
+        assert!(matches!(outside, BrowserError::AutomationFailed(_)));
     }
 }

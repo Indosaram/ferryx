@@ -14,13 +14,13 @@ vi.mock("@tauri-apps/api/event", () => events);
 vi.mock("../lib/browserTauri", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/browserTauri")>()),
   getSignInHandoffPlan: vi.fn(),
-  installBrowserEngine: vi.fn(),
+  installBrowserEngineBundledFirst: vi.fn(),
   runSignInAuthSession: vi.fn(),
   openExternalUrl: vi.fn(async () => undefined),
 }));
 
 const getPlan = vi.mocked(browserTauri.getSignInHandoffPlan);
-const install = vi.mocked(browserTauri.installBrowserEngine);
+const install = vi.mocked(browserTauri.installBrowserEngineBundledFirst);
 const authSession = vi.mocked(browserTauri.runSignInAuthSession);
 const openExternal = vi.mocked(browserTauri.openExternalUrl);
 

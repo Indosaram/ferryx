@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   ArrowLeft,
   ArrowRight,
@@ -13,14 +12,10 @@ import {
   Bug,
   MousePointer2,
   Star,
-  Search as SearchIcon,
-  AppWindow,
-  Bookmark as BookmarkIcon,
-  Library as LibraryIcon,
-  Download as DownloadIcon,
   Printer,
   FileDown,
   MoreHorizontal,
+  BookOpen,
   Puzzle,
   type LucideIcon,
 } from "lucide-react";
@@ -31,26 +26,20 @@ import {
   focusAppWebview,
   getBrowserEngineStatus,
   getBrowserState,
-  getBrowserSnapshotCapability,
-  deliverDesignFeedback,
-  finishBrowserElementPick,
-  injectBrowserElementPicker,
-  onBrowserElementPicked,
   onBrowserShortcutRequested,
   openBrowserDevtools,
-  removeBrowserElementPicker,
   openExternalUrl,
   type BrowserEngineStatus,
-  type BrowserDesignSnapshot,
   type BrowserReloadOptions,
   type BrowserShortcutAction,
   type BrowserShortcutDomEvent,
-  type BrowserSnapshotCapability,
   type DesignFeedbackTarget,
 } from "../lib/browserTauri";
-import { BrowserDesignFeedbackPopover } from "./BrowserDesignFeedbackPopover";
 import { UrlSecurityIcon } from "./browser/UrlSecurityIcon";
-import { openBrowserLibraryView } from "./BrowserLibraryPanel";
+import { BrowserHistoryMenu } from "./browser/BrowserHistoryMenu";
+import { BrowserOmniboxList, omniboxSuggestionTarget, useOmniboxSuggestions } from "./browser/BrowserOmniboxSuggestions";
+import { useBrowserElementPick } from "./browser/useBrowserElementPick";
+import { useRecentBrowserHistory } from "./browser/useRecentBrowserHistory";
 import {
   applyBrowserSiteZoom,
   printBrowser,
@@ -60,21 +49,15 @@ import {
 } from "../lib/browserSystem";
 import {
   addBookmark,
-  clearAllBrowserHistory,
   deleteBookmark,
-  fetchSearchSuggestions,
   findBookmarkByUrl,
-  listHostHistory,
-  onBrowserLibraryChanged,
-  openBrowserLibrary,
-  rankOmniboxSuggestions,
   useBookmarks,
-  type HostHistoryEntry,
   type OmniboxSuggestion,
 } from "../lib/browserLibrary";
 import { requestSwitchToBrowserTab } from "../lib/browserLibrarySync";
+import { toggleBrowserReader, useBrowserReaderOpen } from "../lib/browserReader";
 import { goBackInBrowserTab, goForwardInBrowserTab, useBrowserTabNavigation } from "../lib/browserTabNavigation";
-import { isPrivateBrowserProfileId, normalizeBrowserAddress, searchUrlFor, useBrowserSettings } from "../lib/browserSettings";
+import { isPrivateBrowserProfileId, normalizeBrowserAddress, useBrowserSettings } from "../lib/browserSettings";
 import { openSettingsSection } from "../lib/browserExtensions";
 import { isMacHost } from "../lib/platform";
 import { isHardReloadSupportedPlatform } from "../lib/shortcuts";
@@ -221,21 +204,19 @@ export function BrowserToolbar({
   const [historyOpen, setHistoryOpen] = useState(false);
   const [omniboxOpen, setOmniboxOpen] = useState(false);
   const [selectedHistoryIndex, setSelectedHistoryIndex] = useState(-1);
-  // Recent pages (host store) for the History menu and for the omnibox before typing.
-  const [historyEntries, setHistoryEntries] = useState<HostHistoryEntry[]>([]);
-  // Host matches for the typed text, ranked by frecency.
-  const [historyMatches, setHistoryMatches] = useState<HostHistoryEntry[]>([]);
-  const [searchSuggestions, setSearchSuggestions] = useState<string[]>([]);
   const { tree: bookmarkTree } = useBookmarks();
-  const [snapshotCapability, setSnapshotCapability] = useState<BrowserSnapshotCapability | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [designSnapshot, setDesignSnapshot] = useState<BrowserDesignSnapshot | null>(null);
-  const [designSending, setDesignSending] = useState(false);
-  const [designError, setDesignError] = useState<string | null>(null);
+  const { settings } = useBrowserSettings();
+  const recentHistory = useRecentBrowserHistory(settings.rememberBrowsingHistory);
   // The toolbar owns the picker's armed state so the element-pick -> design-feedback flow works
   // without a parent; a parent that passes `elementPicking` still drives it.
-  const [elementPicking, setElementPicking] = useState(elementPickingProp ?? false);
-  const { settings, updateSettings } = useBrowserSettings();
+  const pick = useBrowserElementPick({
+    browserId: tab.browserId,
+    designFeedbackTargets,
+    picking: elementPickingProp,
+    onToggle: onToggleElementPick,
+    onFailure: (failure) => setActionError(failure ? actionFailureMessage(failure.action, failure.error) : null),
+  });
   const navigation = useBrowserTabNavigation(tab.browserId, Boolean(tab.canGoBack), Boolean(tab.canGoForward));
 
   // The toolbar measures its own width (not the window's): panes can be split narrower than the
@@ -273,38 +254,8 @@ export function BrowserToolbar({
     };
   }, [extensionsOpen]);
 
-  // Picking needs native snapshot capture AND this tab's isolated-world bridge, which the
-  // backend reports as `pick`. An unknown capability (an older backend without the command)
-  // keeps the control as-is; a reported capability enables picking only when `pick` is true.
-  const elementPickSupported = snapshotCapability === null || snapshotCapability.pick === true;
-
-  const omniboxEntries: OmniboxSuggestion[] = useMemo(() => {
-    const typed = historyQuery.trim();
-    const history = settings.rememberBrowsingHistory ? (typed ? historyMatches : historyEntries) : [];
-    if (!typed && history.length === 0) return [];
-    return rankOmniboxSuggestions(historyQuery, {
-      history,
-      bookmarks: bookmarkTree.bookmarks,
-      tabs: openTabs,
-      searchSuggestions: typed && settings.searchSuggestions ? searchSuggestions : [],
-      currentBrowserId: tab.browserId,
-    }, 8);
-  }, [bookmarkTree.bookmarks, historyEntries, historyMatches, historyQuery, openTabs, searchSuggestions, settings.rememberBrowsingHistory, settings.searchSuggestions, tab.browserId]);
+  const omniboxEntries = useOmniboxSuggestions({ query: historyQuery, browserId: tab.browserId, recentHistory: recentHistory.entries, openTabs });
   const currentBookmark = useMemo(() => findBookmarkByUrl(bookmarkTree, tab.url), [bookmarkTree, tab.url]);
-
-  useEffect(() => {
-    if (elementPickingProp !== undefined) setElementPicking(elementPickingProp);
-  }, [elementPickingProp]);
-
-  const pickBrowserIdRef = useRef(tab.browserId);
-  useEffect(() => {
-    // A picker armed for one browser must not stay pressed for another reusing this toolbar.
-    if (pickBrowserIdRef.current === tab.browserId) return;
-    pickBrowserIdRef.current = tab.browserId;
-    setElementPicking(false);
-    setDesignSnapshot(null);
-    setDesignError(null);
-  }, [tab.browserId]);
 
   useEffect(() => {
     if (inputDirtyRef.current) return;
@@ -368,69 +319,6 @@ export function BrowserToolbar({
       });
   }, [showZoom, tab.browserId, tab.url, tab.profileId]);
 
-  // History lives in the host store; any window's visit refreshes the recent list.
-  const refreshRecentHistory = useRef(() => undefined as void);
-  refreshRecentHistory.current = () => {
-    if (!settings.rememberBrowsingHistory) {
-      setHistoryEntries([]);
-      return;
-    }
-    void Promise.resolve()
-      .then(() => listHostHistory("", undefined, 50))
-      .then((entries) => setHistoryEntries(entries ?? []))
-      .catch((error: unknown) => {
-        console.warn("Loading recent browser history failed", error);
-        setHistoryEntries([]);
-      });
-  };
-  useEffect(() => {
-    refreshRecentHistory.current();
-  }, [settings.rememberBrowsingHistory]);
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: UnlistenFn | undefined;
-    void Promise.resolve()
-      .then(() => onBrowserLibraryChanged((kind) => {
-        if (kind === "history") refreshRecentHistory.current();
-      }))
-      .then((cleanup) => {
-        if (disposed) cleanup?.();
-        else unlisten = cleanup;
-      })
-      .catch((error: unknown) => console.warn("Browser library change subscription failed", error));
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, []);
-
-  // Typed text: host history matches, and (opt-in) search-engine suggestions. The latest query
-  // wins; a failed or offline suggest call leaves local suggestions only.
-  useEffect(() => {
-    const query = historyQuery.trim();
-    if (!query) {
-      setHistoryMatches([]);
-      setSearchSuggestions([]);
-      return;
-    }
-    let stale = false;
-    if (settings.rememberBrowsingHistory) {
-      void Promise.resolve()
-        .then(() => listHostHistory(query, undefined, 50))
-        .then((entries) => { if (!stale) setHistoryMatches(entries ?? []); })
-        .catch(() => { if (!stale) setHistoryMatches([]); });
-    }
-    if (settings.searchSuggestions) {
-      void Promise.resolve()
-        .then(() => fetchSearchSuggestions(settings.searchEngine, query))
-        .then((items) => { if (!stale) setSearchSuggestions(items ?? []); })
-        .catch(() => { if (!stale) setSearchSuggestions([]); });
-    }
-    return () => {
-      stale = true;
-    };
-  }, [historyQuery, settings.rememberBrowsingHistory, settings.searchEngine, settings.searchSuggestions]);
-
   const toggleBookmark = async () => {
     if (!/^(https?|file):/i.test(tab.url)) return;
     try {
@@ -441,51 +329,6 @@ export function BrowserToolbar({
       setActionError(actionFailureMessage("Bookmark", error));
     }
   };
-
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: UnlistenFn | undefined;
-    let lastTrustedBridge: unknown;
-    // The IPC binding may be unavailable or partial (missing export, non-function, sync throw),
-    // and toolbar rendering must never break over it. Deferring the call into the promise chain
-    // routes any such failure into the catch below. The capability only decides whether one
-    // control is offered, so an unknown capability must leave the control as it is today.
-    const refreshCapability = () => {
-      void Promise.resolve()
-        .then(() => getBrowserSnapshotCapability(tab.browserId))
-        .then((capability) => {
-          // A backend that answers without a capability object is as unknown as one without the command.
-          if (!disposed) setSnapshotCapability(capability ?? null);
-        })
-        .catch(() => {
-          // Older backends do not expose the capability command; leave the control untouched.
-        });
-    };
-    refreshCapability();
-    // `pick` depends on the tab's trusted bridge, which the backend records after creation
-    // (and on Windows upgrades later still). Re-read the capability when it changes.
-    void Promise.resolve()
-      .then(() =>
-        listen<{ browserId?: string; trustedBridge?: unknown }>("browser_state_changed", (event) => {
-          const { browserId, trustedBridge } = event.payload ?? {};
-          if (browserId !== tab.browserId || trustedBridge === undefined) return;
-          if (trustedBridge === lastTrustedBridge) return;
-          lastTrustedBridge = trustedBridge;
-          refreshCapability();
-        }),
-      )
-      .then((cleanup) => {
-        if (disposed) cleanup();
-        else unlisten = cleanup;
-      })
-      .catch(() => {
-        // Without the event the capability stays as first read; the control still renders.
-      });
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [tab.browserId]);
 
   const handleGoBack = async () => {
     try {
@@ -512,8 +355,12 @@ export function BrowserToolbar({
   // The shortcut listener must not re-subscribe on every render (parents pass inline callbacks),
   // so it reads the latest handlers through a ref instead of depending on them.
   // The zoom handlers are function declarations hoisted from below, read at shortcut time.
-  const shortcutHandlersRef = useRef({ onReload, goBack: handleGoBack, goForward: handleGoForward, toggleBookmark, zoomIn: handleZoomIn, zoomOut: handleZoomOut, zoomReset: handleZoomReset });
-  shortcutHandlersRef.current = { onReload, goBack: handleGoBack, goForward: handleGoForward, toggleBookmark, zoomIn: handleZoomIn, zoomOut: handleZoomOut, zoomReset: handleZoomReset };
+  const pickElement = () => {
+    if (pick.supported) pick.toggle();
+  };
+  const shortcutHandlers = { onReload, goBack: handleGoBack, goForward: handleGoForward, toggleBookmark, zoomIn: handleZoomIn, zoomOut: handleZoomOut, zoomReset: handleZoomReset, showHistory: toggleHistory, pickElement };
+  const shortcutHandlersRef = useRef(shortcutHandlers);
+  shortcutHandlersRef.current = shortcutHandlers;
 
   useEffect(() => {
     /** Returns true when this toolbar handled the action itself. */
@@ -523,12 +370,13 @@ export function BrowserToolbar({
       if (action === "control-released") return false;
       // Every shortcut but focus-address acts on the page (find, reload, history), so the
       // suggestion list from an earlier omnibox session closes first.
-      if (action !== "focus-address") {
+      if (action !== "focus-address" && action !== "search-suggestions") {
         setOmniboxOpen(false);
         setSelectedHistoryIndex(-1);
       }
       switch (action) {
         case "focus-address":
+        case "search-suggestions":
           setHistoryQuery("");
           setHistoryOpen(false);
           setSelectedHistoryIndex(-1);
@@ -550,6 +398,12 @@ export function BrowserToolbar({
           break;
         case "bookmark-page":
           void handlers.toggleBookmark();
+          break;
+        case "show-history":
+          handlers.showHistory();
+          break;
+        case "pick-element":
+          handlers.pickElement();
           break;
         case "reload":
           handlers.onReload();
@@ -609,39 +463,6 @@ export function BrowserToolbar({
     };
   }, [settings.rememberBrowsingHistory, tab.browserId]);
 
-  useEffect(() => {
-    if (!elementPicking) return;
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-    void onBrowserElementPicked((payload) => {
-      if (payload.browserId !== tab.browserId) return;
-      // The backend disarms the picker as part of finishing the pick.
-      setElementPicking(false);
-      // A completion that cannot snapshot must not vanish as an unhandled rejection: the
-      // capability gate keeps the picker from being armed off macOS, and anything that still
-      // slips through surfaces below the toolbar instead of leaving the pick silently dead.
-      void finishBrowserElementPick(tab.browserId)
-        .then((snapshot) => {
-          setActionError(null);
-          setDesignSnapshot(snapshot);
-        })
-        .catch((error) => {
-          setActionError(actionFailureMessage("Element pick", error));
-        });
-    }).then((cleanup) => {
-      if (disposed) cleanup();
-      else unlisten = cleanup;
-    }).catch((error: unknown) => {
-      // A missing subscription means a pick could never complete; say so instead of leaving the
-      // picker armed and permanently silent.
-      if (!disposed) setActionError(actionFailureMessage("Element pick listener", error));
-    });
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [elementPicking, tab.browserId]);
-
   const navigateFromAddress = (raw: string) => {
     const url = normalizeBrowserAddress(raw, settings);
     inputDirtyRef.current = false;
@@ -653,20 +474,17 @@ export function BrowserToolbar({
   };
 
   const acceptSuggestion = (suggestion: OmniboxSuggestion) => {
-    if (suggestion.kind === "tab" && suggestion.browserId) {
-      inputDirtyRef.current = false;
-      setInputUrl(tab.url);
-      setHistoryQuery("");
-      setOmniboxOpen(false);
-      setSelectedHistoryIndex(-1);
-      requestSwitchToBrowserTab(suggestion.browserId);
+    const target = omniboxSuggestionTarget(suggestion, settings.searchEngine);
+    if (target.kind === "address") {
+      navigateFromAddress(target.address);
       return;
     }
-    if (suggestion.kind === "search" && suggestion.query) {
-      navigateFromAddress(searchUrlFor(settings.searchEngine, suggestion.query));
-      return;
-    }
-    navigateFromAddress(suggestion.url);
+    inputDirtyRef.current = false;
+    setInputUrl(tab.url);
+    setHistoryQuery("");
+    setOmniboxOpen(false);
+    setSelectedHistoryIndex(-1);
+    requestSwitchToBrowserTab(target.browserId);
   };
 
   const handleSubmit = (event: React.FormEvent) => {
@@ -767,28 +585,16 @@ export function BrowserToolbar({
     }
   };
 
-  const toggleHistory = () => {
-    refreshRecentHistory.current();
+  // A declaration: the shortcut handlers above read it before this line runs.
+  function toggleHistory() {
+    recentHistory.refresh();
     setOmniboxOpen(false);
     setHistoryOpen((open) => !open);
-  };
-
-  const navigateFromHistory = (url: string) => {
-    setHistoryOpen(false);
-    navigateFromAddress(url);
-  };
-
-  const setRememberHistory = (remember: boolean) => {
-    if (!remember) {
-      void clearAllBrowserHistory().catch((error: unknown) => setActionError(actionFailureMessage("Clear history", error)));
-      setHistoryQuery("");
-      setOmniboxOpen(false);
-    }
-    updateSettings({ rememberBrowsingHistory: remember });
-  };
+  }
 
   const hardReloadSupported = isHardReloadSupportedPlatform();
   const modKey = isMacHost() ? "Cmd" : "Ctrl";
+  const readerOpen = useBrowserReaderOpen(tab.browserId);
   const hasOpenableUrl = Boolean(tab.url) && tab.url !== "about:blank";
   const omniboxListOpen = omniboxOpen && omniboxEntries.length > 0;
   const omniboxOptionId = (index: number) => `${omniboxId}-option-${index}`;
@@ -809,24 +615,6 @@ export function BrowserToolbar({
       .catch((error: unknown) => setActionError(actionFailureMessage("DevTools", error)));
   };
 
-  const handleTogglePicker = () => {
-    // Arming the picker is the user's action; a rejection here would otherwise leave the
-    // button pressed with nothing listening for a pick.
-    const nextPicking = !elementPicking;
-    const togglePicker = elementPicking
-      ? removeBrowserElementPicker(tab.browserId)
-      : injectBrowserElementPicker(tab.browserId);
-    setElementPicking(nextPicking);
-    void togglePicker
-      .then(() => setActionError(null))
-      .catch((error: unknown) => {
-        // The page kept its previous picker state, so the button does too.
-        setElementPicking(!nextPicking);
-        setActionError(actionFailureMessage("Element picker", error));
-      });
-    onToggleElementPick?.();
-  };
-
   const openChromiumTab = () => {
     window.dispatchEvent(
       new CustomEvent("ferryx:open-browser-url", { detail: { url: tab.url, profileId: tab.profileId } }),
@@ -836,6 +624,16 @@ export function BrowserToolbar({
   // The same four actions render as icon buttons (wide) or icon + text buttons (More row).
   const secondaryActionButtons = (variant: "icon" | "row") => (
     <>
+      <ToolbarButton
+        icon={BookOpen}
+        label="Reader view"
+        title={`Reader view (${modKey}+${isMacHost() ? "Option" : "Alt"}+R)`}
+        variant={variant}
+        pressed={readerOpen}
+        shortcut="browser.readerMode"
+        testId="browser-toolbar-reader"
+        onClick={() => toggleBrowserReader(tab.browserId)}
+      />
       <ToolbarButton
         icon={Target}
         label="Focus webview"
@@ -854,11 +652,12 @@ export function BrowserToolbar({
       <ToolbarButton
         icon={MousePointer2}
         label="Select element"
-        title={elementPickSupported ? "Select element on the page" : "Element picking is unavailable for this tab"}
+        title={pick.supported ? "Select element on the page" : "Element picking is unavailable for this tab"}
         variant={variant}
-        disabled={!elementPickSupported}
-        pressed={elementPicking}
-        onClick={handleTogglePicker}
+        disabled={!pick.supported}
+        pressed={pick.picking}
+        shortcut="browser.pickElement"
+        onClick={pick.toggle}
       />
       {/* Print and Save as PDF (the shortcut is Cmd/Ctrl+P). */}
       <ToolbarButton
@@ -995,6 +794,7 @@ export function BrowserToolbar({
             label="History"
             title="Browsing history"
             expanded={historyOpen}
+            shortcut="browser.showHistory"
             onClick={toggleHistory}
           />
           {compact ? null : secondaryActionButtons("icon")}
@@ -1018,7 +818,7 @@ export function BrowserToolbar({
             <ToolbarButton
               icon={MoreHorizontal}
               label="More"
-              title="More actions: zoom, focus, sync, DevTools, select element, print, save as PDF"
+              title="More actions: reader view, zoom, focus, sync, DevTools, select element, print, save as PDF"
               hasPopup
               expanded={moreRowOpen}
               controls={moreRowOpen ? moreRowId : undefined}
@@ -1065,90 +865,27 @@ export function BrowserToolbar({
           {actionError}
         </div>
       ) : null}
-      {designSnapshot ? (
-        <BrowserDesignFeedbackPopover
-          snapshot={designSnapshot}
-          targets={designFeedbackTargets}
-          sending={designSending}
-          error={designError}
-          onSend={(request) => {
-            const snapshot = designSnapshot;
-            if (!snapshot) return;
-            setDesignSending(true);
-            setDesignError(null);
-            void deliverDesignFeedback({ sessionId: request.sessionId, memo: request.memo, snapshot, workspaceId: request.workspaceId })
-              .then(() => { setDesignSnapshot(null); setDesignSending(false); })
-              .catch((error) => {
-                setDesignError(actionFailureMessage("Design feedback", error));
-                setDesignSending(false);
-              });
-          }}
-          onCancel={() => { setDesignSnapshot(null); setDesignError(null); setElementPicking(false); }}
-        />
-      ) : null}
+      {pick.popover}
 
       {omniboxListOpen ? (
-        <div id={omniboxListId} role="listbox" aria-label="Address bar suggestions" className="border-t border-border/70 bg-popover px-3 py-1">
-          {omniboxEntries.map((entry, index) => (
-            <button
-              key={entry.id}
-              id={omniboxOptionId(index)}
-              type="button"
-              role="option"
-              aria-selected={selectedHistoryIndex === index}
-              data-suggestion-kind={entry.kind}
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={() => acceptSuggestion(entry)}
-              className={`flex w-full items-center gap-3 rounded px-2 py-1.5 text-left ${selectedHistoryIndex === index ? "bg-accent" : "hover:bg-accent/60"}`}
-            >
-              {entry.kind === "search" ? (
-                <SearchIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-              ) : entry.kind === "tab" ? (
-                <AppWindow className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-              ) : entry.bookmarked ? (
-                <BookmarkIcon className="size-3 shrink-0 text-status-warning" aria-hidden="true" />
-              ) : (
-                <HistoryIcon className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-              )}
-              <span className="min-w-0 flex-1 truncate text-xs">{entry.title || entry.url}</span>
-              <span className="max-w-[45%] truncate font-mono text-[10px] text-muted-foreground">
-                {entry.kind === "tab" ? `Switch to tab · ${entry.url}` : entry.url}
-              </span>
-            </button>
-          ))}
-        </div>
+        <BrowserOmniboxList
+          id={omniboxListId}
+          entries={omniboxEntries}
+          selectedIndex={selectedHistoryIndex}
+          optionId={omniboxOptionId}
+          onAccept={acceptSuggestion}
+        />
       ) : null}
 
       {historyOpen ? (
         <div className="flex justify-end border-t border-border/70 px-3 py-1.5">
-          <div role="menu" aria-label="Recent browsing history" data-native-terminal-yield="off" className="w-80 max-w-full overflow-hidden rounded-md border border-border bg-popover shadow-lg">
-            <div className="border-b border-border px-3 py-2 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Recent History</div>
-            <div className="max-h-64 overflow-y-auto py-1">
-              {historyEntries.length === 0 ? (
-                <div className="px-3 py-4 text-center text-[11px] text-muted-foreground">No browsing history yet.</div>
-              ) : historyEntries.slice(0, 20).map((entry) => (
-                <button key={entry.url} type="button" role="menuitem" onClick={() => navigateFromHistory(entry.url)} className="block w-full px-3 py-2 text-left hover:bg-accent">
-                  <div className="truncate text-xs font-medium text-foreground">{entry.title || entry.url}</div>
-                  <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">{entry.url}</div>
-                </button>
-              ))}
-            </div>
-            <div className="flex border-t border-border">
-              <button type="button" role="menuitem" onClick={() => { setHistoryOpen(false); openBrowserLibrary({ browserId: tab.browserId, view: "history" }); }} className="flex flex-1 items-center gap-1.5 px-3 py-2 text-left text-[11px] hover:bg-accent">
-                <HistoryIcon className="size-3" aria-hidden="true" /> Show all history
-              </button>
-              <button type="button" role="menuitem" onClick={() => { setHistoryOpen(false); openBrowserLibrary({ browserId: tab.browserId, view: "bookmarks" }); }} className="flex flex-1 items-center gap-1.5 px-3 py-2 text-left text-[11px] hover:bg-accent">
-                <LibraryIcon className="size-3" aria-hidden="true" /> Bookmarks manager
-              </button>
-              <button type="button" role="menuitem" onClick={() => { setHistoryOpen(false); openBrowserLibraryView({ browserId: tab.browserId, view: "downloads" }); }} className="flex flex-1 items-center gap-1.5 px-3 py-2 text-left text-[11px] hover:bg-accent">
-                <DownloadIcon className="size-3" aria-hidden="true" /> Downloads
-              </button>
-            </div>
-            <label className="flex items-center justify-between gap-3 border-t border-border px-3 py-2 text-[11px] text-muted-foreground">
-              <span>Remember browsing history</span>
-              <input type="checkbox" aria-label="Remember browsing history" checked={settings.rememberBrowsingHistory} onChange={(event) => setRememberHistory(event.target.checked)} className="size-3.5 accent-foreground" />
-            </label>
-          </div>
+          <BrowserHistoryMenu
+            browserId={tab.browserId}
+            entries={recentHistory.entries}
+            onNavigate={navigateFromAddress}
+            onClose={() => setHistoryOpen(false)}
+            onError={(action, error) => setActionError(actionFailureMessage(action, error))}
+          />
         </div>
       ) : null}
     </div>
