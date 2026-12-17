@@ -108,11 +108,33 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => undefined })
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => ({ isFocused: async () => true, onFocusChanged: async () => () => undefined }) }));
 vi.mock("./lib/updateToast", () => ({ initUpdateToasts: () => () => undefined }));
 vi.mock("./components/SettingsDialog", () => ({ SettingsDialog: ({ initialSection }: { initialSection?: string }) => <div data-testid="settings-section">{initialSection}</div> }));
-vi.mock("./components/TerminalSplitView", () => ({ TerminalSplitView: ({ onAddTab, onSplitPane, layout }: {
+const toastMocks = vi.hoisted(() => ({ warning: vi.fn(), info: vi.fn() }));
+vi.mock("./components/ui/sonner", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./components/ui/sonner")>();
+  return { ...actual, toast: Object.assign(actual.toast, { warning: toastMocks.warning, info: toastMocks.info }) };
+});
+// "View another machine" mode replaces the split view with that machine's own view.
+vi.mock("./remote/RemoteApp", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./remote/RemoteApp")>(),
+  RemoteHostConnection: () => <div data-testid="remote-host-view" />,
+}));
+// The props App last handed the split view, so tests can drive its chat callbacks directly.
+const split = vi.hoisted(() => ({ props: null as null | {
+  layout: import("./lib/types").LayoutState;
+  sessions: Record<string, import("./lib/types").TerminalSession>;
+  onNewChat?: (agent: { name: string; command: string; args: string }) => Promise<void>;
+  onSetPaneView?: (tabId: string, leafId: string, view: "terminal" | "chat") => void;
+  chatViewAvailable?: boolean;
+  chatRemoteProject?: boolean;
+  remoteHostLabel?: string;
+} }));
+vi.mock("./components/TerminalSplitView", () => ({ TerminalSplitView: (props: NonNullable<typeof split.props> & {
   onAddTab: () => void;
   onSplitPane: (tabId: string, leafId: string, direction: "horizontal") => void;
-  layout: import("./lib/types").LayoutState;
-}) => <div>
+}) => {
+  split.props = props;
+  const { onAddTab, onSplitPane, layout } = props;
+  return <div>
   <output data-testid="active-tab">{layout.activeTabId}</output>
   <button onClick={() => onAddTab()}>New remote tab</button>
   <button onClick={() => {
@@ -120,7 +142,8 @@ vi.mock("./components/TerminalSplitView", () => ({ TerminalSplitView: ({ onAddTa
     const leaf = layout.layoutsByTabId![tab.id].activeLeafId!;
     onSplitPane(tab.id, leaf, "horizontal");
   }}>Split remote pane</button>
-</div> }));
+</div>;
+} }));
 
 import { App } from "./App";
 import { ACTIVE_PROJECT_STORAGE_KEY, PROJECTS_STORAGE_KEY } from "./lib/storageKeys";
@@ -150,7 +173,7 @@ beforeEach(() => {
       cwd: request.cwd ?? remote.repoRoot, cols: 80, rows: 24, running: true } };
   });
 });
-afterEach(() => { cleanup(); remoteHostStore.reset(); });
+afterEach(() => { cleanup(); remoteHostStore.reset(); split.props = null; });
 
 
 import { remoteHostStore } from "./state/remoteHostStore";
@@ -349,5 +372,93 @@ describe("App paired desktop shell", () => {
         cwd: pairedWorktree.path,
       }),
     );
+  });
+
+  describe("chat on paired panes", () => {
+    const claude = { name: "claude", command: "claude", args: "" };
+    function readyHostA() {
+      remoteHostStore.setState(s => ({
+        ...s,
+        nativeStatus: "ready",
+        machineFeaturesEnabled: true,
+        hosts: {
+          "host-a": {
+            hostId: "host-a", name: "Host A", displayName: "Host A", address: "127.0.0.1", transport: "relay",
+            online: true, authStatus: "paired", grantScope: "machine", generation: "1", machineId: "m-1",
+          },
+        },
+      }));
+    }
+    function leafOf(tabId: string) {
+      const tabLayout = split.props!.layout.layoutsByTabId![tabId];
+      const leafId = tabLayout.activeLeafId!;
+      const root = tabLayout.root;
+      return { leafId, view: root.type === "leaf" ? root.view ?? "terminal" : null, session: split.props!.sessions[tabLayout.sessionIdsByLeafId[leafId]] };
+    }
+
+    it("starts a chat in a paired project and lets only its daemon-proxied pane enter chat", async () => {
+      readyHostA();
+      seed([paired], paired.workspaceId);
+      // The first pane is bound some other way; the chat pane is proxied by this daemon.
+      native.spawnTerminalDetailed.mockImplementation(async (request: { cwd?: string }) => {
+        const n = native.spawnTerminalDetailed.mock.calls.length;
+        const sessionId = n === 1 ? "backend-1" : `daemon-session:${n}`;
+        return { sessionId, daemonEpoch: "epoch", session: { sessionId, incarnation: `life:${sessionId}`,
+          cwd: request.cwd ?? remote.repoRoot, cols: 80, rows: 24, running: true } };
+      });
+      await mount();
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Select paired worktree" })); });
+      expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(1);
+      const legacyTab = split.props!.layout.activeTabId!;
+      expect(split.props).toMatchObject({ chatViewAvailable: true, chatRemoteProject: true, remoteHostLabel: "Host A" });
+      expect(split.props!.onNewChat).toBeTypeOf("function");
+
+      await act(async () => { await split.props!.onNewChat!(claude); });
+      expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(2);
+      expect(native.spawnTerminalDetailed).toHaveBeenLastCalledWith(expect.objectContaining({
+        workspaceId: paired.workspaceId,
+        startup: { kind: "agentLaunch", command: "claude", args: [] },
+      }));
+      expect(toastMocks.warning).not.toHaveBeenCalledWith(expect.stringContaining("Chat"));
+      const chatTab = split.props!.layout.activeTabId!;
+      expect(chatTab).not.toBe(legacyTab);
+      const chat = leafOf(chatTab);
+      expect(chat).toMatchObject({ view: "chat", session: { backendSessionId: "daemon-session:2" } });
+
+      await act(async () => { split.props!.onSetPaneView!(chatTab, chat.leafId, "terminal"); });
+      expect(leafOf(chatTab).view).toBe("terminal");
+      await act(async () => { split.props!.onSetPaneView!(chatTab, chat.leafId, "chat"); });
+      expect(leafOf(chatTab).view).toBe("chat");
+
+      const legacy = leafOf(legacyTab);
+      expect(legacy.session.backendSessionId).toBe("backend-1");
+      await act(async () => { split.props!.onSetPaneView!(legacyTab, legacy.leafId, "chat"); });
+      expect(leafOf(legacyTab).view).toBe("terminal");
+    });
+
+    it("keeps New chat and its shortcut unbound while another machine's view is active", async () => {
+      readyHostA();
+      seed([{ workspaceId: "local", repoRoot: "/local", gitRoot: null }]);
+      await mount();
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "New Terminal" })); });
+      expect(split.props).toMatchObject({ chatViewAvailable: true, chatRemoteProject: false });
+      const onNewChat = split.props!.onNewChat!;
+      expect(onNewChat).toBeTypeOf("function");
+
+      await act(async () => { remoteHostStore.setActiveHost("host-a"); });
+      expect(screen.getByTestId("remote-host-view")).toBeInTheDocument();
+      const spawned = native.spawnTerminalDetailed.mock.calls.length;
+      await act(async () => {
+        fireEvent.keyDown(window, { key: "t", code: "KeyT", altKey: true, metaKey: isMacShortcutPlatform(), ctrlKey: !isMacShortcutPlatform() });
+      });
+      expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(spawned);
+      // The chord has no handler here, so not even the "no chat-capable agent" warning appears.
+      expect(toastMocks.warning.mock.calls.flat().filter((message) => /chat/i.test(String(message)))).toEqual([]);
+
+      // A New chat already in flight from the local view is refused, never spawned on this machine.
+      await act(async () => { await onNewChat(claude); });
+      expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(spawned);
+      expect(toastMocks.warning).toHaveBeenCalledWith(expect.stringContaining("switch to Local"));
+    });
   });
 });

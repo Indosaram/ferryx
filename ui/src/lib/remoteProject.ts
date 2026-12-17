@@ -39,6 +39,28 @@ export function isRemoteWorkspaceId(workspaceId: string | null | undefined): boo
   return typeof workspaceId === "string" && workspaceId.startsWith("ssh:");
 }
 
+type ProjectTargetShape = { target?: { kind?: string } | null; workspaceId?: string | null };
+
+/** True when the project's terminals run on another machine, reached over SSH or a paired daemon. */
+export function isRemoteProject(project: ProjectTargetShape): boolean {
+  const kind = project.target?.kind;
+  return kind === "ssh" || kind === "pairedDaemon" ||
+    isRemoteWorkspaceId(project.workspaceId) || isPairedWorkspaceId(project.workspaceId);
+}
+
+/**
+ * The per-pane chat rule. A pane in a local project always serves chat. A pane in a remote project
+ * serves it only when this computer's daemon proxies it (`daemon-session:`), the UI mirror of
+ * `paired_runtime::Runtime::owns`: the daemon forwards that pane's chat to the machine that owns it.
+ */
+export function isChatCapableBinding(remoteProject: boolean, backendSessionId: string | null | undefined): boolean {
+  return !remoteProject || backendSessionId?.startsWith("daemon-session:") === true;
+}
+
+export function isChatCapablePane(project: ProjectTargetShape, backendSessionId: string | null | undefined): boolean {
+  return isChatCapableBinding(isRemoteProject(project), backendSessionId);
+}
+
 export function resolvePairedStartup(workspaceId: string): SpawnTerminalRequest["startup"] {
   if (workspaceId.startsWith("daemon:")) {
     const found = findListedProject(workspaceId);

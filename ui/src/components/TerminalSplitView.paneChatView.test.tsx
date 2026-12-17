@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LayoutState, TerminalSession } from "../lib/types";
 import { normalizeLayout } from "../state/layout";
@@ -22,6 +22,7 @@ vi.mock("./TerminalPane", async () => {
 afterEach(() => {
   cleanup();
   terminalMounts.count = 0;
+  vi.useRealTimers();
 });
 
 function agentSession(overrides: Partial<TerminalSession> = {}): TerminalSession {
@@ -154,5 +155,134 @@ describe("TerminalSplitView pane chat view", () => {
 
     expect(screen.getByTestId("chat-pane")).toHaveAttribute("data-session-id", "session-1");
     expect(screen.getByTestId("pane-terminal-layer")).toHaveClass("invisible");
+  });
+});
+
+describe("TerminalSplitView remote pane chat binding", () => {
+  const pairedWorkspace = `daemon:${"a".repeat(64)}`;
+  const remote = { chatViewAvailable: true, chatRemoteProject: true, remoteHostLabel: "Host A", renderChatPane };
+  const pairedSession = (overrides: Partial<TerminalSession> = {}) =>
+    agentSession({ workspaceId: pairedWorkspace, worktree: { wsId: "remote-project", slug: "main" }, ...overrides });
+  const notice = () => screen.queryByTestId("pane-chat-notice");
+
+  it("offers chat on a daemon-proxied pane of a paired project and renders it", () => {
+    const onSetPaneView = vi.fn();
+    const sessions = { "session-1": pairedSession({ backendSessionId: "daemon-session:x" }) };
+    const { rerender } = render(<TerminalSplitView layout={layout()} sessions={sessions} onSetPaneView={onSetPaneView} {...remote} />);
+
+    fireEvent.click(screen.getByTestId("pane-view-toggle"));
+    expect(onSetPaneView).toHaveBeenCalledWith("tab-1", "leaf-1", "chat");
+
+    rerender(<TerminalSplitView layout={layout("chat")} sessions={sessions} onSetPaneView={onSetPaneView} {...remote} />);
+    expect(screen.getByTestId("chat-pane")).toHaveAttribute("data-session-id", "session-1");
+    expect(screen.getByTestId("pane-terminal-layer")).toHaveClass("invisible");
+    expect(notice()).toBeNull();
+  });
+
+  it.each([
+    ["a paired project's non-proxy pane", pairedWorkspace, "backend-1"],
+    ["an SSH project's helper-style pane", "ssh:remote", "ssh-legacy-1"],
+  ])("keeps %s on its terminal with the reopen notice", (_label, workspaceId, backendSessionId) => {
+    const onSetPaneView = vi.fn();
+    const sessions = { "session-1": pairedSession({ workspaceId, backendSessionId }) };
+    const { rerender } = render(<TerminalSplitView layout={layout()} sessions={sessions} onSetPaneView={onSetPaneView} {...remote} />);
+    expect(screen.queryByTestId("pane-view-toggle")).toBeNull();
+    expect(notice()).toBeNull();
+
+    rerender(<TerminalSplitView layout={layout("chat")} sessions={sessions} onSetPaneView={onSetPaneView} {...remote} />);
+    expect(screen.queryByTestId("chat-pane")).toBeNull();
+    expect(screen.queryByTestId("pane-view-toggle")).toBeNull();
+    expect(screen.getByTestId("pane-terminal-layer")).not.toHaveClass("invisible");
+    expect(screen.getByTestId("terminal-pane")).toHaveAttribute("data-input-active", "true");
+    expect(notice()).toHaveAttribute("data-chat-binding", "legacy");
+    expect(notice()).toHaveTextContent("Chat needs Ferryx's daemon on Host A. Reopen this pane to use chat.");
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "View terminal" }));
+    expect(onSetPaneView).toHaveBeenCalledWith("tab-1", "leaf-1", "terminal");
+  });
+
+  it.each([null, "standby:session-1"])("shows a pane bound to %s as connecting, then chat once it binds to its daemon", (backendSessionId) => {
+    const { rerender } = render(
+      <TerminalSplitView layout={layout("chat")} sessions={{ "session-1": pairedSession({ backendSessionId, lifecycle: "starting" }) }} {...remote} />,
+    );
+    expect(notice()).toHaveAttribute("data-chat-binding", "connecting");
+    expect(notice()).toHaveTextContent("Connecting chat to Host A...");
+    expect(notice()).not.toHaveTextContent("Reopen this pane");
+    expect(screen.queryByTestId("chat-pane")).toBeNull();
+    expect(screen.getByTestId("pane-terminal-layer")).not.toHaveClass("invisible");
+
+    rerender(
+      <TerminalSplitView layout={layout("chat")} sessions={{ "session-1": pairedSession({ backendSessionId: "daemon-session:x" }) }} {...remote} />,
+    );
+    expect(notice()).toBeNull();
+    expect(screen.getByTestId("chat-pane")).toBeInTheDocument();
+    expect(terminalMounts.count).toBe(1);
+  });
+
+  it("reports a pane still unbound after 30 seconds and restarts the wait on Retry", () => {
+    vi.useFakeTimers();
+    const onReconnectAgentSession = vi.fn();
+    const sessions = { "session-1": pairedSession({ backendSessionId: null, lifecycle: "starting" }) };
+    render(<TerminalSplitView layout={layout("chat")} sessions={sessions} onReconnectAgentSession={onReconnectAgentSession} {...remote} />);
+
+    act(() => { vi.advanceTimersByTime(29_999); });
+    expect(notice()).toHaveAttribute("data-chat-binding", "connecting");
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(notice()).toHaveAttribute("data-chat-binding", "failed");
+    expect(notice()).toHaveTextContent("Could not connect chat to Host A.");
+    expect(screen.getByTestId("pane-terminal-layer")).not.toHaveClass("invisible");
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    // A slow pane only gets a fresh wait; nothing failed that a reconnect would restart.
+    expect(onReconnectAgentSession).not.toHaveBeenCalled();
+    expect(notice()).toHaveAttribute("data-chat-binding", "connecting");
+    act(() => { vi.advanceTimersByTime(29_999); });
+    expect(notice()).toHaveAttribute("data-chat-binding", "connecting");
+    act(() => { vi.advanceTimersByTime(1); });
+    expect(notice()).toHaveAttribute("data-chat-binding", "failed");
+  });
+
+  it("reports a pane whose spawn failed at once and reconnects it on Retry", () => {
+    vi.useFakeTimers();
+    const onReconnectAgentSession = vi.fn();
+    const sessions = { "session-1": pairedSession({ backendSessionId: null, lifecycle: "exited", backendUnavailableReason: "spawn refused" }) };
+    render(<TerminalSplitView layout={layout("chat")} sessions={sessions} onReconnectAgentSession={onReconnectAgentSession} {...remote} />);
+
+    expect(notice()).toHaveAttribute("data-chat-binding", "failed");
+    expect(notice()).toHaveTextContent("Could not connect chat to Host A.");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onReconnectAgentSession).toHaveBeenCalledWith("session-1");
+  });
+
+  it("starts a fresh wait when a bound pane loses its binding after an earlier timeout", () => {
+    vi.useFakeTimers();
+    const unbound = { "session-1": pairedSession({ backendSessionId: null, lifecycle: "starting" }) };
+    const bound = { "session-1": pairedSession({ backendSessionId: "daemon-session:x" }) };
+    const { rerender } = render(<TerminalSplitView layout={layout("chat")} sessions={unbound} {...remote} />);
+    act(() => { vi.advanceTimersByTime(30_000); });
+    expect(notice()).toHaveAttribute("data-chat-binding", "failed");
+
+    rerender(<TerminalSplitView layout={layout("chat")} sessions={bound} {...remote} />);
+    expect(screen.getByTestId("chat-pane")).toBeInTheDocument();
+
+    rerender(<TerminalSplitView layout={layout("chat")} sessions={unbound} {...remote} />);
+    expect(screen.queryByTestId("chat-pane")).toBeNull();
+    expect(notice()).toHaveAttribute("data-chat-binding", "connecting");
+    act(() => { vi.advanceTimersByTime(29_999); });
+    expect(notice()).toHaveAttribute("data-chat-binding", "connecting");
+  });
+
+  it("leaves local panes alone when the project is local", () => {
+    render(
+      <TerminalSplitView
+        layout={layout("chat")}
+        sessions={{ "session-1": agentSession({ backendSessionId: null, lifecycle: "starting" }) }}
+        chatViewAvailable
+        chatRemoteProject={false}
+        renderChatPane={renderChatPane}
+      />,
+    );
+    expect(screen.getByTestId("chat-pane")).toBeInTheDocument();
+    expect(notice()).toBeNull();
   });
 });
