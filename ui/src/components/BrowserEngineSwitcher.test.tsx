@@ -7,8 +7,8 @@ import { BrowserEngineSwitcher } from "./BrowserEngineSwitcher";
 
 const engine = vi.hoisted(() => ({
   getTabEngineChoice: vi.fn(),
-  setSiteEnginePin: vi.fn(),
-  forgetSiteEnginePin: vi.fn(),
+  setSiteEnginePin: vi.fn(async () => undefined),
+  forgetSiteEnginePin: vi.fn(async () => undefined),
 }));
 const menu = vi.hoisted(() => ({
   openNativePopupMenu: vi.fn(),

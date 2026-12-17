@@ -776,7 +776,7 @@
     var meta = metaContent('meta[name="author"]');
     return meta ? { text: meta, shown: false } : null;
   }
-  function read() {
+  function readPage() {
     var markdown = op.mode === 'markdown';
     if (!markdown && op.mode !== 'text') return fail('unsupported', 'unknown read format');
     var budget = op.maxChars || 20000;
@@ -1056,7 +1056,7 @@
 
   try {
     if (op.op === 'check') return check();
-    if (op.op === 'read') return read();
+    if (op.op === 'read') return readPage();
     if (op.op === 'observe') return op.mode === 'text' ? observeText(storeFor(true)) : observe(storeFor(true));
     // The element the user picked with Ferryx's element picker (Chromium engine tabs, where the
     // picker runs in this same isolated world): it gets a ref from the observe store, so an
