@@ -125,7 +125,15 @@ test("macOS signing goes inside out with the right entitlements", () => {
     "ferryx_engine.app",
   ]);
   assert.match(plan.at(-1).entitlements, /engine\.plist$/);
-  assert.match(plan[3].entitlements, /helper\.plist$/);
+  assert.match(plan[3].entitlements, /\/helper\.plist$/);
+  // Only the base helper (utility services, among them on-device translation, which loads
+  // Google-signed TranslateKit) may load a library signed by another team.
+  assert.match(plan[4].entitlements, /\/utility-helper\.plist$/);
+  const keys = (path) => [...readFileSync(path, "utf8").matchAll(/<key>([^<]+)<\/key>/g)].map((match) => match[1]);
+  assert.ok(keys(plan[4].entitlements).includes("com.apple.security.cs.disable-library-validation"));
+  for (const step of [plan[3], plan.at(-1)]) {
+    assert.ok(!keys(step.entitlements).includes("com.apple.security.cs.disable-library-validation"), step.path);
+  }
   const args = codesignArgs("Developer ID Application: Test (ABC)", plan.at(-1));
   assert.deepEqual(args.slice(0, 6), ["--force", "--timestamp", "--options", "runtime", "--sign", "Developer ID Application: Test (ABC)"]);
   for (const step of plan) {

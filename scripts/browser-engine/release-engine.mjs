@@ -193,6 +193,19 @@ function run(command, args, { cwd = REPO_ROOT, env = process.env, allowFailure =
 }
 
 /**
+ * The entitlements of one engine helper app. The base helper (`<name> Helper.app`) hosts
+ * Chromium's utility services, among them the on-device translation service behind the page
+ * Translator API. That service dlopens TranslateKit (`libtranslatekit.so`), which Chromium's
+ * component updater downloads into the profile signed by Google's team, so under the hardened
+ * runtime's library validation the load fails ("mapping process and mapped file (non-platform)
+ * have different Team IDs") and every `Translator.create` rejects. Only that helper gets
+ * `disable-library-validation`; renderer, GPU, plugin and alerts helpers keep validation on.
+ */
+export function helperEntitlements(name) {
+  return join(ENTITLEMENTS_DIR, / Helper\.app$/.test(name) ? "utility-helper.plist" : "helper.plist");
+}
+
+/**
  * The macOS codesign order for an engine bundle: nested code first (framework libraries, the
  * framework, each helper app), the outer app last, so every seal covers signed contents.
  */
@@ -205,7 +218,7 @@ export function macSigningPlan(appPath, list = (dir) => (existsSync(dir) ? readd
   }
   steps.push({ path: framework, entitlements: null });
   for (const name of list(frameworks).filter((name) => name.endsWith(".app")).sort()) {
-    steps.push({ path: join(frameworks, name), entitlements: join(ENTITLEMENTS_DIR, "helper.plist") });
+    steps.push({ path: join(frameworks, name), entitlements: helperEntitlements(name) });
   }
   steps.push({ path: appPath, entitlements: join(ENTITLEMENTS_DIR, "engine.plist") });
   return steps;
