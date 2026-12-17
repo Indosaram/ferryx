@@ -4354,17 +4354,24 @@ pub fn install_service(runtime: &tokio::runtime::Runtime) -> ServiceReport {
         // `ensure_if_absent` is `ensure()` behind owner admission: it starts the supervised job
         // only when no daemon owns the endpoint and registers it for login.
         match crate::daemon::supervisor::ensure_if_absent() {
-            Ok(_) if crate::daemon::supervisor::installed() => {
+            Ok(started) if crate::daemon::supervisor::installed() => {
                 let (tcc_identity, tcc_warning) = macos_service_tcc_report();
                 if let Some(warning) = &tcc_warning {
                     eprintln!("warning: {warning}");
                 }
+                // `ensure_if_absent` returns as soon as `owner.json` + `daemon.lock` are
+                // published, which can precede `daemon.sock` bind by a few milliseconds.
+                let pid = if started {
+                    wait_for_answering_daemon(runtime, std::time::Duration::from_secs(10))
+                } else {
+                    answering_daemon_pid(runtime)
+                };
                 return ServiceReport {
                     supervised: true,
                     backend: native_service_backend(),
                     installed: true,
                     linger,
-                    pid: answering_daemon_pid(runtime),
+                    pid,
                     reason: tcc_warning,
                     tcc_identity,
                 };
