@@ -69,8 +69,12 @@ keystore.properties
 /src-tauri/resources/ffmpeg/payload/
 
 # Bundled Chromium engine, staged by scripts/browser-engine/stage-engine.mjs from the pinned,
-# ed25519-signed release (never committed)
+# ed25519-signed release (never committed). The payload dir is a tauri bundle resource, so a
+# committed .gitkeep keeps the path present on a clean clone (tauri build fails without it).
 /src-tauri/resources/browser-engine/
+!/src-tauri/resources/browser-engine/payload/
+/src-tauri/resources/browser-engine/payload/*
+!/src-tauri/resources/browser-engine/payload/.gitkeep
 
 # Local notarization scratch (build-notarized-local.mjs)
 .notary-run/
