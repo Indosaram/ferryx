@@ -6,7 +6,7 @@ import { nativePairedHostCommands } from "./pairedHostInventory";
 vi.mock("./tauri", () => ({ bootTrace: vi.fn().mockResolvedValue(undefined) }));
 
 const origin = "https://relay.example";
-const empty = { paired: [], alreadyUsable: [], skipped: [], blocked: null as string | null };
+const empty = { paired: [], alreadyUsable: [], skipped: [], blocked: null as string | null, forgotten: [] };
 
 beforeEach(() => {
   vi.restoreAllMocks();
@@ -36,6 +36,7 @@ it("returns the report so a caller can show what the pass did", async () => {
     alreadyUsable: ["machine-b"],
     skipped: [{ machineId: "machine-c", code: "MACHINE_GRANT_REQUIRED" }],
     blocked: null,
+    forgotten: [],
   };
   vi.spyOn(nativePairedHostCommands, "adoptAccountSession").mockResolvedValue(answer);
   await expect(adoptAccountSessionWithReport(origin, "session-token")).resolves.toEqual(answer);

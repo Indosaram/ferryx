@@ -211,19 +211,66 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether an enrollment computes and sends this install's stable device key.
+///
+/// Every normal path computes: a reinstall of the same install then reuses its offline account
+/// record instead of stacking another. A daemon that lost its record to a takeover re-enrolls
+/// with `Omit`, so two installs of one device stop bouncing the record between them. `Compute`
+/// still answers `None` when the environment opts out (`FERRYX_ENROLL_DEVICE_KEY=0`, a Linux
+/// container, a cloud slot), which keeps pooled machines from merging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKeyPolicy {
+    Compute,
+    Omit,
+}
+
+impl DeviceKeyPolicy {
+    /// The key to send, blocking: it may read files or spawn a platform tool, so async callers
+    /// wrap the [`DeviceKeyPolicy::compute`] call in `crate::ipc::run_blocking`.
+    pub async fn compute(self, account_origin: &str) -> Option<String> {
+        self.compute_with(account_origin, crate::remote::device_key::device_key)
+            .await
+    }
+
+    async fn compute_with(
+        self,
+        account_origin: &str,
+        device_key: fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        match self {
+            DeviceKeyPolicy::Omit => None,
+            DeviceKeyPolicy::Compute => {
+                let origin = account_origin.to_owned();
+                crate::ipc::run_blocking(move || Ok(device_key(&origin)))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+        }
+    }
+}
+
 pub async fn enroll_machine(
     account_origin: &str,
     enrollment_code: &str,
 ) -> Result<AccountEnrollmentRecord, Box<EnrollError>> {
-    enroll_machine_named(account_origin, enrollment_code, None).await
+    enroll_machine_named(
+        account_origin,
+        enrollment_code,
+        None,
+        DeviceKeyPolicy::Compute,
+    )
+    .await
 }
 
 /// [`enroll_machine`] with an optional display name that replaces the identity's own name in the
-/// account record (`ferryx-cli up --name`). The name is not part of the signed payload.
+/// account record (`ferryx-cli up --name`). The name is not part of the signed payload. The
+/// device key is unsigned either, like the display name.
 pub async fn enroll_machine_named(
     account_origin: &str,
     enrollment_code: &str,
     display_name: Option<&str>,
+    device_key_policy: DeviceKeyPolicy,
 ) -> Result<AccountEnrollmentRecord, Box<EnrollError>> {
     let origin = account_origin.trim_end_matches('/');
     let dir = canonical_remote_dir().ok_or_else(|| {
@@ -272,6 +319,7 @@ pub async fn enroll_machine_named(
         timestamp,
     )
     .map_err(|error| EnrollError::local("ACCOUNT_SIGN_FAILED", error))?;
+    let device_key = device_key_policy.compute(origin).await;
 
     let request = AccountEnrollRequest {
         api_version: 1,
@@ -286,7 +334,7 @@ pub async fn enroll_machine_named(
         nonce,
         timestamp,
         signature,
-        device_key: None,
+        device_key,
     };
 
     let enroll_url = format!("{origin}/api/account/v1/machines/enroll");
@@ -953,6 +1001,47 @@ mod tests {
         let unknown =
             parse_machine_request_poll(200, r#"{"status":"weird"}"#).expect_err("unknown status");
         assert_eq!(unknown.code, "ACCOUNT_BAD_RESPONSE");
+    }
+
+    #[tokio::test]
+    async fn the_device_key_policy_computes_or_omits_the_key() {
+        fn key(origin: &str) -> Option<String> {
+            Some(format!("{:064x}", origin.len()))
+        }
+        let computed = DeviceKeyPolicy::Compute
+            .compute_with("https://account.example", key)
+            .await;
+        assert_eq!(computed.as_deref(), Some(format!("{:064x}", 23).as_str()));
+        // Omit never asks for a key, so a taken-over install cannot bounce the record.
+        let omitted = DeviceKeyPolicy::Omit.compute_with("https://account.example", key).await;
+        assert_eq!(omitted, None);
+    }
+
+    #[test]
+    fn the_enroll_request_carries_the_computed_device_key_and_omits_it_otherwise() {
+        let base = AccountEnrollRequest {
+            api_version: 1,
+            enrollment_code: "code".into(),
+            machine_id: "machine-1".into(),
+            display_name: "Box".into(),
+            public_key: "public".into(),
+            attach_public_key: "attach".into(),
+            platform: Platform::Linux,
+            app_version: "1".into(),
+            nonce: "n".into(),
+            timestamp: 7,
+            signature: "sig".into(),
+            device_key: Some("ab".repeat(32)),
+        };
+        let wire = serde_json::to_value(&base).unwrap();
+        assert_eq!(wire["deviceKey"], serde_json::json!("ab".repeat(32)));
+        let keyless = AccountEnrollRequest {
+            device_key: None,
+            ..base
+        };
+        // An older account service must not meet a key it never learned; the field is absent.
+        let wire = serde_json::to_value(&keyless).unwrap();
+        assert!(wire.get("deviceKey").is_none(), "{wire}");
     }
 
     #[test]

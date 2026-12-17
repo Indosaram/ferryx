@@ -574,6 +574,16 @@ impl Inventory {
             })
             .collect()
     }
+    /// The host ids whose row carries an account attach binding. Only those may ever be
+    /// forgotten by the account reconcile: a manual PIN pairing has no attach and is kept.
+    pub fn account_sourced_host_ids(&self) -> Vec<String> {
+        self.disk
+            .hosts
+            .iter()
+            .filter(|(_, row)| row.attach.is_some())
+            .map(|(host_id, _)| host_id.clone())
+            .collect()
+    }
     /// Durable exact-generation verification before desktop removes its legacy copy.
     pub fn read_verified(&mut self, id: &str, generation: Epoch) -> Result<HostView> {
         // Another process may have re-paired, forgotten or revoked this host since memory was
@@ -868,6 +878,25 @@ impl Inventory {
     /// Accept only an issuer-verified pairing result, not a renderer-supplied scope.
     pub fn pair(&mut self, pairing: &Pairing) -> Result<HostView> {
         self.pair_with_device(pairing, None)
+    }
+
+    /// Test hook for the account reconcile: only an account-attached row may be pruned, and a
+    /// real grant is what attaches one in production, so a test writes the binding itself.
+    #[cfg(test)]
+    pub fn test_set_attach(&mut self, id: &str, generation: Epoch) -> Result<()> {
+        use base64::Engine as _;
+        self.validate_generation(id, generation)?;
+        let mut candidate = self.disk.clone();
+        let row = candidate
+            .hosts
+            .get_mut(id)
+            .ok_or(InventoryError::StaleGeneration)?;
+        row.attach = Some(HostAttach {
+            machine_attach_public_key: base64::engine::general_purpose::STANDARD
+                .encode([7u8; 32]),
+            enrollment_epoch: "1".into(),
+        });
+        self.commit(candidate, id)
     }
     pub fn forget(&mut self, id: &str, generation: Epoch) -> Result<()> {
         self.validate_generation(id, generation)?;

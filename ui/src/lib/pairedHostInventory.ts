@@ -153,6 +153,8 @@ export interface ReconcileReport {
   alreadyUsable: string[];
   skipped: { machineId: string; code: string }[];
   blocked: string | null;
+  /** Inventory hosts the daemon forgot because the account no longer lists their machine. */
+  forgotten: string[];
 }
 // No raw native exception crosses this boundary: it may contain request credentials.
 // Structured error fields {code, message, details, retryable} are sanitized and preserved.

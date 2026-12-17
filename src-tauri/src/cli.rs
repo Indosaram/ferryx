@@ -3884,6 +3884,7 @@ fn enroll_and_start_service(
                 &origin,
                 &enrollment_code,
                 name.as_deref(),
+                crate::account::enroll_client::DeviceKeyPolicy::Compute,
             )
             .await
             .map_err(|error| up_error_from_enroll(&origin, &error))?;

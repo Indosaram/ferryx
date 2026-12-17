@@ -629,6 +629,14 @@ impl PairedHostService {
         service.loopback_http = true;
         service
     }
+    /// Test hook: the account reconcile prunes only rows the inventory itself marks as
+    /// account-attached, and pairing cannot attach without a real grant, so a test writes the
+    /// binding directly. No production path may call this.
+    #[cfg(test)]
+    pub(crate) async fn test_set_attach(&self, host_id: String, generation: Epoch) -> Result<()> {
+        self.run(move |store| store.test_set_attach(&host_id, generation))
+            .await
+    }
     #[cfg(all(test, unix))]
     pub(crate) async fn test_capture(
         &self,
@@ -810,6 +818,22 @@ impl PairedHostService {
         &self,
     ) -> Result<std::collections::BTreeMap<String, String>> {
         self.run(|store| Ok(store.paired_machine_epochs())).await
+    }
+    /// The rows this account's reconcile may forget: every paired host the inventory itself
+    /// says came from an account attach ([`inventory::Record::attach`] is set), which is how a
+    /// manual PIN pairing is never pruned. The snapshot's generation is the one `forget` must
+    /// name; a host re-paired between the snapshot and the forget fails that fence and stays.
+    pub(crate) async fn account_sourced_hosts(&self) -> Result<Vec<HostView>> {
+        self.run(|store| {
+            let attached: std::collections::HashSet<String> =
+                store.account_sourced_host_ids().into_iter().collect();
+            Ok(store
+                .list()
+                .into_iter()
+                .filter(|host| attached.contains(&host.host_id))
+                .collect())
+        })
+        .await
     }
     /// Records the origins `host_id` reported for itself, under the generation that observed them.
     ///

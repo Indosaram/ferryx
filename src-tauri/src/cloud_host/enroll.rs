@@ -752,9 +752,12 @@ async fn finish_provision(
     box_control: &dyn BoxControl,
     finish: Finish<'_>,
 ) -> Result<(), EnrollError> {
-    // 6a. Enroll. Only the path travels in argv; `--code-file` is what keeps the code out of `ps`.
+    // 6a. Enroll. Only the path travels in argv; `--code-file` is what keeps the code out of
+    //     `ps`. The env prefix binds to the `$FX_CLI` invocation, not to RESOLVE_CLI's leading
+    //     shell assignments: a pooled slot box never sends a device key, or two slots of one
+    //     image would merge into one account record.
     let enroll = format!(
-        "{resolve} \"$FX_CLI\" account enroll --code-file {code} --origin {origin}",
+        "{resolve} FERRYX_ENROLL_DEVICE_KEY=0 \"$FX_CLI\" account enroll --code-file {code} --origin {origin}",
         resolve = RESOLVE_CLI,
         code = quote_posix(finish.code_path),
         origin = quote_posix(finish.relay_origin),
@@ -1632,6 +1635,12 @@ mod tests {
         assert!(enroll.contains("--code-file"), "{enroll}");
         assert!(enroll.contains("--origin"), "{enroll}");
         assert!(enroll.contains(RELAY_ORIGIN), "{enroll}");
+        // A pooled slot box never sends a device key: the opt-out binds to the CLI invocation,
+        // after RESOLVE_CLI's leading shell assignments, or it would not reach the process.
+        assert!(
+            enroll.contains("FERRYX_ENROLL_DEVICE_KEY=0 \"$FX_CLI\" account enroll"),
+            "the opt-out binds to the $FX_CLI invocation: {enroll}"
+        );
         assert!(
             enroll.contains(&code_path()),
             "the path travels, never the code: {enroll}"
