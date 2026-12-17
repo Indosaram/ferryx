@@ -7434,7 +7434,13 @@ function WorkspaceApp({
         return;
       }
       if (tab && leafId && !activeRemoteHost && isRemoteProject(activeProject)) {
-        toast.info(`Chat needs Ferryx's daemon on ${activeProjectHostLabel}. Reopen this pane to use chat.`);
+        // Same split as the pane's own notice: a pane not bound yet (spawning or standby) is still
+        // connecting; only one bound some other way (the old SSH helper) has to be reopened.
+        const sessionId = layout?.sessionIdsByLeafId?.[leafId];
+        const backendSessionId = sessionId ? state.sessions[sessionId]?.backendSessionId ?? null : null;
+        toast.info(backendSessionId === null || isStandbyBackendSessionId(backendSessionId)
+          ? `Connecting chat to ${activeProjectHostLabel}...`
+          : `Chat needs Ferryx's daemon on ${activeProjectHostLabel}. Reopen this pane to use chat.`);
         return;
       }
       toast.info("Chat view is unavailable for this pane. Open a project first.");
@@ -7470,6 +7476,7 @@ function WorkspaceApp({
     handleSetPaneView,
     paneChatAvailable,
     state.layout,
+    state.sessions,
   ]);
   const tipStarNag = useTipAndStarNag({
     enabled: isNativeRuntime && isPrimary,
