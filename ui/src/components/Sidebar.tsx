@@ -82,7 +82,7 @@ import { SidebarWorktreeRow } from "./sidebar/SidebarWorktreeRow";
 import { SidebarHoverCardDndMonitor, SidebarHoverCardProvider } from "./sidebar/SidebarHoverCard";
 import type { SectionId } from "./settings/types";
 import { openProjectMenu } from "./sidebarProjectMenu";
-import { agentsByWorktreePath, isSameWorktreePath, SortableWorktreeRow, WorktreeRow, worktreeListRowProps, worktreeSortableId, worktreeUnavailableReason, type WorktreeRowHoverPreloadProps, type WorktreeRowScrubProps } from "./WorktreeList";
+import { agentsByWorktreePath, isSameWorktreePath, ownedWorktreeRow, SortableWorktreeRow, WorktreeRow, worktreeListRowProps, worktreeSortableId, worktreeUnavailableReason, type WorktreeRowHoverPreloadProps, type WorktreeRowScrubProps } from "./WorktreeList";
 import { getSupervisorSnapshot, startSupervisorFeed, subscribeSupervisorSnapshot } from "../lib/supervisor";
 import { nextSupervisionExpiry } from "../lib/supervisorModel";
 import { createSidebarScrubController } from "../lib/sidebarScrub";
@@ -533,14 +533,19 @@ export function Sidebar({
   }, [laneOrder, optimisticLaneOrder]);
   const projectById = useMemo(() => new Map(projects.map((project) => [project.workspaceId, project])), [projects]);
   const groupById = useMemo(() => new Map(projectGroups.map((group) => [group.groupId, group])), [projectGroups]);
-  const worktreeByKey = useMemo(() => {
-    const byKey = new Map<string, Worktree>();
+  // `selectableByKey` is what a selection hands the app: the row stamped with the project whose
+  // list shows it, so a row with no workspace of its own is never re-attributed by path.
+  const { worktreeByKey, selectableByKey } = useMemo(() => {
+    const rows = new Map<string, Worktree>();
+    const selectable = new Map<string, Worktree>();
     for (const group of projectGroups) {
       for (const row of worktreesByProject.get(group.primaryProject.workspaceId) ?? []) {
-        byKey.set(worktreeSortableId(group.groupId, row.path, row.workspaceId), row);
+        const key = worktreeSortableId(group.groupId, row.path, row.workspaceId);
+        rows.set(key, row);
+        selectable.set(key, ownedWorktreeRow(row, group.groupId));
       }
     }
-    return byKey;
+    return { worktreeByKey: rows, selectableByKey: selectable };
   }, [projectGroups, worktreesByProject]);
   const agentsByPath = useMemo(() => agentsByWorktreePath(agents), [agents]);
 
@@ -931,7 +936,7 @@ export function Sidebar({
   activeDragRef.current = activeDrag;
   const selectScrubRowRef = useRef<(rowId: string) => void>(() => undefined);
   selectScrubRowRef.current = (rowId) => {
-    const worktree = worktreeByKey.get(rowId);
+    const worktree = selectableByKey.get(rowId);
     if (worktree && !worktreeUnavailableReason(worktree)) onSelectWorktree(worktree);
   };
   useEffect(() => {
@@ -971,7 +976,7 @@ export function Sidebar({
           activeWorkspaceId={activeProjectId}
           actions={{
             selectWorktree: (_node, row) => {
-              const worktree = worktreeByKey.get(row.key);
+              const worktree = selectableByKey.get(row.key);
               if (worktree) onSelectWorktree(worktree);
             },
             toggleGroup: toggleProject,
