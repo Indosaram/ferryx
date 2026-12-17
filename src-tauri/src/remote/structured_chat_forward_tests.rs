@@ -1044,7 +1044,10 @@ async fn open_for_pane_creates_a_session_in_the_owners_directory_and_then_reuses
         let store = crate::remote::server::structured_chat_test_store().await;
         let pane_dir = std::fs::canonicalize(fixture.root.path()).unwrap();
         assert!(
-            store.running_session_for("codex", &pane_dir).await.is_none(),
+            store
+                .running_session_for("codex", &pane_dir)
+                .await
+                .is_none(),
             "no running row matches before the open"
         );
 
@@ -1070,7 +1073,11 @@ async fn open_for_pane_creates_a_session_in_the_owners_directory_and_then_reuses
 
         let (status, again) = owner.open(&live).await;
         assert_eq!(status, 200, "{again}");
-        assert_eq!(again["sessionId"], session_id.as_str(), "the second open reuses it");
+        assert_eq!(
+            again["sessionId"],
+            session_id.as_str(),
+            "the second open reuses it"
+        );
     })
     .catch_unwind()
     .await;
@@ -1112,7 +1119,10 @@ async fn concurrent_opens_share_one_session_and_other_providers_do_not_wait() {
         record(&second);
         assert_eq!(first_status, 200, "{first}");
         assert_eq!(second_status, 200, "{second}");
-        assert_eq!(first["sessionId"], second["sessionId"], "both opens answer one session");
+        assert_eq!(
+            first["sessionId"], second["sessionId"],
+            "both opens answer one session"
+        );
         let rows = store
             .list_sessions()
             .await
