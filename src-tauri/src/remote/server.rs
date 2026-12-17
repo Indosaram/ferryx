@@ -21669,6 +21669,6 @@ mod tests {
             .expect("exchange hits the bound loopback-only port");
         assert_eq!(response.status(), reqwest::StatusCode::OK);
 
-        handle.shutdown();
+        handle.stop();
     }
 }
