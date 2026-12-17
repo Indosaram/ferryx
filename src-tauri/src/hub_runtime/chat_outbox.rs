@@ -333,13 +333,6 @@ pub(crate) fn wake() {
     }
 }
 
-fn no_outbox() -> RequestFailure {
-    RequestFailure::new(
-        "SUPERVISOR_UNAVAILABLE",
-        "this machine has no data directory for the chat outbox",
-    )
-}
-
 /// Queues `op` (a `sendTurn` whose `requestId` is set) and answers `DeferredTurn::Queued`.
 pub(crate) async fn queue(
     route: &ChatRoute<'_>,
