@@ -83,7 +83,10 @@ async fn discovery_finds_path_clis_and_never_reveals_byok_values() {
     let resolved = claude_row.resolved_path.as_deref().unwrap();
     let expected = claude.to_string_lossy();
     if cfg!(windows) {
-        assert!(resolved.eq_ignore_ascii_case(&expected), "{resolved} != {expected}");
+        assert!(
+            resolved.eq_ignore_ascii_case(&expected),
+            "{resolved} != {expected}"
+        );
     } else {
         assert_eq!(resolved, expected);
     }
