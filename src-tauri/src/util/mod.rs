@@ -3,6 +3,9 @@ pub(crate) mod process_exit;
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// The child gets no console at all (it does not inherit the launcher's).
 pub const DETACHED_PROCESS: u32 = 0x0000_0008;
+/// The child leads its own process group, so a Ctrl+C/Ctrl+Break aimed at the launcher's group
+/// never reaches it.
+pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 /// The child leaves the launcher's job object, so closing that job (a Task Scheduler task ending,
 /// a terminal tearing down its job) cannot take the daemon with it.
 pub const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
@@ -21,9 +24,9 @@ pub const fn detach_flags_for(in_job: bool, job_limits: Option<u32>) -> u32 {
         (true, None) => false,
     };
     if breakaway {
-        CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS
+        CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     } else {
-        DETACHED_PROCESS
+        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     }
 }
 
@@ -139,13 +142,44 @@ pub fn detach_launched_child(command: &mut std::process::Command) -> &mut std::p
     command
 }
 
-/// Windows: no console, and out of the launcher's job object whenever that job allows it
-/// ([`detach_flags_for`]), so the end of a Task Scheduler task or a terminal's job cannot take the
-/// daemon with it.
+/// Windows: no console, its own process group, and out of the launcher's job object whenever that
+/// job allows it ([`detach_flags_for`]), so the end of a Task Scheduler task or a terminal's job
+/// cannot take the daemon with it.
+///
+/// It also stops this process's own standard handles from being inherited. `CreateProcess` hands
+/// every inheritable handle to the child, whatever its stdio is set to, and the launcher's std
+/// handles are inheritable pipes when an sshd or a terminal started it: a daemon holding a copy
+/// of the SSH channel's stdout keeps that `ssh` call open until the daemon dies. std duplicates
+/// these handles itself for any later child that asks for `Stdio::inherit`, so clearing the flag
+/// on the originals changes nothing else.
 #[cfg(windows)]
 pub fn detach_launched_child(command: &mut std::process::Command) -> &mut std::process::Command {
     use std::os::windows::process::CommandExt as _;
+    stop_inheriting_std_handles();
     command.creation_flags(windows_detach_flags())
+}
+
+#[cfg(windows)]
+fn stop_inheriting_std_handles() {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+    }
+    const STD_HANDLES: [u32; 3] = [-10i32 as u32, -11i32 as u32, -12i32 as u32];
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    for which in STD_HANDLES {
+        // SAFETY: GetStdHandle only reads the process parameters; a null or INVALID_HANDLE_VALUE
+        // result (no such handle) is skipped, and SetHandleInformation only clears one flag on a
+        // handle this process owns.
+        unsafe {
+            let handle = GetStdHandle(which);
+            if !handle.is_null() && handle as isize != -1 {
+                SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -188,7 +222,8 @@ mod tests {
     /// job) when the job forbids breakaway, because asking for it there fails the whole spawn.
     #[test]
     fn detach_flags_break_away_only_where_the_job_allows_it() {
-        let both = CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS;
+        let detached = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+        let both = CREATE_BREAKAWAY_FROM_JOB | detached;
         assert_eq!(detach_flags_for(false, None), both);
         assert_eq!(detach_flags_for(true, Some(0x0800)), both, "BREAKAWAY_OK");
         assert_eq!(
@@ -198,14 +233,10 @@ mod tests {
         );
         assert_eq!(
             detach_flags_for(true, Some(0x2000)),
-            DETACHED_PROCESS,
+            detached,
             "KILL_ON_JOB_CLOSE only"
         );
-        assert_eq!(
-            detach_flags_for(true, None),
-            DETACHED_PROCESS,
-            "unreadable limits"
-        );
+        assert_eq!(detach_flags_for(true, None), detached, "unreadable limits");
         assert_eq!(detach_flags_for(false, None) & CREATE_NO_WINDOW, 0);
         assert!(!detach_keeps_child_in_job(detach_flags_for(false, None)));
         assert!(!detach_keeps_child_in_job(detach_flags_for(
@@ -217,6 +248,62 @@ mod tests {
             Some(0x2000)
         )));
         assert!(detach_keeps_child_in_job(detach_flags_for(true, None)));
+    }
+
+    /// An sshd starts the CLI with inheritable pipe handles as its stdio. A daemon it detaches must
+    /// not hold copies of them, or the `ssh` call that ran `service install` stays open until the
+    /// daemon dies (s8, 2026-12-17). The fixture child below detaches a long-lived grandchild with
+    /// null stdio and exits; its stdout pipe must reach EOF while that grandchild still runs.
+    #[cfg(windows)]
+    #[test]
+    fn a_detached_child_holds_no_copy_of_the_launchers_stdio() {
+        use std::io::Read as _;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "util::tests::detached_stdio_fixture", "--nocapture"])
+            .env("FERRYX_DETACHED_STDIO_FIXTURE", "1")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = output.stdout.unwrap();
+        let (sender, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stdout.read_to_string(&mut text);
+            let _ = sender.send(text);
+        });
+        let text = received.recv_timeout(std::time::Duration::from_secs(45));
+        // Whatever happened, end the grandchild this test started.
+        let pid = text.as_deref().ok().and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("DETACHED_PID "))
+                .map(|pid| pid.trim().to_string())
+        });
+        if let Some(pid) = &pid {
+            let _ = no_window_command("taskkill")
+                .args(["/PID", pid, "/F"])
+                .output();
+        }
+        let text = text.expect("the launcher's stdout stayed open: the detached child inherited it");
+        assert!(pid.is_some(), "fixture output: {text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detached_stdio_fixture() {
+        if std::env::var_os("FERRYX_DETACHED_STDIO_FIXTURE").is_none() {
+            return;
+        }
+        let mut command = std::process::Command::new("ping");
+        command
+            .args(["-n", "120", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        detach_launched_child(&mut command);
+        let child = command.spawn().expect("spawn detached grandchild");
+        println!("DETACHED_PID {}", child.id());
     }
 
     /// The daemon must not be a member of the launcher's session or process group: that membership
