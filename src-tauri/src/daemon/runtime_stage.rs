@@ -228,8 +228,9 @@ pub fn stage_runtime(root: &Path, source_exe: &Path) -> Result<StagedRuntime, Ru
 
 /// Dir inside a macOS/Linux generation holding the FFmpeg shared libraries a `remote-desktop`
 /// build links. build.rs points the staged executable's rpath at it (`@executable_path/../../../
-/// ffmpeg` from the staged helper bundle, `$ORIGIN/ffmpeg` on Linux). Windows has no rpath: the
-/// DLLs go beside the staged `ferryx-daemon.exe`.
+/// ffmpeg` from the staged helper bundle, `@executable_path/ffmpeg` from a staged bare CLI on
+/// macOS, `$ORIGIN/ffmpeg` on Linux). Windows has no rpath: the DLLs go beside the staged
+/// `ferryx-daemon.exe`.
 #[cfg(feature = "remote-desktop")]
 pub const FFMPEG_DIR: &str = "ffmpeg";
 
@@ -278,8 +279,10 @@ pub fn is_ffmpeg_library(file_name: &str, target_os: &str) -> bool {
 
 /// Where an install (or an already staged generation) keeps the FFmpeg libraries, relative to
 /// the directory of `executable`: macOS app `Contents/Frameworks` (from `Contents/MacOS` or from
-/// the helper's `Contents/Helpers/Ferryx Daemon.app/Contents/MacOS`) or a staged `<key>/ffmpeg`;
-/// Linux deb/AppImage `usr/lib/Ferryx/ffmpeg` or a staged `<key>/ffmpeg`; Windows the exe dir.
+/// the helper's `Contents/Helpers/Ferryx Daemon.app/Contents/MacOS`), a staged helper's
+/// `<key>/ffmpeg`, or a bare CLI / staged bare-CLI `<exe>/ffmpeg` (as laid out by `install.sh`
+/// and Homebrew `libexec`); Linux deb/AppImage `usr/lib/Ferryx/ffmpeg` or `<exe>/ffmpeg`; Windows
+/// the exe dir.
 #[cfg(feature = "remote-desktop")]
 pub fn ffmpeg_source_candidates(executable: &Path, target_os: &str) -> Vec<PathBuf> {
     let Some(exe_dir) = executable.parent() else {
@@ -290,6 +293,7 @@ pub fn ffmpeg_source_candidates(executable: &Path, target_os: &str) -> Vec<PathB
             exe_dir.join("../Frameworks"),
             exe_dir.join("../../../../Frameworks"),
             exe_dir.join("../../..").join(FFMPEG_DIR),
+            exe_dir.join(FFMPEG_DIR),
         ],
         "linux" => vec![
             exe_dir.join("../lib/Ferryx").join(FFMPEG_DIR),
@@ -326,16 +330,46 @@ pub fn ffmpeg_libraries_in(dir: &Path, target_os: &str) -> Vec<PathBuf> {
 /// the system FFmpeg.
 #[cfg(feature = "remote-desktop")]
 fn stage_ffmpeg(generation: &Path, source_exe: &Path, key: &str) {
-    let os = std::env::consts::OS;
-    let found = std::env::current_exe()
-        .ok()
+    let mut executables = vec![source_exe.to_path_buf()];
+    if let Ok(current) = std::env::current_exe() {
+        executables.push(current);
+    }
+    stage_ffmpeg_for_os(generation, &executables, key, std::env::consts::OS);
+}
+
+#[cfg(feature = "remote-desktop")]
+pub(crate) fn stage_ffmpeg_for_os(
+    generation: &Path,
+    executables: &[PathBuf],
+    key: &str,
+    os: &str,
+) {
+    // Also check canonicalized paths so a symlinked CLI (e.g. Homebrew `bin/ferryx-cli` ->
+    // `../libexec/ferryx-cli`) finds the `ffmpeg/` directory beside its real executable.
+    let mut expanded = Vec::with_capacity(executables.len() * 2);
+    for exe in executables {
+        if !expanded.contains(exe) {
+            expanded.push(exe.clone());
+        }
+        if let Ok(canonical) = fs::canonicalize(exe) {
+            if !expanded.contains(&canonical) {
+                expanded.push(canonical);
+            }
+        }
+    }
+    let found = expanded
         .into_iter()
-        .chain(std::iter::once(source_exe.to_path_buf()))
         .flat_map(|exe| ffmpeg_source_candidates(&exe, os))
         .map(|dir| ffmpeg_libraries_in(&dir, os))
         .find(|libraries| !libraries.is_empty());
     let Some(libraries) = found else {
-        tracing::warn!(source = %source_exe.display(), "No bundled FFmpeg libraries next to the daemon source; the staged daemon relies on a system FFmpeg");
+        let source_label = executables
+            .first()
+            .map_or_else(|| "<none>".to_string(), |path| path.display().to_string());
+        tracing::warn!(
+            source = %source_label,
+            "No bundled FFmpeg libraries next to the daemon source; the staged daemon relies on a system FFmpeg"
+        );
         return;
     };
     if let Err(error) = ensure_ffmpeg(generation, &libraries, os) {

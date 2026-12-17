@@ -15225,26 +15225,49 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                 service: Arc::clone(service),
                 authority: Arc::clone(&state.auth_manager)
                     as Arc<dyn super::web_login::WebLoginBearerAuthority>,
-                bound_port: state.config.read().port,
+                bound_port: resolved_gateway_port(&state),
             },
         ));
     }
 
     if cfg!(not(test)) {
-        let auth = Arc::clone(&state.auth_manager);
-        // The gateway this router belongs to: the port its loopback listener binds
-        // (`config.port`, set before the router is built), so a QA daemon on its own port never
-        // forwards attaches to a production gateway on the same host.
-        let gateway_port = state.config.read().port;
-        let deps = Arc::new(crate::remote::attach_router::AttachRouterDeps {
-            gateway_addr: format!("127.0.0.1:{gateway_port}"),
-            authorize: Arc::new(move |key| auth.authorizes_attach_key_bytes(key)),
-            attach_peers: Arc::clone(&state.attach_peers),
-        });
+        // The gateway this router belongs to: the port its loopback listener actually bound
+        // (`resolved_gateway_port`), so a loopback-only grant server or QA daemon on a non-default
+        // port never forwards attaches to 43821 on the same host.
+        let deps = attach_router_deps(&state);
         router = router.merge(crate::remote::attach_router::attach_router(deps));
     }
 
     router
+}
+
+/// The port the gateway listener is actually bound to, falling back to `state.config.read().port`
+/// before a listener is bound (for example in router-only unit tests).
+///
+/// Loopback-only grant listeners (`start_loopback_only_remote_server`) and ephemeral binds
+/// (`config.port == 0`) listen on a port that differs from `state.config.read().port` without
+/// mutating the saved config; `state.bound_address` carries the true listening port.
+pub(crate) fn resolved_gateway_port(state: &RemoteGatewayState) -> u16 {
+    state
+        .bound_address
+        .read()
+        .as_deref()
+        .and_then(|address| address.parse::<SocketAddr>().ok())
+        .map(|address| address.port())
+        .filter(|&port| port != 0)
+        .unwrap_or_else(|| state.config.read().port)
+}
+
+fn attach_router_deps(
+    state: &Arc<RemoteGatewayState>,
+) -> Arc<crate::remote::attach_router::AttachRouterDeps> {
+    let auth = Arc::clone(&state.auth_manager);
+    let gateway_port = resolved_gateway_port(state);
+    Arc::new(crate::remote::attach_router::AttachRouterDeps {
+        gateway_addr: format!("127.0.0.1:{gateway_port}"),
+        authorize: Arc::new(move |key| auth.authorizes_attach_key_bytes(key)),
+        attach_peers: Arc::clone(&state.attach_peers),
+    })
 }
 
 /// Response header carrying the replacement bearer token after a transparent rotation.
@@ -15413,7 +15436,7 @@ fn web_session_cookie_device(
     let Some(service) = WEB_LOGIN_SERVICE.get() else {
         return Ok(None);
     };
-    let bound_port = state.config.read().port;
+    let bound_port = resolved_gateway_port(state);
     let cookie_prefix = format!("{}=", super::web_login::session_cookie_name(bound_port));
     let carries_cookie = request
         .headers()
@@ -15693,10 +15716,15 @@ impl RemoteServerHandle {
 /// Binds a single listener and spawns the axum server loop on it, wiring the
 /// shutdown receiver and `is_running`/`bound_address` bookkeeping. Returns
 /// the bound local address, a shutdown sender and the listener for the caller to hold.
+///
+/// Builds the router after binding and publishing `state.bound_address` (when
+/// `track_bound_address` is set) so routes wired inside `create_remote_router` — notably
+/// `attach_router`'s loopback target and web-login cookie naming — see the real bound port even
+/// for loopback-only grant servers and ephemeral (`port == 0`) binds.
 async fn bind_and_serve(
     bind_addr: SocketAddr,
     state: Arc<RemoteGatewayState>,
-    router: Router,
+    build_router: impl FnOnce() -> Router,
     track_bound_address: bool,
 ) -> Result<
     (
@@ -15723,6 +15751,8 @@ async fn bind_and_serve(
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1
     });
+
+    let router = build_router();
 
     let listener = GatewayListener::new(listener, local_addr);
     let closer = listener.clone();
@@ -15878,9 +15908,14 @@ async fn start_remote_server_inner(
     let loopback_addr: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, config.port).into();
     reference_chat_sweep_recorded_staging(&state);
     ensure_web_login_service().await;
-    let router = create_remote_router(Arc::clone(&state));
-    let (primary_local_addr, shutdown_tx, primary_listener) =
-        bind_and_serve(loopback_addr, Arc::clone(&state), router, true).await?;
+    let router_state = Arc::clone(&state);
+    let (primary_local_addr, shutdown_tx, primary_listener) = bind_and_serve(
+        loopback_addr,
+        Arc::clone(&state),
+        move || create_remote_router(router_state),
+        true,
+    )
+    .await?;
     let mut listeners = vec![primary_listener];
 
     *state.is_running.write() = true;
@@ -15958,9 +15993,15 @@ async fn start_remote_server_inner(
 
                 // Use the actual bound loopback port when the caller requested
                 // an OS-assigned port (0), so the external listener matches it.
-                let extra_router = create_remote_router(Arc::clone(&state));
+                let extra_router_state = Arc::clone(&state);
                 let extra_bind_addr = external_listener_bind_addr(extra_addr);
-                match bind_and_serve(extra_bind_addr, Arc::clone(&state), extra_router, false).await
+                match bind_and_serve(
+                    extra_bind_addr,
+                    Arc::clone(&state),
+                    move || create_remote_router(extra_router_state),
+                    false,
+                )
+                .await
                 {
                     Ok((_extra_local_addr, extra_shutdown_tx, extra_listener)) => {
                         extra_shutdown_txs.push(extra_shutdown_tx);
@@ -21557,5 +21598,77 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn resolved_gateway_port_prefers_bound_address_over_default_config_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(RemoteGatewayState::new_with_paths(
+            Arc::new(TerminalService::default()),
+            WorkspaceRegistry::new(),
+            Some(dir.path().join("remote-config.json")),
+            Some(dir.path().join("remote-auth.json")),
+        ));
+        assert_eq!(
+            resolved_gateway_port(&state),
+            crate::remote::state::REMOTE_GATEWAY_PORT
+        );
+
+        *state.bound_address.write() = Some("127.0.0.1:43951".to_string());
+        assert_eq!(resolved_gateway_port(&state), 43951);
+        assert_eq!(attach_router_deps(&state).gateway_addr, "127.0.0.1:43951");
+    }
+
+    #[tokio::test]
+    async fn loopback_only_server_on_non_default_port_routes_attach_exchange_to_bound_port() {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(RemoteGatewayState::new_with_paths(
+            Arc::new(TerminalService::default()),
+            WorkspaceRegistry::new(),
+            Some(dir.path().join("remote-config.json")),
+            Some(dir.path().join("remote-auth.json")),
+        ));
+        assert_eq!(
+            state.config.read().port,
+            crate::remote::state::REMOTE_GATEWAY_PORT
+        );
+        assert_eq!(state.config.read().mode, RemoteNetworkMode::Off);
+
+        let (handle, addr) = start_loopback_only_remote_server(Arc::clone(&state), 0)
+            .await
+            .expect("loopback-only grant server binds an ephemeral port");
+        assert_ne!(addr.port(), crate::remote::state::REMOTE_GATEWAY_PORT);
+        // Saved config stays untouched while the attach router targets the actual bound port.
+        assert_eq!(
+            state.config.read().port,
+            crate::remote::state::REMOTE_GATEWAY_PORT
+        );
+        assert_eq!(state.config.read().mode, RemoteNetworkMode::Off);
+        assert_eq!(resolved_gateway_port(&state), addr.port());
+
+        let deps = attach_router_deps(&state);
+        assert_eq!(deps.gateway_addr, format!("127.0.0.1:{}", addr.port()));
+
+        let attach_key = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
+        let grant_code = state
+            .auth_manager
+            .issue_ssh_login_grant(&attach_key)
+            .expect("ssh login grant code");
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .post(format!("http://{}/api/v1/pair/exchange", deps.gateway_addr))
+            .json(&serde_json::json!({
+                "code": grant_code,
+                "deviceName": "ssh-grant-test",
+            }))
+            .send()
+            .await
+            .expect("exchange hits the bound loopback-only port");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        handle.shutdown();
     }
 }

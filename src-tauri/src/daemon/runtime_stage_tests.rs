@@ -782,14 +782,116 @@ fn ffmpeg_copy_set_selects_only_ffmpeg_libraries_per_platform() {
 fn ffmpeg_sources_follow_the_install_and_staged_layouts() {
     let mac = ffmpeg_source_candidates(Path::new("/A.app/Contents/MacOS/ferryx"), "macos");
     assert_eq!(mac[0], Path::new("/A.app/Contents/MacOS/../Frameworks"));
+    assert_eq!(
+        mac.last().map(PathBuf::as_path),
+        Some(Path::new("/A.app/Contents/MacOS/ffmpeg"))
+    );
+    let mac_cli = ffmpeg_source_candidates(Path::new("/Users/demo/.ferryx/bin/ferryx-cli"), "macos");
+    assert!(
+        mac_cli.contains(&PathBuf::from("/Users/demo/.ferryx/bin/ffmpeg")),
+        "macOS bare CLI must search adjacent ffmpeg/ dir: {mac_cli:?}"
+    );
     let linux = ffmpeg_source_candidates(Path::new("/usr/bin/ferryx"), "linux");
     assert_eq!(linux[0], Path::new("/usr/bin/../lib/Ferryx/ffmpeg"));
+    assert_eq!(linux[1], Path::new("/usr/bin/ffmpeg"));
     // Forward slashes parse on every host, so this runs on Unix too.
     let windows = ffmpeg_source_candidates(Path::new("C:/Ferryx/ferryx.exe"), "windows");
     assert_eq!(windows, vec![PathBuf::from("C:/Ferryx")]);
     let windows_staged =
         ffmpeg_source_candidates(Path::new("C:/rt/k/ferryx-daemon.exe"), "windows");
     assert_eq!(windows_staged, vec![PathBuf::from("C:/rt/k")]);
+}
+
+#[cfg(feature = "remote-desktop")]
+#[test]
+fn macos_bare_cli_stages_adjacent_ffmpeg_and_tolerates_missing_ffmpeg() {
+    let dir = tempfile::tempdir().unwrap();
+    let install_bin = dir.path().join("bin");
+    let install_ffmpeg = install_bin.join(FFMPEG_DIR);
+    fs::create_dir_all(&install_ffmpeg).unwrap();
+    let cli = install_bin.join("ferryx-cli");
+    write_exe(&cli, b"macos bare cli release binary");
+    for name in ["libavcodec.63.dylib", "libavutil.61.dylib", "libother.dylib"] {
+        fs::write(install_ffmpeg.join(name), name).unwrap();
+    }
+
+    let root = dir.path().join("daemon-runtime");
+    let staged = stage_from(
+        &root,
+        &StageSource::File {
+            executable: cli.clone(),
+            file_name: UNIX_DAEMON_FILE_NAME.to_string(),
+        },
+        "2026.1217.0",
+    )
+    .unwrap();
+    let generation = root.join(&staged.key);
+    stage_ffmpeg_for_os(&generation, &[cli], &staged.key, "macos");
+    assert_eq!(
+        dir_names(&generation.join(FFMPEG_DIR)),
+        vec!["libavcodec.63.dylib", "libavutil.61.dylib"]
+    );
+
+    // Re-staging from the staged bare-CLI binary itself also finds its `<generation>/ffmpeg/`.
+    let second_root = dir.path().join("daemon-runtime-2");
+    let restaged = stage_from(
+        &second_root,
+        &StageSource::File {
+            executable: staged.executable.clone(),
+            file_name: UNIX_DAEMON_FILE_NAME.to_string(),
+        },
+        "2026.1217.0",
+    )
+    .unwrap();
+    let second_generation = second_root.join(&restaged.key);
+    stage_ffmpeg_for_os(&second_generation, &[staged.executable], &restaged.key, "macos");
+    assert_eq!(
+        dir_names(&second_generation.join(FFMPEG_DIR)),
+        vec!["libavcodec.63.dylib", "libavutil.61.dylib"]
+    );
+
+    // A bare macOS CLI without an adjacent `ffmpeg/` dir still stages cleanly with no `ffmpeg/` dir.
+    let bare_no_ffmpeg_dir = dir.path().join("bare-no-ffmpeg");
+    let bare_cli = bare_no_ffmpeg_dir.join("ferryx-cli");
+    write_exe(&bare_cli, b"macos headless cli without ffmpeg");
+    let third_root = dir.path().join("daemon-runtime-3");
+    let bare_staged = stage_from(
+        &third_root,
+        &StageSource::File {
+            executable: bare_cli.clone(),
+            file_name: UNIX_DAEMON_FILE_NAME.to_string(),
+        },
+        "2026.1217.0",
+    )
+    .unwrap();
+    let third_generation = third_root.join(&bare_staged.key);
+    stage_ffmpeg_for_os(&third_generation, &[bare_cli], &bare_staged.key, "macos");
+    assert!(!third_generation.join(FFMPEG_DIR).exists());
+}
+
+#[cfg(all(unix, feature = "remote-desktop"))]
+#[test]
+fn macos_symlinked_cli_stages_canonical_adjacent_ffmpeg() {
+    let dir = tempfile::tempdir().unwrap();
+    let libexec = dir.path().join("libexec");
+    let libexec_ffmpeg = libexec.join(FFMPEG_DIR);
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&libexec_ffmpeg).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+
+    let real_cli = libexec.join("ferryx-cli");
+    write_exe(&real_cli, b"homebrew libexec ferryx-cli");
+    fs::write(libexec_ffmpeg.join("libavcodec.63.dylib"), b"dylib").unwrap();
+    let symlink_cli = bin.join("ferryx-cli");
+    std::os::unix::fs::symlink(&real_cli, &symlink_cli).unwrap();
+
+    let generation = dir.path().join("gen");
+    fs::create_dir_all(&generation).unwrap();
+    stage_ffmpeg_for_os(&generation, &[symlink_cli], "k", "macos");
+    assert_eq!(
+        dir_names(&generation.join(FFMPEG_DIR)),
+        vec!["libavcodec.63.dylib"]
+    );
 }
 
 #[cfg(feature = "remote-desktop")]
