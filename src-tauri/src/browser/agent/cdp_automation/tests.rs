@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use super::super::fake_cdp::{evaluated, op_of, FakeCdp, Reply};
+use super::super::fake_cdp::{evaluated, op_of, world, FakeCdp, Reply};
 use super::super::service::{with_state_for_test, ADMITTED_CONTROLLER};
 use super::super::{ApprovalResolution, ControllerId};
 use super::*;
