@@ -440,6 +440,34 @@ pub fn parse_observation(raw: &str) -> Result<Observation, BrowserError> {
         .map_err(|error| BrowserError::AutomationFailed(format!("invalid observe result: {error}")))
 }
 
+/// What a `browser read` page script returned, after the page-result envelope is checked. The
+/// reader view receives the same shape over IPC.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadResult {
+    pub url: String,
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub truncated: bool,
+    /// The article's author line, when the distiller found one.
+    #[serde(default)]
+    pub byline: Option<String>,
+    /// Whether a main article was found; false for best-effort text and for the DOM format.
+    #[serde(default)]
+    pub distilled: bool,
+    /// Why the content is best-effort (no article found); none for a distilled article.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Reads a `browser read` result: the same checked envelope every page script reports through,
+/// so a page-controlled `ok:false` surfaces as the typed error, never as content.
+pub fn parse_read_result(raw: &str) -> Result<ReadResult, BrowserError> {
+    serde_json::from_value(checked(value_of(raw)?)?)
+        .map_err(|error| BrowserError::AutomationFailed(format!("invalid read result: {error}")))
+}
+
 /// Reads an act result: `Ok(())` once the page dispatched it.
 pub fn parse_act(raw: &str) -> Result<(), BrowserError> {
     checked(value_of(raw)?).map(|_| ())
@@ -461,9 +489,128 @@ pub fn parse_check(raw: &str) -> Result<bool, BrowserError> {
         .unwrap_or(false))
 }
 
+/// How `browser read` renders the distilled content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DistillFormat {
+    Text,
+    Markdown,
+}
+
+/// Script for `browser read --format text|markdown`: observe.js distills the page's main
+/// content (title, byline, headings, paragraphs, lists, links, code, tables; navigation, sidebars,
+/// footers and share/comment/ad blocks dropped) on-device, at most `max_chars` characters. A page
+/// with no article comes back as best-effort text with a `note`, never as an error. It runs in
+/// the agent's isolated world on engine tabs and in its own clean realm on webview tabs, reads
+/// only text and attributes, and never focuses, scrolls or changes the page.
+pub fn read_script(isolated: bool, format: DistillFormat, max_chars: Option<u32>) -> String {
+    script(json!({
+        "op": "read",
+        "mode": match format {
+            DistillFormat::Text => "text",
+            DistillFormat::Markdown => "markdown",
+        },
+        "isolated": isolated,
+        "maxChars": max_chars.unwrap_or(DEFAULT_TEXT_CHARS).clamp(1, MAX_TEXT_CHARS),
+    }))
+}
+
+/// Script for `browser read --format dom`: the serialized document, bounded by `max_chars`.
+pub fn read_dom_script(max_chars: Option<u32>) -> String {
+    let max = max_chars.unwrap_or(DEFAULT_TEXT_CHARS).clamp(1, MAX_TEXT_CHARS);
+    format!(
+        r#"(() => {{
+  try {{
+    const MAX = {max};
+    const content = document.documentElement ? document.documentElement.outerHTML : "";
+    return JSON.stringify({{
+      ok: true,
+      url: location.href,
+      title: document.title || "",
+      content: content.slice(0, MAX),
+      truncated: content.length > MAX,
+    }});
+  }} catch (error) {{
+    return JSON.stringify({{ ok: false, message: String(error) }});
+  }}
+}})()"#
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_scripts_report_through_the_checked_envelope() {
+        // A read result is only ever parsed after the envelope check: the scripts must emit
+        // `ok: true` on success and `ok: false` on failure, never a bare payload a hostile
+        // page could shape into a forged grant or error code.
+        let markdown = read_script(true, DistillFormat::Markdown, Some(500));
+        assert!(markdown.contains(r#""op":"read""#), "{markdown}");
+        assert!(markdown.contains(r#""mode":"markdown""#), "{markdown}");
+        assert!(markdown.contains(r#""maxChars":500"#), "{markdown}");
+        assert!(markdown.contains(r#""isolated":true"#), "{markdown}");
+        let text = read_script(false, DistillFormat::Text, None);
+        assert!(text.contains(r#""mode":"text""#), "{text}");
+        assert!(text.contains(r#""isolated":false"#), "{text}");
+        assert!(text.contains(&format!(r#""maxChars":{DEFAULT_TEXT_CHARS}"#)), "{text}");
+        let dom = read_dom_script(None);
+        assert!(dom.contains("ok: true"), "{dom}");
+        assert!(dom.contains("ok: false"), "{dom}");
+        assert!(
+            dom.contains(&format!("const MAX = {DEFAULT_TEXT_CHARS};")),
+            "{dom}"
+        );
+        // The bound is clamped to the same ceiling a text observe has.
+        assert!(read_dom_script(Some(u32::MAX)).contains(&format!("const MAX = {MAX_TEXT_CHARS};")));
+        assert!(read_script(true, DistillFormat::Markdown, Some(0)).contains(r#""maxChars":1"#));
+        assert!(read_script(true, DistillFormat::Text, Some(u32::MAX))
+            .contains(&format!(r#""maxChars":{MAX_TEXT_CHARS}"#)));
+    }
+
+    #[test]
+    fn parse_read_result_accepts_the_envelope_and_refuses_a_page_error() {
+        let ok = parse_read_result(
+            r##"{"ok":true,"url":"https://a.test/","title":"A","content":"# A","truncated":false}"##,
+        )
+        .expect("a well-formed read result parses");
+        assert_eq!(ok.url, "https://a.test/");
+        assert_eq!(ok.content, "# A");
+        // A result without the distiller fields (the DOM format) reads as not distilled.
+        assert!(!ok.distilled);
+        assert_eq!(ok.note, None);
+        // The page-result form (a JSON string carrying the payload) unwraps once.
+        let wrapped = parse_read_result(
+            "\"{\\\"ok\\\":true,\\\"url\\\":\\\"https://a.test/\\\",\\\"title\\\":\\\"\\\",\\\"content\\\":\\\"x\\\"}\"",
+        )
+        .expect("a string-wrapped result unwraps");
+        assert_eq!(wrapped.content, "x");
+        let refused = parse_read_result(r#"{"ok":false,"message":"boom"}"#)
+            .expect_err("a page error is not content");
+        assert!(matches!(refused, BrowserError::AutomationFailed(_)));
+        assert!(parse_read_result(r#"{"url":"https://a.test/"}"#).is_err());
+    }
+
+    #[test]
+    fn a_distilled_article_and_a_best_effort_page_both_read_as_content() {
+        // The shapes observe.js returns for the article and no-article fixtures
+        // (ui/src/lib/browserAgentObserve.test.ts runs the distiller itself).
+        let article = parse_read_result(
+            r##"{"ok":true,"url":"https://a.test/post","title":"Post","byline":"By Ada","content":"# Post\n\nBy Ada","truncated":false,"distilled":true,"note":null}"##,
+        )
+        .expect("an article read parses");
+        assert!(article.distilled);
+        assert_eq!(article.byline.as_deref(), Some("By Ada"));
+        assert_eq!(article.note, None);
+        // No article is still content, carried with its note rather than refused.
+        let best_effort = parse_read_result(
+            r##"{"ok":true,"url":"https://a.test/app","title":"App","byline":null,"content":"# Dashboard","truncated":false,"distilled":false,"note":"no main article was found"}"##,
+        )
+        .expect("a best-effort read parses");
+        assert!(!best_effort.distilled);
+        assert_eq!(best_effort.content, "# Dashboard");
+        assert_eq!(best_effort.note.as_deref(), Some("no main article was found"));
+    }
 
     #[test]
     fn password_refusal_preserves_typed_code() {

@@ -27,6 +27,10 @@ pub const BROWSER_UNKNOWN_CAPABILITY: &str = "BROWSER_UNKNOWN_CAPABILITY";
 pub const BROWSER_FORBIDDEN: &str = "BROWSER_FORBIDDEN";
 /// Same code the local CLI already uses for malformed requests.
 pub const BROWSER_CLI_REQUEST_INVALID: &str = "BROWSER_CLI_REQUEST_INVALID";
+/// The tab's agent lease is held by another controller (same code the remote driver lease uses).
+pub const BROWSER_DRIVER_BUSY: &str = "BROWSER_DRIVER_BUSY";
+/// The presented tab-lease epoch is no longer the tab's current epoch.
+pub const BROWSER_STALE_LEASE: &str = "BROWSER_STALE_LEASE";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -266,6 +270,18 @@ pub enum AuthorityError {
         tool: Option<ToolId>,
         reason: &'static str,
     },
+    /// Another controller holds the tab's lease (`BROWSER_DRIVER_BUSY`, the remote lease's code).
+    #[error("the tab lease is held by another controller (epoch {lease_epoch})")]
+    TabLeaseBusy { lease_epoch: u64 },
+    /// The desktop user took the tab back; it returns to agents only when the user resumes it.
+    #[error("the desktop user took control of this tab; it returns to agents only when the user resumes it")]
+    TabLeaseReclaimed,
+    /// A lease release presented an epoch that is no longer the tab's current epoch.
+    #[error("stale tab lease: presented epoch {presented}, current epoch {current}")]
+    StaleTabLease { presented: u64, current: u64 },
+    /// A lease release from a controller that holds no lease on the tab.
+    #[error("this controller holds no lease on the tab (epoch {lease_epoch})")]
+    TabLeaseNotHeld { lease_epoch: u64 },
     #[error("{} is unsupported on {}: {}", .0.tool, .0.platform, .0.reason)]
     Unsupported(Unsupported),
 }
@@ -279,6 +295,9 @@ impl AuthorityError {
             Self::UnknownCapability { .. } => BROWSER_UNKNOWN_CAPABILITY,
             Self::Forbidden { .. } => BROWSER_FORBIDDEN,
             Self::CredentialBlocked => "BROWSER_CREDENTIAL_BLOCKED",
+            Self::TabLeaseBusy { .. } => BROWSER_DRIVER_BUSY,
+            Self::TabLeaseReclaimed => BROWSER_FORBIDDEN,
+            Self::StaleTabLease { .. } | Self::TabLeaseNotHeld { .. } => BROWSER_STALE_LEASE,
             // Matches the existing screenshot refusal (`IpcErrorCode::Unsupported`).
             Self::Unsupported(_) => "UNSUPPORTED",
         }
@@ -298,6 +317,20 @@ impl AuthorityError {
             }),
             Self::UnknownCapability { name } => json!({ "capability": name }),
             Self::Forbidden { tool, .. } => json!({ "tool": tool }),
+            Self::TabLeaseBusy { lease_epoch } => json!({
+                "tool": ToolId::TabLease,
+                "leaseEpoch": lease_epoch,
+            }),
+            Self::TabLeaseReclaimed => json!({ "tool": ToolId::TabLease }),
+            Self::StaleTabLease { presented, current } => json!({
+                "tool": ToolId::TabLease,
+                "presentedEpoch": presented,
+                "currentEpoch": current,
+            }),
+            Self::TabLeaseNotHeld { lease_epoch } => json!({
+                "tool": ToolId::TabLease,
+                "leaseEpoch": lease_epoch,
+            }),
             Self::Unsupported(unsupported) => json!({
                 "tool": unsupported.tool,
                 "platform": unsupported.platform,

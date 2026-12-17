@@ -177,7 +177,7 @@ fn with_native_overrides<T>(read: impl FnOnce(Option<&NativeOverrides>) -> T) ->
 /// Order matters: the first id whose chord matches wins, so `browser.bookmarkPage` (Mod+D on a
 /// focused browser guest) precedes `terminal.splitRight`. Page zoom follows the
 /// `browser.zoom*` bindings, not the terminal font zoom (`zoom.*`) that shares their chords.
-pub const BROWSER_ACTION_IDS: [(&str, &str); 40] = [
+pub const BROWSER_ACTION_IDS: [(&str, &str); 44] = [
     ("tab.newBrowser", "tab-new-browser"),
     ("tab.close", "tab-close"),
     ("commandPalette.open", "command-palette"),
@@ -191,6 +191,10 @@ pub const BROWSER_ACTION_IDS: [(&str, &str); 40] = [
     ("browser.zoomReset", "zoom-reset"),
     ("browser.focusAddress", "focus-address"),
     ("browser.find", "find"),
+    // Toolbar features a Chromium tab (which hides the Ferryx toolbar) reaches by chord.
+    ("browser.showHistory", "show-history"),
+    ("browser.pickElement", "pick-element"),
+    ("browser.searchSuggestions", "search-suggestions"),
     ("tab.reopenClosed", "tab-reopen-closed"),
     ("tab.next", "tab-next"),
     ("tab.previous", "tab-previous"),
@@ -213,6 +217,7 @@ pub const BROWSER_ACTION_IDS: [(&str, &str); 40] = [
     ("tab.select8", "tab-select-8"),
     ("tab.select9", "tab-select-9"),
     ("browser.print", "print"),
+    ("browser.readerMode", "reader-toggle"),
     ("activity.mode1", "activity-mode-1"),
     ("activity.mode2", "activity-mode-2"),
     ("activity.mode3", "activity-mode-3"),
@@ -377,6 +382,14 @@ fn default_chords(consumer: NativeConsumer, id: &str, platform: KeyPlatform) -> 
         "browser.find" if browser => vec![p(Letter('f'), false)],
         "browser.bookmarkPage" if browser => vec![p(Letter('d'), false)],
         "browser.print" if browser => vec![p(Letter('p'), false)],
+        // Mod+Alt+R: Mod+Shift+R is already the hard reload.
+        "browser.readerMode" if browser => vec![Chord {
+            alt: true,
+            ..p(Letter('r'), false)
+        }],
+        "browser.showHistory" if browser => vec![p(Letter('h'), true)],
+        "browser.pickElement" if browser => vec![p(Letter('e'), true)],
+        "browser.searchSuggestions" if browser => vec![p(Letter('l'), true)],
         "tab.reopenClosed" if browser => vec![p(Letter('t'), true)],
         // The legacy guest table ignored Shift on Ctrl+PageUp/PageDown.
         "tab.next" if browser => vec![
@@ -594,6 +607,9 @@ fn legacy_chord_to_action(chord: Chord, platform: KeyPlatform) -> Option<&'stati
     let mac = platform == KeyPlatform::Mac;
     let primary = if mac { meta && !ctrl } else { ctrl && !meta };
 
+    if primary && alt && !shift && key == KeyId::Letter('r') {
+        return Some("reader-toggle");
+    }
     if primary && !alt {
         let action = if !shift {
             match key {
@@ -615,6 +631,9 @@ fn legacy_chord_to_action(chord: Chord, platform: KeyPlatform) -> Option<&'stati
             match key {
                 KeyId::Letter('t') => Some("tab-reopen-closed"),
                 KeyId::Letter('d') => Some("split-down"),
+                KeyId::Letter('h') => Some("show-history"),
+                KeyId::Letter('e') => Some("pick-element"),
+                KeyId::Letter('l') => Some("search-suggestions"),
                 KeyId::Equal => Some("zoom-in"),
                 KeyId::BracketRight => Some("tab-cycle-next"),
                 KeyId::BracketLeft => Some("tab-cycle-previous"),
@@ -738,8 +757,30 @@ mod tests {
     }
 
     #[test]
+    fn reader_mode_is_mod_alt_r_on_every_platform() {
+        for platform in PLATFORMS {
+            let mac = platform == KeyPlatform::Mac;
+            let mod_alt_r = chord(KeyId::Letter('r'), !mac, mac, true, false);
+            assert_eq!(
+                chord_to_action_in(None, mod_alt_r, platform),
+                Some("reader-toggle"),
+                "{platform:?}"
+            );
+            // Mod+R and Mod+Shift+R stay the page's own reloads.
+            assert_eq!(
+                chord_to_action_in(None, primary(platform, KeyId::Letter('r'), false), platform),
+                None
+            );
+            assert_eq!(
+                chord_to_action_in(None, primary(platform, KeyId::Letter('r'), true), platform),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn primary_chords_map_identically_on_every_platform() {
-        let table: [(KeyId, bool, &str); 17] = [
+        let table: [(KeyId, bool, &str); 20] = [
             (KeyId::Letter('t'), false, "tab-new-browser"),
             (KeyId::Letter('w'), false, "tab-close"),
             (KeyId::Letter('k'), false, "command-palette"),
@@ -754,6 +795,9 @@ mod tests {
             (KeyId::Letter('p'), false, "print"),
             (KeyId::Letter('t'), true, "tab-reopen-closed"),
             (KeyId::Letter('d'), true, "split-down"),
+            (KeyId::Letter('h'), true, "show-history"),
+            (KeyId::Letter('e'), true, "pick-element"),
+            (KeyId::Letter('l'), true, "search-suggestions"),
             (KeyId::Equal, true, "zoom-in"),
             (KeyId::BracketRight, true, "tab-cycle-next"),
             (KeyId::BracketLeft, true, "tab-cycle-previous"),
@@ -1116,8 +1160,10 @@ mod tests {
         );
     }
 
-    const ALL_KEYS: [KeyId; 23] = [
+    const ALL_KEYS: [KeyId; 25] = [
         KeyId::Letter('t'),
+        KeyId::Letter('h'),
+        KeyId::Letter('e'),
         KeyId::Letter('w'),
         KeyId::Letter('k'),
         KeyId::Letter('b'),

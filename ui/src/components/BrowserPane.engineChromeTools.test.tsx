@@ -1,0 +1,170 @@
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { BrowserTab } from "../lib/types";
+import { BROWSER_SHORTCUT_EVENT, type BrowserShortcutAction } from "../lib/browserTauri";
+import { saveBrowserSettings, searchUrlFor } from "../lib/browserSettings";
+import { browserStore } from "../state/browserStore";
+import { BrowserPane } from "./BrowserPane";
+
+type NativeShortcut = (payload: { browserId: string; action: BrowserShortcutAction }) => void;
+const native = vi.hoisted(() => ({ listeners: new Set<NativeShortcut>() }));
+
+const coreMocks = vi.hoisted(() => ({
+  invoke: vi.fn(async (cmd: string) => {
+    if (cmd === "cmd_browser_history_list") {
+      return [{ url: "https://history.test/a", title: "History A", visitCount: 3, lastVisitedAt: 1, frecency: 10 }];
+    }
+    if (cmd === "cmd_browser_search_suggest") return ["ferryx docs"];
+    throw new Error(`unmocked command ${cmd}`);
+  }),
+}));
+
+const browserMocks = vi.hoisted(() => ({
+  setBrowserBounds: vi.fn(async () => undefined),
+  setBrowserVisible: vi.fn(async () => undefined),
+  onBrowserShortcutRequested: vi.fn(async (listener: NativeShortcut) => {
+    native.listeners.add(listener);
+    return () => { native.listeners.delete(listener); };
+  }),
+  onBrowserDownloadRequested: vi.fn(async () => () => undefined),
+  onBrowserElementPicked: vi.fn(async () => () => undefined),
+  ensureBrowser: vi.fn(async (request: { browserId: string }) => ({ browserId: request.browserId })),
+  getBrowserSnapshotCapability: vi.fn(async () => ({ supported: true, formats: ["png"], pick: true })),
+  injectBrowserElementPicker: vi.fn(async () => undefined),
+  focusAppWebview: vi.fn(async () => undefined),
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: coreMocks.invoke, isTauri: () => false }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
+vi.mock("./BrowserPermissionPrompt", () => ({ BrowserPermissionPrompts: () => null, BrowserMediaCaptureIndicator: () => null }));
+vi.mock("./BrowserChallengeBar", () => ({ BrowserChallengeBar: () => null }));
+vi.mock("./BrowserVaultBar", () => ({ BrowserVaultBar: () => null }));
+vi.mock("./BrowserToolbar", () => ({ BrowserToolbar: () => <div data-testid="browser-toolbar" /> }));
+vi.mock("../lib/browserTauri", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/browserTauri")>();
+  return { ...actual, ...browserMocks };
+});
+
+const systemTab: BrowserTab = {
+  kind: "browser",
+  id: "tab-browser",
+  label: "Browser",
+  browserId: "browser-1",
+  url: "https://example.test/",
+  loading: false,
+  canGoBack: false,
+  canGoForward: false,
+};
+const chromiumTab: BrowserTab = { ...systemTab, engine: "chromium" };
+
+function renderPane(tab: BrowserTab, onNavigate = vi.fn()) {
+  render(<BrowserPane tab={tab} onNavigate={onNavigate} onReload={() => undefined} />);
+  return onNavigate;
+}
+
+async function sendNativeShortcut(action: BrowserShortcutAction, browserId = "browser-1") {
+  // The pane and its Chromium tools each subscribe; every listener sees the chord.
+  await waitFor(() => expect(native.listeners.size).toBeGreaterThan(0));
+  act(() => {
+    for (const listener of [...native.listeners]) listener({ browserId, action });
+  });
+}
+
+function overflowItem(id: string): HTMLButtonElement {
+  const item = screen.getByTestId("browser-pane-overflow-menu").querySelector<HTMLButtonElement>(`[data-overflow-item="${id}"]`);
+  if (!item) throw new Error(`no overflow item ${id}`);
+  return item;
+}
+
+afterEach(cleanup);
+beforeEach(() => {
+  native.listeners.clear();
+  window.localStorage.clear();
+  browserStore.reset();
+  browserMocks.injectBrowserElementPicker.mockClear();
+  coreMocks.invoke.mockClear();
+});
+
+describe("BrowserPane entry points for toolbar features on a Chromium tab", () => {
+  it("offers history, element pick and search suggestions from the pane overflow, each with its shortcut", () => {
+    renderPane(chromiumTab);
+    expect(screen.queryByTestId("browser-toolbar")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("browser-pane-overflow"));
+
+    expect(overflowItem("history")).toHaveAttribute("data-shortcut", "browser.showHistory");
+    expect(overflowItem("pick-element")).toHaveAttribute("data-shortcut", "browser.pickElement");
+    expect(overflowItem("search-suggestions")).toHaveAttribute("data-shortcut", "browser.searchSuggestions");
+  });
+
+  it("opens the recent history menu from the overflow and navigates to the chosen entry", async () => {
+    const onNavigate = renderPane(chromiumTab);
+    fireEvent.click(screen.getByTestId("browser-pane-overflow"));
+
+    fireEvent.click(overflowItem("history"));
+
+    expect(screen.getByRole("menu", { name: "Recent browsing history" })).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("menuitem", { name: /History A/ }));
+    expect(onNavigate).toHaveBeenCalledWith("https://history.test/a");
+    expect(screen.queryByRole("menu", { name: "Recent browsing history" })).toBeNull();
+  });
+
+  it("opens the history menu when the page-focused engine forwards the history chord", async () => {
+    renderPane(chromiumTab);
+
+    await sendNativeShortcut("show-history");
+
+    expect(screen.getByRole("menu", { name: "Recent browsing history" })).toBeInTheDocument();
+  });
+
+  it("arms the element picker for this tab from the app-focused pick chord", () => {
+    renderPane(chromiumTab);
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent(BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "pick-element" } }));
+    });
+
+    expect(browserMocks.injectBrowserElementPicker).toHaveBeenCalledWith("browser-1");
+  });
+
+  it("ignores a pick chord addressed to another browser tab", () => {
+    renderPane(chromiumTab);
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent(BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-2", action: "pick-element" } }));
+    });
+
+    expect(browserMocks.injectBrowserElementPicker).not.toHaveBeenCalled();
+  });
+
+  it("offers Ferryx's search suggestions from the suggestions chord and navigates to the chosen one", async () => {
+    saveBrowserSettings({ searchSuggestions: true, searchEngine: "duckduckgo" });
+    const onNavigate = renderPane(chromiumTab);
+    await sendNativeShortcut("search-suggestions");
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Search with suggestions" }), { target: { value: "ferr" } });
+    fireEvent.click(await screen.findByRole("option", { name: /ferryx docs/ }));
+
+    expect(onNavigate).toHaveBeenCalledWith(searchUrlFor("duckduckgo", "ferryx docs"));
+    expect(screen.queryByTestId("browser-search-suggestions-panel")).toBeNull();
+  });
+});
+
+describe("BrowserPane on a system-webview tab", () => {
+  it("keeps the Ferryx toolbar and draws no pane overflow over it", () => {
+    renderPane(systemTab);
+
+    expect(screen.getByTestId("browser-toolbar")).toBeInTheDocument();
+    expect(screen.queryByTestId("browser-pane-overflow")).toBeNull();
+    expect(screen.queryByTestId("browser-engine-chrome-tools")).toBeNull();
+  });
+
+  it("leaves the history chord to the toolbar instead of opening a pane menu", async () => {
+    renderPane(systemTab);
+
+    await sendNativeShortcut("show-history");
+
+    expect(screen.queryByRole("menu", { name: "Recent browsing history" })).toBeNull();
+  });
+});

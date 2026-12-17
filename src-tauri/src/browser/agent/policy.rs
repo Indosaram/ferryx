@@ -249,6 +249,7 @@ pub fn classify_cli(request: &BrowserCliRequest) -> Result<Classification, Autho
             Classification::new(ToolId::Close, tab_target(browser_id.as_deref(), *index))
         }
         R::Eval { browser_id, .. } => Classification::new(ToolId::Eval, browser(browser_id)),
+        R::Read { browser_id, .. } => Classification::new(ToolId::Read, browser(browser_id)),
         R::Wait {
             browser_id,
             condition,
@@ -273,6 +274,9 @@ pub fn classify_cli(request: &BrowserCliRequest) -> Result<Classification, Autho
         }
         R::RequestHelp { browser_id, .. } => {
             Classification::new(ToolId::RequestHelp, browser(browser_id))
+        }
+        R::TabLease { browser_id, .. } => {
+            Classification::new(ToolId::TabLease, browser(browser_id))
         }
         R::Cookies {
             browser_id, action, ..
@@ -657,6 +661,7 @@ pub fn authorize(
                 }
                 ToolId::Identify
                 | ToolId::Console
+                | ToolId::Read
                 | ToolId::DialogList
                 | ToolId::DownloadList
                 | ToolId::CookiesRead
@@ -674,6 +679,7 @@ pub fn authorize(
                 | ToolId::TabActivate
                 | ToolId::NativeInput
                 | ToolId::RequestHelp
+                | ToolId::TabLease
                 | ToolId::Screenshot
                 | ToolId::Upload
                 | ToolId::StateExport
@@ -919,6 +925,14 @@ mod tests {
                 ToolId::Eval,
             ),
             (
+                BrowserCliRequest::Read {
+                    browser_id: id(),
+                    format: None,
+                    max_chars: None,
+                },
+                ToolId::Read,
+            ),
+            (
                 BrowserCliRequest::Wait {
                     browser_id: id(),
                     condition: BrowserWaitCondition::Selector {
@@ -979,6 +993,14 @@ mod tests {
                     reason: Some("captcha".into()),
                 },
                 ToolId::RequestHelp,
+            ),
+            (
+                BrowserCliRequest::TabLease {
+                    browser_id: id(),
+                    action: "acquire".into(),
+                    lease_epoch: None,
+                },
+                ToolId::TabLease,
             ),
             (
                 BrowserCliRequest::Cookies {
@@ -1342,6 +1364,36 @@ mod tests {
                 ToolId::DriverHeartbeat,
             ),
         ]
+    }
+
+    #[test]
+    fn local_classification_has_no_driver_variant_and_lease_is_not_one() {
+        // The remote driver tools exist only as the framed remote protocol: nothing in
+        // `every_cli_request` classifies to them, and the local lease op is a tab-lease tool,
+        // never a driver claim. A local controller asking for one is refused outright.
+        let mut directory = FakeDirectory::default();
+        let local = Caller::Principal(active_controller(&mut directory, 1));
+        let ctx = context(&directory, Platform::MacOs);
+        for (operation, tool) in every_remote_operation() {
+            if !matches!(
+                tool,
+                ToolId::DriverClaim | ToolId::DriverRelease | ToolId::DriverHeartbeat
+            ) {
+                continue;
+            }
+            let error = authorize_remote(&local, &operation, &ctx)
+                .expect_err("a local controller never drives the remote lease");
+            assert_eq!(error.code(), BROWSER_FORBIDDEN, "{operation:?}");
+        }
+        for (request, tool) in every_cli_request() {
+            assert!(
+                !matches!(
+                    tool,
+                    ToolId::DriverClaim | ToolId::DriverRelease | ToolId::DriverHeartbeat
+                ),
+                "{request:?}"
+            );
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "bun scripts/dev-frontend.mjs",
     "devUrl": "http://127.0.0.1:5173",
-    "beforeBuildCommand": "bun scripts/fetch-ffmpeg.mjs --from-env && bun run --cwd ui build",
+    "beforeBuildCommand": "bun scripts/before-build.mjs && bun run --cwd ui build",
     "frontendDist": "../ui/dist"
   },
   "app": {
@@ -49,7 +49,8 @@
     "createUpdaterArtifacts": true,
     "resources": {
       "../ui/dist": "ui/dist",
-      "resources/helpers": "helpers"
+      "resources/helpers": "helpers",
+      "resources/browser-engine/payload": "browser-engine"
     },
     "targets": [
       "dmg",

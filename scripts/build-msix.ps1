@@ -320,6 +320,27 @@ try {
     Copy-Item -LiteralPath $distSource -Destination (Join-Path $stagingDir "ui/dist") -Recurse
     Copy-Item -LiteralPath $helpersSource -Destination (Join-Path $stagingDir "helpers") -Recurse
 
+    # The bundled Chromium engine payload (browser-engine-automation T1), as tauri.conf.json's
+    # bundle resources lay it out: src-tauri/resources/browser-engine/payload -> browser-engine/.
+    # The Windows package carries windows-x86_64 only; the release pipeline stages it with
+    # scripts/browser-engine/stage-engine.mjs, which verifies the ed25519-signed manifest, and the
+    # staged zip's sha256/size are re-checked against payload.json here so a corrupted stage fails
+    # the assemble instead of shipping. The app's bootstrap re-verifies the zip again at unpack.
+    $engineSource = Join-Path $repoRoot "src-tauri/resources/browser-engine/payload/windows-x86_64"
+    $engineRecordPath = Join-Path $engineSource "payload.json"
+    $engineZip = Join-Path $engineSource "engine.zip"
+    if (-not (Test-Path -LiteralPath $engineRecordPath -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $engineZip -PathType Leaf)) {
+        throw "ERROR: Chromium engine payload not staged: $engineSource (run: bun scripts/browser-engine/stage-engine.mjs --target windows-x86_64)"
+    }
+    $engineRecord = Get-Content -LiteralPath $engineRecordPath -Raw | ConvertFrom-Json
+    if ((Get-Item -LiteralPath $engineZip).Length -ne $engineRecord.size -or
+        (Get-FileHash -LiteralPath $engineZip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $engineRecord.sha256.ToLowerInvariant()) {
+        throw "ERROR: Chromium engine payload length or SHA256 mismatch: $engineZip"
+    }
+    New-Item -ItemType Directory -Path (Join-Path $stagingDir "browser-engine") | Out-Null
+    Copy-Item -LiteralPath $engineSource -Destination (Join-Path $stagingDir "browser-engine/windows-x86_64") -Recurse
+
     # Offline packages only (-BundleMhc, the counterpart of tauri.offline-mhc.conf.json): the
     # bundled mhc + bun, fetched and verified by scripts/fetch-mhc.mjs; the hub resolves
     # <install dir>/mhc/<triple>/mhc/mhc.exe. A default package ships none: hub setup installs it.

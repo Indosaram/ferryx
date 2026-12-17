@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { AlertCircle, Check, Download, HardDrive, Loader2, RotateCcw, Trash2 } from "lucide-react";
+import { AlertCircle, Check, Download, HardDrive, Loader2, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 
 import {
+  checkBrowserEngineUpdate,
   extractBrowserErrorCode,
   getBrowserEngineStatus,
   installBrowserEngine,
+  installBrowserEngineBundledFirst,
   parseBrowserEngineFailure,
   removeBrowserEngine,
   rollbackBrowserEngine,
   type BrowserEngineStatus,
+  type BrowserEngineUpdateCheck,
 } from "../../lib/browserTauri";
 import {
   BROWSER_ENGINE_CHANGED_EVENT,
@@ -25,7 +28,8 @@ import { MicroButton, SettingRow, SettingsGroup } from "./primitives";
 export const BROWSER_ENGINE_INSTALL_PROGRESS_EVENT = "browser_engine_install_progress";
 
 type InstallProgress = { receivedBytes: number; totalBytes: number | null };
-type EngineAction = "install" | "remove" | "rollback";
+/** `install` restores the engine bundled with Ferryx; `update` downloads the published one (the upgrade channel). */
+type EngineAction = "install" | "update" | "check" | "remove" | "rollback";
 type EngineFailure = { code: string; reason: string | null; message: string; retry: EngineAction | "status" };
 
 /** What the user can do about each install failure reason the backend reports. */
@@ -52,10 +56,20 @@ const INSTALL_ERROR_MESSAGES: Record<string, string> = {
 };
 
 function fallbackMessage(retry: EngineFailure["retry"]): string {
-  if (retry === "remove") return "The engine could not be removed";
-  if (retry === "rollback") return "The earlier engine could not be restored";
-  if (retry === "status") return "The engine status could not be read";
-  return "The engine download failed";
+  switch (retry) {
+    case "remove":
+      return "The engine could not be removed";
+    case "rollback":
+      return "The earlier engine could not be restored";
+    case "status":
+      return "The engine status could not be read";
+    case "check":
+      return "Couldn't check for an engine update";
+    case "update":
+      return "The engine update failed";
+    case "install":
+      return "The engine could not be installed";
+  }
 }
 
 function describeFailure(failure: unknown, retry: EngineFailure["retry"]): EngineFailure {
@@ -70,8 +84,29 @@ function describeFailure(failure: unknown, retry: EngineFailure["retry"]): Engin
   return { code: extractBrowserErrorCode(failure), reason, message: known ?? fallbackMessage(retry), retry };
 }
 
+/** What an update downloads and what an engine (each kept for rollback) takes on disk. */
 function engineSizes(): { download: string; disk: string } {
   return { download: "about 150 MB", disk: getHostPlatform() === "windows" ? "about 460 MB" : "about 330 MB" };
+}
+
+const PLATFORM_LABEL: Record<ReturnType<typeof getHostPlatform>, string> = {
+  macos: "macOS",
+  windows: "Windows",
+  linux: "Linux",
+  unknown: "This system",
+};
+
+/** Whether new tabs on this OS use the engine; the reason it is unused is shown below. */
+function platformStatus(status: BrowserEngineStatus | null): string {
+  const os = PLATFORM_LABEL[getHostPlatform()];
+  if (status?.state !== "installed") return `${os}: not installed`;
+  return status.inactive ? `${os}: not used in this session` : `${os}: new tabs use it`;
+}
+
+function updateText(update: BrowserEngineUpdateCheck | null, checking: boolean): string {
+  if (checking) return "Checking...";
+  if (!update) return "Not checked";
+  return update.available ? `${update.latest} available` : `Up to date (${update.latest})`;
 }
 
 function percentOf(progress: InstallProgress | null): number | null {
@@ -104,7 +139,11 @@ function inactiveText(status: BrowserEngineStatus | null): string | null {
   return "Not used in this session; browser tabs use the system webview.";
 }
 
-/** Installs or removes the on-demand Chromium engine that new browser tabs use when present. */
+/**
+ * The Chromium engine ships with Ferryx: this panel shows the bundled version, checks the
+ * on-demand manifest for an update only when asked, rolls back to the kept earlier engine, and
+ * removes or restores it.
+ */
 export function BrowserEngineGroup() {
   const [status, setStatus] = useState<BrowserEngineStatus | null>(null);
   const [busyAction, setBusyAction] = useState<EngineAction | null>(null);
@@ -112,6 +151,7 @@ export function BrowserEngineGroup() {
   const [confirmingRemove, setConfirmingRemove] = useState(false);
   const [progress, setProgress] = useState<InstallProgress | null>(null);
   const [paths, setPaths] = useState<BrowserEnginePaths | null>(null);
+  const [update, setUpdate] = useState<BrowserEngineUpdateCheck | null>(null);
 
   const loadStatus = useCallback(() => {
     setFailure(null);
@@ -157,7 +197,7 @@ export function BrowserEngineGroup() {
     };
   }, [installedState]);
 
-  const installing = busyAction === "install";
+  const installing = busyAction === "install" || busyAction === "update";
   useEffect(() => {
     if (!installing) {
       setProgress(null);
@@ -182,20 +222,33 @@ export function BrowserEngineGroup() {
 
   if (status?.state === "unsupported") return null;
 
+  const changeEngine = (action: Exclude<EngineAction, "check">): Promise<BrowserEngineStatus> => {
+    switch (action) {
+      case "install":
+        return installBrowserEngineBundledFirst();
+      case "update":
+        return installBrowserEngine();
+      case "remove":
+        return removeBrowserEngine();
+      case "rollback":
+        return rollbackBrowserEngine();
+    }
+  };
+
   const run = (action: EngineAction) => {
     setBusyAction(action);
     setFailure(null);
     setConfirmingRemove(false);
-    const operation =
-      action === "install" ? installBrowserEngine : action === "remove" ? removeBrowserEngine : rollbackBrowserEngine;
-    void operation()
-      .then(
-        (next) => {
+    const done = action === "check"
+      ? checkBrowserEngineUpdate().then(setUpdate)
+      : changeEngine(action).then((next) => {
           setStatus(next);
+          // After an update the active engine is the published one; any other change makes the last check stale.
+          setUpdate((last) => (action === "update" && last ? { ...last, available: false } : null));
           window.dispatchEvent(new CustomEvent(BROWSER_ENGINE_CHANGED_EVENT));
-        },
-        (error: unknown) => setFailure(describeFailure(error, action)),
-      )
+        });
+    void done
+      .catch((error: unknown) => setFailure(describeFailure(error, action)))
       .finally(() => setBusyAction(null));
   };
 
@@ -209,8 +262,10 @@ export function BrowserEngineGroup() {
   // While unpacking the bar is indeterminate again: a frozen 100% reads as a stalled download.
   const percent = unpacking ? null : percentOf(progress);
   const sizes = engineSizes();
-  const stateKey = busyAction === "install"
-    ? unpacking
+  // An update always downloads; a restore unpacks the bundled copy unless this build has none.
+  const downloading = busyAction === "update" || (busyAction === "install" && progress != null);
+  const stateKey = installing
+    ? unpacking || !downloading
       ? "installing"
       : "downloading"
     : busyAction === "remove"
@@ -218,8 +273,8 @@ export function BrowserEngineGroup() {
       : busyAction === "rollback"
         ? "switching"
         : status == null
-        ? "checking"
-        : status.state;
+          ? "checking"
+          : status.state;
   const stateLabel =
     stateKey === "downloading"
       ? "Downloading..."
@@ -227,14 +282,15 @@ export function BrowserEngineGroup() {
         ? "Installing..."
         : stateKey === "removing"
           ? "Removing..."
-        : stateKey === "switching"
-          ? "Switching..."
-          : stateKey === "installed" && status?.state === "installed"
-          ? `Installed ${status.version}`
-          : stateKey === "checking"
-            ? "Checking..."
-            : "Not installed";
+          : stateKey === "switching"
+            ? "Switching..."
+            : stateKey === "installed" && status?.state === "installed"
+              ? `Version ${status.version}`
+              : stateKey === "checking"
+                ? "Checking..."
+                : "Not installed";
   const busy = busyAction !== null;
+  const engineBusy = busy && busyAction !== "check";
   const installed = status?.state === "installed";
   const previous = status?.state === "installed" ? status.previous ?? null : null;
   const inactive = inactiveText(status);
@@ -244,7 +300,7 @@ export function BrowserEngineGroup() {
       <SettingsGroup title="Chromium Engine">
         <SettingRow
           label="Full browser engine"
-          description="Adds Chrome Web Store extensions, Chrome's own menus and password manager, and shared logins across a profile's tabs. New tabs use it; tabs that are already open keep their engine. Without it, tabs use the system webview."
+          description="Ships with Ferryx. Adds Chrome Web Store extensions, Chrome's own menus and password manager, and shared logins across a profile's tabs. New tabs use it; tabs that are already open keep their engine."
         >
           <div className="flex items-center gap-2">
             <Badge
@@ -254,7 +310,7 @@ export function BrowserEngineGroup() {
               data-state={stateKey}
               title={stateLabel}
             >
-              {busy || stateKey === "checking" ? (
+              {engineBusy || stateKey === "checking" ? (
                 <Loader2 className="size-3 shrink-0 animate-spin" aria-hidden="true" />
               ) : installed ? (
                 <Check className="size-3 shrink-0" aria-hidden="true" />
@@ -281,12 +337,8 @@ export function BrowserEngineGroup() {
               className="gap-1.5"
               data-testid="browser-engine-action"
             >
-              {installed ? (
-                <Trash2 className="size-3.5" aria-hidden="true" />
-              ) : (
-                <Download className="size-3.5" aria-hidden="true" />
-              )}
-              {installed ? "Remove" : "Download"}
+              {installed ? <Trash2 className="size-3.5" aria-hidden="true" /> : null}
+              {installed ? "Remove" : "Restore"}
             </MicroButton>
           </div>
         </SettingRow>
@@ -297,8 +349,45 @@ export function BrowserEngineGroup() {
           </p>
         ) : null}
 
-        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 border-b border-border/40 py-3 text-[11px]">
-          <dt className="text-muted-foreground">Download size</dt>
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-1 border-b border-border/40 py-3 text-[11px]">
+          <dt className="text-muted-foreground">Status</dt>
+          <dd className="text-foreground" data-testid="browser-engine-platform">{platformStatus(status)}</dd>
+          {installed ? (
+            <>
+              <dt className="text-muted-foreground">Updates</dt>
+              <dd className="flex min-w-0 items-center gap-2 text-foreground">
+                <span className="truncate" data-testid="browser-engine-update-state">
+                  {updateText(update, busyAction === "check")}
+                </span>
+                {update?.available ? (
+                  <MicroButton
+                    type="button"
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => run("update")}
+                    className="gap-1.5"
+                    data-testid="browser-engine-update"
+                  >
+                    <Download className="size-3.5" aria-hidden="true" />
+                    {`Update to ${update.latest}`}
+                  </MicroButton>
+                ) : (
+                  <MicroButton
+                    type="button"
+                    variant="ghost"
+                    disabled={busy}
+                    onClick={() => run("check")}
+                    className="gap-1.5"
+                    data-testid="browser-engine-check-update"
+                  >
+                    <RefreshCw className="size-3.5" aria-hidden="true" />
+                    Check for update
+                  </MicroButton>
+                )}
+              </dd>
+            </>
+          ) : null}
+          <dt className="text-muted-foreground">Update download</dt>
           <dd className="text-foreground" data-testid="browser-engine-download-size">{sizes.download}</dd>
           <dt className="text-muted-foreground">Disk use</dt>
           <dd className="text-foreground" data-testid="browser-engine-disk-size">{sizes.disk}</dd>
@@ -320,7 +409,7 @@ export function BrowserEngineGroup() {
           <div className="space-y-1 py-3" data-testid="browser-engine-progress">
             <div
               role="progressbar"
-              aria-label="Engine download progress"
+              aria-label={downloading ? "Engine download progress" : "Engine install progress"}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-valuenow={percent ?? undefined}

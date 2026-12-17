@@ -467,6 +467,50 @@ async function buildMain({ cli, signingIdentity, repoDir, spawn, env, log, print
     throw new Error(`stage-ffmpeg failed: FFmpeg dylibs for ${FFMPEG_TARGET} are required\n${stageFfmpeg.out.slice(-2000)}`);
   }
 
+  // 1d. The pinned, ed25519-signed Chromium engine payload (browser-engine-automation T1), staged
+  // for every packaged platform into src-tauri/resources/browser-engine/payload/, which
+  // tauri.conf.json's bundle resources copy into the app. A stale or tampered payload fails here,
+  // not on a user's first run.
+  for (const platform of ["macos-aarch64", "linux-x86_64", "linux-aarch64", "windows-x86_64"]) {
+    const stageEngine = run("bun", [
+      path.join(worktree, "scripts/browser-engine/stage-engine.mjs"),
+      "--target",
+      platform,
+    ]);
+    if (stageEngine.exit !== 0) {
+      throw new Error(`stage-engine failed for ${platform}: ${stageEngine.out.slice(-2000)}`);
+    }
+  }
+
+  // 1e. macOS ships arm64 only: assert the staged macOS engine payload holds no x86_64 slice.
+  // Every file inside the zip is described with `file`; a universal binary or any Intel slice
+  // (x86_64/i386) fails the assemble. Entries come from `unzip -Z1`, never from the file table.
+  {
+    const engineZip = path.join(
+      worktree,
+      "src-tauri/resources/browser-engine/payload/macos-aarch64/engine.zip",
+    );
+    const probe = run(
+      "sh",
+      [
+        "-c",
+        "set -eu; d=$(mktemp -d); trap 'rm -rf \"$d\"' EXIT; " +
+          "unzip -qq -o \"$1\" -d \"$d\"; " +
+          "if find \"$d\" -type f -exec file -b {} + | grep -Ei 'x86_64|universal binary|i386'; then exit 1; fi",
+        "--",
+        engineZip,
+      ],
+      {},
+      { capture: true },
+    );
+    if (probe.exit !== 0) {
+      throw new Error(
+        `the staged macOS engine payload holds an x86_64 or universal slice; macOS ships arm64 only\n${probe.out.slice(-2000)}`,
+      );
+    }
+    log("engine payload: macOS zip holds no x86_64 slice");
+  }
+
   // 2. Signed build with the updater key from the repo-local .env (never committed).
   const { key: updaterKey, password: updaterPassword } = updaterKeyFromEnv(
     readFileSync(path.join(repoDir, ".env"), "utf8"),

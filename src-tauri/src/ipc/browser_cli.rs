@@ -116,6 +116,17 @@ pub enum BrowserCliRequest {
         browser_id: String,
     },
     Identify,
+    /// Extracts the page's content (rendered text, markdown, or serialized DOM), bounded by
+    /// `max_chars`. Sensitive page data: admitted only with a read grant on the tab's origin.
+    #[serde(rename_all = "camelCase")]
+    Read {
+        #[serde(alias = "browser_id")]
+        browser_id: String,
+        #[serde(default)]
+        format: Option<BrowserReadFormat>,
+        #[serde(default, alias = "max_chars")]
+        max_chars: Option<u32>,
+    },
     #[serde(rename_all = "camelCase")]
     Eval {
         #[serde(alias = "browser_id")]
@@ -345,6 +356,16 @@ pub enum BrowserCliRequest {
         browser_id: String,
         #[serde(default)]
         reason: Option<String>,
+    },
+    /// Explicitly claims or releases the tab's agent lease (the local twin of the remote driver
+    /// lease): acquire returns the lease epoch and TTL; release may fence on that epoch.
+    #[serde(rename_all = "camelCase")]
+    TabLease {
+        #[serde(alias = "browser_id")]
+        browser_id: String,
+        action: String,
+        #[serde(default, alias = "lease_epoch")]
+        lease_epoch: Option<u64>,
     },
 }
 
@@ -1785,6 +1806,18 @@ fn read_token_file(path: &Path) -> Result<String, BrowserError> {
     Ok(token)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BrowserReadFormat {
+    /// The page's main content distilled to plain text (headings, paragraphs, lists).
+    Text,
+    /// The page's main content distilled to markdown (title, byline, headings, links, lists,
+    /// code, tables).
+    Markdown,
+    /// The serialized DOM (`document.documentElement.outerHTML`).
+    Dom,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum BrowserCliResponse {
@@ -1829,6 +1862,25 @@ pub enum BrowserCliResponse {
     Closed,
     Identified {
         browser: Option<BrowserSessionSummary>,
+    },
+    /// `browser read`: extracted page content in the requested format.
+    #[serde(rename_all = "camelCase")]
+    ReadContent {
+        browser_id: String,
+        url: String,
+        title: String,
+        format: BrowserReadFormat,
+        content: String,
+        truncated: bool,
+        /// The article's author line, when the distiller found one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        byline: Option<String>,
+        /// Whether a main article was found (always false for the DOM format).
+        #[serde(default)]
+        distilled: bool,
+        /// Why the content is best-effort (the page has no article); absent for an article.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
     },
     Evaluated {
         result: Option<String>,
@@ -1922,6 +1974,18 @@ pub enum BrowserCliResponse {
         browser_id: String,
         handed_off: bool,
         reason: Option<String>,
+    },
+    /// `browser lease acquire`: the claimed lease epoch and its remaining life in milliseconds.
+    #[serde(rename_all = "camelCase")]
+    TabLeaseAcquired {
+        browser_id: String,
+        lease_epoch: u64,
+        expires_in_ms: u64,
+    },
+    /// `browser lease release`: the tab's agent lease ended.
+    #[serde(rename_all = "camelCase")]
+    TabLeaseReleased {
+        browser_id: String,
     },
     Error {
         code: String,
@@ -2985,6 +3049,90 @@ pub(crate) async fn browser_text_snapshot<R: tauri::Runtime>(
     })
 }
 
+/// `browser read`: extracts the page's content in the requested format. Text and markdown are
+/// the distilled main content (observe.js `read`), DOM is the serialized document. Runs
+/// on-device in the agent's isolated world on engine tabs and in its own clean realm on webview
+/// tabs, without focusing or showing the tab; admission already required a read grant on the
+/// tab's origin, so this only shapes and bounds the result.
+#[cfg(feature = "desktop")]
+pub(crate) async fn browser_read_content<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
+    format: Option<BrowserReadFormat>,
+    max_chars: Option<u32>,
+) -> Result<BrowserCliResponse, IpcError> {
+    use crate::browser::agent::{observe, page};
+    let format = format.unwrap_or(BrowserReadFormat::Text);
+    let isolated = page::agent_world_isolated(browser_id);
+    let script = match format {
+        BrowserReadFormat::Text => {
+            observe::read_script(isolated, observe::DistillFormat::Text, max_chars)
+        }
+        BrowserReadFormat::Markdown => {
+            observe::read_script(isolated, observe::DistillFormat::Markdown, max_chars)
+        }
+        BrowserReadFormat::Dom => observe::read_dom_script(max_chars),
+    };
+    let parsed = read_page(app, manager, browser_id, script).await?;
+    Ok(BrowserCliResponse::ReadContent {
+        browser_id: browser_id.to_string(),
+        url: parsed.url,
+        title: parsed.title,
+        format,
+        content: parsed.content,
+        truncated: parsed.truncated,
+        byline: parsed.byline,
+        distilled: parsed.distilled,
+        note: parsed.note,
+    })
+}
+
+/// Runs a read script on the tab and redacts what it returns: credentials the page shows or the
+/// URL holds never leave this function.
+#[cfg(feature = "desktop")]
+async fn read_page<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
+    script: String,
+) -> Result<crate::browser::agent::observe::ReadResult, IpcError> {
+    use crate::browser::agent::{observe, page, redact};
+    let raw = page::eval_agent(app, manager, browser_id, script).await?;
+    let parsed = observe::parse_read_result(&raw)?;
+    Ok(observe::ReadResult {
+        url: redact::redact_url(&parsed.url),
+        title: redact::redact_text(&parsed.title).into_owned(),
+        content: redact::redact_text(&parsed.content).into_owned(),
+        truncated: parsed.truncated,
+        byline: parsed
+            .byline
+            .map(|byline| redact::redact_text(&byline).into_owned()),
+        distilled: parsed.distilled,
+        note: parsed.note,
+    })
+}
+
+/// The reader view: the tab's main content distilled to markdown on-device by the same observe.js
+/// `read` the agent uses (nothing leaves the machine). It is the user's own action on their own
+/// tab, so no agent grant applies; like every read it runs without focusing or showing the tab
+/// and never changes the page. A page with no article comes back with `distilled: false`.
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn cmd_browser_reader_read<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: tauri::State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+) -> Result<crate::browser::agent::observe::ReadResult, IpcError> {
+    use crate::browser::agent::{observe, page};
+    let script = observe::read_script(
+        page::agent_world_isolated(&browser_id),
+        observe::DistillFormat::Markdown,
+        Some(observe::MAX_TEXT_CHARS),
+    );
+    read_page(&app, manager.inner(), &browser_id, script).await
+}
+
 #[cfg(feature = "desktop")]
 async fn execute_request<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -3154,6 +3302,14 @@ async fn execute_request<R: tauri::Runtime>(
         }
         BrowserCliRequest::Identify => BrowserCliResponse::Identified {
             browser: identify_browser_session(manager),
+        },
+        BrowserCliRequest::Read {
+            browser_id,
+            format,
+            max_chars,
+        } => match crate::browser::agent::service::execute_read(app, manager, &browser_id, format, max_chars).await {
+            Ok(response) => response,
+            Err(error) => error_response(error),
         },
         BrowserCliRequest::Eval { browser_id, script } => {
             match crate::ipc::browser::eval_browser_session(app, manager, &browser_id, &script)
@@ -3821,6 +3977,21 @@ async fn execute_request<R: tauri::Runtime>(
                 Err(error) => error_response(error.into()),
             }
         }
+        BrowserCliRequest::TabLease {
+            browser_id,
+            action,
+            lease_epoch,
+        } => match manager.get_state(&browser_id) {
+            Ok(_) => match crate::browser::agent::service::execute_tab_lease(
+                &browser_id,
+                &action,
+                lease_epoch,
+            ) {
+                Ok(response) => response,
+                Err(error) => error_response(error),
+            },
+            Err(error) => error_response(error.into()),
+        },
         BrowserCliRequest::OpenFile { path, line, col } => {
             let path_clone = path.clone();
             let validation = crate::ipc::run_blocking(move || {
@@ -8169,5 +8340,87 @@ mod tests {
             panic!("a token holder must not reach the broker fill path: {response:?}");
         };
         assert_eq!(code, "BROWSER_FORBIDDEN", "admission must refuse it");
+    }
+
+    #[test]
+    fn browser_cli_read_request_and_response_serialization() {
+        // The pipe's `read` frame and the CLI's `browser read` command share this wire shape.
+        let request = serde_json::from_value::<BrowserCliRequest>(serde_json::json!({
+            "command": "read",
+            "browserId": "b1",
+            "format": "markdown",
+            "maxChars": 4000,
+        }))
+        .expect("a read request parses");
+        assert_eq!(
+            request,
+            BrowserCliRequest::Read {
+                browser_id: "b1".into(),
+                format: Some(BrowserReadFormat::Markdown),
+                max_chars: Some(4000),
+            }
+        );
+        // Defaults: no format means text, no bound means the observe default.
+        let request = serde_json::from_value::<BrowserCliRequest>(serde_json::json!({
+            "command": "read",
+            "browserId": "b1",
+        }))
+        .expect("a bare read request parses");
+        assert_eq!(
+            request,
+            BrowserCliRequest::Read {
+                browser_id: "b1".into(),
+                format: None,
+                max_chars: None,
+            }
+        );
+        // Malformed: an unknown format never reaches admission.
+        assert!(serde_json::from_value::<BrowserCliRequest>(serde_json::json!({
+            "command": "read",
+            "browserId": "b1",
+            "format": "pdf",
+        }))
+        .is_err());
+        let response = serde_json::to_value(BrowserCliResponse::ReadContent {
+            browser_id: "b1".into(),
+            url: "https://example.test/article".into(),
+            title: "Example".into(),
+            format: BrowserReadFormat::Markdown,
+            content: "# Example".into(),
+            truncated: false,
+            byline: Some("By Ada".into()),
+            distilled: true,
+            note: None,
+        })
+        .expect("response serializes");
+        assert_eq!(response["type"], "readContent");
+        assert_eq!(response["format"], "markdown");
+        assert_eq!(response["content"], "# Example");
+        assert_eq!(response["byline"], "By Ada");
+        assert_eq!(response["distilled"], true);
+        assert!(response.get("note").is_none(), "an article carries no note");
+        // A page with no article is content plus a note, never an error response.
+        let best_effort = serde_json::to_value(BrowserCliResponse::ReadContent {
+            browser_id: "b1".into(),
+            url: "https://example.test/app".into(),
+            title: "App".into(),
+            format: BrowserReadFormat::Text,
+            content: "Dashboard".into(),
+            truncated: false,
+            byline: None,
+            distilled: false,
+            note: Some("no main article was found".into()),
+        })
+        .expect("response serializes");
+        assert_eq!(best_effort["type"], "readContent");
+        assert_eq!(best_effort["distilled"], false);
+        assert_eq!(best_effort["note"], "no main article was found");
+        // An older reply without the distiller fields still parses.
+        let old: BrowserCliResponse = serde_json::from_value(serde_json::json!({
+            "type": "readContent", "browserId": "b1", "url": "u", "title": "t",
+            "format": "dom", "content": "<html></html>", "truncated": false,
+        }))
+        .expect("an older read reply parses");
+        assert!(matches!(old, BrowserCliResponse::ReadContent { distilled: false, note: None, .. }));
     }
 }

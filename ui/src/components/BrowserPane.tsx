@@ -7,6 +7,8 @@ import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { save } from "@tauri-apps/plugin-dialog";
 import { ArrowLeft, ArrowRight, ChevronDown, ChevronUp, CircleAlert, Download, ExternalLink, RefreshCw, X } from "lucide-react";
 import { BrowserOffscreenInput } from "./browser/BrowserOffscreenInput";
+import { BrowserReaderView } from "./browser/BrowserReaderView";
+import { setBrowserReaderOpen, toggleBrowserReader, useBrowserReaderOpen } from "../lib/browserReader";
 import { isOffscreenSession } from "../lib/browserOffscreen";
 
 import {
@@ -50,13 +52,16 @@ import {
 } from "../lib/browserViewportCoordinator";
 import { useNativeSurfaceUnobstructed } from "../lib/nativeTerminalVisibility";
 import { BrowserToolbar } from "./BrowserToolbar";
+import { BrowserEngineChromeTools } from "./browser/BrowserEngineChromeTools";
 import { BrowserBookmarkBar } from "./BrowserBookmarkBar";
 import { BrowserLibraryPanel, type BrowserLibraryOpenRequest, type BrowserLibraryView } from "./BrowserLibraryPanel";
 import { BrowserSignInHandoffBar } from "./BrowserSignInHandoffBar";
 import { BrowserDownloadsShelf } from "./BrowserDownloadsShelf";
 import { BrowserEngineFallbackNotice } from "./BrowserEngineFallbackNotice";
 import { BrowserCodecFallbackBar } from "./BrowserCodecFallbackBar";
-import { openInSystemEngine } from "../lib/browserEngineFallback";
+import { BrowserTranslateBar, BrowserTranslateToggle } from "./BrowserTranslateBar";
+import { BrowserEngineSwitcher } from "./BrowserEngineSwitcher";
+import { openInSystemEngine, switchTabEngine, type EngineSwitchScope, type SiteEngine } from "../lib/browserEngineFallback";
 import { BrowserMediaCaptureIndicator, BrowserPermissionPrompts } from "./BrowserPermissionPrompt";
 import { BrowserChallengeBar } from "./BrowserChallengeBar";
 import { onBrowserFindResult } from "../lib/browserSystem";
@@ -203,6 +208,7 @@ export function BrowserPane({
   // object with unchanged values must not roll the live url/title/navigation state back.
   const previousTabRef = useRef<BrowserTab>(tab);
   const [findOpen, setFindOpen] = useState(false);
+  const [translateOpen, setTranslateOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [findResult, setFindResult] = useState<BrowserFindResult>({ matchCount: 0, found: false });
   const [findError, setFindError] = useState<string | null>(null);
@@ -254,7 +260,9 @@ export function BrowserPane({
   const [restoreAttempt, setRestoreAttempt] = useState(0);
   const retryRequestedRef = useRef(false);
   const failedRestoreAttemptRef = useRef<{ browserId: string; attempt: number } | null>(null);
-  const maskAwareVisible = visible && surfaceVisible && libraryView === null && !sessionPending;
+  // The reader view, like the Library, replaces the page view while open (per tab).
+  const readerOpen = useBrowserReaderOpen(tab.browserId);
+  const maskAwareVisible = visible && surfaceVisible && libraryView === null && !readerOpen && !sessionPending;
   const showBrandedChrome = chromeMode !== "maho-minimal";
   const showBrandedChromeRef = useRef(showBrandedChrome);
   showBrandedChromeRef.current = showBrandedChrome;
@@ -276,6 +284,13 @@ export function BrowserPane({
   const chromiumEngineRef = useRef(chromiumEngine);
   chromiumEngineRef.current = chromiumEngine;
   const navigation = useBrowserTabNavigation(tab.browserId, Boolean(liveTab.canGoBack), Boolean(liveTab.canGoForward));
+  // The reader shows the page it was opened on: navigating the tab closes it.
+  const readerPageRef = useRef({ browserId: tab.browserId, url: liveTab.url });
+  useEffect(() => {
+    const previous = readerPageRef.current;
+    readerPageRef.current = { browserId: tab.browserId, url: liveTab.url };
+    if (previous.browserId === tab.browserId && previous.url !== liveTab.url) setBrowserReaderOpen(tab.browserId, false);
+  }, [tab.browserId, liveTab.url]);
   const runHistoryStep = (forward: boolean) => {
     void (forward ? goForwardInBrowserTab(tab.browserId) : goBackInBrowserTab(tab.browserId)).catch((error: unknown) => {
       setPaneAlert({ action: forward ? "Forward" : "Back", code: parseErrorCode(error) });
@@ -420,6 +435,11 @@ export function BrowserPane({
     const openFind = (action: BrowserShortcutAction) => {
       if ((action === "back" || action === "forward") && chromiumEngineRef.current) {
         runHistoryStepRef.current(action === "forward");
+        return;
+      }
+      // Several panes can render one tab; only the surface owner flips the shared toggle.
+      if (action === "reader-toggle") {
+        if (viewportRef.current?.isOwner() !== false) toggleBrowserReader(tab.browserId);
         return;
       }
       if (action !== "find") return;
@@ -764,10 +784,10 @@ export function BrowserPane({
       .catch((error: unknown) => setPaneAlert({ action: "Reopen tab", code: parseErrorCode(error) }));
   };
 
-  // The codec fallback bar: the host keeps the system engine for this site and closes the
-  // Chromium session, then the same tab id opens again, now on the system webview.
-  const reopenInSystemEngine = async () => {
-    const url = await openInSystemEngine(tab.browserId);
+  // An engine change (the codec fallback bar, the engine menu): the host keeps the choice and
+  // closes the session, then the same tab id opens again, now on the chosen engine.
+  const reopenOnEngine = async (switchEngine: () => Promise<string>) => {
+    const url = await switchEngine();
     await recoverBrowserSession(browserStore, tab.browserId, () => ensureBrowser({
       browserId: tab.browserId,
       url,
@@ -777,6 +797,9 @@ export function BrowserPane({
       visible: false,
     }));
   };
+  const reopenInSystemEngine = () => reopenOnEngine(() => openInSystemEngine(tab.browserId));
+  const reopenOnChosenEngine = (engine: SiteEngine, scope: EngineSwitchScope) =>
+    reopenOnEngine(() => switchTabEngine(tab.browserId, engine, scope));
 
   const retryBoundsAndVisibility = () => {
     setDisplayError(null);
@@ -950,12 +973,35 @@ export function BrowserPane({
           </div>
         ) : null}
         {/* Shown for both engines: the Chromium tab hides the Ferryx toolbar. */}
-        <div className="flex justify-end px-3 empty:hidden">
+        <div className="flex items-center justify-end gap-1 px-3 empty:hidden">
+          <BrowserTranslateToggle open={translateOpen} onToggle={() => setTranslateOpen((open) => !open)} />
+          <BrowserEngineSwitcher
+            browserId={tab.browserId}
+            engine={liveTab.engine === "chromium" ? "chromium" : "system"}
+            onSwitch={reopenOnChosenEngine}
+          />
           <BrowserMediaCaptureIndicator browserId={tab.browserId} />
         </div>
+        {/* The Chromium tab's own toolbar has no entry for Ferryx's history, element pick and
+            suggestions; the pane offers them (and further pane actions) from its overflow. */}
+        {chromiumDrawsChrome && showBrandedChrome ? (
+          <BrowserEngineChromeTools
+            tab={liveTab}
+            onNavigate={onNavigate}
+            designFeedbackTargets={designFeedbackTargets}
+            openTabs={openTabs}
+            onFailure={(failure) => setPaneAlert((current) => {
+              if (failure) return { action: failure.action, code: parseErrorCode(failure.error) };
+              return current?.action.startsWith("Element pick") ? null : current;
+            })}
+          />
+        ) : null}
         <BrowserPermissionPrompts browserId={tab.browserId} />
         <BrowserChallengeBar browserId={tab.browserId} />
         <BrowserSignInHandoffBar tab={liveTab} />
+        {translateOpen ? (
+          <BrowserTranslateBar browserId={tab.browserId} url={liveTab.url} onClose={() => setTranslateOpen(false)} />
+        ) : null}
         {findOpen ? (
           <div className="flex items-center gap-1.5 border-b border-border bg-popover px-3 py-1.5" data-testid="browser-find-bar">
             <input
@@ -1122,6 +1168,17 @@ export function BrowserPane({
         }}
       >
         {offscreen ? <BrowserOffscreenInput browserId={tab.browserId} /> : null}
+        {readerOpen && !libraryView ? (
+          <BrowserReaderView
+            browserId={tab.browserId}
+            pageUrl={liveTab.url}
+            onClose={() => setBrowserReaderOpen(tab.browserId, false)}
+            onOpenLink={(url) => {
+              setBrowserReaderOpen(tab.browserId, false);
+              onNavigate(url);
+            }}
+          />
+        ) : null}
         {libraryView ? (
           <BrowserLibraryPanel
             view={libraryView}

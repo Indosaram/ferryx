@@ -321,6 +321,39 @@ mod tests {
         assert!(err.message.contains("unavailable on this platform"));
     }
 
+    /// Desktop system-webview screenshots are NOT a per-engine gap: on macOS (WKWebView), Windows
+    /// (WebView2) and Linux (WebKitGTK) the catalog admits the tool and the real entry point goes
+    /// to native capture, so a missing webview reports `WEBVIEW_NOT_FOUND` rather than the
+    /// platform `UNSUPPORTED` refusal. The bytes it commits are pinned by
+    /// `test_take_browser_screenshot_with_source_png_file_contract`.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[tokio::test]
+    async fn desktop_system_webview_screenshot_commits_instead_of_refusing() {
+        use crate::browser::agent::{Platform, ToolId};
+        assert_eq!(
+            ToolId::Screenshot.spec().check_platform(Platform::current()),
+            Ok(())
+        );
+        let app = tauri::test::mock_app();
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let out = temp_dir.path().join("shot.png");
+        let err =
+            take_browser_screenshot(app.handle(), "browser-missing", &out.to_string_lossy())
+                .await
+                .expect_err("no such webview");
+        assert_eq!(err.code, IpcErrorCode::WebviewNotFound, "{err:?}");
+
+        let source = FakeBrowserSnapshotSource::new(FakeSnapshotBehavior::Auto {
+            width: 8,
+            height: 8,
+        });
+        take_browser_screenshot_with_source(&source, "browser-1", out.clone())
+            .await
+            .expect("a desktop capture commits");
+        let committed = std::fs::read(&out).expect("committed file");
+        assert!(committed.starts_with(&[0x89, b'P', b'N', b'G']));
+    }
+
     // A-CORE-10: drive the real `take_browser_screenshot` (whichever platform variant
     // this build compiles) with no such webview. An unusable path must be reported as
     // InvalidArgument before capture, webview lookup or the non-macOS Unsupported error.

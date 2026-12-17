@@ -1,12 +1,13 @@
 {
   "build": {
-    "beforeBuildCommand": "bun scripts/fetch-mhc.mjs --from-env --prune && bun scripts/fetch-ffmpeg.mjs --from-env && bun run --cwd ui build"
+    "beforeBuildCommand": "bun scripts/fetch-mhc.mjs --from-env --prune && bun scripts/before-build.mjs && bun run --cwd ui build"
   },
   "bundle": {
     "resources": {
       "../ui/dist": "ui/dist",
       "resources/helpers": "helpers",
-      "resources/mhc/payload": "mhc"
+      "resources/mhc/payload": "mhc",
+      "resources/browser-engine/payload": "browser-engine"
     }
   }
 }

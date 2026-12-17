@@ -1,0 +1,133 @@
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { PageTranslationRequest, PageTranslationSnapshot } from "../lib/browserPageTranslation";
+import { BrowserTranslateBar, PAGE_TRANSLATION_POLL_MS } from "./BrowserTranslateBar";
+
+const page = vi.hoisted(() => ({
+  runPageTranslation: vi.fn<(browserId: string, request: PageTranslationRequest) => Promise<PageTranslationSnapshot>>(),
+}));
+
+vi.mock("../lib/browserPageTranslation", () => ({ runPageTranslation: page.runPageTranslation }));
+
+function answer(replies: Partial<Record<PageTranslationRequest["op"], PageTranslationSnapshot[]>>) {
+  page.runPageTranslation.mockImplementation(async (_browserId, request) => {
+    const queue = replies[request.op] ?? [];
+    const next = queue.length > 1 ? queue.shift() : queue[0];
+    if (!next) throw new Error(`unexpected ${request.op}`);
+    return next;
+  });
+}
+
+async function renderBar() {
+  const onClose = vi.fn();
+  render(<BrowserTranslateBar browserId="b1" url="https://example.de/artikel" onClose={onClose} />);
+  await act(async () => {});
+  return { onClose };
+}
+
+function ops(): string[] {
+  return page.runPageTranslation.mock.calls.map(([, request]) => request.op);
+}
+
+describe("BrowserTranslateBar", () => {
+  let fetchSpy: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("detects the page language, translates to the picked target and shows the original again", async () => {
+    answer({
+      detect: [{ phase: "idle", sourceLang: "de" }],
+      translate: [{ phase: "translated", sourceLang: "de", targetLang: "ko", total: 3 }],
+      restore: [{ phase: "idle", sourceLang: "de" }],
+    });
+    await renderBar();
+    expect(screen.getByTestId("browser-translate-status")).toHaveTextContent("This page is in German.");
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Target language" }), { target: { value: "ko" } });
+    fireEvent.click(screen.getByRole("button", { name: "Translate" }));
+    await act(async () => {});
+
+    expect(page.runPageTranslation).toHaveBeenCalledWith("b1", { op: "translate", targetLang: "ko" });
+    expect(screen.getByTestId("browser-translate-bar")).toHaveAttribute("data-phase", "translated");
+    fireEvent.click(screen.getByRole("button", { name: "Show original" }));
+    await act(async () => {});
+
+    expect(ops()).toEqual(["detect", "translate", "restore"]);
+    expect(screen.getByRole("button", { name: "Translate" })).toBeEnabled();
+  });
+
+  it("shows the typed unavailable state for an unsupported pair, with no network call", async () => {
+    answer({
+      detect: [{ phase: "idle", sourceLang: "de" }],
+      translate: [{ phase: "unavailable", reason: "pair", sourceLang: "de", targetLang: "hi" }],
+    });
+    await renderBar();
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Target language" }), { target: { value: "hi" } });
+    fireEvent.click(screen.getByRole("button", { name: "Translate" }));
+    await act(async () => {});
+
+    const bar = screen.getByTestId("browser-translate-bar");
+    expect(bar).toHaveAttribute("data-phase", "unavailable");
+    expect(bar).toHaveAttribute("data-reason", "pair");
+    expect(screen.getByTestId("browser-translate-status")).toHaveTextContent("doesn't support this language pair");
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("disables Translate when the tab's engine has no on-device translator", async () => {
+    answer({ detect: [{ phase: "unavailable", reason: "engine", sourceLang: null, targetLang: null }] });
+    await renderBar();
+
+    expect(screen.getByTestId("browser-translate-bar")).toHaveAttribute("data-reason", "engine");
+    expect(screen.getByRole("button", { name: "Translate" })).toBeDisabled();
+  });
+
+  it("shows model download progress while a downloadable pair is fetched on-device", async () => {
+    vi.useFakeTimers();
+    answer({
+      detect: [{ phase: "idle", sourceLang: "de" }],
+      translate: [{ phase: "downloading", sourceLang: "de", targetLang: "en", progress: null }],
+      status: [
+        { phase: "downloading", sourceLang: "de", targetLang: "en", progress: 0.4 },
+        { phase: "translated", sourceLang: "de", targetLang: "en", total: 2 },
+      ],
+    });
+    await renderBar();
+
+    fireEvent.click(screen.getByRole("button", { name: "Translate" }));
+    await act(async () => {});
+    expect(screen.getByRole("progressbar", { name: "Translation model download" })).not.toHaveAttribute("aria-valuenow");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PAGE_TRANSLATION_POLL_MS);
+    });
+    expect(screen.getByRole("progressbar", { name: "Translation model download" })).toHaveAttribute("aria-valuenow", "40");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PAGE_TRANSLATION_POLL_MS);
+    });
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(screen.getByTestId("browser-translate-bar")).toHaveAttribute("data-phase", "translated");
+    expect(ops()).toEqual(["detect", "translate", "status", "status"]);
+  });
+
+  it("closes from its close button", async () => {
+    answer({ detect: [{ phase: "idle", sourceLang: "de" }] });
+    const { onClose } = await renderBar();
+
+    fireEvent.click(screen.getByRole("button", { name: "Close translate bar" }));
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});

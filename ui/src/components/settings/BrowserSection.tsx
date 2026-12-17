@@ -45,6 +45,7 @@ import {
 import { Switch } from "../ui/switch";
 import { BrowserEngineGroup } from "./BrowserEngineGroup";
 import { SiteSettingsGroup } from "./SiteSettingsGroup";
+import { CodecPinnedSitesGroup } from "./CodecPinnedSitesGroup";
 import { BrowserExtensionsGroup } from "./BrowserExtensionsGroup";
 import { BrowserAgentAccessGroup } from "./BrowserAgentAccessGroup";
 import { DefaultBrowserGroup } from "./DefaultBrowserGroup";
@@ -376,6 +377,7 @@ export function BrowserSection() {
       <BrowserExtensionsGroup />
 
       <SiteSettingsGroup />
+      <CodecPinnedSitesGroup />
 
       <BrowserAgentAccessGroup />
       <BrowserPasswordsGroup />

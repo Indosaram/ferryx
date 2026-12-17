@@ -98,6 +98,10 @@ writeFileSync(process.argv[2], JSON.stringify(c));
 # The bundle overlay empties beforeBuildCommand (FFMPEG_DIR already points at the staged payload),
 # so the frontend that hook would have built is built here.
 bun run --cwd ui build
+export FERRYX_ENGINE_STAGED=1
+for engine_platform in macos-aarch64 linux-x86_64 linux-aarch64 windows-x86_64; do
+  bun scripts/browser-engine/stage-engine.mjs --target "$engine_platform"
+done
 rm -rf "$rel/bundle/macos/Ferryx.app"
 bun tauri build --target "$triple" --bundles app -c "$bundle_overlay"
 cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features remote-desktop --target "$triple" --bin ferryx-cli

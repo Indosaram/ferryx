@@ -27,6 +27,9 @@ use super::model::BrowserEngine;
 /// Emitted to the app chrome with a [`BrowserMediaUnsupported`] payload.
 pub const BROWSER_MEDIA_UNSUPPORTED_EVENT: &str = "browser_media_unsupported";
 
+/// Emitted (empty payload) when the per-site engine choices change, so Settings re-reads them.
+pub const BROWSER_SITE_ENGINES_CHANGED_EVENT: &str = "browser_site_engines_changed";
+
 /// The per-site engine choices, in the app data directory.
 pub const SITE_ENGINES_FILE: &str = "browser-site-engines.json";
 
@@ -202,6 +205,54 @@ pub async fn set_site_engine<R: tauri::Runtime>(
         set_site_engine_at(&path, &url, engine)
             .map_err(|error| IpcError::new(IpcErrorCode::InvalidArgument, error))
     })
+    .await?;
+    // Settings lists the kept choices; it re-reads them on this event (pin, unpin, re-pin).
+    use tauri::Emitter;
+    let _ = app.emit(BROWSER_SITE_ENGINES_CHANGED_EVENT, serde_json::json!({}));
+    Ok(())
+}
+
+/// Engines the user chose for single tabs from the pane's engine menu, for the rest of the run.
+static TAB_ENGINES: LazyLock<Mutex<std::collections::HashMap<String, BrowserEngine>>> =
+    LazyLock::new(Default::default);
+
+/// The engine the user chose for this tab alone, if any.
+pub fn tab_engine(browser_id: &str) -> Option<BrowserEngine> {
+    TAB_ENGINES.lock().get(browser_id).copied()
+}
+
+/// Keeps `engine` for this tab alone (`None` forgets the choice).
+pub fn set_tab_engine(browser_id: &str, engine: Option<BrowserEngine>) {
+    let mut tabs = TAB_ENGINES.lock();
+    match engine {
+        Some(engine) => tabs.insert(browser_id.to_string(), engine),
+        None => tabs.remove(browser_id),
+    };
+}
+
+/// The engine the user chose for a tab opening `url`: its own choice first, then its site's.
+pub async fn chosen_engine<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    browser_id: Option<&str>,
+    url: &str,
+) -> Option<BrowserEngine> {
+    match browser_id.and_then(tab_engine) {
+        Some(engine) => Some(engine),
+        None => site_engine(app, url).await,
+    }
+}
+
+/// Every site the user pinned to an engine, in stable (host) order, for Settings to list.
+pub async fn site_engines<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<Vec<(String, BrowserEngine)>, crate::ipc::error::IpcError> {
+    use crate::ipc::error::{IpcError, IpcErrorCode};
+    let path =
+        store_path(app).map_err(|error| IpcError::new(IpcErrorCode::InternalError, error))?;
+    crate::ipc::run_blocking(move || {
+        let engines = load(&path);
+        Ok(engines.sites.into_iter().collect())
+    })
     .await
 }
 
@@ -306,10 +357,49 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_choice_outranks_its_site_and_can_be_forgotten() {
+        use tauri::async_runtime::block_on;
+        let app = tauri::test::mock_app();
+        set_tab_engine("tab-choice-a", Some(BrowserEngine::Chromium));
+        let chosen = block_on(chosen_engine(app.handle(), Some("tab-choice-a"), "https://t.test/"));
+        assert_eq!(chosen, Some(BrowserEngine::Chromium));
+        set_tab_engine("tab-choice-a", Some(BrowserEngine::System));
+        assert_eq!(tab_engine("tab-choice-a"), Some(BrowserEngine::System));
+        // Another tab of the same site is not moved by this tab's choice.
+        assert_eq!(tab_engine("tab-choice-b"), None);
+        set_tab_engine("tab-choice-a", None);
+        assert_eq!(tab_engine("tab-choice-a"), None);
+    }
+
+    #[test]
     fn an_unreadable_store_reads_as_empty() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join(SITE_ENGINES_FILE);
         std::fs::write(&path, b"{not json").expect("written");
         assert_eq!(load(&path), SiteEngines::default());
+    }
+
+    #[test]
+    fn pinned_sites_are_listed_in_host_order_with_their_engine() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join(SITE_ENGINES_FILE);
+        set_site_engine_at(&path, "https://zulu.test/", Some(BrowserEngine::System)).expect("saved");
+        set_site_engine_at(&path, "https://alpha.test/", Some(BrowserEngine::System)).expect("saved");
+        // A pre-existing Chromium pin (an older shape or a future reverse pin) survives and lists.
+        set_site_engine_at(&path, "https://mid.test/", Some(BrowserEngine::Chromium)).expect("saved");
+        let listed: Vec<(String, BrowserEngine)> = load(&path).sites.into_iter().collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("alpha.test".to_string(), BrowserEngine::System),
+                ("mid.test".to_string(), BrowserEngine::Chromium),
+                ("zulu.test".to_string(), BrowserEngine::System),
+            ]
+        );
+        // Forgetting one keeps the others; re-pinning it puts it back (cancel/resume).
+        set_site_engine_at(&path, "https://mid.test/", None).expect("forgotten");
+        assert_eq!(load(&path).sites.len(), 2);
+        set_site_engine_at(&path, "https://mid.test/", Some(BrowserEngine::System)).expect("re-pinned");
+        assert_eq!(load(&path).sites.len(), 3);
     }
 }

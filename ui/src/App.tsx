@@ -1,7 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from "react";
 
 import { STARTUP_TIMEOUT_MS } from "./lib/startupTimeout";
-import { OPEN_SETTINGS_EVENT, type OpenSettingsDetail } from "./lib/browserExtensions";
+import { BROWSER_ENGINE_CHANGED_EVENT, OPEN_SETTINGS_EVENT, type OpenSettingsDetail } from "./lib/browserExtensions";
 import { withTimeout } from "./lib/withTimeout";
 import { useDesktopContinuity } from "./lib/useDesktopContinuity";
 import { deriveContinuitySelection } from "./lib/continuitySelection";
@@ -55,7 +55,7 @@ import { useAppearanceSettings, useApplyAppearanceSettings } from "./lib/appeara
 import { workspaceName } from "./lib/branchFilter";
 import { collectDagWatchRoots, isLocalDagProject, remoteProjectsWatchKey } from "./lib/dagWatchRoots";
 import { loadBrowserSettings, newBrowserTabUrl } from "./lib/browserSettings";
-import { BROWSER_SHORTCUT_EVENT, browserActivityModeIndex, browserTabIdForBrowserId, closeBrowser, declineNativePopup, isSupersededBrowserClose, pendingBrowserCreate, navigateBrowser, onBrowserLinkClicked, onBrowserNewWindowOffer, onBrowserOpenRequested, onBrowserPopupCloseRequested, onBrowserSessionCreated, onBrowserShortcutRequested, onBrowserTabSwitch, dismissNewWindowOffer, openExternalScheme, openExternalUrl, popupOpenerLink, reportBrowserAdoption, browserTabSelectIndex, browserWorkspaceSelectIndex, type BrowserCloseRequestedPayload, type BrowserReloadOptions, type BrowserShortcutAction, type BrowserShortcutDomEvent } from "./lib/browserTauri";
+import { BROWSER_SHORTCUT_EVENT, browserActivityModeIndex, browserTabIdForBrowserId, closeBrowser, declineNativePopup, isSupersededBrowserClose, pendingBrowserCreate, navigateBrowser, onBrowserLinkClicked, onBrowserNewWindowOffer, onBrowserOpenRequested, onBrowserPopupCloseRequested, onBrowserSessionCreated, onBrowserShortcutRequested, onBrowserTabSwitch, syncChromiumEngineAvailability, dismissNewWindowOffer, openExternalScheme, openExternalUrl, popupOpenerLink, reportBrowserAdoption, browserTabSelectIndex, browserWorkspaceSelectIndex, type BrowserCloseRequestedPayload, type BrowserReloadOptions, type BrowserShortcutAction, type BrowserShortcutDomEvent } from "./lib/browserTauri";
 import { startInboundUrlDelivery } from "./lib/inboundUrls";
 import { printBrowser, stepBrowserZoom } from "./lib/browserSystem";
 import { startBrowserSyncBridge } from "./lib/browserSync";
@@ -6541,6 +6541,15 @@ function WorkspaceApp({
     };
   }, [openFilePreviewTab, reportRuntimeError]);
 
+  // Named browser profiles on macOS follow the Chromium engine, which the status read installs
+  // from a release bundle; Settings and the sign-in bar announce later installs and removals.
+  useEffect(() => {
+    const sync = () => void syncChromiumEngineAvailability();
+    sync();
+    window.addEventListener(BROWSER_ENGINE_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(BROWSER_ENGINE_CHANGED_EVENT, sync);
+  }, []);
+
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
@@ -7080,7 +7089,11 @@ function WorkspaceApp({
         "browser.forward": browserShortcutsActive ? () => dispatchBrowserShortcut("forward") : undefined,
         "browser.find": browserShortcutsActive ? () => dispatchBrowserShortcut("find") : undefined,
         "browser.bookmarkPage": browserShortcutsActive ? bookmarkInBrowserMode(() => dispatchBrowserShortcut("bookmark-page")) : undefined,
+        "browser.showHistory": browserShortcutsActive ? () => dispatchBrowserShortcut("show-history") : undefined,
+        "browser.pickElement": browserShortcutsActive ? () => dispatchBrowserShortcut("pick-element") : undefined,
+        "browser.searchSuggestions": browserShortcutsActive ? () => dispatchBrowserShortcut("search-suggestions") : undefined,
         "browser.print": browserShortcutsActive && shortcutBrowserId ? () => handleBrowserPrint(shortcutBrowserId) : undefined,
+        "browser.readerMode": browserShortcutsActive ? () => dispatchBrowserShortcut("reader-toggle") : undefined,
         "browser.zoomIn": browserShortcutsActive && shortcutBrowserId ? () => void handleBrowserZoom(shortcutBrowserId, "in") : undefined,
         "browser.zoomOut": browserShortcutsActive && shortcutBrowserId ? () => void handleBrowserZoom(shortcutBrowserId, "out") : undefined,
         "browser.zoomReset": browserShortcutsActive && shortcutBrowserId ? () => void handleBrowserZoom(shortcutBrowserId, "reset") : undefined,

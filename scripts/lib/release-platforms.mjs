@@ -970,6 +970,30 @@ if ($foreignWaitSeen) {
 `;
 }
 
+/**
+ * POSIX stage of the bundled Chromium engine: the pinned, ed25519-signed per-platform payload
+ * (scripts/browser-engine/stage-engine.mjs), staged for every manifest platform the run packages
+ * into `src-tauri/resources/browser-engine/payload/<platform>/`, which tauri.conf.json's bundle
+ * resources copy into the app. A stale, corrupted or wrongly signed payload fails the assemble
+ * here instead of reaching a shipped bundle.
+ */
+export function browserEnginePreludePosix() {
+  return `export FERRYX_ENGINE_STAGED=1
+for engine_platform in linux-x86_64 linux-aarch64 macos-aarch64 windows-x86_64; do
+  bun "$source_dir/scripts/browser-engine/stage-engine.mjs" --target "$engine_platform"
+done
+`;
+}
+
+/** PowerShell half of [`browserEnginePreludePosix`], for the Windows build host. */
+export function browserEnginePreludePowerShell() {
+  return `$env:FERRYX_ENGINE_STAGED = '1'
+foreach ($enginePlatform in @('linux-x86_64', 'linux-aarch64', 'macos-aarch64', 'windows-x86_64')) {
+  bun (Join-Path $sourceDir 'scripts/browser-engine/stage-engine.mjs') --target $enginePlatform; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+`;
+}
+
 export function createLinuxBuildScript({ workspaceDir, plan, hostConfig, env = process.env }) {
   const signingKey = process.env.TAURI_SIGNING_PRIVATE_KEY;
   const signingPassword = process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD;
@@ -990,6 +1014,7 @@ export function createLinuxBuildScript({ workspaceDir, plan, hostConfig, env = p
     capSeconds: waitSeconds,
   });
   const foreignWait = foreignBuildWaitPosix({ capSeconds: waitSeconds });
+  const enginePrelude = browserEnginePreludePosix();
   const tauriBuild = `bun tauri build --bundles appimage,deb -c "$ffmpeg_overlay"`;
   const ffmpegBundleCheck = `deb_listing="$(dpkg-deb -c "${"${debs[0]}"}")"
 grep 'usr/lib/Ferryx/ffmpeg/libavcodec\\.so\\.' <<<"$deb_listing" >/dev/null
@@ -1026,7 +1051,7 @@ mkdir -p "$source_dir/src-tauri/vendor"
 cp -R "$ghostty_dir" "$source_dir/src-tauri/vendor/ghostty"
 node "$source_dir/scripts/sync-version.mjs" --tag ${quoteSh(plan.tag)}
 bun install --cwd "$source_dir/ui" --frozen-lockfile
-${targetLock}${foreignWait}${ffmpegPrelude}mkdir "$out_dir"
+${targetLock}${foreignWait}${ffmpegPrelude}${enginePrelude}mkdir "$out_dir"
 ${targetDirCode}
 export SOURCE_DATE_EPOCH=${quoteSh(String(plan.sourceDateEpoch))}
 export NO_STRIP=true
@@ -1198,6 +1223,7 @@ export function createWindowsBuildScript({ workspaceDir, plan, hostConfig, signi
   const ffmpegCache = hostConfig.root
     ? `Join-Path ${quotePowerShell(hostConfig.root)} 'ffmpeg-cache'`
     : `Join-Path $workspace 'ffmpeg-cache'`;
+  const enginePrelude = browserEnginePreludePowerShell();
   const ffmpegPrelude = `$msysRoot = if ($env:FERRYX_MSYS2_ROOT) { $env:FERRYX_MSYS2_ROOT } else { 'C:\\msys64' }
 $msysBash = Join-Path $msysRoot 'usr\\bin\\bash.exe'
 if (-not (Test-Path -LiteralPath $msysBash)) { throw "MSYS2 bash not found at $msysBash (set FERRYX_MSYS2_ROOT); required to build FFmpeg" }
@@ -1324,7 +1350,7 @@ Copy-Item -LiteralPath $ghosttyDir -Destination (Join-Path $sourceDir 'src-tauri
 node (Join-Path $sourceDir 'scripts/sync-version.mjs') --tag ${quotePowerShell(plan.tag)}; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 bun install --cwd (Join-Path $sourceDir 'ui') --frozen-lockfile; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 bun (Join-Path $sourceDir 'scripts/fetch-mhc.mjs') --target x86_64-pc-windows-msvc --prune; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-${targetLock}${foreignWait}${ffmpegPrelude}New-Item -ItemType Directory -Path $outDir | Out-Null
+${enginePrelude}${targetLock}${foreignWait}${ffmpegPrelude}New-Item -ItemType Directory -Path $outDir | Out-Null
 ${targetDirCode}
 $env:SOURCE_DATE_EPOCH = ${quotePowerShell(String(plan.sourceDateEpoch))}
 Push-Location $sourceDir
@@ -2105,6 +2131,9 @@ export function importMacosPrebuilt({ prebuiltDir, plan, isolatedSource, aarch64
 export function createMacosRemoteBuildScript({ remoteDir, plan, hostConfig, env = process.env }) {
   const pathPrefix = hostConfig.path ? `export PATH=${quoteSh(hostConfig.path)}:$PATH\n` : "";
   const waitSeconds = foreignBuildWaitMinutes(env) * 60;
+  // The engine payload is staged inside release-macos-prebuilt.sh (it exports
+  // FERRYX_ENGINE_STAGED=1), so the tauri beforeBuild hook of the inner `tauri build` does not
+  // re-stage the same payload.
   // Taken here, before the foreign-build wait, and handed to release-macos-prebuilt.sh, which
   // recognizes its parent's lock: the target stays this release's until the archive is packed.
   const targetLock = cargoTargetLockPosix({

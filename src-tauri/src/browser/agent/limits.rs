@@ -21,6 +21,10 @@ pub enum AutomationLimit {
     SystemWebview,
     /// The frame went away (navigated or detached) between the observe and this request.
     FrameGone,
+    /// The act needs the tab visible (a trusted click is hit-tested where it lands), and the
+    /// tab is hidden. Acts that commit on a hidden tab (CDP `Input.*`, keys, text insertion)
+    /// never see this reason; it exists only where the act provably cannot commit.
+    TabHidden,
 }
 
 impl AutomationLimit {
@@ -31,6 +35,7 @@ impl AutomationLimit {
             Self::EngineUpdateRequired => "engine_update_required",
             Self::SystemWebview => "system_webview",
             Self::FrameGone => "frame_gone",
+            Self::TabHidden => "tab_hidden",
         }
     }
 
@@ -47,6 +52,7 @@ impl AutomationLimit {
                 "this tool needs a Chromium engine tab; the system webview has no equivalent"
             }
             Self::FrameGone => "the frame was navigated or removed since the observe; observe again",
+            Self::TabHidden => "the tab is hidden; show it before a trusted click",
         }
     }
 
@@ -58,9 +64,25 @@ impl AutomationLimit {
             Self::EngineUpdateRequired,
             Self::SystemWebview,
             Self::FrameGone,
+            Self::TabHidden,
         ]
         .into_iter()
         .find(|limit| limit.as_token() == token)
+    }
+
+    /// The limit an `UNSUPPORTED` answer names in its `details.reason`; any other detail (a
+    /// free-text reason, an unknown token) is `None`, never a guess.
+    pub fn from_details(details: Option<&serde_json::Value>) -> Option<Self> {
+        details?.get("reason")?.as_str().and_then(Self::from_token)
+    }
+
+    /// `message` with the typed limit of `details` appended, so a surface that prints one line
+    /// of text (the CLI, an MCP text block) still names the token a caller matches on.
+    pub fn annotate(message: String, details: Option<&serde_json::Value>) -> String {
+        match Self::from_details(details) {
+            Some(limit) => format!("{message} (reason: {})", limit.as_token()),
+            None => message,
+        }
     }
 }
 
@@ -96,6 +118,7 @@ mod tests {
             AutomationLimit::EngineUpdateRequired,
             AutomationLimit::SystemWebview,
             AutomationLimit::FrameGone,
+            AutomationLimit::TabHidden,
         ] {
             assert_eq!(AutomationLimit::from_token(limit.as_token()), Some(limit));
             let json = serde_json::to_value(limit).unwrap();
@@ -107,5 +130,26 @@ mod tests {
         }
         assert_eq!(AutomationLimit::from_token("frame"), None);
         assert!(serde_json::from_str::<AutomationLimit>("\"nope\"").is_err());
+    }
+
+    #[test]
+    fn annotate_names_only_a_typed_limit() {
+        let typed = serde_json::json!({ "reason": "engine_update_required" });
+        assert_eq!(
+            AutomationLimit::annotate("Unsupported: old".into(), Some(&typed)),
+            "Unsupported: old (reason: engine_update_required)"
+        );
+        // A free-text or unknown reason, or no details, leaves the message as it is.
+        for details in [
+            Some(serde_json::json!({ "reason": "the daemon is busy" })),
+            Some(serde_json::json!({ "type": "confirm" })),
+            None,
+        ] {
+            assert_eq!(
+                AutomationLimit::annotate("m".into(), details.as_ref()),
+                "m",
+                "{details:?}"
+            );
+        }
     }
 }

@@ -68,6 +68,10 @@ keystore.properties
 /src-tauri/resources/ffmpeg/.staging-*
 /src-tauri/resources/ffmpeg/payload/
 
+# Bundled Chromium engine, staged by scripts/browser-engine/stage-engine.mjs from the pinned,
+# ed25519-signed release (never committed)
+/src-tauri/resources/browser-engine/
+
 # Local notarization scratch (build-notarized-local.mjs)
 .notary-run/
 
