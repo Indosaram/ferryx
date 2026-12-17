@@ -1320,11 +1320,24 @@ pub async fn run_native_job(
         None
     };
     // A run-now or remediation rerun that succeeded and delivered settles the job like a
-    // scheduled clean run does.
+    // scheduled clean run does, including the failure streak and last error the owner brief
+    // reads (2026-12-17: a job fixed by a run-now kept reporting "5 consecutive failures").
     if status == "succeeded"
         && last_delivery_error.is_none()
         && expected_output_miss(&payload, output.as_deref().unwrap_or("")).is_none()
     {
+        sqlx::query(
+            "UPDATE scheduled_jobs SET consecutive_failures = 0,
+                    payload_json = json_set(payload_json, '$.last_status', 'succeeded',
+                                            '$.last_error', json('null'),
+                                            '$.last_delivery_error', json('null')),
+                    updated_at = ?
+              WHERE id = ?",
+        )
+        .bind(now_rfc3339())
+        .bind(job_id)
+        .execute(pool)
+        .await?;
         resolve_after_success(pool, job_id, &now_rfc3339(), Some(run_id.as_str())).await?;
     }
     Ok(RunReceipt {
@@ -5189,6 +5202,26 @@ mod tests {
             vec![
                 (cron_owner_item_id("job"), "done".to_owned()),
                 (cron_owner_item_id("other"), "open".to_owned()),
+            ]
+        );
+        let streaks: Vec<(String, i64, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT id, consecutive_failures, json_extract(payload_json, '$.last_status'),
+                    json_extract(payload_json, '$.last_error')
+               FROM scheduled_jobs ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            streaks,
+            vec![
+                ("job".to_owned(), 0, Some("succeeded".to_owned()), None),
+                (
+                    "other".to_owned(),
+                    1,
+                    Some("failed".to_owned()),
+                    Some("boom".to_owned())
+                ),
             ]
         );
     }
