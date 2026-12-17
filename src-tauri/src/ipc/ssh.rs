@@ -1427,6 +1427,9 @@ pub(crate) fn node_install_stdin(install_key: &str) -> Result<Vec<u8>, IpcError>
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NodeInstallMode<'a> {
     /// Run `ferryx-cli up` with the install key read from the ssh stdin (account enrollment).
+    // Account enrollment is only reachable from the desktop command; headless builds keep the
+    // variant so the shared command builder stays total.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     Account,
     /// Install exactly `version` into `~/.ferryx/bin` and stop: no account, no key. The SSH
     /// login is the credential, and the caller starts the daemon with `service install`.
