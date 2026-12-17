@@ -59,6 +59,10 @@ const ACTIVE_POINTER: &str = "active";
 const PREVIOUS_POINTER: &str = "previous";
 /// Written last into an unpacked engine dir; a dir without it is damaged and unpacked again.
 const COMPLETE_MARKER: &str = ".ferryx-complete";
+/// Written beside (not inside) the engine root when the user removes the engine, so the removal
+/// survives a restart: while it exists a run does not reinstall the bundled engine on its own
+/// ([`auto_install_bundled`]). Any install clears it.
+const REMOVED_MARKER: &str = "browser-engine-removed";
 
 /// How long the engine download waits to connect.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -593,6 +597,10 @@ pub fn install_archive(
         result?;
     }
     activate(data_dir, &name)?;
+    match std::fs::remove_file(data_dir.join(REMOVED_MARKER)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
     Ok(target)
 }
 
@@ -673,6 +681,23 @@ pub fn install_bundled(
     Ok(Some(dir))
 }
 
+/// A bundled-engine install: [`install_bundled`] or a run's own [`auto_install_bundled`].
+pub type BundledInstall = fn(&Path, &Path, &str) -> Result<Option<PathBuf>, InstallError>;
+
+/// The bundled install a run makes on its own (its first tab or status read): skipped while the
+/// user's removal stands, so only an explicit install (Settings' Restore or update) brings the
+/// engine back. A fresh install has no marker and installs as [`install_bundled`] does.
+pub fn auto_install_bundled(
+    data_dir: &Path,
+    resource_dir: &Path,
+    executable: &str,
+) -> Result<Option<PathBuf>, InstallError> {
+    if data_dir.join(REMOVED_MARKER).exists() {
+        return Ok(None);
+    }
+    install_bundled(data_dir, resource_dir, executable)
+}
+
 /// Points `active` at `name`, keeps the engine it replaces as `previous`, removes the rest.
 fn activate(data_dir: &Path, name: &str) -> Result<(), InstallError> {
     let root = engine_root(data_dir);
@@ -735,12 +760,15 @@ pub fn rollback(data_dir: &Path, executable: &str) -> Result<EngineStatus, Insta
     Ok(status(data_dir, executable))
 }
 
-/// Removes every installed engine and the pointers.
+/// Removes every installed engine and the pointers (the user's Remove), and records the removal
+/// so later runs do not reinstall the bundled engine on their own.
 pub fn remove_all(data_dir: &Path) -> Result<(), InstallError> {
     let root = engine_root(data_dir);
     if root.exists() {
         std::fs::remove_dir_all(&root)?;
     }
+    std::fs::create_dir_all(data_dir)?;
+    std::fs::write(data_dir.join(REMOVED_MARKER), b"")?;
     Ok(())
 }
 
@@ -2129,6 +2157,51 @@ mod tests {
             install_bundled(data.path(), resources.path(), "engine.exe"),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn a_removed_engine_stays_removed_until_an_explicit_install() {
+        // Given: a fresh install (no engine, no marker) and a build carrying the bundled engine.
+        let data = tempfile::tempdir().expect("tempdir");
+        let (_root, resources) = bundle_root(&zip_of(&[("engine.exe", b"bin")]));
+        let first = auto_install_bundled(data.path(), &resources, "engine.exe")
+            .expect("first run")
+            .expect("first run installs the bundled engine");
+        assert_eq!(active_dir(data.path()), Some(first));
+
+        // When the user removes it, the next run's auto-install leaves it removed.
+        remove_all(data.path()).expect("remove");
+        assert!(data.path().join(REMOVED_MARKER).is_file());
+        assert_eq!(
+            auto_install_bundled(data.path(), &resources, "engine.exe"),
+            Ok(None)
+        );
+        assert_eq!(active_dir(data.path()), None);
+
+        // Restore (the explicit bundled install) brings it back and clears the marker.
+        let restored = install_bundled(data.path(), &resources, "engine.exe")
+            .expect("restore")
+            .expect("restored");
+        assert_eq!(active_dir(data.path()), Some(restored));
+        assert!(!data.path().join(REMOVED_MARKER).exists());
+
+        // With the marker cleared, auto-install resumes: an engine lost some other way (not the
+        // user's Remove) is reinstalled by the next run.
+        std::fs::remove_dir_all(engine_root(data.path())).expect("engine lost");
+        assert!(auto_install_bundled(data.path(), &resources, "engine.exe")
+            .expect("auto")
+            .is_some());
+    }
+
+    #[test]
+    fn any_install_clears_the_removed_marker() {
+        // Given: the user removed the engine.
+        let data = tempfile::tempdir().expect("tempdir");
+        remove_all(data.path()).expect("remove");
+        // When: an explicit install (the on-demand path shares `install_archive`) succeeds.
+        unpack(&zip_of(&[("engine.exe", b"bin")]), data.path(), "engine.exe").expect("install");
+        // Then: the next run's auto-install is no longer held back.
+        assert!(!data.path().join(REMOVED_MARKER).exists());
     }
 
     #[test]

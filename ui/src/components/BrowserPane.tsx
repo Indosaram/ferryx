@@ -5,7 +5,7 @@ import { dragDropPositionToLogical } from "./NativeTerminalPane";
 import { isMacHost } from "../lib/platform";
 import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { save } from "@tauri-apps/plugin-dialog";
-import { ArrowLeft, ArrowRight, ChevronDown, ChevronUp, CircleAlert, Download, ExternalLink, RefreshCw, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, BookOpen, ChevronDown, ChevronUp, CircleAlert, Download, ExternalLink, RefreshCw, X } from "lucide-react";
 import { BrowserOffscreenInput } from "./browser/BrowserOffscreenInput";
 import { BrowserReaderView } from "./browser/BrowserReaderView";
 import { setBrowserReaderOpen, toggleBrowserReader, useBrowserReaderOpen } from "../lib/browserReader";
@@ -990,6 +990,14 @@ export function BrowserPane({
             onNavigate={onNavigate}
             designFeedbackTargets={designFeedbackTargets}
             openTabs={openTabs}
+            extraItems={[{
+              id: "reader-view",
+              label: "Reader view",
+              icon: BookOpen,
+              shortcut: "browser.readerMode",
+              pressed: readerOpen,
+              onSelect: () => toggleBrowserReader(tab.browserId),
+            }]}
             onFailure={(failure) => setPaneAlert((current) => {
               if (failure) return { action: failure.action, code: parseErrorCode(failure.error) };
               return current?.action.startsWith("Element pick") ? null : current;
