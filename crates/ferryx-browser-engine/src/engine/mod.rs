@@ -1166,6 +1166,11 @@ wrap_task! {
     }
 }
 
+/// The Chromium switch that keys macOS cookie and password encryption to a fixed password
+/// instead of the login keychain (see `on_before_command_line_processing`).
+#[cfg(target_os = "macos")]
+const MAC_MOCK_KEYCHAIN_SWITCH: &str = "use-mock-keychain";
+
 /// Switches the browser process gets. `no-startup-window` is left out when remote debugging is
 /// on (a debug build's FERRYX_ENGINE_EXTRA_ARGS): together they make Chrome hold a keep-alive
 /// that only a DevTools `Browser.close` releases, and CEF's quit waits for every keep-alive, so
@@ -1205,6 +1210,17 @@ wrap_app! {
                 for switch in browser_switches(remote_debugging) {
                     command_line.append_switch(Some(&CefString::from(*switch)));
                 }
+                // macOS: Chromium keys its cookie and password encryption to a login-keychain
+                // item ("Chromium Safe Storage"). The engine is a helper Ferryx re-signs with
+                // every build, so macOS asks for the keychain password on every engine start,
+                // and a denied or dismissed prompt leaves Chromium without encryption: it then
+                // writes no cookie to disk at all, so no login survives a restart (T18: the
+                // "qa" profile's Cookies table stayed empty). The mock keychain gives every
+                // start the same fixed key with no keychain access, the way Chromium's
+                // `basic` password store does on Linux; the profile directory's own file
+                // permissions protect the data.
+                #[cfg(target_os = "macos")]
+                command_line.append_switch(Some(&CefString::from(MAC_MOCK_KEYCHAIN_SWITCH)));
                 // Linux: the pane windows are reparented into Ferryx's X window, so Chromium
                 // must use X11 (XWayland in a Wayland session), never its Wayland backend.
                 #[cfg(target_os = "linux")]
