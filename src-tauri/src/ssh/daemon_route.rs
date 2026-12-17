@@ -26,13 +26,12 @@ use crate::ssh::runtime::RemoteExecutor;
 use crate::ssh::SshHost;
 
 /// The target has no `ferryx-cli` this desktop can drive (todo 5 installs one).
-// Only the desktop's Tailscale sync calls this; headless builds keep the constant for tests.
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+#[cfg(any(feature = "desktop", test))]
 pub(crate) const SSH_DAEMON_NOT_INSTALLED: &str = "SSH_DAEMON_NOT_INSTALLED";
 /// The target's `ferryx-cli` predates the identity fields and must be upgraded (todo 5).
 pub(crate) const SSH_DAEMON_UPGRADE_REQUIRED: &str = "SSH_DAEMON_UPGRADE_REQUIRED";
 
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+#[cfg(any(feature = "desktop", test))]
 pub(crate) fn not_installed_error(host_id: &str) -> IpcError {
     IpcError::new(
         IpcErrorCode::Custom(SSH_DAEMON_NOT_INSTALLED.into()),
@@ -41,7 +40,7 @@ pub(crate) fn not_installed_error(host_id: &str) -> IpcError {
     .with_details(serde_json::json!({ "hostId": host_id }))
 }
 
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+#[cfg(any(feature = "desktop", test))]
 pub(crate) fn upgrade_required_error(host_id: &str, version: Option<&str>) -> IpcError {
     IpcError::new(
         IpcErrorCode::Custom(SSH_DAEMON_UPGRADE_REQUIRED.into()),
@@ -59,7 +58,7 @@ pub(crate) fn is_daemon_absent(error: &IpcError) -> bool {
 }
 
 /// `Ok` when the probe found an attach-capable daemon; the typed todo 5 refusals otherwise.
-#[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+#[cfg(any(feature = "desktop", test))]
 pub(crate) fn require_daemon(host_id: &str, probe: DaemonProbe) -> Result<(), IpcError> {
     match probe {
         DaemonProbe::Daemon { .. } => Ok(()),

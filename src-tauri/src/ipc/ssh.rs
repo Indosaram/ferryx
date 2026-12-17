@@ -1427,9 +1427,7 @@ pub(crate) fn node_install_stdin(install_key: &str) -> Result<Vec<u8>, IpcError>
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NodeInstallMode<'a> {
     /// Run `ferryx-cli up` with the install key read from the ssh stdin (account enrollment).
-    // Account enrollment is only reachable from the desktop command; headless builds keep the
-    // variant so the shared command builder stays total.
-    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    #[cfg(any(feature = "desktop", test))]
     Account,
     /// Install exactly `version` into `~/.ferryx/bin` and stop: no account, no key. The SSH
     /// login is the credential, and the caller starts the daemon with `service install`.
@@ -1455,6 +1453,7 @@ pub(crate) fn node_install_command(
             let quote = crate::ssh::direct::quote_posix;
             let script_url = quote(&format!("{origin}/install.sh"));
             let run = match mode {
+                #[cfg(any(feature = "desktop", test))]
                 NodeInstallMode::Account => format!(
                     "FERRYX_ORIGIN={} sh \"$tmp\" --key-stdin --json",
                     quote(origin)
@@ -1479,6 +1478,7 @@ pub(crate) fn node_install_command(
             let quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
             let script_url = quote(&format!("{origin}/install.ps1"));
             let (env, args) = match mode {
+                #[cfg(any(feature = "desktop", test))]
                 NodeInstallMode::Account => (String::new(), "-KeyStdin -Json"),
                 NodeInstallMode::DaemonOnly { version } => (
                     format!(
@@ -1692,6 +1692,7 @@ pub async fn cmd_ssh_sync_tailscale<R: Runtime>(
     }
 }
 
+#[cfg(feature = "desktop")]
 async fn sync_tailscale_peers(
     path: PathBuf,
     status: crate::remote::discovery::tailscale::TailscaleSshStatus,
@@ -1856,6 +1857,7 @@ fn system_ssh_config_for_sync() -> Option<Vec<SshHost>> {
     ))
 }
 
+#[cfg(feature = "desktop")]
 async fn sync_tailscale_target(
     host: SshHost,
     os: Option<String>,
