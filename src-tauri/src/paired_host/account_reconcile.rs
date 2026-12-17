@@ -442,10 +442,7 @@ impl PairedHostService {
             // Absent (revoked) or taken over at a higher epoch: rejoin without a key.
             _ => crate::account::enroll_client::DeviceKeyPolicy::Omit,
         };
-        match self
-            .reenroll_after_loss(credential, policy)
-            .await
-        {
+        match self.reenroll_after_loss(credential, policy).await {
             Ok(()) => {}
             Err((code, status)) => {
                 if enroll_code_class(&code, status) == Class::Terminal {
@@ -476,10 +473,7 @@ impl PairedHostService {
             let handle = tokio::runtime::Handle::current();
             Ok(handle
                 .block_on(crate::account::enroll_client::enroll_machine_named(
-                    &origin,
-                    &code,
-                    None,
-                    policy,
+                    &origin, &code, None, policy,
                 ))
                 .map(|_| ())
                 .map_err(|error| (error.code, error.status)))
@@ -688,10 +682,7 @@ impl PairedHostService {
             .ok_or_else(|| "BAD_RESPONSE".to_owned())
     }
 
-    async fn account_machines(
-        &self,
-        credential: &Credential,
-    ) -> Result<MachineList, String> {
+    async fn account_machines(&self, credential: &Credential) -> Result<MachineList, String> {
         let response = self
             .http
             .get(format!("{}/api/account/v1/machines", credential.origin))
@@ -999,11 +990,7 @@ mod tests {
             .expect("attach");
     }
 
-    async fn pair_attached(
-        service: &PairedHostService,
-        origin: &str,
-        machine_id: &str,
-    ) -> String {
+    async fn pair_attached(service: &PairedHostService, origin: &str, machine_id: &str) -> String {
         let host = service
             .pair(pairing(origin, machine_id))
             .await
@@ -1131,19 +1118,20 @@ mod tests {
     #[test]
     fn the_self_heal_policy_follows_the_listed_record() {
         use crate::account::enroll_client::DeviceKeyPolicy;
-        let policy = |listed: &[AccountMachine], record: &crate::account::enroll_client::AccountEnrollmentRecord| {
-            match listed
-                .iter()
-                .find(|machine| machine.machine_record_id.as_deref() == Some(record.machine_record_id.as_str()))
-            {
-                Some(machine)
-                    if machine.epoch().as_deref() == Some(record.enrollment_epoch.as_str()) =>
-                {
-                    DeviceKeyPolicy::Compute
+        let policy =
+            |listed: &[AccountMachine],
+             record: &crate::account::enroll_client::AccountEnrollmentRecord| {
+                match listed.iter().find(|machine| {
+                    machine.machine_record_id.as_deref() == Some(record.machine_record_id.as_str())
+                }) {
+                    Some(machine)
+                        if machine.epoch().as_deref() == Some(record.enrollment_epoch.as_str()) =>
+                    {
+                        DeviceKeyPolicy::Compute
+                    }
+                    _ => DeviceKeyPolicy::Omit,
                 }
-                _ => DeviceKeyPolicy::Omit,
-            }
-        };
+            };
         let local = crate::account::enroll_client::AccountEnrollmentRecord {
             account_id: "account".into(),
             machine_record_id: "record-1".into(),
