@@ -277,7 +277,7 @@ import { accountSidebarCacheIsSource } from "./lib/accountSidebarSync";
 import { isAccountPlaceholderWorkspaceId, releaseEffectiveProjects, setEffectiveProjects } from "./lib/effectiveProjects";
 import { getStoredAccount } from "./remote/accountSession";
 import { scheduleAgentAutoResume, startAgentAutoResumeWatcher } from "./lib/agentAutoResume";
-import { isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON, setSessionRebindHandler, setSessionSleeping } from "./lib/sessionLifecycle";
+import { chatBindingNotice, chatBindingOf, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON, setSessionRebindHandler, setSessionSleeping } from "./lib/sessionLifecycle";
 import { flashPane } from "./lib/paneFlash";
 import { findSessionByBackendId, localBackendSessionId } from "./components/supervisorPanel/findSession";
 import { extractNormalizedProviderSession, getAgentReconnectAffordance, getContinuationAffordance, getInPlaceRestartStartup, isExitedContinuationSource } from "./lib/agentResumeAffordance";
@@ -627,7 +627,11 @@ function hostIdForProject(project: RegisteredProject | undefined): string {
       : LOCAL_HOST_ID;
 }
 
-/** The name a remote project's machine goes by: its SSH host label or the paired host's display name. */
+/**
+ * The name a remote project's machine goes by: its SSH host label or the paired host's display name.
+ * A paired host with no label is named by its host id, the same fallback the daemon's forward lanes
+ * put in a refusal's `details.hostLabel`, so a pane's notice and its refusal banner name one host.
+ */
 function projectHostLabel(project: RegisteredProject): string | undefined {
   const target = project.target;
   if (target?.kind === "ssh") {
@@ -635,7 +639,9 @@ function projectHostLabel(project: RegisteredProject): string | undefined {
       ? getCachedSshHosts()?.find((h) => h.id === target.hostId)?.label ?? target.hostId
       : target.hostId;
   }
-  if (target?.kind === "pairedDaemon") return remoteHostStore.getState().hosts[target.hostId]?.displayName ?? "Remote";
+  if (target?.kind === "pairedDaemon") {
+    return remoteHostStore.getState().hosts[target.hostId]?.displayName?.trim() || target.hostId;
+  }
   return undefined;
 }
 
@@ -7434,22 +7440,13 @@ function WorkspaceApp({
         return;
       }
       if (tab && leafId && !activeRemoteHost && isRemoteProject(activeProject)) {
-        // Same split as the pane's own notice: a pane not bound yet (spawning or standby) is still
-        // connecting; only one bound some other way (the old SSH helper) has to be reopened.
+        // The pane's own notice, from the same classification (`chatBindingOf`).
         const sessionId = layout?.sessionIdsByLeafId?.[leafId];
-        const session = sessionId ? state.sessions[sessionId] : undefined;
-        const backendSessionId = session?.backendSessionId ?? null;
-        const connecting = backendSessionId === null || isStandbyBackendSessionId(backendSessionId);
-        // The pane's own notice (TerminalSplitView chatSpawnFailed): an explicit spawn rejection
-        // leaves the pane exited with no backend, and a failed reconnect says so.
-        const spawnFailed = connecting && (session?.reconnectLifecycle === "failed" ||
-          session?.lifecycle === "failed" || (backendSessionId === null && session?.lifecycle === "exited"));
-        toast.info(spawnFailed
-          ? `Could not connect chat to ${activeProjectHostLabel}.`
-          : connecting
-            ? `Connecting chat to ${activeProjectHostLabel}...`
-            : `Chat needs Ferryx's daemon on ${activeProjectHostLabel}. Reopen this pane to use chat.`);
-        return;
+        const binding = chatBindingOf(true, sessionId ? state.sessions[sessionId] : undefined);
+        if (binding !== "capable") {
+          toast.info(chatBindingNotice(binding, activeProjectHostLabel ?? "the remote machine"));
+          return;
+        }
       }
       toast.info("Chat view is unavailable for this pane. Open a project first.");
       return;

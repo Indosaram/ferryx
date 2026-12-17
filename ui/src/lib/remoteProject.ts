@@ -49,12 +49,20 @@ export function isRemoteProject(project: ProjectTargetShape): boolean {
 }
 
 /**
+ * Whether this computer's daemon proxies the pane for the machine that owns it (a `daemon-session:`
+ * backend id): the UI mirror of `paired_runtime::Runtime::owns`. The daemon forwards such a pane's
+ * chat, files and structured chat to its owner.
+ */
+export function isPairedProxySessionId(backendSessionId: string | null | undefined): boolean {
+  return backendSessionId?.startsWith("daemon-session:") === true;
+}
+
+/**
  * The per-pane chat rule. A pane in a local project always serves chat. A pane in a remote project
- * serves it only when this computer's daemon proxies it (`daemon-session:`), the UI mirror of
- * `paired_runtime::Runtime::owns`: the daemon forwards that pane's chat to the machine that owns it.
+ * serves it only when this computer's daemon proxies it to the machine that owns it.
  */
 export function isChatCapableBinding(remoteProject: boolean, backendSessionId: string | null | undefined): boolean {
-  return !remoteProject || backendSessionId?.startsWith("daemon-session:") === true;
+  return !remoteProject || isPairedProxySessionId(backendSessionId);
 }
 
 export function isChatCapablePane(project: ProjectTargetShape, backendSessionId: string | null | undefined): boolean {

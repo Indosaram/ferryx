@@ -105,6 +105,11 @@ export interface DesktopChatLane {
    * daemon's `details.cause`. Cleared by the next read that succeeds.
    */
   readonly hostRefusal: ChatHostRefusal | null;
+  /**
+   * Whether a history page has ever been read for this pane's target. Until one has, the lane has
+   * no transcript to show, so a pane refused on first open shows the refusal alone.
+   */
+  readonly historyLoaded: boolean;
   /** Drops the named refusal (and a file error that carried one) and reads again at once. */
   readonly retryHost: () => Promise<void>;
   readonly composerPlaceholder: string | undefined;
@@ -829,6 +834,7 @@ export function useDesktopChat({
           : null,
     composerWarningAction: unknownHeld && !exited ? { label: "Allow sending again", onAction: releaseUnknown } : null,
     hostRefusal: live.hostRefusal ?? chatHostRefusalOf(live.attachError),
+    historyLoaded: live.page !== null,
     retryHost,
     composerPlaceholder: prompt !== null ? referenceAnswerHint(prompt) : undefined,
     draft,

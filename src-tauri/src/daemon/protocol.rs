@@ -79,6 +79,12 @@ pub const AGENT_PROMPT_CAPABILITY: &str = "agentPromptV1";
 /// all. The caller therefore negotiates this name on the very connection that would carry the
 /// request, instead of inferring support from the older name.
 pub const AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY: &str = "agentPromptResolveAmbiguousV1";
+/// Advertised in `GetCapabilities` by a daemon that serves `ReferenceChatFile` and
+/// `StructuredChatForward`, the requests that forward a pane's chat to the paired host owning it.
+///
+/// A daemon older than the GUI cannot decode either request and answers it with a code-less
+/// `Malformed request`, so the GUI negotiates this name first and never sends one to it.
+pub const PANE_CHAT_FORWARD_CAPABILITY: &str = "paneChatForwardV1";
 /// Advertised in `GetCapabilities` by a daemon that spawns `TerminalStartup::AgentLaunch`.
 pub const AGENT_LAUNCH_CAPABILITY: &str = "agentLaunchV1";
 /// Advertised in `GetCapabilities` by a daemon that spawns `TerminalStartup::SetupCommand`.
@@ -2339,7 +2345,7 @@ pub enum DaemonRequest {
     #[serde(rename_all = "camelCase")]
     StructuredChatForward {
         route: StructuredChatRoute,
-        request: crate::ipc::structured_chat::StructuredChatRequest,
+        request: crate::structured_chat::StructuredChatRequest,
     },
     /// The agent guard rules in effect. Gated by [`AGENT_GUARD_V1`].
     #[serde(rename_all = "camelCase")]
@@ -5312,13 +5318,13 @@ mod tests {
 
     #[test]
     fn a_structured_chat_forward_request_and_reply_round_trip_on_the_daemon_wire() {
-        let open: crate::ipc::structured_chat::StructuredChatRequest =
+        let open: crate::structured_chat::StructuredChatRequest =
             serde_json::from_value(serde_json::json!({
                 "op": "openForPane",
                 "body": { "provider": "codex" },
             }))
             .unwrap();
-        let turn: crate::ipc::structured_chat::StructuredChatRequest =
+        let turn: crate::structured_chat::StructuredChatRequest =
             serde_json::from_value(serde_json::json!({
                 "op": "turn",
                 "sessionId": "sc-1",

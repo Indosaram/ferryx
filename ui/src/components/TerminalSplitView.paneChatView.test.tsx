@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { chatBindingNotice } from "../lib/sessionLifecycle";
 import type { LayoutState, TerminalSession } from "../lib/types";
 import { normalizeLayout } from "../state/layout";
 import type { PaneView } from "../state/paneTree";
@@ -180,9 +181,9 @@ describe("TerminalSplitView remote pane chat binding", () => {
   });
 
   it.each([
-    ["a paired project's non-proxy pane", pairedWorkspace, "backend-1"],
-    ["an SSH project's helper-style pane", "ssh:remote", "ssh-legacy-1"],
-  ])("keeps %s on its terminal with the reopen notice", (_label, workspaceId, backendSessionId) => {
+    ["a paired project's non-proxy pane", pairedWorkspace, "backend-1", "legacy"],
+    ["an SSH project's helper-style pane", "ssh:remote", "ssh-legacy-1", "sshHelper"],
+  ])("keeps %s on its terminal with its notice", (_label, workspaceId, backendSessionId, binding) => {
     const onSetPaneView = vi.fn();
     const sessions = { "session-1": pairedSession({ workspaceId, backendSessionId }) };
     const { rerender } = render(<TerminalSplitView layout={layout()} sessions={sessions} onSetPaneView={onSetPaneView} {...remote} />);
@@ -194,8 +195,14 @@ describe("TerminalSplitView remote pane chat binding", () => {
     expect(screen.queryByTestId("pane-view-toggle")).toBeNull();
     expect(screen.getByTestId("pane-terminal-layer")).not.toHaveClass("invisible");
     expect(screen.getByTestId("terminal-pane")).toHaveAttribute("data-input-active", "true");
-    expect(notice()).toHaveAttribute("data-chat-binding", "legacy");
-    expect(notice()).toHaveTextContent("Chat needs Ferryx's daemon on Host A. Reopen this pane to use chat.");
+    expect(notice()).toHaveAttribute("data-chat-binding", binding);
+    if (binding === "legacy") {
+      expect(notice()).toHaveTextContent("Chat needs Ferryx's daemon on Host A. Reopen this pane to use chat.");
+    } else {
+      // Reopening an SSH helper pane opens another helper pane, so the notice never asks for it.
+      expect(notice()).toHaveTextContent(chatBindingNotice("sshHelper", "Host A"));
+      expect(notice()).not.toHaveTextContent("Reopen");
+    }
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "View terminal" }));
     expect(onSetPaneView).toHaveBeenCalledWith("tab-1", "leaf-1", "terminal");

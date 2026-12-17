@@ -162,7 +162,7 @@ pub(crate) struct ChildAppServer {
 impl ChildAppServer {
     /// Spawns the child with `cwd` as its working directory.
     pub fn spawn(argv: &[&str], cwd: &std::path::Path) -> io::Result<Self> {
-        let mut command = tokio::process::Command::new(argv[0]);
+        let mut command = super::provider_command(argv[0]);
         command
             .args(&argv[1..])
             .current_dir(cwd)
@@ -272,7 +272,7 @@ fn model_probe(cwd: &std::path::Path) -> io::Result<(tokio::process::Child, Stri
     use crate::remote::reference_chat::model_discovery::{
         codex_probe_stdin, CODEX_PROBE_ARGS, CODEX_PROBE_PROGRAM,
     };
-    let mut command = tokio::process::Command::new(CODEX_PROBE_PROGRAM);
+    let mut command = super::provider_command(CODEX_PROBE_PROGRAM);
     command
         .args(CODEX_PROBE_ARGS)
         .current_dir(cwd)

@@ -160,7 +160,7 @@ describe("desktopChatLane staged file delivery", () => {
 
   it("names the owning host when it refuses a staged file, and Retry clears that refusal", async () => {
     const { result, file, stage } = setup();
-    stage.mockRejectedValueOnce(new ReferenceFileError("HOST_UNAVAILABLE", "no route", false, {
+    stage.mockRejectedValueOnce(new ReferenceFileError("TIMEOUT", "no route", false, {
       hostId: "host-9", hostLabel: "studio", cause: "unreachable",
     }));
     await act(async () => { await result.current.attachFiles([file], 0); });

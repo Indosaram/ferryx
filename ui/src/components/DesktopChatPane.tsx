@@ -114,6 +114,10 @@ export function DesktopChatPane({
     ? lane.attachError.message
     : null;
 
+  // A host that refuses the very first read leaves nothing to chat in: the pane shows the refusal
+  // alone (with Retry / View terminal) rather than an empty transcript and a composer under it.
+  const refusedBeforeHistory = lane.hostRefusal !== null && !lane.historyLoaded;
+
   // The pane's requests resolved: the answer sets staged under it belong to a question the
   // thread has moved past, so they are pruned rather than kept for a card that will not return.
   useEffect(() => {
@@ -157,57 +161,59 @@ export function DesktopChatPane({
           onShowTerminal={onViewTerminal}
         />
       ) : null}
-      <div className="min-h-0 flex-1">
-        <MobileChatWorkspace
-          active={paneActive}
-          showAttachments={fileStaging !== undefined}
-          stagedFiles={lane.stagedFiles}
-          onAttachFiles={(files, caret) => void lane.attachFiles(files, caret)}
-          onRemoveStagedFile={(attachmentId) => void lane.removeStagedFile(attachmentId)}
-          attaching={lane.attaching}
-          attachError={attachError}
-          headerTitle={title ?? "Chat"}
-          headerSubtitle={session.cwd}
-          worktreeLabel={worktreeLabel}
-          agentType={session.agentType ?? null}
-          onOpenTerminal={onViewTerminal}
-          messages={lane.messages}
-          warnings={lane.warnings}
-          isRunning={lane.isRunning}
-          activityState={lane.isRunning && lane.prompt === null ? "thinking" : "idle"}
-          onSendMessage={lane.send}
-          voiceConversation={voiceConversation}
-          onStopExecution={() => void lane.stop()}
-          pageDisclosure={lane.pageDisclosure}
-          hasOlderPage={lane.hasOlderPage}
-          loadedOlder={lane.loadedOlder}
-          olderState={lane.olderState}
-          onLoadOlder={() => void lane.loadOlder()}
-          draft={lane.draft}
-          onDraftChange={lane.setDraft}
-          draftUnsaved={lane.draftUnsaved}
-          promptCard={promptCard}
-          composerHandleRef={composerRef}
-          composerWarning={lane.composerWarning}
-          composerWarningAction={lane.composerWarningAction}
-          composerPlaceholder={lane.composerPlaceholder}
-          composerCapabilities={derivedControls.capabilities}
-          chipSources={derivedControls.chipSources}
-          permissionControl={derivedControls.permissionControl}
-          executionModeControl={derivedControls.executionModeControl}
-          thinkingControl={derivedControls.thinkingControl}
-          onInterrupt={() => void lane.stop()}
-          sentPrompts={sentPrompts}
-          toolCallVisibility={toolCallVisibility}
-          announceLevel={announceLevel}
-          onSaveImage={onSaveImage ?? imageActions.onSaveImage}
-          onCopyImage={onCopyImage ?? imageActions.onCopyImage}
-          onOpenFile={onOpenFile}
-          onOpenExternal={onOpenExternal}
-          disabled={lane.exited || lane.target === null}
-          dictationSuspended={!visible}
-        />
-      </div>
+      {refusedBeforeHistory ? null : (
+        <div className="min-h-0 flex-1">
+          <MobileChatWorkspace
+            active={paneActive}
+            showAttachments={fileStaging !== undefined}
+            stagedFiles={lane.stagedFiles}
+            onAttachFiles={(files, caret) => void lane.attachFiles(files, caret)}
+            onRemoveStagedFile={(attachmentId) => void lane.removeStagedFile(attachmentId)}
+            attaching={lane.attaching}
+            attachError={attachError}
+            headerTitle={title ?? "Chat"}
+            headerSubtitle={session.cwd}
+            worktreeLabel={worktreeLabel}
+            agentType={session.agentType ?? null}
+            onOpenTerminal={onViewTerminal}
+            messages={lane.messages}
+            warnings={lane.warnings}
+            isRunning={lane.isRunning}
+            activityState={lane.isRunning && lane.prompt === null ? "thinking" : "idle"}
+            onSendMessage={lane.send}
+            voiceConversation={voiceConversation}
+            onStopExecution={() => void lane.stop()}
+            pageDisclosure={lane.pageDisclosure}
+            hasOlderPage={lane.hasOlderPage}
+            loadedOlder={lane.loadedOlder}
+            olderState={lane.olderState}
+            onLoadOlder={() => void lane.loadOlder()}
+            draft={lane.draft}
+            onDraftChange={lane.setDraft}
+            draftUnsaved={lane.draftUnsaved}
+            promptCard={promptCard}
+            composerHandleRef={composerRef}
+            composerWarning={lane.composerWarning}
+            composerWarningAction={lane.composerWarningAction}
+            composerPlaceholder={lane.composerPlaceholder}
+            composerCapabilities={derivedControls.capabilities}
+            chipSources={derivedControls.chipSources}
+            permissionControl={derivedControls.permissionControl}
+            executionModeControl={derivedControls.executionModeControl}
+            thinkingControl={derivedControls.thinkingControl}
+            onInterrupt={() => void lane.stop()}
+            sentPrompts={sentPrompts}
+            toolCallVisibility={toolCallVisibility}
+            announceLevel={announceLevel}
+            onSaveImage={onSaveImage ?? imageActions.onSaveImage}
+            onCopyImage={onCopyImage ?? imageActions.onCopyImage}
+            onOpenFile={onOpenFile}
+            onOpenExternal={onOpenExternal}
+            disabled={lane.exited || lane.target === null}
+            dictationSuspended={!visible}
+          />
+        </div>
+      )}
     </div>
   );
 }

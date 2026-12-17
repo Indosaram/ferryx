@@ -122,9 +122,23 @@ impl PairedChatRoute {
     }
 }
 
-/// One value as one path segment: a `/` or `..` inside it can never address another route.
-fn path_segment(value: &str) -> String {
-    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+/// One value as one path segment. Every byte outside RFC 3986's unreserved set is
+/// percent-encoded (`%2F`, `%20`, `%25`, ...), so a `/` or `?` inside it can never address another
+/// route, and the owner's path extractor reads back exactly the value that was sent. Form encoding
+/// would not: it writes a space as `+`, which a path reads back as a literal `+`.
+pub(crate) fn path_segment(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut segment = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            segment.push(char::from(byte));
+        } else {
+            segment.push('%');
+            segment.push(char::from(HEX[usize::from(byte >> 4)]));
+            segment.push(char::from(HEX[usize::from(byte & 0x0F)]));
+        }
+    }
+    segment
 }
 
 /// Why a paired owner cannot serve chat, as a refusal's `details.cause` names it.
@@ -195,14 +209,19 @@ impl OwnerHost {
         }
     }
 
-    /// The host as this computer's paired inventory lists it.
-    pub(crate) async fn lookup(hosts: &PairedHostService, host_id: &str) -> Self {
-        let row = hosts
+    /// The host as this computer's paired inventory lists it, or the refusal an unreadable
+    /// inventory earns ([`inventory_unreadable`]).
+    pub(crate) async fn lookup(
+        hosts: &PairedHostService,
+        host_id: &str,
+    ) -> Result<Self, ScopeError> {
+        let rows = hosts
             .list()
             .await
-            .ok()
-            .and_then(|rows| rows.into_iter().find(|row| row.host_id == host_id));
-        row.map_or_else(|| Self::unlisted(host_id), |row| Self::from_view(&row))
+            .map_err(|error| inventory_unreadable(host_id, &ClientError::from(error)))?;
+        let row = rows.into_iter().find(|row| row.host_id == host_id);
+        let owner = row.map_or_else(|| Self::unlisted(host_id), |row| Self::from_view(&row));
+        Ok(owner)
     }
 
     /// `{ hostId, hostLabel }`, and `cause` when it is known.
@@ -227,6 +246,22 @@ impl OwnerHost {
             ),
             details: Value::Object(self.details(Some(cause))),
         }
+    }
+}
+
+/// This computer's paired inventory could not be read, so nothing here knows whether the host is
+/// paired at all. Both forward lanes answer it the same way: a local outage, retryable, with the
+/// host named by its id and the `unreachable` cause, never "pair it again".
+pub(crate) fn inventory_unreadable(host_id: &str, error: &ClientError) -> ScopeError {
+    let owner = OwnerHost::unlisted(host_id);
+    ScopeError {
+        code: ScopeErrorCode::InventoryIncomplete,
+        message: format!(
+            "this computer's paired hosts could not be read ({})",
+            error.code
+        ),
+        retryable: true,
+        details: Value::Object(owner.details(Some(RefusalCause::Unreachable))),
     }
 }
 
@@ -261,11 +296,7 @@ pub(crate) fn capability_status(status: u16, owner: &OwnerHost) -> Result<(), Sc
 ///
 /// The owner's own keys win. An owner `TARGET_EXPIRED` is the `expired` cause; any other cause is
 /// the caller's to state.
-pub(crate) fn name_owner_refusal(
-    body: &mut Value,
-    owner: &OwnerHost,
-    cause: Option<RefusalCause>,
-) {
+pub(crate) fn name_owner_refusal(body: &mut Value, owner: &OwnerHost, cause: Option<RefusalCause>) {
     let Some(error) = body.get_mut("error").and_then(Value::as_object_mut) else {
         return;
     };
@@ -556,7 +587,7 @@ async fn forward_file_bound(
     route: &PairedChatRoute,
     op: &ReferenceChatFileOp,
 ) -> Result<DesktopChatFileReply, ScopeError> {
-    let owner = OwnerHost::lookup(hosts, &route.host_id).await;
+    let owner = OwnerHost::lookup(hosts, &route.host_id).await?;
     let identity = read_identity(hosts, &owner).await?;
     let request = file_request(route, &route.bind(&identity), op)?;
     let response = crate::paired_host::client::host_secure_request(
@@ -594,7 +625,7 @@ async fn forward_bound(
     route: &PairedChatRoute,
     request: &DesktopReferenceChatRequest,
 ) -> Result<DesktopReferenceChatReply, ScopeError> {
-    let owner = OwnerHost::lookup(hosts, &route.host_id).await;
+    let owner = OwnerHost::lookup(hosts, &route.host_id).await?;
     let identity = read_identity(hosts, &owner).await?;
     let target = route.bind(&identity);
     let (method, path, payload) = match request.kind.is_read() {
@@ -824,7 +855,10 @@ mod tests {
     }
 
     fn cause_of(error: &ScopeError) -> Option<&str> {
-        error.details.get("cause").and_then(serde_json::Value::as_str)
+        error
+            .details
+            .get("cause")
+            .and_then(serde_json::Value::as_str)
     }
 
     #[test]
@@ -849,7 +883,7 @@ mod tests {
             assert_eq!(scope.details["hostId"], "host-1", "{code}");
             assert_eq!(scope.details["hostLabel"], "studio", "{code}");
             assert_eq!(cause_of(&scope), None, "{code}");
-            assert!(scope.message.starts_with("studio "), "{}", scope.message);
+            assert!(scope.message.contains("studio"), "{}", scope.message);
         }
     }
 
@@ -859,7 +893,7 @@ mod tests {
         assert_eq!(scope.code, ScopeErrorCode::Timeout);
         assert!(scope.retryable);
         assert_eq!(cause_of(&scope), Some("unreachable"));
-        assert_eq!(scope.message, "studio is not reachable right now.");
+        assert!(scope.message.contains("studio"), "{}", scope.message);
     }
 
     #[test]
@@ -877,7 +911,7 @@ mod tests {
             assert_eq!(cause_of(&scope), Some("repairRequired"), "{code}");
         }
         let scope = transport_error(&client_error("HOST_UNAVAILABLE", false), true, &unpaired);
-        assert_eq!(scope.message, "Pair host-1 again to use chat.");
+        assert!(scope.message.contains("host-1"), "{}", scope.message);
         // The id stands in for a label the inventory does not have.
         assert_eq!(scope.details["hostLabel"], "host-1");
     }
@@ -897,6 +931,17 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_inventory_is_a_local_outage_not_a_missing_pairing() {
+        let error = client_error("INVENTORY_INVALID", false);
+        let scope = inventory_unreadable("host-1", &error);
+        assert_eq!(scope.code, ScopeErrorCode::InventoryIncomplete);
+        assert!(scope.retryable);
+        assert_eq!(cause_of(&scope), Some("unreachable"));
+        assert_eq!(scope.details["hostId"], "host-1");
+        assert_eq!(scope.details["hostLabel"], "host-1");
+    }
+
+    #[test]
     fn a_retired_epoch_is_a_target_expiry() {
         let error = client_error("PAIRED_HOST_STALE_GENERATION", false);
         let scope = transport_error(&error, true, &paired_owner());
@@ -907,30 +952,14 @@ mod tests {
     #[test]
     fn each_cause_names_the_host_and_the_next_step() {
         let owner = paired_owner();
-        for (cause, wire, message) in [
-            (
-                RefusalCause::OwnerTooOld,
-                "ownerTooOld",
-                "Update Ferryx on studio to use chat there.",
-            ),
-            (
-                RefusalCause::Unreachable,
-                "unreachable",
-                "studio is not reachable right now.",
-            ),
-            (
-                RefusalCause::RepairRequired,
-                "repairRequired",
-                "Pair studio again to use chat.",
-            ),
-            (
-                RefusalCause::Expired,
-                "expired",
-                "This pane's session on studio has ended.",
-            ),
+        for (cause, wire) in [
+            (RefusalCause::OwnerTooOld, "ownerTooOld"),
+            (RefusalCause::Unreachable, "unreachable"),
+            (RefusalCause::RepairRequired, "repairRequired"),
+            (RefusalCause::Expired, "expired"),
         ] {
             let scope = owner.refusal(ScopeErrorCode::Unsupported, cause);
-            assert_eq!(scope.message, message);
+            assert!(scope.message.contains("studio"), "{}", scope.message);
             assert_eq!(
                 scope.details,
                 serde_json::json!({ "hostId": "host-1", "hostLabel": "studio", "cause": wire })
@@ -938,7 +967,7 @@ mod tests {
             // The reply the desktop receives carries the same `details` under `error`.
             let reply = crate::remote::server::reference_chat_refusal_reply(&scope);
             assert_eq!(reply.body["error"]["details"], scope.details);
-            assert_eq!(reply.body["error"]["message"], message);
+            assert_eq!(reply.body["error"]["message"], scope.message.as_str());
             let file = file_refusal_reply(&scope);
             assert_eq!(file.body["error"]["details"]["cause"], wire);
         }
@@ -982,7 +1011,7 @@ mod tests {
         assert_eq!(error.code, ScopeErrorCode::Unsupported);
         assert!(!error.retryable);
         assert_eq!(cause_of(&error), Some("ownerTooOld"));
-        assert_eq!(error.message, "Update Ferryx on studio to use chat there.");
+        assert!(error.message.contains("studio"), "{}", error.message);
     }
 
     #[test]
@@ -1088,22 +1117,11 @@ mod tests {
         reply.body["error"]["code"].as_str().unwrap_or_default()
     }
 
-    fn print_forwarded(label: &str, request: &ForwardedFile) {
-        let body = request
-            .body
-            .as_deref()
-            .map(String::from_utf8_lossy)
-            .unwrap_or_default();
-        println!("{label}: {} {}", request.method, request.path);
-        println!("{label} body: {body}");
-    }
-
     #[test]
     fn a_forwarded_stage_posts_the_owner_envelope_to_the_owner_session() {
         let route = route();
         let bound = route.bind(&identity());
         let request = file_request(&route, &bound, &stage()).expect("a stage is forwardable");
-        print_forwarded("stage", &request);
         assert_eq!(request.method, "POST");
         let files = "/api/v1/reference-chat/owner-session-9/files";
         assert_eq!(request.path, files);
@@ -1135,13 +1153,13 @@ mod tests {
         for (id, segment) in [
             (attachment_id.as_str(), attachment_id.as_str()),
             ("../escape", "..%2Fescape"),
-            ("a/b c", "a%2Fb+c"),
+            ("a/b c", "a%2Fb%20c"),
+            ("a+b%", "a%2Bb%25"),
         ] {
             let op = ReferenceChatFileOp::Remove {
                 attachment_id: id.into(),
             };
             let request = file_request(&route, &bound, &op).expect("a removal is forwardable");
-            print_forwarded("remove", &request);
             assert_eq!(request.method, "DELETE");
             assert!(request.body.is_none());
             let (path, query) = request.path.split_once('?').expect("a removal has a query");

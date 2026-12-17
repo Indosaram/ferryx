@@ -23,16 +23,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::daemon::protocol::{DaemonResponse, StructuredChatRoute};
-use crate::ipc::structured_chat::StructuredChatRequest;
 use crate::paired_host::client::{ClientError, RequestOptions, VAULT_SYNC_REQUEST_TIMEOUT};
 use crate::paired_host::inventory::{GrantScope, HostView};
 use crate::paired_host::secure_http::HttpResponse;
 use crate::paired_host::service::PairedHostService;
 use crate::remote::reference_chat::paired_forward::{
-    capability_status, name_owner_refusal, transport_error, OwnerHost, PairedChatRoute,
-    RefusalCause,
+    capability_status, inventory_unreadable, name_owner_refusal, path_segment, transport_error,
+    OwnerHost, PairedChatRoute, RefusalCause,
 };
 use crate::scoped_contracts::{Epoch, ScopeError, ScopeErrorCode};
+use crate::structured_chat::StructuredChatRequest;
 use crate::terminal::paired_daemon::Descriptor;
 
 /// What an owner advertises when its gateway serves `open-for-pane` to a paired machine peer.
@@ -99,6 +99,14 @@ const OPS: [(&str, &str, &str); 28] = [
     ("modelPreferences", "PUT", "/{sessionId}/models/preferences"),
     ("closeSession", "DELETE", "/{sessionId}"),
 ];
+
+/// Whether `op` can change the owner's state: every op the owner mounts as anything but a GET,
+/// the open included. An op this table does not name counts as one, so a lost reply to it is
+/// never treated as a failure that is safe to send again.
+pub(crate) fn op_mutates(op: &str) -> bool {
+    let entry = OPS.iter().find(|(name, _, _)| *name == op);
+    entry.is_none_or(|(_, method, _)| *method != "GET")
+}
 
 /// The body of `POST /api/v1/structured-chat/sessions/open-for-pane`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -428,12 +436,13 @@ fn mutation_options() -> RequestOptions {
     }
 }
 
-/// One id as one path segment: never empty, never a dot segment, `/` encoded.
+/// One id as one path segment: never empty, never a dot segment, percent-encoded by the same
+/// rule the reference-chat lane uses.
 fn segment(value: &str, name: &str) -> Result<String, Refusal> {
     if value.is_empty() || value == "." || value == ".." {
         return Err(invalid(format!("`{name}` is missing or not an id")));
     }
-    Ok(url::form_urlencoded::byte_serialize(value.as_bytes()).collect())
+    Ok(path_segment(value))
 }
 
 fn optional_u64(
@@ -451,18 +460,10 @@ fn optional_u64(
 
 /// The paired host a forwarded op may reach: a machine-scoped row of this computer's inventory.
 async fn admitted_host(link: &dyn OwnerLink, host_id: &str) -> Result<HostView, Refusal> {
-    let hosts = link.hosts().await.map_err(|error| {
-        let owner = OwnerHost::unlisted(host_id);
-        scoped_refusal(ScopeError {
-            code: ScopeErrorCode::InventoryIncomplete,
-            message: format!(
-                "this computer's paired hosts could not be read ({})",
-                error.code
-            ),
-            retryable: true,
-            details: Value::Object(owner.details(Some(RefusalCause::Unreachable))),
-        })
-    })?;
+    let hosts = link
+        .hosts()
+        .await
+        .map_err(|error| scoped_refusal(inventory_unreadable(host_id, &error)))?;
     let Some(host) = hosts.into_iter().find(|host| host.host_id == host_id) else {
         // No row at all: the host has to be paired with this computer before chat can reach it.
         let owner = OwnerHost::unlisted(host_id);
