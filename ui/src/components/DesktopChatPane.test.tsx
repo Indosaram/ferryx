@@ -406,6 +406,50 @@ describe("DesktopChatPane", () => {
     expect(onViewTerminal).toHaveBeenCalledTimes(1);
   });
 
+  it("shows only the banner when the owning host is unreachable on first open", async () => {
+    const history = vi.fn<DesktopChatHandlers["history"]>()
+      .mockResolvedValueOnce({
+        ok: false,
+        code: "HOST_UNAVAILABLE",
+        message: "no route",
+        details: { hostId: "host-9", hostLabel: "studio", cause: "unreachable" },
+      })
+      .mockResolvedValue(ok(page(["FIRST_TURN"])));
+    const { onViewTerminal } = mount(session(), handlers({ history }));
+    expect(await screen.findByTestId("chat-host-refusal")).toHaveTextContent("studio is not reachable right now.");
+    // No transcript has been read, so no empty chat or composer sits under the banner.
+    expect(screen.queryByTestId("chat-composer-textarea")).toBeNull();
+    expect(capturedWorkspaceProps.calls).toHaveLength(0);
+    fireEvent.click(screen.getByTestId("chat-host-refusal-terminal"));
+    expect(onViewTerminal).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId("chat-host-refusal-retry"));
+    expect(await screen.findByText("FIRST_TURN")).toBeInTheDocument();
+    expect(screen.getByTestId("chat-composer-textarea")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-host-refusal")).toBeNull();
+  });
+
+  it("keeps the loaded transcript under the banner when the host drops after a read", async () => {
+    let refuse = false;
+    const history = vi.fn<DesktopChatHandlers["history"]>(async () => refuse
+      ? {
+        ok: false,
+        code: "HOST_UNAVAILABLE",
+        message: "no route",
+        details: { hostId: "host-9", hostLabel: "studio", cause: "unreachable" },
+      }
+      : ok(page(["KEPT_TURN"])));
+    mount(session(), handlers({ history }));
+    expect(await screen.findByText("KEPT_TURN")).toBeInTheDocument();
+    refuse = true;
+    const reads = history.mock.calls.length;
+    // The pane reads again whenever the window becomes visible.
+    fireEvent(document, new Event("visibilitychange"));
+    await waitFor(() => expect(history.mock.calls.length).toBeGreaterThan(reads));
+    expect(await screen.findByTestId("chat-host-refusal")).toBeInTheDocument();
+    expect(screen.getByText("KEPT_TURN")).toBeInTheDocument();
+  });
+
   it("asks the owning host again on Retry and drops the refusal once it answers", async () => {
     const history = vi.fn<DesktopChatHandlers["history"]>()
       .mockResolvedValueOnce({
