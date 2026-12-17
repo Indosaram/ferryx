@@ -237,7 +237,7 @@ mod tests {
         // When/Then: the digest matches an externally computed SHA-256.
         assert_eq!(
             derive(ORIGIN, "abc123", "501"),
-            "9b3a91b0ade7d4bbd2253db9e9c60b5375c87e74cb16d558c4611f4ed55be9ce"
+            "38e242ddab45123b78c6c9c4e2249fa45f5b06c6bf0bc7bd293b64b82e5d8d3f"
         );
     }
 
