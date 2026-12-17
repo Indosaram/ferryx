@@ -149,7 +149,9 @@ export const WIRE = Object.freeze({
     accountSession: ['remote', 'account-session.json'],
   }),
   inventory: Object.freeze({ machineScope: 'machine', paired: 'paired' }),
-  // Todo 4's `details.cause` values and the owner codes the failure scenarios expect.
+  // Todo 4's `details.cause` values, as `paired_forward.rs` (`RefusalCause::wire`) and
+  // `structured_chat_forward.rs` emit them, and the codes the failure scenarios expect. A mutation
+  // the link lost after dispatch is OPERATION_OUTCOME_UNKNOWN with no cause, never an expiry.
   cause: Object.freeze({ unreachable: 'unreachable', expired: 'expired', ownerTooOld: 'ownerTooOld', repairRequired: 'repairRequired' }),
   code: Object.freeze({ targetExpired: 'TARGET_EXPIRED', outcomeUnknown: REFERENCE_OUTCOME_UNKNOWN_CODE }),
   // The SSH-linked pane spawn of the remove-ssh-remote-helper work. Unknown until that work is on
@@ -1112,8 +1114,11 @@ async function runController(args) {
       await hosts.o.agent.call('spawn-daemon', { role: 'o', binary: hosts.o.binary, env: daemonEnv('o') });
       await configureGateway({ call: (label, frames) => daemon('o', label, frames), port: hosts.o.gatewayPort, relayOrigin: origin });
       await scenario('FAIL-STALE-EPOCH-SUBMIT', async () => {
+        // Only the restarted owner's own answer settles this: a link still coming back is
+        // `unreachable`, and a submit it dropped after dispatch is OPERATION_OUTCOME_UNKNOWN.
         const refusal = await until('the owner refusing the old incarnation', async () => refusalOf(await reference(WIRE.referenceKind.submit, WIRE.referenceParams.submit(`stale-${runId}`), 'submit-stale')),
-          (value) => value !== null && causeOf(value) !== WIRE.cause.unreachable, { deadlineMs: 120_000, gapMs: 2_000 });
+          (value) => value !== null && causeOf(value) !== WIRE.cause.unreachable && value.code !== WIRE.code.outcomeUnknown,
+          { deadlineMs: 120_000, gapMs: 2_000 });
         check('NOT_TARGET_EXPIRED', refusal.code === WIRE.code.targetExpired && causeOf(refusal) === WIRE.cause.expired, refusal);
         return refusal;
       });

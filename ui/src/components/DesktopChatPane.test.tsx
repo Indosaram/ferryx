@@ -382,6 +382,53 @@ describe("DesktopChatPane", () => {
     );
   });
 
+  it.each([
+    ["ownerTooOld", "Update Ferryx on studio to use chat there."],
+    ["unreachable", "studio is not reachable right now."],
+    ["repairRequired", "Pair studio again to use chat."],
+    ["expired", "This pane's session on studio has ended."],
+  ])("names the owning host when it refuses a read for %s", async (cause, sentence) => {
+    const refused: DesktopChatResult<ReferenceHistoryPage> = {
+      ok: false,
+      code: "UNSUPPORTED",
+      message: "wire text the pane never shows",
+      details: { hostId: "host-9", hostLabel: "studio", cause },
+    };
+    const { onViewTerminal } = mount(session(), handlers({
+      history: vi.fn<DesktopChatHandlers["history"]>(async () => refused),
+    }));
+    const banner = await screen.findByTestId("chat-host-refusal");
+    expect(banner).toHaveTextContent(sentence);
+    expect(banner).not.toHaveTextContent("wire text");
+    if (cause === "ownerTooOld") expect(screen.queryByTestId("chat-host-refusal-retry")).toBeNull();
+    else expect(screen.getByTestId("chat-host-refusal-retry")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("chat-host-refusal-terminal"));
+    expect(onViewTerminal).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks the owning host again on Retry and drops the refusal once it answers", async () => {
+    const history = vi.fn<DesktopChatHandlers["history"]>()
+      .mockResolvedValueOnce({
+        ok: false,
+        code: "HOST_UNAVAILABLE",
+        message: "no route",
+        details: { hostId: "host-9", hostLabel: "studio", cause: "unreachable" },
+      })
+      .mockResolvedValue(ok(page(["BACK_ONLINE"])));
+    mount(session(), handlers({ history }));
+    fireEvent.click(await screen.findByTestId("chat-host-refusal-retry"));
+    expect(await screen.findByText("BACK_ONLINE")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-host-refusal")).toBeNull();
+  });
+
+  it("keeps today's refresh warning for a refusal that names no cause", async () => {
+    mount(session(), handlers({
+      history: vi.fn<DesktopChatHandlers["history"]>(async () => ({ ok: false, code: "INTERNAL", message: "no" })),
+    }));
+    expect(await screen.findByTestId("chat-history-warning")).toBeInTheDocument();
+    expect(screen.queryByTestId("chat-host-refusal")).toBeNull();
+  });
+
   it("prunes the pane's staged answer sets once its prompt request resolves", async () => {
     const { referenceAnswerAttachmentStore } = await import(
       "../remote/chat/promptAttach/referencePromptAttach"

@@ -8,6 +8,8 @@ import { desktopStructuredChat, openPairedStructuredChat, pairedStructuredChatTr
 import { StructuredChatPane } from "../remote/chat/structured/StructuredChatPane";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
 import { toIpcError } from "../lib/tauri";
+import { chatHostRefusalOf, type ChatHostRefusal } from "../lib/chatHostRefusal";
+import { ChatHostRefusalBanner } from "../remote/chat/ChatHostRefusalBanner";
 
 export const STRUCTURED_CHAT_PROVIDERS = new Set([
   "codex",
@@ -28,6 +30,8 @@ export function LocalChatPane({ session, agentType, active, visible, onShowTermi
   const [structuredMode, setStructuredMode] = useState(false);
   const [structuredSessionId, setStructuredSessionId] = useState<string | null>(null);
   const [structuredError, setStructuredError] = useState<string | null>(null);
+  /** The paired owner's named refusal to open structured chat, read from `details.cause`. */
+  const [structuredRefusal, setStructuredRefusal] = useState<ChatHostRefusal | null>(null);
   const [structuredOpening, setStructuredOpening] = useState(false);
   /** Set when the chat runs on the paired host that owns this pane, never on this computer. */
   const [pairedHost, setPairedHost] = useState<{ hostId: string; hostLabel: string; cwdLabel: string } | null>(null);
@@ -56,6 +60,7 @@ export function LocalChatPane({ session, agentType, active, visible, onShowTermi
     if (!supportsStructured || structuredOpening) return;
     setStructuredOpening(true);
     setStructuredError(null);
+    setStructuredRefusal(null);
     try {
       if (pairedPane && backendSessionId) {
         // The owning host resolves the directory and reuses its running chat; no cwd leaves here.
@@ -92,7 +97,11 @@ export function LocalChatPane({ session, agentType, active, visible, onShowTermi
         setStructuredMode(false);
       }
     } catch (reason: unknown) {
-      setStructuredError(toIpcError(reason).message);
+      const failure = toIpcError(reason);
+      const refusal = chatHostRefusalOf(failure);
+      // A refusal the owning host's daemon named gets its sentence; any other keeps today's text.
+      setStructuredRefusal(refusal);
+      setStructuredError(refusal === null ? failure.message : null);
       setStructuredMode(false);
     } finally {
       setStructuredOpening(false);
@@ -143,6 +152,7 @@ export function LocalChatPane({ session, agentType, active, visible, onShowTermi
             announceLevel={announceLevel}
             active={active}
             visible={visible}
+            onShowTerminal={onShowTerminal}
           />
         </div>
       </div>
@@ -171,6 +181,13 @@ export function LocalChatPane({ session, agentType, active, visible, onShowTermi
             {structuredOpening ? "Opening structured…" : "Structured Chat"}
           </button>
         </div>
+      ) : null}
+      {structuredRefusal !== null ? (
+        <ChatHostRefusalBanner
+          refusal={structuredRefusal}
+          onRetry={() => void openStructured()}
+          onShowTerminal={onShowTerminal}
+        />
       ) : null}
       <div className="min-h-0 flex-1">
         <DesktopChatPane session={chatSession} visible={visible} active={active} onViewTerminal={onShowTerminal}

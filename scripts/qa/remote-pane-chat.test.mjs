@@ -162,6 +162,10 @@ test('refusalOf reads every lane envelope and passes a success as null', () => {
   assert.deepEqual(refusalOf({ type: 'error', code: 'X', message: 'm' }), { status: null, code: 'X', message: 'm', details: null });
   assert.equal(refusalOf({ type: 'structuredChatForwardOk', status: 502, body: {} }).code, 'HTTP_502');
   assert.equal(causeOf(refusalOf({ type: 'referenceChatOk', reply: { status: 404, body: { error: { code: 'NOT_FOUND' } } } })), null);
+  // A submit the link dropped after dispatch names its host but no cause: it may have landed.
+  const dropped = refusalOf({ type: 'referenceChatOk', reply: { status: 409, body: { error: { code: WIRE.code.outcomeUnknown, message: 'm', details: { hostId: 'h', hostLabel: 'Owner' } } } } });
+  assert.equal(dropped.code, 'OPERATION_OUTCOME_UNKNOWN');
+  assert.equal(causeOf(dropped), null);
   assert.equal(refusalOf(undefined).code, 'NO_REPLY');
 });
 
