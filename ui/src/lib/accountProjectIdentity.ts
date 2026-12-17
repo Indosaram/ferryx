@@ -11,7 +11,7 @@ import {
 } from "./tauri";
 import { persistProjects } from "./appShellPersistence";
 import { qualifiedLaneWorkspaceId, type LaneOwner, type LaneOwnerOf } from "./sidebarPersistence";
-import { resolveSshHostToPairedHost } from "../components/sidebar/sidebarDedup";
+import { resolveSshHostToPairedHost } from "./machineGroups";
 import type { SidebarHost } from "../components/sidebar/sidebarLabels";
 import { projectPairedHostId, sameRoot } from "../components/sidebar/sidebarModel";
 import { readyPairedHost } from "../state/pairedProjectWorktrees";
