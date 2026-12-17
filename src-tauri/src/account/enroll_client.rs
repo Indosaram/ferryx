@@ -286,6 +286,7 @@ pub async fn enroll_machine_named(
         nonce,
         timestamp,
         signature,
+        device_key: None,
     };
 
     let enroll_url = format!("{origin}/api/account/v1/machines/enroll");

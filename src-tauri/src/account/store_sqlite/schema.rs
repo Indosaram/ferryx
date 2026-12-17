@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 6;
+pub const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 /// Schema version written by the original table set, before the onboarding migration.
 const BASE_SCHEMA_VERSION: u32 = 1;
@@ -22,6 +22,9 @@ const BROWSER_SYNC_SCHEMA_VERSION: u32 = 5;
 
 /// Schema version written by the account sidebar document migration.
 const SIDEBAR_DOC_SCHEMA_VERSION: u32 = 6;
+
+/// Schema version written by the machine device key migration.
+const DEVICE_KEY_SCHEMA_VERSION: u32 = 7;
 
 /// Dedicated lock file that serializes database initialization inside an account dir.
 pub const INIT_LOCK_FILENAME: &str = "account-store.init.lock";
@@ -283,6 +286,9 @@ pub fn init_schema(conn: &mut Connection, read_only: bool) -> Result<(), String>
     if user_version < SIDEBAR_DOC_SCHEMA_VERSION && !read_only {
         migrate_to_v6(conn)?;
     }
+    if user_version < DEVICE_KEY_SCHEMA_VERSION && !read_only {
+        migrate_to_v7(conn)?;
+    }
 
     Ok(())
 }
@@ -484,6 +490,32 @@ fn migrate_to_v6(conn: &mut Connection) -> Result<(), String> {
         .map_err(|error| format!("Failed to commit v6 sidebar migration: {error}"))
 }
 
+/// Additive device key migration: a nullable `machines.device_key` column plus an index on
+/// (owner, key) for the enroll takeover lookup. Synthetic pre-v7 databases may lack the
+/// `machines` table, and a column added by hand must not be added twice, so both statements
+/// are guarded.
+fn migrate_to_v7(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("Failed to begin v7 migration transaction: {error}"))?;
+    if super::codec::table_exists(&tx, "machines")? {
+        if !super::codec::column_exists(&tx, "machines", "device_key")? {
+            tx.execute_batch("ALTER TABLE machines ADD COLUMN device_key TEXT;")
+                .map_err(|error| format!("Failed to add machines.device_key: {error}"))?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS machines_user_device_key ON machines(user_id, device_key);",
+        )
+        .map_err(|error| format!("Failed to index machines.device_key: {error}"))?;
+    }
+    tx.pragma_update(None, "user_version", DEVICE_KEY_SCHEMA_VERSION)
+        .map_err(|error| {
+            format!("Failed to set user_version to {DEVICE_KEY_SCHEMA_VERSION}: {error}")
+        })?;
+    tx.commit()
+        .map_err(|error| format!("Failed to commit v7 device key migration: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,6 +648,84 @@ mod tests {
         assert!(!super::super::codec::table_exists(&conn, "sync_records").unwrap());
         init_schema(&mut conn, false).unwrap();
         assert!(super::super::codec::table_exists(&conn, "sync_records").unwrap());
+    }
+
+    /// A v6 account database on disk (every migration up to the sidebar documents) holding one
+    /// user and one machine row written without the device key column.
+    fn seed_v6_database(dir: &Path) {
+        let mut conn = Connection::open(dir.join(super::super::STORE_SQLITE_FILENAME))
+            .expect("open raw db");
+        init_schema(&mut conn, true).unwrap();
+        migrate_to_v3(&mut conn).unwrap();
+        migrate_to_v4(&mut conn).unwrap();
+        migrate_to_v5(&mut conn).unwrap();
+        migrate_to_v6(&mut conn).unwrap();
+        conn.execute_batch(
+            r#"
+            INSERT INTO users (user_id, email, created_at) VALUES ('u1', 'u1@test.local', 1);
+            INSERT INTO machines (machine_record_id, user_id, machine_id, display_name,
+                public_key, attach_public_key, relay_origin, platform, enrollment_epoch,
+                enrolled_at, last_seen_at)
+                VALUES ('rec-1', 'u1', 'mach-1', 'box', 'pk', 'apk', 'https://relay.test',
+                'linux', 1, 2, 3);
+            "#,
+        )
+        .expect("seed v6 rows");
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SIDEBAR_DOC_SCHEMA_VERSION);
+        assert!(!super::super::codec::column_exists(&conn, "machines", "device_key").unwrap());
+    }
+
+    #[test]
+    fn v6_database_upgrades_additively_to_v7_and_a_fresh_one_has_the_column() {
+        let dir = tempfile::tempdir().expect("temp");
+        seed_v6_database(dir.path());
+
+        let conn = crate::account::store::store_sqlite::open_sqlite_connection(dir.path())
+            .expect("open upgrades the schema");
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        assert!(super::super::codec::column_exists(&conn, "machines", "device_key").unwrap());
+        drop(conn);
+        let store = crate::account::store::AccountStore::load(dir.path()).expect("load v7");
+        let machine = &store.machines["rec-1"];
+        assert_eq!(machine.machine_id, "mach-1");
+        assert_eq!(machine.last_seen_at, 3);
+        assert_eq!(machine.device_key, None);
+
+        let fresh = tempfile::tempdir().expect("temp");
+        let conn = crate::account::store::store_sqlite::open_sqlite_connection(fresh.path())
+            .expect("open a fresh store");
+        assert!(super::super::codec::column_exists(&conn, "machines", "device_key").unwrap());
+    }
+
+    #[test]
+    fn v6_standby_reads_and_writes_machines_without_the_device_key_column() {
+        let dir = tempfile::tempdir().expect("temp");
+        seed_v6_database(dir.path());
+        std::fs::write(dir.path().join(super::super::STANDBY_MARKER_FILENAME), b"")
+            .expect("standby marker");
+
+        let store =
+            crate::account::store::AccountStore::load(dir.path()).expect("a standby loads v6");
+        assert_eq!(store.machines["rec-1"].device_key, None);
+        let mut conn = Connection::open(dir.path().join(super::super::STORE_SQLITE_FILENAME))
+            .expect("open raw db");
+        assert!(!super::super::codec::column_exists(&conn, "machines", "device_key").unwrap());
+
+        // The codec's write path must also accept a pre-v7 table, dropping the key it cannot hold.
+        let mut keyed = store.clone();
+        keyed.machines.get_mut("rec-1").unwrap().device_key = Some("a".repeat(64));
+        let tx = conn.transaction().unwrap();
+        super::super::codec::save_store_to_transaction(&tx, &keyed).expect("save to v6");
+        tx.commit().unwrap();
+        let reread = super::super::codec::load_store_from_connection(&conn).unwrap();
+        assert_eq!(reread.machines["rec-1"].device_key, None);
+        assert_eq!(reread.machines["rec-1"].machine_id, "mach-1");
     }
 
     fn run_probe(lock_path: &Path, want: &str) -> String {
