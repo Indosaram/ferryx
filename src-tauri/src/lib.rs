@@ -2972,7 +2972,9 @@ pub fn create_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Build
         // listener registry is dropped with the webview, so skipping the plugin command leaks
         // nothing.
         if invoke.message.command() == "plugin:event|unlisten" {
-            invoke.resolver.respond(Ok::<(), tauri::ipc::InvokeError>(()));
+            invoke
+                .resolver
+                .respond(Ok::<(), tauri::ipc::InvokeError>(()));
             return;
         }
         if invoke.message.command() == "cmd_retry_paired_session" {
