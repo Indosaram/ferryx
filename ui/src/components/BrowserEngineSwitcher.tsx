@@ -17,6 +17,24 @@ const ENGINE_NAME: Record<SiteEngine, string> = { chromium: "Chromium", system: 
 
 type MenuAction = () => Promise<unknown>;
 
+/**
+ * A generous width for the native menu, from its longest label: the OS draws it at the given
+ * point with no alignment option, so the anchor is moved left by this much where needed.
+ * Roughly 7.5px per character of the 13px system menu font plus the check and accelerator gutters.
+ */
+function estimatedMenuWidth(items: NativeMenuEntry[]): number {
+  const longest = items.reduce((max, item) => (item.kind === "item" ? Math.max(max, item.label.length) : max), 0);
+  return Math.ceil(longest * 7.5) + 64;
+}
+
+/** The menu's top-left: under the button's left edge, moved left so the menu ends inside the window. */
+function menuAnchor(button: DOMRect | undefined, items: NativeMenuEntry[]): { x: number; y: number } {
+  if (!button) return { x: 0, y: 0 };
+  const rightLimit = Math.min(button.right, window.innerWidth);
+  const x = Math.min(button.left, rightLimit - estimatedMenuWidth(items));
+  return { x: Math.max(0, x), y: button.bottom };
+}
+
 function engineMenu(
   choice: TabEngineChoice,
   onSwitch: (engine: SiteEngine, scope: EngineSwitchScope) => Promise<void>,
@@ -85,8 +103,7 @@ export function BrowserEngineSwitcher({
       return;
     }
     const { items, actions } = engineMenu(choice, onSwitch);
-    const rect = buttonRef.current?.getBoundingClientRect();
-    const position = { x: rect?.left ?? 0, y: rect?.bottom ?? 0 };
+    const position = menuAnchor(buttonRef.current?.getBoundingClientRect(), items);
     await openNativePopupMenu("cmd_native_tab_context_menu", items, position, (id) => {
       const action = actions[id];
       if (action) run(action);

@@ -29,6 +29,12 @@ type TabStack = PersistedBrowserNavigation & {
   nativeTop: number;
   /** The entry a Ferryx-driven back/forward is loading, so its URL change is not a new visit. */
   pending: number | null;
+  /**
+   * Set once the tab moved through its history in this run (a new visit or a back/forward step).
+   * A freshly restored tab has not, so its stored stack drives back/forward without surfacing
+   * the restored-history bar until the user actually navigates.
+   */
+  navigatedThisRun: boolean;
 };
 
 export type BrowserNavigationStep = { kind: "native" } | { kind: "navigate"; url: string } | { kind: "none" };
@@ -116,6 +122,7 @@ function restoredStack(persisted: PersistedBrowserNavigation): TabStack {
     nativeBase: persisted.index,
     nativeTop: persisted.index,
     pending: null,
+    navigatedThisRun: false,
   };
 }
 
@@ -202,6 +209,7 @@ export class BrowserTabNavigationStore {
         nativeBase: 0,
         nativeTop: 0,
         pending: null,
+        navigatedThisRun: true,
       });
       this.changed();
       return;
@@ -210,6 +218,7 @@ export class BrowserTabNavigationStore {
     const pending = stack.pending;
     stack.pending = null;
     const { entries, index } = stack;
+    let moved = true;
     if (pending !== null && entries[pending]?.url === url) {
       // A Ferryx-driven step landed: the engine appended this page to its own history, so
       // only this entry is reachable natively now.
@@ -218,6 +227,7 @@ export class BrowserTabNavigationStore {
       stack.nativeTop = pending;
     } else if (entries[index].url === url) {
       if (!cleanTitle || cleanTitle === entries[index].title) return;
+      moved = false;
     } else if (index > 0 && entries[index - 1].url === url && (!stack.ferryxDriven || index > stack.nativeBase)) {
       // The engine went back on its own (its own back button, a script, a shortcut). Below
       // `nativeBase` a restored engine has no entry, so a match there is a new visit.
@@ -237,6 +247,8 @@ export class BrowserTabNavigationStore {
       stack.nativeBase = Math.max(0, stack.nativeBase - capped.dropped);
     }
     if (cleanTitle) stack.entries[stack.index] = { url, title: cleanTitle };
+    // A title arriving for the current page is not navigation; every other path moved the tab.
+    if (moved) stack.navigatedThisRun = true;
     stack.updatedAt = this.now();
     this.changed();
   }
@@ -264,6 +276,7 @@ export class BrowserTabNavigationStore {
     stack.nativeBase = stack.index;
     stack.nativeTop = stack.index;
     stack.pending = null;
+    stack.navigatedThisRun = false;
     this.changed();
   }
 
@@ -287,11 +300,13 @@ export class BrowserTabNavigationStore {
       return { canGoBack: engineCanGoBack, canGoForward: engineCanGoForward, restoredBack: false, restoredForward: false };
     }
     const last = stack.entries.length - 1;
+    // The bar offers restored entries only to a tab the user has navigated in this run.
+    const offerRestored = stack.navigatedThisRun;
     return {
       canGoBack: stack.index > 0,
       canGoForward: stack.index < last,
-      restoredBack: stack.index > 0 && stack.index <= stack.nativeBase,
-      restoredForward: stack.index < last && stack.index >= stack.nativeTop,
+      restoredBack: offerRestored && stack.index > 0 && stack.index <= stack.nativeBase,
+      restoredForward: offerRestored && stack.index < last && stack.index >= stack.nativeTop,
     };
   }
 

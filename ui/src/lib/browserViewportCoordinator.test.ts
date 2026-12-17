@@ -262,6 +262,26 @@ describe("browser viewport coordinator lifetime and occlusion", () => {
     expect(visibilityValues(setVisible.mock.calls)).toEqual([true, false, true, true, true]);
   });
 
+  it("pushes the frame and reveals again once the host replaced the surface", async () => {
+    const { ipc, setBounds, setVisible } = createImmediateIpc();
+    const coordinator = createBrowserViewportCoordinator(ipc);
+    const handle = coordinator.claim("browser-1", "split");
+    await handle.syncBoundsAndShow(rect(0));
+
+    // An engine switch reopened the tab as a new hidden webview; the pane's frame is unchanged.
+    handle.surfaceReplaced();
+    await expect(handle.syncBoundsAndShow(rect(0))).resolves.toBe(true);
+    expect(setBounds).toHaveBeenCalledTimes(2);
+    expect(visibilityValues(setVisible.mock.calls)).toEqual([true, true]);
+
+    // A superseded handle cannot reset the live owner's acknowledged frame.
+    const fullscreen = coordinator.claim("browser-1", "fullscreen");
+    await fullscreen.syncBoundsAndShow(rect(0));
+    handle.surfaceReplaced();
+    await fullscreen.syncBoundsAndShow(rect(0));
+    expect(setBounds).toHaveBeenCalledTimes(3);
+  });
+
   it("reports which operation failed and never reveals after a bounds failure", async () => {
     const { ipc, bounds, visible } = createControlledIpc();
     const coordinator = createBrowserViewportCoordinator(ipc);

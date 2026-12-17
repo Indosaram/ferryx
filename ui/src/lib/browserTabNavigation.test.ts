@@ -162,7 +162,16 @@ describe("browser tab back/forward after restore", () => {
 
   it("navigates to the previous url when the engine's history is empty", async () => {
     const store = restoredStore();
-    expect(store.availability("browser-1", false, false)).toMatchObject({ canGoBack: true, canGoForward: false, restoredBack: true });
+    // Back works at once, but a freshly restored tab shows no restored-history bar.
+    expect(store.availability("browser-1", false, false)).toMatchObject({
+      canGoBack: true,
+      canGoForward: false,
+      restoredBack: false,
+      restoredForward: false,
+    });
+    // The restored page's title arriving is not navigation either.
+    store.record("browser-1", "https://c.test/", "C again", "default");
+    expect(store.availability("browser-1", false, false)).toMatchObject({ restoredBack: false, restoredForward: false });
 
     await goBackInBrowserTab("browser-1", store);
     expect(native.navigateBrowser).toHaveBeenCalledExactlyOnceWith("browser-1", "https://b.test/");
