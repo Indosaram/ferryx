@@ -785,7 +785,10 @@ export function BrowserPane({
   };
 
   // An engine change (the codec fallback bar, the engine menu): the host keeps the choice and
-  // closes the session, then the same tab id opens again, now on the chosen engine.
+  // closes the session, then the same tab id opens again, now on the chosen engine. The new
+  // engine's webview starts hidden at no frame while the pane's geometry is unchanged, so the
+  // viewport must forget the old surface's acknowledged frame and push it again; otherwise the
+  // reveal is skipped as a no-op and the pane stays blank.
   const reopenOnEngine = async (switchEngine: () => Promise<string>) => {
     const url = await switchEngine();
     await recoverBrowserSession(browserStore, tab.browserId, () => ensureBrowser({
@@ -796,6 +799,8 @@ export function BrowserPane({
       worktreePath: tab.worktreePath,
       visible: false,
     }));
+    viewportRef.current?.surfaceReplaced();
+    updateBoundsRef.current();
   };
   const reopenInSystemEngine = () => reopenOnEngine(() => openInSystemEngine(tab.browserId));
   const reopenOnChosenEngine = (engine: SiteEngine, scope: EngineSwitchScope) =>

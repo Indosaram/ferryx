@@ -92,6 +92,20 @@ describe("BrowserEngineSwitcher", () => {
     expect(engine.forgetSiteEnginePin).toHaveBeenCalledWith("video.test");
   });
 
+  it("opens the menu so it ends inside the window under a button at the right edge", async () => {
+    const width = window.innerWidth;
+    const rect = { left: width - 60, right: width - 4, top: 10, bottom: 34, width: 56, height: 24, x: width - 60, y: 10 };
+    const spy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({ ...rect, toJSON: () => rect } as DOMRect);
+    await openMenu(chromiumTab);
+    const at = menu.openNativePopupMenu.mock.calls[0][2] as { x: number; y: number };
+    const longest = Math.max(...menu.items.map((entry) => (entry.kind === "item" ? entry.label.length : 0)));
+    expect(at.y).toBe(34);
+    expect(at.x).toBeGreaterThanOrEqual(0);
+    // The menu's right edge lines up with the button's, not the window's right edge or beyond.
+    expect(at.x + Math.ceil(longest * 7.5) + 64).toBeLessThanOrEqual(width - 4);
+    spy.mockRestore();
+  });
+
   it("shows the host's refusal code when a switch fails", async () => {
     await openMenu({ ...chromiumTab, engine: "system" }, vi.fn(async () => Promise.reject({ code: "INVALID_ARGUMENT" })));
     menu.choose?.(item("Use Chromium for this tab").id);

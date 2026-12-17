@@ -37,6 +37,12 @@ export interface BrowserViewportHandle {
   /** Hides the surface. Ignored when this handle no longer owns it. */
   hide(onError?: BrowserViewportErrorHandler): Promise<void>;
   /**
+   * The host replaced the surface under the same browser id (an engine switch reopened the tab
+   * as a new, hidden webview): forgets what the old one acknowledged, so the next
+   * `syncBoundsAndShow` pushes its frame and reveals it instead of skipping both as unchanged.
+   */
+  surfaceReplaced(): void;
+  /**
    * Gives up ownership. Hides the surface only when no successor claimed it in the meantime:
    * a handoff (new claim -> push bounds -> show -> old release) therefore emits no hide at all.
    */
@@ -167,6 +173,12 @@ export function createBrowserViewportCoordinator(ipc: BrowserViewportIpc = defau
           } catch (error) {
             if (ownsNow()) onError?.(error, "visibility");
           }
+        },
+        surfaceReplaced() {
+          if (!ownsNow()) return;
+          // In-flight requests addressed the old surface; none of them may mark the new one shown.
+          ++state.seq;
+          forgetAck(state);
         },
         release() {
           if (released) return;
