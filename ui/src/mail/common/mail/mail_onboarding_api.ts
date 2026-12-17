@@ -154,8 +154,25 @@ export function isMailHelperUnavailableError(errorText: string): boolean {
   return HELPER_UNAVAILABLE_PATTERNS.some(pattern => normalized.includes(pattern));
 }
 
-export function toSafeMailErrorMessage(_errorText: string, fallback: string): string {
-  return fallback;
+const MAIL_ERROR_MAX_LENGTH = 200;
+// Local filesystem paths the desktop daemon may embed in an error message; they
+// are meaningless on a remote client and never part of a user-actionable cause.
+const MAIL_ERROR_PATH_PATTERN = /(?:~[/\\]|[/\\](?:Users|Volumes|home|private|tmp|var|opt|etc|root|mnt|media)\b|[a-zA-Z]:[/\\])/;
+
+// The backend's refusal is the user-actionable cause of a failed onboarding step
+// ("missing client_id for provider gmail", "unknown oauth provider ..."), so it
+// must reach the banner; only unstructured or secret-bearing shapes fall back to
+// the generic copy. Anything that looks like a filesystem path, a URL with a
+// query string, or a bearer/token/key=value pair is dropped: those can carry a
+// credential or a local path and never help the user fix the step.
+export function toSafeMailErrorMessage(errorText: string, fallback: string): string {
+  const text = errorText.trim();
+  if (text.length === 0 || text.length > MAIL_ERROR_MAX_LENGTH) return fallback;
+  if (MAIL_ERROR_PATH_PATTERN.test(text)) return fallback;
+  if (/\?[^\s]*=/.test(text)) return fallback;
+  if (/(?:bearer\s|token=|key=|secret=|password=)/i.test(text)) return fallback;
+  if (text.startsWith('{') || text.startsWith('[')) return fallback;
+  return text;
 }
 
 export function parseMailServerPort(value: string): MailServerPortParseResult {

@@ -45,4 +45,64 @@ describe('MailOnboardingLifecycle readiness', () => {
 
     lifecycle.destroy();
   });
+
+  it('surfaces the backend OAuth refusal instead of the generic unavailable message', async () => {
+    const beginOAuth = vi.fn<MailOnboardingApi['beginOAuth']>()
+      .mockResolvedValue({ok: false, state: '', errorJson: 'missing client_id for provider gmail'});
+    const api: MailOnboardingApi = {
+      listAccounts: vi.fn().mockResolvedValue({ok: true, resultJson: '[]'}),
+      addAccount: vi.fn(),
+      testConnection: vi.fn(),
+      deleteAccount: vi.fn(),
+      beginOAuth,
+      subscribeAccountsChanged: vi.fn(() => () => {}),
+      cancelOAuth: vi.fn(),
+      onComplete: vi.fn(),
+    };
+    const delegate: LifecycleDelegate = {
+      onAccountsLoaded: vi.fn(),
+      onAccountsChanged: vi.fn(),
+      onOAuthComplete: vi.fn(),
+      onOAuthFailed: vi.fn(),
+      onReadinessChanged: vi.fn(),
+    };
+    const lifecycle = new MailOnboardingLifecycle(api, delegate);
+
+    const result = await lifecycle.beginOAuth('gmail');
+
+    expect(result).toEqual({ok: false, errorMessage: 'missing client_id for provider gmail'});
+
+    lifecycle.destroy();
+  });
+
+  it('keeps the generic message for secret- or path-shaped backend errors', async () => {
+    const beginOAuth = vi.fn<MailOnboardingApi['beginOAuth']>()
+      .mockResolvedValueOnce({ok: false, state: '', errorJson: 'token=abc123 secret'})
+      .mockResolvedValueOnce({ok: false, state: '', errorJson: 'loopback bind failed: /Users/indo/x'});
+    const api: MailOnboardingApi = {
+      listAccounts: vi.fn().mockResolvedValue({ok: true, resultJson: '[]'}),
+      addAccount: vi.fn(),
+      testConnection: vi.fn(),
+      deleteAccount: vi.fn(),
+      beginOAuth,
+      subscribeAccountsChanged: vi.fn(() => () => {}),
+      cancelOAuth: vi.fn(),
+      onComplete: vi.fn(),
+    };
+    const delegate: LifecycleDelegate = {
+      onAccountsLoaded: vi.fn(),
+      onAccountsChanged: vi.fn(),
+      onOAuthComplete: vi.fn(),
+      onOAuthFailed: vi.fn(),
+      onReadinessChanged: vi.fn(),
+    };
+    const lifecycle = new MailOnboardingLifecycle(api, delegate);
+
+    await expect(lifecycle.beginOAuth('gmail'))
+      .resolves.toEqual({ok: false, errorMessage: 'OAuth is unavailable. Try IMAP instead.'});
+    await expect(lifecycle.beginOAuth('gmail'))
+      .resolves.toEqual({ok: false, errorMessage: 'OAuth is unavailable. Try IMAP instead.'});
+
+    lifecycle.destroy();
+  });
 });
