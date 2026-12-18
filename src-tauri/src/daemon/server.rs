@@ -11948,7 +11948,7 @@ impl DaemonServer {
                     Err(error) => DaemonResponse::PairedHostError { error },
                 },
                 Ok(DaemonRequest::PairedHostSshRoute { host }) => {
-                    match crate::ssh::daemon_route::route(&self.paired_hosts, &host).await {
+                    match Box::pin(crate::ssh::daemon_route::route(&self.paired_hosts, &host)).await {
                         Ok(host) => DaemonResponse::PairedHostReadOk { host },
                         Err(error) => DaemonResponse::WorktreeError { error },
                     }
@@ -12385,7 +12385,7 @@ impl DaemonServer {
                     details: None,
                 },
                 Ok(DaemonRequest::RemoteIssueSshGrant { attach_public_key }) => {
-                    self.issue_ssh_login_grant(attach_public_key).await
+                    Box::pin(self.issue_ssh_login_grant(attach_public_key)).await
                 }
                 Ok(request @ (DaemonRequest::RemoteCreatePairingCode { .. }
                     | DaemonRequest::RemoteCreateMachinePairingCode)) => {

@@ -9,8 +9,3 @@ FFMPEG_DIR = { value = "src-tauri/resources/ffmpeg/sdk", relative = true }
 CMAKE_POLICY_VERSION_MINIMUM = "3.5"
 # Build the portable vendored static Opus instead of depending on a system libopus.
 OPUS_NO_PKG = "1"
-# Test threads get the stack the daemon's workers run on (cli::DAEMON_WORKER_STACK_BYTES).
-# Tests serve the daemon request loop (`DaemonServer::handle_client`) in process, and its
-# unoptimized poll frame is over a megabyte, so a deep request on libtest's default 2 MiB thread
-# overflows and aborts the whole test binary. Shipped binaries set their own thread stacks.
-RUST_MIN_STACK = "8388608"
