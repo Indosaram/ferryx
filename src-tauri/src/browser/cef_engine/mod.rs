@@ -1140,13 +1140,9 @@ fn open_entry(
             end_if_idle(profile);
             return Ok(());
         };
-        let command = EngineCommand::Open {
-            tab: browser_id.to_string(),
-            rect: tab.rect.into(),
-            visible: tab.visible,
-            url: tab.url.clone(),
-        };
-        if send(profile, &command) {
+        let parent = ENGINES.lock().get(profile).map(|engine| engine.parent);
+        let commands = open_commands(browser_id, tab, hidden_open_shows_once(parent));
+        if commands.iter().all(|command| send(profile, command)) {
             Ok(())
         } else {
             Err(BrowserError::CreateFailed(
@@ -1158,6 +1154,56 @@ fn open_entry(
         remove_entry(browser_id, open_id);
     }
     opened
+}
+
+/// The lines that open `browser_id`'s entry `tab` in its engine. A windowed tab opened hidden
+/// (a lease restoring a suspended tab, a crash reopen of a hidden one) is shown once outside the
+/// Ferryx window, hidden again, and only then moved over its pane. Chromium hides a page when its
+/// window goes from shown to hidden; a Chrome-style window that was never shown leaves its page
+/// visible, painting at its default size and taking input off screen (Windows QA r6 CHECK 45:
+/// `visibilityState` "visible" at 800x554 while Ferryx listed the tab hidden). After the round
+/// trip the page is hidden like a tab Ferryx hid after showing it, so it reads `document.hidden`
+/// and the hidden-tab input gate (`cef_backend::trusted_input_gate`) applies to it.
+fn open_commands(browser_id: &str, tab: &Tab, show_once: bool) -> Vec<EngineCommand> {
+    let open = |rect: PhysicalRect| EngineCommand::Open {
+        tab: browser_id.to_string(),
+        rect: rect.into(),
+        visible: tab.visible,
+        url: tab.url.clone(),
+    };
+    if tab.visible || !show_once {
+        return vec![open(tab.rect)];
+    }
+    let tab_id = || browser_id.to_string();
+    vec![
+        open(outside_parent(tab.rect)),
+        EngineCommand::Show { tab: tab_id() },
+        EngineCommand::Hide { tab: tab_id() },
+        EngineCommand::Bounds {
+            tab: tab_id(),
+            rect: tab.rect.into(),
+        },
+    ]
+}
+
+/// Whether a tab opened hidden needs [`open_commands`]' show-and-hide round trip. An off-screen
+/// engine marks the page hidden itself when it opens a tab hidden (`was_hidden`). On macOS the
+/// tab's window is a window of its own that was never ordered in, whose page Chromium reports
+/// hidden from the window's occlusion state; showing it there would also activate the engine app
+/// and take the keyboard from Ferryx.
+fn hidden_open_shows_once(parent: Option<isize>) -> bool {
+    !cfg!(target_os = "macos") && !parent.is_some_and(is_offscreen_parent)
+}
+
+/// `rect` moved clear of the Ferryx window above and to the left of it, at the same size: a
+/// tab's window shown there paints nothing on screen (a child window is clipped to its parent).
+fn outside_parent(rect: PhysicalRect) -> PhysicalRect {
+    const MARGIN: i32 = 64;
+    PhysicalRect {
+        x: -rect.width.max(1) - MARGIN,
+        y: -rect.height.max(1) - MARGIN,
+        ..rect
+    }
 }
 
 /// Opens a crashed engine's tab again under its id, unless Ferryx closed it (or opened it
@@ -2482,6 +2528,73 @@ mod tests {
                 .to_line()
             ]
         );
+        fake::remove(profile);
+    }
+
+    /// Todo 47: a windowed tab opened hidden (a lease restoring a suspended tab) is shown once
+    /// outside the Ferryx window and hidden again before it moves over its pane, so the engine
+    /// hides its page as it does for a tab Ferryx hid after showing it; opened with only
+    /// `visible: false`, the never-shown window left the page visible and painting off screen.
+    /// A tab opened visible gets its open alone, and an off-screen engine needs no round trip.
+    #[test]
+    fn a_tab_opened_hidden_is_hidden_in_the_engine_without_showing_on_screen() {
+        let profile = "hidden-open-profile";
+        let lines = recording_engine(profile);
+        let rect = PhysicalRect {
+            x: 10,
+            y: 20,
+            width: 300,
+            height: 200,
+        };
+        for (tab, visible) in [("hidden-open", false), ("shown-open", true)] {
+            open_with(
+                &OpenRequest::default(),
+                profile,
+                tab,
+                rect,
+                "https://a.test/",
+                visible,
+                Some(1),
+                || Ok(()),
+            )
+            .expect("opened");
+        }
+        assert!(is_hidden("hidden-open"));
+        assert!(!is_hidden("shown-open"));
+
+        let open = |tab: &str, rect: PhysicalRect, visible: bool| EngineCommand::Open {
+            tab: tab.into(),
+            rect: rect.into(),
+            visible,
+            url: "https://a.test/".into(),
+        };
+        let mut expected = if cfg!(target_os = "macos") {
+            vec![open("hidden-open", rect, false)]
+        } else {
+            let outside = outside_parent(rect);
+            // Shown where no part of it is inside the Ferryx window, at the pane's size.
+            assert!(outside.x + outside.width <= 0 && outside.y + outside.height <= 0);
+            assert_eq!((outside.width, outside.height), (rect.width, rect.height));
+            vec![
+                open("hidden-open", outside, false),
+                EngineCommand::Show {
+                    tab: "hidden-open".into(),
+                },
+                EngineCommand::Hide {
+                    tab: "hidden-open".into(),
+                },
+                EngineCommand::Bounds {
+                    tab: "hidden-open".into(),
+                    rect: rect.into(),
+                },
+            ]
+        };
+        expected.push(open("shown-open", rect, true));
+        let expected: Vec<String> = expected.iter().map(EngineCommand::to_line).collect();
+        assert_eq!(*lines.lock(), expected);
+
+        // An off-screen engine hides the page itself when it opens a tab hidden.
+        assert!(!hidden_open_shows_once(Some(HEADLESS_PARENT)));
         fake::remove(profile);
     }
 
