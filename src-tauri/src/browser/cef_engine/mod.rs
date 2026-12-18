@@ -3048,7 +3048,9 @@ mod tests {
         assert!(switches.contains(&"--autoplay-policy=user-gesture-required".to_string()));
         let accelerators = format!("--{ACCELERATORS_SWITCH}=");
         assert!(
-            switches.iter().any(|switch| switch.starts_with(&accelerators)),
+            switches
+                .iter()
+                .any(|switch| switch.starts_with(&accelerators)),
             "{switches:?}"
         );
     }
