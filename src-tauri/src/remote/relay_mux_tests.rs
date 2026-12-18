@@ -297,3 +297,146 @@ async fn a_paired_http_request_over_mux_is_answered_by_an_axum_gateway() {
     mux.mark_dead();
     let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
 }
+
+/// A gateway that stops reading one channel must not stall the mux read loop: that channel is
+/// reset, while Pong and every other channel keep flowing.
+#[tokio::test]
+async fn a_stalled_channel_is_reset_without_blocking_pong_or_other_channels() {
+    let (mut client, server_secure) = encrypted_pair().await;
+    // The first gateway connection echoes; every later one is never read.
+    let unread: Arc<Mutex<Vec<tokio::io::DuplexStream>>> = Arc::default();
+    let connects = Arc::new(AtomicUsize::new(0));
+    let server_task = tokio::spawn({
+        let unread = Arc::clone(&unread);
+        async move {
+            serve_secure_gateway(server_secure, move || {
+                let unread = Arc::clone(&unread);
+                let echo = connects.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    let (gateway, mut peer) = tokio::io::duplex(1024);
+                    if echo {
+                        tokio::spawn(async move {
+                            let mut buf = vec![0u8; 4096];
+                            loop {
+                                match peer.read(&mut buf).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if peer.write_all(&buf[..n]).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    } else {
+                        unread.lock().unwrap().push(peer);
+                    }
+                    Ok::<_, io::Error>(gateway)
+                }
+            })
+            .await
+        }
+    });
+
+    let exchange = async {
+        client.send_frame(RELAY_MUX_HELLO).await.unwrap();
+        assert_eq!(client.recv_frame().await.unwrap(), RELAY_MUX_HELLO_OK);
+
+        // Channel 2 gets the echoing gateway, proven by its first round trip.
+        client
+            .send_frame(&encode_mux_frame(2, MuxKind::Open, &[]))
+            .await
+            .unwrap();
+        client
+            .send_frame(&encode_mux_frame(2, MuxKind::Data, b"hello"))
+            .await
+            .unwrap();
+        let mut echoed = Vec::new();
+        while echoed != b"hello" {
+            let frame = client.recv_frame().await.unwrap();
+            if let Some((2, MuxKind::Data, payload)) = decode_mux_frame(&frame) {
+                echoed.extend_from_slice(payload);
+            }
+        }
+
+        // Channel 1 floods a gateway that never reads, past every buffered slot.
+        client
+            .send_frame(&encode_mux_frame(1, MuxKind::Open, &[]))
+            .await
+            .unwrap();
+        let chunk = vec![b'x'; 4096];
+        for _ in 0..CHANNEL_INBOUND_SLOTS + 8 {
+            client
+                .send_frame(&encode_mux_frame(1, MuxKind::Data, &chunk))
+                .await
+                .unwrap();
+        }
+        client
+            .send_frame(&encode_mux_frame(0, MuxKind::Ping, b"probe"))
+            .await
+            .unwrap();
+        client
+            .send_frame(&encode_mux_frame(2, MuxKind::Data, b"after"))
+            .await
+            .unwrap();
+
+        let (mut reset, mut ponged) = (false, false);
+        let mut echoed = Vec::new();
+        while !(reset && ponged && echoed == b"after") {
+            let frame = client.recv_frame().await.unwrap();
+            match decode_mux_frame(&frame).expect("mux frame") {
+                (1, MuxKind::Close, _) => reset = true,
+                (0, MuxKind::Pong, payload) => {
+                    assert_eq!(payload, b"probe");
+                    ponged = true;
+                }
+                (2, MuxKind::Data, payload) => echoed.extend_from_slice(payload),
+                _ => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), exchange)
+        .await
+        .expect("a stalled channel must not block the mux read loop");
+
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+}
+
+/// A channel's queued output is capped: past the budget its gateway reader waits until the
+/// writer drains a frame, other channels keep their own budget, and a dead writer fails the
+/// waiting reader at once.
+#[tokio::test]
+async fn a_channel_over_its_byte_budget_waits_for_the_writer_to_drain() {
+    use futures_util::FutureExt as _;
+
+    let queue = FairQueue::new();
+    let chunk = vec![0u8; RELAY_MUX_SEGMENT];
+    let mut queued = 0;
+    while queue.wait_for_budget(1).now_or_never() == Some(true) {
+        assert!(queue.push_data(1, &chunk));
+        queued += chunk.len();
+    }
+    assert!(queued >= CHANNEL_OUTBOUND_BUDGET);
+    assert!(queued < CHANNEL_OUTBOUND_BUDGET + 2 * RELAY_MUX_SEGMENT);
+    assert_eq!(queue.wait_for_budget(2).now_or_never(), Some(true));
+
+    let mut waiting = std::pin::pin!(queue.wait_for_budget(1));
+    assert!((&mut waiting).now_or_never().is_none());
+    assert!(queue.pop_next().await.is_some());
+    let admitted = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("draining a frame wakes the waiting reader");
+    assert!(admitted);
+
+    while queue.wait_for_budget(1).now_or_never() == Some(true) {
+        assert!(queue.push_data(1, &chunk));
+    }
+    let mut waiting = std::pin::pin!(queue.wait_for_budget(1));
+    assert!((&mut waiting).now_or_never().is_none());
+    queue.mark_dead();
+    let admitted = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("a dead queue wakes the waiting reader");
+    assert!(!admitted);
+}

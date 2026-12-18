@@ -1064,6 +1064,10 @@ impl RelayClient {
     pub async fn run(&self) {
         let mut backoff = INITIAL_BACKOFF;
         let mut first_attempt = true;
+        // Data channels outlive the control session that announced them: each has its own relay
+        // socket and liveness, so a control reconnect must not cut a running terminal or exec.
+        // They end with this task.
+        let mut sessions = tokio::task::JoinSet::new();
         loop {
             if !first_attempt {
                 let mut health = self.control_health.lock();
@@ -1071,7 +1075,7 @@ impl RelayClient {
             }
             first_attempt = false;
             let started = tokio::time::Instant::now();
-            let result = self.run_control_session().await;
+            let result = self.run_control_session(&mut sessions).await;
             backoff = self.backoff_after_session(started.elapsed(), backoff);
             match result {
                 // Still reconnect - the daemon is expected to stay tunneled for as long
@@ -1158,9 +1162,14 @@ impl RelayClient {
             .map_err(|_| anyhow::anyhow!("relay did not allocate a session in time"))?
     }
 
-    async fn run_control_session(&self) -> anyhow::Result<()> {
+    async fn run_control_session(
+        &self,
+        sessions: &mut tokio::task::JoinSet<()>,
+    ) -> anyhow::Result<()> {
         let result = match self.connect_control_with_capabilities().await {
-            Ok((socket, capabilities)) => self.serve_control_session(socket, &capabilities).await,
+            Ok((socket, capabilities)) => {
+                self.serve_control_session(socket, &capabilities, sessions).await
+            }
             Err(err) => Err(err),
         };
         if let Err(err) = &result {
@@ -1170,11 +1179,13 @@ impl RelayClient {
     }
 
     /// Services an authenticated control socket until it closes or errors.
-    /// `capabilities` are the ones the relay advertised in its challenge.
+    /// `capabilities` are the ones the relay advertised in its challenge; the data channels it
+    /// announces are spawned onto `sessions`, which the caller keeps across reconnects.
     async fn serve_control_session(
         &self,
         socket: ControlSocket,
         capabilities: &[String],
+        sessions: &mut tokio::task::JoinSet<()>,
     ) -> anyhow::Result<()> {
         // Set only after authentication succeeds. Drop clears every exit, including a later reject.
         let reconnected = self
@@ -1208,8 +1219,6 @@ impl RelayClient {
         let mut pending_lease: Option<SupervisorLeaseCall> = None;
         tracing::info!("relay control channel connected");
         let (mut write, mut read) = socket.split();
-        // Dropping the control future also aborts its data channels.
-        let mut sessions = tokio::task::JoinSet::new();
         let mut ping_interval = tokio::time::interval(CONTROL_PING_INTERVAL);
         ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_inbound = tokio::time::Instant::now();
@@ -1242,7 +1251,10 @@ impl RelayClient {
                 call = lease_calls.recv(), if pending_lease.is_none() => {
                     if let Some(call) = call {
                         if call.ack.is_closed() { continue; }
-                        write.send(Message::Text(serde_json::to_string(&call.request)?.into())).await?;
+                        let request = serde_json::to_string(&call.request)?;
+                        if let Err(err) = send_control(&mut write, Message::Text(request.into())).await {
+                            return Err(err.context("relay supervisor lease request failed"));
+                        }
                         pending_lease = Some(call);
                     }
                     continue;
@@ -1328,20 +1340,30 @@ impl RelayClient {
                                     now,
                                 ))
                             })
-                            .await
-                            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                            .await;
                             let ack = match applied {
-                                Ok(ack) => AccountGrantOfferDelivered {
+                                Ok(Ok(ack)) => AccountGrantOfferDelivered {
                                     grant_id: Some(ack.grant_id),
                                     status: ack.status,
                                 },
-                                Err(error) => {
+                                Ok(Err(error)) => {
                                     tracing::warn!(
                                         "Refused an account grant offer for this machine: {error}"
                                     );
                                     AccountGrantOfferDelivered {
                                         grant_id: None,
                                         status: error.code().to_string(),
+                                    }
+                                }
+                                // The offer task itself failed (a panic): refuse this one offer
+                                // and keep the control session.
+                                Err(error) => {
+                                    tracing::warn!(
+                                        "Could not apply an account grant offer: {error}"
+                                    );
+                                    AccountGrantOfferDelivered {
+                                        grant_id: None,
+                                        status: "ACCOUNT_OFFER_INTERNAL".to_string(),
                                     }
                                 }
                             };
@@ -1492,31 +1514,30 @@ impl RelayClient {
         .map_err(|_| anyhow::anyhow!("attach handshake timed out"))?
         .map_err(|error| anyhow::anyhow!(error.to_string()))?;
 
-        match transport {
-            crate::remote::session_transport::SessionTransport::Attached { secure, device_key } => {
-                let gateway_addr = self.gateway_addr.clone();
-                // Each gateway connection is registered with the attached device's key for as
-                // long as it is open, so the gateway can tell it from a plain loopback caller.
-                let registry = crate::remote::session_transport::AttachPeerRegistry::process();
-                crate::remote::session_transport::serve_secure_gateway(secure, move || {
-                    let gateway_addr = gateway_addr.clone();
-                    let registry = Arc::clone(&registry);
-                    async move {
-                        crate::remote::session_transport::connect_registered_gateway(
-                            gateway_addr,
-                            device_key,
-                            &registry,
-                        )
-                        .await
-                    }
-                })
+        // `establish_session` is asked for an opaque session, so it only ever answers attached.
+        let crate::remote::session_transport::SessionTransport::Attached { secure, device_key } =
+            transport
+        else {
+            anyhow::bail!("opaque session {session_id} did not negotiate encryption");
+        };
+        let gateway_addr = self.gateway_addr.clone();
+        // Each gateway connection is registered with the attached device's key for as long as it
+        // is open, so the gateway can tell it from a plain loopback caller.
+        let registry = crate::remote::session_transport::AttachPeerRegistry::process();
+        crate::remote::session_transport::serve_secure_gateway(secure, move || {
+            let gateway_addr = gateway_addr.clone();
+            let registry = Arc::clone(&registry);
+            async move {
+                crate::remote::session_transport::connect_registered_gateway(
+                    gateway_addr,
+                    device_key,
+                    &registry,
+                )
                 .await
-                .map_err(|error| anyhow::anyhow!(error.to_string()))
             }
-            crate::remote::session_transport::SessionTransport::Plain(stream) => {
-                proxy_ws_to_tcp(stream.into_inner(), self.connect_gateway().await?).await
-            }
-        }
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))
     }
 
     /// Opens the loopback gateway connection a data channel is proxied to. Nagle is off here as
@@ -2132,7 +2153,7 @@ mod tests {
         });
         let control = tokio::spawn({
             let client = client.clone();
-            async move { client.run_control_session().await }
+            async move { client.run_control_session(&mut tokio::task::JoinSet::new()).await }
         });
         // Allocation is refused outright while the relay is not connected; hold the flag
         // so the request queues for the control loop instead of racing its admission.
@@ -2231,7 +2252,7 @@ mod tests {
         let mut capability = client.subscribe_lease_capability();
         let control = tokio::spawn({
             let client = client.clone();
-            async move { client.run_control_session().await }
+            async move { client.run_control_session(&mut tokio::task::JoinSet::new()).await }
         });
         tokio::time::timeout(
             Duration::from_secs(5),
@@ -2280,7 +2301,7 @@ mod tests {
         let mut capability = client.subscribe_lease_capability();
         let control = tokio::spawn({
             let client = client.clone();
-            async move { client.run_control_session().await }
+            async move { client.run_control_session(&mut tokio::task::JoinSet::new()).await }
         });
         tokio::time::timeout(Duration::from_secs(5), capability.wait_for(|c| c.is_some()))
             .await
@@ -2388,7 +2409,7 @@ mod tests {
         });
         let control = tokio::spawn({
             let client = client.clone();
-            async move { client.run_control_session().await }
+            async move { client.run_control_session(&mut tokio::task::JoinSet::new()).await }
         });
         let _connected = client.test_admit_control_channel();
         let caller = tokio::spawn({
@@ -2461,7 +2482,7 @@ mod tests {
         tokio::time::pause();
         let error = tokio::time::timeout(
             CONTROL_IDLE_TIMEOUT * 4,
-            client.serve_control_session(socket, &[]),
+            client.serve_control_session(socket, &[], &mut tokio::task::JoinSet::new()),
         )
         .await
         .expect("a silent control channel must fail on its own")
@@ -2502,10 +2523,14 @@ mod tests {
     #[tokio::test]
     async fn rejected_control_session_never_reports_connected() {
         let (client, server) = auth_fixture(false).await;
-        let error = tokio::time::timeout(Duration::from_secs(5), client.run_control_session())
-            .await
-            .unwrap()
-            .unwrap_err();
+        let mut sessions = tokio::task::JoinSet::new();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.run_control_session(&mut sessions),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
         assert!(error.to_string().contains("denied") || error.to_string().contains("rejected"));
         assert_eq!(
             relay_connection_flags(Some(&client)),
@@ -2532,7 +2557,9 @@ mod tests {
             (Some(false), Some(false))
         );
         let running = client.clone();
-        let task = tokio::spawn(async move { running.run_control_session().await });
+        let task = tokio::spawn(async move {
+            running.run_control_session(&mut tokio::task::JoinSet::new()).await
+        });
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if client.control_channel_accepted() {
@@ -2579,7 +2606,8 @@ mod tests {
                 .unwrap();
             while socket.next().await.is_some() {}
         });
-        tokio::time::timeout(Duration::from_secs(5), client.run_control_session())
+        let mut sessions = tokio::task::JoinSet::new();
+        tokio::time::timeout(Duration::from_secs(5), client.run_control_session(&mut sessions))
             .await
             .unwrap()
             .unwrap();
@@ -2597,10 +2625,14 @@ mod tests {
     #[tokio::test]
     async fn an_authentication_rejection_is_recorded_and_backs_off_to_the_maximum() {
         let (client, server) = auth_fixture(false).await;
-        let error = tokio::time::timeout(Duration::from_secs(5), client.run_control_session())
-            .await
-            .unwrap()
-            .unwrap_err();
+        let mut sessions = tokio::task::JoinSet::new();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.run_control_session(&mut sessions),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
         assert!(error.to_string().contains("denied"), "{error}");
         let reason = client.last_control_close_reason().unwrap();
         assert!(reason.contains("Relay authentication rejected"), "{reason}");
@@ -2710,7 +2742,9 @@ mod tests {
                 }
             }
         });
-        let control = tokio::spawn(async move { client.run_control_session().await });
+        let control = tokio::spawn(async move {
+            client.run_control_session(&mut tokio::task::JoinSet::new()).await
+        });
         let generator = coordinator.clone();
         let generation =
             tokio::spawn(async move { generator.generate_pairing(Duration::from_secs(60)).await });
@@ -3288,7 +3322,7 @@ mod tests {
         // Drive the daemon's control channel (and any sessions it spawns)
         // in the background.
         let client_task = tokio::spawn(async move {
-            let _ = client.run_control_session().await;
+            let _ = client.run_control_session(&mut tokio::task::JoinSet::new()).await;
         });
 
         let mut client_ws = tokio::time::timeout(Duration::from_secs(5), data_rx)
@@ -3315,6 +3349,76 @@ mod tests {
         client_task.abort();
         assert!(client_task.await.unwrap_err().is_cancelled());
         relay_task.abort();
+    }
+
+    /// A data channel belongs to the client's run, not to the control session that announced
+    /// it: a control reconnect must not cut a running terminal or exec.
+    #[tokio::test]
+    async fn a_data_channel_outlives_the_control_session_that_announced_it() {
+        use tokio::net::TcpListener;
+
+        let gateway_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_addr = gateway_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = gateway_listener.accept().await.unwrap();
+            let mut buf = [0u8; 5];
+            sock.read_exact(&mut buf).await.unwrap();
+            let mut reply = b"echo:".to_vec();
+            reply.extend_from_slice(&buf);
+            sock.write_all(&reply).await.unwrap();
+        });
+
+        // The relay announces one session, accepts its data half, then drops the control
+        // channel.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = listener.local_addr().unwrap();
+        let (data_tx, data_rx) = tokio::sync::oneshot::channel();
+        let relay_task = tokio::spawn(async move {
+            let (control, _) = listener.accept().await.unwrap();
+            let mut control = tokio_tungstenite::accept_async(control).await.unwrap();
+            control
+                .send(Message::Text(r#"{"session_id":"sess-1"}"#.into()))
+                .await
+                .unwrap();
+            let (data, _) = listener.accept().await.unwrap();
+            let data = tokio_tungstenite::accept_async(data).await.unwrap();
+            drop(control);
+            data_tx.send(data).unwrap();
+        });
+
+        let relay_url = format!("http://{relay_addr}");
+        let client = RelayClient::with_gateway(&relay_url, "tok", gateway_addr.to_string());
+        let control_task = tokio::spawn(async move {
+            let mut sessions = tokio::task::JoinSet::new();
+            let _ = client.run_control_session(&mut sessions).await;
+            sessions
+        });
+
+        let mut client_ws = tokio::time::timeout(Duration::from_secs(5), data_rx)
+            .await
+            .expect("data connection timed out")
+            .unwrap();
+        let sessions = tokio::time::timeout(Duration::from_secs(5), control_task)
+            .await
+            .expect("the control session ends with its socket")
+            .unwrap();
+        assert_eq!(sessions.len(), 1, "the data channel is still running");
+
+        client_ws
+            .send(Message::Binary(b"hello".to_vec().into()))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), client_ws.next())
+            .await
+            .expect("timed out waiting for proxied reply")
+            .expect("stream ended without a reply")
+            .expect("websocket error");
+        match reply {
+            Message::Binary(data) => assert_eq!(data.as_ref(), b"echo:hello"),
+            other => panic!("expected binary reply, got {other:?}"),
+        }
+        drop(sessions);
+        relay_task.await.unwrap();
     }
 
     type RelaySide = tokio_tungstenite::WebSocketStream<TcpStream>;
@@ -3476,7 +3580,7 @@ mod tests {
             gateway_addr.to_string(),
         );
         let client_task = tokio::spawn(async move {
-            let _ = client.run_control_session().await;
+            let _ = client.run_control_session(&mut tokio::task::JoinSet::new()).await;
         });
         let mut data = tokio::time::timeout(Duration::from_secs(5), data_rx)
             .await
